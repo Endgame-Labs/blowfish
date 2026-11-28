@@ -211,6 +211,30 @@ of a fresh recluster at any time, and the build work happens in the background.
 4. **Multi-node:** only the lease holder builds. If the lease moves mid-build, the old holder's next publish is
    fenced, so it stops. The new holder starts its own build, and the old build's objects age out.
 
+### Adopting a finished build after a restart (round RA1)
+
+A server killed after its last upload but before the install used to rebuild from scratch, and the uploaded slabs
+waited for GC. Now the job, once the directory is uploaded and before it hands the tier to the indexer, writes a
+create-only record, `ns/<ns>/indexer/built-<id>.json` (version 1; a reader skips other versions):
+
+- the finished `SlabSet`, the attribute, and the kind;
+- the source it was built from: the newest WAL entry, the checkpoint, each segment's ID, rows, and live generation,
+  and the directory key of every tier installed for the attribute;
+- a CRC32 for each object it names: the whole object up to 1 MiB, else its first and last 64 KiB.
+
+The next job for that namespace, attribute, and kind (the lease holder's, as for any build) reads the records before
+it checks memory or disk. It adopts a record only when the source is exactly as recorded, no branch of the namespace
+was pinned since the record was written, and every object reads back with its recorded size and checksums. The
+adopted tier then takes the ordinary path: staged for the indexer, coverage-checked, and published with
+`publish_fenced`. Adoption adds no second way to install. Any failed check deletes the record and the job builds as
+before; the rejected build's objects are ordinary orphans for GC (once the dead process's build records, which last
+twenty minutes, are stale).
+
+GC keeps a record younger than an hour and every object it names. A record is deleted when its tier is installed or
+dropped, so after a normal build none remains. A write, delete, flush, compaction, or branch between the kill and
+the restart rejects adoption. A byte changed in the middle of a slab over 1 MiB is not detected by the edge
+checksums: the object store's own integrity covers that.
+
 Writes are never blocked or slowed beyond sharing CPU, memory, and disk with the job, and queries use the current
 layout until the new one is published.
 
