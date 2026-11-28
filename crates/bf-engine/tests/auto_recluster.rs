@@ -1022,3 +1022,39 @@ async fn a_second_server_cannot_adopt_a_build_the_first_already_installed() {
     assert_ne!(now[0].dir.key, installed[0].dir.key);
     assert_eq!(top(&reader(&store), 4321).await, json!(4321));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_background_indexer_adopts_before_its_first_pass() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let uploaded = slab_objects(&store).await;
+    faults.clear_puts();
+    let server = Engine::with_config(
+        store.clone(),
+        EngineConfig {
+            index_interval: Duration::from_millis(50),
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while tiers(&store).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the background indexer installs the finished build");
+    assert_eq!(faults.puts("/slabs/"), 0);
+    assert_eq!(slab_objects(&store).await, uploaded);
+    assert_eq!(top(&server, 4321).await, json!(4321));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !records(&store, "built").await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the record is deleted once the tier is installed");
+    assert!(server.shutdown(Duration::from_secs(30)).await);
+}

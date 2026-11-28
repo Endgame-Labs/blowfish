@@ -261,17 +261,97 @@ impl Engine {
         attr: &'a str,
         drive: bool,
     ) -> futures::future::BoxFuture<'a, Result<Option<recluster::ReclusterReport>, ApiError>> {
-        Box::pin(self.adopt_built_inner(ns, target, attr, drive))
+        Box::pin(async move {
+            let started = std::time::Instant::now();
+            let want = (attr, target.kind == auto_recluster::Kind::Delta);
+            let Some((id, record)) = self.find_valid(ns, Some(want)).await? else {
+                return Ok(None);
+            };
+            let report = recluster::ReclusterReport {
+                rows: record.set.rows(),
+                cluster_rows: 0,
+                slabs: record.set.slabs.len(),
+                clusters: 0,
+                directory_bytes: record.set.dir.size,
+                seconds: 0.0,
+            };
+            let installed = self
+                .install_adopted(ns, attr, record.set, target.kind, drive)
+                .await?;
+            forget(&self.0.store, ns, &id).await;
+            if !installed {
+                reject(ns, "not_installed");
+                return Ok(None);
+            }
+            metrics::counter!("blowfish_recluster_adoptions_total", "outcome" => "adopted")
+                .increment(1);
+            metrics::counter!("blowfish_recluster_rows_total").increment(report.rows);
+            Ok(Some(recluster::ReclusterReport {
+                seconds: started.elapsed().as_secs_f64(),
+                ..report
+            }))
+        })
     }
 
-    async fn adopt_built_inner(
+    /// Before a namespace's first index pass in this process, stage a valid finished build for the
+    /// indexer to install. Staging protects its segments from the pass's compaction, which would
+    /// otherwise change the source: a bulk load's last compaction is often still pending when a
+    /// server dies, and a restart would run it before the recluster trigger could adopt.
+    pub(crate) fn adopt_early<'a>(&'a self, ns: &'a str) -> futures::future::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let result: Result<bool, ApiError> = async {
+                let wal = Wal::new(self.0.store.clone(), ns).map_err(crate::log_error)?;
+                let Some((_, manifest)) = wal.latest_manifest().await.map_err(crate::log_error)?
+                else {
+                    return Ok(true);
+                };
+                // Only the lease holder builds, so only it adopts. A killed server's lease lasts
+                // a little longer: try again on the next pass.
+                if let Some(lease) = wal
+                    .indexer_lease(manifest.indexer_epoch)
+                    .await
+                    .map_err(crate::log_error)?
+                    && lease.owner != self.0.owner
+                    && lease.expires_at > chrono::Utc::now()
+                {
+                    return Ok(false);
+                }
+                let Some((id, record)) = self.find_valid(ns, None).await? else {
+                    return Ok(true);
+                };
+                let kind = if record.delta {
+                    auto_recluster::Kind::Delta
+                } else {
+                    auto_recluster::Kind::Base
+                };
+                let rx = self.stage_adopted(ns, &record.attribute, record.set, kind);
+                // The record goes once the tier is installed or dropped.
+                let (engine, ns) = (self.clone(), ns.to_string());
+                tokio::spawn(async move {
+                    let installed = engine.wait_installed(&ns, rx, false).await;
+                    forget(&engine.0.store, &ns, &id).await;
+                    if installed.unwrap_or(false) {
+                        metrics::counter!("blowfish_recluster_adoptions_total", "outcome" => "adopted")
+                            .increment(1);
+                    }
+                });
+                Ok(true)
+            }
+            .await;
+            result.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "recluster: finished builds not checked");
+                false
+            })
+        })
+    }
+
+    /// The newest record of a finished build that is still valid (and, with `want`, of that
+    /// attribute and kind). Invalid records are deleted.
+    async fn find_valid(
         &self,
         ns: &str,
-        target: &auto_recluster::Target,
-        attr: &str,
-        drive: bool,
-    ) -> Result<Option<recluster::ReclusterReport>, ApiError> {
-        let started = std::time::Instant::now();
+        want: Option<(&str, bool)>,
+    ) -> Result<Option<(String, Built)>, ApiError> {
         let store = &self.0.store;
         let prefix = records_prefix(ns);
         let mut records: Vec<_> = store
@@ -286,7 +366,6 @@ impl Engine {
         }
         records.sort_by_key(|o| std::cmp::Reverse(o.last_modified));
         let wal = Wal::new(store.clone(), ns).map_err(crate::log_error)?;
-        let delta = target.kind == auto_recluster::Kind::Delta;
         for object in records {
             let id = object
                 .key
@@ -324,7 +403,7 @@ impl Engine {
                 reject(ns, "source_changed");
                 continue;
             }
-            if record.attribute != attr || record.delta != delta {
+            if want.is_some_and(|(attr, delta)| record.attribute != attr || record.delta != delta) {
                 continue;
             }
             if branched_since(store, ns, record.created_at).await? {
@@ -361,29 +440,7 @@ impl Engine {
                 slabs = record.set.slabs.len(),
                 "recluster: adopting a finished build"
             );
-            let report = recluster::ReclusterReport {
-                rows: record.set.rows(),
-                cluster_rows: 0,
-                slabs: record.set.slabs.len(),
-                clusters: 0,
-                directory_bytes: record.set.dir.size,
-                seconds: 0.0,
-            };
-            let installed = self
-                .install_adopted(ns, attr, record.set, target, drive)
-                .await?;
-            forget(store, ns, &id).await;
-            if !installed {
-                reject(ns, "not_installed");
-                continue;
-            }
-            metrics::counter!("blowfish_recluster_adoptions_total", "outcome" => "adopted")
-                .increment(1);
-            metrics::counter!("blowfish_recluster_rows_total").increment(report.rows);
-            return Ok(Some(recluster::ReclusterReport {
-                seconds: started.elapsed().as_secs_f64(),
-                ..report
-            }));
+            return Ok(Some((id, record)));
         }
         Ok(None)
     }

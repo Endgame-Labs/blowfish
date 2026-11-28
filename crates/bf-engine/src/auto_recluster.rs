@@ -581,17 +581,17 @@ impl Jobs {
         ns: &str,
         attr: &str,
         set: SlabSet,
-        target: &Target,
+        kind: Kind,
     ) -> tokio::sync::watch::Receiver<Option<bool>> {
         let (outcome, rx) = tokio::sync::watch::channel(None);
         let mut state = self.lock();
-        state.building.remove(&(ns.to_string(), target.kind));
+        state.building.remove(&(ns.to_string(), kind));
         if let Some(old) = state.pending.insert(
-            (ns.to_string(), target.kind),
+            (ns.to_string(), kind),
             Pending {
                 attr: attr.to_string(),
                 set,
-                kind: target.kind,
+                kind,
                 built_at: Instant::now(),
                 outcome,
             },
@@ -1140,7 +1140,10 @@ impl Engine {
         // A restart can adopt the tier from here on: the record names the finished objects.
         self.record_built(ns, &job.id, target, &opts.attribute, &built.set)
             .await;
-        let rx = self.0.jobs.stage(ns, &opts.attribute, built.set, target);
+        let rx = self
+            .0
+            .jobs
+            .stage(ns, &opts.attribute, built.set, target.kind);
         let installed = self.wait_installed(ns, rx, drive).await?;
         // Installed, the manifest protects the tier's objects; dropped, they are orphans.
         if installed && let Some(prestage) = prestage {
@@ -1167,7 +1170,7 @@ impl Engine {
 
     /// Wait until an index pass installs the staged tier (`true`), or drops it or the wait runs out
     /// (`false`). `drive` runs the index passes from here; otherwise the background indexer does.
-    async fn wait_installed(
+    pub(crate) async fn wait_installed(
         &self,
         ns: &str,
         mut rx: tokio::sync::watch::Receiver<Option<bool>>,
@@ -1201,26 +1204,28 @@ impl Engine {
         })
     }
 
-    /// Install a finished tier adopted from an earlier run, as a build's own tier would be.
+    /// Hand a finished tier adopted from an earlier run to the indexer: compaction leaves its
+    /// covered segments alone from here until it is installed.
+    pub(crate) fn stage_adopted(
+        &self,
+        ns: &str,
+        attr: &str,
+        set: SlabSet,
+        kind: Kind,
+    ) -> tokio::sync::watch::Receiver<Option<bool>> {
+        self.0.jobs.stage(ns, attr, set, kind)
+    }
+
+    /// Install an adopted tier as a build's own would be, and wait for it.
     pub(crate) async fn install_adopted(
         &self,
         ns: &str,
         attr: &str,
         set: SlabSet,
-        target: &Target,
+        kind: Kind,
         drive: bool,
     ) -> Result<bool, ApiError> {
-        // Compaction leaves the covered segments alone from here until the tier is installed.
-        let key = (ns.to_string(), target.kind);
-        self.0.jobs.lock().building.insert(
-            key.clone(),
-            set.covered.iter().map(|c| c.segment.clone()).collect(),
-        );
-        let inner = self.0.clone();
-        let _clear = scopeguard(move || {
-            inner.jobs.lock().building.remove(&key);
-        });
-        let rx = self.0.jobs.stage(ns, attr, set, target);
+        let rx = self.stage_adopted(ns, attr, set, kind);
         self.wait_installed(ns, rx, drive).await
     }
 

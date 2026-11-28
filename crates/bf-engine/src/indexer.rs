@@ -271,6 +271,7 @@ async fn index_loop(
             String,
         >::new()));
         let upgrading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut adopted = std::collections::BTreeSet::<String>::new();
         loop {
             tokio::time::sleep(interval).await;
             let Some(inner) = weak.upgrade() else { break };
@@ -296,6 +297,11 @@ async fn index_loop(
             }
             let names: Vec<_> = engine.0.namespaces.lock().await.keys().cloned().collect();
             for ns in names {
+                // Once per namespace and process, before an index pass can compact the sources of
+                // a build that finished before the last shutdown.
+                if !adopted.contains(&ns) && engine.adopt_early(&ns).await {
+                    adopted.insert(ns.clone());
+                }
                 if let Err(e) = engine.index_namespace(&ns, false).await {
                     tracing::warn!(error=%e, "background indexing deferred");
                 }
