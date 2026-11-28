@@ -1752,6 +1752,31 @@ mod tests {
         );
     }
 
+    /// The indexer's futures live on a worker's finite stack (and in debug builds, recluster
+    /// tests run several levels deep): the catch-up replay is boxed so its large state machine
+    /// does not swell them. Round RM1 unboxed it and overflowed the default test stack.
+    #[tokio::test]
+    async fn the_indexer_futures_stay_small() {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let engine = Engine::with_config(store.clone(), EngineConfig::default());
+        let inner = std::mem::size_of_val(&engine.index_namespace_inner("n", false));
+        let outer = std::mem::size_of_val(&engine.index_namespace("n", false));
+        eprintln!("index_namespace_inner {inner} bytes, index_namespace {outer} bytes");
+        assert!(
+            inner <= 32 * 1024,
+            "index_namespace_inner future is {inner} bytes"
+        );
+        assert!(
+            outer <= 32 * 1024,
+            "index_namespace future is {outer} bytes"
+        );
+    }
+
     /// A backlog of unindexed WAL entries (a restart after an outage, or a lagging indexer) is
     /// indexed in prefixes of about `max_unindexed_bytes`, each its own publication, never decoded
     /// whole; and a crash between prefixes loses nothing.

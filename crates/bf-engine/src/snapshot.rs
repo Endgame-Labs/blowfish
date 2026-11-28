@@ -501,7 +501,11 @@ pub(crate) async fn catch_up_prefix(
     cap: u64,
     store: &Storage,
 ) -> Result<bool, ApiError> {
-    catch_up_hinted_inner(wal, state, Some(cap), store, None, true).await
+    // Boxed like `catch_up_hinted`: the inner future is large, and held inline it would swell
+    // every caller's future (the indexer's) and overflow a worker's stack.
+    catch_up_hinted_inner(wal, state, Some(cap), store, None, true)
+        .boxed()
+        .await
 }
 /// A manifest that republishes the checkpoint this state already holds (garbage collection and
 /// epoch claims do) changes nothing the state depends on, so it must not discard the resident
