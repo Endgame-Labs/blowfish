@@ -393,20 +393,24 @@ async fn prepare(
                 .await
                 .map_err(segment::index_error)?;
             let runtime = tokio::runtime::Handle::current();
+            let cpu = context.cpu_nanos.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let mut state = (*base).clone();
                 state.segments.push(segment);
-                runtime.block_on(crate::read_cache::scope(
-                    context,
-                    prepare_one(
-                        &store,
-                        &state,
-                        &q,
-                        &config,
-                        force_exact,
-                        narrow_columns,
-                        threshold.as_deref(),
+                runtime.block_on(crate::warm_graph::measure_cpu(
+                    cpu,
+                    crate::read_cache::scope(
+                        context,
+                        prepare_one(
+                            &store,
+                            &state,
+                            &q,
+                            &config,
+                            force_exact,
+                            narrow_columns,
+                            threshold.as_deref(),
+                        ),
                     ),
                 ))
             })

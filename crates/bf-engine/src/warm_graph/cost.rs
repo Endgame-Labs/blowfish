@@ -174,6 +174,13 @@ pub(super) fn apply(
     }) {
         return false;
     }
+    tracing::info!(
+        graph_cpu,
+        ivf_cpu,
+        queries,
+        graphs = entries.len(),
+        "G31 cost block"
+    );
     for entry in entries {
         let mut c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
         let seconds = graph_cpu / queries as f64;
