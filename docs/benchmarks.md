@@ -20265,3 +20265,30 @@ checksums verified).
 Known limits: edge checksums do not see a byte changed in the middle of a slab over 1 MiB; the tier adopted after a
 restart has no local prestage copy, so its first queries read slabs through the normal cache; and the restart
 memory peak on the full fixture (20.8 GB) is separate from this round and worth its own look.
+
+### Review fixes (Round RA1b)
+
+An independent review found four problems, now fixed in the one path:
+
+1. **GC could reclaim an adopted tier before it installed.** A live build refreshes its build record until its
+   outcome, but an adopted tier was protected only by its `built-<id>.json`, which stops protecting one hour after it
+   was written. An adopted tier now has a hold: a build record naming every object, rewritten every 10 minutes until
+   the install has an outcome, as a live build's is. Its wait is capped at the hour minus the record's age, and a tier
+   that times out or whose waiter is cancelled is withdrawn, so a later pass cannot install it unprotected. Two tasks
+   that adopt the same record no longer delete each other's record or hold.
+2. **A manual recluster adopted a build with other settings.** The record keeps the build's `cells`, `cluster_rows`,
+   and `max_slab_rows`; a foreground recluster adopts only an exact match (the automatic path takes any, as it chooses
+   its settings only after the check), and the report carries the build's real leaf population and cluster count.
+3. **Storage errors aborted the build, or deleted a good record.** A record, pin, or WAL object that vanishes while
+   being checked now means "do not adopt"; a transient error means "skip adoption this time" and deletes nothing.
+4. **An unreadable record and GC.** GC already skips every record older than the hour; a fresh record it cannot read
+   still fails closed, and a test now pins both.
+
+Measurement found a fifth: checking objects over 1 MiB used `head`, whose size counts the 24-byte storage header that a
+slab's recorded size excludes, so every real tier was rejected as missing and no record was written (the fault tests
+use small slabs). Large objects are now checked by their edge ranges alone, with a unit test over 2 MiB.
+
+Re-run of the 600K NQ measurement on the review-fix binary (the VM was loaded, load average about 17 against 5 in
+the first run, so absolute times are higher): unchanged restart **3.7 s** with 0 slab objects written; one row
+written before the restart 31.3 s (rebuilt); record absent 33.2 s. Adoption still installs about 9 times faster, with
+nothing re-uploaded, and the changed case behaves as before.
