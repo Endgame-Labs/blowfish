@@ -174,12 +174,12 @@ pub(super) fn apply(
     }) {
         return false;
     }
-    tracing::info!(
+    tracing::debug!(
         graph_cpu,
         ivf_cpu,
         queries,
         graphs = entries.len(),
-        "G31 cost block"
+        "warm graph cost block"
     );
     for entry in entries {
         let mut c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());

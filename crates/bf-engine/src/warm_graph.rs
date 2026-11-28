@@ -548,7 +548,7 @@ impl Scope {
                         need = 2. * c_build,
                         keys = n_keys,
                         tier = %key.tier,
-                        "G31 warm graph retired"
+                        "warm graph retired"
                     );
                     retired.push(h.ready.take());
                     h.first = Instant::now();
@@ -654,21 +654,28 @@ impl Cache {
             return false;
         };
         let k = q.total().unwrap_or(10).saturating_add(q.offset);
-        let Some([set]) = state.ann_tiers.get(attribute).map(Vec::as_slice) else {
+        let Some(sets) = state
+            .ann_tiers
+            .get(attribute)
+            .filter(|sets| !sets.is_empty())
+        else {
             return false;
         };
         if overcommitted() {
             return false;
         }
-        self.ready(ns, state, attribute, set).is_some_and(|e| {
-            k > 0
-                && k <= MAX_K
-                && e.graph.len() >= k
-                && vector.len() == e.graph.dims()
-                && e.calibration
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .usable
+        // A base and its deltas answer together only when every tier's graph is ready.
+        sets.iter().all(|set| {
+            self.ready(ns, state, attribute, set).is_some_and(|e| {
+                k > 0
+                    && k <= MAX_K
+                    && e.graph.len() >= k
+                    && vector.len() == e.graph.dims()
+                    && e.calibration
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .usable
+            })
         })
     }
     pub(crate) fn observe(
