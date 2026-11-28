@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Text segments are 20 percent smaller, and a cold BM25 query reads 24 percent fewer dictionary bytes (text segment format 8):** New text segments drop the checksums the dictionary bundle's CRC already covers (a size word and CRC per term record, a CRC per short-term posting block), the FST padding, and the fields a reader can derive (each short term's posting offset, a position offset as a varint from the bundle's base). Every byte a query reads is still checksummed: short-term postings are served only from a bundle that passed its CRC, and long-term and position blocks keep their own. On the same 1M MS MARCO passages the text segments are 20.3 to 20.5 percent smaller, with identical ordered IDs and score bits on 400 queries (phrase filters included), and warm and cold times within 2 percent of v0.1.86. Format-7 segments stay readable. **Downgrade:** v0.1.86 and older refuse a format-8 segment with `unknown text segment format` (they never misread it), and there is no path back: going to an older release means rebuilding the text indexes.
+
 ## [0.1.86] - 2026-11-28
 
 ### Changed
