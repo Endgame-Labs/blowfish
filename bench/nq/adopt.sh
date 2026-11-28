@@ -15,7 +15,7 @@ URL=http://127.0.0.1:$PORT
 mkdir -p "$W"
 start() { # LOG [ENV=...]
   local log=$1; shift
-  env "$@" taskset -c 0-5 "$BIN" serve --listen "127.0.0.1:$PORT" --storage-url "file://$W/store" >"$log" 2>&1 &
+  env "$@" systemd-run --user --scope --quiet -p MemoryMax="${NQ_MEM:-8G}" -p MemorySwapMax=0 taskset -c 0-5 "$BIN" serve --listen "127.0.0.1:$PORT" --storage-url "file://$W/store" >"$log" 2>&1 &
   echo $! >"$W/server.pid"
 }
 stop_term() { kill "$(cat "$W/server.pid")"; while kill -0 "$(cat "$W/server.pid")" 2>/dev/null; do sleep 0.5; done; }
@@ -25,9 +25,9 @@ case $MODE in
 prepare)
   rm -rf "$W/store" "$W/snap"; mkdir -p "$W/store"
   start "$W/prepare.log"; wait_ready
-  (cd "$HERE" && uv run python -I load.py "$DATA" --base-url "$URL" --namespace nq --vectors-only)
+  (cd "$HERE" && uv run python -I load.py "$DATA" --base-url "$URL" --namespace nq --vectors-only --rows "${ROWS:-0}")
   t0=$(date +%s)
-  until ls "$W"/store/ns/nq/indexer/built-*.json >/dev/null 2>&1; do sleep 0.5; [ $(( $(date +%s) - t0 )) -lt 3000 ] || { echo "no finished build"; exit 1; }; done
+  until compgen -G "$W/store/ns/nq/indexer/built-*.json" >/dev/null; do sleep 0.005; [ $(( $(date +%s) - t0 )) -lt 3000 ] || { echo "no finished build"; exit 1; }; done
   echo "finished build recorded $(( $(date +%s) - t0 )) s after the load"
   kill -9 "$(cat "$W/server.pid")"; sleep 1
   ls "$W"/store/ns/nq/indexer/ | head -20; ls "$W"/store/ns/nq/slabs | wc -l
@@ -37,7 +37,7 @@ unchanged|changed|rebuild)
   ls "$W"/store/ns/nq/slabs >"$W/slabs.before"
   if [ "$MODE" = rebuild ]; then rm -f "$W"/store/ns/nq/indexer/built-*.json; fi
   if [ "$MODE" = changed ]; then
-    start "$W/write.log" BLOWFISH_INDEXING=false; wait_ready
+    start "$W/write.log" BLOWFISH_INDEXING=false BLOWFISH_MAX_UNINDEXED_BYTES=34359738368; wait_ready
     (cd "$HERE" && uv run python -I adopt_client.py write "$DATA" "$URL"); kill -9 "$(cat "$W/server.pid")"; sleep 1
   fi
   touch "$W/marker"; sleep 1

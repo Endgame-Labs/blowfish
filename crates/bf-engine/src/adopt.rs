@@ -331,6 +331,7 @@ impl Engine {
                     let installed = engine.wait_installed(&ns, rx, false).await;
                     forget(&engine.0.store, &ns, &id).await;
                     if installed.unwrap_or(false) {
+                        tracing::info!(namespace = ns.as_str(), "recluster: tier installed (adopted)");
                         metrics::counter!("blowfish_recluster_adoptions_total", "outcome" => "adopted")
                             .increment(1);
                     }
