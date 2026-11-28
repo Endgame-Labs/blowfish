@@ -1826,6 +1826,18 @@ mod tests {
             assert!(handle.backlog.load(std::sync::atomic::Ordering::Acquire));
             assert!(handle.state.lock().await.tail_bytes <= cap);
         }
+        // A strong read between prefixes sees every acknowledged row exactly once.
+        let between = restarted
+            .query(
+                "n",
+                serde_json::from_value(json!({"rank_by": ["id", "asc"], "limit": 1000})).unwrap(),
+            )
+            .await
+            .unwrap()
+            .result
+            .rows
+            .unwrap();
+        assert_eq!(between.len(), 600);
         drop(restarted);
         let survivor = Engine::with_config(store.clone(), config(cap));
         tokio::time::sleep(Duration::from_millis(20)).await;
