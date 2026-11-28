@@ -20182,8 +20182,32 @@ Cache charge per million rows (read from the server's stage trace, per segment o
 - **Negative weights** never reach the engine (the API rejects them; `monotone_attribute` requires a non-negative one), so there is nothing to check. Negative *values* are covered: a signed integer under `Max` with a negative floor
   and a weight, which also puts windows whose maximum is below zero (all-negative windows with a missing row count 0) through the bound.
 - **Ties** are covered: the tie-heavy corpus, a weight of zero (every total ties), and a constant in the boost (rows that match no text and hold no value all tie at the constant, and the lowest IDs must win).
-- **The `k`th total shared across segments** is not done: each segment is answered on its own, so sharing a floor means ordering or coordinating them, which I did not judge cheap. The measured cost of not
-  sharing it is small at 6 to 7 segments (the shapes above already run at 20 to 30 ms).
+- **The `k`th total shared across segments** is done, and reported separately below.
+
+### Shared `k`th total across segments (the coordinator's 20:08 note, Neon 19:25 idea 2; gain reported on its own)
+
+Every segment of a `Sum(BM25, boost)` query now offers the totals it scored to one `Floors` heap (the structure plain BM25 and `Max` already share) holding the `k` best totals among all segments' scored rows
+(`k` = `top_k` + `offset`; a row counts once because the allowed set already drops shadowed and deleted rows). Each segment's walk stops at the first window whose bound is strictly below the larger of its own `k`th total and the
+shared one (strict, so a tied row with a lower ID is never skipped). Segments that fall back to the ordinal scorer and the WAL tail offer nothing, which only makes the floor lower. Ordering segments by their best
+bound was not done: the segments already run together, and the first batch of 16 windows is enough to raise the floor.
+
+Paired, v0.1.86 plus this round's sparse path (before) against the same plus sharing (after), a fresh 1M load of the same fixture (nine segments), alternating before, after, after, before, 100 queries per shape and
+slice, this VM at a load of 10 to 17 (means of two runs; CPU is server CPU per query at 1 client):
+
+| Shape | before 1 client p50 / p90, CPU | after p50 / p90, CPU | gain (p50) | 16 clients p50 before, after | q/s at 16 before, after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Sum(BM25, 0.2*pr)` | 35.2 / 72.2, 93 ms | 17.0 / 40.5, 52 ms | 2.07x | 312, 164 | 49, 80 |
+| `Sum(BM25, 5*pr)` | 34.8 / 55.9, 104 | 28.4 / 49.2, 76 | 1.23x | 362, 220 | 42, 63 |
+| `Sum(BM25, 0.02*Max(pop,0))` | 34.9 / 60.4, 105 | 26.2 / 51.4, 69 | 1.33x | 383, 221 | 40, 64 |
+| `Sum(BM25, 0.1*Max(pop,0))` | 37.6 / 57.9, 105 | 30.2 / 52.6, 82 | 1.25x | 367, 225 | 42, 62 |
+| `Sum(BM25, 200*Saturate(pop, 300))` | 81.7 / 119.4, 306 | 77.2 / 110.5, 262 | 1.06x | 1,008, 686 | 15, 22 |
+| `Sum(BM25, 5*m1)` (one value missing per segment) | 34.2 / 57.3, 105 | 32.7 / 60.8, 84 | 1.05x | 348, 255 | 43, 55 |
+| `Sum(BM25, 5*m50)` | 31.4 / 49.3, 92 | 29.5 / 45.9, 73 | 1.06x | 333, 219 | 46, 67 |
+| `Sum(BM25, 0.2*m90)` | 34.8 / 57.0, 104 | 31.4 / 65.3, 84 | 1.11x | 410, 259 | 38, 55 |
+
+Windows opened: 59.2 percent of the candidate windows before, 39.5 percent after (11.11M against 7.41M over 3,200 queries' segments). The 1-client p50 gain is 1.05 to 2.07 times and the CPU per query falls 12 to 44 percent, which is
+where the 16-client throughput gain (1.2 to 1.6 times) comes from. The two runs of one arm differ by up to 20 percent at this load, so the small 1-client p50 gains (1.05 to 1.1 times) are inside the noise; the CPU and window counts
+are not. **All 6,400 ordered ID lists and `$dist` values matched across the four runs.** The tests (`rank_boosted`, `rank_boosted_sparse`, `rank_boosted_windows`: two segments, a tail with overwrites and deletes, a reindex) pass unchanged.
 
 ### Tests
 
@@ -20194,7 +20218,7 @@ The old test that expected a missing value to keep the ordinal scorer is gone.
 
 ### Not done
 
-Cold on S3, EC2, a 100M-row segment (the cap now applies to what the segment holds, so a sparse 100M-row column of 10 percent coverage would fit where a dense one would not), and sharing the `k`th total across segments.
+Cold on S3, EC2, a 100M-row segment (the cap now applies to what the segment holds, so a sparse 100M-row column of 10 percent coverage would fit where a dense one would not), and ordering segments by their best bound.
 
 ## Round BW32: attribute-boosted BM25 opens only the windows that can reach the kth total (7.4 to 19 times at 1 client warm, 3.3 to 4.3 times cold, identical answers)
 
