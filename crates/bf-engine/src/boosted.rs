@@ -56,7 +56,7 @@ impl TextShare {
         let shared = queries
             .iter()
             .filter(|q| q.limit.as_ref().and_then(Limit::per).is_none())
-            .filter_map(|q| share_key(q))
+            .filter_map(share_key)
             .any(|key| !seen.insert(key));
         shared.then(Arc::default)
     }
