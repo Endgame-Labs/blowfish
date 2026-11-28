@@ -7,6 +7,7 @@ mod boosted;
 mod branch;
 mod drain;
 mod filter;
+mod g30_switch;
 mod highlight;
 mod ids_path;
 mod indexed;

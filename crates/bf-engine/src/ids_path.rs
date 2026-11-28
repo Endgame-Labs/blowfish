@@ -33,6 +33,9 @@ impl IdsAnswer {
     }
 }
 
+/// The most tiers (a base and its deltas) the typed path merges.
+const MAX_TIERS: usize = 4;
+
 /// The parts of a plain ID-only request the typed path reads: `(attribute, vector, k)`.
 fn plain_shape(request: &QueryRequest) -> Option<(&str, &[f32], usize)> {
     let Some(RankBy::Vector {
@@ -168,7 +171,17 @@ impl Engine {
         {
             return Ok(None);
         }
-        let Some([set]) = state.ann_tiers.get(attribute).map(Vec::as_slice) else {
+        // One tier, or a base and its delta tiers: each answers from its own ready graph, and the
+        // union of their top `k` is the answer.
+        let Some(sets) = state
+            .ann_tiers
+            .get(attribute)
+            .map(Vec::as_slice)
+            .filter(|sets| {
+                (1..=MAX_TIERS).contains(&sets.len())
+                    && (sets.len() == 1 || !crate::g30_switch::has("ids-old"))
+            })
+        else {
             return Ok(None);
         };
         // The WAL-next check runs while the search does, as in the general path: the search is
@@ -193,34 +206,68 @@ impl Engine {
             async move {
                 let started = warm_graph::thread_cpu();
                 let result = async {
-                    let at = lineage::place_memoized(&self.0.store, state, set)
-                        .await
-                        .ok()??;
-                    if !at.covers_all(state.segments.len()) {
-                        return None;
-                    }
-                    let mask = crate::ann::tier_mask(&self.0.store, state, set, &at)
-                        .await
-                        .ok()?;
-                    // The walk hides the rows the unindexed tail shadows (overwritten or deleted
-                    // IDs) while still navigating through them, as the general path's does.
-                    let navigate =
-                        crate::ann::graph_mask(&self.0.store, state, set, &at, mask.as_ref())
+                    let mut covered = (sets.len() > 1).then(|| vec![false; state.segments.len()]);
+                    let mut found: Vec<(IdRef, f32)> = Vec::new();
+                    for set in sets {
+                        let at = lineage::place_memoized(&self.0.store, state, set)
+                            .await
+                            .ok()??;
+                        match covered.as_mut() {
+                            Some(covered) => {
+                                for i in at.positions() {
+                                    covered[i] = true;
+                                }
+                            }
+                            None if !at.covers_all(state.segments.len()) => return None,
+                            None => {}
+                        }
+                        let mask = crate::ann::tier_mask(&self.0.store, state, set, &at)
                             .await
                             .ok()?;
-                    warm_graph::search_ids(
-                        &self.0.hot_graph,
-                        ns,
-                        state,
-                        attribute,
-                        set,
-                        &at,
-                        vector,
-                        mask.as_ref(),
-                        navigate.as_ref(),
-                        k,
-                    )
-                    .await
+                        // The walk hides the rows the unindexed tail shadows (overwritten or
+                        // deleted IDs) while still navigating through them, as the general
+                        // path's does.
+                        let navigate =
+                            crate::ann::graph_mask(&self.0.store, state, set, &at, mask.as_ref())
+                                .await
+                                .ok()?;
+                        let hits = warm_graph::search_ids(
+                            &self.0.hot_graph,
+                            ns,
+                            state,
+                            attribute,
+                            set,
+                            &at,
+                            vector,
+                            mask.as_ref(),
+                            navigate.as_ref(),
+                            k,
+                        )
+                        .await?;
+                        if found.is_empty() {
+                            found = hits;
+                        } else {
+                            found.extend(hits);
+                        }
+                    }
+                    if covered.is_some_and(|covered| covered.iter().any(|c| !c)) {
+                        return None;
+                    }
+                    if sets.len() > 1 {
+                        // The general path keys candidates by ID, so an ID in two tiers declines.
+                        found.sort_unstable_by(|a, b| {
+                            f64::from(a.1)
+                                .total_cmp(&f64::from(b.1))
+                                .then(a.0.cmp(&b.0))
+                        });
+                        let mut ids: Vec<&IdRef> = found.iter().map(|(id, _)| id).collect();
+                        ids.sort_unstable();
+                        if ids.windows(2).any(|w| w[0] == w[1]) {
+                            return None;
+                        }
+                        found.truncate(k);
+                    }
+                    Some(found)
                 }
                 .await;
                 let seconds = (warm_graph::thread_cpu() - started).max(0.);
