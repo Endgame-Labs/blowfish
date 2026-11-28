@@ -994,8 +994,7 @@ async fn catch_up_hinted_inner(
         match tail {
             Ok((entries, mut truncated)) => {
                 crate::ann::stage(Instant::now(), "snapshot tail and warm done");
-                let mut taken = 0usize;
-                for (seq, entry) in entries {
+                for (taken, (seq, entry)) in entries.into_iter().enumerate() {
                     let size = serde_json::to_vec(&entry).expect("WAL serializes").len() as u64;
                     let first = prefix && state.tail_bytes == 0 && taken == 0;
                     if !first && cap.is_some_and(|cap| state.tail_bytes.saturating_add(size) > cap)
@@ -1004,7 +1003,6 @@ async fn catch_up_hinted_inner(
                         break;
                     }
                     crate::branch::replay(store, wal, seq, &entry, state).await?;
-                    taken += 1;
                 }
                 state.refreshed = Instant::now();
                 return Ok(truncated);
