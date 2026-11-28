@@ -240,8 +240,6 @@ async fn same_graph_navigation_cpu() {
         ids: std::sync::OnceLock::new(),
         ids_started: std::sync::atomic::AtomicBool::new(false),
         ids_extra: std::sync::OnceLock::new(),
-        leaves: std::sync::OnceLock::new(),
-        allowed_nodes: Mutex::new(Vec::new()),
     });
     let key = Key::new("nq", &state, "vector", set);
     let mut heat = Heat::new(Instant::now());

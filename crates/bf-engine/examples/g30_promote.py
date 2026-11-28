@@ -98,16 +98,18 @@ try:
         s = status()
         g = s["graphs"][0] if s["graphs"] else None
         cal = g and g["calibration"]
+        rest = [{k: x[k] for k in ("heat_seconds", "building")} | {"usable": x["calibration"] and x["calibration"]["usable"]} for x in s["graphs"]]
         row = {"t": round(t), "samples_total": sample_count(), "heat": g and round(g["heat_seconds"]),
                "building": g and g["building"], "query_rate": g and round(g["query_rate"]),
                "cal": cal and {k: cal[k] for k in ("ef", "trial_ef", "usable", "samples",
-                                                  "paired_quality", "build_wall_seconds")}}
+                                                  "paired_quality", "build_wall_seconds")}, "all": rest}
         out.write(json.dumps(row) + "\n")
         out.flush()
         print(json.dumps(row), flush=True)
         if cal and built is None:
             built = t
-        if cal and cal["usable"]:
+        want = int(os.environ.get("G30_GRAPHS", "1"))
+        if len(s["graphs"]) >= want and all(x["calibration"] and x["calibration"]["usable"] for x in s["graphs"]):
             promoted = t
             break
         time.sleep(30)

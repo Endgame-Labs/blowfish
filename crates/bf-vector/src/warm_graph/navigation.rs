@@ -104,14 +104,12 @@ impl<'a> Screen<'a> {
 pub struct Scratch {
     visited: Visited,
     beam: Vec<BeamHit>,
-    frontier: std::collections::BinaryHeap<std::cmp::Reverse<Hit>>,
 }
 impl Scratch {
     pub fn new(n: usize) -> Self {
         Self {
             visited: Visited::new(n),
             beam: Vec::new(),
-            frontier: std::collections::BinaryHeap::new(),
         }
     }
     /// Mean Hamming distance (rounded up) of the beam's [`TAIL`] worst members.
@@ -122,127 +120,6 @@ impl Scratch {
             .map(|b| u32::from(b.h))
             .sum();
         sum.div_ceil(n as u32) as u16
-    }
-    /// Best-first walk from `seeds` over every node, keeping as results only the nodes `allowed`
-    /// accepts (the `ef` nearest of them). Nodes that are not allowed are stepping stones: they are
-    /// scored and expanded when they are nearer than the farthest result, but never returned. Stops
-    /// when the nearest unexpanded node is farther than the farthest of `ef` results, or after `cap`
-    /// scores. Returns the results nearest first and the number of scores.
-    #[allow(clippy::too_many_arguments)]
-    pub fn filtered_walk(
-        &mut self,
-        links: &[[u32; 34]],
-        degrees: &[u8],
-        seeds: &[u32],
-        ef: usize,
-        cap: usize,
-        mut score: impl FnMut(u32) -> f32,
-        mut prefetch: impl FnMut(u32),
-        allowed: impl Fn(u32) -> bool,
-        screen: Option<Screen>,
-    ) -> (Vec<Hit>, usize) {
-        use std::cmp::Reverse;
-        self.visited.begin();
-        self.beam.clear();
-        self.frontier.clear();
-        let mut evaluations = 0;
-        for &id in seeds {
-            if !self.visited.insert(id) {
-                continue;
-            }
-            let hit = Hit {
-                id,
-                distance: score(id),
-            };
-            evaluations += 1;
-            self.frontier.push(Reverse(hit));
-            if allowed(id) {
-                let h = screen.map_or(0, |sc| sc.bits.hamming(sc.query, id));
-                let pos = self.beam.partition_point(|b| b.hit < hit);
-                self.beam.insert(
-                    pos,
-                    BeamHit {
-                        hit,
-                        h,
-                        expanded: true,
-                    },
-                );
-                if self.beam.len() > ef {
-                    self.beam.pop();
-                }
-            }
-        }
-        let mut pending = [0u32; MAX_LINKS];
-        while let Some(Reverse(current)) = self.frontier.pop() {
-            if self.beam.len() >= ef && current > self.beam.last().unwrap().hit {
-                break;
-            }
-            if evaluations >= cap {
-                break;
-            }
-            let degree = degrees[current.id as usize] as usize;
-            let mut count = 0;
-            for &id in &links[current.id as usize][..degree] {
-                if self.visited.insert(id) {
-                    pending[count] = id;
-                    count += 1;
-                }
-            }
-            let pending = &pending[..count];
-            let mut hamming = [0u16; MAX_LINKS];
-            if let Some(screen) = &screen {
-                for &id in pending {
-                    screen.bits.prefetch(id);
-                }
-                for (h, &id) in hamming.iter_mut().zip(pending) {
-                    *h = screen.bits.hamming(screen.query, id);
-                }
-            }
-            let mut tail = self.tail_hamming();
-            let (mut ahead, mut issued) = (0, 0);
-            let rejected = |full: bool, tail: u16, h: u16| {
-                full && screen.is_some_and(|screen| screen.skips(tail, h))
-            };
-            for position in 0..pending.len() {
-                while issued < position + 3 && ahead < pending.len() {
-                    if !rejected(self.beam.len() >= ef, tail, hamming[ahead]) {
-                        prefetch(pending[ahead]);
-                        issued += 1;
-                    }
-                    ahead += 1;
-                }
-                let (id, h) = (pending[position], hamming[position]);
-                if rejected(self.beam.len() >= ef, tail, h) {
-                    continue;
-                }
-                let hit = Hit {
-                    id,
-                    distance: score(id),
-                };
-                evaluations += 1;
-                if self.beam.len() < ef || hit < self.beam.last().unwrap().hit {
-                    self.frontier.push(Reverse(hit));
-                    if allowed(id) {
-                        let pos = self.beam.partition_point(|b| b.hit < hit);
-                        self.beam.insert(
-                            pos,
-                            BeamHit {
-                                hit,
-                                h,
-                                expanded: true,
-                            },
-                        );
-                        if self.beam.len() > ef {
-                            self.beam.pop();
-                        }
-                        if screen.is_some() {
-                            tail = self.tail_hamming();
-                        }
-                    }
-                }
-            }
-        }
-        (self.beam.iter().map(|b| b.hit).collect(), evaluations)
     }
     #[cfg(test)]
     pub fn search(

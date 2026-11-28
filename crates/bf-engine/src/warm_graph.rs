@@ -342,15 +342,6 @@ struct Entry {
     ids_started: std::sync::atomic::AtomicBool,
     /// The bytes of a string ID table beyond the 16 a row the graph's reservation already holds.
     ids_extra: std::sync::OnceLock<Reservation>,
-    /// TEMPORARY (Round G30): IVF leaf signatures for the seeded filtered walk, built on first use.
-    leaves: std::sync::OnceLock<Option<bf_vector::warm_graph::LeafIndex>>,
-    /// TEMPORARY (Round G30): the allowed nodes of the last few filters.
-    allowed_nodes: Mutex<
-        Vec<(
-            std::sync::Weak<RoaringBitmap>,
-            Arc<bf_vector::warm_graph::AllowedNodes>,
-        )>,
-    >,
 }
 struct Heat {
     first: Instant,
@@ -637,28 +628,21 @@ impl Cache {
             return false;
         };
         let k = q.total().unwrap_or(10).saturating_add(q.offset);
-        let Some(sets) = state
-            .ann_tiers
-            .get(attribute)
-            .filter(|sets| !sets.is_empty())
-        else {
+        let Some([set]) = state.ann_tiers.get(attribute).map(Vec::as_slice) else {
             return false;
         };
         if overcommitted() {
             return false;
         }
-        // A base and its deltas answer together only when every tier's graph is ready.
-        sets.iter().all(|set| {
-            self.ready(ns, state, attribute, set).is_some_and(|e| {
-                k > 0
-                    && k <= MAX_K
-                    && e.graph.len() >= k
-                    && vector.len() == e.graph.dims()
-                    && e.calibration
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .usable
-            })
+        self.ready(ns, state, attribute, set).is_some_and(|e| {
+            k > 0
+                && k <= MAX_K
+                && e.graph.len() >= k
+                && vector.len() == e.graph.dims()
+                && e.calibration
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .usable
         })
     }
     pub(crate) fn observe(
@@ -1124,8 +1108,6 @@ impl Engine {
             ids: std::sync::OnceLock::new(),
             ids_started: std::sync::atomic::AtomicBool::new(false),
             ids_extra: std::sync::OnceLock::new(),
-            leaves: std::sync::OnceLock::new(),
-            allowed_nodes: Mutex::new(Vec::new()),
             pending_cost: Mutex::default(),
         }))
     }
@@ -1536,80 +1518,11 @@ pub(crate) async fn search(
         }
     }
 }
-/// TEMPORARY (Round G30): the seeded filtered walk's `(row, norm)` hits for an allowed set, or `None`
-/// when the switch's parameters, the leaf index, or the allowed table are not there.
-fn seeded_hits(
-    entry: &Entry,
-    vector: &[f32],
-    allowed: &Arc<RoaringBitmap>,
-    k: usize,
-    scratch: &mut bf_vector::warm_graph::HotScratch,
-) -> Option<(Vec<(u32, bf_vector::CosineNorm)>, usize)> {
-    let number = |name: &str, default: usize| crate::g30_switch::value(name).unwrap_or(default);
-    let leaves = entry
-        .leaves
-        .get_or_init(|| {
-            let started = Instant::now();
-            let mut starts = Vec::with_capacity(entry.sources.len() + 1);
-            let mut total = 0usize;
-            for source in &entry.sources {
-                starts.push(total);
-                total += source.cluster_count();
-            }
-            let rows = entry.graph.rows();
-            let mut leaf_of_node = Vec::with_capacity(rows.len());
-            for &row in rows {
-                let [slab, cluster, _] = entry.locations.get(row)?;
-                leaf_of_node.push((starts[slab as usize] + cluster as usize) as u32);
-            }
-            let index = pool().install(|| entry.graph.leaf_index(&leaf_of_node, total));
-            tracing::info!(
-                leaves = total,
-                seconds = started.elapsed().as_secs_f64(),
-                "g30 leaf index built"
-            );
-            Some(index)
-        })
-        .as_ref()?;
-    let nodes = {
-        let mut cache = entry
-            .allowed_nodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.retain(|(weak, _)| weak.strong_count() > 0);
-        match cache
-            .iter()
-            .find(|(weak, _)| weak.upgrade().is_some_and(|m| Arc::ptr_eq(&m, allowed)))
-        {
-            Some((_, nodes)) => nodes.clone(),
-            None => {
-                let nodes = Arc::new(entry.graph.allowed_nodes(allowed)?);
-                if cache.len() >= 8 {
-                    cache.remove(0);
-                }
-                cache.push((Arc::downgrade(allowed), nodes.clone()));
-                nodes
-            }
-        }
-    };
-    let ef = number("ef", 200);
-    let params = bf_vector::warm_graph::SeedParams {
-        leaves: number("leaves", 32),
-        per_leaf: number("per", 1),
-        cap: number("cap", 6000),
-        entry: number("entry", 0) != 0,
-    };
-    entry
-        .graph
-        .seeded_walk(vector, ef, RERANK.max(k), leaves, &nodes, params, scratch)
-        .ok()
-        .filter(|(hits, _)| hits.len() >= k.min(nodes.len()))
-}
 /// The graph's exactly reranked top `k` as `(row, distance)`, nearest first, or `None` when the
 /// graph cannot supply `k` rows. Shared by the document path and the typed ID-only path.
 async fn ranked_rows(
     vector: &[f32],
-    mask: Option<&Arc<RoaringBitmap>>,
+    mask: Option<&RoaringBitmap>,
     k: usize,
     entry: &Entry,
     ef: usize,
@@ -1630,15 +1543,8 @@ async fn ranked_rows(
         scratch: Some(scratch),
     };
     let (ef, shortlist) = plan(k, ef);
-    let seeded = match mask {
-        Some(allowed) if crate::g30_switch::has("seed") => {
-            seeded_hits(entry, vector, allowed, k, loan.scratch.as_mut().unwrap())
-        }
-        _ => None,
-    };
-    let (hits, evaluations) = match (seeded, scan, mask) {
-        (Some(found), _, _) => found,
-        (None, true, Some(allowed)) => entry
+    let (hits, evaluations) = match (scan, mask) {
+        (true, Some(allowed)) => entry
             .graph
             .scan(
                 vector,
@@ -1648,16 +1554,10 @@ async fn ranked_rows(
                 crate::fan_out(),
             )
             .map_err(segment::index_error)?,
-        (None, true, None) => return Ok(None),
-        (None, false, _) => entry
+        (true, None) => return Ok(None),
+        (false, _) => entry
             .graph
-            .candidates_with_norms(
-                vector,
-                ef,
-                shortlist,
-                mask.map(|m| &**m),
-                loan.scratch.as_mut().unwrap(),
-            )
+            .candidates_with_norms(vector, ef, shortlist, mask, loan.scratch.as_mut().unwrap())
             .map_err(segment::index_error)?,
     };
     drop(loan);
@@ -1726,7 +1626,7 @@ async fn search_entry(
     ef: usize,
     scan: bool,
 ) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
-    let Some(exact) = ranked_rows(vector, mask.as_ref(), k, entry, ef, scan).await? else {
+    let Some(exact) = ranked_rows(vector, mask.as_deref(), k, entry, ef, scan).await? else {
         return Ok(None);
     };
     let need = match (scan, mask.as_deref()) {
@@ -1871,7 +1771,7 @@ pub(crate) async fn search_ids(
     }
     let table = entry.ids.get()?;
     let _permit = entry.slots.try_acquire().ok()?;
-    let exact = ranked_rows(vector, navigate, k, &entry, ef, false)
+    let exact = ranked_rows(vector, navigate.map(|m| &**m), k, &entry, ef, false)
         .await
         .ok()??;
     let mut hits = typed_ids(table, &exact, navigate.map(|m| &**m), set, at)??;
