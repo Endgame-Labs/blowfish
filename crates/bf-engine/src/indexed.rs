@@ -70,6 +70,27 @@ async fn execute_inner(
     config: &EngineConfig,
     force_exact: bool,
 ) -> Result<QueryResponse, ApiError> {
+    // Boosted subqueries over one clause (a sweep of weights) score each text window once.
+    if let Some(queries) = &request.queries
+        && let Some(share) = crate::boosted::TextShare::of_queries(queries)
+        && let Some(mut context) = crate::read_cache::context()
+    {
+        context.boost_share = Some(share);
+        return crate::read_cache::scope_hints(
+            context,
+            execute_body(store, state, request, config, force_exact),
+        )
+        .await;
+    }
+    execute_body(store, state, request, config, force_exact).await
+}
+async fn execute_body(
+    store: &Storage,
+    state: &NamespaceState,
+    request: &QueryRequest,
+    config: &EngineConfig,
+    force_exact: bool,
+) -> Result<QueryResponse, ApiError> {
     // Validate the complete request before touching index files, preserving M1 errors.
     query::validate(state, request)?;
     if crate::streaming::supports(request) {
@@ -1097,8 +1118,23 @@ async fn prepare_segment(
         );
         let fallback = bf_text::CorpusStats::default();
         let stats = state.corpus.get(attribute).unwrap_or(&fallback);
+        let share = crate::read_cache::context()
+            .and_then(|c| c.boost_share)
+            .zip(seg.files.get("docs"))
+            .and_then(|(share, docs)| share.segment(&docs.key, q));
         if let Some(found) = crate::boosted::select(
-            store, state, seg, reader, &boost, &query, stats, &cfg, &allowed, k, threshold,
+            store,
+            state,
+            seg,
+            reader,
+            &boost,
+            &query,
+            stats,
+            &cfg,
+            &allowed,
+            k,
+            threshold,
+            share.as_deref(),
         )
         .await?
         {

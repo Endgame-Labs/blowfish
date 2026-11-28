@@ -25,12 +25,103 @@ use bf_storage::Storage;
 use bf_types::*;
 use roaring::RoaringBitmap;
 use std::{
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashMap},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+/// Text work shared by the boosted subqueries of one multi-query that read the same clause under
+/// the same filters (a sweep of weights, say): the window bounds and the scored windows are
+/// computed once per segment, and each subquery keeps its own top `k` and its own stopping bound.
+/// A row's BM25 score does not depend on which windows were scored with it, so a subquery that
+/// reuses a window reads the same bits it would have computed.
+#[derive(Default)]
+pub(crate) struct TextShare {
+    segments: Mutex<HashMap<String, Arc<SegmentShare>>>,
+}
+/// One segment's shared text work.
+#[derive(Default)]
+pub(crate) struct SegmentShare {
+    bounds: tokio::sync::OnceCell<Arc<Vec<f64>>>,
+    /// The scored rows of each window opened so far (empty when none of its allowed rows matches).
+    windows: tokio::sync::Mutex<HashMap<usize, Vec<bf_text::SearchHit>>>,
+}
+impl TextShare {
+    /// A share for the subqueries of a multi-query when at least two of them are boosted over the
+    /// same clause and filters, else `None` (a lone query keeps no copy of its scored windows).
+    pub(crate) fn of_queries(queries: &[QueryRequest]) -> Option<Arc<Self>> {
+        let mut seen = std::collections::HashSet::new();
+        let shared = queries
+            .iter()
+            .filter(|q| q.limit.as_ref().and_then(Limit::per).is_none())
+            .filter_map(|q| share_key(q))
+            .any(|key| !seen.insert(key));
+        shared.then(Arc::default)
+    }
+    /// The segment's share for a subquery's clause and filters.
+    pub(crate) fn segment(&self, docs_key: &str, q: &QueryRequest) -> Option<Arc<SegmentShare>> {
+        let key = format!("{docs_key}|{}", share_key(q)?);
+        let mut segments = self.segments.lock().expect("text share lock");
+        Some(segments.entry(key).or_default().clone())
+    }
+}
+/// What makes two subqueries' text work interchangeable: the clause and the filters (so the same
+/// rows are allowed).
+fn share_key(q: &QueryRequest) -> Option<String> {
+    let boost = Boost::of(q.rank_by.as_ref()?)?;
+    Some(format!(
+        "{}|{}",
+        serde_json::to_string(boost.clause).ok()?,
+        serde_json::to_string(&q.filters).ok()?
+    ))
+}
+impl SegmentShare {
+    /// Scores of the allowed rows of `windows`, scoring only the windows no subquery has opened.
+    async fn hits(
+        &self,
+        reader: &bf_text::SegmentReader,
+        text: (
+            &bf_text::Query,
+            &bf_text::CorpusStats,
+            &bf_types::FullTextConfig,
+        ),
+        allowed: &RoaringBitmap,
+        windows: &[usize],
+        rows: usize,
+    ) -> std::io::Result<Vec<bf_text::SearchHit>> {
+        let mut held = self.windows.lock().await;
+        let mut mask = RoaringBitmap::new();
+        let mut missing = Vec::new();
+        for &w in windows.iter().filter(|w| !held.contains_key(*w)) {
+            mask.extend(allowed.range(window_rows(w, rows)));
+            missing.push(w);
+        }
+        REUSED.fetch_add((windows.len() - missing.len()) as u64, Ordering::Relaxed);
+        if !missing.is_empty() {
+            let hits = reader
+                .search_prefetched(text.0, text.1, text.2, mask.len() as usize, Some(&mask))
+                .await?;
+            for w in missing {
+                held.insert(w, Vec::new());
+            }
+            for hit in hits {
+                held.get_mut(&(hit.row as usize / bf_text::WINDOW))
+                    .expect("a hit lies in a scored window")
+                    .push(hit);
+            }
+        }
+        Ok(windows
+            .iter()
+            .flat_map(|w| held[w].iter().copied())
+            .collect())
+    }
+}
+/// The rows of window `w`.
+fn window_rows(w: usize, rows: usize) -> std::ops::Range<u32> {
+    (w * bf_text::WINDOW) as u32..((w + 1) * bf_text::WINDOW).min(rows) as u32
+}
 
 /// Window counts of the boosted path since the process started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,16 +132,20 @@ pub struct BoostOutcomes {
     pub candidates: u64,
     /// Windows the path opened and scored.
     pub opened: u64,
+    /// Windows a subquery took from another subquery's scoring (a sweep of weights).
+    pub reused: u64,
 }
 static SEGMENTS: AtomicU64 = AtomicU64::new(0);
 static CANDIDATES: AtomicU64 = AtomicU64::new(0);
 static OPENED: AtomicU64 = AtomicU64::new(0);
+static REUSED: AtomicU64 = AtomicU64::new(0);
 /// How many windows the boosted path considered and opened, for tests and benchmarks.
 pub fn boost_outcomes() -> BoostOutcomes {
     BoostOutcomes {
         segments: SEGMENTS.load(Ordering::Relaxed),
         candidates: CANDIDATES.load(Ordering::Relaxed),
         opened: OPENED.load(Ordering::Relaxed),
+        reused: REUSED.load(Ordering::Relaxed),
     }
 }
 
@@ -272,6 +367,7 @@ pub(crate) async fn select(
     allowed: &RoaringBitmap,
     k: usize,
     shared: Option<&crate::indexed::Floors>,
+    share: Option<&SegmentShare>,
 ) -> Result<Option<Selection>, ApiError> {
     let started = std::time::Instant::now();
     let maxima = maxima(store, state, seg, boost.attribute()).await?;
@@ -279,10 +375,22 @@ pub(crate) async fn select(
         return Ok(None);
     };
     crate::ann::stage(started, "boost maxima");
-    let text = reader
-        .window_bounds(query, stats, cfg)
-        .await
-        .map_err(segment::index_error)?;
+    let text = match share {
+        Some(share) => share
+            .bounds
+            .get_or_try_init(|| async {
+                reader.window_bounds(query, stats, cfg).await.map(Arc::new)
+            })
+            .await
+            .map_err(segment::index_error)?
+            .clone(),
+        None => Arc::new(
+            reader
+                .window_bounds(query, stats, cfg)
+                .await
+                .map_err(segment::index_error)?,
+        ),
+    };
     crate::ann::stage(started, "boost text bounds");
     let ids = segment::ids(store, seg).await?;
     let rows = seg.row_count as usize;
@@ -312,6 +420,7 @@ pub(crate) async fn select(
             (a, b) => a.or(b),
         };
         let mut mask = RoaringBitmap::new();
+        let mut opening = Vec::new();
         let mut taken = 0;
         while next < order.len() && taken < batch {
             let (bound, w) = order[next];
@@ -322,20 +431,26 @@ pub(crate) async fn select(
             }
             next += 1;
             taken += 1;
-            let (start, end) = (
-                (w * bf_text::WINDOW) as u32,
-                ((w + 1) * bf_text::WINDOW).min(rows) as u32,
-            );
-            mask.extend(allowed.range(start..end));
+            opening.push(w);
+            mask.extend(allowed.range(window_rows(w, rows)));
         }
         if mask.is_empty() {
             break;
         }
         opened += taken;
-        let hits = reader
-            .search_prefetched(query, stats, cfg, mask.len() as usize, Some(&mask))
-            .await
-            .map_err(segment::index_error)?;
+        let hits = match share {
+            Some(share) => {
+                share
+                    .hits(reader, (query, stats, cfg), allowed, &opening, rows)
+                    .await
+            }
+            None => {
+                reader
+                    .search_prefetched(query, stats, cfg, mask.len() as usize, Some(&mask))
+                    .await
+            }
+        }
+        .map_err(segment::index_error)?;
         let scores = Scores::new(hits.clone(), seg.row_count);
         let mut totals: Vec<f64> = Vec::new();
         for row in &mask {
