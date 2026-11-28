@@ -271,6 +271,7 @@ pub(crate) async fn select(
     cfg: &bf_types::FullTextConfig,
     allowed: &RoaringBitmap,
     k: usize,
+    shared: Option<&crate::indexed::Floors>,
 ) -> Result<Option<Selection>, ApiError> {
     let started = std::time::Instant::now();
     let maxima = maxima(store, state, seg, boost.attribute()).await?;
@@ -300,10 +301,16 @@ pub(crate) async fn select(
     let mut best: BinaryHeap<Contender> = BinaryHeap::new();
     let mut all_hits: Vec<bf_text::SearchHit> = Vec::new();
     let (mut next, mut batch, mut opened) = (0, FIRST_BATCH, 0);
+    let mut global: Option<f64> = None;
     while next < order.len() && k > 0 {
-        let floor = (best.len() == k)
+        // The segment's own `k`th total, or the `k`th among every segment's scored rows if higher.
+        let local = (best.len() == k)
             .then(|| best.peek().map(|c| c.score))
             .flatten();
+        let floor = match (local, global) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let mut mask = RoaringBitmap::new();
         let mut taken = 0;
         while next < order.len() && taken < batch {
@@ -330,12 +337,14 @@ pub(crate) async fn select(
             .await
             .map_err(segment::index_error)?;
         let scores = Scores::new(hits.clone(), seg.row_count);
+        let mut totals: Vec<f64> = Vec::new();
         for row in &mask {
             // The full scorer's arithmetic: the clause's `f32` score as `f64`, plus the term.
             let score = f64::from(scores.get(row)) + term_at(boost.term, column.value(row));
             if score <= 0.0 {
                 continue;
             }
+            totals.push(score);
             offer(
                 &mut best,
                 Contender {
@@ -345,6 +354,9 @@ pub(crate) async fn select(
                 },
                 k,
             );
+        }
+        if let Some(shared) = shared {
+            global = shared.offer_totals(totals.into_iter());
         }
         all_hits.extend(hits);
         batch = (batch * 4).min(MAX_BATCH);
@@ -363,7 +375,10 @@ pub(crate) async fn select(
             "STAGE boost windows {} candidates {} opened {opened} ideal {ideal} rows {rows} present {} cache_bytes {}",
             column.maxima.len(),
             order.len(),
-            column.present.as_ref().map_or(rows, |_| column.values.len()),
+            column
+                .present
+                .as_ref()
+                .map_or(rows, |_| column.values.len()),
             column.bytes()
         );
     }

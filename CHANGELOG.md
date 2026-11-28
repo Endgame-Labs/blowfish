@@ -7,6 +7,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 ### Changed
 
 - **Attribute-boosted BM25 stays fast when some rows have no value for the attribute:** `Sum(BM25, weight * attribute)` used to fall back to the ordinal scorer for a whole segment if one row lacked the attribute (130 to 330 ms on 1M rows). A missing value reads as 0, as it always did, so the segment now keeps the numbers with a presence bitmap and counts 0 in the maximum of every window that holds a missing row. One missing value per segment, half missing, and nine in ten missing run at 18 to 32 ms warm p50 (5.7 to 10.9 times faster), with identical answers and scores on 5,400 measured queries. A sparse column costs 1.02 MB per million rows at 10 percent coverage (8.06 at 100 percent). No setting and no format change.
+- **Segments of an attribute-boosted BM25 query share the `k`th best total:** each segment's window walk now stops at the larger of its own `k`th total and the `k`th among every segment's scored rows, so 39.5 percent of the candidate windows are opened instead of 59.2, server CPU per query falls 12 to 44 percent, and 16-client throughput rises 1.2 to 1.6 times. Answers and scores are identical on 6,400 measured queries.
 
 ## [0.1.86] - 2026-11-28
 
