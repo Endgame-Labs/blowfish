@@ -70,7 +70,7 @@ def measure(path, terms_bin, queries):
     b, terms, (lo, mo, do) = parse_file(path, terms_bin)
     chunks = chunk_table(b, do)
     # offsets from the example are bare-segment offsets; b is the stored object (24-byte header in front)
-    shift = HEADER if len(b) >= 72 and True else 0
+    shift = int(__import__("os").environ.get("TF1_SHIFT", HEADER))
     nb = len(chunks)
     old = [0] * nb; saved = {k: [0] * nb for k in ("a_size", "a_rcrc", "a_bcrc", "b_pad", "c1_off", "c1_pos", "c2", "d1", "d2", "d4", "d8")}
     firsts = [None] * nb

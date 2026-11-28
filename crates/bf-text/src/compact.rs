@@ -471,6 +471,257 @@ mod tests {
         }
     }
 
+    fn compare_segments(old: Vec<u8>, new: Vec<u8>, queries: &[&str], phrases: bool) {
+        let p = FtsParams::default();
+        let a = block_on(SegmentReader::open(Arc::new(MemoryRangeRead::from(old)))).unwrap();
+        let b = block_on(SegmentReader::open(Arc::new(MemoryRangeRead::from(new)))).unwrap();
+        assert_eq!(a.doc_lengths(), b.doc_lengths());
+        let stats = block_on(a.stats()).unwrap();
+        assert_eq!(stats, block_on(b.stats()).unwrap());
+        for ((at, ah), (bt, bh)) in block_on(a.all_terms())
+            .unwrap()
+            .into_iter()
+            .zip(block_on(b.all_terms()).unwrap())
+        {
+            assert_eq!(at, bt);
+            let aa = block_on(a.load([ah])).unwrap().remove(&ah).unwrap();
+            let bb = block_on(b.load([bh])).unwrap().remove(&bh).unwrap();
+            assert_eq!(aa.df, bb.df);
+            assert_eq!(aa.blocks.len(), bb.blocks.len());
+            for (x, y) in aa.blocks.iter().zip(&bb.blocks) {
+                assert_eq!(
+                    (
+                        x.first,
+                        x.last,
+                        x.count,
+                        x.max_tf,
+                        x.min_length,
+                        x.size,
+                        x.positions_size
+                    ),
+                    (
+                        y.first,
+                        y.last,
+                        y.count,
+                        y.max_tf,
+                        y.min_length,
+                        y.size,
+                        y.positions_size
+                    )
+                );
+                assert_eq!(x.positions_crc, y.positions_crc);
+                assert_eq!(
+                    block_on(a.postings(x, aa.df)).unwrap(),
+                    block_on(b.postings(y, bb.df)).unwrap()
+                );
+                assert_eq!(
+                    block_on(
+                        a.source
+                            .read(x.positions..x.positions + u64::from(x.positions_size))
+                    )
+                    .unwrap(),
+                    block_on(
+                        b.source
+                            .read(y.positions..y.positions + u64::from(y.positions_size))
+                    )
+                    .unwrap()
+                );
+            }
+        }
+        for text in queries {
+            let q = Query::new(crate::tokenize(text, &p), false);
+            let (x, y) = (
+                block_on(a.search_prefetched(&q, &stats, &p, 1000, None)).unwrap(),
+                block_on(b.search_prefetched(&q, &stats, &p, 1000, None)).unwrap(),
+            );
+            assert_eq!(x.len(), y.len(), "{text}");
+            for (x, y) in x.iter().zip(&y) {
+                assert_eq!(
+                    (x.row, x.score.to_bits()),
+                    (y.row, y.score.to_bits()),
+                    "{text}"
+                );
+            }
+            if phrases {
+                assert_eq!(
+                    block_on(a.contains_token_sequence(&q)).unwrap(),
+                    block_on(b.contains_token_sequence(&q)).unwrap(),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    const QUERIES: [&str; 9] = [
+        "common",
+        "quick brown fox",
+        "fox jumps over",
+        "w5 w17 rare3",
+        "rare977 absent",
+        "singleton again",
+        "the quick brown fox sleeps again",
+        "jumps over",
+        "again",
+    ];
+
+    fn documents(count: usize) -> Vec<String> {
+        // Must stay identical to `documents` in `examples/tf1_fixture.rs`.
+        (0..count)
+            .map(|row| {
+                format!(
+                    "common w{} w{} rare{} the quick brown fox {} {}",
+                    row % 7,
+                    row % 101,
+                    row % 977,
+                    if row % 3 == 0 { "jumps over" } else { "sleeps" },
+                    if row % 1000 == 0 {
+                        "singleton"
+                    } else {
+                        "again"
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn builder(count: usize, positions: bool) -> SegmentBuilder {
+        let p = FtsParams::default();
+        let mut b = SegmentBuilder::new(positions);
+        for (row, text) in documents(count).iter().enumerate() {
+            if row % 500 == 499 {
+                b.add_missing_document().unwrap();
+            } else {
+                b.add_document(&crate::tokenize(text, &p)).unwrap();
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn format_eight_matches_format_seven_bit_for_bit_and_is_smaller() {
+        for positions in [true, false] {
+            let old = bundle::format_seven(
+                builder(6000, positions)
+                    .finish_colocated_impl(true)
+                    .unwrap(),
+            )
+            .unwrap();
+            let new = builder(6000, positions).finish().unwrap();
+            assert_eq!(
+                text_header(&old).unwrap().unwrap().footer[8..12],
+                7u32.to_le_bytes()
+            );
+            assert_eq!(
+                text_header(&new).unwrap().unwrap().footer[8..12],
+                8u32.to_le_bytes()
+            );
+            assert!(text_header(&new).unwrap().unwrap().is_current());
+            assert!(
+                new.len() * 100 < old.len() * 90,
+                "{} against {}",
+                new.len(),
+                old.len()
+            );
+            compare_segments(old, new, &QUERIES, positions);
+        }
+    }
+
+    #[test]
+    fn a_format_seven_segment_written_by_v0_1_86_still_reads() {
+        let old = include_bytes!("../tests/fixtures/v7_segment.bft").to_vec();
+        assert_eq!(
+            text_header(&old).unwrap().unwrap().footer[8..12],
+            7u32.to_le_bytes()
+        );
+        // Format 7 is read as written and passed through by the upgrade, and its answers match format 8.
+        assert_eq!(upgrade_segment(old.clone()).unwrap().unwrap(), old);
+        compare_segments(old, builder(6000, true).finish().unwrap(), &QUERIES, true);
+    }
+
+    #[test]
+    fn no_flipped_byte_changes_a_format_eight_answer() {
+        let p = FtsParams::default();
+        let bytes = builder(700, true).finish().unwrap();
+        let reference = block_on(SegmentReader::open(Arc::new(MemoryRangeRead::from(
+            bytes.clone(),
+        ))))
+        .unwrap();
+        let stats = block_on(reference.stats()).unwrap();
+        let header = text_header(&bytes).unwrap().unwrap();
+        let first_bundle = header.chunks[0].1 as usize;
+        let last_bundle = header
+            .chunks
+            .last()
+            .map(|c| (c.1 + u64::from(c.2)) as usize)
+            .unwrap();
+        let answer = |reader: &SegmentReader| -> io::Result<Vec<Vec<(u32, u32)>>> {
+            let mut all = Vec::new();
+            for text in QUERIES {
+                let q = Query::new(crate::tokenize(text, &p), false);
+                let hits = block_on(reader.search_prefetched(&q, &stats, &p, 100, None))?;
+                all.push(hits.iter().map(|h| (h.row, h.score.to_bits())).collect());
+                block_on(reader.contains_token_sequence(&q))?;
+            }
+            Ok(all)
+        };
+        let expected = answer(&reference).unwrap();
+        let mut errors = 0;
+        // Every 13th byte of the dictionary bundles (records, short postings, and FSTs), and every 97th
+        // elsewhere (long postings, positions): a changed byte must fail the query or change nothing.
+        for at in (0..bytes.len() - FOOTER).filter(|&i| {
+            if (first_bundle..last_bundle).contains(&i) {
+                i % 13 == 0
+            } else {
+                i % 97 == 0
+            }
+        }) {
+            let mut bad = bytes.clone();
+            bad[at] ^= 0x40;
+            let outcome = block_on(SegmentReader::open(Arc::new(MemoryRangeRead::from(bad))))
+                .and_then(|reader| answer(&reader));
+            match outcome {
+                Ok(got) => assert_eq!(
+                    got, expected,
+                    "byte {at} changed an answer without an error"
+                ),
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(errors > 50);
+    }
+
+    #[test]
+    fn slim_records_reject_truncation_and_trailing_garbage() {
+        let blocks: Vec<BlockMeta> = (0..3)
+            .map(|i| BlockMeta {
+                first: i * 1000,
+                last: i * 1000 + 999,
+                count: 128,
+                max_tf: 9,
+                min_length: 3,
+                offset: 500,
+                size: 600,
+                crc: 0,
+                positions: 70 + u64::from(i) * 40,
+                positions_size: 40,
+                positions_crc: 7,
+            })
+            .collect();
+        let record = encode_slim_record(&blocks, true, 70);
+        let (meta, length) =
+            decode_slim_record(&record, 500, 384, 10_000, 100_000, true, 70).unwrap();
+        assert_eq!(length, record.len());
+        assert_eq!(meta.blocks[1].offset, 500 + record.len() as u64 + 600);
+        assert_eq!(meta.blocks[2].positions, 150);
+        for end in 0..record.len() {
+            assert!(
+                decode_slim_record(&record[..end], 500, 384, 10_000, 100_000, true, 70).is_err()
+            );
+        }
+        // Postings or positions past the end of the payloads are rejected.
+        assert!(decode_slim_record(&record, 500, 384, 10_000, 600, true, 70).is_err());
+    }
+
     #[test]
     fn tail_decoder_rejects_overflow_truncation_duplicate_rows_and_trailing_bytes() {
         let b = BlockMeta {

@@ -665,6 +665,12 @@ impl SegmentBuilder {
         bundle::legacy_bundle(self.finish_colocated()?)
     }
 
+    /// Produce format-7 bytes (what v0.1.86 wrote) solely for migration tests and measurements.
+    #[cfg(feature = "legacy-fixtures")]
+    pub fn finish_compact_fixture(self) -> io::Result<Vec<u8>> {
+        bundle::format_seven(self.finish_colocated_impl(true)?)
+    }
+
     /// Produce format-6 bytes solely for migration tests and measurements.
     #[cfg(feature = "legacy-fixtures")]
     pub fn finish_compressed_fixture(self) -> io::Result<Vec<u8>> {
