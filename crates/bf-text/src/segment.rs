@@ -1366,32 +1366,45 @@ impl SegmentReader {
         let start = entries.first().map_or(u64::MAX, |e| e.offset);
         let mut out = vec![Bytes::new(); ranges.len()];
         let (mut plain, mut plain_slots) = (Vec::new(), Vec::new());
-        let (mut wanted, mut bundled) = (Vec::new(), Vec::new());
-        for (i, range) in ranges.into_iter().enumerate() {
-            if range.start < start {
-                if range.end > start {
-                    return Err(invalid("posting range crosses into the dictionary"));
+        let mut missing = Vec::new();
+        {
+            // Resident bundles first: a warm query takes this path for every short-term block.
+            let Dictionary::Chunked { memo, .. } = &self.dictionary else {
+                unreachable!()
+            };
+            let memo = memo.lock().unwrap();
+            for (i, range) in ranges.into_iter().enumerate() {
+                if range.start < start {
+                    if range.end > start {
+                        return Err(invalid("posting range crosses into the dictionary"));
+                    }
+                    plain_slots.push(i);
+                    plain.push(range);
+                    continue;
                 }
-                plain_slots.push(i);
-                plain.push(range);
-                continue;
+                let chunk = entries
+                    .partition_point(|e| e.offset <= range.start)
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid("posting range outside the dictionary"))?;
+                let base = entries[chunk].offset;
+                if range.end > base + u64::from(entries[chunk].len) {
+                    return Err(invalid("posting range outside its bundle"));
+                }
+                match memo.get(&chunk) {
+                    Some(bundle) => {
+                        out[i] = bundle
+                            .bytes
+                            .slice((range.start - base) as usize..(range.end - base) as usize)
+                    }
+                    None => missing.push((i, chunk, range)),
+                }
             }
-            let chunk = entries
-                .partition_point(|e| e.offset <= range.start)
-                .checked_sub(1)
-                .ok_or_else(|| invalid("posting range outside the dictionary"))?;
-            if range.end > entries[chunk].offset + u64::from(entries[chunk].len) {
-                return Err(invalid("posting range outside its bundle"));
-            }
-            wanted.push(chunk);
-            bundled.push((i, range));
         }
-        if !wanted.is_empty() {
+        if !missing.is_empty() {
+            let wanted: Vec<usize> = missing.iter().map(|m| m.1).collect();
             let chunks = self.chunks(&wanted).await?;
-            for ((slot, range), (chunk, bundle)) in
-                bundled.into_iter().zip(wanted.iter().zip(chunks))
-            {
-                let base = entries[*chunk].offset;
+            for ((slot, chunk, range), bundle) in missing.into_iter().zip(chunks) {
+                let base = entries[chunk].offset;
                 out[slot] = bundle
                     .bytes
                     .slice((range.start - base) as usize..(range.end - base) as usize);

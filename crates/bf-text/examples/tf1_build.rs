@@ -28,14 +28,17 @@ fn main() {
         }
         b
     };
+    // Time only the finish step (the transcode into bundles); adding documents is the same work for both.
+    let b = build();
     let t = Instant::now();
-    let v7 = build().finish_compact_fixture().unwrap();
+    let v7 = b.finish_compact_fixture().unwrap();
     let t7 = t.elapsed();
+    let b = build();
     let t = Instant::now();
-    let v8 = build().finish().unwrap();
+    let v8 = b.finish().unwrap();
     let t8 = t.elapsed();
     println!(
-        "rows {rows}: format 7 {} bytes in {:.2?}, format 8 {} bytes in {:.2?}, {:.1}% smaller",
+        "rows {rows}: format 7 (padding-free) {} bytes, finish {:.2?}; format 8 {} bytes, finish {:.2?}, {:.1}% smaller",
         v7.len(),
         t7,
         v8.len(),
