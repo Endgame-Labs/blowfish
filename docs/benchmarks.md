@@ -20116,6 +20116,86 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW33: attribute-boosted BM25 stays on the window path when values are missing (6 to 11 times at 1 client warm, identical answers)
+
+BW32's path needed every row of a segment to hold the attribute: one missing value sent the whole segment back to the ordinal scorer (130 to 330 ms). A missing value reads as 0 in the full scorer
+(`doc.get(attr).and_then(as_f64).unwrap_or(0.0)`, which also covers a null, a patched-away value, and a column the segment lacks), so the path now keeps the numbers with a presence bitmap, reads 0 for
+the other rows, and counts 0 in the maximum of every window that holds such a row. No setting and no format change (SPEC 25).
+
+### Measure first (`bw33-measure`)
+
+Fixture: BW32's 1M MS MARCO load (`bench/scale/msmarco_load.py --attrs sparse`), which adds three non-filterable uint attributes to `pop` and `pr` (uniform 0 to 100): `m1` misses one row in 100,000 (one to
+three per segment), `m50` half the rows, and `m90` nine in ten. Warm, 1 client, 100 queries per shape, v0.1.86 (the path counted from the server's stage trace: segments answered by the boosted path against the six
+the namespace has):
+
+| Shape | p50 / p90 ms today | Path today |
+| --- | ---: | --- |
+| `Sum(BM25, 0.2*m1)` | 176.3 / 202.6 | 1 of 6 segments boosted (the one with no missing row), 5 ordinal |
+| `Sum(BM25, 5*m1)` | 170.8 / 187.7 | same |
+| `Sum(BM25, 0.2*m50)` | 165.9 / 185.7 | all ordinal |
+| `Sum(BM25, 5*m50)` | 166.8 / 184.3 | all ordinal |
+| `Sum(BM25, 0.2*m90)` | 131.6 / 149.8 | all ordinal |
+| `Sum(BM25, 5*m90)` | 128.1 / 141.6 | all ordinal |
+
+### What changed
+
+1. `segment::numeric_column` returns the rows that hold a number and their values in row order (a column the segment lacks is an empty one: every row reads 0), and stops reading once the values alone pass the cache cap.
+2. `boosted.rs` keeps per segment: the values (by row when every row has one, as before, else only the present ones), a presence bit per row plus the count of present rows before each window (so a row's value is a
+   lookup and a popcount over two words, not a bitmap `rank`: the first version used `RoaringBitmap::rank` and cost 57 to 88 ms on `m1` against 17 to 25 for the lookup), and one maximum per window, where a window that
+   holds a missing row has 0 among its candidates. The boost is monotone, so `boost(maximum)` still bounds every row of the window, and a row with no value totals `BM25 + boost(0)`. The segment is charged for what it holds.
+3. Unchanged: the walk (batches 16, 64, 256, 512; stop at the first window strictly below the `k`th total), the exact scoring arithmetic, and the fallbacks (a non-numeric attribute, a column over an eighth of the cache, `limit.per`).
+
+### Measurement (2026-11-28, this VM at a load of 12 to 13 from other workers)
+
+One read-only server at a time (6 Rayon workers), local file store, alternating v0.1.86, candidate, candidate, v0.1.86, 100 queries per shape and slice (prewarm, 1 client, 16 clients), `top_k` 10. The store
+was first changed by `bench/scale/bw33_mutate.py`: every row with id % 1000 == 3 had `m1`, `m50`, and `m90` overwritten, every row with id % 2000 == 3 then had all three removed (null), and every 4,001st row was deleted, then
+the indexer settled (seven segments; 999,751 rows). Means of the two runs:
+
+| Shape | v0.1.86 1 client p50 / p90 | candidate p50 / p90 | gain at 1 client | 16 clients p50: v0.1.86, candidate | q/s at 16: v0.1.86, candidate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Sum(BM25, 0.2*pr)` (dense control) | 23.8 / 45.7 | 22.2 / 43.7 | 1.07x | 244, 237 | 63, 64 |
+| `Sum(BM25, 5*pr)` (dense) | 30.1 / 44.9 | 27.9 / 41.2 | 1.08x | 289, 307 | 54, 51 |
+| `Sum(BM25, 0.02*Max(pop,0))` (dense) | 30.3 / 47.8 | 29.5 / 51.2 | 1.03x | 303, 310 | 50, 47 |
+| `Sum(BM25, 0.2*m1)` | 249.2 / 304.8 | 25.4 / 48.5 | 9.8x | 3,610, 225 | 4, 68 |
+| `Sum(BM25, 5*m1)` | 324.7 / 447.3 | 30.7 / 48.2 | 10.6x | 4,629, 314 | 3, 49 |
+| `Sum(BM25, 0.2*m50)` | 280.0 / 411.7 | 29.3 / 45.6 | 9.6x | 3,945, 296 | 4, 52 |
+| `Sum(BM25, 5*m50)` | 276.6 / 335.4 | 28.6 / 41.3 | 9.7x | 3,421, 319 | 5, 48 |
+| `Sum(BM25, 0.2*m90)` | 181.1 / 227.0 | 32.0 / 49.4 | 5.7x | 3,084, 335 | 5, 44 |
+| `Sum(BM25, 5*m90)` | 200.9 / 294.0 | 18.4 / 27.3 | 10.9x | 3,079, 165 | 5, 94 |
+
+The sparse shapes run at 18 to 32 ms warm p50 (bar: at most 50), and the dense shapes did not slow (the candidate is within the run-to-run spread, 3 to 8 percent faster; the two runs of one arm differ by up to 30 percent
+at this load). The baseline's absolute times are above the 130 to 195 ms of the idle runs above because of the load; the unmutated store gave the candidate 17.1, 24.6, 23.2, 21.1, 25.6, and 11.2 ms on the six sparse shapes. **All 5,400
+ordered ID lists and `$dist` values (parsed JSON, so equal bits) matched between the two builds across both runs and all slices; on the sparse shapes the baseline is the ordinal scorer, which is the exhaustive one.** Peak RSS: 1.27 GB
+against 1.86 to 2.05 GB.
+
+Cache charge per million rows (read from the server's stage trace, per segment of 195,000 to 200,000 rows; the charge is `8 * present + 8 * windows + 4 * windows + 0.125 * rows` bytes, plus 64 per segment):
+
+| Coverage | MB per million rows |
+| --- | ---: |
+| 100 percent (every row has a value, BW32's dense layout) | 8.06 |
+| all but one or two rows | 8.22 |
+| 50 percent | 4.22 |
+| 10 percent | 1.02 |
+
+### BW32's gaps
+
+- **Negative weights** never reach the engine (the API rejects them; `monotone_attribute` requires a non-negative one), so there is nothing to check. Negative *values* are covered: a signed integer under `Max` with a negative floor
+  and a weight, which also puts windows whose maximum is below zero (all-negative windows with a missing row count 0) through the bound.
+- **Ties** are covered: the tie-heavy corpus, a weight of zero (every total ties), and a constant in the boost (rows that match no text and hold no value all tie at the constant, and the lowest IDs must win).
+- **The `k`th total shared across segments** is not done: each segment is answered on its own, so sharing a floor means ordering or coordinating them, which I did not judge cheap. The measured cost of not
+  sharing it is small at 6 to 7 segments (the shapes above already run at 20 to 30 ms).
+
+### Tests
+
+`tests/rank_boosted_sparse.rs`: twelve shapes (bare, weighted, zero weight, two clauses, a signed integer with negative values, an absent float column, `Saturate`, `Max` with a constant, a constant in the boost, `Product` of the whole
+`Sum`) against `query_exhaustive` (scores included) at `k` of 1, 10 with a filter and an offset of 3, 100, and 10 with an offset of 70, in two segments, a WAL tail (values overwritten, removed by null, and added to rows that had none,
+rows deleted, and rows upserted), and after a reindex, at one missing value per segment, half missing, nine in ten missing, whole windows with none, and no value anywhere (a tie-heavy and a varied corpus), and each asserts the boosted path answered.
+The old test that expected a missing value to keep the ordinal scorer is gone.
+
+### Not done
+
+Cold on S3, EC2, a 100M-row segment (the cap now applies to what the segment holds, so a sparse 100M-row column of 10 percent coverage would fit where a dense one would not), and sharing the `k`th total across segments.
+
 ## Round BW32: attribute-boosted BM25 opens only the windows that can reach the kth total (7.4 to 19 times at 1 client warm, 3.3 to 4.3 times cold, identical answers)
 
 `Sum(BM25, weight * attribute)` over a numeric attribute with **no filter dictionary** (`filterable: false`) had no stream to draw from (BW28 streams need the dictionary), so it

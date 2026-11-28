@@ -360,9 +360,11 @@ pub(crate) async fn select(
                 .count()
         });
         eprintln!(
-            "STAGE boost windows {} candidates {} opened {opened} ideal {ideal}",
+            "STAGE boost windows {} candidates {} opened {opened} ideal {ideal} rows {rows} present {} cache_bytes {}",
             column.maxima.len(),
-            order.len()
+            order.len(),
+            column.present.as_ref().map_or(rows, |_| column.values.len()),
+            column.bytes()
         );
     }
     let mut selected = RoaringBitmap::new();
