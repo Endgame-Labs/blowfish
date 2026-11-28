@@ -318,6 +318,16 @@ async fn prepare(
             q.total().unwrap_or(10) + q.offset,
             vec![vec![]],
         )))
+    } else if no_per
+        && q.rank_by
+            .as_ref()
+            .is_some_and(|r| crate::boosted::Boost::of(r).is_some())
+    {
+        // Segments of a `Sum(BM25, boost)` share the `k`th best total (see `boosted::select`).
+        Some(std::sync::Arc::new(Floors::new(
+            q.total().unwrap_or(10000) + q.offset,
+            vec![vec![]],
+        )))
     } else if max_of_text(q.rank_by.as_ref()) && no_per {
         // The same `k` as `prepare_scalar` uses for its lists.
         sum_text::clause_weights(q.rank_by.as_ref()).map(|weights| {
@@ -866,24 +876,31 @@ impl Floors {
     fn clause(&self, i: usize) -> &bf_text::SearchThreshold {
         &self.clauses[i]
     }
-    /// Offer a segment's rows' best scaled scores; raise every clause's floor once `k` are known.
-    fn offer(&self, scores: impl Iterator<Item = f64>) {
+    /// Keep the `k` best of `scores` among all offered so far; the `k`th best once `k` are known.
+    fn push_best(&self, scores: impl Iterator<Item = f64>) -> Option<f64> {
         let k = self.clauses[0].k();
         if k == 0 {
-            return;
+            return None;
         }
-        let kth = {
-            let mut best = self.best.lock().expect("floors lock");
-            for score in scores.filter(|s| s.is_finite() && *s > 0.0) {
-                if best.len() < k {
-                    best.push(std::cmp::Reverse(ScoreBits(score.to_bits())));
-                } else if best.peek().is_some_and(|m| score.to_bits() > m.0.0) {
-                    best.pop();
-                    best.push(std::cmp::Reverse(ScoreBits(score.to_bits())));
-                }
+        let mut best = self.best.lock().expect("floors lock");
+        for score in scores.filter(|s| s.is_finite() && *s > 0.0) {
+            if best.len() < k {
+                best.push(std::cmp::Reverse(ScoreBits(score.to_bits())));
+            } else if best.peek().is_some_and(|m| score.to_bits() > m.0.0) {
+                best.pop();
+                best.push(std::cmp::Reverse(ScoreBits(score.to_bits())));
             }
-            (best.len() == k).then(|| f64::from_bits(best.peek().expect("full").0.0))
-        };
+        }
+        (best.len() == k).then(|| f64::from_bits(best.peek().expect("full").0.0))
+    }
+    /// Offer the totals of rows a `Sum(BM25, boost)` segment scored (each row once); returns the
+    /// `k`th best total among every segment's offers so far, which no row below it can reach.
+    pub(crate) fn offer_totals(&self, totals: impl Iterator<Item = f64>) -> Option<f64> {
+        self.push_best(totals)
+    }
+    /// Offer a segment's rows' best scaled scores; raise every clause's floor once `k` are known.
+    fn offer(&self, scores: impl Iterator<Item = f64>) {
+        let kth = self.push_best(scores);
         let Some(kth) = kth else { return };
         for (clause, weights) in self.clauses.iter().zip(&self.weights) {
             // A transform that rounds unequal scores together (`Saturate`) cannot be undone
@@ -1081,7 +1098,7 @@ async fn prepare_segment(
         let fallback = bf_text::CorpusStats::default();
         let stats = state.corpus.get(attribute).unwrap_or(&fallback);
         if let Some(found) = crate::boosted::select(
-            store, state, seg, reader, &boost, &query, stats, &cfg, &allowed, k,
+            store, state, seg, reader, &boost, &query, stats, &cfg, &allowed, k, threshold,
         )
         .await?
         {

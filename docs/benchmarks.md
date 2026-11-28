@@ -20116,6 +20116,110 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW33: attribute-boosted BM25 stays on the window path when values are missing (6 to 11 times at 1 client warm, identical answers)
+
+BW32's path needed every row of a segment to hold the attribute: one missing value sent the whole segment back to the ordinal scorer (130 to 330 ms). A missing value reads as 0 in the full scorer
+(`doc.get(attr).and_then(as_f64).unwrap_or(0.0)`, which also covers a null, a patched-away value, and a column the segment lacks), so the path now keeps the numbers with a presence bitmap, reads 0 for
+the other rows, and counts 0 in the maximum of every window that holds such a row. No setting and no format change (SPEC 25).
+
+### Measure first (`bw33-measure`)
+
+Fixture: BW32's 1M MS MARCO load (`bench/scale/msmarco_load.py --attrs sparse`), which adds three non-filterable uint attributes to `pop` and `pr` (uniform 0 to 100): `m1` misses one row in 100,000 (one to
+three per segment), `m50` half the rows, and `m90` nine in ten. Warm, 1 client, 100 queries per shape, v0.1.86 (the path counted from the server's stage trace: segments answered by the boosted path against the six
+the namespace has):
+
+| Shape | p50 / p90 ms today | Path today |
+| --- | ---: | --- |
+| `Sum(BM25, 0.2*m1)` | 176.3 / 202.6 | 1 of 6 segments boosted (the one with no missing row), 5 ordinal |
+| `Sum(BM25, 5*m1)` | 170.8 / 187.7 | same |
+| `Sum(BM25, 0.2*m50)` | 165.9 / 185.7 | all ordinal |
+| `Sum(BM25, 5*m50)` | 166.8 / 184.3 | all ordinal |
+| `Sum(BM25, 0.2*m90)` | 131.6 / 149.8 | all ordinal |
+| `Sum(BM25, 5*m90)` | 128.1 / 141.6 | all ordinal |
+
+### What changed
+
+1. `segment::numeric_column` returns the rows that hold a number and their values in row order (a column the segment lacks is an empty one: every row reads 0), and stops reading once the values alone pass the cache cap.
+2. `boosted.rs` keeps per segment: the values (by row when every row has one, as before, else only the present ones), a presence bit per row plus the count of present rows before each window (so a row's value is a
+   lookup and a popcount over two words, not a bitmap `rank`: the first version used `RoaringBitmap::rank` and cost 57 to 88 ms on `m1` against 17 to 25 for the lookup), and one maximum per window, where a window that
+   holds a missing row has 0 among its candidates. The boost is monotone, so `boost(maximum)` still bounds every row of the window, and a row with no value totals `BM25 + boost(0)`. The segment is charged for what it holds.
+3. Unchanged: the walk (batches 16, 64, 256, 512; stop at the first window strictly below the `k`th total), the exact scoring arithmetic, and the fallbacks (a non-numeric attribute, a column over an eighth of the cache, `limit.per`).
+
+### Measurement (2026-11-28, this VM at a load of 12 to 13 from other workers)
+
+One read-only server at a time (6 Rayon workers), local file store, alternating v0.1.86, candidate, candidate, v0.1.86, 100 queries per shape and slice (prewarm, 1 client, 16 clients), `top_k` 10. The store
+was first changed by `bench/scale/bw33_mutate.py`: every row with id % 1000 == 3 had `m1`, `m50`, and `m90` overwritten, every row with id % 2000 == 3 then had all three removed (null), and every 4,001st row was deleted, then
+the indexer settled (seven segments; 999,751 rows). Means of the two runs:
+
+| Shape | v0.1.86 1 client p50 / p90 | candidate p50 / p90 | gain at 1 client | 16 clients p50: v0.1.86, candidate | q/s at 16: v0.1.86, candidate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Sum(BM25, 0.2*pr)` (dense control) | 23.8 / 45.7 | 22.2 / 43.7 | 1.07x | 244, 237 | 63, 64 |
+| `Sum(BM25, 5*pr)` (dense) | 30.1 / 44.9 | 27.9 / 41.2 | 1.08x | 289, 307 | 54, 51 |
+| `Sum(BM25, 0.02*Max(pop,0))` (dense) | 30.3 / 47.8 | 29.5 / 51.2 | 1.03x | 303, 310 | 50, 47 |
+| `Sum(BM25, 0.2*m1)` | 249.2 / 304.8 | 25.4 / 48.5 | 9.8x | 3,610, 225 | 4, 68 |
+| `Sum(BM25, 5*m1)` | 324.7 / 447.3 | 30.7 / 48.2 | 10.6x | 4,629, 314 | 3, 49 |
+| `Sum(BM25, 0.2*m50)` | 280.0 / 411.7 | 29.3 / 45.6 | 9.6x | 3,945, 296 | 4, 52 |
+| `Sum(BM25, 5*m50)` | 276.6 / 335.4 | 28.6 / 41.3 | 9.7x | 3,421, 319 | 5, 48 |
+| `Sum(BM25, 0.2*m90)` | 181.1 / 227.0 | 32.0 / 49.4 | 5.7x | 3,084, 335 | 5, 44 |
+| `Sum(BM25, 5*m90)` | 200.9 / 294.0 | 18.4 / 27.3 | 10.9x | 3,079, 165 | 5, 94 |
+
+The sparse shapes run at 18 to 32 ms warm p50 (bar: at most 50), and the dense shapes did not slow (the candidate is within the run-to-run spread, 3 to 8 percent faster; the two runs of one arm differ by up to 30 percent
+at this load). The baseline's absolute times are above the 130 to 195 ms of the idle runs above because of the load; the unmutated store gave the candidate 17.1, 24.6, 23.2, 21.1, 25.6, and 11.2 ms on the six sparse shapes. **All 5,400
+ordered ID lists and `$dist` values (parsed JSON, so equal bits) matched between the two builds across both runs and all slices; on the sparse shapes the baseline is the ordinal scorer, which is the exhaustive one.** Peak RSS: 1.27 GB
+against 1.86 to 2.05 GB.
+
+Cache charge per million rows (read from the server's stage trace, per segment of 195,000 to 200,000 rows; the charge is `8 * present + 8 * windows + 4 * windows + 0.125 * rows` bytes, plus 64 per segment):
+
+| Coverage | MB per million rows |
+| --- | ---: |
+| 100 percent (every row has a value, BW32's dense layout) | 8.06 |
+| all but one or two rows | 8.22 |
+| 50 percent | 4.22 |
+| 10 percent | 1.02 |
+
+### BW32's gaps
+
+- **Negative weights** never reach the engine (the API rejects them; `monotone_attribute` requires a non-negative one), so there is nothing to check. Negative *values* are covered: a signed integer under `Max` with a negative floor
+  and a weight, which also puts windows whose maximum is below zero (all-negative windows with a missing row count 0) through the bound.
+- **Ties** are covered: the tie-heavy corpus, a weight of zero (every total ties), and a constant in the boost (rows that match no text and hold no value all tie at the constant, and the lowest IDs must win).
+- **The `k`th total shared across segments** is done, and reported separately below.
+
+### Shared `k`th total across segments (the coordinator's 20:08 note, Neon 19:25 idea 2; gain reported on its own)
+
+Every segment of a `Sum(BM25, boost)` query now offers the totals it scored to one `Floors` heap (the structure plain BM25 and `Max` already share) holding the `k` best totals among all segments' scored rows
+(`k` = `top_k` + `offset`; a row counts once because the allowed set already drops shadowed and deleted rows). Each segment's walk stops at the first window whose bound is strictly below the larger of its own `k`th total and the
+shared one (strict, so a tied row with a lower ID is never skipped). Segments that fall back to the ordinal scorer and the WAL tail offer nothing, which only makes the floor lower. Ordering segments by their best
+bound was not done: the segments already run together, and the first batch of 16 windows is enough to raise the floor.
+
+Paired, v0.1.86 plus this round's sparse path (before) against the same plus sharing (after), a fresh 1M load of the same fixture (nine segments), alternating before, after, after, before, 100 queries per shape and
+slice, this VM at a load of 10 to 17 (means of two runs; CPU is server CPU per query at 1 client):
+
+| Shape | before 1 client p50 / p90, CPU | after p50 / p90, CPU | gain (p50) | 16 clients p50 before, after | q/s at 16 before, after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Sum(BM25, 0.2*pr)` | 35.2 / 72.2, 93 ms | 17.0 / 40.5, 52 ms | 2.07x | 312, 164 | 49, 80 |
+| `Sum(BM25, 5*pr)` | 34.8 / 55.9, 104 | 28.4 / 49.2, 76 | 1.23x | 362, 220 | 42, 63 |
+| `Sum(BM25, 0.02*Max(pop,0))` | 34.9 / 60.4, 105 | 26.2 / 51.4, 69 | 1.33x | 383, 221 | 40, 64 |
+| `Sum(BM25, 0.1*Max(pop,0))` | 37.6 / 57.9, 105 | 30.2 / 52.6, 82 | 1.25x | 367, 225 | 42, 62 |
+| `Sum(BM25, 200*Saturate(pop, 300))` | 81.7 / 119.4, 306 | 77.2 / 110.5, 262 | 1.06x | 1,008, 686 | 15, 22 |
+| `Sum(BM25, 5*m1)` (one value missing per segment) | 34.2 / 57.3, 105 | 32.7 / 60.8, 84 | 1.05x | 348, 255 | 43, 55 |
+| `Sum(BM25, 5*m50)` | 31.4 / 49.3, 92 | 29.5 / 45.9, 73 | 1.06x | 333, 219 | 46, 67 |
+| `Sum(BM25, 0.2*m90)` | 34.8 / 57.0, 104 | 31.4 / 65.3, 84 | 1.11x | 410, 259 | 38, 55 |
+
+Windows opened: 59.2 percent of the candidate windows before, 39.5 percent after (11.11M against 7.41M over 3,200 queries' segments). The 1-client p50 gain is 1.05 to 2.07 times and the CPU per query falls 12 to 44 percent, which is
+where the 16-client throughput gain (1.2 to 1.6 times) comes from. The two runs of one arm differ by up to 20 percent at this load, so the small 1-client p50 gains (1.05 to 1.1 times) are inside the noise; the CPU and window counts
+are not. **All 6,400 ordered ID lists and `$dist` values matched across the four runs.** The tests (`rank_boosted`, `rank_boosted_sparse`, `rank_boosted_windows`: two segments, a tail with overwrites and deletes, a reindex) pass unchanged.
+
+### Tests
+
+`tests/rank_boosted_sparse.rs`: twelve shapes (bare, weighted, zero weight, two clauses, a signed integer with negative values, an absent float column, `Saturate`, `Max` with a constant, a constant in the boost, `Product` of the whole
+`Sum`) against `query_exhaustive` (scores included) at `k` of 1, 10 with a filter and an offset of 3, 100, and 10 with an offset of 70, in two segments, a WAL tail (values overwritten, removed by null, and added to rows that had none,
+rows deleted, and rows upserted), and after a reindex, at one missing value per segment, half missing, nine in ten missing, whole windows with none, and no value anywhere (a tie-heavy and a varied corpus), and each asserts the boosted path answered.
+The old test that expected a missing value to keep the ordinal scorer is gone.
+
+### Not done
+
+Cold on S3, EC2, a 100M-row segment (the cap now applies to what the segment holds, so a sparse 100M-row column of 10 percent coverage would fit where a dense one would not), and ordering segments by their best bound.
+
 ## Round BW32: attribute-boosted BM25 opens only the windows that can reach the kth total (7.4 to 19 times at 1 client warm, 3.3 to 4.3 times cold, identical answers)
 
 `Sum(BM25, weight * attribute)` over a numeric attribute with **no filter dictionary** (`filterable: false`) had no stream to draw from (BW28 streams need the dictionary), so it
@@ -20261,6 +20365,142 @@ Nothing in the tree changed except the `g29_arms.py` driver. The measurement swi
 - A 20 percent filter's cost is the recall in thin pockets, not the typical query: the typical query has its answer after 179 expansions and the beam is sized for the tail. Cutting the walk for the typical query needs a per-query signal of difficulty (a pocket detector), which is the next thing to try; fixed widths, survivor counts, patience, and gating do not do it.
 - The M4 run directory is deleted, and nothing of mine is running there.
 
+## Round TF1: text segment format 8 is 20.3 percent smaller and its cold dictionary reads 24 percent fewer bytes (identical answers; warm and cold times within 2 percent of v0.1.86)
+
+Question: how much of the 208.8 MB of text segments on 1M MS MARCO (40 percent of the store) is checksum framing, padding, and fields a reader can derive, and can a new segment format drop it without weakening integrity (C45's size table; Sol 14:25 #2 and 15:25 #4)?
+
+### Measure first (offline, `tf1_measure.py` on the fixture's eight `fts.1.bft` files)
+
+Savings by section, as a share of the 208.8 MB (cumulative; 300 cold queries routed to the dictionary bundles their terms fall in, whole bundle fetched):
+
+| Change | MB | Percent of text bytes | Cold dictionary bytes per query (mean, ratio to today's 824 KB) |
+| --- | ---: | ---: | ---: |
+| a: record size word (4.95), record CRC (4.95), short-term block CRCs (5.42) | 15.3 | 7.3 | 0.908 |
+| b: FST padding | +13.1 | 13.6 | 0.833 |
+| c1: first posting offset implicit for short terms (9.89), position offset as a varint from the bundle's base (7.55) | +17.4 | 21.9 | 0.731 |
+| c2: single-block bounds derived from the fetched postings | +4.4 | 24.1 | 0.705 |
+| d: rare-term row-ID lists, df at most 8, on top of the above | +13.4 (10.1 bundle bytes, 3.3 positions) | 6.4 | not built |
+
+The stop rule (a to c under 15 percent of both) did not trigger. Not built: c2 (2.1 percent for rebuilding `max_tf` and `min_length` from postings and document lengths) and d. For d, 176 of 300 queries have a term with df at most 8 (mean 2.1 documents to retokenize, p90 6, max 13). Retokenizing is nothing (3.2 microseconds a passage,
+`tf1_tokcpu`), but the documents' text is a dependent read wave on a cold query (about 25 ms each against a 114 ms query), for 3.5 to 6.4 percent of the segment bytes.
+
+### Format 8
+
+Written for every new segment; format 7 stays readable (SPEC 25: no setting). The reader decides by the footer's version.
+
+- A bundle is `FST length | reserved bytes | position base (u64) | FST | padding | records and short postings`. The FST's reservation is now the fixed point of its own length (two or three rebuilds), so padding is a few bytes instead of 13.1 MB.
+- A term record has no size word and no CRC. Without positions it is `first posting offset (long terms only)` and, per block, `first`, `last - first`, `max_tf`, `min_length`, and `size` as varints. With positions it adds the term's position offset (a varint from the bundle's base) and, per block, `positions_size` and the position CRC. A short term's postings start where its record ends; a long term (more than 32 blocks) keeps a varint offset and a CRC per block.
+- **Integrity is no weaker.** The bundle CRC (in the chunk index, so in the manifest header) covers every record and every short-term posting block, and the reader verifies it before using any byte of a bundle. A short-term posting range is served only from a bundle that passed (`read_slim_ranges`; a range inside the dictionary region never goes to the backend), so dropping its own CRC removes a duplicate check, not a check. Long-term blocks (read by range) and every position block (outside the bundle) keep their CRCs and are verified as before. A record that claims a posting range outside its bundle, or a short term's block outside the bundle, is rejected.
+- Tests (`compact.rs`, 4 new): format 7 and 8 built from the same documents give identical terms, block bounds, decoded postings, position bytes, score bits, and phrase answers (with and without positions), and 8 is at least 10 percent smaller; a **format-7 segment written by v0.1.86** (`tests/fixtures/v7_segment.bft`, 186 KB, generated by `tf1_fixture.rs` before the change) still opens and answers the same as format 8 built from the same documents, and `upgrade_segment` returns it unchanged; flipping any single byte (every 13th inside the bundles, every 97th elsewhere) either fails the query or leaves every answer unchanged, never a silent difference; truncated or over-long slim records are rejected.
+
+- **Downgrade.** v0.1.86 and older readers do not know version 8: `SegmentReader::open` and `open_with_header` reject a footer version outside 1 to 7 with `unknown text segment format` before reading anything else, so they refuse a v8 segment cleanly and never misread it. There is no path back (SPEC 25): a namespace written by this version needs its text indexes rebuilt from the documents to go back to an older release.
+
+### Result 1: bytes and build time
+
+Same documents, five 200,000-passage slices of the corpus, `tf1_build` (format 8) against the v0.1.86 writer:
+
+| Slice | v0.1.86 | Format 8 | Smaller |
+| --- | ---: | ---: | ---: |
+| 0 to 200K | 39,311,223 | 31,316,985 | 20.3% |
+| 200K to 400K | 39,911,066 | 31,755,589 | 20.4% |
+| 400K to 600K | 39,792,013 | 31,690,970 | 20.4% |
+| 600K to 800K | 39,807,202 | 31,718,115 | 20.3% |
+| 800K to 1M | 40,008,222 | 31,807,284 | 20.5% |
+| Total | 198,829,726 | 158,288,943 | **20.4%** |
+
+The same 200K rows loaded by the engine into a fresh store (one batch, one segment, `store-base3` against `store-new3`): 39,311,247 against 31,317,009 bytes, **20.3 percent**. (Loading all 1M rows through the engine gives different segment layouts run to run, so whole-store sizes are not comparable: two loads with the same binary gave 7 and 8 text segments of 207.4 and 211.6 MB.) Against format 7 written without its old padding (which this tree also drops) the saving is 15.4 percent. Build time: the finish step (the transcode into bundles) took 1.4 to 2.0 s for 200K rows on format 7 and on format 8 alike; the difference is below the VM's noise, and the fixed-point FST rebuilds a bundle two or three times.
+
+Cold dictionary bytes per query on those two real segments (300 queries, `tf1_cold_bytes.py`): **114.5 KB to 86.8 KB at the mean (0.758 times), p50 106.4 to 80.4 KB, p90 176.5 to 134.8 KB**; bundle bytes in all 23.96 to 15.96 MB. At 1M rows (8 segments, 0.82 MB of bundles a cold query) that is 0.2 MB of the 3.3 MB C45 measured. The local store's GET counters did not move with it (34.9 to 34.5 KB a cold query on both), so they do not see the bundle reads; the table above is the model on real bundle lengths.
+
+### Result 2: answers and timing
+
+`tf1_ab.py`: both builds run at once on their own store of the same 200K rows (fresh processes, read-only, `file://`), every phase alternates between them at its finest grain (queries back to back with the order flipping, whole passes alternating for 16 clients, a cache drop before each cold query), 300 BM25 queries and 100 of them with a two-word `ContainsTokenSequence` filter, 12 rounds.
+**All 400 answers (ids and score values) are identical** in every run.
+
+Ratios of the format-8 build to v0.1.86 (below 1 is faster for latency and above 1 for QPS), two arm orders because the arm listed first reads 2 to 5 percent faster whichever build it is (the control row shows it):
+
+| Run | warm c1 p50 | warm c1 min p50 | warm c16 p50 | warm c16 QPS | cold p50 | cold min p50 | cold p90 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A is v0.1.86 on format 7, B is the new build on format 8 (12 rounds) | 1.057 | 1.031 | 1.005 | 1.048 | 0.991 | 0.969 | 0.974 |
+| the same, an earlier 10-round run | 1.099 | | 0.970 | 1.007 | 1.029 | | 0.945 |
+| A is the new build on format 8, B is v0.1.86 (12 rounds, ratios inverted to new over old) | 0.981 | 0.980 | 0.989 | 1.049 | 0.986 | 1.001 | 0.978 |
+| **Geometric mean of the two 12-round orders** | **1.018** | **1.005** | **0.997** | **1.048** | **0.989** | **0.985** | **0.976** |
+| Control: v0.1.86 against the new build, both on the same format-7 store (B over A) | 1.010 | 1.023 | | | 1.015 | 1.008 | 1.004 |
+
+"min" is each query's best time over the rounds (load from other workers only adds time). The VM's load average was 9 to 16 from other workers' benchmarks during every run (no quiet window was requested), so single runs move by several percent; the control (two different builds on the same store) read 1 to 2.5 percent
+at 1 client, and one 16-client control cell moved 30 percent (QPS 0.705 times, a load spike). With the two arm orders averaged, **no cell is more than 1.8 percent slower than v0.1.86** (warm 1 client p50 1.018, its min 1.005), warm at 16 clients is equal in latency and 4.8 percent higher in QPS, and cold is 1 to 2.4 percent faster
+(fewer bytes to fetch and checksum). The first order alone read the warm 1 client p50 as 5.7 to 9.9 percent slower, which the swapped order reversed (0.981), so that figure was the arm order, not the format.
+
+### Pass or fail
+
+- At least 15 percent fewer text segment bytes: **met** (20.3 to 20.5 percent against the v0.1.86 writer on the same documents).
+- Identical ordered IDs and score bits on 300+ queries including phrase queries: **met** (400 queries in every run, plus the bit-for-bit unit test over every term).
+- Nothing slower than 3 percent: **met with the two arm orders averaged** (worst cell 1.8 percent, warm 1 client p50); single orders vary by about 5 percent on this loaded VM.
+- Old-format segments still read: **met** (the v0.1.86 fixture).
+
+### Resources
+
+Local only: the 1M corpus and fixture store were copied to `.scratch/tf1/`, two `scale-server` builds (v0.1.86 and this tree) and about 700 MB of local stores, all deleted. Scripts: `tf1_measure.py`, `tf1_ab.py`, `tf1_cold_bytes.py` (`crates/bf-engine/examples/`), and `tf1_terms.rs`, `tf1_build.rs`, `tf1_fixture.rs`, `tf1_tokcpu.rs` (`crates/bf-text/examples/`; `tf1_build` needs `--features legacy-fixtures`).
+
+## Round G30: a delta tier takes a namespace from 19,000 to 7,600 q/s because its IVF search is half the work, not because of the response path; an IVF-seeded filtered walk is 1.4 to 1.5 times at IVF's recall and its seeds do nothing
+
+**Setup:** Round G27's and G29's (the Apple M4, shared Mac mini, 10 cores, 16 GB; full BEIR NQ, 2,681,468 rows, 1,024-d f16 cosine; the frozen v0.1.19 fixture; release binaries; the graph promoted the ordinary way with a copy of `g15_promote.py`, `g30_promote.py`, which runs the store writable with indexing on so the automatic recluster can publish a delta; the native driver, 16 connections, 15 seconds per arm for item 1 and 8 for item 2, after a serial quality pass over 1,000 queries; `top_k` 10, IDs only; recall@10 against the exact top 10 or the exact filtered top 10). Items ran on promoted servers through a temporary switch file the server re-read every 250 ms (`g30_arms.py`). The measurement build is `a527622` in the branch history (the temporary switch, the multi-tier typed path, and the seeded walk); it is reverted in `98a8fe0`. Two servers were promoted to usable (`ef` 125 and 100; graph ready at 15 to 16 minutes, usable at 34 to 36), and two more promotions on a store that already had its delta did not finish (below), so compare arms within a server only.
+
+### 1. Typed ID path with a delta tier: not built to ship; the delta's IVF search is the cost, and the delta has no graph
+
+**Measured first.** A delta (`g30_rewrite.py`: the last 5 percent of the rows, 134,073, rewritten with the same vectors and a new `title` in 37 seconds) was published by the automatic recluster 2.4 seconds after the writes (one slab, 654 leaves, built on the base's coarse cells).
+
+| Store, same server (`ef` 100, recall@10 0.9605 to 0.9608) | q/s | p50 / p99 (ms) | server CPU per query |
+|---|---:|---|---:|
+| no delta, typed path | 19,100 and 17,573 (first server: 20,059, 20,100, 19,813 at `ef` 125) | 0.71 / 1.8 | 475 to 518 us |
+| 5 percent rewritten, a delta tier, base graph ready, v0.1.86 | **7,629 and 7,637** | 1.84 / 5.6 | 1,186 us |
+| the same, no graph at all (IVF on both tiers) | 2,064 and 2,073 | 6.2 / 28 | 4,543 us |
+
+The delta store runs at **0.40 times** the no-delta store's rate, so the stop rule (within 15 percent) does not apply, and the loss is not the response path. A `sample` of the server under the driver (1 ms, 10 s, delta store, v0.1.86 behavior; busy samples about 1,900): the delta tier's IVF search (`ann_dir::search` under `from_slabs`) is **953 samples (50 percent)**, the base graph's walk (`candidates_with_norms`) 355 (19 percent), reading and hydrating the delta's rows' IDs 117, and the rest (tier placement and masks, `merge_tail`, response assembly, HTTP) about a quarter. The typed path (G18) saved 209 of 602 us on a single tier; the part of this query that is not a search is about a quarter of 1,186 us (about 300 us), so the same saving takes it to about 1,000 us, **about 1.2 times, under the bar of 1.3 times** (a free typed path would still leave the 950 us of searches).
+
+**The premise did not hold: the delta tier has no graph beside a usable base graph.** I wrote the typed path over a base and its deltas (each tier from its own ready graph, the union of their top `k`, the shadowing masks, the coverage check, and the tail merge, all in `ids_path.rs`), with a unit test that writes 140 rows (100 rewrites and 40 new) over a 2,500-row store, runs a delta recluster, builds both graphs, and compares the typed body to the general path's byte for byte at five `k` over nine queries, then writes a row (and deletes one) after the delta and finds both in the next typed answer. It passed, and it would serve if both graphs were ever ready together, but on the live server they are not:
+
+- The delta's graph builds in 16 s (134,073 rows, 180 MB resident), but in the promotion that started on a store that already had its delta, it was retired after calibration (about 5 minutes after it was built), and the base's graph, which lost the one build slot to the delta at the same 10-minute dwell, was told to retry in 30 minutes. Both entries show `retry_seconds` of 1,100 to 1,500 and no calibration. A promotion that started on a store with no delta promoted the base in 34 minutes. Writing the delta afterwards left the base graph serving while no ordinary heat ran (the 7,600 q/s above), and about two minutes after I resumed the heat (800 q/s) its entry lost its graph and calibration and was told to retry in 30 minutes (the third server; the same happened about five minutes after the write on the first server). I did not find why the calibration retires the base's graph in this shape (the paired recall of the graph plan against the IVF plan read 0.937 against 0.958 over 19 samples, and the cost block measures only when exactly one graph answered, `warm_graph/cost.rs`); with a delta, a promoted base does not stay promoted under traffic.
+- With the base graph usable, the delta's entry builds nothing until its own 10-minute dwell passes and then competes for the same slot; a delta that is rebuilt (the recluster's `delta` rule rebuilds it as rows arrive) restarts that dwell.
+- A candidate that ran the base's walk and found afterwards that the delta had no graph (declining only then) cost 5,780 to 5,816 q/s against v0.1.86's 7,629 and 7,637 (1,581 against 1,186 us): a typed path over tiers has to check every tier's readiness first.
+
+**Not shipped:** the multi-tier typed path (the measurement build, `a527622` and its test in `6b391e1`) is reverted. What would change the delta store's rate is the delta tier's search, which is half its CPU: a promoted delta graph (not measured: its query cost against its IVF's about 0.6 ms of the 1.19), a cheaper IVF probe for a small tier, or merging the delta into the base sooner. The next experiment is to let the delta's graph calibrate against the delta's own IVF cost (the cost block measures only when exactly one graph answered, `warm_graph/cost.rs`), give the base and the delta separate build slots, and then put a typed path over the two tiers. The candidate's and v0.1.86's responses were identical (SHA-256 of 1,000 queries' rows, `054034f9b1f5a64a` in all four arms), which only shows the candidate declined to the general path here. The write-then-query check was only run as the unit test above; the HTTP check I wrote (`g30_wtq.py`) was not run and is not in the tree.
+
+### 2. IVF-seeded filtered walk: killed (1.46 times at IVF's recall, bar 1.5 times; the seeds do nothing, the walk does the work; slower and lower-recall than the exact scan at 5 and 10 percent)
+
+**Built.** A one-bit signature per IVF leaf (the bitwise majority of its rows' codes; 13,392 leaves, built once in 0.21 s from the entry's row locations) ranks the leaves against the query's signs (a Hamming scan of 1.7 MB). The nearest leaves that hold an allowed row each seed the walk with their allowed rows nearest the query by one-bit code. A best-first walk then runs over the whole graph with every node a stepping stone and only allowed nodes entering a result beam of `ef` (the one-bit screen as before, against the result beam's tail), and it stops when the nearest unexpanded node is farther than the farthest result, or at an evaluation cap. The allowed nodes are one bit per node, built once per filter and cached by the mask's identity. The 30 nearest by SQ8 go to the exact rerank as before. Its unit test (in `a527622`) checked that only allowed rows come back and that recall is at least 0.95 against the exact scan on clustered rows.
+
+**Measured** (one promoted server, `ef` 125, the native driver, 16 connections, 8 seconds per arm after a serial quality pass over 1,000 queries; `top_k` 10, IDs only; the baseline arm is v0.1.86's behavior and ran at the start and the end of the sweep):
+
+| Case | v0.1.86 q/s, recall | seeded, `ef` 200 | `ef` 400 | `ef` 800 |
+|---|---|---|---|---|
+| id-20 | 1,237 to 1,242, 0.9951 (IVF 0.9943) | 4,218 (3.4x), 0.9905 at `ef` 300 | 3,323 (2.7x), 0.9919 | **1,805 (1.46x), 0.9943** |
+| sc-20 | 1,166 to 1,235, 0.9966 (IVF 0.9963) | 4,572 (3.8x), 0.9896 | 2,711 (2.2x), 0.9941 | 1,521 (1.23x), 0.9965 |
+| id-10 | 1,615, 1.0000 (scan) | 3,618, 0.9910 | 1,936, 0.9942 | 994, 0.9971 |
+| sc-10 | 1,577, 0.9999 (scan) | 2,657, 0.9934 | 1,480, 0.9968 | 793, 0.9984 |
+| id-5 | 2,821, 1.0000 (scan) | 2,103, 0.9930 | 1,067, 0.9967 | 531, 0.9981 |
+| sc-5 | 2,718, 1.0000 (scan) | 1,728, 0.9951 | 907, 0.9982 | 467, 0.9996 |
+
+More points at 20 percent, `id-20` (q/s, recall): `ef` 500 2,771, 0.9925; 600 2,357, 0.9931; 1,000 1,465, 0.9950. `sc-20`: 500 2,296, 0.9952; 600 1,953, 0.9960; 1,000 1,251, 0.9972. An evaluation cap that is too small is what held recall under 0.992 in the first sweep (`ef` 800 with a 16,000 cap: 2,096 at 0.9919; uncapped: 1,805 at 0.9943).
+
+- **The 20 percent bar is not met.** Interpolated to IVF's recall, the walk is 1.46 times today's q/s on `id-20` and about 1.4 to 1.5 times on `sc-20` (the bar was 1.5 times at recall at least IVF's). At lower recall it is 2.2 to 3.8 times faster, so the walk itself is cheaper than the 4,000-wide post-filter beam, but the cost to reach IVF's recall is the same curve G29 found: the recall in thin pockets needs the width.
+- **The IVF seeding is not what helps.** One seed from one leaf (`leaves=1`, `per=1`) gives the same recall and q/s as 32 leaves or 64 leaves with two seeds each (`id-20`, `ef` 800: 1,820 at 0.9942, 1,811 at 0.9942, 1,805 at 0.9943; `sc-20`: 1,535, 1,530, 1,521 at 0.9965). The graph's own entry works as well on a scattered filter as a seed in each nearby leaf, so the blind-sample failure G28 saw on `sc-5` (recall 0.8588) was the early stop, not the seeds' placement.
+- **5 and 10 percent: not shipped.** Today's scan is exact (recall 1.0000) at 1,615 to 2,821 q/s. The walk is faster than the scan only at `ef` 200 on 10 percent (2.2 and 1.7 times, at recall 0.991 and 0.993) and it is slower than the scan at 5 percent at every width I tried (the allowed rows are sparse, so the ball holding `ef` of them holds twenty times as many stepping stones). The curve is above; recall 1.0000 is not reached at any width.
+
+**Pass: at least 1.5x at 20 percent at recall at least IVF's, with `sc-5` and `sc-10` recall no lower than today's. Not met on either. Killed.**
+
+Of the arm the coordinator added after the start of the round (Sol 18:25 #2, the 600-survivor walk followed by exact scans of the best hits' leaves), I did not build it: the filtered walk above already gives 1,805 q/s at recall 0.9943 on `id-20` (the second note's bar, 1,340 q/s, was set from G29's server, whose today's rate was 1,030; here today is 1,237, and 1.3 times that is 1,608), but not at IVF's recall on `sc-20`, and `id-50` on the delta server (base graph and delta IVF, so diluted) gave 2,907 q/s at 0.9921 for the walk against 2,586 at 0.9923 for today's walk, so it holds there (1.12 times). The `ef` has to scale with the filter's share (20 percent wants 800, 50 percent 800 to 1,600), and the leaf seeding adds nothing, so a shipped version would be the filtered walk from the graph's own entry with an `ef` rule per share; that is a follow-up round, not this one.
+
+### Not shipped
+
+Nothing in the tree changed except the drivers (`g30_arms.py`, `g30_promote.py` with `G30_GRAPHS` and `G30_STORE`, `g30_rewrite.py`). The temporary switch, the multi-tier typed path, the leaf index, and the seeded walk are in `a527622` and `6b391e1` and removed in `98a8fe0`.
+
+### Notes
+
+- The base and the delta cannot both be promoted today: one build slot, a 30-minute retry for the one that loses it, and a 10-minute dwell (I saw both entries' heat reset to zero once while only filtered queries ran with the heater paused, which the graph's heat does not count). That, not the response path, is why a store with a delta is a 7,600 q/s store.
+- **Why the graphs go, from reading the code (not yet isolated by a run).** (1) The slot race is certain: `construct_hot_graph` returns `Ok(None)` when the one `BuildSlot` is busy, and the build task's completion handler sets `retry = now + RETRY` (30 minutes) for every outcome, so the entry that loses the slot waits 30 minutes. (2) The retirement is `Cache`'s `feedback` rejecting a settled entry with at least 128 samples that is not `usable`; `usable` needs a serving effort, a measured `graph_ratio`, and `rate * 86400 * ivf_seconds * (1 - graph_ratio) >= 2 * build_seconds`. Which term fails is not known. Suspects: the cost block times only when exactly one graph answered (`cost.rs`), the heat rate is a ramping average that decays to zero over idle gaps (and `first` restarts after 60 seconds without a query), and `ivf_seconds` is an average of what the last queries cost, which in a base-plus-delta plan includes the delta's IVF search. The next run should print those terms when it rejects, on a store that already has its delta.
+- The M4's run directory and its store clones are deleted, and nothing of mine is running there.
+
 ## Round RA1: a restarted server adopts a finished recluster build
 
 A server killed after its last slab upload and before the install used to rebuild from scratch on restart and leave
@@ -20383,3 +20623,29 @@ an outage with indexing off, a smaller memory limit than before, or several writ
 
 The EC2 instance (r7g.xlarge, about 1.4 hours, about $0.40), its key pair, and its security group are gone; no S3 prefix
 was used.
+### Review fixes (Round RA1b)
+
+An independent review found four problems, now fixed in the one path:
+
+1. **GC could reclaim an adopted tier before it installed.** A live build refreshes its build record until its
+   outcome, but an adopted tier was protected only by its `built-<id>.json`, which stops protecting one hour after it
+   was written. An adopted tier now has a hold: a build record naming every object, rewritten every 10 minutes until
+   the install has an outcome, as a live build's is. Its wait is capped at the hour minus the record's age, and a tier
+   that times out or whose waiter is cancelled is withdrawn, so a later pass cannot install it unprotected. Two tasks
+   that adopt the same record no longer delete each other's record or hold.
+2. **A manual recluster adopted a build with other settings.** The record keeps the build's `cells`, `cluster_rows`,
+   and `max_slab_rows`; a foreground recluster adopts only an exact match (the automatic path takes any, as it chooses
+   its settings only after the check), and the report carries the build's real leaf population and cluster count.
+3. **Storage errors aborted the build, or deleted a good record.** A record, pin, or WAL object that vanishes while
+   being checked now means "do not adopt"; a transient error means "skip adoption this time" and deletes nothing.
+4. **An unreadable record and GC.** GC already skips every record older than the hour; a fresh record it cannot read
+   still fails closed, and a test now pins both.
+
+Measurement found a fifth: checking objects over 1 MiB used `head`, whose size counts the 24-byte storage header that a
+slab's recorded size excludes, so every real tier was rejected as missing and no record was written (the fault tests
+use small slabs). Large objects are now checked by their edge ranges alone, with a unit test over 2 MiB.
+
+Re-run of the 600K NQ measurement on the review-fix binary (the VM was loaded, load average about 17 against 5 in
+the first run, so absolute times are higher): unchanged restart **3.7 s** with 0 slab objects written; one row
+written before the restart 31.3 s (rebuilt); record absent 33.2 s. Adoption still installs about 9 times faster, with
+nothing re-uploaded, and the changed case behaves as before.

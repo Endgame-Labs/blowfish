@@ -1538,23 +1538,37 @@ pub(crate) async fn projected_rows_with(
     trace_hydration(trace_start, docs_key, "data", rows.len());
     Ok(docs)
 }
-/// Every row's value of one scalar column as `f64` (the way `Attribute` reads it), or `None` when
-/// the column is missing or some row has no numeric value in it. The blocks are decoded one after
-/// another with no per-row document, and nothing is added to the decoded block cache: a whole
-/// column would evict the blocks other queries share.
+/// One scalar column of a segment as `f64`s, the way `Attribute` reads it: the rows with a numeric
+/// value and those values in row order. Every other row (no value, null, or not a number) reads as 0.
+pub(crate) struct NumericColumn {
+    /// The rows that hold a number.
+    pub present: RoaringBitmap,
+    /// Their values, in row order.
+    pub values: Vec<f64>,
+}
+
+/// A scalar column's numeric values (see `NumericColumn`; a column the segment lacks has none), or
+/// `None` as soon as the values read so far, at 8 bytes each, would take more than `max_bytes`. The
+/// blocks are decoded one after another with no per-row document, and nothing is added to the
+/// decoded block cache: a whole column would evict the blocks other queries share.
 pub(crate) async fn numeric_column(
     store: &Storage,
     segment: &Segment,
     attribute: &str,
-) -> Result<Option<Vec<f64>>, ApiError> {
+    max_bytes: u64,
+) -> Result<Option<NumericColumn>, ApiError> {
     let docs_file = segment.files.get("docs").ok_or_else(corrupt)?;
     let reader = ObjectReader::new(store, docs_file);
     let dir = directory(&reader).await?;
-    let Some(col) = dir.columns.get(attribute).filter(|c| c.vector.is_none()) else {
-        return Ok(None);
-    };
     let rows = segment.row_count as usize;
-    let mut out = Vec::with_capacity(rows);
+    let mut out = NumericColumn {
+        present: RoaringBitmap::new(),
+        values: Vec::new(),
+    };
+    let Some(col) = dir.columns.get(attribute).filter(|c| c.vector.is_none()) else {
+        return Ok(Some(out));
+    };
+    let mut seen = 0usize;
     for batch in col.blocks.chunks(64) {
         let ranges = batch
             .iter()
@@ -1566,14 +1580,18 @@ pub(crate) async fn numeric_column(
                 return Err(corrupt());
             }
             for value in decode_column(&data, col, b)? {
-                match value.as_ref().and_then(Value::as_f64) {
-                    Some(x) => out.push(x),
-                    None => return Ok(None),
+                if let Some(x) = value.as_ref().and_then(Value::as_f64) {
+                    out.present.insert(seen as u32);
+                    out.values.push(x);
                 }
+                seen += 1;
+            }
+            if out.values.len() as u64 * 8 > max_bytes {
+                return Ok(None);
             }
         }
     }
-    if out.len() != rows {
+    if seen != rows {
         return Err(corrupt());
     }
     Ok(Some(out))
