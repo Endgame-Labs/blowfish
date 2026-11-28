@@ -681,6 +681,7 @@ impl Job {
             }
             Err(e) => tracing::warn!(error = %e, "recluster: build records not listed"),
         }
+        crate::adopt::forget(store, ns, &self.id).await;
     }
 }
 impl Drop for Job {
@@ -735,6 +736,8 @@ pub(crate) async fn building_prefixes(
             out.push(object.key);
         }
     }
+    // Finished builds a restart may still adopt.
+    out.extend(crate::adopt::protected(store, ns).await?);
     Ok(out)
 }
 
@@ -1074,6 +1077,10 @@ impl Engine {
         if target.segments.is_empty() {
             return Ok(None);
         }
+        // A finished build an earlier run left needs no memory, no disk, and no rebuild.
+        if let Some(report) = self.adopt_built(ns, &target, attr, false).await? {
+            return Ok(Some(report));
+        }
         // Beside a base build, a delta takes half the memory (the base sized its slabs first).
         let beside = kind == Kind::Delta && BASE_RUNNING.load(Ordering::Acquire);
         let Some(max_slab_rows) = slab_rows(self, beside) else {
@@ -1130,10 +1137,45 @@ impl Engine {
         if let Some(prestage) = &prestage {
             prestage.publish(&built.set);
         }
-        let mut rx = self.0.jobs.stage(ns, &opts.attribute, built.set, target);
+        // A restart can adopt the tier from here on: the record names the finished objects.
+        self.record_built(ns, &job.id, target, &opts.attribute, &built.set)
+            .await;
+        let rx = self.0.jobs.stage(ns, &opts.attribute, built.set, target);
+        let installed = self.wait_installed(ns, rx, drive).await?;
+        // Installed, the manifest protects the tier's objects; dropped, they are orphans.
+        if installed && let Some(prestage) = prestage {
+            prestage.activate();
+        }
+        job.finish(&self.0.store, ns).await;
+        let seconds = started.elapsed().as_secs_f64();
+        metrics::histogram!("blowfish_recluster_build_seconds").record(seconds);
+        if !installed {
+            metrics::counter!("blowfish_recluster_builds_total", "outcome" => "discarded")
+                .increment(1);
+            return Err(ApiError::new(
+                409,
+                "the built tier was not installed: its segments or base changed meanwhile",
+            ));
+        }
+        metrics::counter!("blowfish_recluster_builds_total", "outcome" => "installed").increment(1);
+        metrics::counter!("blowfish_recluster_rows_total").increment(built.report.rows);
+        Ok(recluster::ReclusterReport {
+            seconds,
+            ..built.report
+        })
+    }
+
+    /// Wait until an index pass installs the staged tier (`true`), or drops it or the wait runs out
+    /// (`false`). `drive` runs the index passes from here; otherwise the background indexer does.
+    async fn wait_installed(
+        &self,
+        ns: &str,
+        mut rx: tokio::sync::watch::Receiver<Option<bool>>,
+        drive: bool,
+    ) -> Result<bool, ApiError> {
         let deadline = Instant::now() + INSTALL_TIMEOUT;
         let mut failures = 0;
-        let installed = loop {
+        Ok(loop {
             if let Some(outcome) = *rx.borrow() {
                 break outcome;
             }
@@ -1156,28 +1198,30 @@ impl Engine {
             } else {
                 let _ = tokio::time::timeout(Duration::from_secs(5), rx.changed()).await;
             }
-        };
-        // Installed, the manifest protects the tier's objects; dropped, they are orphans.
-        if installed && let Some(prestage) = prestage {
-            prestage.activate();
-        }
-        job.finish(&self.0.store, ns).await;
-        let seconds = started.elapsed().as_secs_f64();
-        metrics::histogram!("blowfish_recluster_build_seconds").record(seconds);
-        if !installed {
-            metrics::counter!("blowfish_recluster_builds_total", "outcome" => "discarded")
-                .increment(1);
-            return Err(ApiError::new(
-                409,
-                "the built tier was not installed: its segments or base changed meanwhile",
-            ));
-        }
-        metrics::counter!("blowfish_recluster_builds_total", "outcome" => "installed").increment(1);
-        metrics::counter!("blowfish_recluster_rows_total").increment(built.report.rows);
-        Ok(recluster::ReclusterReport {
-            seconds,
-            ..built.report
         })
+    }
+
+    /// Install a finished tier adopted from an earlier run, as a build's own tier would be.
+    pub(crate) async fn install_adopted(
+        &self,
+        ns: &str,
+        attr: &str,
+        set: SlabSet,
+        target: &Target,
+        drive: bool,
+    ) -> Result<bool, ApiError> {
+        // Compaction leaves the covered segments alone from here until the tier is installed.
+        let key = (ns.to_string(), target.kind);
+        self.0.jobs.lock().building.insert(
+            key.clone(),
+            set.covered.iter().map(|c| c.segment.clone()).collect(),
+        );
+        let inner = self.0.clone();
+        let _clear = scopeguard(move || {
+            inner.jobs.lock().building.remove(&key);
+        });
+        let rx = self.0.jobs.stage(ns, attr, set, target);
+        self.wait_installed(ns, rx, drive).await
     }
 
     /// Register a build: its covered segments (compaction leaves them alone) and its first build
@@ -1289,10 +1333,17 @@ impl Engine {
                 "no rows outside the base building beside this run",
             ));
         }
+        let attribute = opts.attribute.as_str();
         self.0
             .stop
             .clone()
-            .run(self.build_and_install(ns, &manifest, &target, opts, true))
+            .run(async {
+                if let Some(report) = self.adopt_built(ns, &target, attribute, true).await? {
+                    return Ok(report);
+                }
+                self.build_and_install(ns, &manifest, &target, opts, true)
+                    .await
+            })
             .await
             .unwrap_or_else(|| Err(ApiError::new(503, "the server is shutting down")))
     }
