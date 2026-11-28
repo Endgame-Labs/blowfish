@@ -1058,3 +1058,76 @@ async fn a_restarted_background_indexer_adopts_before_its_first_pass() {
     .expect("the record is deleted once the tier is installed");
     assert!(server.shutdown(Duration::from_secs(30)).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_install_held_up_past_its_window_keeps_its_objects_from_gc() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let uploaded = slab_objects(&store).await;
+    age_build_records(&store).await;
+    // The restarted server adopts the build, and its install publication stalls.
+    let adopter = restarted(&store);
+    faults.hung.store(0, std::sync::atomic::Ordering::Release);
+    faults.hang(Some("ns/t/manifest/"));
+    let install = tokio::spawn({
+        let (adopter, opts) = (adopter.clone(), options(scratch.path()));
+        async move { adopter.recluster("t", &opts).await }
+    });
+    faults.hung().await;
+    faults.hang(None);
+    // Its record's window is over (as an hour on, which a bucket's clock cannot be made to show).
+    for record in records(&store, "built").await {
+        store.delete(&record).await.unwrap();
+    }
+    // GC on another server must still keep the tier the manifest is about to point at.
+    restarted(&store).collect_garbage("t").await.unwrap();
+    assert_eq!(slab_objects(&store).await, uploaded);
+    install.abort();
+    let _ = install.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recluster_with_other_options_does_not_adopt_and_an_equal_one_reports_the_real_layout() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let engine = restarted(&store);
+    // Explicit settings that differ from the finished build's are honored, not overridden.
+    faults.clear_puts();
+    let other = ReclusterOptions {
+        cells: 2,
+        cluster_rows: 80,
+        ..options(scratch.path())
+    };
+    let built = engine.recluster("t", &other).await.unwrap();
+    assert!(
+        faults.puts("/slabs/") > 0,
+        "the build runs with its own settings"
+    );
+    assert_eq!(built.cluster_rows, 80);
+    assert!(built.clusters > 0);
+    // Same again, from a fresh kill: an exact match is adopted, with the build's real numbers.
+    let (faults, store, engine) = setup().await;
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let first = restarted(&store);
+    faults.clear_puts();
+    let adopted = first
+        .recluster("t", &options(scratch.path()))
+        .await
+        .unwrap();
+    assert_eq!(faults.puts("/slabs/"), 0);
+    assert_eq!(adopted.cluster_rows, 50);
+    assert!(adopted.clusters > 0);
+    // Installed: the adoption's hold records are gone (the dead build's own age out).
+    assert!(
+        records(&store, "build")
+            .await
+            .iter()
+            .all(|k| !k.contains("-hold"))
+    );
+    assert!(records(&store, "built").await.is_empty());
+}

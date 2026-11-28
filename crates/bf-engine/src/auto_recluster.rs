@@ -70,7 +70,7 @@ const DISK_MARGIN: f64 = 1.1;
 /// A build record is rewritten this often; GC honors one for twice as long.
 pub(crate) const RECORD_INTERVAL: Duration = Duration::from_secs(600);
 /// A finished tier the indexer could not install within this long is dropped.
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
+pub(crate) const INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Whether a base build, and a delta build, is running in this process (one of each at a time,
 /// across scoped engines).
@@ -448,6 +448,28 @@ impl Jobs {
             .into_iter()
             .any(|kind| state.pending.contains_key(&(ns.to_string(), kind)))
     }
+    /// Whether a tier with directory `dir` is waiting for `ns`'s next publication.
+    pub(crate) fn is_staged(&self, ns: &str, kind: Kind, dir: &str) -> bool {
+        self.lock()
+            .pending
+            .get(&(ns.to_string(), kind))
+            .is_some_and(|p| p.set.dir.key == dir)
+    }
+    /// Drop the waiting tier with directory `dir` if no task waits for its outcome: its waiter
+    /// gave up or was cancelled, and nothing else keeps its objects safe. A tier another task
+    /// staged in its place (the same tier, adopted twice) has a waiter and stays.
+    pub(crate) fn withdraw_unwatched(&self, ns: &str, kind: Kind, dir: &str) {
+        let mut state = self.lock();
+        let key = (ns.to_string(), kind);
+        if state
+            .pending
+            .get(&key)
+            .is_some_and(|p| p.set.dir.key == dir && p.outcome.receiver_count() == 0)
+            && let Some(p) = state.pending.remove(&key)
+        {
+            discard(ns, &p, "abandoned");
+        }
+    }
     /// The segments of a base building for `ns` in this process.
     fn building_base(&self, ns: &str) -> Option<BTreeSet<String>> {
         self.lock()
@@ -576,12 +598,13 @@ impl Jobs {
         })
     }
     /// Hand a finished tier to the indexer; the receiver says whether it was installed.
-    fn stage(
+    pub(crate) fn stage(
         &self,
         ns: &str,
         attr: &str,
         set: SlabSet,
         kind: Kind,
+        age: Duration,
     ) -> tokio::sync::watch::Receiver<Option<bool>> {
         let (outcome, rx) = tokio::sync::watch::channel(None);
         let mut state = self.lock();
@@ -592,7 +615,8 @@ impl Jobs {
                 attr: attr.to_string(),
                 set,
                 kind,
-                built_at: Instant::now(),
+                // A tier adopted from an earlier run has been waiting since its record was written.
+                built_at: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
                 outcome,
             },
         ) {
@@ -1078,7 +1102,7 @@ impl Engine {
             return Ok(None);
         }
         // A finished build an earlier run left needs no memory, no disk, and no rebuild.
-        if let Some(report) = self.adopt_built(ns, &target, attr, false).await? {
+        if let Some(report) = self.adopt_built(ns, &target, attr, None, false).await? {
             return Ok(Some(report));
         }
         // Beside a base build, a delta takes half the memory (the base sized its slabs first).
@@ -1138,13 +1162,13 @@ impl Engine {
             prestage.publish(&built.set);
         }
         // A restart can adopt the tier from here on: the record names the finished objects.
-        self.record_built(ns, &job.id, target, &opts.attribute, &built.set)
+        self.record_built(ns, &job.id, target, opts, &built.report, &built.set)
             .await;
         let rx = self
             .0
             .jobs
-            .stage(ns, &opts.attribute, built.set, target.kind);
-        let installed = self.wait_installed(ns, rx, drive).await?;
+            .stage(ns, &opts.attribute, built.set, target.kind, Duration::ZERO);
+        let installed = self.wait_installed(ns, rx, drive, INSTALL_TIMEOUT).await?;
         // Installed, the manifest protects the tier's objects; dropped, they are orphans.
         if installed && let Some(prestage) = prestage {
             prestage.activate();
@@ -1169,14 +1193,15 @@ impl Engine {
     }
 
     /// Wait until an index pass installs the staged tier (`true`), or drops it or the wait runs out
-    /// (`false`). `drive` runs the index passes from here; otherwise the background indexer does.
+    /// (`false`). `limit` bounds the wait. `drive` runs the index passes from here; otherwise the background indexer does.
     pub(crate) async fn wait_installed(
         &self,
         ns: &str,
         mut rx: tokio::sync::watch::Receiver<Option<bool>>,
         drive: bool,
+        limit: Duration,
     ) -> Result<bool, ApiError> {
-        let deadline = Instant::now() + INSTALL_TIMEOUT;
+        let deadline = Instant::now() + limit;
         let mut failures = 0;
         Ok(loop {
             if let Some(outcome) = *rx.borrow() {
@@ -1202,31 +1227,6 @@ impl Engine {
                 let _ = tokio::time::timeout(Duration::from_secs(5), rx.changed()).await;
             }
         })
-    }
-
-    /// Hand a finished tier adopted from an earlier run to the indexer: compaction leaves its
-    /// covered segments alone from here until it is installed.
-    pub(crate) fn stage_adopted(
-        &self,
-        ns: &str,
-        attr: &str,
-        set: SlabSet,
-        kind: Kind,
-    ) -> tokio::sync::watch::Receiver<Option<bool>> {
-        self.0.jobs.stage(ns, attr, set, kind)
-    }
-
-    /// Install an adopted tier as a build's own would be, and wait for it.
-    pub(crate) async fn install_adopted(
-        &self,
-        ns: &str,
-        attr: &str,
-        set: SlabSet,
-        kind: Kind,
-        drive: bool,
-    ) -> Result<bool, ApiError> {
-        let rx = self.stage_adopted(ns, attr, set, kind);
-        self.wait_installed(ns, rx, drive).await
     }
 
     /// Register a build: its covered segments (compaction leaves them alone) and its first build
@@ -1343,7 +1343,10 @@ impl Engine {
             .stop
             .clone()
             .run(async {
-                if let Some(report) = self.adopt_built(ns, &target, attribute, true).await? {
+                if let Some(report) = self
+                    .adopt_built(ns, &target, attribute, Some(opts), true)
+                    .await?
+                {
                     return Ok(report);
                 }
                 self.build_and_install(ns, &manifest, &target, opts, true)

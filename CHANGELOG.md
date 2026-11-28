@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A restarted server adopts a recluster build that finished but was not installed, instead of rebuilding it:** A server killed after the last slab upload and before the install used to rebuild the tier from scratch and leave the uploaded slabs for GC. The job now writes a record of the finished tier (`ns/<ns>/indexer/built-<id>.json`) with a fingerprint of its source and a checksum of each object's edges. On restart, before the first index pass, the server adopts the tier if no row was written or deleted, no branch was taken, and every object is intact, and installs it through the ordinary fenced publication; otherwise it rebuilds as before. On 600,000 NQ rows an unchanged restart installs in 2.4 s instead of 38.7 s with no slab uploaded. A tier waiting to install stays safe from GC until its install is decided, and a manual `recluster` with explicit settings adopts only a build made with exactly those. No setting and no format change to the manifest. See Round RA1 in `docs/benchmarks.md`.
+
 ## [0.1.86] - 2026-11-28
 
 ### Changed
