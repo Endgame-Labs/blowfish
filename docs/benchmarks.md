@@ -20500,3 +20500,86 @@ Nothing in the tree changed except the drivers (`g30_arms.py`, `g30_promote.py` 
 - The base and the delta cannot both be promoted today: one build slot, a 30-minute retry for the one that loses it, and a 10-minute dwell (I saw both entries' heat reset to zero once while only filtered queries ran with the heater paused, which the graph's heat does not count). That, not the response path, is why a store with a delta is a 7,600 q/s store.
 - **Why the graphs go, from reading the code (not yet isolated by a run).** (1) The slot race is certain: `construct_hot_graph` returns `Ok(None)` when the one `BuildSlot` is busy, and the build task's completion handler sets `retry = now + RETRY` (30 minutes) for every outcome, so the entry that loses the slot waits 30 minutes. (2) The retirement is `Cache`'s `feedback` rejecting a settled entry with at least 128 samples that is not `usable`; `usable` needs a serving effort, a measured `graph_ratio`, and `rate * 86400 * ivf_seconds * (1 - graph_ratio) >= 2 * build_seconds`. Which term fails is not known. Suspects: the cost block times only when exactly one graph answered (`cost.rs`), the heat rate is a ramping average that decays to zero over idle gaps (and `first` restarts after 60 seconds without a query), and `ivf_seconds` is an average of what the last queries cost, which in a base-plus-delta plan includes the delta's IVF search. The next run should print those terms when it rejects, on a store that already has its delta.
 - The M4's run directory and its store clones are deleted, and nothing of mine is running there.
+
+## Round RA1: a restarted server adopts a finished recluster build
+
+A server killed after its last slab upload and before the install used to rebuild from scratch on restart and leave
+the uploaded slabs for GC. The job now writes a versioned record, `ns/<ns>/indexer/built-<id>.json`, once the
+directory is uploaded, and the next start adopts the finished tier when the source is unchanged
+(`docs/design/auto-recluster.md`, "Adopting a finished build after a restart").
+
+### Fault tests
+
+`crates/bf-engine/tests/auto_recluster.rs`, in-memory store with injected faults, about 10 s each. The kill is a
+build task aborted while its install publication hangs: the build has finished, its record is written, and the
+manifest never changed.
+
+| Case | Result |
+|---|---|
+| Restart, nothing changed | adopts: zero slab PUTs, the same objects, one tier installed, the record deleted, queries right; GC (retention zero) between kill and restart keeps every object |
+| A write, or a delete, before the restart | rejected; rebuilds; the record is deleted, and GC reclaims the rejected build's objects |
+| A branch of the namespace pinned before the restart | rejected; rebuilds |
+| A slab deleted, or one byte of it changed | rejected; rebuilds |
+| A second kill during adoption itself | the next restart adopts with zero slab PUTs; GC between them keeps the build |
+| A background indexer restarting (lease and all) | stages the build before its first index pass and installs it, then deletes the record |
+| A second server after the first installed | finds no record, so it cannot adopt twice |
+
+### NQ restart, measured
+
+Local file store, release build, server pinned to CPUs 0-5 in an 8 GB scope, on the shared VM (load average about 5).
+`bench/nq/adopt.sh` loads the corpus (vectors only), waits for the finished build's record, `kill -9`s the server,
+and snapshots the store; each case restores the snapshot and times process start to the installed tier.
+The full 2,681,468-row fixture did not fit: a restart of it peaked at 20.8 GB of anonymous memory (the first index
+pass after a restart, before this round's change, replays and compacts the load), and it was killed at the 8 GB
+cap. I used the first 600,000 rows instead. Its build takes 31 s, not 231 s, so the absolute gap grows with rows.
+
+| Restart | Time to installed tier | Slab objects uploaded | Recall@10 (500 queries, exact over 600K) |
+|---|---:|---:|---:|
+| Unchanged, adopted | **2.4 s** | **0** | 0.964 |
+| Record absent (the v0.1.86 path) | 38.7 s | 32 slabs and their rows objects | 0.959 |
+| One row written before the restart | 33.8 s (rebuilt, 600,001 rows) | same as above | 0.962 |
+
+Unchanged restarts install 16 times faster (gate: 3 times) with zero slab uploads, and the changed case rebuilds as
+before. The record-absent run is the same binary with the record deleted, which is the v0.1.86 behavior.
+
+The first attempt on the full fixture found a real flaw: adoption was rejected because the first index pass after the
+restart compacted the segments the build had covered (a bulk load's last compaction was still pending when the
+server died), and the recluster trigger only ran after it. Adoption now happens before a namespace's first index
+pass, and staging protects the build's segments from that compaction. A restart within the indexer lease of the dead
+server (30 s) waits for the lease first, as indexing does.
+
+Results are not bit-identical between the adopted tier and a rebuilt one, because the rebuild sees the segments after
+the restart's compaction and so numbers rows differently: 121 of 500 top-10 lists differ in order or membership, with
+recall 0.964 against 0.959. The adopted tier is the very objects the dead build uploaded (zero new objects, edge
+checksums verified).
+
+Known limits: edge checksums do not see a byte changed in the middle of a slab over 1 MiB; the tier adopted after a
+restart has no local prestage copy, so its first queries read slabs through the normal cache; and the restart
+memory peak on the full fixture (20.8 GB) is separate from this round and worth its own look.
+
+### Review fixes (Round RA1b)
+
+An independent review found four problems, now fixed in the one path:
+
+1. **GC could reclaim an adopted tier before it installed.** A live build refreshes its build record until its
+   outcome, but an adopted tier was protected only by its `built-<id>.json`, which stops protecting one hour after it
+   was written. An adopted tier now has a hold: a build record naming every object, rewritten every 10 minutes until
+   the install has an outcome, as a live build's is. Its wait is capped at the hour minus the record's age, and a tier
+   that times out or whose waiter is cancelled is withdrawn, so a later pass cannot install it unprotected. Two tasks
+   that adopt the same record no longer delete each other's record or hold.
+2. **A manual recluster adopted a build with other settings.** The record keeps the build's `cells`, `cluster_rows`,
+   and `max_slab_rows`; a foreground recluster adopts only an exact match (the automatic path takes any, as it chooses
+   its settings only after the check), and the report carries the build's real leaf population and cluster count.
+3. **Storage errors aborted the build, or deleted a good record.** A record, pin, or WAL object that vanishes while
+   being checked now means "do not adopt"; a transient error means "skip adoption this time" and deletes nothing.
+4. **An unreadable record and GC.** GC already skips every record older than the hour; a fresh record it cannot read
+   still fails closed, and a test now pins both.
+
+Measurement found a fifth: checking objects over 1 MiB used `head`, whose size counts the 24-byte storage header that a
+slab's recorded size excludes, so every real tier was rejected as missing and no record was written (the fault tests
+use small slabs). Large objects are now checked by their edge ranges alone, with a unit test over 2 MiB.
+
+Re-run of the 600K NQ measurement on the review-fix binary (the VM was loaded, load average about 17 against 5 in
+the first run, so absolute times are higher): unchanged restart **3.7 s** with 0 slab objects written; one row
+written before the restart 31.3 s (rebuilt); record absent 33.2 s. Adoption still installs about 9 times faster, with
+nothing re-uploaded, and the changed case behaves as before.

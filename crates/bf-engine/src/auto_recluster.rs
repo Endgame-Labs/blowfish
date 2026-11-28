@@ -70,7 +70,7 @@ const DISK_MARGIN: f64 = 1.1;
 /// A build record is rewritten this often; GC honors one for twice as long.
 pub(crate) const RECORD_INTERVAL: Duration = Duration::from_secs(600);
 /// A finished tier the indexer could not install within this long is dropped.
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
+pub(crate) const INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Whether a base build, and a delta build, is running in this process (one of each at a time,
 /// across scoped engines).
@@ -448,6 +448,28 @@ impl Jobs {
             .into_iter()
             .any(|kind| state.pending.contains_key(&(ns.to_string(), kind)))
     }
+    /// Whether a tier with directory `dir` is waiting for `ns`'s next publication.
+    pub(crate) fn is_staged(&self, ns: &str, kind: Kind, dir: &str) -> bool {
+        self.lock()
+            .pending
+            .get(&(ns.to_string(), kind))
+            .is_some_and(|p| p.set.dir.key == dir)
+    }
+    /// Drop the waiting tier with directory `dir` if no task waits for its outcome: its waiter
+    /// gave up or was cancelled, and nothing else keeps its objects safe. A tier another task
+    /// staged in its place (the same tier, adopted twice) has a waiter and stays.
+    pub(crate) fn withdraw_unwatched(&self, ns: &str, kind: Kind, dir: &str) {
+        let mut state = self.lock();
+        let key = (ns.to_string(), kind);
+        if state
+            .pending
+            .get(&key)
+            .is_some_and(|p| p.set.dir.key == dir && p.outcome.receiver_count() == 0)
+            && let Some(p) = state.pending.remove(&key)
+        {
+            discard(ns, &p, "abandoned");
+        }
+    }
     /// The segments of a base building for `ns` in this process.
     fn building_base(&self, ns: &str) -> Option<BTreeSet<String>> {
         self.lock()
@@ -576,23 +598,25 @@ impl Jobs {
         })
     }
     /// Hand a finished tier to the indexer; the receiver says whether it was installed.
-    fn stage(
+    pub(crate) fn stage(
         &self,
         ns: &str,
         attr: &str,
         set: SlabSet,
-        target: &Target,
+        kind: Kind,
+        age: Duration,
     ) -> tokio::sync::watch::Receiver<Option<bool>> {
         let (outcome, rx) = tokio::sync::watch::channel(None);
         let mut state = self.lock();
-        state.building.remove(&(ns.to_string(), target.kind));
+        state.building.remove(&(ns.to_string(), kind));
         if let Some(old) = state.pending.insert(
-            (ns.to_string(), target.kind),
+            (ns.to_string(), kind),
             Pending {
                 attr: attr.to_string(),
                 set,
-                kind: target.kind,
-                built_at: Instant::now(),
+                kind,
+                // A tier adopted from an earlier run has been waiting since its record was written.
+                built_at: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
                 outcome,
             },
         ) {
@@ -681,6 +705,7 @@ impl Job {
             }
             Err(e) => tracing::warn!(error = %e, "recluster: build records not listed"),
         }
+        crate::adopt::forget(store, ns, &self.id).await;
     }
 }
 impl Drop for Job {
@@ -735,6 +760,8 @@ pub(crate) async fn building_prefixes(
             out.push(object.key);
         }
     }
+    // Finished builds a restart may still adopt.
+    out.extend(crate::adopt::protected(store, ns).await?);
     Ok(out)
 }
 
@@ -1074,6 +1101,10 @@ impl Engine {
         if target.segments.is_empty() {
             return Ok(None);
         }
+        // A finished build an earlier run left needs no memory, no disk, and no rebuild.
+        if let Some(report) = self.adopt_built(ns, &target, attr, None, false).await? {
+            return Ok(Some(report));
+        }
         // Beside a base build, a delta takes half the memory (the base sized its slabs first).
         let beside = kind == Kind::Delta && BASE_RUNNING.load(Ordering::Acquire);
         let Some(max_slab_rows) = slab_rows(self, beside) else {
@@ -1130,10 +1161,49 @@ impl Engine {
         if let Some(prestage) = &prestage {
             prestage.publish(&built.set);
         }
-        let mut rx = self.0.jobs.stage(ns, &opts.attribute, built.set, target);
-        let deadline = Instant::now() + INSTALL_TIMEOUT;
+        // A restart can adopt the tier from here on: the record names the finished objects.
+        self.record_built(ns, &job.id, target, opts, &built.report, &built.set)
+            .await;
+        let rx = self
+            .0
+            .jobs
+            .stage(ns, &opts.attribute, built.set, target.kind, Duration::ZERO);
+        let installed = self.wait_installed(ns, rx, drive, INSTALL_TIMEOUT).await?;
+        // Installed, the manifest protects the tier's objects; dropped, they are orphans.
+        if installed && let Some(prestage) = prestage {
+            prestage.activate();
+        }
+        job.finish(&self.0.store, ns).await;
+        let seconds = started.elapsed().as_secs_f64();
+        metrics::histogram!("blowfish_recluster_build_seconds").record(seconds);
+        if !installed {
+            metrics::counter!("blowfish_recluster_builds_total", "outcome" => "discarded")
+                .increment(1);
+            return Err(ApiError::new(
+                409,
+                "the built tier was not installed: its segments or base changed meanwhile",
+            ));
+        }
+        metrics::counter!("blowfish_recluster_builds_total", "outcome" => "installed").increment(1);
+        metrics::counter!("blowfish_recluster_rows_total").increment(built.report.rows);
+        Ok(recluster::ReclusterReport {
+            seconds,
+            ..built.report
+        })
+    }
+
+    /// Wait until an index pass installs the staged tier (`true`), or drops it or the wait runs out
+    /// (`false`). `limit` bounds the wait. `drive` runs the index passes from here; otherwise the background indexer does.
+    pub(crate) async fn wait_installed(
+        &self,
+        ns: &str,
+        mut rx: tokio::sync::watch::Receiver<Option<bool>>,
+        drive: bool,
+        limit: Duration,
+    ) -> Result<bool, ApiError> {
+        let deadline = Instant::now() + limit;
         let mut failures = 0;
-        let installed = loop {
+        Ok(loop {
             if let Some(outcome) = *rx.borrow() {
                 break outcome;
             }
@@ -1156,27 +1226,6 @@ impl Engine {
             } else {
                 let _ = tokio::time::timeout(Duration::from_secs(5), rx.changed()).await;
             }
-        };
-        // Installed, the manifest protects the tier's objects; dropped, they are orphans.
-        if installed && let Some(prestage) = prestage {
-            prestage.activate();
-        }
-        job.finish(&self.0.store, ns).await;
-        let seconds = started.elapsed().as_secs_f64();
-        metrics::histogram!("blowfish_recluster_build_seconds").record(seconds);
-        if !installed {
-            metrics::counter!("blowfish_recluster_builds_total", "outcome" => "discarded")
-                .increment(1);
-            return Err(ApiError::new(
-                409,
-                "the built tier was not installed: its segments or base changed meanwhile",
-            ));
-        }
-        metrics::counter!("blowfish_recluster_builds_total", "outcome" => "installed").increment(1);
-        metrics::counter!("blowfish_recluster_rows_total").increment(built.report.rows);
-        Ok(recluster::ReclusterReport {
-            seconds,
-            ..built.report
         })
     }
 
@@ -1289,10 +1338,20 @@ impl Engine {
                 "no rows outside the base building beside this run",
             ));
         }
+        let attribute = opts.attribute.as_str();
         self.0
             .stop
             .clone()
-            .run(self.build_and_install(ns, &manifest, &target, opts, true))
+            .run(async {
+                if let Some(report) = self
+                    .adopt_built(ns, &target, attribute, Some(opts), true)
+                    .await?
+                {
+                    return Ok(report);
+                }
+                self.build_and_install(ns, &manifest, &target, opts, true)
+                    .await
+            })
             .await
             .unwrap_or_else(|| Err(ApiError::new(503, "the server is shutting down")))
     }
