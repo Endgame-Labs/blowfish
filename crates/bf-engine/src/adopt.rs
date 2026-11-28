@@ -113,6 +113,7 @@ fn files(set: &SlabSet) -> Vec<&SegmentFile> {
 }
 
 /// Why an object cannot be read as recorded.
+#[derive(Debug)]
 enum Bad {
     /// Gone, or not the recorded size: the build is unusable.
     Unusable,
@@ -122,7 +123,8 @@ enum Bad {
 
 fn bad(e: bf_storage::Error) -> Bad {
     match e {
-        bf_storage::Error::NotFound => Bad::Unusable,
+        // A range past the end of a truncated object.
+        bf_storage::Error::NotFound | bf_storage::Error::Config(_) => Bad::Unusable,
         e => Bad::Transient(storage_error(e)),
     }
 }
@@ -137,10 +139,8 @@ async fn checksum(store: &Storage, file: &SegmentFile) -> Result<Checked, Bad> {
         }
         all
     } else {
-        // A truncated object fails the size check, before any range is read past its end.
-        if store.head(&file.key).await.map_err(bad)?.size != size {
-            return Err(Bad::Unusable);
-        }
+        // A range past the object's end is an error (`Config`), so a truncated object fails here.
+        // (`head` would count the storage header that `file.size` excludes.)
         let head = store.get_range(&file.key, 0..EDGE).await.map_err(bad)?;
         let tail = store
             .get_range(&file.key, size - EDGE..size)
@@ -777,6 +777,10 @@ mod tests {
     #[test]
     fn only_a_missing_object_makes_a_build_unusable() {
         assert!(matches!(bad(bf_storage::Error::NotFound), Bad::Unusable));
+        assert!(matches!(
+            bad(bf_storage::Error::Config("invalid object range")),
+            Bad::Unusable
+        ));
         let io = std::io::Error::other("reset");
         assert!(matches!(bad(bf_storage::Error::Io(io)), Bad::Transient(_)));
         assert!(
@@ -797,6 +801,26 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    /// Objects over [`WHOLE`] are checked by their edges, with sizes that exclude the storage
+    /// header: the checksum must accept the recorded size and reject a truncated object.
+    #[tokio::test]
+    async fn a_large_object_is_checked_by_its_logical_size() {
+        let engine = engine().await;
+        let store = &engine.0.store;
+        let body = vec![7u8; (2 << 20) + 5];
+        store.create("ns/t/slabs/big", body.clone()).await.unwrap();
+        let file = |size: u64| -> SegmentFile {
+            serde_json::from_value(
+                json!({"key": "ns/t/slabs/big", "size": size, "metadata_len": 0}),
+            )
+            .unwrap()
+        };
+        let checked = checksum(store, &file(body.len() as u64)).await.unwrap();
+        assert_eq!(checked.size, body.len() as u64);
+        let longer = checksum(store, &file(body.len() as u64 + 100)).await;
+        assert!(matches!(longer, Err(Bad::Unusable)));
     }
 
     /// The same record adopted by two tasks (the background indexer's early adoption, then a
