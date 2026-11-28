@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.87] - 2026-11-28
+
 ### Changed
 
 - **Attribute-boosted BM25 stays fast when some rows have no value for the attribute:** `Sum(BM25, weight * attribute)` used to fall back to the ordinal scorer for a whole segment if one row lacked the attribute (130 to 330 ms on 1M rows). A missing value reads as 0, as it always did, so the segment now keeps the numbers with a presence bitmap and counts 0 in the maximum of every window that holds a missing row. One missing value per segment, half missing, and nine in ten missing run at 18 to 32 ms warm p50 (5.7 to 10.9 times faster), with identical answers and scores on 5,400 measured queries. A sparse column costs 1.02 MB per million rows at 10 percent coverage (8.06 at 100 percent). No setting and no format change.
@@ -634,7 +636,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.86...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.87...HEAD
+[0.1.87]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.87
 [0.1.86]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.86
 [0.1.85]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.85
 [0.1.84]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.84
