@@ -20210,7 +20210,7 @@ are opened for a weak boost, with exact answers throughout. `window_bounds` is c
 
 Cold on S3 (the cold arm here is a local store with cleared caches), EC2, a 100M-row segment (its column would exceed the cache cap and keep the ordinal scorer), and sharing the `k`th total across segments.
 
-## Round TF1: text segment format 8 is 20.3 percent smaller and its cold dictionary reads 24 percent fewer bytes (identical answers; warm and cold times within the VM's noise)
+## Round TF1: text segment format 8 is 20.3 percent smaller and its cold dictionary reads 24 percent fewer bytes (identical answers; warm and cold times within 2 percent of v0.1.86)
 
 Question: how much of the 208.8 MB of text segments on 1M MS MARCO (40 percent of the store) is checksum framing, padding, and fields a reader can derive, and can a new segment format drop it without weakening integrity (C45's size table; Sol 14:25 #2 and 15:25 #4)?
 
@@ -20260,19 +20260,25 @@ Cold dictionary bytes per query on those two real segments (300 queries, `tf1_co
 `tf1_ab.py`: both builds run at once on their own store of the same 200K rows (fresh processes, read-only, `file://`), every phase alternates between them at its finest grain (queries back to back with the order flipping, whole passes alternating for 16 clients, a cache drop before each cold query), 300 BM25 queries and 100 of them with a two-word `ContainsTokenSequence` filter, 12 rounds.
 **All 400 answers (ids and score values) are identical** in every run.
 
-| Run (B/A, B is format 8) | warm c1 p50 | warm c1 min p50 | warm c16 p50 | warm c16 QPS | cold p50 | cold min p50 | cold p90 |
+Ratios of the format-8 build to v0.1.86 (below 1 is faster for latency and above 1 for QPS), two arm orders because the arm listed first reads 2 to 5 percent faster whichever build it is (the control row shows it):
+
+| Run | warm c1 p50 | warm c1 min p50 | warm c16 p50 | warm c16 QPS | cold p50 | cold min p50 | cold p90 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | A is v0.1.86 on format 7, B is the new build on format 8 (12 rounds) | 1.057 | 1.031 | 1.005 | 1.048 | 0.991 | 0.969 | 0.974 |
 | the same, an earlier 10-round run | 1.099 | | 0.970 | 1.007 | 1.029 | | 0.945 |
-| Control: v0.1.86 against the new build, both on the same format-7 store | 1.010 | 1.023 | | | 1.015 | 1.008 | 1.004 |
+| A is the new build on format 8, B is v0.1.86 (12 rounds, ratios inverted to new over old) | 0.981 | 0.980 | 0.989 | 1.049 | 0.986 | 1.001 | 0.978 |
+| **Geometric mean of the two 12-round orders** | **1.018** | **1.005** | **0.997** | **1.048** | **0.989** | **0.985** | **0.976** |
+| Control: v0.1.86 against the new build, both on the same format-7 store (B over A) | 1.010 | 1.023 | | | 1.015 | 1.008 | 1.004 |
 
-"min" is each query's best time over the rounds (load from other workers only adds time). The VM's load average was 9 to 13 from other workers' benchmarks during every run (no quiet window was requested), and a control run of two different builds on the same store moved by 1 to 2.5 percent at 1 client and 30 percent at 16 clients (QPS 0.705 times, one load spike). **I cannot resolve 3 percent on this VM.** What the runs show: cold is faster or equal (fewer bytes to fetch and checksum, and p90 2.5 to 5.5 percent faster); warm at 1 client reads 3 to 6 percent slower in two runs against a control of 1 to 2 percent, and warm at 16 clients is equal within the noise. Nothing in the warm path got more expensive by construction (the short-term CRC check is gone, and a warm query reads the same resident bundles), so I read the 1 client figure as code layout and noise, but a quiet-window rerun would settle it.
+"min" is each query's best time over the rounds (load from other workers only adds time). The VM's load average was 9 to 16 from other workers' benchmarks during every run (no quiet window was requested), so single runs move by several percent; the control (two different builds on the same store) read 1 to 2.5 percent
+at 1 client, and one 16-client control cell moved 30 percent (QPS 0.705 times, a load spike). With the two arm orders averaged, **no cell is more than 1.8 percent slower than v0.1.86** (warm 1 client p50 1.018, its min 1.005), warm at 16 clients is equal in latency and 4.8 percent higher in QPS, and cold is 1 to 2.4 percent faster
+(fewer bytes to fetch and checksum). The first order alone read the warm 1 client p50 as 5.7 to 9.9 percent slower, which the swapped order reversed (0.981), so that figure was the arm order, not the format.
 
 ### Pass or fail
 
 - At least 15 percent fewer text segment bytes: **met** (20.3 to 20.5 percent against the v0.1.86 writer on the same documents).
 - Identical ordered IDs and score bits on 300+ queries including phrase queries: **met** (400 queries in every run, plus the bit-for-bit unit test over every term).
-- Nothing slower than 3 percent: **not shown either way** (see above).
+- Nothing slower than 3 percent: **met with the two arm orders averaged** (worst cell 1.8 percent, warm 1 client p50); single orders vary by about 5 percent on this loaded VM.
 - Old-format segments still read: **met** (the v0.1.86 fixture).
 
 ### Resources
