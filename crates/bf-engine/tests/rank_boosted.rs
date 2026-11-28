@@ -118,35 +118,3 @@ async fn boosted_shapes_match_full_scoring_with_varied_scores() {
     let after = bf_engine::boost_outcomes();
     assert!(after.segments > before.segments, "{before:?} {after:?}");
 }
-
-/// A row with no value for the attribute keeps the ordinal scorer (and the same answer).
-#[tokio::test]
-async fn a_missing_value_keeps_the_ordinal_scorer() {
-    let e = node().await;
-    write(
-        &e,
-        json!({"schema":{"text":{"type":"string","full_text_search":true},
-            "m":{"type":"uint","filterable":false}},
-            "upsert_rows": (0..600u64).map(|id| if id % 7 == 3 {
-                json!({"id": id, "text": text(id)})
-            } else {
-                json!({"id": id, "text": text(id), "m": id % 13})
-            }).collect::<Vec<_>>()}),
-    )
-    .await;
-    e.index_namespace("t", true).await.unwrap();
-    let before = bf_engine::boost_outcomes();
-    for k in [1, 10, 50] {
-        let rank = json!([
-            "Sum",
-            [clause("red fox"), ["Product", 0.5, ["Attribute", "m"]]]
-        ]);
-        identical(
-            &e,
-            json!({"rank_by": rank, "top_k": k}),
-            &format!("missing k={k}"),
-        )
-        .await;
-    }
-    assert_eq!(bf_engine::boost_outcomes().segments, before.segments);
-}

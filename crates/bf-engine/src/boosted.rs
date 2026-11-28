@@ -11,8 +11,10 @@
 //! tied row with a lower ID would win. Windows that match no text are bounded by the boost alone,
 //! so a row that matches no query term can still be found when its attribute is large.
 //!
-//! A segment where the attribute is missing or not a number in some row has no usable maxima, and
-//! the ordinal scorer answers it.
+//! A row with no number in the attribute reads as 0 (as `Attribute` reads it), so the segment keeps
+//! the numbers with a presence bitmap (a sparse column costs little) and a window that holds such a
+//! row has 0 among its candidates for the maximum. A segment whose attribute is not a number type,
+//! or whose column would not fit the cache, has no usable maxima, and the ordinal scorer answers it.
 use crate::{
     NamespaceState,
     ordinal_scan::{Contender, offer},
@@ -106,16 +108,78 @@ fn term_at(x: &RankBy, v: f64) -> f64 {
     }
 }
 
-/// An attribute's value in every row of a segment and its largest value in each window; `None` when
-/// some row has no numeric value for it (kept so the column is not read again to learn that).
+/// An attribute's values in a segment and its largest value in each window; `None` when the
+/// attribute is not a number type or its column would not fit the cache (kept so the column is not
+/// read again to learn that).
 pub(crate) struct WindowMaxima(Option<Column>);
 struct Column {
+    /// Which rows hold a number, one bit per row; `None` when every row does (the values are then
+    /// by row).
+    present: Option<Presence>,
+    /// The numbers: by row when `present` is `None`, else in the order of the present rows.
     values: Vec<f64>,
+    /// Per window, the largest value, counting 0 when some row of the window holds none (a missing
+    /// value reads as 0, as `Attribute` reads it).
     maxima: Vec<f64>,
 }
 
-/// The maxima of `attribute` over each window of the segment, read from the column once per
-/// segment and kept in the shared read cache.
+/// A presence bitmap with the number of present rows before each window, so the index of a row's
+/// value is one lookup and a popcount over at most two words (a window is 128 rows).
+struct Presence {
+    words: Vec<u64>,
+    before: Vec<u32>,
+}
+
+impl Presence {
+    fn new(present: &RoaringBitmap, rows: usize) -> Self {
+        let mut words = vec![0u64; rows.div_ceil(64).next_multiple_of(2)];
+        for row in present {
+            words[row as usize / 64] |= 1 << (row % 64);
+        }
+        let mut before = Vec::with_capacity(words.len() / 2);
+        let mut n = 0u32;
+        for pair in words.chunks(2) {
+            before.push(n);
+            n += pair.iter().map(|w| w.count_ones()).sum::<u32>();
+        }
+        Self { words, before }
+    }
+    /// The index of the row's value among the present values, or `None` when the row holds none.
+    fn index(&self, row: u32) -> Option<usize> {
+        let (word, bit) = (row as usize / 64, row % 64);
+        let w = self.words[word];
+        if w >> bit & 1 == 0 {
+            return None;
+        }
+        let mut n = self.before[row as usize / bf_text::WINDOW] as usize;
+        if word % 2 == 1 {
+            n += self.words[word - 1].count_ones() as usize;
+        }
+        Some(n + (w & ((1u64 << bit) - 1)).count_ones() as usize)
+    }
+    fn bytes(&self) -> u64 {
+        self.words.len() as u64 * 8 + self.before.len() as u64 * 4
+    }
+}
+
+impl Column {
+    /// The row's value, 0 when it holds none.
+    fn value(&self, row: u32) -> f64 {
+        match &self.present {
+            None => self.values[row as usize],
+            Some(p) => p.index(row).map_or(0.0, |i| self.values[i]),
+        }
+    }
+    /// What the cache is charged: values, window maxima, and the presence bits when there are any.
+    fn bytes(&self) -> u64 {
+        (self.values.len() + self.maxima.len()) as u64 * 8
+            + self.present.as_ref().map_or(0, Presence::bytes)
+            + 64
+    }
+}
+
+/// The values and maxima of `attribute` over each window of the segment, read from the column once
+/// per segment and kept in the shared read cache.
 async fn maxima(
     store: &Storage,
     state: &NamespaceState,
@@ -139,31 +203,43 @@ async fn maxima(
     let rows = seg.row_count as usize;
     let windows = rows.div_ceil(bf_text::WINDOW);
     let key = format!("{}:{attribute}:window-maxima", docs.key);
-    let bytes = (rows + windows) as u64 * 8 + 64;
-    if let Some(found) = crate::read_cache::get::<WindowMaxima>(&key, bytes) {
+    if let Some(found) = crate::read_cache::get::<WindowMaxima>(&key, (rows + windows) as u64 * 8) {
         return Ok(found);
     }
     // A column that would take more than an eighth of the read cache would evict what other queries
     // share, and could not stay resident: the ordinal scorer answers such a segment.
-    if bytes > crate::read_cache::capacity() / MAX_CACHE_SHARE {
-        return Ok(Arc::new(WindowMaxima(None)));
-    }
-    let unusable = || crate::read_cache::insert(&key, bytes, WindowMaxima(None));
-    let Some(values) = segment::numeric_column(store, seg, attribute).await? else {
+    let cap = crate::read_cache::capacity() / MAX_CACHE_SHARE;
+    let unusable = || crate::read_cache::insert(&key, 64, WindowMaxima(None));
+    let Some(read) = segment::numeric_column(store, seg, attribute, cap).await? else {
         return Ok(unusable());
     };
+    let segment::NumericColumn { present, values } = read;
     let mut best = vec![f64::NEG_INFINITY; windows];
-    for (row, &v) in values.iter().enumerate() {
-        let w = &mut best[row / bf_text::WINDOW];
-        *w = w.max(v);
+    let mut held = vec![0usize; windows];
+    for (row, &v) in present.iter().zip(&values) {
+        let w = row as usize / bf_text::WINDOW;
+        best[w] = best[w].max(v);
+        held[w] += 1;
+    }
+    for (w, (m, &n)) in best.iter_mut().zip(&held).enumerate() {
+        let len = ((w + 1) * bf_text::WINDOW).min(rows) - w * bf_text::WINDOW;
+        if n < len {
+            *m = m.max(0.0);
+        }
+    }
+    let column = Column {
+        present: (present.len() as usize != rows).then(|| Presence::new(&present, rows)),
+        values,
+        maxima: best,
+    };
+    let bytes = column.bytes();
+    if bytes > cap {
+        return Ok(unusable());
     }
     Ok(crate::read_cache::insert(
         &key,
         bytes,
-        WindowMaxima(Some(Column {
-            values,
-            maxima: best,
-        })),
+        WindowMaxima(Some(column)),
     ))
 }
 
@@ -256,8 +332,7 @@ pub(crate) async fn select(
         let scores = Scores::new(hits.clone(), seg.row_count);
         for row in &mask {
             // The full scorer's arithmetic: the clause's `f32` score as `f64`, plus the term.
-            let score =
-                f64::from(scores.get(row)) + term_at(boost.term, column.values[row as usize]);
+            let score = f64::from(scores.get(row)) + term_at(boost.term, column.value(row));
             if score <= 0.0 {
                 continue;
             }
@@ -285,9 +360,14 @@ pub(crate) async fn select(
                 .count()
         });
         eprintln!(
-            "STAGE boost windows {} candidates {} opened {opened} ideal {ideal}",
+            "STAGE boost windows {} candidates {} opened {opened} ideal {ideal} rows {rows} present {} cache_bytes {}",
             column.maxima.len(),
-            order.len()
+            order.len(),
+            column
+                .present
+                .as_ref()
+                .map_or(rows, |_| column.values.len()),
+            column.bytes()
         );
     }
     let mut selected = RoaringBitmap::new();
