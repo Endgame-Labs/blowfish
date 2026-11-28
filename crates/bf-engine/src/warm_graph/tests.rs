@@ -85,8 +85,12 @@ fn same_rows(left: Value, right: Value) {
 async fn admitted_entry(e: &Engine, set: &SlabSet) -> Entry {
     let started = Instant::now();
     loop {
+        let Some(slot) = BuildSlot::take() else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
         let result = e
-            .construct_hot_graph("hot", "vector", set, &HotCancellation::default())
+            .construct_hot_graph("hot", "vector", set, &HotCancellation::default(), slot)
             .await;
         match result {
             Ok(Some(entry)) => return entry,
@@ -817,7 +821,13 @@ async fn unsupported_metric_and_precision_keep_identical_ivf_answers() {
         let set = &state.ann_tiers["vector"][0];
         assert!(
             engine
-                .construct_hot_graph("hot", "vector", set, &HotCancellation::default())
+                .construct_hot_graph(
+                    "hot",
+                    "vector",
+                    set,
+                    &HotCancellation::default(),
+                    BuildSlot::take().expect("slot free"),
+                )
                 .await
                 .unwrap()
                 .is_none()
@@ -2075,4 +2085,114 @@ async fn filter_masks_are_one_cached_entry_that_follows_the_segments() {
     assert_eq!(total(&after), 120 - 3);
     let segment = |i: usize| after[i].as_ref().unwrap();
     assert!(!segment(0).contains(3) && !segment(0).contains(13) && !segment(1).contains(3));
+}
+
+/// Round G31: a tier that finds the one build slot busy is not a failed build. It asks again in
+/// seconds, where a failed build waits the 30 minutes (`RETRY`), so a base and a delta that pass the
+/// dwell together both end up with graphs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_build_slot_asks_again_soon_instead_of_in_thirty_minutes() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, _held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let slot = BuildSlot::take().expect("the slot is free under the admission gate");
+    let request: QueryRequest =
+        serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[3]],"top_k":10})).unwrap();
+    let now = Instant::now();
+    {
+        let mut entries = e.0.hot_graph.entries.lock().unwrap();
+        let mut heat = Heat::new(now - DWELL * 2);
+        heat.rate = 800.;
+        heat.ivf_seconds = 0.01;
+        heat.last = now;
+        entries.insert(key.clone(), heat);
+    }
+    Cache::observe(&e, "hot", &state, &request, 0.01);
+    let mut busy = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let entries = e.0.hot_graph.entries.lock().unwrap();
+        let h = &entries[&key];
+        if h.building.is_none() && h.ready.is_none() {
+            let wait = h.retry.saturating_duration_since(Instant::now());
+            assert!(
+                wait <= BUSY_RETRY,
+                "a busy slot waits {wait:?}, not the failure's {RETRY:?}"
+            );
+            busy = true;
+            break;
+        }
+    }
+    assert!(
+        busy,
+        "the launch must give the marker back when the slot is busy"
+    );
+    drop(slot);
+    e.0.hot_graph.entries.lock().unwrap().remove(&key);
+}
+
+/// Round G31: a query answered from the graphs of two tiers calibrates both of them. It used to
+/// calibrate neither (the cost block timed only a plan with exactly one graph), so both stayed at a
+/// graph ratio of 0, never `usable`, and were retired together after 128 samples.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_two_tier_plan_feeds_the_cost_model_of_both_graphs() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let mut heat = Heat::new(Instant::now());
+    heat.rate = 100.;
+    heat.ivf_seconds = 1.;
+    heat.ready = Some(held.clone());
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .insert(key.clone(), heat);
+    // A second tier's graph, as a delta would hold (a copy of the base is enough for the model).
+    let other = Key {
+        tier: format!("{}-delta", key.tier),
+        ..key.clone()
+    };
+    let second = Arc::new(admitted_entry(&e, set).await);
+    let mut heat = Heat::new(Instant::now());
+    heat.rate = 100.;
+    heat.ivf_seconds = 1.;
+    heat.ready = Some(second.clone());
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .insert(other.clone(), heat);
+    let request: QueryRequest =
+        serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[17]],"top_k":10})).unwrap();
+    let ef = held.calibration.lock().unwrap().quality.trial;
+    let efs = [ef, second.calibration.lock().unwrap().quality.trial];
+    let entries = [held.clone(), second.clone()];
+    // A block where the graphs cost a fifth of IVF over the two tiers together.
+    assert!(cost::apply(&entries, &efs, 0.2, 1., 8));
+    for entry in &entries {
+        let c = entry.calibration.lock().unwrap();
+        assert!(
+            (c.trial_ratio - 0.2).abs() < 1e-9,
+            "both graphs of a two-tier plan are calibrated against the whole plan"
+        );
+    }
+    // An effort that moved mid-block records nothing for either graph.
+    second.calibration.lock().unwrap().trial_ratio = 0.;
+    assert!(!cost::apply(&entries, &[ef, efs[1] + 1], 0.9, 1., 8));
+    assert_eq!(second.calibration.lock().unwrap().trial_ratio, 0.);
+    let _ = request;
+    let mut entries = e.0.hot_graph.entries.lock().unwrap();
+    entries.remove(&key);
+    entries.remove(&other);
 }

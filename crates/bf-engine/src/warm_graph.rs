@@ -18,6 +18,9 @@ use std::{
 const DWELL: Duration = Duration::from_secs(600);
 const IDLE: Duration = Duration::from_secs(1800);
 const RETRY: Duration = Duration::from_secs(1800);
+/// How soon a tier that found the one build slot busy (or a recluster running) asks again. Not a
+/// failure: another tier's build, or a recluster, holds the slot, and this one only waits its turn.
+const BUSY_RETRY: Duration = Duration::from_secs(20);
 /// Exact-rerank shortlist for the largest request the original graph path served.
 const RERANK: usize = 30;
 /// The largest `k + offset` the graph serves; larger requests use the IVF tier.
@@ -498,6 +501,7 @@ impl Scope {
         };
         used.sort();
         used.dedup();
+        let n_keys = used.len();
         let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = Vec::new();
         for key in used {
@@ -522,8 +526,30 @@ impl Scope {
                     && h.rate_at(Instant::now()) * 86400. * saving >= 2. * c.build_seconds;
                 let reject = update.exhausted
                     || (c.quality.settled() && c.quality.len() >= 128 && !c.usable);
+                let (c_samples, c_serving, c_ratio, c_build) = (
+                    c.quality.len(),
+                    c.quality.serving,
+                    c.graph_ratio,
+                    c.build_seconds,
+                );
+                let rate_now = h.rate_at(Instant::now());
                 drop(c);
                 if reject {
+                    tracing::info!(
+                        exhausted = update.exhausted,
+                        samples = c_samples,
+                        serving = ?c_serving,
+                        graph_ratio = c_ratio,
+                        rate = rate_now,
+                        ivf_seconds = h.ivf_seconds,
+                        saving,
+                        build_seconds = c_build,
+                        gain_per_day = rate_now * 86400. * saving,
+                        need = 2. * c_build,
+                        keys = n_keys,
+                        tier = %key.tier,
+                        "G31 warm graph retired"
+                    );
                     retired.push(h.ready.take());
                     h.first = Instant::now();
                     h.retry = Instant::now() + RETRY;
@@ -739,7 +765,28 @@ impl Cache {
                     key: key.clone(),
                     cancel: cancel.clone(),
                 };
-                let build = engine.construct_hot_graph(&ns, &attribute, &set, &cancel);
+                // A busy slot (another tier's build) or a running recluster is not a failure: ask
+                // again soon instead of waiting the 30 minutes a failed build earns.
+                let slot = if crate::auto_recluster::building() {
+                    None
+                } else {
+                    BuildSlot::take()
+                };
+                let Some(slot) = slot else {
+                    if let Some(h) = engine
+                        .0
+                        .hot_graph
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&key)
+                    {
+                        h.building = None;
+                        h.retry = Instant::now() + BUSY_RETRY;
+                    }
+                    return;
+                };
+                let build = engine.construct_hot_graph(&ns, &attribute, &set, &cancel, slot);
                 tokio::pin!(build);
                 let mut check_source = tokio::time::interval(Duration::from_secs(30));
                 let result = loop {
@@ -934,13 +981,8 @@ impl Engine {
         attribute: &str,
         set: &SlabSet,
         cancel: &HotCancellation,
+        _slot: BuildSlot,
     ) -> Result<Option<Entry>, ApiError> {
-        if crate::auto_recluster::building() {
-            return Ok(None);
-        }
-        let Some(_slot) = BuildSlot::take() else {
-            return Ok(None);
-        };
         let start = Instant::now();
         let wal = Wal::new(self.0.store.clone(), ns).map_err(segment::index_error)?;
         let Some((_, manifest)) = wal.latest_manifest().await.map_err(segment::index_error)? else {
