@@ -465,9 +465,36 @@ impl Engine {
     /// `force` bypasses local freshness, size, age, and advisory lease checks,
     /// but never epoch fencing.
     /// Returns false when there was no work or another indexer won the publication.
+    /// One index pass, repeated while WAL entries remain beyond the prefix the pass replayed: a
+    /// backlog is indexed and published in prefixes of about `max_unindexed_bytes`, each an
+    /// ordinary fenced publication (a crash between two leaves the earlier ones installed and the
+    /// rest in the WAL), so recovery never holds the whole backlog decoded at once.
     pub async fn index_namespace(&self, ns: &str, force: bool) -> Result<bool, ApiError> {
-        let context = crate::read_cache::ReadContext::new(self.0.read_cache.clone());
-        crate::read_cache::scope(context, self.index_namespace_inner(ns, force)).await
+        let mut worked = false;
+        loop {
+            let context = crate::read_cache::ReadContext::new(self.0.read_cache.clone());
+            let did =
+                crate::read_cache::scope(context, self.index_namespace_inner(ns, force)).await?;
+            worked |= did;
+            let more = self
+                .handle(ns)
+                .await?
+                .backlog
+                .load(std::sync::atomic::Ordering::Acquire);
+            if !(did && more) {
+                return Ok(worked);
+            }
+        }
+    }
+    /// Replay a bounded prefix of the WAL after this state (see `snapshot::catch_up_prefix`).
+    /// Returns whether entries remain.
+    async fn catch_up_prefix(
+        &self,
+        wal: &Wal,
+        state: &mut NamespaceState,
+    ) -> Result<bool, ApiError> {
+        snapshot::catch_up_prefix(wal, state, self.0.config.max_unindexed_bytes, &self.0.store)
+            .await
     }
     async fn index_namespace_inner(&self, ns: &str, force: bool) -> Result<bool, ApiError> {
         let t0 = std::time::Instant::now();
@@ -513,7 +540,7 @@ impl Engine {
             if state.root_only {
                 // Queries keep the compact manifest copy; a build must publish the segments' text
                 // headers, so take the full manifest first.
-                catch_up(&wal, &mut state, &self.0.store).await?;
+                self.catch_up_prefix(&wal, &mut state).await?;
             }
             // Local commits and queued compaction are already known. Poll remote
             // writers at the configured maximum tail age while idle, rather than
@@ -528,11 +555,16 @@ impl Engine {
                     || (crate::slab_rows::needs(&state.ann_tiers)
                         || crate::vector_locator::needs_retirement(&state, &protected)))
                 && !installing
+                && !handle.backlog.load(std::sync::atomic::Ordering::Acquire)
             {
                 return Ok(false);
             }
             self.0.store.cached_bucket_format().map_err(storage_error)?;
-            catch_up(&wal, &mut state, &self.0.store).await?;
+            // Only a prefix of a long backlog: this pass indexes it, and the next takes the rest.
+            let truncated = self.catch_up_prefix(&wal, &mut state).await?;
+            handle
+                .backlog
+                .store(truncated, std::sync::atomic::Ordering::Release);
             // Decide whether there is work before cloning: the tail can hold hundreds of MiB,
             // and a clone under this lock stalls every concurrent write.
             if !state.exists {
@@ -1145,7 +1177,10 @@ impl Engine {
         // directly. Re-reading the tail from the object store would download every unindexed
         // document again on every publication, with the state locked against writes.
         if !current.fast_forward(&manifest, generation, state.seq) {
-            catch_up(&wal, &mut current, &self.0.store).await?;
+            let truncated = self.catch_up_prefix(&wal, &mut current).await?;
+            handle
+                .backlog
+                .store(truncated, std::sync::atomic::Ordering::Release);
         }
         crate::ann::stage(t0, "idx done");
         Ok(true)
@@ -1715,5 +1750,112 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// A backlog of unindexed WAL entries (a restart after an outage, or a lagging indexer) is
+    /// indexed in prefixes of about `max_unindexed_bytes`, each its own publication, never decoded
+    /// whole; and a crash between prefixes loses nothing.
+    #[tokio::test]
+    async fn a_wal_backlog_is_indexed_in_bounded_prefixes() {
+        use serde_json::json;
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = |max_unindexed_bytes| EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            index_rows: 1,
+            index_bytes: 1,
+            bulk_flush_bytes: 1,
+            lease_duration: Duration::from_millis(1),
+            max_unindexed_bytes,
+            ..Default::default()
+        };
+        let writer = Engine::with_config(store.clone(), config(u64::MAX / 4));
+        let pad = "x".repeat(2000);
+        for entry in 0..30u64 {
+            let rows: Vec<_> = (0..20u64)
+                .map(|i| json!({"id": entry * 20 + i, "pad": format!("{pad}{i}")}))
+                .collect();
+            writer
+                .write(
+                    "n",
+                    serde_json::from_value(json!({
+                        "schema": {"pad": {"type": "string", "filterable": false}},
+                        "upsert_rows": rows
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let entry_bytes = {
+            let handle = writer.handle("n").await.unwrap();
+            let state = handle.state.lock().await;
+            assert_eq!(state.seq, 30);
+            state.tail_bytes / 30
+        };
+        let cap = entry_bytes * 5;
+        drop(writer);
+
+        let restarted = Engine::with_config(store.clone(), config(cap));
+        // The indexer takes the backlog a prefix at a time, then a crash between two prefixes
+        // (a new engine on the same store) finds the earlier ones installed.
+        let wal = Wal::new(store.clone(), "n").unwrap();
+        let mut through = 0;
+        let mut passes = 0;
+        for _ in 0..2 {
+            assert!(restarted.index_namespace_inner("n", false).await.unwrap());
+            passes += 1;
+            let now = wal
+                .latest_manifest()
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .indexed_through;
+            assert!(
+                now > through && now - through <= cap / entry_bytes + 1,
+                "{through} -> {now}"
+            );
+            through = now;
+            let handle = restarted.handle("n").await.unwrap();
+            assert!(handle.backlog.load(std::sync::atomic::Ordering::Acquire));
+            assert!(handle.state.lock().await.tail_bytes <= cap);
+        }
+        drop(restarted);
+        let survivor = Engine::with_config(store.clone(), config(cap));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while survivor.index_namespace_inner("n", false).await.unwrap() {
+            passes += 1;
+            let now = wal
+                .latest_manifest()
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .indexed_through;
+            assert!(now - through <= cap / entry_bytes + 1, "{through} -> {now}");
+            through = now;
+        }
+        assert_eq!(through, 30);
+        assert!(
+            passes >= 6,
+            "{passes} passes for 30 entries of {entry_bytes} bytes at cap {cap}"
+        );
+        let rows = survivor
+            .query(
+                "n",
+                serde_json::from_value(json!({"rank_by": ["id", "asc"], "limit": 1000})).unwrap(),
+            )
+            .await
+            .unwrap()
+            .result
+            .rows
+            .unwrap();
+        assert_eq!(rows.len(), 600);
     }
 }
