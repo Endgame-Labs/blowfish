@@ -1,5 +1,7 @@
-//! Format-7 posting tails and variable-width term records. Offsets within each
-//! term follow from frame sizes; independently readable frames retain CRCs.
+//! Posting tails and variable-width term records. Format 7 records carry a size word, a CRC, and a
+//! CRC per block. Format 8 ("slim") records live only inside checksummed dictionary bundles, so the
+//! bundle's CRC covers them and the postings that follow them; only a long term's blocks (read by
+//! range) and every position block (outside the bundle) keep a CRC.
 use super::*;
 
 fn put_varint(out: &mut Vec<u8>, mut n: u32) {
@@ -25,6 +27,31 @@ fn varint(c: &mut Cursor<'_>) -> io::Result<u32> {
         }
     }
     Err(invalid("unterminated posting varint"))
+}
+
+fn put_varint64(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+fn varint64(c: &mut Cursor<'_>) -> io::Result<u64> {
+    let mut value = 0u64;
+    for shift in (0..70).step_by(7) {
+        let byte = c.take(1)?[0];
+        if shift == 63 && byte > 1 {
+            return Err(invalid("overflowing record varint"));
+        }
+        value |= u64::from(byte & 127) << shift;
+        if byte < 128 {
+            if shift > 0 && byte == 0 {
+                return Err(invalid("noncanonical record varint"));
+            }
+            return Ok(value);
+        }
+    }
+    Err(invalid("unterminated record varint"))
 }
 
 /// Encode only real postings in a partial block. The first row is in the record.
@@ -171,6 +198,109 @@ pub(super) fn decode_record(
     Ok(TermMeta { df, blocks })
 }
 
+/// Format-8 record: the position offset as a varint from the bundle's base (when the segment has
+/// positions), a long term's first posting offset, then per block `first`, `last - first`, `max_tf`,
+/// `min_length`, `size`, and (with positions) `positions_size` and its CRC, plus a long term's block CRC.
+/// A short term's posting offset is where its record ends, so it is not stored.
+pub(super) fn encode_slim_record(blocks: &[BlockMeta], positions: bool, pos_base: u64) -> Vec<u8> {
+    let long = blocks.len() > SMALL_BLOCKS;
+    let mut out = Vec::new();
+    if positions {
+        put_varint64(&mut out, blocks[0].positions - pos_base);
+    }
+    if long {
+        put_varint64(&mut out, blocks[0].offset);
+    }
+    for b in blocks {
+        for n in [b.first, b.last - b.first, b.max_tf, b.min_length, b.size] {
+            put_varint(&mut out, n);
+        }
+        if positions {
+            put_varint(&mut out, b.positions_size);
+            put32(&mut out, b.positions_crc);
+        }
+        if long {
+            put32(&mut out, b.crc);
+        }
+    }
+    out
+}
+
+/// Decode a format-8 record that starts at absolute offset `at` in a verified bundle; the bytes after
+/// it are the term's short postings. Returns the term and the record's length.
+pub(super) fn decode_slim_record(
+    bytes: &[u8],
+    at: u64,
+    df: u32,
+    docs: u32,
+    end: u64,
+    positions: bool,
+    pos_base: u64,
+) -> io::Result<(TermMeta, usize)> {
+    let count = (df as usize).div_ceil(BLOCK);
+    // Each block takes at least five varints.
+    if df == 0 || count > bytes.len() / 5 {
+        return Err(invalid("invalid slim term record size"));
+    }
+    let long = count > SMALL_BLOCKS;
+    let mut c = Cursor::new(bytes);
+    let mut position = if positions {
+        pos_base
+            .checked_add(varint64(&mut c)?)
+            .ok_or_else(|| invalid("position offset overflow"))?
+    } else {
+        0
+    };
+    let mut offset = if long { varint64(&mut c)? } else { 0 };
+    let mut blocks = Vec::with_capacity(count);
+    for i in 0..count {
+        let first = varint(&mut c)?;
+        let last = first
+            .checked_add(varint(&mut c)?)
+            .ok_or_else(|| invalid("posting row overflow"))?;
+        let mut b = BlockMeta {
+            first,
+            last,
+            count: (df as usize - i * BLOCK).min(BLOCK) as u32,
+            max_tf: varint(&mut c)?,
+            min_length: varint(&mut c)?,
+            offset: 0,
+            size: varint(&mut c)?,
+            positions: position,
+            positions_size: 0,
+            crc: 0,
+            positions_crc: 0,
+        };
+        if positions {
+            b.positions_size = varint(&mut c)?;
+            b.positions_crc = c.u32()?;
+        }
+        if long {
+            b.crc = c.u32()?;
+        }
+        position = position
+            .checked_add(u64::from(b.positions_size))
+            .ok_or_else(|| invalid("position offset overflow"))?;
+        blocks.push(b);
+    }
+    let length = c.at;
+    if !long {
+        offset = at
+            .checked_add(length as u64)
+            .ok_or_else(|| invalid("posting offset overflow"))?;
+    }
+    let mut previous = None;
+    for b in &mut blocks {
+        b.offset = offset;
+        check_block(b, docs, previous, end, positions)?;
+        previous = Some(b.last);
+        offset = offset
+            .checked_add(u64::from(b.size))
+            .ok_or_else(|| invalid("posting offset overflow"))?;
+    }
+    Ok((TermMeta { df, blocks }, length))
+}
+
 impl SegmentReader {
     /// Records are already in the checked dictionary bundle. Reading a size word
     /// from the backend first would introduce an unnecessary dependent read wave.
@@ -200,6 +330,35 @@ impl SegmentReader {
                 let record = bytes
                     .get(offset as usize..)
                     .ok_or_else(|| invalid("term outside bundle"))?;
+                if self.slim {
+                    let pos_base = u64::from_le_bytes(
+                        bytes
+                            .get(8..16)
+                            .ok_or_else(|| invalid("short dictionary bundle"))?
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let (meta, _) = decode_slim_record(
+                        record,
+                        h >> DF_BITS,
+                        (h & DF_MASK) as u32,
+                        self.docs,
+                        self.postings_end,
+                        self.positions,
+                        pos_base,
+                    )?;
+                    // A short term's postings follow its record inside the checksummed bundle.
+                    if meta.blocks.len() <= SMALL_BLOCKS
+                        && meta.blocks.last().is_some_and(|b| {
+                            b.offset + u64::from(b.size)
+                                > entries[chunk].offset + bytes.len() as u64
+                        })
+                    {
+                        return Err(invalid("short postings outside their bundle"));
+                    }
+                    out.push(Arc::new(meta));
+                    continue;
+                }
                 out.push(Arc::new(decode_record(
                     record,
                     (h & DF_MASK) as u32,

@@ -23,6 +23,8 @@ use std::sync::Arc;
 const VERSION_COMPRESSED: u32 = 6;
 /// Actual-length posting tails and variable-width block directories.
 const VERSION_COMPACT: u32 = 7;
+/// Format 8: slim records inside checksummed bundles (see `compact.rs`), no FST padding.
+const VERSION_SLIM: u32 = 8;
 
 const BLOCK: usize = 128;
 /// Rows per scoring window (the unit of [`SegmentReader::window_bounds`]).
@@ -1139,12 +1141,12 @@ impl TextHeader {
     /// Whether this header describes the current dictionary-bundled layout.
     /// Older layouts remain readable while the indexer upgrades them.
     pub fn is_current(&self) -> bool {
-        self.footer.get(8..12) == Some(VERSION_COMPACT.to_le_bytes().as_slice())
+        self.footer.get(8..12) == Some(VERSION_SLIM.to_le_bytes().as_slice())
     }
 }
 
-/// Upgrade format-4, format-5, or format-6 postings to format 7 without tokenizing documents.
-/// Current bytes are returned unchanged. Formats 1–3 return `None`, so callers can rebuild
+/// Upgrade format-4, format-5, or format-6 postings to format 8 without tokenizing documents.
+/// Format-7 and format-8 bytes are returned unchanged (format 7 stays readable). Formats 1–3 return `None`, so callers can rebuild
 /// from their immutable document columns. The footer, lengths, and dictionary index are checked;
 /// conversion also checks posting and phrase payloads. Unknown formats are errors.
 pub fn upgrade_segment(bytes: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
@@ -1159,7 +1161,8 @@ pub fn upgrade_segment(bytes: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
     let version = u32::from_le_bytes(footer[8..12].try_into().unwrap());
     match version {
         VERSION | VERSION_LAZY | VERSION_CHUNKED => Ok(None),
-        VERSION_COLOCATED | VERSION_BUNDLED | VERSION_COMPRESSED | VERSION_COMPACT => {
+        VERSION_COLOCATED | VERSION_BUNDLED | VERSION_COMPRESSED | VERSION_COMPACT
+        | VERSION_SLIM => {
             let _header = text_header(&bytes)?.ok_or_else(|| invalid("missing text header"))?;
             let lengths = u64::from_le_bytes(footer[32..40].try_into().unwrap()) as usize;
             let positions = u64::from_le_bytes(footer[40..48].try_into().unwrap()) as usize;
@@ -1180,7 +1183,7 @@ pub fn upgrade_segment(bytes: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
                 checked_slice(&bytes, dictionary..bytes.len() - FOOTER)?,
                 u32::from_le_bytes(footer[64..68].try_into().unwrap()),
             )?;
-            if version == VERSION_COMPACT {
+            if version >= VERSION_COMPACT {
                 Ok(Some(bytes))
             } else {
                 bundle::bundle(bytes, version >= VERSION_COMPRESSED).map(Some)
@@ -1201,7 +1204,7 @@ pub fn text_header(bytes: &[u8]) -> io::Result<Option<TextHeader>> {
     }
     if !matches!(
         c.u32()?,
-        VERSION_COLOCATED | VERSION_BUNDLED | VERSION_COMPRESSED | VERSION_COMPACT
+        VERSION_COLOCATED | VERSION_BUNDLED | VERSION_COMPRESSED | VERSION_COMPACT | VERSION_SLIM
     ) {
         return Ok(None);
     }
@@ -1241,6 +1244,8 @@ pub struct SegmentReader {
     bundled: bool,
     compressed_positions: bool,
     compact: bool,
+    /// Format 8: records and short postings are covered by the bundle checksum alone.
+    slim: bool,
     decoded: std::sync::Mutex<DecodedPostings>,
     /// Told the memo's charge as it grows and shrinks (set once by the owning cache).
     memo_charge: std::sync::OnceLock<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -1295,6 +1300,9 @@ impl SegmentReader {
     /// Slice already fetched dictionary bundles before consulting the backend. This
     /// also works for uncached range readers, and keeps short postings query-local.
     async fn read_ranges(&self, ranges: Vec<Range<u64>>) -> io::Result<Vec<Bytes>> {
+        if self.slim {
+            return self.read_slim_ranges(ranges).await;
+        }
         let mut out = vec![Bytes::new(); ranges.len()];
         let mut missing = Vec::new();
         let mut slots = Vec::new();
@@ -1342,15 +1350,71 @@ impl SegmentReader {
         Ok(out)
     }
 
-    fn decode_bundle(bytes: &Bytes) -> io::Result<fst::Map<Bytes>> {
+    /// Format 8: a short term's postings have no checksum of their own, so a range inside the
+    /// dictionary region is only ever served from a bundle that passed its CRC. Other ranges
+    /// (long-term postings) come from the backend, and their blocks carry their own CRCs.
+    async fn read_slim_ranges(&self, ranges: Vec<Range<u64>>) -> io::Result<Vec<Bytes>> {
+        let Dictionary::Chunked { entries, .. } = &self.dictionary else {
+            return Err(invalid("slim dictionary missing"));
+        };
+        let start = entries.first().map_or(u64::MAX, |e| e.offset);
+        let mut out = vec![Bytes::new(); ranges.len()];
+        let (mut plain, mut plain_slots) = (Vec::new(), Vec::new());
+        let (mut wanted, mut bundled) = (Vec::new(), Vec::new());
+        for (i, range) in ranges.into_iter().enumerate() {
+            if range.start < start {
+                if range.end > start {
+                    return Err(invalid("posting range crosses into the dictionary"));
+                }
+                plain_slots.push(i);
+                plain.push(range);
+                continue;
+            }
+            let chunk = entries
+                .partition_point(|e| e.offset <= range.start)
+                .checked_sub(1)
+                .ok_or_else(|| invalid("posting range outside the dictionary"))?;
+            if range.end > entries[chunk].offset + u64::from(entries[chunk].len) {
+                return Err(invalid("posting range outside its bundle"));
+            }
+            wanted.push(chunk);
+            bundled.push((i, range));
+        }
+        if !wanted.is_empty() {
+            let chunks = self.chunks(&wanted).await?;
+            for ((slot, range), (chunk, bundle)) in
+                bundled.into_iter().zip(wanted.iter().zip(chunks))
+            {
+                let base = entries[*chunk].offset;
+                out[slot] = bundle
+                    .bytes
+                    .slice((range.start - base) as usize..(range.end - base) as usize);
+            }
+        }
+        if !plain.is_empty() {
+            let values = self.source.read_batch(plain).await?;
+            if values.len() != plain_slots.len() {
+                return Err(invalid("invalid range batch"));
+            }
+            for (slot, value) in plain_slots.into_iter().zip(values) {
+                out[slot] = value;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The FST of a dictionary bundle. Formats 5 to 7 start with the FST length and its reservation;
+    /// format 8 adds the bundle's base position offset after them.
+    fn decode_bundle(bytes: &Bytes, slim: bool) -> io::Result<fst::Map<Bytes>> {
+        let header = if slim { 16 } else { 8 };
         let mut c = Cursor::new(bytes);
         let len = c.u32()? as usize;
         let reserve = c.u32()? as usize;
         if len > reserve {
             return Err(invalid("invalid dictionary reservation"));
         }
-        c.take(reserve)?;
-        fst::Map::new(bytes.slice(8..8 + len)).map_err(|e| invalid(&e.to_string()))
+        c.take(header - 8 + reserve)?;
+        fst::Map::new(bytes.slice(header..header + len)).map_err(|e| invalid(&e.to_string()))
     }
 
     /// Open and validate the footer, dictionary, and document lengths (and, for version-1
@@ -1375,6 +1439,7 @@ impl SegmentReader {
             && version != VERSION_BUNDLED
             && version != VERSION_COMPRESSED
             && version != VERSION_COMPACT
+            && version != VERSION_SLIM
         {
             return Err(invalid("unknown text segment format"));
         }
@@ -1489,6 +1554,7 @@ impl SegmentReader {
                 bundled,
                 compressed_positions: version >= VERSION_COMPRESSED,
                 compact: version >= VERSION_COMPACT,
+                slim: version >= VERSION_SLIM,
                 decoded: Default::default(),
                 memo_charge: Default::default(),
                 subwords: Default::default(),
@@ -1519,6 +1585,7 @@ impl SegmentReader {
                 bundled: false,
                 compressed_positions: false,
                 compact: false,
+                slim: false,
                 decoded: Default::default(),
                 memo_charge: Default::default(),
                 subwords: Default::default(),
@@ -1584,6 +1651,7 @@ impl SegmentReader {
             bundled: false,
             compressed_positions: false,
             compact: false,
+            slim: false,
             decoded: Default::default(),
             memo_charge: Default::default(),
             subwords: Default::default(),
@@ -1903,7 +1971,11 @@ impl SegmentReader {
         let version = c.u32()?;
         if !matches!(
             version,
-            VERSION_COLOCATED | VERSION_BUNDLED | VERSION_COMPRESSED | VERSION_COMPACT
+            VERSION_COLOCATED
+                | VERSION_BUNDLED
+                | VERSION_COMPRESSED
+                | VERSION_COMPACT
+                | VERSION_SLIM
         ) {
             return Err(invalid("unknown text segment format"));
         }
@@ -1968,6 +2040,7 @@ impl SegmentReader {
             bundled: version >= VERSION_BUNDLED,
             compressed_positions: version >= VERSION_COMPRESSED,
             compact: version >= VERSION_COMPACT,
+            slim: version >= VERSION_SLIM,
             decoded: Default::default(),
             memo_charge: Default::default(),
             subwords: Default::default(),
@@ -2117,7 +2190,7 @@ impl SegmentReader {
                 }
                 verify(&bytes, entries[c].crc)?;
                 let map = if self.bundled {
-                    Self::decode_bundle(&bytes)?
+                    Self::decode_bundle(&bytes, self.slim)?
                 } else {
                     fst::Map::new(bytes.clone()).map_err(|e| invalid(&e.to_string()))?
                 };
@@ -2232,6 +2305,11 @@ impl SegmentReader {
         }
         Ok(())
     }
+    /// Whether an offset is inside the dictionary bundles (the end of the long postings and positions).
+    fn in_bundle(&self, offset: u64) -> bool {
+        matches!(&self.dictionary, Dictionary::Chunked { entries, .. }
+            if entries.first().is_some_and(|e| offset >= e.offset))
+    }
     fn sparse_term(&self, df: u32) -> bool {
         df as usize
             <= (self.docs as usize)
@@ -2255,7 +2333,11 @@ impl SegmentReader {
         if bytes.len() != b.size as usize {
             return Err(invalid("short posting block"));
         }
-        verify(bytes, b.crc)?;
+        // Format 8 short-term blocks sit in the dictionary region, which `read_slim_ranges` serves only
+        // from CRC-verified bundles; a long term's blocks (and every older format's) carry their own CRC.
+        if !self.slim || !self.in_bundle(b.offset) {
+            verify(bytes, b.crc)?;
+        }
         let out = if self.compact && b.count < BLOCK as u32 {
             let out = compact::decode_tail(bytes, b)?;
             let lengths = self.lens();
