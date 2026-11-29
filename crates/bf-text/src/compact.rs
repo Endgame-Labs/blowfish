@@ -634,7 +634,10 @@ mod tests {
             7u32.to_le_bytes()
         );
         // Format 7 is read as written and passed through by the upgrade, and its answers match format 8.
+        // So it must count as current: a layout the upgrade returns unchanged but reports as pending
+        // is rewritten forever (v0.1.87 to v0.1.91).
         assert_eq!(upgrade_segment(old.clone()).unwrap().unwrap(), old);
+        assert!(text_header(&old).unwrap().unwrap().is_current());
         compare_segments(old, builder(6000, true).finish().unwrap(), &QUERIES, true);
     }
 

@@ -17645,6 +17645,92 @@ clustered per-query lists) and `c32_pairs.py` summarizes paired runs.
 One c7gn.4xlarge on demand, 14:58 to 17:29 UTC (2.5 hours), about $2.6, under the $6 cap. The instance, key pair, security group,
 and the S3 prefix are deleted.
 
+## Round C47: an exact path for short `id` lists is not worth building (stop rule), and a writer loop on format-7 text objects, fixed
+
+An ANN query filtered by `id In` or `id Eq` naming at most `top_k` IDs has an exact answer, so I built a path that
+seeks those rows, reads their vectors, and scores them exactly, with no ANN planning. The trace stopped the round:
+the ANN stages are 21 to 28 percent of a cold 4-ID query (the stop line was 30), and the built path is **slower**
+(candidate/base p50 1.466, 354 to 519 ms). The engine change is reverted; no product code ships from this round.
+
+Measured 2026-11-29 on one on-demand c7gn.4xlarge (us-west-2), baseline v0.1.91 (`5c800bb`), on a private copy of the
+retained C5 10M checkpoint, repaired by the v0.1.70 writer (61 segments, 60 row maps, 11 minutes). Servers read-only,
+CPUs 0-7 for server and client, 8 Rayon workers, 64 probes, strong consistency, top ten, IDs only, 256 KiB blocks,
+32-block coalescing, zero disk cache, a full engine-cache drop before every request, arms alternating.
+
+### Trace (median of 12 cold 4-ID `In` queries, baseline, request-relative ms)
+
+| Event | ms |
+| --- | ---: |
+| Request p50 | 354 |
+| Snapshot warm starts | about 50 |
+| Last of 61 per-segment ID seeks done | 245 |
+| 60 MB of slab row maps loaded | 280 |
+| Warm barrier (`snapshot_warm_done`) | 282 |
+| Rerank done | 351 |
+| Hydrate done | 353 |
+
+After the barrier, the ANN stages (tier placement, directory, centers, probes, scan, rerank, hydrate) take **89 ms (21%)**.
+Adding the 37 ms between the last ID seek and the end of the row-map load, which only the ANN needs, gives 101 ms (28%).
+Bytes: 109.6 MB, of which 60.1 MB are row maps, 29.6 docs, 14.1 other, and 7.6 routing.
+
+The exact path cannot reach 1.3 times on this fixture even at zero compute cost: the ID seeks (the slowest of 61
+segment chains) end at 245 ms, and it needs at least one more vector round trip (about 45 ms) after them, so the floor is
+about 290 ms against 354 (1.2 times at best).
+
+### The built path, measured
+
+12 cold pairs: p50 354 to 519 ms (candidate/base 1.466, 95% interval 1.32 to 1.56), the same GETs (491 and 495) and bytes
+(109.6 and 111.7 MB), identical ordered IDs and distances in every pair. The warm phase still reads every row map, and the
+exact path's vector read and ID hydration add four dependent read waves after the barrier (427, 470, 475, and 563 ms in
+one query). The code was correct: `short_id_lists_are_exact_over_segments_and_the_tail` matched the reference evaluator
+for absent, deleted, overwritten, moved, and tail-only IDs, with `And` filters, `Eq`, and two `top_k` values. It is in
+history as `3dc2336` and reverted.
+
+### What would help
+
+The 245 ms ID-seek chain (the slowest of 61 segments) and the 60 MB of row maps that the warm barrier waits for. A short ID
+list does not need the row maps if vectors are read by (segment, row) from the segment's own ANN object.
+
+### The writer loop: format-7 text objects were rewritten forever (v0.1.87 to v0.1.91), fixed
+
+The v0.1.91 writer, opened on the retained C5 copy, looped on one small segment: it uploaded an identical 1.3 MB
+`fts.<uuid>.bft` object about 700 times a minute (15,700 copies in 20 minutes) while the manifest stayed at its first
+version and CPU stayed near 8 percent. v0.1.70 on a fresh copy repaired normally.
+
+**Cause.** Text format 8 (TF1, commit `3dfad16`, first released in v0.1.87) changed `TextHeader::is_current()` from
+"format 7" to "format 8", so every format-7 text object counted as pending an upgrade. `bf_text::upgrade_segment` still returns
+format-7 bytes unchanged on purpose ("format 7 stays readable", TF1). `text_upgrade::upgrade` repeats
+`segment::upgrade_text` until nothing is pending, inside one indexing pass that publishes nothing until it returns. Each turn
+re-uploaded the same bytes under a new key, stored the same not-current header, and returned the old key, so the next turn picked
+the same file again. No manifest was published, nothing backed off, and nothing ended. The segment that looped on the C5
+fixture holds a format-7 object (footer version 7). Any bucket with format-7 text objects hit it the first time a writer opened
+the namespace, from v0.1.87 on; v0.1.86 and earlier were not affected (there, current meant format 7).
+
+**Fix.** `is_current()` now accepts formats 7 and 8, so the upgrade agrees with the converter and leaves format 7 alone, as TF1
+designed. And `upgrade_text` refuses to upload a result that still needs an upgrade, returning an error, so a future mismatch
+fails the pass loudly instead of looping.
+
+**Regression test.** `a_format_seven_text_object_is_left_alone_and_the_pass_ends` (`tests/text_upgrade.rs`) puts a format-7
+text object, with its manifest header, into a namespace and runs the indexing pass under a 20-second timeout. Before the fix
+the pass never ends (the test fails by timeout); after it, the pass ends with the object untouched, no object written, and the
+same query answers. `a_format_seven_segment_written_by_v0_1_86_still_reads` also asserts the fixture is current.
+
+**On the real fixture.** A fresh private copy of the retained C5 checkpoint, opened by the fixed writer on a c7gn.4xlarge:
+the manifest advanced from 598 to 904 and stopped, 55 row maps were published, and the repair finished in 10.5 minutes with
+1,885 objects, as the v0.1.70 writer did (11 minutes). The unfixed v0.1.91 writer, on its own copy, was still looping after
+20 minutes with 16,000 objects.
+
+### Harness
+
+`cold_ab.py` gained `--id-op Eq` and `--id-pool FILE` (draw each query's IDs from a list of absent, deleted, or
+overwritten IDs). Absent, deleted, and overwritten cases were not run because the round stopped at the trace.
+
+### Cost
+
+Two on-demand c7gn.4xlarge sessions, 07:04 to 08:01 UTC (the trace and the loop) and 08:41 to 09:01 UTC (the fix on a fresh
+copy), about $1.4 in all, under the $12 cap. Each session's instance, key pair, security group, and S3 prefix (up to 114 GB,
+with no multipart uploads left) were deleted.
+
 ## Round G18: a typed ID-only path from graph hits to response bytes, top_k 10 is 1.41 times faster at 16 clients with byte-identical responses
 
 **Setup:** the Round G17 setup on the Apple M4 (shared Mac mini): full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries), the frozen v0.1.19 fixture, 16 client processes with one keep-alive connection each,
