@@ -16,19 +16,24 @@
 //! Serial sharing only pays when a probe is cheap: with a 10 ms `HEAD` it doubles every query's
 //! latency. A joiner therefore waits at most [`SHARE_BELOW`] for the running probe. A store whose
 //! probes keep taking longer than that (an object store over a network) is recognized after
-//! [`SLOW_RUN`] probes, and from then on probes start on a tick instead.
+//! [`SLOW_RUN`] probes, and from then on a query probes for itself while fewer than
+//! [`SHARE_FROM`] queries are waiting on probes (each probe overlaps the search, and a few
+//! requests in flight cost little), and past that probes start on a tick.
 //!
 //! On a tick, a probe starts at most once every [`TICK`] and any number may be in flight, so a
-//! query never waits for another probe to finish. A query joins the round that starts next, and a
-//! round closes to joiners the moment it starts, so its probe began after every member arrived:
-//! the rule above holds. Without it each query sent its own `HEAD`, thousands a second on one
-//! prefix, which costs request CPU, TLS work, and S3's per-prefix rate limit. A query on an idle
-//! namespace starts its probe at once; under load the added wait is at most one tick.
+//! query never waits for another probe to finish. A query that arrives once a tick has passed
+//! since the last start probes at once, for itself and for every query that joined while it was
+//! too soon. A query that arrives sooner joins the round that starts next, and a timer starts that
+//! round if no other query does first. A round closes to joiners the moment its probe starts, so
+//! the probe began after every member arrived: the rule above holds. Without this each query sent
+//! its own `HEAD`, thousands a second on one prefix, which costs request CPU, TLS work, and S3's
+//! per-prefix rate limit. A query on an idle namespace waits for nothing; under load it waits
+//! less than one tick.
 use bf_storage::{Error, Storage};
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,8 +43,10 @@ use tokio::sync::Notify;
 const SHARE_BELOW: Duration = Duration::from_millis(2);
 /// How many slow probes in a row make a store count as remote.
 const SLOW_RUN: u32 = 8;
-/// The least time between two probe starts on a store whose probes are slow.
-const TICK: Duration = Duration::from_millis(1);
+/// On a store whose probes are slow, this many queries waiting on probes make the next one share.
+const SHARE_FROM: usize = 24;
+/// The least time between two probe starts once queries share on a slow store.
+const TICK: Duration = Duration::from_micros(500);
 
 /// What one probe found. `Failed` keeps the backend error behind an `Arc`, since a round has
 /// many readers.
@@ -69,12 +76,34 @@ impl Round {
     }
 }
 
-/// A probe that starts at `start` for every query that arrives before it does.
+/// A probe that starts for every query that joined before it did.
 struct TickRound {
     key: String,
-    start: tokio::time::Instant,
+    /// Whether the probe has started (set under the state lock); no member joins after.
+    started: AtomicBool,
     outcome: OnceLock<Outcome>,
     done: Notify,
+}
+
+impl TickRound {
+    fn new(key: &str) -> Arc<Self> {
+        Arc::new(Self {
+            key: key.to_owned(),
+            started: AtomicBool::new(false),
+            outcome: OnceLock::new(),
+            done: Notify::new(),
+        })
+    }
+}
+
+/// What a query on a tick does.
+enum Part {
+    /// Start the probe now.
+    Run(Arc<TickRound>),
+    /// Start the probe at the deadline unless another query has.
+    Timer(Arc<TickRound>, tokio::time::Instant),
+    /// Wait for the round's probe.
+    Join(Arc<TickRound>),
 }
 
 #[derive(Default)]
@@ -85,7 +114,7 @@ struct State {
     waiting: Option<Arc<Round>>,
     /// The tick round still open to joiners (remote stores).
     open: Option<Arc<TickRound>>,
-    /// When the latest tick round starts or started.
+    /// When the latest tick probe started.
     last_start: Option<tokio::time::Instant>,
 }
 
@@ -98,6 +127,8 @@ pub(crate) struct WalProbe {
     /// true again at the first fast one (one stall, such as a descheduled thread, changes nothing).
     cheap: AtomicBool,
     slow: AtomicU32,
+    /// Queries now waiting on a probe on a slow store.
+    waiting: AtomicUsize,
 }
 
 impl Default for WalProbe {
@@ -107,6 +138,7 @@ impl Default for WalProbe {
             changed: Notify::new(),
             cheap: AtomicBool::new(true),
             slow: AtomicU32::new(0),
+            waiting: AtomicUsize::new(0),
         }
     }
 }
@@ -124,13 +156,18 @@ impl Drop for Lead<'_> {
     }
 }
 
-/// Finishes a tick round its leader dropped before the answer, and closes it to joiners.
+/// Finishes a tick round its runner or timer dropped before the answer, so joiners start over.
 struct TickLead<'a> {
     probe: &'a WalProbe,
     round: Arc<TickRound>,
+    /// A timer's guard only covers the wait: once the probe has started, its runner owns the round.
+    timer: bool,
 }
 impl Drop for TickLead<'_> {
     fn drop(&mut self) {
+        if self.timer && self.round.started.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = self.round.outcome.set(Outcome::Abandoned);
         self.probe.close(&self.round);
         self.round.done.notify_waiters();
@@ -143,7 +180,7 @@ impl WalProbe {
     pub(crate) async fn exists(&self, store: &Storage, key: &str) -> Result<bool, Error> {
         if !self.cheap.load(Ordering::Relaxed) {
             return self
-                .exists_on_tick(key, || self.run(store, key))
+                .exists_remote(key, || self.run(store, key))
                 .await
                 .map(|found| found.is_some());
         }
@@ -224,6 +261,27 @@ impl WalProbe {
         }
     }
 
+    /// One `probe` for `key` on a store whose probes are slow: the caller's own while fewer than
+    /// [`SHARE_FROM`] queries are waiting, and otherwise one shared on a tick.
+    async fn exists_remote<F, Fut>(&self, key: &str, probe: F) -> Result<Option<()>, Error>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<()>, Error>>,
+    {
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let waiting = self.waiting.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(&self.waiting);
+        if waiting < SHARE_FROM {
+            return probe().await;
+        }
+        self.exists_on_tick(key, probe).await
+    }
+
     /// One `probe` for `key` that starts at most once per [`TICK`], after the caller arrived and
     /// shared with every caller that arrived before it started. `Some` when the object exists.
     async fn exists_on_tick<F, Fut>(&self, key: &str, probe: F) -> Result<Option<()>, Error>
@@ -232,43 +290,71 @@ impl WalProbe {
         Fut: std::future::Future<Output = Result<Option<()>, Error>>,
     {
         loop {
-            let (round, lead) = {
+            let part = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                match &state.open {
-                    Some(open) if open.key == key && open.outcome.get().is_none() => {
-                        (open.clone(), false)
+                let now = tokio::time::Instant::now();
+                let ready = state.last_start.is_none_or(|last| now >= last + TICK);
+                let open = state
+                    .open
+                    .clone()
+                    .filter(|open| open.key == key && open.outcome.get().is_none());
+                match (open, ready) {
+                    (Some(open), true) => {
+                        open.started.store(true, Ordering::Relaxed);
+                        state.open = None;
+                        state.last_start = Some(now);
+                        Part::Run(open)
                     }
-                    _ => {
-                        let now = tokio::time::Instant::now();
-                        let start = state.last_start.map_or(now, |last| now.max(last + TICK));
-                        state.last_start = Some(start);
-                        let round = Arc::new(TickRound {
-                            key: key.to_owned(),
-                            start,
-                            outcome: OnceLock::new(),
-                            done: Notify::new(),
-                        });
+                    (Some(open), false) => Part::Join(open),
+                    (None, true) => {
+                        let round = TickRound::new(key);
+                        round.started.store(true, Ordering::Relaxed);
+                        state.last_start = Some(now);
+                        Part::Run(round)
+                    }
+                    (None, false) => {
+                        let round = TickRound::new(key);
                         state.open = Some(round.clone());
-                        (round, true)
+                        let at = state.last_start.map_or(now, |last| last + TICK);
+                        Part::Timer(round, at)
                     }
                 }
             };
-            if lead {
-                let guard = TickLead {
-                    probe: self,
-                    round: round.clone(),
-                };
-                tokio::time::sleep_until(round.start).await;
-                // From here on the round takes no more members: its probe starts now.
-                self.close(&round);
-                let outcome = match probe().await {
-                    Ok(Some(())) => Outcome::Present,
-                    Ok(None) => Outcome::Missing,
-                    Err(error) => Outcome::Failed(Arc::new(error)),
-                };
-                let _ = round.outcome.set(outcome);
-                drop(guard);
-            }
+            let round = match part {
+                Part::Run(round) => {
+                    self.run_round(&round, &probe).await;
+                    round
+                }
+                Part::Timer(round, at) => {
+                    let _guard = TickLead {
+                        probe: self,
+                        round: round.clone(),
+                        timer: true,
+                    };
+                    tokio::time::sleep_until(at).await;
+                    let start = {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let first = !round.started.swap(true, Ordering::Relaxed);
+                        if first {
+                            if state
+                                .open
+                                .as_ref()
+                                .is_some_and(|open| Arc::ptr_eq(open, &round))
+                            {
+                                state.open = None;
+                            }
+                            state.last_start = Some(tokio::time::Instant::now());
+                        }
+                        first
+                    };
+                    // Otherwise a query's arrival started the round while this one slept.
+                    if start {
+                        self.run_round(&round, &probe).await;
+                    }
+                    round
+                }
+                Part::Join(round) => round,
+            };
             loop {
                 let done = round.done.notified();
                 tokio::pin!(done);
@@ -282,6 +368,26 @@ impl WalProbe {
                 }
             }
         }
+    }
+
+    /// Run `probe` for `round`, whose members all joined before it started, and publish the answer.
+    async fn run_round<F, Fut>(&self, round: &Arc<TickRound>, probe: &F)
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<()>, Error>>,
+    {
+        let guard = TickLead {
+            probe: self,
+            round: round.clone(),
+            timer: false,
+        };
+        let outcome = match probe().await {
+            Ok(Some(())) => Outcome::Present,
+            Ok(None) => Outcome::Missing,
+            Err(error) => Outcome::Failed(Arc::new(error)),
+        };
+        let _ = round.outcome.set(outcome);
+        drop(guard);
     }
 
     /// Stop `round` taking members.
@@ -571,9 +677,54 @@ mod tests {
                 pair[1] - pair[0]
             );
         }
-        assert!(starts.len() as u128 <= elapsed.as_millis() + 2);
+        assert!(starts.len() as u128 <= elapsed.as_micros() / TICK.as_micros() + 2);
         let state = probe.state.lock().unwrap();
         assert!(state.open.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_few_queries_each_probe_for_themselves_and_a_crowd_shares() {
+        // Fewer than SHARE_FROM at once: every query sends its own probe, with no wait for a tick.
+        let remote = Remote::new(Duration::from_millis(8));
+        let probe = Arc::new(WalProbe::default());
+        let few = SHARE_FROM;
+        let mut tasks = Vec::new();
+        for _ in 0..few {
+            let (remote, probe) = (remote.clone(), probe.clone());
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..10 {
+                    probe
+                        .exists_remote("wal/4", || remote.head())
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(remote.starts.lock().unwrap().len(), few * 10);
+        assert_eq!(probe.waiting.load(Ordering::Relaxed), 0);
+        // A crowd of four times as many shares.
+        let remote = Remote::new(Duration::from_millis(8));
+        let mut tasks = Vec::new();
+        for _ in 0..few * 4 {
+            let (remote, probe) = (remote.clone(), probe.clone());
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..10 {
+                    probe
+                        .exists_remote("wal/4", || remote.head())
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let probes = remote.starts.lock().unwrap().len();
+        assert!(probes < few * 4 * 10 / 2, "{probes} probes for a crowd");
+        assert_eq!(probe.waiting.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
