@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.89] - 2026-11-28
+
 ### Changed
 
 - **Grouped BM25 (`limit.per`) stops once the page is full:** a segment stops when it holds `limit.total + offset` capped winners above every score it has not seen yet, and its first shortlist is sized by the page. On 1M MS MARCO, a two-column grouped query falls from 15.3 to 8.4 ms p50 at 1 client, a three-column one from 26.3 to 10.7 ms, and 16-client throughput rises 1.6 to 2.8 times. Answers are identical.
@@ -648,7 +650,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.88...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.89...HEAD
+[0.1.89]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.89
 [0.1.88]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.88
 [0.1.87]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.87
 [0.1.86]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.86
