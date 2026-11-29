@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.96] - 2026-11-29
+
+### Changed
+
+- x86 servers with AVX-512 BF16 (AMD Genoa and Intel Sapphire Rapids and newer) now use the same certified BF16 matrix kernels as Arm for segment k-means and recluster assignment. Bulk ingest is 1.08 to 1.12 times faster on those CPUs and a 100K-row segment build 1.30 to 1.37 times faster, with byte-identical segments.
+
 ## [0.1.95] - 2026-11-29
 
 ### Changed
@@ -702,7 +708,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.95...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.96...HEAD
+[0.1.96]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.96
 [0.1.95]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.95
 [0.1.94]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.94
 [0.1.93]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.93

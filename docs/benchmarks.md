@@ -21754,7 +21754,48 @@ Recall stays 0.05 to 0.16 below base at `ef` 125 (0.9732) and below 0.93 even th
 
 **Stopped at step 1 (killed): no mask learned without the held-out queries reaches the bar.** The trained masks lose recall at every `ef` (0.008 to 0.018 at `ef` 64 to 80) and win only 6 to 8 percent q/s at the same `ef`, so at equal recall they are 0.83 to 0.93 times base. The oracle shows the headroom is real (1.5 to 1.9 times or more) if the useful edges of a *new* question could be known, but the 25.5 percent coverage and the 3.5 percent overlap say that a question's useful edges are close to unique to it, and a larger sample of a different distribution (the namespace's own vectors) does not stand in for it. A mask from real past queries of the same namespace would be the only evidence source left, and a server has none at build time (SPEC 25 asks for one way, no setting, and the ordinary promotion path has no query log). Steps 2 and 3 were not run. This agrees with G33: a graph with mean degree 17.8 served the same q/s as one with 31.0.
 
-**Shipped:** no behavior change. The hidden hooks (`warm_graph/experiment.rs`, `Scratch::beam_ids`) and `the round's mask example (on the round's branch, not merged)` stay for a later round. Runtime for the whole round on the M4: about 20 minutes of builds and traces, 25 minutes of sweeps.
+**Shipped:** no behavior change. The round's measurement hooks and mask example stayed on its branch and were not merged. Runtime for the whole round on the M4: about 20 minutes of builds and traces, 25 minutes of sweeps.
+
+## Round G35: a shallow graph walk finished from its best exact hits (M4): stopped at the kill test, an extra hop seeded from exact winners finds nothing the walk missed
+
+**Question (Sol, `briefs/ideas/2025-sol.md` #2):** the warm walk spends about 111 expansions per query, 15.7 of them on a path to a winner (G34). Walk shallow (small `ef`), exactly rerank the shortlist as today, then score the not-yet-visited neighbors of the best 2 to 4 *exact* hits with SQ8, exactly rerank the best of those, and optionally repeat. Model: 1.37 times q/s at equal recall. Pass: 1.25 times q/s at equal held-out recall@10 (0.9638 to 0.965). The risk named in the brief: a shallow walk misses a whole neighborhood, which no local hop recovers.
+
+**Setup:** the Apple M4 (shared Mac mini), the frozen v0.1.19 NQ fixture's `data/` (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries, `truth.npy`'s exact top 10), release build, the production graph built in process (about 100 s on 10 threads, 3.50 GB), and the **odd-indexed (held-out) queries**. `the round's hop example (on the round's branch, not merged)` with the hidden hook `HotGraph::exp_shallow` (`warm_graph/experiment.rs`; no behavior change) runs the production walk (one-bit screen, SQ8 beam) at `ef`, exactly reranks the best 30 by SQ8, then for each hop takes the best `seeds` exact hits, scores their unvisited neighbors with SQ8 (neighbors already exactly scored or in the beam are skipped; a variant also skips every node the walk visited), and exactly reranks the SQ8-best `extra` of them. q/s is 16 threads in process, 6 to 8 seconds per point.
+
+### Recall: the hop adds nothing
+
+Recall@10, same build within a table (the graph build is not deterministic: base at `ef` 48 measured 0.9399, 0.9426, and 0.9460 on three builds, so only compare arms of one run):
+
+| Arm | Recall@10 | SQ8 scores per query | Exact scores per query |
+|---|---:|---:|---:|
+| `ef` 32, no hop | 0.9143 | 400 | 30 |
+| `ef` 32, 4 seeds, 1 hop, 10 extra | 0.9145 | 490 | 40 |
+| `ef` 32, 10 seeds, 2 hops, 100 extra | 0.9177 (another build; its no-hop base 0.9171) | 822 | 230 |
+| `ef` 48, no hop | 0.9426 | 502 | 30 |
+| `ef` 48, 4 seeds, 1 hop, 10 or 30 extra | 0.9426 | 586 | 40 or 60 |
+| `ef` 48, 10 seeds, 2 hops, 100 extra | 0.9461 (base 0.9460) | 911 | 230 |
+| `ef` 48, shortlist 48, no hop | 0.9426 | 502 | 48 |
+| `ef` 64, 4 seeds, 1 hop, 10 extra | 0.9600 (base 0.9600) | 673 | 40 |
+| `ef` 80, 4 seeds, 1 hop, 10 extra | 0.9646 (base 0.9646) | 755 | 40 |
+
+Across 2 to 4 seeds, 1 or 2 hops, and `ef` 16 to 80, the hop gains 0.0000 to 0.0002 recall, even when it exactly scores 130 to 230 extra neighbors, and a wider exact shortlist gains nothing either. The unvisited-only variant is identical to no hop. So the misses of a shallow walk are whole neighborhoods, exactly the risk the brief named: no neighbor of a rank-1 to 4 exact hit is a winner the walk did not already hold. The walk's recall is set by `ef` alone, and the hop only adds work.
+
+### q/s at equal recall (round 0 of a clean pair; the Mac's load average ran 13 to 33 from other agents, so only same-run ratios count)
+
+| Arm | Recall@10 | q/s (two rounds, reversed) | Against base at the same recall |
+|---|---:|---|---:|
+| base `ef` 80 | 0.9646 | 40,652 (27,525 to 40,652) | 1.00 |
+| `ef` 80 plus 1 hop (4 seeds, 10 extra) | 0.9646 | 36,960 (35,627 to 36,960) | **0.91** |
+| base `ef` 64 | 0.9600 | 40,552 | |
+| `ef` 64 plus 1 hop | 0.9600 | 40,166 | 0.99 |
+
+The first sweep (before the pair) had the same shape: shallow arms ran faster at the same `ef` (`ef` 16: 81,000 q/s, `ef` 32: 57,000, `ef` 48: 47,000, against 39,400 for `ef` 80), but none reached 0.9648 (their recall was 0.84, 0.91, and 0.94), and no hop moved it. At 0.9638 to 0.965 the only arms that qualify run at `ef` 80, where the hop costs 9 percent.
+
+### Decision
+
+**Stopped at step 1 (killed): 0.91 to 0.99 times base q/s at equal recall, against a bar of 1.25.** Step 2 (implementation and the HTTP measurement against Qdrant) was not run. The hop cannot help because its recall gain is nil; trading `ef` for hops fails at every `ef`. Together with G33 and G34, walk recall comes from the beam width, and neither a smaller beam finished locally nor fewer edges per expansion beats a plain `ef` choice.
+
+**Shipped:** no behavior change. The round's measurement hook and hop example stayed on its branch and were not merged.
 
 ## Round W12c: pacing that only waits when the indexer is draining: killed (16 clients write p90 3.2 s against 4.2 s, but rows per second 8 percent lower)
 
@@ -22426,3 +22467,61 @@ Both instances are terminated, the security group and key pair are gone, `tmp/rv
   superseded; a coverage mismatch is discarded (unit test for both).
 - Not added: a mid-build delete on a tier rebased through lineage, and a compaction between the snapshot and
   `start_job` end to end (the coverage discard is covered by the unit test above).
+
+## Round XB1: certified BF16 matrix kernels on x86 (safe, identical, 1.02 to 1.04 times recluster and 1.08 to 1.12 times bulk ingest; the 1.3 bar is not met)
+
+`bf16_matrix_accelerated()` was true only for NEON BFDOT, so on x86 the segment k-means (`NearestCenters`) and the recluster leaf
+assignment used the unbatched f32 kernels. Round XB1 admits NumKong's Genoa family (AVX-512 BF16, `cap::GENOA`) to that one check, with no new setting.
+Measured 2026-11-29 on one on-demand m7i.2xlarge (Intel Xeon Platinum 8488C, Sapphire Rapids) and one m7a.2xlarge (AMD EPYC 9R14, Genoa),
+Amazon Linux 2023, Rust 1.100.1, Clang 19 for NumKong. The base is v0.1.95 (`1f50419`), the candidate that plus the one-line change.
+
+### Safety
+
+The new test `batched::tests::guarded_matrix_sweep_writes_only_the_output_and_meets_the_certificate` calls the dispatched multiply directly with
+the output inside 1,024-float canaries on both sides. It runs every output width from 1 to 130, 27 row counts from 1 to 300 (every tile boundary
+included), and dimensions 96, 384, 768, 1024, and 1536: 17,550 calls per host.
+
+| Host | Packing size, packing, multiply | Canaries | Unwritten cells | Inputs and packed centers changed | Largest dot error against f64 | Largest error/bound |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| m7i (Sapphire Rapids) | one family, `cap::GENOA` (0x100) | intact | 0 | no | 0.002098904140 | 0.276280 |
+| m7a (Genoa) | one family, `cap::GENOA` (0x100) | intact | 0 | no | 0.002098904140 | 0.276280 |
+| blowfish VM (EPYC 9354P, Zen 4) | one family, `cap::GENOA` (0x100) | intact | 0 | no | 0.002098904140 | 0.276280 |
+
+Sapphire Rapids has AMX but the allowlist keeps it out, and the dispatched family is the Genoa one. All of `bf-vector` passes on the three hosts (47 tests), including the
+nearest-center identity tests and the byte-identical index build. A nightly AddressSanitizer build of `bf-vector` (Rust and NumKong compiled with `-fsanitize=address`; I did not
+verify that NumKong's build script honored `CFLAGS`, so the canaries are the primary evidence) passed the same 47 tests on the m7i.
+
+### Recluster: full NQ, 2,681,468 rows, 32 slabs, 13,392 leaves, four workers
+
+`rr7_install` on a fresh untiered checkpoint, alternating base, candidate, candidate, base. **Every run's 32 slab hashes are identical**, so the cluster assignments are.
+
+| Host | Base s | Candidate s | Speedup |
+| --- | --- | --- | ---: |
+| m7a | 129.97, 131.84 | 126.12, 126.26 | **1.037** |
+| m7i | 133.36, 132.26 | 132.15, 128.81 | **1.018** |
+
+On the m7a the leaf assignment fell from 35.1 s to 30.9 s, but leaf k-means (14.5 s) did not move: it does not take the matrix path at these sizes. Peak RSS equal (0.91 GB).
+
+### Bulk ingest and segment builds
+
+W11's 16-client load of the full NQ corpus (`w11_run.sh`, Rayon pool 8, no queries during the load), alternating base, candidate, candidate, base.
+
+| Host | Base rows/s | Candidate rows/s | Speedup | Write p90 base / candidate, ms | Segment-build wall, base / candidate, s |
+| --- | --- | --- | ---: | --- | --- |
+| m7a | 37,763, 36,963 | 40,508, 40,274 | **1.081** | 2,621 and 2,706 / 2,392 and 2,426 | 56.2 / 49.1 |
+| m7i | 28,620, 28,937 | 32,332, 31,957 | **1.117** | 3,675 and 3,623 / 3,176 and 3,220 | 75.7 / 66.7 |
+
+Peak RSS is equal (4.4 to 4.8 GB). Final counts equal the loaded rows plus the acknowledged probes. After each load, `w13_queries.py after` shows the same Count-consistent id-range and id-In filter results and
+the same ANN top 1; the ANN top-10 overlap is 0.988 (m7a) and 0.980 (m7i), because the indexed/unindexed split differs between runs (W13 saw 0.993 to 0.995 between two v0.1.92 runs).
+`w11_run.sh` gained `AFTER=1` to keep that dump when `QUERIES=0`.
+
+The single-segment build, `real_corpus_segment_blobs_are_identical_and_faster` (100,000 NQ rows, 317 clusters), with the matrix path off and then on in one process: **blobs byte-identical**, m7a 1.009 and 1.005 s against 0.756 and 0.776 s (1.30 to 1.33 times),
+m7i 1.657 and 1.565 s against 1.212 and 1.198 s (1.31 to 1.37 times). Only part of an ingest pass is that clustering, which is why the load gains 1.08 to 1.12 times.
+
+### Result
+
+Safe, identical, and a small consistent gain: **the 1.3 times bar is not met** on recluster or on bulk ingest on either host, so by the brief this is below pass. The change ships in this branch because it is one line behind a reviewed allowlist, never slower,
+and the write p90 improves with it. Query throughput was not remeasured: `bf16_matrix_accelerated()` is called only from segment k-means and recluster assignment, never by a query, and the installed slabs are byte-identical, so the
+query path reads identical data through identical code. Leaf k-means (14.5 s of 126 s) and the rest of installation are where more recluster time would have to come from.
+
+Cost: two on-demand 2xlarge hosts for about 1.1 hours each (about $1 plus EBS). Terminated; the key pair, security group, and `tmp/xb1-*` S3 prefixes are deleted.
