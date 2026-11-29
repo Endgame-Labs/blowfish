@@ -1265,19 +1265,19 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             Ok::<_, ApiError>(vec![(format!("fts:{name}"), file)])
         }));
     }
-    files.extend(
-        futures::future::try_join_all(uploads)
-            .await?
-            .into_iter()
-            .flatten(),
-    );
-    crate::ann::task_stage(t0, "seg uploads done", &id);
-    let live = put_value(
-        store,
-        format!("{prefix}/live.00000000000000000000.bfl"),
-        &(0..row_count).collect::<RoaringBitmap>(),
+    // The live-rows object does not depend on any index: write it alongside them.
+    let (uploaded, live) = futures::future::try_join(
+        futures::future::try_join_all(uploads),
+        put_value(
+            store,
+            format!("{prefix}/live.00000000000000000000.bfl"),
+            &(0..row_count).collect::<RoaringBitmap>(),
+        ),
     )
     .await?;
+    files.extend(uploaded.into_iter().flatten());
+    crate::ann::task_stage(t0, "seg uploads done", &id);
+
     Ok(Segment {
         id,
         wal_start: start,
