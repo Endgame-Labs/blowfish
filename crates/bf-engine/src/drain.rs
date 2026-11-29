@@ -81,7 +81,7 @@ fn remaining(bytes: u64, elapsed: Duration, rate: f64) -> u64 {
 /// How long to delay a commit group of `group_bytes` so a load arrives no faster than the indexer
 /// drains it, instead of running the tail into the limit and then stalling every writer for a pass.
 ///
-/// Below `soft` (where a bulk load starts a flush) there is no delay. Above it the delay grows with
+/// Below `soft` (half the limit, where the room a running pass needs to finish begins) there is no delay. Above it the delay grows with
 /// how far the tail is into the room between `soft` and `limit`, from none to the time the indexer
 /// needs to drain a group of this size at its recent rate. In a closed loop the tail then settles
 /// where the delay equals the writers' excess over the indexer: for writers 1.3 times as fast as

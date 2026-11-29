@@ -2155,7 +2155,7 @@ async fn commit_worker(
             }
             record_stage("catch_up", stage);
         }
-        // Past the flush mark, slow the commit rate toward the indexer's drain rate (see
+        // Past half the limit, slow the commit rate toward the indexer's drain rate (see
         // `drain::pace_ms`): a smooth delay on every group beats running into the limit, where
         // all writers wait out a whole index pass together and the slowest see 429s.
         let group_bytes: u64 = pending
@@ -2165,7 +2165,7 @@ async fn commit_worker(
         let pace = drain::pace_ms(
             group_bytes,
             current.tail_bytes,
-            config.bulk_flush_bytes.min(config.max_unindexed_bytes),
+            config.max_unindexed_bytes / 2,
             config.max_unindexed_bytes,
         );
         if pace > 0 && current.tail_bytes < config.max_unindexed_bytes {
