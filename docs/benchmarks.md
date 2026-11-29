@@ -20763,3 +20763,39 @@ Re-run of the 600K NQ measurement on the review-fix binary (the VM was loaded, l
 the first run, so absolute times are higher): unchanged restart **3.7 s** with 0 slab objects written; one row
 written before the restart 31.3 s (rebuilt); record absent 33.2 s. Adoption still installs about 9 times faster, with
 nothing re-uploaded, and the changed case behaves as before.
+
+## Round MF1: a server with models configured keeps the fast vector paths
+
+**Change.** `Engine::query_ids` (the typed ID-only path) and the resident inline check in `Engine::query_with_diagnostics`
+declined whenever `config.models` was set. They now ask `models::needs_models(request)`, which is true only when
+`query_with_models` would do model work: an `Embed` expression in `rank_by` (nested through `Sum`, `Max`, `Product`,
+`Saturate`, `Decay`, and `Dist`) or in any sub-query of `queries`, or an object `rerank_by`. Every other request takes the
+same paths with or without models, so there is no setting. The typed path's shape check (`plain_shape`) already excluded
+both on its own: it needs `rank_by` to be a numeric `Vector` (not `UnsupportedEmbed`), `queries` and `rerank_by` to be absent,
+and refuses filters, grouping, aggregation, `offset`, and any other attribute request. `query_with_models` adds nothing for
+such a request (`resolve_embeds` returns at once, `embedded` stays false, and `rerank_ms` stays `None`).
+
+**Tests.** `models::needs_models_tests` (the predicate over plain, nested, `queries`, and rerank shapes);
+`warm_graph::tests::typed_ids_path_serves_plain_queries_with_models_configured` (a promoted-graph engine whose only model
+provider is a closed port: the typed path serves plain queries, its bytes equal the general path's, and it declines embed,
+`queries`, and `rerank_by` requests); `tests/models.rs::plain_vector_queries_are_unchanged_by_configured_models` (the same
+plain query answers identically with and without models and carries no embedding or rerank fields, while an embed query and a
+reranked query still report `embedding_ms` and `rerank_ms`).
+
+**Measurement.** This VM (8 vCPU shared, 16 Python client processes, not pinned), the first 100,000 NQ rows (1,024-d f16 cosine,
+vectors only), automatic recluster tier, graph promoted the ordinary way (ef 64) on each server, indexing off, 2 GiB cache, one
+dead `openai_embeddings` model configured on both servers. Plain `top_k` 10 queries asking for `id`, 25 seconds per window, the
+two servers alternating, 3 pairs. Each server promoted its own graph from its own copy of the store.
+
+| Pair | v0.1.89 with models (q/s) | MF1 with models (q/s) |
+| ---: | ---: | ---: |
+| 1 | 8,279 | 9,041 |
+| 2 | 8,906 | 10,188 |
+| 3 | 8,289 | 10,068 |
+| mean | 8,491 | 9,766 |
+
+**1.15 times the throughput.** Recall@10 against the exact top 10 over the 100,000 rows (500 queries): 0.9852 (MF1) and 0.9872
+(v0.1.89); the two graphs were built separately, and both calibrated at ef 64 with paired-quality about 0.98. The byte equality of
+the two paths is checked by the tests above, not by this comparison. Server RSS was about 0.6 GB each; the VM's free memory did
+not move. The absolute rate is far below Round G18's (which ran on the 10-core M4 with the full corpus) because the clients share
+this VM's CPUs.
