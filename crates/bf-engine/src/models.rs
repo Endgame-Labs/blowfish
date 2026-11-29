@@ -384,6 +384,28 @@ fn expose(q: &mut QueryRequest, attribute: &str) -> bool {
 }
 
 /// Apply `f` to each rank expression in a query or its subqueries.
+/// Whether answering `request` needs the model providers: an `Embed` expression in `rank_by`
+/// or in any sub-query of `queries` (nested through `Sum`, `Max`, `Product`, `Saturate`,
+/// `Decay`, and `Dist`), or an object `rerank_by`. Mirrors exactly what
+/// [`Engine::query_with_models`] acts on, so a request for which this is `false` runs the same
+/// with or without models configured, and may take the fast vector paths.
+pub(crate) fn needs_models(request: &QueryRequest) -> bool {
+    fn embeds(r: &RankBy) -> bool {
+        match r {
+            RankBy::UnsupportedEmbed { .. } => true,
+            RankBy::Sum(v) | RankBy::Max(v) => v.iter().any(embeds),
+            RankBy::Product { expr, .. }
+            | RankBy::Saturate { expr, .. }
+            | RankBy::Decay { expr, .. }
+            | RankBy::Dist { expr, .. } => embeds(expr),
+            _ => false,
+        }
+    }
+    request.rank_by.as_ref().is_some_and(embeds)
+        || request.rerank_by.as_ref().is_some_and(|v| v.is_object())
+        || request.queries.iter().flatten().any(needs_models)
+}
+
 fn visit_ranks(request: &mut QueryRequest, f: &mut dyn FnMut(&mut RankBy)) {
     fn walk(r: &mut RankBy, f: &mut dyn FnMut(&mut RankBy)) {
         f(r);
@@ -533,4 +555,38 @@ fn plan_targets(
         request.distance_metric = Some(DistanceMetric::CosineDistance);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod needs_models_tests {
+    use super::needs_models;
+    use bf_types::QueryRequest;
+    use serde_json::json;
+
+    fn needs(body: serde_json::Value) -> bool {
+        needs_models(&serde_json::from_value::<QueryRequest>(body).unwrap())
+    }
+    /// Only an embed expression (anywhere in the rank tree or a sub-query) or an object
+    /// `rerank_by` needs the providers.
+    #[test]
+    fn only_embeds_and_object_rerank_need_models() {
+        let v = [0.5, 0.5];
+        assert!(!needs(json!({"rank_by":["vector","ANN",v],"top_k":10})));
+        assert!(!needs(json!({"rank_by":["text","BM25","fox"],"top_k":10})));
+        assert!(!needs(
+            json!({"queries":[{"rank_by":["vector","ANN",v]},{"rank_by":["text","BM25","a"]}],"top_k":10})
+        ));
+        assert!(needs(
+            json!({"rank_by":["vector","ANN",["Embed","fox"]],"top_k":10})
+        ));
+        assert!(needs(
+            json!({"queries":[{"rank_by":["vector","ANN",v]},{"rank_by":["vector","ANN",["Embed","fox"]]}]})
+        ));
+        assert!(needs(
+            json!({"rank_by":["Sum",[["vector","ANN",["Embed","fox"]],["text","BM25","fox"]]],"top_k":10})
+        ));
+        assert!(needs(
+            json!({"rank_by":["vector","ANN",v],"rerank_by":{"model":"m","attribute":"t","query":"q"}})
+        ));
+    }
 }
