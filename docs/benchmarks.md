@@ -20763,3 +20763,70 @@ Re-run of the 600K NQ measurement on the review-fix binary (the VM was loaded, l
 the first run, so absolute times are higher): unchanged restart **3.7 s** with 0 slab objects written; one row
 written before the restart 31.3 s (rebuilt); record absent 33.2 s. Adoption still installs about 9 times faster, with
 nothing re-uploaded, and the changed case behaves as before.
+
+## Round W10: WAL decode and the byte recount leave the polling task (6.6x replay, equal peak RSS)
+
+Hypothesis (Sol, `briefs/ideas/0125-sol.md` #4): a strong read or a restart catch-up overlaps its WAL GETs, then decodes each
+payload on the one task that polls them and reserializes every decoded entry just to count its bytes. Gate: at least 1.3x on a
+backlog replay or a cold strong query, identical replies and state, no higher peak RSS, RM1's bounded-prefix test still passing.
+Kill line: decode plus recount under 30 percent of replay wall time.
+
+### Where the time went (v0.1.88, scratch-only timers, not committed)
+
+Local, release build, jemalloc as the server runs it, a frozen backlog of 500,000 NQ-shaped rows (1,024-d f16, one text
+attribute, one filter attribute) in 100 unindexed entries of 5,000 rows on a local-fs store (`crates/bf-engine/examples/w10_replay.rs`:
+`write <dir> <rows> <rows-per-entry>` builds it, `read <dir>` is one fresh engine and one strong count query). Run 2 of 2:
+
+| Phase of the 26.1 s replay | Time |
+|---|---:|
+| decode (zstd, then serde parse), serial on the polling task | 8.3 s |
+| recount: `serde_json::to_vec` in the WAL tail (5.0 s), in `snapshot.rs` (5.2 s), and in `NamespaceState::replay` (5.1 s) | 15.2 s |
+| apply (a deep clone of every document into the state) and the local fetch | about 2.6 s |
+
+Decode plus recount is 23.5 s of 26.1 s (90 percent), all on the critical path, and the recount was done **three times** per entry.
+The kill line (30 percent) is far from met.
+
+### Change (one path, no setting, no format change)
+
+1. **Decode on a bounded pool.** A stored payload is decoded on tokio's blocking pool, at most `available_parallelism` clamped to 2 to 4
+   at once across the process (`DECODERS`). Entries still come back in WAL order through the same `FuturesOrdered` and the same fetch
+   budget: a fetch's share is held until the replay has consumed the entry, so decoded entries waiting their turn stay inside the budget
+   exactly as before.
+2. **Count once.** The decoding task measures the entry as it goes (a counting writer over `serde_json::to_writer`, no buffer, the same
+   length `to_vec` gives) and the size travels with the entry (`bf_wal::SizedEntry`; `tail_sized_bounded` and `tail_sized_prefix`, with
+   `tail_bounded` and `tail_prefix` unchanged on top). The byte-budget check in the tail, the cap check in `catch_up`, and
+   `NamespaceState::tail_bytes` all use that one number, so `tail_bytes` and every `TailEntry::bytes` are byte-for-byte what they were.
+3. **Move, do not clone.** Replay hands the entry to the state (`replay_sized`, `apply_owned`), which moves each document into its `Arc`
+   instead of cloning it. This is what keeps peak RSS level: with decode on other threads and the clone still in place, entries are
+   freed on a different jemalloc arena from the one the state allocates in, and replay ran ahead of the 1 s decay, so peak RSS was
+   +0.4 to +0.8 GB (3.9 to 4.5 GB against 3.6 GB; one arena made it +0.1 GB). Chunking the replay to 16, 64, or 256 MiB did not
+   help (RSS was the same or higher, and each chunk rescans slots and drops speculative GETs, so it was 2 to 3 times slower), so it
+   was not kept.
+
+### Results (paired, alternating, fresh process per run, 500K-row backlog)
+
+| | v0.1.88 | W10 |
+|---|---:|---:|
+| Replay wall, three pairs | 27.8, 26.6, 26.6 s | 4.0, 4.1, 4.2 s |
+| Peak RSS | 3,610, 3,670, 3,669 MB | 3,624, 3,670, 3,621 MB |
+| Reply | `{"n": 500000}` | `{"n": 500000}` |
+
+That is **6.6x**, with peak RSS level (within 50 MB either way).
+
+A 32-entry tail, as W9b measured (2,400 rows in 32 entries of 75 rows, about 150 KB each, local-fs, cold strong query, ten paired
+runs): p50 wall **64 ms to 31 ms (2.0x)**; peak RSS about 42 MB to 51 MB. The 9 MB is the decode threads (stacks and their arenas), a
+fixed cost of using the pool, not a function of the backlog. There is no network in this measurement, so on S3 the gain at 32 entries
+is bounded by the GET waves W9 measured; the decode is what it removes from the end of them.
+
+### Tests
+
+`sized_tails_carry_the_serialized_length` (inline, external, and tombstone entries; bounded and prefix calls; the size equals
+`to_vec`), `decoding_does_not_run_on_the_polling_task` (a single-threaded runtime keeps polling while decodes run, and entries stay in
+order), and `a_cold_replay_matches_the_writers_state` (a fresh engine's replay has the same `seq`, `tail_bytes`, per-entry sizes, and
+documents as the writer's own state, across a schema, overwrites, and deletes). RM1's `a_wal_backlog_is_indexed_in_bounded_prefixes`
+and the W9 and W9b suites pass unchanged.
+
+### Not measured
+
+S3 end to end (local only, as scoped). The restart path under RM1's cap (2 GB prefixes) was not re-run at full-NQ scale; it takes
+the same decode and move code, so its prefixes should replay about as fast, and its bound is unchanged because sizes are identical.

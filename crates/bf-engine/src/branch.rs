@@ -165,6 +165,19 @@ pub(crate) async fn replay(
     entry: &WalEntry,
     state: &mut NamespaceState,
 ) -> Result<(), ApiError> {
+    let bytes = serde_json::to_vec(entry).expect("WAL serializes").len() as u64;
+    replay_sized(store, wal, seq, entry.clone(), bytes, state).await
+}
+/// `replay` for an entry whose serialized size is already known; the state takes the entry's
+/// documents instead of copying them.
+pub(crate) async fn replay_sized(
+    store: &Storage,
+    wal: &Wal,
+    seq: u64,
+    entry: WalEntry,
+    bytes: u64,
+    state: &mut NamespaceState,
+) -> Result<(), ApiError> {
     if entry.write_id.get_version_num() == 8 {
         let descriptor: Commit = serde_json::from_slice(
             &store
@@ -185,10 +198,9 @@ pub(crate) async fn replay(
         }
         install(state, &pin);
     }
-    state.replay(seq, entry);
-    if entry.write_id.get_version_num() == 8
-        && let Some(last) = state.entries.last_mut()
-    {
+    let copy = entry.write_id.get_version_num() == 8;
+    state.replay_sized(seq, entry, bytes);
+    if copy && let Some(last) = state.entries.last_mut() {
         last.copy = true;
     }
     Ok(())
