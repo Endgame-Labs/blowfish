@@ -21860,3 +21860,66 @@ string IDs skips a body only if it is out of line, not redacted, not the last, i
 The partial state is query-local (`NamespaceState::partial`, never published), and a background full catch-up warms the namespace after the
 query. Performance counters (`approx_namespace_size`, `exhaustive_search_count`) count only the replayed bodies. Reasons it stopped: the gate
 was not reachable, and the design adds a format field, a second replay path, and a background warm for at most about 20 percent.
+
+## Round WS2: a cold strong ID lookup seeks the checkpoint while the WAL tail is confirmed (shipped: 1.37 to 1.66 times faster cold p50)
+
+Hypothesis (Sol, `briefs/ideas/1525-sol.md` #1): start a strong `id Eq` or short `id In` lookup's ID seek and row hydration when the manifest
+arrives, in parallel with the slot scan and the body reads, and apply the confirmed tail on top. Pass line: at least 1.25 times cold p50 on the
+32-entry tails, no case more than 3 percent slower, identical answers.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64), S3 in the same region, WS1's namespace (`crates/bf-engine/examples/ws1_tail.rs`: 2,000
+indexed rows plus a tail of 0, 8, or 32 entries of 40 rows with 4 KB text each, so every body is out of line). Each tail size is its own store
+prefix: a second `build` in a prefix started a background indexer that indexed the first namespace's tail, which a first attempt hit (13 GETs and
+95 ms instead of 71 and 300), so the namespaces are kept apart. Baseline is v0.1.93 (plus trace markers), candidate is this round's commit; both
+run the same example against the same namespace, one fresh process per sample, alternating order, 20 pairs per case. `eq0` and `in0` touch no tail
+body, `eq4` and `in4` touch 4 of them (an ID written in four entries; the `in` lists have 10 IDs). Every reply digest, cold and warm, matched
+across both arms in every sample.
+
+### Where the time went (measure step, v0.1.93, 32-entry tail, ms from query start)
+
+The manifest arrives at 26 to 33. The checkpoint warm (docs footers) ends 25 to 57 after it. The slot scan and the bodies end at 210 to 280. Only then
+did the segment work start: the ID seek (`filter_live`, 51 to 61 ms), the shadow check of the tail's IDs against the segment (`lookup_many`: the ID filter
+and the ID list, about 41 ms), and hydrating the row (under 1 ms here, its blocks were warm). About 95 to 100 ms, nearly a third of the query, ran
+after the tail although none of it depends on the tail's content. With no tail, the ID seek still began only after the checkpoint warm finished, 25 ms
+after the manifest.
+
+### What changed
+
+`OpenHint` (the snapshot's warm wave, which starts when the manifest arrives and runs beside the tail read) now carries the request when it is a
+strong ordered `id Eq` or `id In` of at most 256 IDs (`streaming::speculates`). For each checkpoint segment `streaming::speculate` runs the scan's own
+reads against the checkpoint: the ID seek, the hydration of the rows it finds (the same columns and 256-row blocks as `scan`), and the reads the tail's
+shadow check will make (the segment's ID filter, and its ID list when that is at most 128 KB, `segment::warm_shadow_check`). The results land in the
+predicate and block caches that `scan` reads through, and reads in flight are shared, so the unchanged scan applies the confirmed tail on top of
+identical bytes. That makes the answer the same as before by construction: overwrites, deletes, patches, conditional writes, deletes by filter, and a
+schema change all go through the same shadow and overlay code as today; a tail that changes the schema changes the cache keys, so the scan simply
+misses. A row the tail overwrites or deletes was fetched for nothing (wasted bytes, never a wrong row), and a tail that touches every requested ID
+drops the fetched rows with the cache. Tests: `tests/id_lookup_speculation.rs` (each tail operation against the exhaustive evaluator on a cold engine)
+and `streaming::speculation_tests` (which requests speculate).
+
+### Results (cold p50 / p90 in ms, 20 alternating pairs)
+
+| Tail | Case | Base p50 / p90 | Cand p50 / p90 | Speedup | GETs (median) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 | eq0 | 315.7 / 369.7 | 220.3 / 285.5 | 1.43x | 71 to 71 |
+| 32 | eq4 | 317.7 / 339.0 | 218.4 / 270.1 | 1.45x | 71 to 71 |
+| 32 | in0 | 321.4 / 372.4 | 217.5 / 229.6 | 1.48x | 72 to 72 |
+| 32 | in4 | 327.0 / 378.0 | 238.3 / 320.6 | 1.37x | 72 to 72 |
+| 8 | eq0 | 248.2 / 263.4 | 153.2 / 183.7 | 1.62x | 23 to 23 |
+| 8 | eq4 | 251.1 / 283.1 | 151.7 / 166.4 | 1.66x | 23 to 23 |
+| 8 | in0 | 252.3 / 388.4 | 157.2 / 191.6 | 1.60x | 24 to 24 |
+| 8 | in4 | 244.3 / 253.9 | 151.4 / 168.3 | 1.61x | 24 to 24 |
+| 0 | eq0 | 115.7 / 140.0 | 88.1 / 117.0 | 1.31x | 6 to 8 |
+| 0 | eq4 | 108.2 / 121.8 | 90.3 / 102.0 | 1.20x | 6 to 8 |
+| 0 | in0 | 116.0 / 139.5 | 92.8 / 98.5 | 1.25x | 7 to 9 |
+| 0 | in4 | 115.0 / 133.1 | 93.7 / 112.7 | 1.23x | 7 to 9 |
+
+No case is slower, and every 32-entry case clears 1.25 times. The GET count is unchanged with a tail (the shadow check's two GETs happened anyway, now earlier);
+with no tail it rises by 2 (the ID filter and the small ID list, read for a tail that does not exist). `eq4`/`in4` do not differ from `eq0`/`in0` because the bodies
+are read in the same wave whichever IDs they hold (WS1). The segments here are one tiny segment; a real checkpoint adds segments and bigger blocks, all of which the
+speculation reads concurrently, so the saving there is the seek and hydration time that previously followed the tail.
+
+Warm repeat (the same lookup again in the same process, median of 300 per sample, 10 pairs): 9.3 to 9.5 ms (eq0, 32-entry tail), 8.9 to 9.0 (in4, 32), and 9.3 to 9.1
+(eq0, no tail): within 2 percent, as expected (a warm strong lookup is one HEAD probe, and the hint is built but not run). The run cost about 1.9 hours of one c7gn.2xlarge
+(roughly $1); the instance, key pair, security group, and `tmp/ws2-20261129/` prefix are deleted.

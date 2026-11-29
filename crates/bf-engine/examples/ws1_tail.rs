@@ -170,14 +170,26 @@ async fn main() {
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             eprintln!("STAGE_TIME query_end {}", now_us());
             if std::env::var("WS1_WARM").is_ok() {
-                // A second, warm strong lookup in the same process (the resident checkpoint
-                // skips the tail once the next slot is known to be absent).
-                let t = Instant::now();
-                let w = engine.query(ns, warm_request).await.unwrap();
+                // Warm strong lookups in the same process (the resident checkpoint skips the tail
+                // once the next slot is known to be absent). `WS1_WARM=<n>` repeats n times, and
+                // the median is printed; the digest is the last answer's.
+                let reps: usize = std::env::var("WS1_WARM")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n| *n > 1)
+                    .unwrap_or(1);
+                let mut times = vec![];
+                let mut digest = 0;
+                for _ in 0..reps {
+                    let t = Instant::now();
+                    let w = engine.query(ns, warm_request.clone()).await.unwrap();
+                    times.push(t.elapsed().as_secs_f64() * 1000.0);
+                    digest = fnv(serde_json::to_string(&w.result.rows).unwrap().as_bytes());
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
                 println!(
-                    "warm_ms={:.1} warm_rows={:016x}",
-                    t.elapsed().as_secs_f64() * 1000.0,
-                    fnv(serde_json::to_string(&w.result.rows).unwrap().as_bytes())
+                    "warm_ms={:.2} warm_rows={digest:016x}",
+                    times[times.len() / 2]
                 );
             }
             let rows = serde_json::to_string(&r.result.rows).unwrap();
