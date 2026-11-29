@@ -1144,10 +1144,14 @@ pub struct TextHeader {
     pub chunks: Vec<(Vec<u8>, u64, u32, u32)>,
 }
 impl TextHeader {
-    /// Whether this header describes the current dictionary-bundled layout.
-    /// Older layouts remain readable while the indexer upgrades them.
+    /// Whether this header describes a layout the indexer leaves as written: format 8, and format 7,
+    /// which stays readable and which [`upgrade_segment`] returns unchanged. Anything else is
+    /// rewritten by the upgrade. This must agree with `upgrade_segment`: a layout reported as not
+    /// current that the upgrade returns unchanged is rewritten forever.
     pub fn is_current(&self) -> bool {
-        self.footer.get(8..12) == Some(VERSION_SLIM.to_le_bytes().as_slice())
+        [VERSION_COMPACT, VERSION_SLIM]
+            .iter()
+            .any(|v| self.footer.get(8..12) == Some(v.to_le_bytes().as_slice()))
     }
 }
 
