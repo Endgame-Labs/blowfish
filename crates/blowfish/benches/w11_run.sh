@@ -21,7 +21,7 @@ rm -f "$RUN/stop"
 python3 "$BENCH/crates/blowfish/benches/w11_probe.py" "$RUN/probe.jsonl" "$RUN/stop" --port "$PORT" --after "$RUN/requests.jsonl" &
 PROBE=$!
 nice -n 19 uv run python -B "$BENCH/crates/blowfish/benches/write_admission.py" "$BODIES" \
-  --trace "$RUN/requests.jsonl" --port "$PORT" --namespace w2 --clients 4 --stages >"$RUN/load.json"
+  --trace "$RUN/requests.jsonl" --port "$PORT" --namespace w2 --clients "${CLIENTS:-4}" --stages >"$RUN/load.json"
 touch "$RUN/stop"; wait "$PROBE"
 grep VmHWM /proc/$SERVER/status >"$RUN/rss.txt"
 cat "$RUN/load.json" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read().splitlines()[-1]); print(json.dumps({k:d[k] for k in ("writes","retries","latency_ms")}))'

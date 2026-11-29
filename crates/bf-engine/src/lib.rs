@@ -2042,6 +2042,8 @@ async fn commit_worker(
         // A single oversized request is allowed, and barriers retain their original ordering.
         const GROUP_DOCUMENT_BYTES: usize = 32 << 20;
         tokio::task::yield_now().await;
+        metrics::histogram!("blowfish_commit_queued_at_pickup")
+            .record((backlog.len() + receiver.len()) as f64);
         let pending = collect_pending(first, &mut backlog, &mut receiver, GROUP_DOCUMENT_BYTES);
         record_stage("batch", start);
         let stage = Instant::now();
