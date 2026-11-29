@@ -21618,3 +21618,111 @@ are not slower. I did not rerun BW27's 1M local fixture, and the baseline's warm
 
 One c7gn.4xlarge on demand from 10:35 to about 12:00 UTC (about 1.5 hours, about $2). The instance, key pair, security group, and `tmp/tf2/` (two 100 GB copies) are deleted, with no multipart uploads of mine left. Scripts: `tf2_pairs.sh`,
 `tf2_analyze.py`, `tf2_warm.py` (`crates/bf-engine/examples/`), `tf2_fixture.rs`, `tf2_subwords.rs`, and `tf2_read.rs` (`crates/bf-text/examples/`).
+
+## Round G33: Vamana's alpha on squared distance (M4): killed, a higher second-pass alpha lowers recall at every `ef`, and recall is not what limits q/s
+
+**Question:** `Codes::between` is `1 - dot` on unit vectors, which is half the squared L2 distance, so the second-pass `alpha` of 1.2 acts like 1.095 in the unsquared L2 terms DiskANN uses (1.2 to 1.35). Would 1.44 to 1.75 (the same range in L2 terms) build a graph that needs fewer expansions at equal recall?
+
+**Setup:** the Apple M4 (10 cores, 16 GB), the frozen v0.1.19 fixture fetched again (26 GB), the full 2,681,468-row NQ plain store, one clone per arm (`cp -c`), release binaries of this branch's base plus temporary switches (second-pass alpha, build beam, an `ef` pin file that also forced the graph usable; all removed before the commit). Each arm was promoted by `g30_promote.py` under ordinary heat (`G30_GRAPHS` 1), then `g33_sweep.py` pinned `ef` at 50, 64, 80, 100, 125, and 160 and ran the native driver (16 connections, IDs only; recall against the exact top K on the first 1,000 queries; 15 seconds of load) at `top_k` 10 and 100. One build per arm, so build-to-build noise is not separated from the effect (it looks like about 0.005 of recall).
+
+| Second-pass alpha | Mean degree (full lists) | Build wall (CPU) s | Recall@10 at `ef` 80 / 100 / 125 / 160 | Recall@100 (any `ef`) | q/s at `ef` 100, `top_k` 10 / 100 |
+|---|---|---|---|---|---|
+| 1.0 | 17.8 (70,798) | 281 (690) | 0.954 / 0.957 / 0.964 / 0.969 | 0.9471 | 18,192 / 10,520 |
+| 1.1 | 27.5 (962,755) | 271 (661) | 0.961 / 0.966 / 0.969 / 0.974 | 0.9592 | 17,847 / 10,136 |
+| **1.2 (today)** | 31.0 (2,111,782) | 343 (816) | 0.951 / 0.957 / 0.964 / 0.968 | 0.9544 | 17,943 / 9,969 |
+| 1.44 | 31.9 (2,637,151) | 304 (763) | 0.936 / 0.943 / 0.953 / 0.961 | 0.9369 | 18,121 / 10,908 |
+| 1.6 | 31.9 (2,658,394) | 317 (783) | 0.914 / 0.927 / 0.942 / 0.951 | 0.9265 | 18,041 / 10,304 |
+| 1.75 | 32.0 (2,665,166) | 314 (783) | 0.902 / 0.919 / 0.933 / 0.943 | 0.9209 | 18,151 / 10,979 |
+
+Resident graph bytes are the same in every arm (3,520,767,488; the adjacency is fixed-width).
+
+**Findings:**
+
+1. **The hypothesis has the direction backwards.** With a degree cap of 32 and candidates taken nearest first, a larger alpha prunes less, so the lists fill with the nearest (redundant) neighbors before any long edge is reached: mean degree rises from 31.0 to 32.0, and recall at a fixed `ef` falls monotonically (recall@10 at `ef` 125: 0.964, 0.953, 0.942, 0.933). The 1.44 to 1.75 arms need more than 160 `ef` for 0.965, so the brief's kill rule (under 25 percent less `ef` at equal recall) is met by all three. Top_k 100 falls too (0.9544 to 0.9369, 0.9265, 0.9209).
+2. **The other direction is not the lever either.** Alpha 1.1 is the best recall here (`ef` about 100 for 0.965 against about 130 at 1.2, 23 percent less, under the 25 percent bar; top_k 100 0.9592), but alpha 1.0, with a much sparser graph (17.8 mean degree), matches 1.2 on recall@10 and is lower at top_k 100, so the 1.1 gain is not a smooth trend and is within what one build each can show.
+3. **`ef` is a small cost lever at this recall.** q/s is flat from `ef` 50 to 100 (about 17,700 to 18,200 at `top_k` 10 in every arm) and falls only 5 to 10 percent by 160, and top_k 100 q/s does not move with `ef` at all (the walk beam is already at least 100 there). Taking 1.1 at its 0.9656 (`ef` 100, 17,847 q/s) against 1.2 at 0.965 (about `ef` 130, about 16,800 q/s by interpolation) is 1.06 times, far below the 1.2 times bar. A graph that needs 25 percent less `ef` buys about 5 percent here, so the controller's settled `ef` is not where G23's 1.5 times projection could come from.
+
+**Not run:** the build-beam 96 arm (it was for the best of 1.44 to 1.75, and none passed), and the controller A/B and the delta-store check (nothing shipped, so the graphs and the settled `ef` are unchanged).
+
+**Shipped:** nothing changes in behavior. `vamana.rs` gets a comment on the squared-distance scale of `alpha` with these numbers, and a test (`prune_keeps_a_candidate_only_when_alpha_times_its_distance_to_the_pick_exceeds_its_own`) that pins the rule on a small set of unit vectors. `g33_sweep.py` (the `ef`-pinned sweep) is in `crates/bf-engine/examples/`. If anyone wants to chase alpha 1.1, it needs repeated builds per arm to separate it from build noise first.
+
+## Round W12c: pacing that only waits when the indexer is draining: killed (16 clients write p90 3.2 s against 4.2 s, but rows per second 8 percent lower)
+
+Not merged: neither W12c's rule nor W12d's beat v0.1.92's pacing at 16 clients, so v0.1.92's pacing stays.
+
+An independent review of W12b's pacing found four behaviours that cost throughput or latency. All four are fixed in `crates/bf-engine`:
+
+1. **No pacing while the indexer waits.** `drain::Drain::pace_ms` returns 0 unless an index pass of this namespace is running, or is due: the
+   indexer is enabled, the store is writable, and the tail has reached the bulk flush mark (`bulk_flush_bytes`, three quarters of the limit),
+   where `bulk_wait` stops holding the pass back. Between half the limit and the flush mark a bulk load is deliberately accumulating, and nothing drains, so
+   a delay there bought nothing.
+2. **The drain rate is per namespace and per engine.** The `RATE` and `PASSES` statics are gone: each namespace handle owns a `Drain`.
+3. **Ready flights commit while the worker paces.** `pace_wait` selects between the delay and the oldest flight's upload, so a flight whose payload
+   landed is committed and its writers are acknowledged at once. Pacing delays only new groups.
+4. **Passes cannot collide.** A pass has its own id inside the namespace's `Drain`, so two passes on one name never overwrite each other's entry
+   (the retry hint follows the one that began first).
+
+Tests: `drain::tests::pacing_only_while_a_pass_runs` (an idle indexer is never paced, a running or due one is), `rates_are_not_shared_between_namespaces`,
+`passes_are_tracked_per_drain_until_dropped`, and `pace_tests::a_ready_flight_commits_while_the_worker_paces` (a flight commits within a second of a
+3-second delay, and the wait still lasts the whole delay).
+
+### Measurement
+
+This VM (eight vCPUs, local-fs store, `RAYON_NUM_THREADS` unset, default 2 GB window), 500,000 synthetic NQ-shaped rows (1,024-dimension f16 cosine, unit
+random vectors, 100 bodies of 5,000 rows), one 1-row probe write a second, a final strong count (500,000 plus the probes every run). Arms alternate, and
+the order flips each repetition. **base** is v0.1.92 (9cdaeea), **change1** is the first W12c commit (pace only while a pass runs), and **change2**
+is the final one (also pace once the tail reaches the flush mark). The VM was shared with other workers' builds and tests (load average 6 to 10),
+so single runs swing by a factor of two (base at 4 clients: 15.1K once, 29.3K to 34.3K otherwise; change1: 7.8K once). Medians below, runs in brackets.
+
+| Clients | Arm | Runs | Rows/s median (range) | Write p50 / p90, ms | 429s per run | Lone write p50 / p90, ms | Peak RSS, GB |
+| --- | --- | ---: | --- | --- | ---: | --- | ---: |
+| 4 | base | 8 | 30,883 (15.1K to 34.3K) | 491 / 1,173 | 0 | 326 / 765 | 3.54 |
+| 4 | change1 | 4 | 29,632 (7.8K to 33.2K) | 530 / 1,107 | 0 | 384 / 751 | 3.45 |
+| 4 | change2 | 4 | 33,017 (32.4K to 33.5K) | 488 / 943 | 0 | 262 / 634 | 3.43 |
+| 16 | base | 16 | 32,371 (18.9K to 37.0K) | 1,976 / 4,242 | 0 | 1,106 / 1,941 | 4.27 |
+| 16 | change1 | 8 | 28,424 (19.0K to 30.7K) | 1,713 / 3,321 | 4 | 891 / 2,112 | 4.07 |
+| 16 | change2 | 8 | 29,748 (26.3K to 35.4K) | 1,783 / 3,236 | 3 | 892 / 1,703 | 4.11 |
+
+- **4 clients: no loss.** change2 is level with base on rows per second (the base runs interleaved with it were 29.3K to 34.3K), with p90 and the lone write both better.
+- **16 clients: p90 and the lone write improve, rows per second does not.** change2's p90 is 24 percent lower (3.2 s against 4.2 s), its median write 10 percent lower, and
+  a lone write 19 percent faster at p50 and 12 percent at p90. Rows per second is 8 percent lower on medians (29.7K against 32.4K), inside the spread of both arms
+  (26K to 35K against 19K to 37K) but in the wrong direction in the middle of the distribution, so **the "not lower at either client count" bar is not met at 16 clients.**
+  The first version (pace only while a pass runs) was 12 percent lower; pacing from the flush mark recovered about a third of that.
+- **Why.** Between half the limit and the flush mark the base's delays throttled writers while the indexer waited, and they also kept the tail from running up to the
+  limit once the pass began: base had no 429s, while change2 sees two to six a run (each an advertised sleep of seconds for the writer that gets it). That is the trade
+  the review asked for (no delay where nothing drains), and the cost lands in a loss of closed-loop rows per second at 16 clients and a gain in p50, p90, and lone-write latency.
+- **Memory:** peak RSS is 4 to 6 percent lower than base at 16 clients, level at 4.
+
+I did not change the window or the flush mark. If Kyle wants the 16-client rows per second back, the lever is the pacing start (`max_unindexed_bytes / 2`, in
+`commit_worker`): starting it at the flush mark's lower neighbour while a bulk load is accumulating would bring back the base's smoothing. That is the exact behaviour issue 1 asks me to remove, so it is
+a decision for the coordinator.
+
+## Round W12d: pacing from half the limit again, with W12c's per-namespace drain state: killed (neither arm meets the 16-client bar; v0.1.92's pacing stays)
+
+W12c paced only while a pass ran (or at the flush mark), and the tail reached the limit. W12d paces from half the limit again, whether or not a pass is running, except when
+the indexer is off (paused) or the store is read-only: `drain::Drain::pace_ms(indexing, read_only, ...)` returns 0 for either (tests: `pacing_starts_at_half_the_limit_unless_indexing_is_off`).
+The per-namespace rate, the unique pass ids, and `pace_wait` committing ready flights stay from W12c. The "pace only while a pass runs or is due" rule is deleted (one way, SPEC 25).
+
+### Measurement
+
+This VM (shared: load average 6 to 10 from other workers' builds), local-fs store, `RAYON_NUM_THREADS` unset, default 2 GB window, 500,000 synthetic NQ-shaped rows (unit random
+1,024-dimension f16 cosine vectors, 100 bodies of 5,000 rows), one 1-row probe a second, a final strong count (correct every run). Three runs per arm and client count, arms alternating with the order
+flipped each repetition. **base** is v0.1.92 (9cdaeea), **w12c** is W12c's last commit (1ec5a5e), and **half** is the W12d rule. Runs in brackets; medians.
+
+| Clients | Arm | Rows/s median (runs) | Write p50 / p90, ms | 429s (runs) | Lone write p50 / p90, ms | Peak RSS, GB |
+| --- | --- | --- | --- | --- | --- | ---: |
+| 4 | base | 20,845 (20.8K, 15.8K, 26.6K) | 610 / 1,881 | 0, 0, 0 | 753 / 1,323 | 3.32 |
+| 4 | w12c | 24,002 (18.7K, 24.6K, 24.0K) | 702 / 1,429 | 0, 0, 0 | 529 / 979 | 3.34 |
+| 4 | half | 28,741 (20.9K, 28.7K, 31.2K) | 574 / 1,158 | 0, 0, 0 | 332 / 752 | 3.55 |
+| 16 | base | 28,080 (19.8K, 28.1K, 30.6K) | 2,358 / 4,365 | 0, 0, 0 | 859 / 3,561 | 4.03 |
+| 16 | w12c | 22,546 (22.3K, 22.5K, 25.1K) | 1,894 / 4,615 | 0, 5, 1 | 827 / 2,360 | 4.01 |
+| 16 | half | 22,865 (22.9K, 15.8K, 25.0K) | 2,037 / 5,584 | 7, 5, 6 | 1,136 / 2,414 | 4.13 |
+
+- **4 clients:** half is best on rows per second (28.7K against 20.8K for base and 24.0K for w12c), p90, and the lone write. Runs swing by 1.5 times on this loaded VM, so read it as "not lower".
+- **16 clients: no arm meets the bar.** Base has the best rows per second (28.1K median) and the best p90 (4.4 s). Half and w12c are level with each other (22.9K and 22.5K), both 19 percent below base.
+  Half's p90 (5.6 s) is worse than base's, and w12c's (4.6 s) is level with it.
+- **429s:** pacing from half the limit did **not** keep the tail off the limit here: half saw 5 to 7 a run (every run), w12c 0 to 5. So the 429s W12c saw were not from pacing late.
+  Base, which has the old half-limit rule without W12c's other changes, saw none; I did not isolate why.
+- **Decision:** by the rule (neither arm meets the bar, so keep the higher 16-client rows per second), **half** stays. The edge over w12c is 1.4 percent on medians, far inside the noise, so this is
+  closer to a coin flip than a win; half's 429s and p90 at 16 clients are worse than w12c's. If the 16-client bar matters, the answer is the base's pacing as shipped in v0.1.92 (W12b),
+  which beat both arms here, and the coordinator may prefer to revert W12c and W12d. I did not change the window or the flush mark.

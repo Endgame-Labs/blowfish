@@ -31,6 +31,12 @@ impl Work {
         }
     }
     /// Robust-prune `self.pool` (distances already measured from `center`) into `self.picked`.
+    ///
+    /// `Codes::between` is `1 - dot` on unit vectors, which is half the *squared* L2 distance, so
+    /// `alpha` here is DiskANN's alpha squared (1.2 here acts like 1.095 in unsquared L2 terms).
+    /// Round G33 swept the second-pass alpha on the 2.68M NQ fixture (1.0, 1.2, 1.44, 1.6, 1.75):
+    /// raising it only keeps more redundant short edges (mean degree 30.96 at 1.2, 31.90 at 1.44)
+    /// and recall@10 at a fixed `ef` fell monotonically, so 1.2 stays.
     fn prune(&mut self, v: &Codes, center: u32, degree: usize, alpha: f32) {
         self.pool.retain(|p| p.id != center);
         self.pool.sort_unstable();
@@ -267,6 +273,45 @@ pub fn build(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Pins the pruning rule: a candidate survives when `alpha * between(picked, p) > d(center, p)`,
+    /// with `between` the squared-distance scale (`1 - dot`).
+    #[test]
+    fn prune_keeps_a_candidate_only_when_alpha_times_its_distance_to_the_pick_exceeds_its_own() {
+        let dims = 16;
+        let transform = crate::rabitq::RaBitQ::new(dims, 42).unwrap();
+        let mut codes = Codes {
+            dims,
+            values: Vec::new(),
+            scales: Vec::new(),
+            dot: super::super::quant::dot_kernel(),
+        };
+        // Angles in the first plane, in degrees: 0 is the center, 1 the nearest pick, 2 lies behind
+        // the pick on the same side, 3 on the far side of the center.
+        for degrees in [0f32, 20., 40., 200.] {
+            let r = degrees.to_radians();
+            let mut row = vec![0.; dims];
+            row[0] = r.cos();
+            row[1] = r.sin();
+            let (code, scale) = super::super::quant::encode(&transform.rotate(&row));
+            codes.values.extend(code);
+            codes.scales.push(scale);
+        }
+        let run = |alpha: f32| {
+            let mut w = Work::new(4);
+            w.pool = (1..4u32)
+                .map(|id| Hit {
+                    id,
+                    distance: codes.between(0, id),
+                })
+                .collect();
+            w.prune(&codes, 0, DEGREE, alpha);
+            w.picked.clone()
+        };
+        // Node 2 (40 degrees) is 0.0603 from the pick and 0.234 from the center: alpha 1.0 occludes it.
+        assert_eq!(run(1.0), vec![1, 3]);
+        // At alpha 4 the same node survives: 4 * 0.0603 > 0.234. The pruning compares squared scales.
+        assert_eq!(run(4.0), vec![1, 2, 3]);
+    }
     #[test]
     fn fixed_adjacency_cancels_mid_build_and_finishes_at_degree_bound() {
         let dims = 16;
