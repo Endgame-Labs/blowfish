@@ -21088,3 +21088,30 @@ By `ef` (the controller's walk): 100 for minutes 0 to 8.3 (32 blocks, 12,696 q/s
 Two servers (this branch and v0.1.91) were promoted side by side on clones of the plain store (heat 800 q/s each). This branch promoted in 37 minutes (ratio 0.152, `ef` 100, usable). **v0.1.91 had not promoted at the 60-minute cap**: its graph was built at 18.6 minutes, then sat unusable with `ef` 100 and a ratio of 0.0 while 288 samples read a paired quality of 0.971 against 0.968 (parity). It is the same coin-flip withdrawal G32 found; this is G32's finding 3 reappearing on the old binary, not a measurement of speed. The alternating A/B and the equal-`ef` comparison did not run: the round was already past its 2.5-hour box (the fixture fetch and two promotions took the time). Nothing was learned on whether the two controllers settle at one `ef` on the plain store, and the G32 figure (17,425 against 16,911 q/s, 2.9 percent, unequal `ef`) stands as the only no-delta A/B.
 
 Cleanup: the M4 run directory (fixture, stores, binaries) is deleted and nothing of mine is running there. About $2.4 of S3 transfer for the fixture; no EC2.
+
+## Round G33: Vamana's alpha on squared distance (M4): killed, a higher second-pass alpha lowers recall at every `ef`, and recall is not what limits q/s
+
+**Question:** `Codes::between` is `1 - dot` on unit vectors, which is half the squared L2 distance, so the second-pass `alpha` of 1.2 acts like 1.095 in the unsquared L2 terms DiskANN uses (1.2 to 1.35). Would 1.44 to 1.75 (the same range in L2 terms) build a graph that needs fewer expansions at equal recall?
+
+**Setup:** the Apple M4 (10 cores, 16 GB), the frozen v0.1.19 fixture fetched again (26 GB), the full 2,681,468-row NQ plain store, one clone per arm (`cp -c`), release binaries of this branch's base plus temporary switches (second-pass alpha, build beam, an `ef` pin file that also forced the graph usable; all removed before the commit). Each arm was promoted by `g30_promote.py` under ordinary heat (`G30_GRAPHS` 1), then `g33_sweep.py` pinned `ef` at 50, 64, 80, 100, 125, and 160 and ran the native driver (16 connections, IDs only; recall against the exact top K on the first 1,000 queries; 15 seconds of load) at `top_k` 10 and 100. One build per arm, so build-to-build noise is not separated from the effect (it looks like about 0.005 of recall).
+
+| Second-pass alpha | Mean degree (full lists) | Build wall (CPU) s | Recall@10 at `ef` 80 / 100 / 125 / 160 | Recall@100 (any `ef`) | q/s at `ef` 100, `top_k` 10 / 100 |
+|---|---|---|---|---|---|
+| 1.0 | 17.8 (70,798) | 281 (690) | 0.954 / 0.957 / 0.964 / 0.969 | 0.9471 | 18,192 / 10,520 |
+| 1.1 | 27.5 (962,755) | 271 (661) | 0.961 / 0.966 / 0.969 / 0.974 | 0.9592 | 17,847 / 10,136 |
+| **1.2 (today)** | 31.0 (2,111,782) | 343 (816) | 0.951 / 0.957 / 0.964 / 0.968 | 0.9544 | 17,943 / 9,969 |
+| 1.44 | 31.9 (2,637,151) | 304 (763) | 0.936 / 0.943 / 0.953 / 0.961 | 0.9369 | 18,121 / 10,908 |
+| 1.6 | 31.9 (2,658,394) | 317 (783) | 0.914 / 0.927 / 0.942 / 0.951 | 0.9265 | 18,041 / 10,304 |
+| 1.75 | 32.0 (2,665,166) | 314 (783) | 0.902 / 0.919 / 0.933 / 0.943 | 0.9209 | 18,151 / 10,979 |
+
+Resident graph bytes are the same in every arm (3,520,767,488; the adjacency is fixed-width).
+
+**Findings:**
+
+1. **The hypothesis has the direction backwards.** With a degree cap of 32 and candidates taken nearest first, a larger alpha prunes less, so the lists fill with the nearest (redundant) neighbors before any long edge is reached: mean degree rises from 31.0 to 32.0, and recall at a fixed `ef` falls monotonically (recall@10 at `ef` 125: 0.964, 0.953, 0.942, 0.933). The 1.44 to 1.75 arms need more than 160 `ef` for 0.965, so the brief's kill rule (under 25 percent less `ef` at equal recall) is met by all three. Top_k 100 falls too (0.9544 to 0.9369, 0.9265, 0.9209).
+2. **The other direction is not the lever either.** Alpha 1.1 is the best recall here (`ef` about 100 for 0.965 against about 130 at 1.2, 23 percent less, under the 25 percent bar; top_k 100 0.9592), but alpha 1.0, with a much sparser graph (17.8 mean degree), matches 1.2 on recall@10 and is lower at top_k 100, so the 1.1 gain is not a smooth trend and is within what one build each can show.
+3. **`ef` is a small cost lever at this recall.** q/s is flat from `ef` 50 to 100 (about 17,700 to 18,200 at `top_k` 10 in every arm) and falls only 5 to 10 percent by 160, and top_k 100 q/s does not move with `ef` at all (the walk beam is already at least 100 there). Taking 1.1 at its 0.9656 (`ef` 100, 17,847 q/s) against 1.2 at 0.965 (about `ef` 130, about 16,800 q/s by interpolation) is 1.06 times, far below the 1.2 times bar. A graph that needs 25 percent less `ef` buys about 5 percent here, so the controller's settled `ef` is not where G23's 1.5 times projection could come from.
+
+**Not run:** the build-beam 96 arm (it was for the best of 1.44 to 1.75, and none passed), and the controller A/B and the delta-store check (nothing shipped, so the graphs and the settled `ef` are unchanged).
+
+**Shipped:** nothing changes in behavior. `vamana.rs` gets a comment on the squared-distance scale of `alpha` with these numbers, and a test (`prune_keeps_a_candidate_only_when_alpha_times_its_distance_to_the_pick_exceeds_its_own`) that pins the rule on a small set of unit vectors. `g33_sweep.py` (the `ef`-pinned sweep) is in `crates/bf-engine/examples/`. If anyone wants to chase alpha 1.1, it needs repeated builds per arm to separate it from build noise first.
