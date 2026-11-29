@@ -343,9 +343,16 @@ pub(crate) async fn on_worker<T: Send + 'static>(
         return fut.await;
     };
     let runtime = tokio::runtime::Handle::current();
+    // The query's CPU is the sum of every thread that runs part of it. A tier searched on a worker
+    // thread (every tier of a namespace with a delta) used to cost the query nothing, so the cost
+    // model saw IVF at a tenth of its real price and called a graph that saves most of it a loss.
+    let cpu = context.cpu_nanos.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        runtime.block_on(read_cache::scope(context, fut))
+        runtime.block_on(crate::warm_graph::measure_cpu(
+            cpu,
+            read_cache::scope(context, fut),
+        ))
     })
     .await
     .map_err(segment::index_error)?

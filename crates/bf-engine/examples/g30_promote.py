@@ -30,11 +30,12 @@ run, binary, label, cap = sys.argv[1:]
 run, binary, cap = pathlib.Path(run).resolve(), pathlib.Path(binary).resolve(), float(cap) * 60
 here = pathlib.Path(__file__).resolve().parent
 probes = os.environ.get("G8_PROBES", "64")
+port = os.environ.get("G32_PORT", "18443")  # Round G32: servers side by side take their own ports
 rate = os.environ.get("G10_HEAT_QPS", "800")
 (run / "tmp").mkdir(exist_ok=True)
 (run / "server.toml").write_text(
     "\n".join([
-        'listen = "127.0.0.1:18443"', "require_auth = false", "[engine]", "indexing = true",
+        f'listen = "127.0.0.1:{port}"', "require_auth = false", "[engine]", "indexing = true",
         f"ann_nprobe = {probes}", "[storage]",
         f'url = "{pathlib.Path(os.environ.get("G30_STORE", run / "store")).resolve().as_uri()}"', "[storage.cache]",
         f"memory_bytes = {4 * 2**30}", "disk_bytes = 0", "block_size = 4000",
@@ -45,7 +46,7 @@ env = dict(os.environ, RAYON_NUM_THREADS="8", TOKIO_WORKER_THREADS="8", BF_ANN_N
 
 
 def get(path):
-    conn = http.client.HTTPConnection("127.0.0.1", 18443, timeout=120)
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=120)
     try:
         conn.request("GET", path)
         r = conn.getresponse()
@@ -85,7 +86,7 @@ try:
     else:
         raise SystemExit("server did not start")
     begun = time.monotonic()
-    heater = subprocess.Popen(["uv", "run", str(here / "graph_heat.py"), str(run), "18443", rate,
+    heater = subprocess.Popen(["uv", "run", str(here / "graph_heat.py"), str(run), port, rate,
                                "--production"], stdout=(run / "heater.log").open("wb"),
                               stderr=subprocess.STDOUT, start_new_session=True)
     out = (run / f"{label}-timeline.jsonl").open("w")
@@ -98,11 +99,11 @@ try:
         s = status()
         g = s["graphs"][0] if s["graphs"] else None
         cal = g and g["calibration"]
-        rest = [{k: x[k] for k in ("heat_seconds", "building")} | {"usable": x["calibration"] and x["calibration"]["usable"]} for x in s["graphs"]]
+        rest = [{k: x[k] for k in ("heat_seconds", "building")} | {"usable": x["calibration"] and x["calibration"]["usable"], "ef": x["calibration"] and x["calibration"]["ef"], "trial_ef": x["calibration"] and x["calibration"]["trial_ef"], "ratio": x["calibration"] and x["calibration"]["graph_cost_ratio"]} for x in s["graphs"]]
         row = {"t": round(t), "samples_total": sample_count(), "heat": g and round(g["heat_seconds"]),
                "building": g and g["building"], "query_rate": g and round(g["query_rate"]),
                "cal": cal and {k: cal[k] for k in ("ef", "trial_ef", "usable", "samples",
-                                                  "paired_quality", "build_wall_seconds")}, "all": rest}
+                                                  "paired_quality", "build_wall_seconds", "graph_cost_ratio", "trial_cpu_seconds", "promotion_cpu_cost_seconds")}, "all": rest}
         out.write(json.dumps(row) + "\n")
         out.flush()
         print(json.dumps(row), flush=True)

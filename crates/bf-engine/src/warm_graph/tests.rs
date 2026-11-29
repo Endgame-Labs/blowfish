@@ -85,8 +85,12 @@ fn same_rows(left: Value, right: Value) {
 async fn admitted_entry(e: &Engine, set: &SlabSet) -> Entry {
     let started = Instant::now();
     loop {
+        let Some(slot) = BuildSlot::take() else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
         let result = e
-            .construct_hot_graph("hot", "vector", set, &HotCancellation::default())
+            .construct_hot_graph("hot", "vector", set, &HotCancellation::default(), slot)
             .await;
         match result {
             Ok(Some(entry)) => return entry,
@@ -817,7 +821,13 @@ async fn unsupported_metric_and_precision_keep_identical_ivf_answers() {
         let set = &state.ann_tiers["vector"][0];
         assert!(
             engine
-                .construct_hot_graph("hot", "vector", set, &HotCancellation::default())
+                .construct_hot_graph(
+                    "hot",
+                    "vector",
+                    set,
+                    &HotCancellation::default(),
+                    BuildSlot::take().expect("slot free"),
+                )
                 .await
                 .unwrap()
                 .is_none()
@@ -847,6 +857,7 @@ fn saving_is_a_fraction_of_the_current_ivf_cost_so_a_top_k_change_cannot_flip_it
         usable: false,
         graph_ratio: 0.2,
         build_seconds: 1.,
+        sampled: false,
     };
     assert!(
         (c.saving(0.0017) - 0.00136).abs() < 1e-9,
@@ -2157,4 +2168,328 @@ async fn filter_masks_are_one_cached_entry_that_follows_the_segments() {
     assert_eq!(total(&after), 120 - 3);
     let segment = |i: usize| after[i].as_ref().unwrap();
     assert!(!segment(0).contains(3) && !segment(0).contains(13) && !segment(1).contains(3));
+}
+
+/// Round G31: a tier that finds the one build slot busy is not a failed build. It asks again in
+/// seconds, where a failed build waits the 30 minutes (`RETRY`), so a base and a delta that pass the
+/// dwell together both end up with graphs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_build_slot_asks_again_soon_instead_of_in_thirty_minutes() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, _held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let slot = BuildSlot::take().expect("the slot is free under the admission gate");
+    let request: QueryRequest =
+        serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[3]],"top_k":10})).unwrap();
+    let now = Instant::now();
+    {
+        let mut entries = e.0.hot_graph.entries.lock().unwrap();
+        let mut heat = Heat::new(now - DWELL * 2);
+        heat.rate = 800.;
+        heat.ivf_seconds = 0.01;
+        heat.last = now;
+        entries.insert(key.clone(), heat);
+    }
+    Cache::observe(&e, "hot", &state, &request, 0.01);
+    let mut busy = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let entries = e.0.hot_graph.entries.lock().unwrap();
+        let h = &entries[&key];
+        if h.building.is_none() && h.ready.is_none() {
+            let wait = h.retry.saturating_duration_since(Instant::now());
+            assert!(
+                wait <= BUSY_RETRY,
+                "a busy slot waits {wait:?}, not the failure's {RETRY:?}"
+            );
+            busy = true;
+            break;
+        }
+    }
+    assert!(
+        busy,
+        "the launch must give the marker back when the slot is busy"
+    );
+    drop(slot);
+    e.0.hot_graph.entries.lock().unwrap().remove(&key);
+}
+
+/// Round G31: a query answered from the graphs of two tiers calibrates both of them. It used to
+/// calibrate neither (the cost block timed only a plan with exactly one graph), so both stayed at a
+/// graph ratio of 0, never `usable`, and were retired together after 128 samples.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_two_tier_plan_feeds_the_cost_model_of_both_graphs() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let mut heat = Heat::new(Instant::now());
+    heat.rate = 100.;
+    heat.ivf_seconds = 1.;
+    heat.ready = Some(held.clone());
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .insert(key.clone(), heat);
+    // A second tier's graph, as a delta would hold (a copy of the base is enough for the model).
+    let other = Key {
+        tier: format!("{}-delta", key.tier),
+        ..key.clone()
+    };
+    let second = Arc::new(admitted_entry(&e, set).await);
+    let mut heat = Heat::new(Instant::now());
+    heat.rate = 100.;
+    heat.ivf_seconds = 1.;
+    heat.ready = Some(second.clone());
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .insert(other.clone(), heat);
+    let request: QueryRequest =
+        serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[17]],"top_k":10})).unwrap();
+    let ef = held.calibration.lock().unwrap().quality.trial;
+    let efs = [ef, second.calibration.lock().unwrap().quality.trial];
+    let entries = [held.clone(), second.clone()];
+    // A block where the graphs cost a fifth of IVF over the two tiers together.
+    assert!(cost::apply(&entries, &efs, 0.2, 1., 8));
+    for entry in &entries {
+        let c = entry.calibration.lock().unwrap();
+        assert!(
+            (c.trial_ratio - 0.2).abs() < 1e-9,
+            "both graphs of a two-tier plan are calibrated against the whole plan"
+        );
+    }
+    // An effort that moved mid-block records nothing for either graph.
+    second.calibration.lock().unwrap().trial_ratio = 0.;
+    assert!(!cost::apply(&entries, &[ef, efs[1] + 1], 0.9, 1., 8));
+    assert_eq!(second.calibration.lock().unwrap().trial_ratio, 0.);
+    let _ = request;
+    let mut entries = e.0.hot_graph.entries.lock().unwrap();
+    entries.remove(&key);
+    entries.remove(&other);
+}
+/// Round G32: a trial sample is the recall of the whole plan, so a base and its delta share one
+/// effort controller. With one controller each, a tier was accepted at its own effort against
+/// samples that also carried the other tier's effort, and the pair finally served (each tier's
+/// lowest accepted effort) was never measured together: on a store with a delta `ef` drifted
+/// from 112 to 71 while the paired check read parity, and recall against exact fell below IVF's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tiers_of_a_plan_share_one_effort_and_a_new_tier_adopts_it() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, _vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let other = Key {
+        tier: format!("{}-delta", key.tier),
+        ..key.clone()
+    };
+    let second = Arc::new(admitted_entry(&e, set).await);
+    for (k, entry) in [(&key, &held), (&other, &second)] {
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 100.;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(entry.clone());
+        e.0.hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .insert(k.clone(), heat);
+        let mut c = entry.calibration.lock().unwrap();
+        c.quality = effort::Effort::new();
+        c.build_seconds = 1.;
+    }
+    let both = |ratio: f64| {
+        let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+        *scope.used.lock().unwrap() = Some(vec![key.clone(), other.clone()]);
+        for entry in [&held, &second] {
+            entry.calibration.lock().unwrap().trial_ratio = ratio;
+        }
+        scope.record_ivf_cpu(0.01);
+        scope
+    };
+    // The base alone reaches an accepted effort: the plan is at parity over a full window.
+    for _ in 0..512 {
+        let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+        *scope.used.lock().unwrap() = Some(vec![key.clone()]);
+        held.calibration.lock().unwrap().trial_ratio = 0.1;
+        scope.record_ivf_cpu(0.01);
+        scope.feedback(1., 1.);
+    }
+    assert!(held.calibration.lock().unwrap().quality.serving.is_some());
+    assert!(!second.calibration.lock().unwrap().sampled);
+    // The delta joins: its first sample brings it to the base's effort, and from then on the two
+    // never differ, however the samples move the trial effort.
+    both(0.1).feedback(1., 1.);
+    let mut moved = false;
+    for n in 0..1200 {
+        let scope = both(0.1);
+        // A deficit on every other sample, then parity: the shared effort moves.
+        let (recall, reference) = if n % 3 == 0 { (0.7, 1.) } else { (1., 1.) };
+        scope.feedback(recall, reference);
+        let a = held.calibration.lock().unwrap();
+        let b = second.calibration.lock().unwrap();
+        assert_eq!(a.quality.trial, b.quality.trial, "sample {n}");
+        assert_eq!(a.quality.serving, b.quality.serving, "sample {n}");
+        assert_eq!(a.quality.len(), b.quality.len(), "sample {n}");
+        moved |= a.quality.trial != 64;
+    }
+    assert!(
+        moved,
+        "the controller must have moved for the check to mean anything"
+    );
+    let b = second.calibration.lock().unwrap();
+    assert!(
+        b.graph_ratio > 0.,
+        "a tier that joined has a measured ratio"
+    );
+    drop(b);
+    let mut entries = e.0.hot_graph.entries.lock().unwrap();
+    entries.remove(&key);
+    entries.remove(&other);
+}
+/// Round G30: with a base and a delta tier, both with ready graphs, the typed path serves and
+/// writes the same bytes as the general path, including rows the delta rewrote (the base row is
+/// hidden), rows only the delta holds, and a write acknowledged after the delta was built. With
+/// only one tier ready it declines,.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_ids_path_merges_a_base_and_a_delta_like_the_general_path() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, cleanup) = typed_fixture().await;
+    // Rewrite rows 2000 to 2099 (same vector, new group) and add 40 rows beside existing ones.
+    let rewrites = (2000..2100)
+        .map(|i| json!({"id":i,"vector":vectors[i],"group":7}))
+        .chain((0..40).map(|i| json!({"id":5000+i,"vector":vectors[100 + i * 3],"group":1})))
+        .collect::<Vec<_>>();
+    e.write(
+        "hot",
+        serde_json::from_value::<WriteRequest>(json!({"upsert_rows":rewrites})).unwrap(),
+    )
+    .await
+    .unwrap();
+    e.index_namespace("hot", true).await.unwrap();
+    let opts = ReclusterOptions {
+        attribute: "vector".into(),
+        cells: 2,
+        cluster_rows: 32,
+        max_slab_rows: 5000,
+        scratch: cleanup.0.clone(),
+    };
+    e.run_recluster_job("hot", &opts).await.unwrap();
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    assert_eq!(state.ann_tiers["vector"].len(), 2, "a base and a delta");
+    let delta_set = state.ann_tiers["vector"]
+        .iter()
+        .find(|s| s.dir.key != state.ann_tiers["vector"][0].dir.key)
+        .unwrap();
+    let delta_key = Key::new("hot", &state, "vector", delta_set);
+    let delta = Arc::new(admitted_entry(&e, delta_set).await);
+    let mut heat = Heat::new(Instant::now());
+    heat.rate = 100.;
+    heat.ivf_seconds = 1.;
+    heat.ready = Some(delta.clone());
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .insert(delta_key.clone(), heat);
+    {
+        let mut calibration = delta.calibration.lock().unwrap();
+        calibration.quality = effort::Effort::new();
+        calibration.usable = true;
+    }
+    // The general path starts the delta's ID table, as it did for the base's; wait for it.
+    let first = json!({"rank_by":["vector","ANN",vectors[17]],"top_k":10});
+    assert_eq!(query(&e, "hot", first).await.as_array().unwrap().len(), 10);
+    let started = Instant::now();
+    while delta.ids.get().is_none() && started.elapsed() < Duration::from_secs(30) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        delta.ids.get().is_some(),
+        "the delta's ID table was never built"
+    );
+    let queries = vectors.clone();
+    let before = e.0.hot_graph.answers.load(Ordering::Relaxed);
+    on_reactor_typed_and_general(&e, move |engine, typed, general| async move {
+        let mut taken = 0;
+        for i in [0, 17, 130, 400, 2001, 2050, 2099, 2300, 2499] {
+            for k in [1, 5, 10, 30, 37] {
+                let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":k});
+                let got = typed(body.clone())
+                    .await
+                    .expect("the typed path serves a base and a delta");
+                assert_eq!(got, general(body).await, "query {i} top_k {k}");
+                taken += 1;
+            }
+        }
+        assert_eq!(taken, 45);
+        // A write acknowledged after the delta was built is in the next typed answer.
+        engine
+            .write(
+                "hot",
+                serde_json::from_value::<WriteRequest>(
+                    json!({"upsert_rows":[{"id":9000,"vector":queries[17],"group":2}],"deletes":[2001]}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        for i in [17, 2001, 2002] {
+            let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":10});
+            let got = typed(body.clone()).await.expect("served with a tail");
+            assert_eq!(got, general(body).await, "after the write, query {i}");
+            if i == 17 {
+                let rows: Value = serde_json::from_slice(&got).unwrap();
+                let ids: Vec<u64> = rows["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["id"].as_u64().unwrap())
+                    .collect();
+                assert!(ids.contains(&9000), "the acknowledged write is missing: {ids:?}");
+            }
+            if i == 2001 {
+                let rows: Value = serde_json::from_slice(&got).unwrap();
+                assert!(
+                    rows["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|r| r["id"] != 2001),
+                    "a deleted row came back"
+                );
+            }
+        }
+    })
+    .await;
+    assert!(e.0.hot_graph.answers.load(Ordering::Relaxed) > before);
+    // With the delta's graph gone, the typed path declines and the general path answers.
+    e.0.hot_graph.entries.lock().unwrap().remove(&delta_key);
+    on_reactor_typed_and_general(&e, move |_, typed, _| async move {
+        let body = json!({"rank_by":["vector","ANN",vectors[17]],"top_k":10});
+        assert!(typed(body).await.is_none());
+    })
+    .await;
+    drop(delta);
+    drop(held);
+    e.delete_namespace("hot").await.unwrap();
+    assert!(e.shutdown(Duration::from_secs(5)).await);
 }

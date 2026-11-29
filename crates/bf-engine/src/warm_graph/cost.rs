@@ -69,27 +69,44 @@ pub(crate) async fn measure(
     config: &crate::EngineConfig,
     context: read_cache::ReadContext,
 ) {
-    let Some(keys) = scope.used.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+    let Some(mut keys) = scope.used.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;
     };
-    let [key] = keys.as_slice() else { return };
-    let entry = scope
-        .cache
-        .entries
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .and_then(|h| h.ready.clone());
-    let Some(entry) = entry else { return };
-    let ef = entry
-        .calibration
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .quality
-        .trial;
+    keys.sort();
+    keys.dedup();
+    // A query over a base and a delta can answer from the graphs of both tiers. The block's cost is
+    // the whole plan's (every tier's graph against every tier's IVF), and each answering graph is
+    // calibrated against it, so a store with a delta feeds the model like one without.
+    let entries = {
+        let entries = scope
+            .cache
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        keys.iter()
+            .map(|key| entries.get(key).and_then(|h| h.ready.clone()))
+            .collect::<Option<Vec<_>>>()
+    };
+    let Some(entries) = entries.filter(|e| !e.is_empty()) else {
+        return;
+    };
+    let efs = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .calibration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quality
+                .trial
+        })
+        .collect::<Vec<_>>();
+    let ef = efs.iter().fold(0usize, |all, ef| {
+        all.wrapping_mul(1_000_003).wrapping_add(*ef)
+    });
     // This allocation is covered by the engine's per-graph metadata allowance. Requests,
     // source generations, and exact responses are never retained beyond this bounded queue.
-    let batch = entry
+    let batch = entries[0]
         .pending_cost
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -130,12 +147,43 @@ pub(crate) async fn measure(
             ivf_cpu += seconds;
         }
     }
-    {
+    if !apply(&entries, &efs, graph_cpu, ivf_cpu, batch.len()) {
+        return; // A concurrent comparison changed effort while this batch ran.
+    }
+    scope.record_ivf_cpu(ivf_cpu / batch.len() as f64);
+}
+
+/// Record one timed block against every graph that answered it: each is calibrated against the
+/// whole plan's graph and IVF CPU (a base and a delta answer one query together). `false` when any
+/// graph's trial effort moved while the block ran, and then nothing is recorded.
+pub(super) fn apply(
+    entries: &[Arc<Entry>],
+    efs: &[usize],
+    graph_cpu: f64,
+    ivf_cpu: f64,
+    queries: usize,
+) -> bool {
+    if entries.iter().zip(efs).any(|(entry, ef)| {
+        entry
+            .calibration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quality
+            .trial
+            != *ef
+    }) {
+        return false;
+    }
+    tracing::debug!(
+        graph_cpu,
+        ivf_cpu,
+        queries,
+        graphs = entries.len(),
+        "warm graph cost block"
+    );
+    for entry in entries {
         let mut c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
-        if c.quality.trial != ef {
-            return; // A concurrent comparison changed effort while this batch ran.
-        }
-        let seconds = graph_cpu / batch.len() as f64;
+        let seconds = graph_cpu / queries as f64;
         c.trial_seconds = if c.trial_seconds == 0. {
             seconds
         } else {
@@ -150,7 +198,7 @@ pub(crate) async fn measure(
             };
         }
     }
-    scope.record_ivf_cpu(ivf_cpu / batch.len() as f64);
+    true
 }
 
 #[cfg(test)]

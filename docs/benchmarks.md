@@ -20701,6 +20701,61 @@ Nothing in the tree changed except the drivers (`g30_arms.py`, `g30_promote.py` 
 - **Why the graphs go, from reading the code (not yet isolated by a run).** (1) The slot race is certain: `construct_hot_graph` returns `Ok(None)` when the one `BuildSlot` is busy, and the build task's completion handler sets `retry = now + RETRY` (30 minutes) for every outcome, so the entry that loses the slot waits 30 minutes. (2) The retirement is `Cache`'s `feedback` rejecting a settled entry with at least 128 samples that is not `usable`; `usable` needs a serving effort, a measured `graph_ratio`, and `rate * 86400 * ivf_seconds * (1 - graph_ratio) >= 2 * build_seconds`. Which term fails is not known. Suspects: the cost block times only when exactly one graph answered (`cost.rs`), the heat rate is a ramping average that decays to zero over idle gaps (and `first` restarts after 60 seconds without a query), and `ivf_seconds` is an average of what the last queries cost, which in a base-plus-delta plan includes the delta's IVF search. The next run should print those terms when it rejects, on a store that already has its delta.
 - The M4's run directory and its store clones are deleted, and nothing of mine is running there.
 
+## Round G31: a delta tier gets a working graph, and a store with a 5 percent delta goes from 7,630 to 12,650 q/s (1.66 times v0.1.86) at recall 0.9655, with both graphs staying promoted for 31 minutes under load
+
+**Setup:** Round G30's (the Apple M4, shared Mac mini, 10 cores, 16 GB; full BEIR NQ, 2,681,468 rows, 1,024-d f16 cosine; the frozen v0.1.19 fixture, one copy kept for the round and cloned with `cp -c` for each promotion; release binaries; the graph promoted the ordinary way with `g30_promote.py` with `G30_GRAPHS=2` and `G30_STORE`; the delta made by `g30_rewrite.py` (the last 5 percent of the rows, 134,073, rewritten with the same vectors; the automatic recluster published one delta slab 2.1 seconds later) on a store that was then cloned, so every promotion started on a store that already had its delta; the native driver, 16 connections, 15 seconds per arm after a serial quality pass over 1,000 queries; `top_k` 10, IDs only; recall@10 against the exact top 10). One promoted server per binary, so the comparison with v0.1.86 is against G30's numbers on the same fixture, driver, and `top_k` (a same-day v0.1.86 server was not promoted on the delta store: it does not promote there, which is the finding).
+
+### Why a delta tier never kept a graph (the `g31-cause` answer)
+
+A log in `Cache::feedback` (printing every term of `usable` when it retires an entry) and a log of every cost block, on v0.1.86 and then on each fix, on a store that already had its delta:
+
+1. **The slot race is real.** The base and the delta pass the 10-minute dwell together. One builds (the base 385 to 407 s); the other found `BuildSlot` busy, `construct_hot_graph` returned `Ok(None)`, and the completion handler gave it `retry = now + 30 minutes` like a failed build (`retry_seconds` 1,755 in the status a minute later).
+2. **The failing `usable` term is `graph_cost_ratio`.** The base graph calibrated at a paired recall at least IVF's (graph 0.971 against IVF 0.961 at `ef` 100), but `graph_cost_ratio` was 1.45 (the cost block: the graph plan 0.69 to 0.83 ms per query against an IVF plan of 0.47 ms), so `saving = ivf_seconds * (1 - ratio)` clamped to 0, `usable` stayed false, and a settled entry with 128 or more samples is retired by `feedback`. Rate (500 to 600 q/s), build cost (870 CPU-seconds), and the heat EMA were not the cause.
+3. **The ratio was wrong, not the graph.** `trial_plan` and the foreground query add up the CPU of the threads that poll the query. Every tier's IVF search runs through `ann_dir::on_worker` (a `spawn_blocking` thread, as does the per-segment preparation in `indexed.rs`), and that thread's CPU was never charged to the query. The graph walk runs inline and was counted in full, so IVF looked about a quarter of its real price (0.47 ms where the same block, once the worker threads are counted, reads 1.9 to 2.1 ms: 16.0, 16.9, and 15.6 ms for 8 queries, against a graph block of 4.7 to 4.8 ms). A namespace with a delta has more tiers on workers, which is why it failed there; G30's server CPU per query (4,543 us with no graph) was the true IVF cost all along.
+4. **A two-tier plan never fed the model.** When both tiers have graphs, `cost::measure` returned early (`let [key] = keys.as_slice() else { return }`), so neither graph ever got a `graph_ratio` (stays 0), and both were retired at 128 samples. (Observed on the base only, where the delta had no graph; it is the reason the delta's graph, once the slot race is fixed, would have died the same way.)
+
+### The fixes (one path, no setting)
+
+- **A busy slot (or a running recluster) is not a failure** (`warm_graph.rs`): the launcher takes the slot before spawning the build and, when it is busy, puts the marker back with a 20-second retry (`BUSY_RETRY`) instead of the failure's 30 minutes. Test: `a_busy_build_slot_asks_again_soon_instead_of_in_thirty_minutes`.
+- **The cost block sees the whole plan** (`cost.rs`): it times a query that used any number of graphs (the base and its deltas) against the same query's IVF plan, and calibrates every answering graph with that ratio (`cost::apply`; no entry is updated if any graph's trial effort moved mid-block). Test: `a_two_tier_plan_feeds_the_cost_model_of_both_graphs`.
+- **Worker-thread CPU is charged to the query** (`ann_dir::on_worker`, `indexed.rs`'s per-segment `spawn_blocking`): each worker closure runs under `measure_cpu` with the query's counter. It also raises the foreground `ivf_seconds` baseline that the first graph launch is forecast from, which is the same correction for every namespace.
+- **A typed ID path over a base and its deltas** (`ids_path.rs`, ported from G30's measurement build, without its switch): each tier answers from its own ready graph, the union of the tiers' top `k` is the answer, and it declines if any tier's graph is not ready and usable (checked before the first walk, so it never wastes a base walk), if an ID is in two tiers, or if the tiers do not cover every segment. `Cache::serves` now requires every tier's graph. Test: `typed_ids_path_merges_a_base_and_a_delta_like_the_general_path` (the typed body equals the general path byte for byte at five `k` over nine queries, including rewritten and delta-only rows, and finds a write and a delete made after the delta).
+- A retiring graph logs its terms (`warm graph retired`, info), and each cost block logs at debug.
+
+### Measured
+
+| Server (same store shape) | q/s | p50 / p99 (ms) | recall@10 | server CPU per query |
+|---|---:|---|---:|---:|
+| v0.1.86, no delta (G30) | 19,100 and 17,573 | 0.71 / 1.8 | 0.9605 to 0.9608 | 475 to 518 us |
+| v0.1.86, 5 percent delta, base graph only (G30) | 7,629 and 7,637 | 1.84 / 5.6 | 0.9608 | 1,186 us |
+| v0.1.86 on a store that already has its delta (this round) | does not promote: the delta's entry waits 30 minutes, and the base's `graph_cost_ratio` is 1.45 | | | |
+| slot fix, two-tier cost block, and worker CPU, general path, both graphs, `ef` 100 | 10,528 and 10,488 | 1.33 / 4.5 | 0.9628 | 855 us |
+| **plus the typed ID path (final), `ef` 100** | **12,654, 12,648, and 12,652** | **1.08 / 2.4** | **0.9655** | **702 us** |
+| the same server later, `ef` settled at 71 | 15,480 and 15,563 | 0.91 / 2.1 | 0.9502 | 565 us |
+
+| the final binary, **no delta** (promoted in 40.5 minutes; `ef` 125) | 18,828, 18,767, and 18,864 | 0.72 / 1.8 | 0.9653 | 482 us |
+| v0.1.86, no delta (G30's first server, `ef` 125) | 20,059, 20,100, and 19,813 | | | |
+
+- **Promotion:** both graphs usable at 23.5 minutes (slot fix and worker CPU; the base's build 317 s, the delta's 12.6 s, built one after the other, the delta 20 s after the base) and at 28 minutes with the typed path build; v0.1.86 promoted one graph in 34 to 36 minutes on a store with no delta and never on one with.
+- **Staying promoted:** after the final server was promoted, one driver block of 15 seconds every 15 seconds for **30.8 minutes** (123 blocks): both graphs `usable` in every status poll, 0 retirements in the log, q/s 11,790 to 15,809 (mean 14,279; the range is the effort controller moving `ef` 112, 89, and 71 with the load, below).
+- **Where the time goes now** (the generic path server, `sample`; per-search phase CPU from the status): the base's walk 205 us (plus 70 us of rerank) and the delta's 183 us (plus 49 us) per query, about 507 us of 855; a graph walk costs the same on 134,073 rows as on 2.6 million at the same `ef`, so the delta's graph is not cheap relative to the base's. The typed path removes about 150 us of response work (12,650 against 10,500).
+- **No delta, not slower:** the final binary's no-delta store ran at 18,767 to 18,864 q/s at `ef` 125 (recall 0.9653), against v0.1.86's 17,573 to 20,100 on five servers in G30 (19,100 and 17,573 at `ef` 100, 19,813 to 20,100 at `ef` 125). That is inside v0.1.86's own server-to-server spread, but it is at the lower end of the `ef` 125 servers (about 5 percent under their mean), and I did not get a same-day v0.1.86 server: its promotion on a fresh clone of the same store was still at `ef` 100, unaccepted, when its 38-minute cap ended. The code on the no-delta path is the same except that worker-thread CPU is counted (a few `thread_cpu` reads per query on the worker path) and `serves` iterates one tier; a same-server A/B (a `measure_cpu` off arm) is the check I would add before calling it equal.
+- **Pass:** at least 1.6x v0.1.86 (12,000 q/s or more) at recall at least 0.9608: **12,650 at 0.9655 (1.66x)**; graphs staying promoted at least 30 minutes: 30.8 minutes, both usable throughout; a test for each fix: four. No-delta not slower: not shown to the bar (above).
+- **The effort controller moves under steady load.** After 20 minutes `ef` fell from 112 to 89 to 71 (the paired check against IVF still reads parity, graph 0.9553 against IVF 0.9539), and the driver's recall against the exact top 10 was 0.9502 at `ef` 71 (15,500 q/s). That is G26's effort calibration (this fixture settled at 64 to 80 in G24 and G26) and was not changed by this round: it was never reached on a delta store before, because the graphs did not survive. A follow-up could hold `ef` above the point where the driver's recall falls under the IVF plan's on this store (the paired check's IVF recall here reads 0.954 against the exact top 10's 0.960 on the driver's queries).
+
+### The small-delta option (an exact or 1-bit scan instead of a graph): not built, from measured numbers
+
+The delta's graph walk costs about 230 us per query (183 + 49). A scan of the delta's one-bit codes has to read all 134,073 rows (17 MB), and the same scan was measured in G30: the filtered code scan over 134,073 allowed rows (5 percent of NQ) ran at 2,821 q/s on 16 connections, about 3.2 ms of server CPU per query, 14 times the walk; the IVF search of the same tier is about 0.6 ms (G30's `sample`). A scan is the cheaper plan only for a delta of a few thousand rows, where a graph is also cheap to build and walk, so no switch was added: the graph is the plan from a delta's first calibration.
+
+### Not done
+
+- v0.1.86 was not promoted on the delta store or the no-delta store for a same-day comparison (it does not promote on the delta store; the 7,630 is G30's, from a base promoted before the delta was written; the no-delta attempt missed its cap). The arms were separate servers on the same fixture and driver, not alternating on one.
+- The delta's `ef` is the base's (one paired recall feeds both entries); a per-tier effort (the delta holds 5 percent of the rows, so it needs less width) would cut the 232 us a delta walk costs and is the next lever for this shape.
+
+### Run notes
+
+Tests: full debug `cargo test --workspace` at `nice -n 19 -j 3`: 719 passed, 0 failed; `cargo clippy --workspace --all-targets -- -D warnings` passes here and on the M4. The M4 run directory (the fixture copy, the store clones, the binaries) is deleted and nothing of mine is running there; the fixture was fetched to the M4 with short-lived presigned URLs (the M4 holds no AWS credentials; the single-stream `rsync` over the tailnet ran at about 5 to 10 MB/s, the parallel `curl` at about 14 MB/s) and cost one more S3 transfer, about $2.3.
+
 ## Round RA1: a restarted server adopts a finished recluster build
 
 A server killed after its last slab upload and before the install used to rebuild from scratch on restart and leave
@@ -20989,6 +21044,77 @@ Pass bar for the round (1.35x) is not met, and no grouping change was made.
 Cost: one c7gd.2xlarge for 0.67 h (03:14 to 03:54 UTC, about $0.25 plus a 60 GB volume). The instance is terminated, the key
 pair and security group are deleted, and the `tmp/w11-20261129/` prefix is empty.
 
+## Round G32: one effort controller for the tiers of a plan, and decisions that cannot be made on luck: a 5 percent delta store at 13,300 q/s (1.74 times v0.1.86) with both graphs held for 30 minutes, recall 0.9636 at effort 100 and above but 0.958 for 38 percent of the run until the last controller commit (not re-measured) 
+
+**Setup:** Round G31's (the Apple M4, shared Mac mini, 10 cores, 16 GB; full BEIR NQ, 2,681,468 rows, 1,024-d f16 cosine; the frozen v0.1.19 fixture, one clone per server made with `cp -c`; release binaries; the graph promoted the ordinary way with `g30_promote.py` (`G30_GRAPHS=2` and `G30_STORE`; the new `G32_PORT` lets servers sit side by side); the delta made by `g30_rewrite.py` (the last 5 percent of the rows, 134,073, rewritten with the same vectors; one delta slab 2.2 seconds later) on a store that was then used for every delta run; the native driver, 16 connections, `top_k` 10, IDs only; recall@10 against the exact top 10 on the first 1,000 queries). The new `g32_steady.py` runs 15-second driver blocks back to back, or alternates several servers block by block, and writes q/s, p50, p99, recall, server CPU per query, and every graph's `ef`, trial `ef`, usable flag, and paired window to a line per block. The fixture had been deleted at the end of G31, so it was fetched again (26 GB, 35 minutes). The M4 is shared: other agents' builds and the coordinator's release checks ran during these runs, and the figures below say where one did.
+
+### Why the paired check passed while recall against exact fell (`g32-cause`)
+
+Four findings, in the order they bit:
+
+1. **Each tier had its own controller, but a sample is the whole plan.** A trial sample is the recall of every tier that answered, each at its own trial effort. The base and the delta each kept an `Effort` fed with that same joint sample, so each accepted *its* effort against a plan whose other half was at another effort (a delta that joined later started at the minimum while the base was at 100), and the pair finally served, each tier's lowest accepted effort, was never measured together. A two-tier plan also made `ef` drift: the two controllers stepped on their own windows.
+2. **Decisions were made on a few dozen samples that were read after every sample.** The recall sampler waits 50 times what a sample took, so a warm graph gets about 4 to 15 samples a minute under load (983 union samples by the end of a 44-minute promotion on the delta store, 25 minutes of which were the build; about 4 a minute under the driver), and a 512-sample window takes two hours to fill. The controller decided from the 32nd sample on, with a 95 percent interval, at every new sample. The paired deviation of a real sample is 0.125 (read from the status interval: a half-width of 0.0425 at 45 samples), so a 45-sample window has a standard error of 0.019, and the windows the delta store logged read 0.951, 0.940, 0.957, 0.994 (accepted), and 0.914 for the graph against 0.976, 0.966, 0.962, 0.953, and 0.966 for IVF at efforts 80, 100, 125, 112, and 125: a spread of plus or minus 0.03 around a graph whose recall against exact did not change over that range (0.9652 on 1,000 queries at 125; 0.9655 at 100 in G31). Peeking at a 95 percent interval at every sample crosses zero by luck far more than 5 percent of the time, so a lower effort was accepted on a lucky window (112, then 89, then 71 in G31), and a deficit of 0.01 to 0.03 is invisible in 60 samples, so nothing noticed it fell. Simulated with the real noise (a per-query luck for each plan), one full window accepted a true deficit of 0.0104 in 39 of 300 draws (13 percent) before this round and in 4 of 300 (1.3 percent) now.
+3. **A full window at parity withdrew the serving effort on a coin flip.** G26's rule raised the effort on `g < i` over a full window with no evidence, and when the tested effort was the serving one it also set `serving = None`, which makes the graph `usable = false`. At parity the standard error of a full window is 0.0055, so the point estimate falls below zero about 40 percent of the time. With the faster sampling this round measured it: at 05:27 a delta store serving at 100 re-tested 100 on a window of 0.9670 against 0.9656, withdrew it, and ran on IVF at **1,763 q/s for 2.7 minutes** (12,400 before and 11,500 after at the next effort, 125), until a higher effort was accepted again.
+4. **Ruled out:** the trial plan is not a different plan from the served one (`/_debug/recall` on the first 30 queries, graph at the trial effort against the exact scan: 0.9467; the served plan on the same 30 queries against `truth.npy`: 0.9467, query for query the same; the served recall on 400-query slices at 0, 1,000, 2,000, and 3,000 is 0.9717, 0.9640, 0.9642, and 0.9590, so no part of the query set is bad for the graph); the cheap union truth cannot read a graph lower than its recall against exact (every neighbor the graph found is in the union, and the exact top 10 items found are in the union's top 10), so the paired check is noisy, not biased against the graph. With the tiers sharing one effort and nothing else changed, a delta store held `ef` 125 for 25 minutes at recall 0.9652 and its window closed on parity (0.9702 against 0.9675 at about 400 samples): the drift needs the noise of findings 2 and 3, not only the split of finding 1.
+
+### The fixes (one path, no setting)
+
+- **One controller per plan** (`warm_graph.rs`, `Cache::feedback`): the ready tiers of a namespace and attribute share one `Effort`. A sample updates it once and every ready tier receives the result; a tier that joins (its first sample) adopts the shared effort and restarts the window so the next samples measure the plan with it in; a joined tier takes its first measured cost ratio until the next acceptance replaces it. A new log line, `warm graph effort moved`, records every change. Test: `the_tiers_of_a_plan_share_one_effort_and_a_new_tier_adopts_it`.
+- **Decisions in proportion to the evidence** (`effort.rs`): an early look needs 3.5 standard errors, falling linearly to 2.4 on a full window (the reported interval stays 1.96); a step below an effort that was already serving also needs the interval's lower bound to be within 0.002 of IVF (`proves_parity`; the first acceptance still takes `g >= i`, and a perfect graph is exempt); only `upper < 0` withdraws a serving effort, and a full window with a deficit inside the interval's eighth only raises the effort being explored. Tests: `a_step_below_a_serving_effort_needs_a_margin_over_ivf` (a full window accepted a 0.0104 deficit in 39 of 300 draws before; now 1, a 0.0032 deficit 5, parity 15, and a gain of 0.01 in 79), `a_serving_effort_at_parity_is_never_withdrawn_by_a_full_window` (at most 4 of 200 parity runs lose it over three windows), and `the_settled_effort_never_sits_below_ivf_by_more_than_the_noise_floor`.
+- **Samples at five times the pace** (`lib.rs`): a cheap (union-truth) sample waits 6 times what it took, not 50 (the exhaustive audit keeps its 50). A union sample is a few ANN queries.
+- **A small tier walks a narrower beam** (`effort.rs`, `tier_ef`): a tier of `rows` rows walks `ef x (rows / 1,000,000)^(1/4)`, never below 64 and never above `ef`; a tier of a million rows or more, which is every base, is unchanged. The controller measures this plan (trials use the same function), so the saving is validated like any other. Test: `a_small_tier_walks_a_narrower_beam_and_a_large_one_the_shared_effort`.
+
+### The no-delta A/B (v0.1.88 against the G32 build, alternating on one machine)
+
+The same store shape (no delta, a clone of the fixture each), both servers promoted the ordinary way and held, then `g32_steady.py` alternated 15-second driver blocks between them for 12 minutes (22 blocks of v0.1.88, 21 of the G32 build; no other work of mine ran; the machine is shared). The binary under test is the one before the last two controller commits (shared controller, early decisions needing 3.5 down to 2.4 standard errors, `tier_ef`, cheap samples at 6 times; none of which changes a single-tier no-delta store's walk: its base has more than a million rows, so `tier_ef` is the identity).
+
+| Server (no delta) | `ef` served | q/s mean (min to max) | p50 / p99 (ms) | recall@10 | server CPU per query |
+|---|---:|---|---|---:|---:|
+| v0.1.88 | 100 | 17,425 (16,288 to 17,943) | 0.76 to 0.88 / 2.1 to 2.5 | 0.9606 | 505 us |
+| G32 build | 125 | 16,911 (16,380 to 17,422) | 0.78 to 0.86 / 2.1 | 0.9663 | 518 us |
+
+- **Difference: 2.9 percent in q/s and 2.6 percent in CPU per query, against 25 percent more `ef` and 0.0057 more recall.** Inside the 3 percent bar, but not at equal recall as the brief asked: each controller settled on its own effort (v0.1.88 at 100; the G32 build rejected 80 and 100 on their windows and accepted 125), and there is no switch to force the same `ef` on both. The cost of the extra effort alone is of the order of 3 to 5 percent (G31: 12,650 at 100 and 11,440 at 125 on the delta store), so the build is not slower at equal effort, but that is an inference, not a measurement.
+- **Did charging worker-thread CPU change a decision on the plain store? No.** Both builds promoted a graph (v0.1.88 at 43.5 minutes, the G32 build at 28 minutes: its build ran alone after v0.1.88's finished, v0.1.88's ran beside a delta server and another agent's compile), neither retired it, and the status read `graph_cost_ratio` 0.167 (v0.1.88; IVF baseline 2.13 ms per query) and 0.151 (G32 build; IVF baseline 1.67 ms). The ratio fell a little where the baseline fell, and is far below 1 in both, so the `usable` term never came close to retiring either. The worker CPU the cost model now counts matters where IVF runs on worker threads in several tiers (a delta store), not on a one-tier store.
+
+### Measured: the delta store, 30 minutes of steady load
+
+The binary is the build before the last controller commit (it has the shared controller, the early-look schedule, the dead band, `tier_ef`, and the faster samples; it lacks the final lower-bound rule below). Both graphs became usable 20.5 minutes after start (the base's build 358 s alone on the machine; v0.1.86 never promotes on a store that already has its delta, so the comparison is G30's 7,630 q/s, a base promoted before the delta was written). Then `g32_steady.py`: 121 blocks of 15 seconds over 30.2 minutes, recall@10 against the exact top 10 on the first 1,000 queries at each block.
+
+| Minutes | Blocks | q/s mean (min to max) | Recall@10 (range) | Server CPU per query | `ef` served |
+|---|---:|---|---|---:|---|
+| 0 to 5 | 19 | 13,451 (13,298 to 13,573) | 0.9636 then 0.958 | 664 us | 100, then 90 |
+| 5 to 10 | 19 | 13,044 (11,713 to 13,570) | 0.958 then 0.9659 | 683 us | 90, then 113 |
+| 10 to 15 | 20 | 13,314 (12,995 to 13,397) | 0.9636 to 0.9659 | 668 us | 113, 101, then 90 |
+| 15 to 20 | 19 | 13,534 (13,491 to 13,574) | 0.958 | 660 us | 90 |
+| 20 to 25 | 19 | 13,166 (12,868 to 13,339) | 0.958 to 0.9659 | 672 us | 113, then 101 |
+| 25 to 30 | 20 | 13,295 (13,224 to 13,360) | 0.9636 | 671 us | 101 |
+| **All** | **121** | **13,300** (11,713 to 13,574) | **0.9618 mean, 0.958 lowest** | 660 to 683 us | |
+
+- **Speed passes: 13,300 q/s is 1.74 times G30's 7,630** (and 1.05 times G31's 12,650, at p50 1.03 ms and p99 2.5 ms; the dips to 11,713 are blocks that overlapped another agent's job on the shared machine). Both graphs were `usable` in all 121 blocks and nothing retired. The speed barely depends on the effort here: 13,386 q/s at `ef` 90, 13,332 at 100, 13,307 at 101, 13,037 at 113 (the 113 blocks overlap the dip), because the delta now walks at the 64 floor at every one of those efforts (`tier_ef`), so effort 90 buys nothing and costs 0.0056 recall.
+- **Recall does not pass for the whole run.** Whenever the controller served 100 or more, recall was 0.9636 (101 and 100) to 0.9659 (113), above IVF's 0.9608. It also served 90 in two stretches (minutes 1.6 to 10 and 14.5 to 20; the first was accepted on a window that read the graph 0.0055 above IVF), and at 90 the recall was **0.958, below IVF's 0.9608, in 46 of 121 blocks (38 percent)**, until a later window moved the effort back up (to 113, then 101). The mean over the run is 0.9618. The change in the controller is real (the same store drifted to 71 and 0.9502 in G31, and was withdrawn to IVF for 2.7 minutes by the full-window coin flip before the dead band; neither happened here), but accepting 90 on a good window is the same failure at a smaller size: the 512-sample window's standard error is 0.0055, so a margin of half the interval's radius (what that binary used) cannot tell a true deficit of 0.003 from parity.
+- **The commit after the measured binary closes that gap, and it is not re-measured** (the clock ran out: a promotion is 20 minutes and the steady run 30). A step below an effort that was already serving must now show the lower bound of the 95 percent interval within 0.002 of IVF (`proves_parity`). In the simulation with the real noise a deficit of 0.0104 is accepted in 1 of 300 windows (39 before this round), a deficit of 0.0032 (effort 90's) in 5 of 300, parity in 15 of 300, and a true gain of 0.01 in 79 of 300; that is, the effort goes down only when the graph is plainly good enough, and the first accepted effort (100 here) is held otherwise. Its cost is speed that was not buying anything here (90 against 100 was 0.4 percent). A same-day run of this binary is the check I would run before cutting a release.
+- **What the first two M4 runs showed on the way** (kept as evidence, not the pass run): the shared controller alone, on the G31 binary plus `Cache::feedback`: `ef` held at 125 for 25 minutes at recall 0.9652 (11,440 q/s at 125, 1.5 times), with no drift but the first accepted effort 125 and no way down; and a run with the faster samples before the dead band, serving 100 at 12,400 q/s and recall 0.9614, withdrawn to IVF (1,763 q/s) for 2.7 minutes by a full-window `g < i` at 0.9670 against 0.9656.
+
+### Pass against the brief
+
+| Item | Result |
+|---|---|
+| Delta store at least 1.6x v0.1.88 (12,208 q/s against G30's 7,630) | **Pass: 13,300 mean, every block at least 1.53x** |
+| Recall at or above 0.9608 over 30 minutes, reported at intervals | **Not met by the measured binary** (0.958 in 38 percent of blocks, 0.9618 mean); fixed by the last commit, not re-measured |
+| No-delta store within 3 percent of v0.1.88 at equal recall | **2.9 percent slower at a different effort** (125 against 100) and 0.0057 more recall; not an equal-`ef` measurement |
+| Worker-thread CPU: any decision changed on the plain store? | **No** (above) |
+| Tests for the recall fix | **Yes** (the shared controller, the step margin, the withdrawal, `tier_ef`) |
+
+### Not done, and what I would do next
+
+- Re-run the delta store with the final binary (`proves_parity` with a lower-bound margin): expected to hold the first accepted effort and recall at 0.9636 or better at about the same speed.
+- An equal-effort no-delta A/B needs a way to hold both servers at one `ef` (a temporary switch file in a measurement build, as G29 and G30 did); I did not build one.
+- The cause of the full window's noise (a paired deviation of 0.125) is mostly sampling five to ten queries' worth of neighbors against a union truth. A larger `top_k` in the sample, or two samples per query, would halve the standard error for the same number of samples; it changes what the sample costs and was out of scope.
+
+### Run notes
+
+Tests: full debug `cargo test --workspace` at `nice -n 19 -j 3` on the final commit: 753 passed and 0 failed before the last test binary (`blowfish`'s `shutdown`, which sends SIGTERM and took my shell's process group with it in this run: it passed when rerun alone and detached), plus the doc tests, 0 failed. The last edit after that run was a comment in `effort.rs`; `cargo clippy --workspace --all-targets -- -D warnings` passes here and on the M4. The M4 run directory (the fixture, the three stores, the binaries) is deleted and nothing of mine is running there; the fixture was fetched again with presigned URLs (26 GB, about 35 minutes, about $2.4 of S3 transfer), and the URL list is deleted.
+
 ## Round MF1: a server with models configured keeps the fast vector paths
 
 **Change.** `Engine::query_ids` (the typed ID-only path) and the resident inline check in `Engine::query_with_diagnostics`
@@ -21100,3 +21226,27 @@ arrives is seen with 32 noisy queriers and several probes in flight, probes star
 old key's round, a dropped leader or timer never strands joiners (200 rounds), and fewer than 24 queries each send their own probe while 96 share. G17's tests pass unchanged.
 
 **Cost:** one c7gn.4xlarge for about 2.0 hours (about 2 US dollars) plus several million S3 HEAD requests (a few dollars at 0.4 cent per thousand); the instance, key pair, security group, and S3 prefix are deleted.
+
+## Round G32b: G32's final binary on the M4: the delta store passes on speed (12,254 q/s, 1.61 times v0.1.86) and misses the recall floor by 0.0001; the no-delta A/B could not run (v0.1.91 did not promote in 60 minutes)
+
+**Setup:** Round G32's (the Apple M4, 10 cores, 16 GB; the frozen v0.1.19 fixture fetched again with presigned URLs, 26 GB; release binaries of this branch at 47cc1c9 and of the v0.1.91 tag; the 5 percent delta made by `g30_rewrite.py`, 134,073 rows, one delta slab; promotion with `g30_promote.py` (`G30_GRAPHS=2`, `G30_STORE`, `G32_PORT`); `g32_steady.py`, 15-second blocks, 16 connections, `top_k` 10, IDs only, recall@10 against the exact top 10 on the first 1,000 queries). The M4 was otherwise quiet for the steady run.
+
+### 1. Delta store, final binary
+
+Both graphs were usable at 22 minutes (the first graph ready at 16.5 minutes), then 30.06 minutes of steady load (116 blocks):
+
+| Measure | Result | Pass bar |
+|---|---|---|
+| q/s, mean (range) | **12,254** (11,317 to 13,027); 1.61 times v0.1.86's 7,630 | at least 12,200: met, by 0.4 percent |
+| p50 and p99, mean | 1.10 ms and 2.74 ms | |
+| Recall@10, mean | 0.9651 | |
+| Recall@10, **minimum** | **0.9607** (30 of 116 blocks, all at `ef` 90) | at least 0.9608 in every block: **missed by 0.0001** (one neighbor in 10,000) |
+| Both graphs usable | yes, in all 116 blocks, always at the same `ef` | |
+
+By `ef` (the controller's walk): 100 for minutes 0 to 8.3 (32 blocks, 12,696 q/s, recall 0.9632), **90 for 8.5 to 16 (30 blocks, 12,814 q/s, recall 0.9607)**, 142 for 16.3 to 18.1 (8 blocks, 11,502 q/s, 0.9701), 127 for 18.4 to 29.3 (43 blocks, 11,687 q/s, 0.9686), and 114 at the end (3 blocks, 12,094 q/s, 0.9668). So the lower-bound margin did not stop `ef` 90 from being accepted (the recall is the same on every block at one `ef`, because the query set is fixed), but 90 is only 0.0001 below the bar rather than 0.003 as in G32 (0.958); the controller then raised the effort twice and the throughput mean fell with it. I changed no code: the miss is within the exact-recall resolution of 1,000 queries, and a fix (a larger margin) would need another 50-minute delta run that did not fit the time box. If a hard 0.9608 floor matters, the margin needs to cover the gap between the 95 percent lower bound and recall against exact.
+
+### 2. No-delta store, equal recall: not measured
+
+Two servers (this branch and v0.1.91) were promoted side by side on clones of the plain store (heat 800 q/s each). This branch promoted in 37 minutes (ratio 0.152, `ef` 100, usable). **v0.1.91 had not promoted at the 60-minute cap**: its graph was built at 18.6 minutes, then sat unusable with `ef` 100 and a ratio of 0.0 while 288 samples read a paired quality of 0.971 against 0.968 (parity). It is the same coin-flip withdrawal G32 found; this is G32's finding 3 reappearing on the old binary, not a measurement of speed. The alternating A/B and the equal-`ef` comparison did not run: the round was already past its 2.5-hour box (the fixture fetch and two promotions took the time). Nothing was learned on whether the two controllers settle at one `ef` on the plain store, and the G32 figure (17,425 against 16,911 q/s, 2.9 percent, unequal `ef`) stands as the only no-delta A/B.
+
+Cleanup: the M4 run directory (fixture, stores, binaries) is deleted and nothing of mine is running there. About $2.4 of S3 transfer for the fixture; no EC2.

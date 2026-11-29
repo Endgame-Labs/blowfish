@@ -18,6 +18,9 @@ use std::{
 const DWELL: Duration = Duration::from_secs(600);
 const IDLE: Duration = Duration::from_secs(1800);
 const RETRY: Duration = Duration::from_secs(1800);
+/// How soon a tier that found the one build slot busy (or a recluster running) asks again. Not a
+/// failure: another tier's build, or a recluster, holds the slot, and this one only waits its turn.
+const BUSY_RETRY: Duration = Duration::from_secs(20);
 /// Exact-rerank shortlist for the largest request the original graph path served.
 const RERANK: usize = 30;
 /// The largest `k + offset` the graph serves; larger requests use the IVF tier.
@@ -230,6 +233,8 @@ struct Calibration {
     /// like a loss against a `top_k` 10 baseline, and the graph stopped serving.
     graph_ratio: f64,
     build_seconds: f64,
+    /// Whether a trial sample has included this tier since it became ready (Round G32).
+    sampled: bool,
 }
 impl Calibration {
     /// CPU seconds a graph query saves against IVF, given the warm IVF cost.
@@ -498,18 +503,92 @@ impl Scope {
         };
         used.sort();
         used.dedup();
+        let n_keys = used.len();
+        if !recall.is_finite() || !reference.is_finite() {
+            return;
+        }
         let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = Vec::new();
-        for key in used {
+        // Round G32: a sample is the recall of the whole plan (every tier that answered, each at
+        // its own effort), so the tiers of one namespace share one effort controller. Separate
+        // controllers each accepted their own effort against samples that also carried the other
+        // tier's effort, and the pair that was finally served (each tier's lowest accepted
+        // effort) was never measured together.
+        let Some(first) = used.first() else {
+            return;
+        };
+        let group: Vec<Key> = entries
+            .iter()
+            .filter(|(k, h)| {
+                k.namespace == first.namespace
+                    && k.generation == first.generation
+                    && k.attribute == first.attribute
+                    && h.ready.is_some()
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let state = |entries: &BTreeMap<Key, Heat>, key: &Key| {
+            entries.get(key).and_then(|h| h.ready.as_ref()).map(|e| {
+                e.calibration
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .quality
+                    .clone()
+            })
+        };
+        let newcomer = used.iter().filter(|k| group.contains(k)).any(|k| {
+            entries
+                .get(k)
+                .and_then(|h| h.ready.as_ref())
+                .is_some_and(|e| {
+                    !e.calibration
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sampled
+                })
+        });
+        let Some(mut shared) = used
+            .iter()
+            .chain(group.iter())
+            .filter_map(|k| state(&entries, k))
+            .find(|q| !q.is_fresh())
+            .or_else(|| group.iter().find_map(|k| state(&entries, k)))
+        else {
+            return;
+        };
+        // A tier that just became ready adopts the shared effort; the window restarts so that
+        // the next samples measure the plan with that tier in it.
+        if !shared.is_fresh() && newcomer {
+            shared.restart_window();
+        }
+        let window = shared.statistics();
+        let update = shared.observe(recall, reference);
+        if update.changed || update.accepted {
+            tracing::info!(
+                tiers = group.len(),
+                trial = shared.trial,
+                serving = ?shared.serving,
+                accepted = update.accepted,
+                window_graph = window.0,
+                window_ivf = window.1,
+                "warm graph effort moved"
+            );
+        }
+        for key in group {
             if let Some(h) = entries.get_mut(&key)
                 && let Some(entry) = h.ready.as_ref()
             {
                 let mut c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
-                if !recall.is_finite() || !reference.is_finite() {
+                c.quality = shared.clone();
+                if !used.contains(&key) {
                     continue;
                 }
-                let update = c.quality.observe(recall, reference);
-                if update.accepted {
+                c.sampled = true;
+                if update.accepted
+                    || (c.graph_ratio == 0. && c.trial_ratio > 0. && shared.serving.is_some())
+                {
+                    // The second case is a tier that joined an accepted effort: its first
+                    // measured ratio stands in until the next acceptance replaces it.
                     c.graph_ratio = c.trial_ratio;
                 }
                 if update.changed {
@@ -522,8 +601,30 @@ impl Scope {
                     && h.rate_at(Instant::now()) * 86400. * saving >= 2. * c.build_seconds;
                 let reject = update.exhausted
                     || (c.quality.settled() && c.quality.len() >= 128 && !c.usable);
+                let (c_samples, c_serving, c_ratio, c_build) = (
+                    c.quality.len(),
+                    c.quality.serving,
+                    c.graph_ratio,
+                    c.build_seconds,
+                );
+                let rate_now = h.rate_at(Instant::now());
                 drop(c);
                 if reject {
+                    tracing::info!(
+                        exhausted = update.exhausted,
+                        samples = c_samples,
+                        serving = ?c_serving,
+                        graph_ratio = c_ratio,
+                        rate = rate_now,
+                        ivf_seconds = h.ivf_seconds,
+                        saving,
+                        build_seconds = c_build,
+                        gain_per_day = rate_now * 86400. * saving,
+                        need = 2. * c_build,
+                        keys = n_keys,
+                        tier = %key.tier,
+                        "warm graph retired"
+                    );
                     retired.push(h.ready.take());
                     h.first = Instant::now();
                     h.retry = Instant::now() + RETRY;
@@ -628,21 +729,28 @@ impl Cache {
             return false;
         };
         let k = q.total().unwrap_or(10).saturating_add(q.offset);
-        let Some([set]) = state.ann_tiers.get(attribute).map(Vec::as_slice) else {
+        let Some(sets) = state
+            .ann_tiers
+            .get(attribute)
+            .filter(|sets| !sets.is_empty())
+        else {
             return false;
         };
         if overcommitted() {
             return false;
         }
-        self.ready(ns, state, attribute, set).is_some_and(|e| {
-            k > 0
-                && k <= MAX_K
-                && e.graph.len() >= k
-                && vector.len() == e.graph.dims()
-                && e.calibration
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .usable
+        // A base and its deltas answer together only when every tier's graph is ready.
+        sets.iter().all(|set| {
+            self.ready(ns, state, attribute, set).is_some_and(|e| {
+                k > 0
+                    && k <= MAX_K
+                    && e.graph.len() >= k
+                    && vector.len() == e.graph.dims()
+                    && e.calibration
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .usable
+            })
         })
     }
     pub(crate) fn observe(
@@ -739,7 +847,28 @@ impl Cache {
                     key: key.clone(),
                     cancel: cancel.clone(),
                 };
-                let build = engine.construct_hot_graph(&ns, &attribute, &set, &cancel);
+                // A busy slot (another tier's build) or a running recluster is not a failure: ask
+                // again soon instead of waiting the 30 minutes a failed build earns.
+                let slot = if crate::auto_recluster::building() {
+                    None
+                } else {
+                    BuildSlot::take()
+                };
+                let Some(slot) = slot else {
+                    if let Some(h) = engine
+                        .0
+                        .hot_graph
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&key)
+                    {
+                        h.building = None;
+                        h.retry = Instant::now() + BUSY_RETRY;
+                    }
+                    return;
+                };
+                let build = engine.construct_hot_graph(&ns, &attribute, &set, &cancel, slot);
                 tokio::pin!(build);
                 let mut check_source = tokio::time::interval(Duration::from_secs(30));
                 let result = loop {
@@ -934,13 +1063,8 @@ impl Engine {
         attribute: &str,
         set: &SlabSet,
         cancel: &HotCancellation,
+        _slot: BuildSlot,
     ) -> Result<Option<Entry>, ApiError> {
-        if crate::auto_recluster::building() {
-            return Ok(None);
-        }
-        let Some(_slot) = BuildSlot::take() else {
-            return Ok(None);
-        };
         let start = Instant::now();
         let wal = Wal::new(self.0.store.clone(), ns).map_err(segment::index_error)?;
         let Some((_, manifest)) = wal.latest_manifest().await.map_err(segment::index_error)? else {
@@ -1097,6 +1221,7 @@ impl Engine {
                 graph_ratio: 0.,
                 // Include a conservative allowance for source metadata and CRC decoding.
                 build_seconds: (built.build_cpu + built.source_cpu) * 1.1,
+                sampled: false,
             }),
             _reservation: built.reservation,
             installed_at: Instant::now(),
@@ -1462,11 +1587,14 @@ pub(crate) async fn search(
         if !scope.trial && !c.usable {
             return Ok(None);
         }
-        if scope.trial {
-            c.quality.trial
-        } else {
-            c.quality.serving.unwrap_or(c.quality.trial)
-        }
+        effort::tier_ef(
+            entry.graph.len(),
+            if scope.trial {
+                c.quality.trial
+            } else {
+                c.quality.serving.unwrap_or(c.quality.trial)
+            },
+        )
     };
     if k == 0
         || k > MAX_K
@@ -1758,7 +1886,10 @@ pub(crate) async fn search_ids(
         if !c.usable {
             return None;
         }
-        c.quality.serving.unwrap_or(c.quality.trial)
+        effort::tier_ef(
+            entry.graph.len(),
+            c.quality.serving.unwrap_or(c.quality.trial),
+        )
     };
     if k == 0
         || k > MAX_K
