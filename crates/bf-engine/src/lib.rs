@@ -50,7 +50,6 @@ mod query_worker;
 use published::Published;
 mod recluster;
 mod reindex;
-mod short_ids;
 mod slab_rows;
 mod text;
 mod text_keys;
