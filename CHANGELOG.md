@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Strong queries on S3 share their WAL check under load:** every strong query checks that no newer WAL entry exists, which on S3 is one HEAD request per query. With 24 or more queries waiting, they now share probes that start on a 600 microsecond tick, several in flight at once, and a query only uses a probe sent after it arrived, so strong consistency is unchanged. On a warm 200K-row NQ graph on S3 at 256 clients, HEADs fall from 12,130 to 1,525 per second (8 times fewer, which also cuts S3 request charges), throughput rises from 12,149 to 14,334 q/s (1.18 times), and p90 falls from 25.7 to 21.5 ms. At 16 clients nothing changes; at 64 clients HEADs fall 6.3 times, and throughput is 13 percent lower because each query waits up to one tick (p50 +1.5 ms). Local disk stores are unchanged.
+
 ## [0.1.91] - 2026-11-28
 
 ### Changed

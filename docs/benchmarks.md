@@ -20938,3 +20938,79 @@ two servers alternating, 3 pairs. Each server promoted its own graph from its ow
 the two paths is checked by the tests above, not by this comparison. Server RSS was about 0.6 GB each; the VM's free memory did
 not move. The absolute rate is far below Round G18's (which ran on the 10-core M4 with the full corpus) because the clients share
 this VM's CPUs.
+
+
+## Round WP1: the WAL-next probe on S3 shares from 24 waiting queries up (HEADs 6.3 to 7.9 times fewer at 64 and 256 clients, 256-client q/s 1.18 times, 16 clients unchanged)
+
+**Setup:** one on-demand c7gn.4xlarge (16 Graviton3 vCPUs, Ubuntu 24.04 arm64, us-west-2), server pinned to CPUs 0 to 7 and 16 client processes on CPUs 8 to 15, over a private S3 prefix in the
+same region (instance profile, no keys). The namespace is the first 200,000 NQ rows (1,024-d f16 cosine, vectors only, loaded through `bench/nq/load.py`, one automatic recluster, `nprobe` 64),
+read-only, with the warm graph promoted the ordinary way (`graph_heat.py --production`: about 19 minutes of heat to `usable`, 512 calibration samples). Every query is a strong
+`top_k` 10 ID-only ANN, and the warm graph answered all of them. Clients are `bench/wp1/drive.py`: closed loop, one keep-alive connection per client, request bodies encoded before the clock
+starts, 5 s warm-up and 20 s measured per run. HEADs per second and their statuses come from the server's own `blowfish_object_store_requests_total{op="head"}`, and CPU per query from
+`/proc` (all server threads, user plus kernel). The server binary held both probes behind a temporary switch file (read every 250 ms, in the EC2 binary only, never committed; Round G17's
+method), so the arms alternate on **one promoted server**: the same graph, caches, connections, and S3 connection pool. "old" is v0.1.90's probe exactly (every strong query sends its own `HEAD`).
+
+### The probe is the limit (baseline, v0.1.90)
+
+| clients | q/s | p50 ms | p90 ms | HEADs per s | S3 503s | server CPU ms per query |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 1,700 | 8.98 | 11.8 | 1,700 | 0 | 0.67 |
+| 64 | 6,919 | 8.79 | 11.5 | 6,910 | 0 | 0.67 |
+| 256 | 12,149 | 20.6 | 25.7 | 12,130 | 0 | 0.66 |
+
+(four runs each, means). A `HEAD` takes about 8 ms in region, so every query's latency is that `HEAD` (the search runs beside it), and HEADs per second equal q/s: 6.9 thousand a second at 64 clients and
+12.1 thousand at 256, past the 3,000 stop line. S3 answered every one with 404 and **never sent a SlowDown** (503) even at 12 thousand a second on one prefix, so the cost is request count,
+TLS and request CPU, and money, not throttling: the probes were about 15 percent of the server's CPU per query (0.67 to 0.57 ms when they went away).
+
+### What changed
+
+On a store whose probes are slow (an object store over a network, recognized as before after 8 probes over 2 ms), `wal_probe.rs` now does two things instead of probing alone:
+
+1. **Below 24 queries waiting on probes, a query probes for itself**, as before. Each probe overlaps the search, and a few requests in flight are cheap, so sharing at low concurrency only adds latency.
+2. **From 24 waiting, probes start on a tick of 600 microseconds, and any number may be in flight.** A query that arrives once a tick has passed since the last start probes at once, for itself and for every query
+   that joined while it was too soon. A query that arrives sooner joins the round that starts next, and a timer starts that round if no other query arrives first. A round closes to joiners the moment its
+   probe starts, so every probe began after all of its members arrived: a write acknowledged before a query arrives is always seen, as in G17. A leader that is cancelled hands the round to its joiners
+   (the drop guards from G17, one for the runner and one for the timer). Probes on a store that answers in under 2 ms (a local disk) take the same path as in v0.1.90, so local `file://` behavior is unchanged.
+
+Round WP1b pinned the rule down with direct tests (`wal_probe.rs`): a failed tick probe fails every member and never answers "does not exist"; every query's probe was sent after it arrived (64 queries by 40 rounds, send time carried in the probe's result); the full `exists()` path switching between the cheap and tick paths under load never misses an acknowledged write; and a timer's drop guard now checks `started` under the state lock, so a round another arrival has just started is never abandoned (no wasted probe).
+
+The first design had no gate (every slow-store query waited for the tick) and failed on latency, at every tick length: probes started by a timer added about 1.2 ms to p50 and 0.7 ms to p90 at 16 clients
+(1 ms tick), and 22 percent of q/s at 64 clients, because tokio timers have 1 ms granularity. Starting by arrival cut that, but a tick that gives 5 times fewer HEADs at 64 clients still added 1.1 ms to p50 and
+1.4 ms to p90 at 16 clients (500 us). HEAD reduction matters only when queries are many, so the gate leaves 16 clients exactly as they were.
+
+### Choosing the tick (one run each, share-from 24)
+
+| tick | HEADs per s at 64 / 256 clients | q/s at 64 / 256 | p50 ms at 64 / 256 |
+|---:|---:|---:|---:|
+| old | 6,946 / 12,094 | 6,956 / 12,112 | 8.79 / 20.9 |
+| 500 us | 1,303 / 1,801 | 6,306 / 14,270 | 9.86 / 17.7 |
+| 750 us | 876 / 1,231 | 5,764 / 14,457 | 10.6 / 17.5 |
+| 1,000 us | 690 / 943 | 5,731 / 14,451 | 10.8 / 17.1 |
+
+At 16 clients every tick matched "old" (the gate keeps them off the tick), and at 32 clients the tick costs 1.2 to 2.1 ms of p50 for 3.3 to 4.2 times fewer HEADs. 600 us is the shortest tick measured with a
+clear margin over the 5 times target at 64 clients (500 us gave 5.3 times, and one more noisy run could miss it).
+
+### Paired result (v0.1.90 against 600 us, share-from 24; four alternating rounds, forward then reversed, means of four 20 s runs)
+
+| clients | arm | q/s | p50 ms | p90 ms | p99 ms | HEADs per s | server CPU ms per query |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 16 | v0.1.90 | 1,700 | 8.98 | 11.8 | 18.8 | 1,699 | 0.67 |
+| 16 | tick | 1,713 | 8.95 | 11.76 | 18.6 | 1,711 | 0.67 |
+| 64 | v0.1.90 | 6,919 | 8.79 | 11.5 | 18.1 | 6,910 | 0.67 |
+| 64 | tick | 6,021 | 10.26 | 13.0 | 19.7 | 1,101 | 0.58 |
+| 256 | v0.1.90 | 12,149 | 20.6 | 25.7 | 33.7 | 12,130 | 0.66 |
+| 256 | tick | 14,334 | 17.55 | 21.5 | 28.2 | 1,525 | 0.56 |
+
+- **HEADs per second: 6.3 times fewer at 64 clients and 8.0 times fewer at 256** (target 5 times). No SlowDown, no error, and every HEAD answered `not_found`.
+- **16 clients: the same** (p50 8.98 and 8.95 ms, p90 11.8 and 11.76 ms, q/s 1,700 and 1,713): the gate keeps them off the tick, so the arms differ only by noise.
+- **256 clients: q/s 1.18 times** (12,149 to 14,334), p50 3.1 ms lower and p90 4.1 ms lower, and 15 percent less server CPU per query (the saved HEADs). The server is CPU-bound there (12 thousand q/s at 0.66 ms is
+  eight cores).
+- **64 clients: q/s is 13 percent lower** (6,919 to 6,021) and p50 1.5 ms higher. This is the cost to know about: the clients are latency-bound (64 in flight over an 8.8 ms `HEAD` is 7.3 thousand q/s), so
+  the wait for a shared probe (up to one tick, plus timer slop) costs throughput, and the CPU saved by fewer HEADs buys nothing back until the server is the limit. A namespace with 100 or more concurrent
+  strong queries gains, and one with 24 to 60 pays about one tick of latency for far fewer requests.
+
+Tests added to `wal_probe.rs` (all with a fake remote store whose answer is the object as it looked when the probe started, so a late probe cannot hide a miss): a write acknowledged before the query
+arrives is seen with 32 noisy queriers and several probes in flight, probes start at least one tick apart and fewer than a quarter as many as queries, an idle namespace probes at once, a new key never joins an
+old key's round, a dropped leader or timer never strands joiners (200 rounds), and fewer than 24 queries each send their own probe while 96 share. G17's tests pass unchanged.
+
+**Cost:** one c7gn.4xlarge for about 2.0 hours (about 2 US dollars) plus several million S3 HEAD requests (a few dollars at 0.4 cent per thousand); the instance, key pair, security group, and S3 prefix are deleted.
