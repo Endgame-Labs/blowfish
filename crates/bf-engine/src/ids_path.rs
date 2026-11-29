@@ -9,7 +9,7 @@ use bf_types::{
     ApiError, Consistency, DistanceMetric, IdRef, IncludeAttributes, QueryPerformance,
     QueryRequest, RankBy, VectorEncoding,
 };
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 /// The answer of [`Engine::query_ids`]: the rows and the measured performance. Write it with
 /// [`IdsAnswer::write_json`].
@@ -200,9 +200,12 @@ impl Engine {
                 Err(error) => Err(storage_error(error)),
             }
         };
+        let cpu = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let search = {
+            let cpu = cpu.clone();
             let state = &state;
             async move {
+                let started = warm_graph::thread_cpu();
                 let result = async {
                     let mut covered = (sets.len() > 1).then(|| vec![false; state.segments.len()]);
                     let mut found: Vec<(IdRef, f32)> = Vec::new();
@@ -268,33 +271,13 @@ impl Engine {
                     Some(found)
                 }
                 .await;
+                let seconds = (warm_graph::thread_cpu() - started).max(0.);
+                cpu.fetch_add((seconds * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
                 result
             }
         };
-        let (found, cpu) = if crate::g36_switch::bits() & 4 != 0 {
-            // The probe is a stat that never waits on a mapped store: run it first, and run the
-            // search only if the namespace has not moved. The search's CPU is read on one query
-            // in sixteen, as it feeds only the heat tracker's baseline for a graph not yet ready.
-            if !probe.await? {
-                return Ok(None);
-            }
-            thread_local! { static TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-            let timed = TICK.with(|t| {
-                t.set(t.get().wrapping_add(1));
-                t.get() % 16 == 0
-            });
-            let started = timed.then(warm_graph::thread_cpu);
-            let found = search.await;
-            (found, started.map_or(0., |s| (warm_graph::thread_cpu() - s).max(0.)))
-        } else {
-            let started = warm_graph::thread_cpu();
-            let (probed, found) = tokio::join!(probe, search);
-            if !probed? {
-                return Ok(None);
-            }
-            (found, (warm_graph::thread_cpu() - started).max(0.))
-        };
-        let Some(hits) = found else {
+        let (probed, found) = tokio::join!(probe, search);
+        let (true, Some(hits)) = (probed?, found) else {
             return Ok(None);
         };
         let hits: Vec<(IdRef, f64)> = hits
@@ -323,7 +306,7 @@ impl Engine {
             ns,
             &state,
             request,
-            cpu,
+            cpu.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
         );
         self.sample_recall(&state, request, || {
             Some(warm_graph::Scope::new(self.0.hot_graph.clone(), ns))

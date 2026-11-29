@@ -1,6 +1,5 @@
 //! Immutable segment indexes with a WAL overlay and an exhaustive reference evaluator.
 pub use query_worker::on_query_reactor;
-pub mod g36_switch;
 mod adopt;
 mod ann;
 mod ann_dir;
