@@ -22125,3 +22125,140 @@ snapshot); a new block that would overflow evicts other slots first. `fits` now 
 
 Cost: one c7gd.2xlarge on demand, about 1.3 hours, about $0.5. Terminated; the key pair, security group, and `tmp/w13b-20261129/` prefix are deleted.
 
+
+## Round MB1: document upgrades publish 16 segments per manifest
+
+**Finding.** Of the per-segment maintenance passes, only the document rewrite in `reindex` published one segment per
+fenced batch. Each batch writes two full manifest slots (the epoch claim and the swap), so a pass over N segments wrote 2N
+manifests. The text upgrade (32 segments per index pass) and the ANN conversion (32 indexes per batch) were already
+batched, at most one slot pair per 32 segments, well under the one-per-four stop line.
+
+**Change.** `reindex` still converts documents one segment at a time (memory stays bounded), and now publishes the
+replacements in one fenced batch per 16 segments (`ReindexOptions::document_batch`) or per 30 seconds
+(`batch_wait`), whichever comes first. A crash or lost fence before a batch publishes leaves converted objects
+unreferenced for GC, and the next pass redoes them. A segment compacted away meanwhile is dropped from its batch and its
+new upload deleted, as before. Readers see the old or the new objects of a segment, never a mix.
+
+**Measured** (local file store, release build, 256 segments of 20 rows, documents and IDs made legacy; a concurrent BM25
+query loop ran during the pass; "before" is a batch of 1, which is the v0.1.93 code path):
+
+| Documents pass | Publications | Manifest slots | Manifest bytes | Wall time | Query p50 during |
+|---|---|---|---|---|---|
+| v0.1.93 (batch of 1) | 256 | 512 | 25.5 MB | 29.1 s | 37.7 ms |
+| MB1 (batch of 16) | 16 | 32 | 1.58 MB | 3.2 s | 19.5 ms |
+
+That is 16 times fewer manifest bytes, and a quicker pass. Timings are noisy (a 16.2 s and 1.9 s pair ran with no query
+loop). Every segment's non-document references are unchanged and the final manifests match in size. The local manifest
+is 1.9 KB per segment; the 100M namespace's is 46.5 MB, so a full document pass there goes from about 3,574 slots
+(about 166 GB) to about 224 slots (about 10 GB).
+
+Tests: `reindex::mb1_tests` (batch counts, unchanged references, kill before publish, replaced segment in a batch, timed
+partial batch). Measurements: `mb1_measure` (`MB1_RUN`, `MB1_SEGMENTS`, `MB1_BATCH`), ignored by default.
+
+## Round RV1: dead vectors after a delete: today's recluster reclaims them in a minute; a live-only slab repack would only matter below the 20 percent trigger (stopped at the measurement)
+
+The question: on an NQ store with 40 percent of its rows deleted, how many bytes do the dead vectors hold, what does v0.1.93 do with them, and what
+would a live-only repack of the slabs (keeping centers, codes, and the live vectors) save? The coordinator stopped the round after the measurement
+(below), so no production code is part of this round. I had already built and measured a prototype when I read that note; its numbers are in
+"Addendum: the prototype" for the record.
+
+### Setup
+
+One on-demand m7i.2xlarge (8 vCPUs, 32 GiB, 200 GiB gp3) in us-west-2, Ubuntu 24.04. Control: v0.1.93 (`44804f2`), release build. The store is a private
+`file://` copy of the retained v0.1.19 NQ fixture (all 2,681,468 rows, 1,024-d f16 cosine, 32 slabs; **vectors only, no title or text**, so it is
+smaller than D4b's full-text 8.30 GB store). v0.1.93 first settled it (upgrade, row-map backfill, segment ANN retirement, GC at 1 s retention). The
+delete is every row with `id % 5` in {0, 1}: 1,072,588 rows (40.0 percent), in one write request. The server uses CPUs 0 to 5, the harness CPUs 6 and 7.
+Harness: `bench/rv1/` (`arms.sh`, `delete.py`, `inventory.py`, `live_truth.py`, `snap.py`, `query.sh`, `summarize.py`) and
+`crates/bf-engine/examples/rv1_maint.rs`. Nothing was written to the retained fixtures or to S3.
+
+### (a) Settled bucket bytes by object group (decimal GB)
+
+| Object group | Settled, before the delete | After the delete, v0.1.93 recluster, after GC |
+| --- | ---: | ---: |
+| Slab ANN and row maps | 5.998 | 3.599 |
+| Filters, ids, live masks | 0.174 | 0.174 |
+| Documents | 0.021 | 0.021 |
+| ANN directories | 0.006 | 0.003 |
+| Other, metadata, WAL | 0.009 | 0.007 |
+| **Total** | **6.208** | **3.804** |
+
+The slab vectors are 2,681,468 x 2,048 B = 5.49 GB; the dead ones are 1,072,588 x 2,048 B = **2.197 GB**.
+
+### (b) What v0.1.93 does with the dead vectors
+
+A 40 percent delete leaves the tier 40 percent masked, over the 20 percent trigger (`MASKED_SHARE`), so the auto-recluster starts a `masked` base
+build about 2 s after the delete lands, installs it 62.2 s later (spill copy 3 s, assignment and refinement about 40 s, slab build and upload about
+18 s), and GC (1 s retention) reclaims the old slabs about a minute after that. It reclaims **100 percent** of the dead vector bytes (slab bytes fall
+by 2.40 GB; the extra 0.2 GB is the dead rows' codes and the smaller row maps). Deleting in 5,000-id batches instead starts the build mid-delete: a 92 s
+build over 2.06M rows, then a second 59 s build; both settle at 3.804 GB.
+
+The same full recluster, run alone on private copies of the 40-percent-deleted store (`rv1_maint recluster`, CPUs 0 to 5):
+
+| Run | Seconds | Bytes written | Process reads (page cache included) | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Warm page cache, three runs | 57.9, 59.5, 61.2 | 6.898 GB (about 3.6 GB of slabs and 3.3 GB of local spill) | 20.3 GB | 0.64 GB |
+| Dropped page caches | 118.3 | 6.898 GB | 20.3 GB | 0.63 GB |
+
+**Below 20 percent masked nothing reclaims**: the tier keeps the dead rows' codes and vectors until a rebuild.
+
+### (c) What a live-only repack saves
+
+Dead vectors are 2.197 GB at 40 percent, and the dead rows' codes and row maps add about 0.2 GB, so a repack that keeps the geometry saves about
+2.4 GB of 6.208 GB (3.80 to 3.84 GB left). On D4b's full-text 8.30 GB store that is about 5.9 GB, under the 6.4 GB line. But the 20 percent trigger means a
+repack only acts where the recluster does not: below 20 percent masked, the most it can reclaim on NQ is 20 percent of 5.49 GB = **1.1 GB** of vectors (about
+1.2 GB with codes), a store at most 1.25 times larger than it needs to be, under the 1.5 GB line. **Decision (coordinator): stop here.**
+
+### Addendum: the prototype (not merged)
+
+Before reading the stop note, I built the repack. It was not merged here; Round RV2 continues from it, and it is **not** part of
+this round's merge. What it is, and what it measured on the same host and the same 40-percent-deleted copy:
+
+- **Design.** `bf_vector::Fragment::repack_ann` rewrites a slab's ANN object to the rows a renumbering keeps: the same leaf centers, one-bit codes, section
+  centroid, and live exact vectors, with dead rows (and their codes) dropped and rows renumbered in ascending order per leaf. The engine job
+  (`slab_repack.rs`) rewrites every slab that has a dead row or a renumbered row, builds the directory over the new slabs, and swaps the tier in place in
+  the indexer's fenced publication (retiring the old slabs, directory, and row maps for GC after retention; branch pins hold them as they do today). It
+  triggers from a twentieth to a fifth of a tier masked.
+- **No format change, no fence.** A repacked slab is an ordinary current-format ANN object (same magic, version, and layout), so an older binary reads it
+  unchanged: v0.1.93 on the repacked store returns byte-identical ordered ids and distances (SHA-256 `6cff8c18...`) to the prototype. I did not need the
+  ordinal-translation bitmap or a manifest or bucket fence, which is what the "new slab format and version fence" cost assumed.
+- **Rebasing was needed.** The fixture's tier covers 40 segments, 31 of them merged away by compaction (lineage), so it is masked for good: rows deleted before
+  a merge are in no lineage map, so the "mask is full" shortcut never fires. A repack that kept the old numbering stayed masked and was 15 percent slower warm
+  (3.9 to 4.0 ms p50, against 3.4). The repack therefore renumbers every live row onto the current segments (the lineage remap applied once), so the new tier covers
+  them directly, drops the lineage, and needs no mask until the next delete.
+
+| Same host, same deletions | Repack (prototype) | Full recluster (v0.1.93) |
+| --- | ---: | ---: |
+| Seconds, warm page cache | 7.0 (four runs, 7.01 to 7.02) | 57.9 to 61.2 |
+| Seconds, dropped page caches | 18.4 (18.37, 18.40) | 118.3 |
+| Bytes written | 3.640 GB (3.624 GB of slabs) | 6.898 GB |
+| Bytes read | 5.982 GB (the old slabs) | 20.3 GB |
+| Peak RSS | 1.29 to 1.31 GB | 0.64 GB |
+| Settled store after GC | 3.841 GB | 3.804 GB |
+
+That is 8.3 to 8.7 times faster warm and 6.4 times cold, and 1.9 times fewer bytes written. The settled total is 6.208 to 3.841 GB (the repacked tier keeps its leaves; the recluster retrains
+them and makes 8,028).
+
+Query latency, one client over HTTP, ID-only top 10, 3 GiB raw cache, no disk cache, indexing off. Warm is 1,000 queries after a 1,000-query warm-up; cold is the
+first 1,000 queries after a restart with dropped page caches. Recall@10 is against the exact top 10 over the live rows, all 3,452 queries. Arms alternated
+(ABAB) on the same host. Control runs use the v0.1.93 binary on the masked tier (the 40-percent-deleted store before any reclaim).
+
+| Arm | Warm p50 / p90, ms | Cold p50 / p90, ms | Recall@10 |
+| --- | --- | --- | ---: |
+| Masked tier, v0.1.93 | 3.4 / 4.0, 3.4 / 4.0, 3.6 / 4.2, 3.5 / 4.1 | 58.0 / 155.5 (median of five); two earlier runs 57.2 / 150.6 and 57.0 / 152.1 | 0.957126 |
+| Repacked and rebased, prototype | 3.6 / 3.9, 3.6 / 4.0 | 56.1 / 157.7 (median of five; p50 55.7 to 56.7, p90 154.9 to 160.5) | 0.965324 |
+| Repacked and rebased, v0.1.93 binary | 3.3 / 3.7 | n/a | 0.965324 |
+| Repacked, not rebased (first version) | 3.9 / 4.4, 4.0 / 4.5 | 54.9 / 152.1, 54.4 / 153.6 | 0.965324 |
+| Reclustered, v0.1.93 | 2.9 / 3.2, 3.1 / 3.5 | 55.8 / 142.8, 56.7 / 142.8 | 0.960660 |
+
+Warm p50 and p90 are not worse than the masked tier's, and cold p50 is 3 percent better; cold p90 is 1 to 2 percent higher, inside the spread of the
+control's own runs (4 to 5 percent). **Recall is not identical: it is higher** (0.9653 against 0.9571). The probe budget is sized from the stored rows over the leaf count
+(`tier_probe_budget`), so the repacked tier, with 40 percent fewer rows in the same leaves, probes sqrt(2.68 / 1.61) = 1.29 times as many leaves, as a fresh layout of
+those rows would. At 10 percent dead the change is about 5 percent. The unit tests, where the plan does not change, return identical ordered rows and distances.
+
+End to end at 10 percent: on a copy of the settled store, the prototype server (indexing on) saw 268,147 rows deleted (`id % 10 == 0`, one request), started a `repack` build
+about a second later, and installed it 16.7 s later (read 5.98 GB, wrote 5.39 GB); the store settled from 6.208 to 5.614 GB, a saving of **0.59 GB**, against the 1.1 GB ceiling just
+below the trigger. Tests (prototype branch): identical ordered results and distances against the masked tier at the bf-vector and engine levels, renumbering, a branch pinned before the swap (its
+slabs survive GC), an upload that never publishes (GC reclaims exactly the orphans), a tier reached through lineage, and the trigger's decision at 5 percent and 20 percent.
+
+Cost: about 1.9 instance-hours of m7i.2xlarge on demand (about 0.40 US dollars an hour) plus EBS, under 1 US dollar. The instance, its key pair, and its security group are
+deleted, and no S3 prefix was written.
