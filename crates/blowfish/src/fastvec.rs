@@ -153,16 +153,11 @@ fn fast_query(body: &[u8]) -> Option<QueryRequest> {
 /// spelling (`"ANN"` or `"kNN"`) does not occur at all, else `None`.
 fn unique(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let other: &[u8] = if needle[1] == b'A' { b"\"kNN\"" } else { b"\"ANN\"" };
-    let find = |n: &[u8], from: usize| {
-        hay.get(from..)?
-            .windows(n.len())
-            .position(|w| w == n)
-            .map(|p| p + from)
-    };
-    let first = find(needle, 0)?;
+    let first = memchr::memmem::find(hay, needle)?;
     // Any second sign of a vector tuple, of either spelling, sends the body the ordinary way.
     let name = &needle[..5];
-    (find(name, first + 1).is_none() && find(other, 0).is_none()).then_some(first)
+    let again = memchr::memmem::find(&hay[first + 1..], name);
+    (again.is_none() && memchr::memmem::find(hay, other).is_none()).then_some(first)
 }
 
 #[cfg(test)]
