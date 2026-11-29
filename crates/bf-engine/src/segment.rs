@@ -1135,9 +1135,11 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
         // Leaf clusters: sqrt(rows).
         // The job emits the final `.bfa` object itself, so the repack does not run on the
         // async executor after the join.
+        let sid = id.clone();
         let job = tokio::task::spawn_blocking(move || {
             let blob = ann_builder(dimensions, metric, dtype, packed.rows.len())?
                 .build_packed(packed.rows, packed.data)?;
+            crate::ann::task_stage(t0, "seg ann clustered", &sid);
             bf_vector::Fragment::build_ann(&blob)
         });
         ann_jobs.push((name.clone(), column, job));
