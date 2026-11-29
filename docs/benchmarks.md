@@ -22004,6 +22004,45 @@ and is covered by the existing cold-path suites, but was not measured here: the 
 random Gaussians, so the ANN scan is not cluster-skewed; MS MARCO has no vectors.
 The instance, key pair, security group, and `tmp/ws3-20261129/` prefix are deleted.
 
+### Addendum (Round WS3b): review fixes, and what cancelling at tail-done cost
+
+An independent review found no cache poisoning and four behaviour problems; all four are fixed (`snapshot.rs`, `read_cache.rs`, `ann.rs`, `warm_ann.rs`):
+
+1. **Warm-tier admission.** The speculation counted as a tier's first sighting, so every cold ANN query built a compiled tier on its critical path. `ReadContext::speculative` makes the run skip `WarmTier::for_tier` (it may still use a tier that exists). The WS3 ANN gain did not come from this: v0.1.95 against WS3 as shipped was 1.35 to 1.36 times, and against this round 1.28 to 1.38 times.
+2. **Shared counters.** The speculation now has fresh `cpu_nanos`, `stats`, `backend`, `ann_rows`, `document_scan_rows`, and `local_ann_bytes` Arcs and no hot-graph scope, so the real request's CPU, cache ratios, diagnostics, and hot-graph feedback no longer include the discarded run. The response's GET count is now the real run's alone (343 to 124 on ANN, which is why that column is not comparable with the WS3 table).
+3. **The snapshot no longer waits for the speculation.** Measured both ways on the same instance (c7gn.2xlarge, 20 alternating pairs, 32-entry tail, base v0.1.95):
+
+| Case | Wait for the run (WS3) | Cancel at tail-done | Keep it running, do not wait (shipped) |
+| --- | ---: | ---: | ---: |
+| ANN top 10 | 1.36x | 1.35 to 1.38x | 1.28 to 1.36x |
+| ANN with filter | 1.32x | 0.96 to 1.06x | 1.31 to 1.33x |
+| BM25 1 term | 1.13x | 1.09 to 1.11x | 1.08 to 1.11x |
+| BM25 3 terms | 1.11 to 1.16x | 1.10 to 1.17x | 1.08 to 1.09x |
+
+   Dropping the future cancels its in-flight GETs (`run_io` aborts at the next await), and the filtered query's rerank was still in flight when the tail came back, so cancelling it lost the gain and cost up to 4 percent. The shipped form spawns the run as a task owned by the request's `ReadContext` (`spec_guard`, aborted when the request ends) and does not await it, so the real query starts the moment the tail is read and shares what the speculation has read or has in flight (the caches are single-flighted). A tail error no longer waits for it either.
+4. **Shadow-mask memo.** A speculative state (it carries the sentinel ID) resolves its tier mask but writes neither `SHADOW_LATEST` nor `SHADOW_MASKS`, so it cannot replace the next real snapshot's incremental base or block the real state's own entry.
+
+**Gate on a cold open with warm blocks: none needed.** `WS3_STALE=1` gives the harness a 2 ms retention, so every open is a cold snapshot while the block caches stay warm. The speculation costs nothing there (warm p50, base to final: ANN 30.2 to 30.4 ms, filtered ANN 31.1 to 31.7 ms; BM25 26.6 to 27.0 ms with the cancel variant), and the cold-open results hold (1.30 to 1.32 times).
+
+**A concurrency problem, and the cap that avoids it.** With 16 cold clients at once (`load`: 16 fresh engines in one process, one query each, six rounds), the cancel variant ran 4 to 7 percent slower on ANN p50 and the filtered ANN query had stalls: one round with p90 6.5 s, and one run that never finished (0 percent CPU, 16 idle connections; killed). Letting four speculations run (half the cores) still gave p90 of 2.3 and 6.3 s on filtered ANN in two rounds. I did not find the cause. Both variants stall only while speculations overlap, so the shipped form allows one speculation at a time per process (a cold open that finds another running goes without). With that cap, 16 cold clients: filtered ANN qps 8.00 to 8.98, 8.02 to 8.66, and 5.66 to 8.61 (base to final; p90 1,831 to 1,560, 1,818 to 1,613, and 1,748 to 1,701 ms), ANN qps 20.81 to 20.99, 18.49 to 20.26, and 20.49 to 20.29 (p90 762 to 748, 778 to 745, and 775 to 769 ms). No stall or hang in 12 runs. The unexplained stall under overlapping speculations is open: if a later round raises the cap, hunt it first (a dropped future mid-flight in the shared range cache is the first suspect).
+
+### Final results (v0.1.95 against this round, 20 alternating pairs, identical digests cold and warm)
+
+| Case | Base p50 / p90 | Final p50 / p90 | Speedup |
+| --- | ---: | ---: | ---: |
+| 32-entry tail, ANN top 10 | 326.0 / 353.5 | 254.6 / 316.2 | 1.28x |
+| 32-entry tail, ANN with filter | 433.8 / 465.9 | 331.7 / 364.3 | 1.31x |
+| 32-entry tail, BM25 1 term | 278.4 / 309.6 | 251.5 / 269.6 | 1.11x |
+| 32-entry tail, BM25 3 terms | 275.7 / 301.8 | 254.4 / 268.2 | 1.08x |
+| No tail, ANN top 10 | 217.7 / 227.3 | 183.5 / 199.7 | 1.19x |
+| Snapshot cold, blocks warm: ANN (12 pairs) | cold 329.8, warm 30.2 | cold 249.8, warm 30.4 | 1.32x |
+| Snapshot cold, blocks warm: filtered ANN (12 pairs) | cold 428.0, warm 31.1 | cold 328.8, warm 31.7 | 1.30x |
+
+Warm repeats are within 2 percent in every case. Across the runs the no-tail BM25 cases were 0.96 to 1.08 times (noise: 72 to 80 ms queries, 20 pairs). The no-tail ANN result (1.19 times here, 1.01 to 1.08 times in the other runs) is not explained: the speculation is no longer cancelled when the tail comes back empty, so it may be a head start on the rerank. Pass: ANN with a tail 1.28 and 1.31 times (at least 1.2), nothing slower, 16-client throughput not lower, identical answers.
+
+Tests added: `ReadContext::speculative` shares the caches but not the counters, `WarmTier::for_query` leaves no admission marker for a speculative run (in the compiled-tier fixture), and a tail that deletes the 60 nearest rows (beyond the `max(2k, 20)` slack) gives the warm answer with none of the deleted rows (`tests/search_speculation.rs`). Harness additions: `ws3_query load` (16 fresh engines per round), `WS3_STALE`, and `bench/ws3/ws3b_run.sh`.
+Cost: one on-demand c7gn.2xlarge for about 2.1 hours (roughly $1). The instance, key pair, security group, and `tmp/ws3b-20261129/` prefix are deleted.
+
 ## Round W13: the serial steps in a bulk segment build (1.26 times the rows per second at 16 clients, 1.15 times at 4, with a lower p90 and less memory at both)
 
 W12b left the indexer as the limit of a saturated bulk load: segment builds took 66 to 76 s of the NQ load, and doubling the Rayon pool from 4 to 8
