@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- x86 servers with AVX-512 BF16 (AMD Genoa and Intel Sapphire Rapids and newer) now use the same certified BF16 matrix kernels as Arm for segment k-means and recluster assignment. Bulk ingest is 1.08 to 1.12 times faster on those CPUs and a 100K-row segment build 1.30 to 1.37 times faster, with byte-identical segments.
+
 ## [0.1.95] - 2026-11-29
 
 ### Changed

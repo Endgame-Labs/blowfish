@@ -22245,3 +22245,61 @@ slabs survive GC), an upload that never publishes (GC reclaims exactly the orpha
 
 Cost: about 1.9 instance-hours of m7i.2xlarge on demand (about 0.40 US dollars an hour) plus EBS, under 1 US dollar. The instance, its key pair, and its security group are
 deleted, and no S3 prefix was written.
+
+## Round XB1: certified BF16 matrix kernels on x86 (safe, identical, 1.02 to 1.04 times recluster and 1.08 to 1.12 times bulk ingest; the 1.3 bar is not met)
+
+`bf16_matrix_accelerated()` was true only for NEON BFDOT, so on x86 the segment k-means (`NearestCenters`) and the recluster leaf
+assignment used the unbatched f32 kernels. Round XB1 admits NumKong's Genoa family (AVX-512 BF16, `cap::GENOA`) to that one check, with no new setting.
+Measured 2026-11-29 on one on-demand m7i.2xlarge (Intel Xeon Platinum 8488C, Sapphire Rapids) and one m7a.2xlarge (AMD EPYC 9R14, Genoa),
+Amazon Linux 2023, Rust 1.100.1, Clang 19 for NumKong. The base is v0.1.95 (`1f50419`), the candidate that plus the one-line change.
+
+### Safety
+
+The new test `batched::tests::guarded_matrix_sweep_writes_only_the_output_and_meets_the_certificate` calls the dispatched multiply directly with
+the output inside 1,024-float canaries on both sides. It runs every output width from 1 to 130, 27 row counts from 1 to 300 (every tile boundary
+included), and dimensions 96, 384, 768, 1024, and 1536: 17,550 calls per host.
+
+| Host | Packing size, packing, multiply | Canaries | Unwritten cells | Inputs and packed centers changed | Largest dot error against f64 | Largest error/bound |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| m7i (Sapphire Rapids) | one family, `cap::GENOA` (0x100) | intact | 0 | no | 0.002098904140 | 0.276280 |
+| m7a (Genoa) | one family, `cap::GENOA` (0x100) | intact | 0 | no | 0.002098904140 | 0.276280 |
+| blowfish VM (EPYC 9354P, Zen 4) | one family, `cap::GENOA` (0x100) | intact | 0 | no | 0.002098904140 | 0.276280 |
+
+Sapphire Rapids has AMX but the allowlist keeps it out, and the dispatched family is the Genoa one. All of `bf-vector` passes on the three hosts (47 tests), including the
+nearest-center identity tests and the byte-identical index build. A nightly AddressSanitizer build of `bf-vector` (Rust and NumKong compiled with `-fsanitize=address`; I did not
+verify that NumKong's build script honored `CFLAGS`, so the canaries are the primary evidence) passed the same 47 tests on the m7i.
+
+### Recluster: full NQ, 2,681,468 rows, 32 slabs, 13,392 leaves, four workers
+
+`rr7_install` on a fresh untiered checkpoint, alternating base, candidate, candidate, base. **Every run's 32 slab hashes are identical**, so the cluster assignments are.
+
+| Host | Base s | Candidate s | Speedup |
+| --- | --- | --- | ---: |
+| m7a | 129.97, 131.84 | 126.12, 126.26 | **1.037** |
+| m7i | 133.36, 132.26 | 132.15, 128.81 | **1.018** |
+
+On the m7a the leaf assignment fell from 35.1 s to 30.9 s, but leaf k-means (14.5 s) did not move: it does not take the matrix path at these sizes. Peak RSS equal (0.91 GB).
+
+### Bulk ingest and segment builds
+
+W11's 16-client load of the full NQ corpus (`w11_run.sh`, Rayon pool 8, no queries during the load), alternating base, candidate, candidate, base.
+
+| Host | Base rows/s | Candidate rows/s | Speedup | Write p90 base / candidate, ms | Segment-build wall, base / candidate, s |
+| --- | --- | --- | ---: | --- | --- |
+| m7a | 37,763, 36,963 | 40,508, 40,274 | **1.081** | 2,621 and 2,706 / 2,392 and 2,426 | 56.2 / 49.1 |
+| m7i | 28,620, 28,937 | 32,332, 31,957 | **1.117** | 3,675 and 3,623 / 3,176 and 3,220 | 75.7 / 66.7 |
+
+Peak RSS is equal (4.4 to 4.8 GB). Final counts equal the loaded rows plus the acknowledged probes. After each load, `w13_queries.py after` shows the same Count-consistent id-range and id-In filter results and
+the same ANN top 1; the ANN top-10 overlap is 0.988 (m7a) and 0.980 (m7i), because the indexed/unindexed split differs between runs (W13 saw 0.993 to 0.995 between two v0.1.92 runs).
+`w11_run.sh` gained `AFTER=1` to keep that dump when `QUERIES=0`.
+
+The single-segment build, `real_corpus_segment_blobs_are_identical_and_faster` (100,000 NQ rows, 317 clusters), with the matrix path off and then on in one process: **blobs byte-identical**, m7a 1.009 and 1.005 s against 0.756 and 0.776 s (1.30 to 1.33 times),
+m7i 1.657 and 1.565 s against 1.212 and 1.198 s (1.31 to 1.37 times). Only part of an ingest pass is that clustering, which is why the load gains 1.08 to 1.12 times.
+
+### Result
+
+Safe, identical, and a small consistent gain: **the 1.3 times bar is not met** on recluster or on bulk ingest on either host, so by the brief this is below pass. The change ships in this branch because it is one line behind a reviewed allowlist, never slower,
+and the write p90 improves with it. Query throughput was not remeasured: `bf16_matrix_accelerated()` is called only from segment k-means and recluster assignment, never by a query, and the installed slabs are byte-identical, so the
+query path reads identical data through identical code. Leaf k-means (14.5 s of 126 s) and the rest of installation are where more recluster time would have to come from.
+
+Cost: two on-demand 2xlarge hosts for about 1.1 hours each (about $1 plus EBS). Terminated; the key pair, security group, and `tmp/xb1-*` S3 prefixes are deleted.
