@@ -4,14 +4,14 @@
 //! range) and every position block (outside the bundle) keep a CRC.
 use super::*;
 
-fn put_varint(out: &mut Vec<u8>, mut n: u32) {
+pub(super) fn put_varint(out: &mut Vec<u8>, mut n: u32) {
     while n >= 128 {
         out.push(n as u8 | 128);
         n >>= 7;
     }
     out.push(n as u8);
 }
-fn varint(c: &mut Cursor<'_>) -> io::Result<u32> {
+pub(super) fn varint(c: &mut Cursor<'_>) -> io::Result<u32> {
     let mut value = 0;
     for shift in (0..35).step_by(7) {
         let byte = c.take(1)?[0];
@@ -29,14 +29,14 @@ fn varint(c: &mut Cursor<'_>) -> io::Result<u32> {
     Err(invalid("unterminated posting varint"))
 }
 
-fn put_varint64(out: &mut Vec<u8>, mut n: u64) {
+pub(super) fn put_varint64(out: &mut Vec<u8>, mut n: u64) {
     while n >= 128 {
         out.push(n as u8 | 128);
         n >>= 7;
     }
     out.push(n as u8);
 }
-fn varint64(c: &mut Cursor<'_>) -> io::Result<u64> {
+pub(super) fn varint64(c: &mut Cursor<'_>) -> io::Result<u64> {
     let mut value = 0u64;
     for shift in (0..70).step_by(7) {
         let byte = c.take(1)?[0];
@@ -606,7 +606,12 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            let new = builder(6000, positions).finish().unwrap();
+            let new = bundle::format_eight(
+                builder(6000, positions)
+                    .finish_colocated_impl(true)
+                    .unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 text_header(&old).unwrap().unwrap().footer[8..12],
                 7u32.to_le_bytes()
@@ -639,6 +644,35 @@ mod tests {
         assert_eq!(upgrade_segment(old.clone()).unwrap().unwrap(), old);
         assert!(text_header(&old).unwrap().unwrap().is_current());
         compare_segments(old, builder(6000, true).finish().unwrap(), &QUERIES, true);
+    }
+
+    #[test]
+    fn format_nine_is_format_eight_plus_a_subword_index_and_nothing_else_moves() {
+        for positions in [true, false] {
+            let eight = bundle::format_eight(
+                builder(6000, positions)
+                    .finish_colocated_impl(true)
+                    .unwrap(),
+            )
+            .unwrap();
+            let nine = builder(6000, positions).finish().unwrap();
+            let (h8, h9) = (
+                text_header(&eight).unwrap().unwrap(),
+                text_header(&nine).unwrap().unwrap(),
+            );
+            assert_eq!(h9.footer[8..12], 9u32.to_le_bytes());
+            assert!(h9.is_current());
+            assert_eq!(h9.dictionary_chunks(), h8.chunks.len());
+            assert_eq!(h9.chunks[..h8.chunks.len()], h8.chunks[..]);
+            // Everything up to the lengths is the same bytes, so every handle and offset stands.
+            let lengths = u64::from_le_bytes(h8.footer[32..40].try_into().unwrap()) as usize;
+            assert_eq!(eight[..lengths], nine[..lengths]);
+            // The upgrade passes format 9 through, and the conversion is one function.
+            assert_eq!(upgrade_segment(nine.clone()).unwrap().unwrap(), nine);
+            assert_eq!(subword::add(eight.clone()).unwrap(), nine);
+            assert_eq!(subword::add(nine.clone()).unwrap(), nine);
+            compare_segments(eight, nine, &QUERIES, positions);
+        }
     }
 
     #[test]

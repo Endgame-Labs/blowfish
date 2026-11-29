@@ -1432,3 +1432,297 @@ fn cold_wide_first_batch_matches_reference_for_every_shape() {
         }
     }
 }
+
+/// The documents behind `tests/fixtures/v8_segment.bft` (written by v0.1.92, format 8); they must stay
+/// identical to `documents` in `examples/tf2_fixture.rs`.
+fn v8_documents() -> Vec<String> {
+    (0..4000)
+        .map(|row| {
+            format!(
+                "common w{} rare{} state-of-the-art{} v{}.{} foo_bar{} {} {}",
+                row % 7,
+                row % 977,
+                row % 13,
+                row % 5,
+                row % 11,
+                row % 3,
+                if row % 3 == 0 { "jumps-over" } else { "sleeps" },
+                if row % 1000 == 0 {
+                    "singleton-row"
+                } else {
+                    "again"
+                },
+            )
+        })
+        .collect()
+}
+
+/// Every text a boolean filter might be given over `docs`: each term, its subwords, and its prefixes.
+fn boolean_texts(docs: &[Vec<Token>]) -> Vec<String> {
+    let mut texts = std::collections::BTreeSet::new();
+    for token in docs.iter().flatten() {
+        let word = token.text.as_str();
+        texts.insert(word.to_string());
+        for part in word.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            texts.insert(part.to_string());
+        }
+        for end in word.char_indices().map(|(i, _)| i).skip(1) {
+            texts.insert(word[..end].to_string());
+        }
+    }
+    texts.extend(["zzz", "-", "a-b", "3.", "e-", "", "0", "~"].map(String::from));
+    // A large vocabulary is sampled evenly, so the matcher (which tokenizes nothing, but visits every
+    // document) stays affordable in a debug build.
+    let stride = texts.len().div_ceil(300);
+    texts.into_iter().step_by(stride).collect()
+}
+
+/// Check `contains_all_tokens` and `contains_any_token` against the per-document matcher for every
+/// text (as a token and as a last-token prefix) and for pairs of texts. Returns how many queries ran.
+fn check_boolean(reader: &SegmentReader, docs: &[Vec<Token>], tokenizer: Tokenizer) -> usize {
+    let texts = boolean_texts(docs);
+    let mut queries: Vec<Vec<&str>> = texts.iter().map(|t| vec![t.as_str()]).collect();
+    for pair in texts.chunks(2) {
+        queries.push(pair.iter().map(String::as_str).collect());
+    }
+    let mut checked = 0;
+    for prefix in [false, true] {
+        for words in &queries {
+            let tokens: Vec<_> = words
+                .iter()
+                .enumerate()
+                .map(|(position, w)| Token {
+                    text: (*w).to_string(),
+                    position: position as u32,
+                    element: 0,
+                })
+                .collect();
+            let q = Query::new(tokens, prefix);
+            let all: RoaringBitmap = (0..docs.len() as u32)
+                .filter(|&i| matches_all_tokens(&docs[i as usize], &q, tokenizer))
+                .collect();
+            let any: RoaringBitmap = (0..docs.len() as u32)
+                .filter(|&i| matches_any_token(&docs[i as usize], &q, tokenizer))
+                .collect();
+            assert_eq!(
+                block_on(reader.contains_all_tokens(&q)).unwrap(),
+                all,
+                "all {words:?} prefix={prefix}"
+            );
+            assert_eq!(
+                block_on(reader.contains_any_token(&q)).unwrap(),
+                any,
+                "any {words:?} prefix={prefix}"
+            );
+            checked += 1;
+        }
+    }
+    checked
+}
+
+#[test]
+fn a_format_eight_segment_written_by_v0_1_92_still_reads_and_answers_like_format_nine() {
+    let old = include_bytes!("../tests/fixtures/v8_segment.bft").to_vec();
+    let header = bf_text::text_header(&old).unwrap().unwrap();
+    assert_eq!(header.footer[8..12], 8u32.to_le_bytes());
+    // Format 8 stays current and the upgrade passes it through (a pending layout the upgrade returns
+    // unchanged is rewritten forever, as v0.1.87 to v0.1.91 did to format 7).
+    assert!(header.is_current());
+    assert_eq!(header.dictionary_chunks(), header.chunks.len());
+    assert_eq!(bf_text::upgrade_segment(old.clone()).unwrap().unwrap(), old);
+    let params = FtsParams::default();
+    let docs: Vec<Vec<Token>> = v8_documents()
+        .iter()
+        .enumerate()
+        .map(|(row, text)| {
+            if row % 500 == 499 {
+                vec![]
+            } else {
+                tokenize(text, &params)
+            }
+        })
+        .collect();
+    // The fixture is read by the dictionary scan, a fresh build by the stored index; both match the matcher.
+    let checked = check_boolean(&open(old.clone()), &docs, params.tokenizer);
+    assert!(checked > 400, "{checked}");
+    // The same rows, with the same missing ones, written by this build.
+    let mut builder = SegmentBuilder::new(true);
+    for (row, doc) in docs.iter().enumerate() {
+        if row % 500 == 499 {
+            builder.add_missing_document().unwrap();
+        } else {
+            builder.add_document(doc).unwrap();
+        }
+    }
+    let new = builder.finish().unwrap();
+    let new_header = bf_text::text_header(&new).unwrap().unwrap();
+    assert_eq!(new_header.footer[8..12], 9u32.to_le_bytes());
+    assert!(new_header.chunks.len() > new_header.dictionary_chunks());
+    assert_eq!(
+        check_boolean(&open(new.clone()), &docs, params.tokenizer),
+        checked
+    );
+    // BM25 answers and the dictionary are the same in both formats.
+    let (a, b) = (open(old), open(new));
+    assert_eq!(block_on(a.stats()).unwrap(), block_on(b.stats()).unwrap());
+    let stats = block_on(a.stats()).unwrap();
+    for text in ["common rare5", "state-of-the-art3", "v4.10", "jumps over"] {
+        let q = Query::new(tokenize(text, &params), false);
+        let x = block_on(a.search_prefetched(&q, &stats, &params, 20, None)).unwrap();
+        let y = block_on(b.search_prefetched(&q, &stats, &params, 20, None)).unwrap();
+        assert_eq!(x.len(), y.len());
+        for (p, q) in x.iter().zip(&y) {
+            assert_eq!((p.row, p.score.to_bits()), (q.row, q.score.to_bits()));
+        }
+    }
+}
+
+/// A lowercase word for `n` (base 26), so a dotted run of them stays one term under UAX #29.
+fn letters(mut n: usize) -> String {
+    let mut out = String::new();
+    loop {
+        out.push((b'a' + (n % 26) as u8) as char);
+        n /= 26;
+        if n == 0 {
+            return out;
+        }
+    }
+}
+
+fn compound_documents(count: usize) -> Vec<Vec<Token>> {
+    let params = FtsParams::default();
+    (0..count)
+        .map(|row| {
+            tokenize(
+                &format!(
+                    "plain common {}.{}.{} part{}.{} under_score{}",
+                    letters(row),
+                    letters(row % 977),
+                    letters(row * 7 % 1013),
+                    row % 31,
+                    row % 17,
+                    row % 5
+                ),
+                &params,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_cold_token_filter_reads_one_subword_chunk_and_one_dictionary_bundle() {
+    let params = FtsParams::default();
+    let docs = compound_documents(6000);
+    let bytes = build(&docs, true, params.tokenizer);
+    let header = bf_text::text_header(&bytes).unwrap().unwrap();
+    let split = header.dictionary_chunks();
+    let subwords = &header.chunks[split..];
+    assert!(subwords.len() > 3, "{} subword chunks", subwords.len());
+    assert!(header.chunks[..split].len() > 3);
+    let fences: Vec<&[u8]> = subwords.iter().map(|c| c.0.as_slice()).collect();
+    assert!(fences.windows(2).all(|w| w[0] < w[1]));
+    let cold = |text: &str, prefix: bool| {
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let reader = SegmentReader::open_with_header(
+            Arc::new(Recording {
+                bytes: bytes.clone().into(),
+                reads: reads.clone(),
+            }),
+            &header,
+        )
+        .unwrap();
+        let q = Query::new(tokenize(text, &params), prefix);
+        let rows = block_on(reader.contains_all_tokens(&q)).unwrap();
+        let reads = reads.lock().unwrap().clone();
+        let inside = |chunks: &[(Vec<u8>, u64, u32, u32)]| {
+            reads
+                .iter()
+                .filter(|r| {
+                    chunks
+                        .iter()
+                        .any(|c| r.start >= c.1 && r.end <= c.1 + u64::from(c.2))
+                })
+                .count()
+        };
+        (rows, inside(&header.chunks[..split]), inside(subwords))
+    };
+    // A word that is a subword of many dotted terms: one subword chunk and one dictionary bundle.
+    let (rows, dictionary, subword) = cold("bcd", false);
+    assert!(!rows.is_empty());
+    assert_eq!((dictionary, subword), (1, 1));
+    // An unseen token reads its chunk too, finds nothing, and still reads one of each.
+    let (rows, dictionary, subword) = cold("nosuchword", false);
+    assert!(rows.is_empty());
+    assert!(dictionary <= 1 && subword <= 1);
+    // A prefix reads only the chunks whose fences can start with it, never the whole index.
+    let (rows, _, subword) = cold("under_s", true);
+    assert!(!rows.is_empty());
+    assert!(subword <= 2, "{subword}");
+}
+
+#[test]
+fn stored_subwords_match_the_matcher_across_chunks_and_every_flipped_byte_errors_or_changes_nothing()
+ {
+    let params = FtsParams::default();
+    let docs = compound_documents(3000);
+    let bytes = build(&docs, false, params.tokenizer);
+    let header = bf_text::text_header(&bytes).unwrap().unwrap();
+    let subwords = &header.chunks[header.dictionary_chunks()..];
+    assert!(subwords.len() > 2);
+    let reader = open(bytes.clone());
+    let checked = check_boolean(&reader, &docs, params.tokenizer);
+    assert!(checked > 500, "{checked}");
+    // The same answers from a reader that has only the header, one chunk at a time.
+    let hinted =
+        SegmentReader::open_with_header(Arc::new(MemoryRangeRead::from(bytes.clone())), &header)
+            .unwrap();
+    assert_eq!(check_boolean(&hinted, &docs, params.tokenizer), checked);
+    let queries: Vec<Query> = ["bcd", "a", "ab", "part3", "k", "under_score2"]
+        .iter()
+        .flat_map(|t| [false, true].map(|prefix| Query::new(tokenize(t, &params), prefix)))
+        .collect();
+    let expected: Vec<_> = queries
+        .iter()
+        .map(|q| block_on(reader.contains_any_token(q)).unwrap())
+        .collect();
+    let (start, end) = (
+        subwords[0].1 as usize,
+        (subwords.last().unwrap().1 + u64::from(subwords.last().unwrap().2)) as usize,
+    );
+    let mut errors = 0;
+    for at in (start..end).step_by(11) {
+        let mut bad = bytes.clone();
+        bad[at] ^= 0x20;
+        let reader = open(bad);
+        for (q, want) in queries.iter().zip(&expected) {
+            match block_on(reader.contains_any_token(q)) {
+                Ok(got) => assert_eq!(&got, want, "byte {at} changed an answer without an error"),
+                Err(_) => errors += 1,
+            }
+        }
+    }
+    assert!(errors > 100, "{errors}");
+}
+
+#[test]
+fn a_segment_with_no_punctuated_terms_has_an_empty_subword_index() {
+    let params = FtsParams::default();
+    let docs: Vec<_> = (0..500)
+        .map(|i| tokenize(&format!("plain word{} other{}", i % 9, i % 4), &params))
+        .collect();
+    let bytes = build(&docs, false, params.tokenizer);
+    let header = bf_text::text_header(&bytes).unwrap().unwrap();
+    assert_eq!(header.footer[8..12], 9u32.to_le_bytes());
+    assert_eq!(header.chunks.len(), header.dictionary_chunks());
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let reader = SegmentReader::open_with_header(
+        Arc::new(Recording {
+            bytes: bytes.clone().into(),
+            reads: reads.clone(),
+        }),
+        &header,
+    )
+    .unwrap();
+    assert!(check_boolean(&reader, &docs, params.tokenizer) > 20);
+    let _ = bytes;
+}

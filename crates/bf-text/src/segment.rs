@@ -4,6 +4,8 @@ mod bundle;
 mod compact;
 #[path = "positions.rs"]
 mod positions;
+#[path = "subword.rs"]
+mod subword;
 use crate::scoring::{Saturation, TermWeight};
 use crate::{CorpusStats, FtsParams, Query, Token, Tokenizer};
 use async_trait::async_trait;
@@ -25,6 +27,8 @@ const VERSION_COMPRESSED: u32 = 6;
 const VERSION_COMPACT: u32 = 7;
 /// Format 8: slim records inside checksummed bundles (see `compact.rs`), no FST padding.
 const VERSION_SLIM: u32 = 8;
+/// Format 9: format 8 plus a persisted subword index beside the dictionary (see `subword.rs`).
+const VERSION_SUBWORD: u32 = 9;
 
 const BLOCK: usize = 128;
 /// Rows per scoring window (the unit of [`SegmentReader::window_bounds`]).
@@ -671,6 +675,12 @@ impl SegmentBuilder {
         bundle::format_seven(self.finish_colocated_impl(true)?)
     }
 
+    /// Produce format-8 bytes (what v0.1.92 wrote) solely for migration tests and measurements.
+    #[cfg(feature = "legacy-fixtures")]
+    pub fn finish_slim_fixture(self) -> io::Result<Vec<u8>> {
+        bundle::format_eight(self.finish_colocated_impl(true)?)
+    }
+
     /// Produce format-6 bytes solely for migration tests and measurements.
     #[cfg(feature = "legacy-fixtures")]
     pub fn finish_compressed_fixture(self) -> io::Result<Vec<u8>> {
@@ -1108,8 +1118,27 @@ struct SubwordIndex {
     built: std::sync::OnceLock<Vec<(Box<str>, u64)>>,
     /// Serializes the one-time build, so concurrent first queries scan the dictionary once.
     gate: futures::lock::Mutex<()>,
+    /// Format 9: the index as stored, read a chunk at a time. Formats 7 and 8 have none and build `built`.
+    stored: Option<StoredSubwords>,
+}
+/// One decoded subword chunk: `(subword, term handle)`, sorted.
+type SubwordPairs = Arc<Vec<(Box<str>, u64)>>;
+/// The subword chunks of a format-9 segment (see `subword.rs`).
+struct StoredSubwords {
+    entries: Vec<ChunkEntry>,
+    /// Decoded chunks by position. Reset when full, like the dictionary's.
+    memo: std::sync::Mutex<std::collections::HashMap<usize, SubwordPairs>>,
 }
 impl SubwordIndex {
+    fn stored(entries: Vec<ChunkEntry>) -> Self {
+        Self {
+            stored: Some(StoredSubwords {
+                entries,
+                memo: Default::default(),
+            }),
+            ..Default::default()
+        }
+    }
     /// Handles of compound terms having a subword equal to `text`, or starting with it.
     fn lookup(pairs: &[(Box<str>, u64)], text: &str, prefix: bool) -> impl Iterator<Item = u64> {
         let start = pairs.partition_point(|(w, _)| &**w < text);
@@ -1144,19 +1173,30 @@ pub struct TextHeader {
     pub chunks: Vec<(Vec<u8>, u64, u32, u32)>,
 }
 impl TextHeader {
-    /// Whether this header describes a layout the indexer leaves as written: format 8, and format 7,
-    /// which stays readable and which [`upgrade_segment`] returns unchanged. Anything else is
+    /// How many of `chunks` are dictionary bundles. Format 9 lists its subword chunks after them.
+    pub fn dictionary_chunks(&self) -> usize {
+        match self.footer.get(8..12) {
+            Some(v) if v == VERSION_SUBWORD.to_le_bytes().as_slice() => {
+                self.footer.get(60..64).map_or(self.chunks.len(), |n| {
+                    (u32::from_le_bytes(n.try_into().unwrap()) as usize).min(self.chunks.len())
+                })
+            }
+            _ => self.chunks.len(),
+        }
+    }
+    /// Whether this header describes a layout the indexer leaves as written: formats 9 and 8, and format 7,
+    /// which stay readable and which [`upgrade_segment`] returns unchanged. Anything else is
     /// rewritten by the upgrade. This must agree with `upgrade_segment`: a layout reported as not
     /// current that the upgrade returns unchanged is rewritten forever.
     pub fn is_current(&self) -> bool {
-        [VERSION_COMPACT, VERSION_SLIM]
+        [VERSION_COMPACT, VERSION_SLIM, VERSION_SUBWORD]
             .iter()
             .any(|v| self.footer.get(8..12) == Some(v.to_le_bytes().as_slice()))
     }
 }
 
-/// Upgrade format-4, format-5, or format-6 postings to format 8 without tokenizing documents.
-/// Format-7 and format-8 bytes are returned unchanged (format 7 stays readable). Formats 1–3 return `None`, so callers can rebuild
+/// Upgrade format-4, format-5, or format-6 postings to format 9 without tokenizing documents.
+/// Format-7, format-8, and format-9 bytes are returned unchanged (formats 7 and 8 stay readable). Formats 1–3 return `None`, so callers can rebuild
 /// from their immutable document columns. The footer, lengths, and dictionary index are checked;
 /// conversion also checks posting and phrase payloads. Unknown formats are errors.
 pub fn upgrade_segment(bytes: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
@@ -1172,7 +1212,7 @@ pub fn upgrade_segment(bytes: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
     match version {
         VERSION | VERSION_LAZY | VERSION_CHUNKED => Ok(None),
         VERSION_COLOCATED | VERSION_BUNDLED | VERSION_COMPRESSED | VERSION_COMPACT
-        | VERSION_SLIM => {
+        | VERSION_SLIM | VERSION_SUBWORD => {
             let _header = text_header(&bytes)?.ok_or_else(|| invalid("missing text header"))?;
             let lengths = u64::from_le_bytes(footer[32..40].try_into().unwrap()) as usize;
             let positions = u64::from_le_bytes(footer[40..48].try_into().unwrap()) as usize;
@@ -1202,7 +1242,36 @@ pub fn upgrade_segment(bytes: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
         _ => Err(invalid("unknown text segment format")),
     }
 }
-/// The header of a finished version 4, 5, 6, or 7 segment (`None` for older versions).
+/// Size of the persisted subword index a segment would carry (Round TF2's measurement; not part of the API).
+#[doc(hidden)]
+pub fn subword_index_stats(bytes: &[u8]) -> io::Result<(usize, usize, usize, usize)> {
+    let header = text_header(bytes)?.ok_or_else(|| invalid("missing text header"))?;
+    let mut pairs = Vec::new();
+    let mut compound = std::collections::BTreeSet::new();
+    let count = header.dictionary_chunks();
+    for (_, offset, len, _) in &header.chunks[..count] {
+        let blob = Bytes::copy_from_slice(checked_slice(
+            bytes,
+            *offset as usize..*offset as usize + *len as usize,
+        )?);
+        let map = SegmentReader::decode_bundle(&blob, header.footer[8..12] == 8u32.to_le_bytes())?;
+        let mut stream = map.stream();
+        while let Some((term, handle)) = stream.next() {
+            let before = pairs.len();
+            subword::compound_pairs(term, handle, &mut pairs);
+            if pairs.len() > before {
+                compound.insert(handle);
+            }
+        }
+    }
+    subword::normalize(&mut pairs);
+    let chunks = subword::encode(&pairs)?;
+    let encoded: usize = chunks.iter().map(|(_, b)| b.len()).sum();
+    let fences: usize = chunks.iter().map(|(f, _)| f.len() + 20).sum();
+    Ok((compound.len(), pairs.len(), encoded + fences, chunks.len()))
+}
+
+/// The header of a finished version 4 to 9 segment (`None` for older versions).
 pub fn text_header(bytes: &[u8]) -> io::Result<Option<TextHeader>> {
     if bytes.len() < FOOTER {
         return Err(invalid("text segment has no footer"));
@@ -1214,18 +1283,32 @@ pub fn text_header(bytes: &[u8]) -> io::Result<Option<TextHeader>> {
     }
     if !matches!(
         c.u32()?,
-        VERSION_COLOCATED | VERSION_BUNDLED | VERSION_COMPRESSED | VERSION_COMPACT | VERSION_SLIM
+        VERSION_COLOCATED
+            | VERSION_BUNDLED
+            | VERSION_COMPRESSED
+            | VERSION_COMPACT
+            | VERSION_SLIM
+            | VERSION_SUBWORD
     ) {
         return Ok(None);
     }
     let mut c = Cursor::new(&footer[32..]);
     let (lengths_offset, metadata_offset, dictionary_offset) = (c.u64()?, c.u64()?, c.u64()?);
     let index = checked_slice(bytes, dictionary_offset as usize..bytes.len() - FOOTER)?;
-    let entries = parse_chunk_index(index, metadata_offset, lengths_offset)?;
+    let version = u32::from_le_bytes(footer[8..12].try_into().unwrap());
+    let dictionary_count = u32::from_le_bytes(footer[60..64].try_into().unwrap());
+    let (entries, subwords) = parse_index_region(
+        index,
+        version,
+        dictionary_count,
+        metadata_offset,
+        lengths_offset,
+    )?;
     Ok(Some(TextHeader {
         footer: footer.to_vec(),
         chunks: entries
             .into_iter()
+            .chain(subwords)
             .map(|e| (e.first, e.offset, e.len, e.crc))
             .collect(),
     }))
@@ -1463,6 +1546,7 @@ impl SegmentReader {
             && version != VERSION_COMPRESSED
             && version != VERSION_COMPACT
             && version != VERSION_SLIM
+            && version != VERSION_SUBWORD
         {
             return Err(invalid("unknown text segment format"));
         }
@@ -1546,7 +1630,13 @@ impl SegmentReader {
             return Err(invalid("invalid document length sum"));
         }
         if chunked {
-            let entries = parse_chunk_index(&index[dict_start..], metadata_offset, lengths_offset)?;
+            let (entries, subwords) = parse_index_region(
+                &index[dict_start..],
+                version,
+                metadata_crc,
+                metadata_offset,
+                lengths_offset,
+            )?;
             return Ok(Self {
                 source,
                 dictionary: Dictionary::Chunked {
@@ -1580,7 +1670,11 @@ impl SegmentReader {
                 slim: version >= VERSION_SLIM,
                 decoded: Default::default(),
                 memo_charge: Default::default(),
-                subwords: Default::default(),
+                subwords: if version >= VERSION_SUBWORD {
+                    SubwordIndex::stored(subwords)
+                } else {
+                    Default::default()
+                },
                 dense: Default::default(),
                 dense_select: Default::default(),
                 saturation: Default::default(),
@@ -1999,6 +2093,7 @@ impl SegmentReader {
                 | VERSION_COMPRESSED
                 | VERSION_COMPACT
                 | VERSION_SLIM
+                | VERSION_SUBWORD
         ) {
             return Err(invalid("unknown text segment format"));
         }
@@ -2010,7 +2105,7 @@ impl SegmentReader {
         let metadata_offset = c.u64()?;
         let dictionary_offset = c.u64()?;
         let lengths_crc = c.u32()?;
-        let _metadata_crc = c.u32()?;
+        let dictionary_count = c.u32()? as usize;
         let _dictionary_crc = c.u32()?;
         verify(&raw[..FOOTER - 4], c.u32()?)?;
         if flags > 1
@@ -2020,23 +2115,37 @@ impl SegmentReader {
         {
             return Err(invalid("invalid text segment offsets"));
         }
-        let mut entries: Vec<ChunkEntry> = Vec::with_capacity(header.chunks.len());
-        for (first, offset, length, crc) in &header.chunks {
-            if *offset < metadata_offset
-                || offset
-                    .checked_add(*length as u64)
-                    .is_none_or(|end| end > lengths_offset)
-                || entries.last().is_some_and(|p| p.first >= *first)
-            {
-                return Err(invalid("invalid dictionary chunk"));
+        // Format 9 lists its subword chunks after the dictionary's, and the footer counts the first part.
+        let split = if version >= VERSION_SUBWORD {
+            if dictionary_count > header.chunks.len() {
+                return Err(invalid("invalid text header"));
             }
-            entries.push(ChunkEntry {
-                first: first.clone(),
-                offset: *offset,
-                len: *length,
-                crc: *crc,
-            });
-        }
+            dictionary_count
+        } else {
+            header.chunks.len()
+        };
+        let entries_of = |chunks: &[(Vec<u8>, u64, u32, u32)]| -> io::Result<Vec<ChunkEntry>> {
+            let mut entries: Vec<ChunkEntry> = Vec::with_capacity(chunks.len());
+            for (first, offset, length, crc) in chunks {
+                if *offset < metadata_offset
+                    || offset
+                        .checked_add(*length as u64)
+                        .is_none_or(|end| end > lengths_offset)
+                    || entries.last().is_some_and(|p| p.first >= *first)
+                {
+                    return Err(invalid("invalid dictionary chunk"));
+                }
+                entries.push(ChunkEntry {
+                    first: first.clone(),
+                    offset: *offset,
+                    len: *length,
+                    crc: *crc,
+                });
+            }
+            Ok(entries)
+        };
+        let entries = entries_of(&header.chunks[..split])?;
+        let subwords = entries_of(&header.chunks[split..])?;
         Ok(Self {
             source,
             dictionary: Dictionary::Chunked {
@@ -2066,7 +2175,11 @@ impl SegmentReader {
             slim: version >= VERSION_SLIM,
             decoded: Default::default(),
             memo_charge: Default::default(),
-            subwords: Default::default(),
+            subwords: if version >= VERSION_SUBWORD {
+                SubwordIndex::stored(subwords)
+            } else {
+                Default::default()
+            },
             dense: Default::default(),
             dense_select: Default::default(),
             saturation: Default::default(),
@@ -3393,27 +3506,122 @@ impl SegmentReader {
         }
         Ok(out)
     }
+    /// Handles of the terms a boolean token matches: the term itself (or its prefix matches), and the
+    /// punctuated terms having it as a subword. The two lookups run in one wave.
     async fn boolean_terms(&self, text: &str, prefix: bool) -> io::Result<Vec<u64>> {
-        if !matches!(self.tokenizer, Tokenizer::WordV3 | Tokenizer::WordV4) {
-            return Ok(if prefix {
+        let exact = async {
+            Ok::<_, io::Error>(if prefix {
                 self.prefix_terms(text).await?
             } else {
                 self.term(text).await?.into_iter().collect()
-            });
-        }
-        let mut ids: Vec<u64> = if prefix {
-            self.prefix_terms(text).await?
-        } else {
-            self.term(text).await?.into_iter().collect()
+            })
         };
-        ids.extend(SubwordIndex::lookup(
-            self.subword_pairs().await?,
-            text,
-            prefix,
-        ));
+        if !matches!(self.tokenizer, Tokenizer::WordV3 | Tokenizer::WordV4) {
+            return exact.await;
+        }
+        let compound = async {
+            Ok::<_, io::Error>(match &self.subwords.stored {
+                Some(stored) => self.stored_subwords(stored, text, prefix).await?,
+                None => SubwordIndex::lookup(self.subword_pairs().await?, text, prefix).collect(),
+            })
+        };
+        let (mut ids, compound) = futures::try_join!(exact, compound)?;
+        ids.extend(compound);
         ids.sort_unstable();
         ids.dedup();
         Ok(ids)
+    }
+    /// Handles from a format-9 segment's stored subword index, reading only the chunks that can hold
+    /// `text` (or, for a prefix, every subword starting with it).
+    async fn stored_subwords(
+        &self,
+        stored: &StoredSubwords,
+        text: &str,
+        prefix: bool,
+    ) -> io::Result<Vec<u64>> {
+        let entries = &stored.entries;
+        let Some(first) = entries
+            .partition_point(|e| e.first.as_slice() <= text.as_bytes())
+            .checked_sub(1)
+        else {
+            // The text sorts before every subword.
+            if !prefix || entries.is_empty() || !entries[0].first.starts_with(text.as_bytes()) {
+                return Ok(Vec::new());
+            }
+            return self
+                .subword_chunks(stored, text, prefix, 0..=self.prefix_end(entries, text, 0))
+                .await;
+        };
+        let last = if prefix {
+            self.prefix_end(entries, text, first)
+        } else {
+            first
+        };
+        self.subword_chunks(stored, text, prefix, first..=last)
+            .await
+    }
+    /// The last chunk after `first` whose fence still starts with `prefix`.
+    fn prefix_end(&self, entries: &[ChunkEntry], prefix: &str, first: usize) -> usize {
+        let mut last = first;
+        while last + 1 < entries.len() && entries[last + 1].first.starts_with(prefix.as_bytes()) {
+            last += 1;
+        }
+        last
+    }
+    async fn subword_chunks(
+        &self,
+        stored: &StoredSubwords,
+        text: &str,
+        prefix: bool,
+        chunks: std::ops::RangeInclusive<usize>,
+    ) -> io::Result<Vec<u64>> {
+        let mut have: BTreeMap<usize, SubwordPairs> = BTreeMap::new();
+        let mut missing = Vec::new();
+        {
+            let memo = stored.memo.lock().unwrap();
+            for c in chunks.clone() {
+                match memo.get(&c) {
+                    Some(pairs) => {
+                        have.insert(c, pairs.clone());
+                    }
+                    None => missing.push(c),
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let ranges = missing
+                .iter()
+                .map(|&c| {
+                    stored.entries[c].offset
+                        ..stored.entries[c].offset + stored.entries[c].len as u64
+                })
+                .collect::<Vec<_>>();
+            let values = self.source.read_batch(ranges).await?;
+            if values.len() != missing.len() {
+                return Err(invalid("invalid subword batch"));
+            }
+            let mut decoded = Vec::new();
+            for (&c, bytes) in missing.iter().zip(values) {
+                let entry = &stored.entries[c];
+                if bytes.len() != entry.len as usize {
+                    return Err(invalid("short subword chunk"));
+                }
+                verify(&bytes, entry.crc)?;
+                decoded.push((c, Arc::new(subword::decode(&bytes, &entry.first)?)));
+            }
+            let mut memo = stored.memo.lock().unwrap();
+            if memo.len() + decoded.len() > MEMO_CHUNKS {
+                memo.clear();
+            }
+            for (c, pairs) in decoded {
+                have.insert(c, pairs.clone());
+                memo.insert(c, pairs);
+            }
+        }
+        Ok(have
+            .values()
+            .flat_map(|pairs| SubwordIndex::lookup(pairs, text, prefix))
+            .collect())
     }
     /// The subword index, built by one dictionary scan the first time a boolean token query needs it.
     async fn subword_pairs(&self) -> io::Result<&[(Box<str>, u64)]> {
@@ -3427,28 +3635,13 @@ impl SegmentReader {
         let mut pairs: Vec<(Box<str>, u64)> = Vec::new();
         let mut invalid_term = false;
         self.for_each_term(|term, id| {
-            // Plain ASCII words are the vast majority and have no other subword.
-            if term.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_') {
-                return;
-            }
-            let Ok(term) = std::str::from_utf8(term) else {
-                invalid_term = true;
-                return;
-            };
-            let words: Vec<&str> = crate::analysis::subwords(term).collect();
-            // A term that is one subword equal to itself is found by the dictionary directly.
-            if words.len() == 1 && words[0] == term {
-                return;
-            }
-            pairs.extend(words.into_iter().map(|w| (Box::<str>::from(w), id)));
+            invalid_term |= !subword::compound_pairs(term, id, &mut pairs);
         })
         .await?;
         if invalid_term {
             return Err(invalid("dictionary term is not UTF-8"));
         }
-        pairs.sort_unstable();
-        pairs.dedup();
-        pairs.shrink_to_fit();
+        subword::normalize(&mut pairs);
         let bytes: usize = pairs
             .iter()
             .map(|(w, _)| w.len() + std::mem::size_of::<(Box<str>, u64)>() + 16)
@@ -3470,14 +3663,12 @@ impl SegmentReader {
     /// null fields. Boolean UAX #29 matching also recognizes punctuation-delimited
     /// subwords; it does not affect BM25 statistics or phrase positions.
     pub async fn contains_all_tokens(&self, query: &Query) -> io::Result<RoaringBitmap> {
-        // The first token's rows start the intersection: building every row of the segment first
-        // costs about 5 ns a row.
+        // Every token's dictionary and subword chunks are read in one wave, then the postings of the
+        // first token start the intersection: building every row of the segment first costs about 5 ns a row.
+        let handles = self.token_handles(query).await?;
         let mut result: Option<RoaringBitmap> = None;
-        for (i, token) in query.tokens.iter().enumerate() {
-            let prefix = query.last_as_prefix && i + 1 == query.tokens.len();
-            let rows = self
-                .bitmap(&self.boolean_terms(&token.text, prefix).await?)
-                .await?;
+        for ids in handles {
+            let rows = self.bitmap(&ids).await?;
             let rows = match result.take() {
                 Some(mut so_far) => {
                     so_far &= rows;
@@ -3495,19 +3686,25 @@ impl SegmentReader {
     }
     /// Rows containing at least one query token; empty queries match no rows.
     pub async fn contains_any_token(&self, query: &Query) -> io::Result<RoaringBitmap> {
-        let mut ids = Vec::new();
-        for (i, token) in query.tokens.iter().enumerate() {
-            ids.extend(
-                self.boolean_terms(
-                    &token.text,
-                    query.last_as_prefix && i + 1 == query.tokens.len(),
-                )
-                .await?,
-            );
-        }
+        let mut ids: Vec<u64> = self
+            .token_handles(query)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
         ids.sort_unstable();
         ids.dedup();
         self.bitmap(&ids).await
+    }
+    /// Each query token's term handles, resolved concurrently.
+    async fn token_handles(&self, query: &Query) -> io::Result<Vec<Vec<u64>>> {
+        try_join_all(query.tokens.iter().enumerate().map(|(i, token)| {
+            self.boolean_terms(
+                &token.text,
+                query.last_as_prefix && i + 1 == query.tokens.len(),
+            )
+        }))
+        .await
     }
     /// Rows containing query tokens at their relative positions within one array
     /// element. Returns `Unsupported` if positions were omitted at build time.
@@ -3615,8 +3812,37 @@ fn masked_count(
     }
 }
 
-fn parse_chunk_index(data: &[u8], low: u64, high: u64) -> io::Result<Vec<ChunkEntry>> {
+/// The chunk index region of a segment: the dictionary's index and, from format 9, the subword index's
+/// right after it. Format 9's footer counts the dictionary chunks (in the slot older formats left zero).
+fn parse_index_region(
+    data: &[u8],
+    version: u32,
+    dictionary_count: u32,
+    low: u64,
+    high: u64,
+) -> io::Result<(Vec<ChunkEntry>, Vec<ChunkEntry>)> {
     let mut c = Cursor::new(data);
+    let dictionary = parse_chunks(&mut c, data, low, high)?;
+    let subwords = if version >= VERSION_SUBWORD {
+        if dictionary.len() != dictionary_count as usize {
+            return Err(invalid("invalid dictionary chunk count"));
+        }
+        parse_chunks(&mut c, data, low, high)?
+    } else {
+        Vec::new()
+    };
+    if c.at != data.len() {
+        return Err(invalid("trailing dictionary index"));
+    }
+    Ok((dictionary, subwords))
+}
+
+fn parse_chunks(
+    c: &mut Cursor<'_>,
+    data: &[u8],
+    low: u64,
+    high: u64,
+) -> io::Result<Vec<ChunkEntry>> {
     let count = c.u32()? as usize;
     if count > data.len() / 20 {
         return Err(invalid("invalid dictionary chunk count"));
@@ -3640,9 +3866,6 @@ fn parse_chunk_index(data: &[u8], low: u64, high: u64) -> io::Result<Vec<ChunkEn
             len,
             crc,
         });
-    }
-    if c.at != data.len() {
-        return Err(invalid("trailing dictionary index"));
     }
     Ok(entries)
 }
