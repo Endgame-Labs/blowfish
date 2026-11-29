@@ -21522,3 +21522,23 @@ Every run's final count equalled its loaded rows plus its acknowledged probes (a
 
 Cost: one c7gd.2xlarge, 2.15 hours (07:35 to 09:44 UTC), about $0.8 plus a 60 GB volume. Terminated; the key pair, security group, and
 `tmp/w12b-20261129/` prefix are deleted.
+
+### Optional lever (coordinator's note): the segment build and the Rayon pool
+
+Every run above (and W12's) pinned `RAYON_NUM_THREADS=4` on eight vCPUs. A second c7gd.2xlarge, 16 clients, alternating, two runs each, same
+bodies and harness (`w11_run.sh` now takes `TOKIO_WORKER_THREADS` and `RAYON_NUM_THREADS` from the environment):
+
+| Arm | Rayon threads | Rows/s | Segment-build wall time, s | Write p50 / p90, ms | Peak RSS, GB |
+| --- | ---: | --- | --- | --- | --- |
+| v0.1.91 | 4 | 22,742, 22,691 | 78.0, 80.7 | 3,445, 3,503 / 3,691, 3,704 | 3.37, 3.68 |
+| v0.1.91 | 8 | 22,575, 23,060 | 71.7, 70.4 | 3,486, 3,431 / 3,651, 3,594 | 2.96, 2.98 |
+| pace | 4 | 28,696, 27,978 | 75.8, 76.8 | 2,733, 2,803 / 3,933, 3,766 | 5.17, 5.08 |
+| pace | 8 | 31,361, 31,309 | 66.5, 66.0 | 2,578, 2,464 / 3,415, 3,490 | 4.99, 5.01 |
+
+The build does use idle cores, but it scales poorly: doubling the pool cuts segment-build wall time 13 percent (pace) and 10 percent (base),
+and the indexer-limited load gains **10.6 percent** (28.3K to 31.3K rows per second, p90 3.8 s to 3.5 s). The base does not move (it is limited by its
+worker, not the indexer). Against the same pool size pace is 1.24 times v0.1.91 at 4 threads and **1.37 times at 8**. No code change is needed:
+with `RAYON_NUM_THREADS` unset the global pool already has one thread per core, so a real deployment already runs the 8-thread case; only the
+benchmark pin hid it. Most of a pass's 6 to 7 s is not parallel, which is why overlapping passes still looks like the bigger lead.
+
+Cost of the second instance: 0.7 hour (09:46 to 10:26 UTC), about $0.3. Terminated and cleaned up the same way.
