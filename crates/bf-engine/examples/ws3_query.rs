@@ -17,6 +17,7 @@ use bf_alloc as _;
 use bf_engine::{Engine, EngineConfig};
 use bf_storage::{Storage, StorageConfig};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const VOCAB: u64 = 20_000;
