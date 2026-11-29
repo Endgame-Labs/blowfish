@@ -679,17 +679,15 @@ mod tests {
             "{} probes for 1,280 queries",
             starts.len()
         );
-        let mut sorted = starts.clone();
-        sorted.sort();
-        for pair in sorted.windows(2) {
-            // The runtime's timer wakes no earlier than asked; allow for the clock read.
-            assert!(
-                pair[1] - pair[0] >= TICK - Duration::from_micros(300),
-                "two probes started {:?} apart",
-                pair[1] - pair[0]
-            );
-        }
-        assert!(starts.len() as u128 <= elapsed.as_micros() / TICK.as_micros() + 2);
+        // At most one start per tick over the run. (A per-pair gap check is not used: a start is
+        // stamped inside `head()`, after the round starts, so a preempted task can stamp two
+        // starts close together on a loaded machine.)
+        assert!(
+            starts.len() as u128 <= elapsed.as_micros() / TICK.as_micros() + 2,
+            "{} probe starts in {:?}",
+            starts.len(),
+            elapsed
+        );
         let state = probe.state.lock().unwrap();
         assert!(state.open.is_none());
     }
