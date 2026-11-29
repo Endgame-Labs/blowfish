@@ -28,7 +28,7 @@ use std::{
     collections::{BinaryHeap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -45,8 +45,14 @@ pub(crate) struct TextShare {
 #[derive(Default)]
 pub(crate) struct SegmentShare {
     bounds: tokio::sync::OnceCell<Arc<Vec<f64>>>,
-    /// The scored rows of each window opened so far (empty when none of its allowed rows matches).
-    windows: tokio::sync::Mutex<HashMap<usize, Vec<bf_text::SearchHit>>>,
+    /// Every row's BM25 score (`f32` bits; 0 for a row that does not match) in the windows scored
+    /// so far, allocated by the first subquery that scores.
+    scores: std::sync::OnceLock<Box<[AtomicU32]>>,
+    /// Which windows hold their scores in `scores`.
+    scored: tokio::sync::Mutex<Vec<bool>>,
+    /// Windows subqueries are about to need: whichever takes the lock scores them all in one search
+    /// (one pass over the postings and one set of per-search costs), so the others find them done.
+    wanted: Mutex<Vec<usize>>,
 }
 impl TextShare {
     /// A share for the subqueries of a multi-query when at least two of them are boosted over the
@@ -78,8 +84,8 @@ fn share_key(q: &QueryRequest) -> Option<String> {
     ))
 }
 impl SegmentShare {
-    /// Scores of the allowed rows of `windows`, scoring only the windows no subquery has opened.
-    async fn hits(
+    /// The scores of `windows`' allowed rows, scoring only the windows no subquery has scored.
+    async fn scores(
         &self,
         reader: &bf_text::SegmentReader,
         text: (
@@ -90,32 +96,56 @@ impl SegmentShare {
         allowed: &RoaringBitmap,
         windows: &[usize],
         rows: usize,
-    ) -> std::io::Result<Vec<bf_text::SearchHit>> {
-        let mut held = self.windows.lock().await;
-        let mut mask = RoaringBitmap::new();
-        let mut missing = Vec::new();
-        for &w in windows.iter().filter(|w| !held.contains_key(*w)) {
-            mask.extend(allowed.range(window_rows(w, rows)));
-            missing.push(w);
+    ) -> std::io::Result<&[AtomicU32]> {
+        self.wanted
+            .lock()
+            .expect("wanted windows lock")
+            .extend_from_slice(windows);
+        let mut scored = self.scored.lock().await;
+        if scored.is_empty() {
+            *scored = vec![false; rows.div_ceil(bf_text::WINDOW)];
         }
-        REUSED.fetch_add((windows.len() - missing.len()) as u64, Ordering::Relaxed);
+        let scores = self
+            .scores
+            .get_or_init(|| (0..rows).map(|_| AtomicU32::new(0)).collect());
+        let mut missing = std::mem::take(&mut *self.wanted.lock().expect("wanted windows lock"));
+        missing.sort_unstable();
+        missing.dedup();
+        missing.retain(|&w| !scored[w]);
+        let mut mask = RoaringBitmap::new();
+        for &w in &missing {
+            mask.extend(allowed.range(window_rows(w, rows)));
+        }
+        let own = windows
+            .iter()
+            .filter(|&&w| missing.binary_search(&w).is_ok())
+            .count();
+        REUSED.fetch_add((windows.len() - own) as u64, Ordering::Relaxed);
         if !missing.is_empty() {
             let hits = reader
                 .search_prefetched(text.0, text.1, text.2, mask.len() as usize, Some(&mask))
                 .await?;
-            for w in missing {
-                held.insert(w, Vec::new());
-            }
             for hit in hits {
-                held.get_mut(&(hit.row as usize / bf_text::WINDOW))
-                    .expect("a hit lies in a scored window")
-                    .push(hit);
+                scores[hit.row as usize].store(hit.score.to_bits(), Ordering::Relaxed);
+            }
+            for w in missing {
+                scored[w] = true;
             }
         }
-        Ok(windows
-            .iter()
-            .flat_map(|w| held[w].iter().copied())
-            .collect())
+        Ok(scores)
+    }
+}
+/// A batch's scores by row.
+enum Lookup<'a> {
+    Owned(Scores),
+    Shared(&'a [AtomicU32]),
+}
+impl Lookup<'_> {
+    fn get(&self, row: u32) -> f32 {
+        match self {
+            Lookup::Owned(scores) => scores.get(row),
+            Lookup::Shared(all) => f32::from_bits(all[row as usize].load(Ordering::Relaxed)),
+        }
     }
 }
 /// The rows of window `w`.
@@ -408,6 +438,7 @@ pub(crate) async fn select(
     order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut best: BinaryHeap<Contender> = BinaryHeap::new();
     let mut all_hits: Vec<bf_text::SearchHit> = Vec::new();
+    let mut shared_scores: Option<&[AtomicU32]> = None;
     let (mut next, mut batch, mut opened) = (0, FIRST_BATCH, 0);
     let mut global: Option<f64> = None;
     while next < order.len() && k > 0 {
@@ -438,20 +469,27 @@ pub(crate) async fn select(
             break;
         }
         opened += taken;
-        let hits = match share {
+        // This batch's scores: from the search, or (in a sweep) the segment's shared array.
+        let (scores, hits) = match share {
             Some(share) => {
-                share
-                    .hits(reader, (query, stats, cfg), allowed, &opening, rows)
+                let all = share
+                    .scores(reader, (query, stats, cfg), allowed, &opening, rows)
                     .await
+                    .map_err(segment::index_error)?;
+                shared_scores = Some(all);
+                (Lookup::Shared(all), Vec::new())
             }
             None => {
-                reader
+                let hits = reader
                     .search_prefetched(query, stats, cfg, mask.len() as usize, Some(&mask))
                     .await
+                    .map_err(segment::index_error)?;
+                (
+                    Lookup::Owned(Scores::new(hits.clone(), seg.row_count)),
+                    hits,
+                )
             }
-        }
-        .map_err(segment::index_error)?;
-        let scores = Scores::new(hits.clone(), seg.row_count);
+        };
         let mut totals: Vec<f64> = Vec::new();
         for row in &mask {
             // The full scorer's arithmetic: the clause's `f32` score as `f64`, plus the term.
@@ -500,6 +538,15 @@ pub(crate) async fn select(
     let mut selected = RoaringBitmap::new();
     for c in &best {
         selected.insert(c.row);
+    }
+    if let Some(all) = shared_scores {
+        // A winner's hit is its score in the shared array (0 when it matches no term).
+        for row in &selected {
+            let score = f32::from_bits(all[row as usize].load(Ordering::Relaxed));
+            if score > 0.0 {
+                all_hits.push(bf_text::SearchHit { row, score });
+            }
+        }
     }
     all_hits.retain(|h| selected.contains(h.row));
     crate::ann::stage(started, "boost total");
