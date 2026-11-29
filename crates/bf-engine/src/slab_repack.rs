@@ -4,7 +4,7 @@
 //!
 //! A recluster tier keeps a dead row's code and full-precision vector, and masks the row at
 //! query time. This job is the one way those bytes are reclaimed (SPEC 25): the trigger starts it
-//! once a tenth of a tier's rows are masked (`REPACK_SHARE`), and only when the base holds half
+//! once a fifth of a tier's rows are masked (`REPACK_SHARE`), and only when the base holds half
 //! the rows its leaves were trained over (`RETRAIN_SHARE`: the leaves are getting too small) does
 //! a rebuild of the base over the live rows run instead. For each slab that
 //! holds dead rows the job writes a new slab object with the same leaves and the live rows only
@@ -735,9 +735,9 @@ mod tests {
         assert_eq!(answers(&merger, "t").await, later);
     }
 
-    /// The trigger repacks a tier once a tenth of its rows are masked : the background job installs the same tier `repack` would.
+    /// The trigger repacks a tier once a fifth of its rows are masked : the background job installs the same tier `repack` would.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_trigger_repacks_a_tier_a_tenth_masked() {
+    async fn the_trigger_repacks_a_tier_a_fifth_masked() {
         let store = Storage::open(&StorageConfig {
             url: "memory://".into(),
             ..Default::default()
@@ -745,7 +745,7 @@ mod tests {
         .await
         .unwrap();
         let e = tiered(&store).await;
-        write(&e, "t", deleted(10, 1)).await;
+        write(&e, "t", deleted(5, 1)).await;
         let masked = answers(&e, "t").await;
         let _shared = crate::warm_graph::ADMISSION_GATE.read().await;
         let mut rows = 6000;
@@ -758,7 +758,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(rows, 5400, "the trigger repacked the tier");
+        assert_eq!(rows, 4800, "the trigger repacked the tier");
         assert_eq!(answers(&e, "t").await, masked);
     }
 

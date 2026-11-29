@@ -48,8 +48,12 @@ const DELTA_GROWTH: f64 = 0.25;
 const MERGE_SHARE: f64 = 0.5;
 /// Deletes and updates are reclaimed by rewriting a tier's slabs without the dead rows
 /// (`slab_repack.rs`: same leaves, codes, and live vectors, no retraining) once a tier's rows are
-/// this much masked.
-pub(crate) const REPACK_SHARE: f64 = 0.10;
+/// this much masked: the share at which the rebuild this replaces started. Round RV2 measured the
+/// repack paying for itself in bytes from a tenth of a tier, but a tier without a mask takes the
+/// compiled warm path, which costs NQ 16 to 37 percent of its throughput at default settings
+/// against the plain path a masked tier takes (the same cost a freshly built tier pays), so a
+/// lower share waits for that path to be fixed.
+pub(crate) const REPACK_SHARE: f64 = 0.20;
 /// Repacking keeps the leaves, so each one holds fewer rows as rows go (round RV2: at matched
 /// recall a repacked NQ tier costs 5 to 9 percent of throughput from 20 to 60 percent deleted,
 /// and 23 at 80). Once the base holds this share fewer rows than its leaves were trained
@@ -1910,11 +1914,11 @@ mod tests {
             decide(&segments, tiers, &[], Some(live), false, false)
         };
         assert_eq!(at(&tiers, 400_000).0, Decision::Nothing);
-        // Below a tenth masked, the dead rows stay. From there, the slabs are repacked without
+        // Below a fifth masked, the dead rows stay. From there, the slabs are repacked without
         // them, until the base holds under half the rows its leaves were trained over: then the
         // tier is rebuilt.
-        assert_eq!(at(&tiers, 361_000).0, Decision::Nothing);
-        assert_eq!(at(&tiers, 360_000).0, Decision::Build("v".into(), "repack"));
+        assert_eq!(at(&tiers, 321_000).0, Decision::Nothing);
+        assert_eq!(at(&tiers, 320_000).0, Decision::Build("v".into(), "repack"));
         assert_eq!(at(&tiers, 200_000).0, Decision::Build("v".into(), "repack"));
         let (decision, numbers) = at(&tiers, 199_000);
         assert_eq!(decision, Decision::Build("v".into(), "shrunk"));
@@ -1956,9 +1960,12 @@ mod tests {
         let (decision, numbers) = decide(&more, &tiers, &[], Some(405_000), false, false);
         assert_eq!(decision, Decision::Nothing);
         assert_eq!(numbers, None);
-        let (decision, numbers) = decide(&more, &tiers, &[], Some(340_000), false, false);
+        let (decision, numbers) = decide(&more, &tiers, &[], Some(341_000), false, false);
+        assert_eq!(decision, Decision::Nothing);
+        assert_eq!(numbers, None);
+        let (decision, numbers) = decide(&more, &tiers, &[], Some(320_000), false, false);
         assert_eq!(decision, Decision::Build("v".into(), "repack"));
-        assert_eq!(numbers.unwrap().masked_rows, 70_000);
+        assert_eq!(numbers.unwrap().masked_rows, 90_000);
         // With both due, the delta goes first (steady updates mask the base as fast as they
         // write rows outside it).
         more.push(segment("m", 10_000));
