@@ -74,6 +74,18 @@ def build(queries, n):
     out["sweep2"] = slices(bundle((0.2, 5)), texts)
     out["sweep4"] = slices(bundle((0.05, 0.2, 1, 5)), texts)
     out["sweep2m50"] = slices(bundle((0.2, 5), "m50"), texts)
+
+    # Item 3: tie-heavy shapes. A query no term of which occurs (a typo) leaves every window without a text match, so the
+    # kth total ties across every window that holds the largest boost; a rare real word plus a typo keeps a few matches.
+    def typo(i):
+        word, n = "", i + 17576
+        while n:
+            word, n = chr(97 + n % 26) + word, n // 26
+        return "zq" + word + "xj"
+
+    out["typo5"] = slices(lambda i: req(boost(5)(typo(i))), range(3 * n))
+    out["typo0.2"] = slices(lambda i: req(boost(0.2)(typo(i))), range(3 * n))
+    out["typo5m50"] = slices(lambda i: req(boost(5, "m50")(typo(i))), range(3 * n))
     return out
 
 
