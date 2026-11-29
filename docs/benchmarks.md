@@ -20207,6 +20207,23 @@ a page needs ten, ties in bunches, deletes, patches, a WAL tail, and a reindex; 
 `tests/rank_boosted.rs` gained two sweep tests (a tie-heavy corpus and a varied one: bundles of 2 to 4 weights, mixed page sizes and offsets, a bare attribute, a `Saturate`, other filters and another clause in the same bundle, over two segments, a WAL tail with
 overwrites and deletes, and a reindex; every subquery compared with `query_exhaustive`, scores included, and `reused` windows must be above zero). `tests/rank_boosted_windows.rs` asserts that the rare-word tie case skips windows (`tied` above zero) and opens under half.
 
+### Memory bound (`bw34b`)
+
+BW34's sweep kept one dense 4-byte score per row per segment for the whole request (800 KB per 200,000-row segment; about 400 MB for a 500-segment, 100M-row namespace, and 6.4 GB for 16 concurrent sweeps). Now `boosted::TextShare` keeps one 512-byte block per **opened window** (allocated when the window is first scored), and a segment's share (blocks and window bounds) is dropped as soon as every subquery that shares it has finished that segment. A subquery keeps only the blocks of its own opened windows until its segment returns. The score bytes alive therefore scale with the windows in flight, not the namespace: 512 bytes per opened window, about 3,000 windows per two-weight bundle on this fixture (1.5 MB if all were held at once; fewer are, since segments release as they finish).
+
+`tests/rank_boosted_memory.rs`: 50 segments of 3,000 rows (150,000 rows; a dense array would be 600,000 bytes), a four-weight sweep: the peak is 95,488 bytes (16 percent of dense, 186 blocks), and no score bytes remain when the request ends. The test asserts under 200,000 and that none outlive the request. Identity tests (`rank_boosted`, `rank_boosted_windows`) are green.
+
+Cost, 5-round medians on the same 1M fixture, paired runs of the bounded build (B) against BW34's unbounded build (A): the bound costs **about 6 to 9 percent of the 16-client throughput** (bundles/s x0.94 two weights, x0.91 four) and 4 to 9 percent at 1 client. Per-window blocks add an allocation and a lookup per window that the dense array did not pay. A single-allocation block and window-indexed vectors instead of hash maps did not remove it. Against v0.1.87, the bounded build measured:
+
+| 16 clients, 5-round medians | A v0.1.87 q/s | B q/s | Ratio | Load average |
+| --- | ---: | ---: | ---: | ---: |
+| `sweep2` (0.2, 5) | 40.8 | 47.2 | 1.16 | 9 to 10 |
+| `sweep4` (0.05, 0.2, 1, 5) | 24.6 | 35.9 | 1.46 | 9 to 10 |
+| `sweep2`, an earlier build of the bound on a quieter VM | 46.6 | 49.0 | 1.05 | 3 |
+| `sweep4`, the same run | 28.2 | 36.9 | 1.31 | 3 |
+
+So the two-weight gain is 1.05 to 1.16 (BW34's unbounded build measured 1.15 to 1.36 at load 9 to 14) and the four-weight gain 1.31 to 1.46 (was 1.57). The VM load differed from run to run, so these are ratios only; answers are identical in every run. If the two-weight gain matters more than bounded memory, the cost is the per-window allocation: a pooled block arena would recover most of it.
+
 ### Not done
 
 Cold on S3 and EC2 (local only: the shapes read a local store, with 4 Rayon workers). The joint text and boost bound (the coordinator's item 4) was measured (a ceiling of 12 to 37 times fewer opened windows with exact maxima) and not built: a tighter bound needs per-term

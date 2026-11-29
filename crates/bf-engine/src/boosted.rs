@@ -28,7 +28,7 @@ use std::{
     collections::{BinaryHeap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -37,40 +37,129 @@ use std::{
 /// computed once per segment, and each subquery keeps its own top `k` and its own stopping bound.
 /// A row's BM25 score does not depend on which windows were scored with it, so a subquery that
 /// reuses a window reads the same bits it would have computed.
-#[derive(Default)]
+///
+/// Memory scales with the windows in flight, not the namespace: scores are kept per opened window
+/// (one block of `WINDOW` scores, allocated when first scored), and a segment's share is dropped
+/// as soon as every subquery that shares it has finished that segment.
 pub(crate) struct TextShare {
+    me: std::sync::Weak<TextShare>,
     segments: Mutex<HashMap<String, Arc<SegmentShare>>>,
+    /// How many subqueries share each clause-and-filters key.
+    users: HashMap<String, usize>,
 }
+/// The scores of one scored window (`f32` bits by row; 0 for a row that does not match).
+type Block = Arc<ScoreBlock>;
+/// A window's scores (the last window of a segment may be short; its tail stays 0); counted in
+/// `SCORE_BYTES` while alive.
+struct ScoreBlock([u32; bf_text::WINDOW]);
+const BLOCK_BYTES: u64 = (bf_text::WINDOW * 4) as u64;
+impl ScoreBlock {
+    fn new() -> Arc<Self> {
+        let now = SCORE_BYTES.fetch_add(BLOCK_BYTES, Ordering::Relaxed) + BLOCK_BYTES;
+        SCORE_PEAK.fetch_max(now, Ordering::Relaxed);
+        Arc::new(Self([0; bf_text::WINDOW]))
+    }
+}
+impl Drop for ScoreBlock {
+    fn drop(&mut self) {
+        SCORE_BYTES.fetch_sub(BLOCK_BYTES, Ordering::Relaxed);
+    }
+}
+static SCORE_BYTES: AtomicU64 = AtomicU64::new(0);
+static SCORE_PEAK: AtomicU64 = AtomicU64::new(0);
+/// The most bytes of shared window scores alive at once since the process started (or since
+/// `reset_score_peak`), for tests and benchmarks.
+pub fn shared_score_peak_bytes() -> u64 {
+    SCORE_PEAK.load(Ordering::Relaxed)
+}
+/// The bytes of shared window scores alive now.
+pub fn shared_score_bytes() -> u64 {
+    SCORE_BYTES.load(Ordering::Relaxed)
+}
+/// Restart the peak from the bytes alive now.
+pub fn reset_shared_score_peak() {
+    SCORE_PEAK.store(SCORE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+/// A subquery's view of the windows it has opened in a segment.
+type Blocks = Vec<Option<Block>>;
 /// One segment's shared text work.
-#[derive(Default)]
 pub(crate) struct SegmentShare {
+    parent: std::sync::Weak<TextShare>,
+    key: String,
+    /// Subqueries that have not yet finished this segment.
+    remaining: std::sync::atomic::AtomicUsize,
     bounds: tokio::sync::OnceCell<Arc<Vec<f64>>>,
-    /// Every row's BM25 score (`f32` bits; 0 for a row that does not match) in the windows scored
-    /// so far, allocated by the first subquery that scores.
-    scores: std::sync::OnceLock<Box<[AtomicU32]>>,
-    /// Which windows hold their scores in `scores`.
-    scored: tokio::sync::Mutex<Vec<bool>>,
+    /// Every window scored so far.
+    scored: tokio::sync::Mutex<Blocks>,
     /// Windows subqueries are about to need: whichever takes the lock scores them all in one search
     /// (one pass over the postings and one set of per-search costs), so the others find them done.
     wanted: Mutex<Vec<usize>>,
+}
+/// Held by a subquery while it works on a segment; the last one out releases the segment's share.
+pub(crate) struct Finish<'a>(&'a SegmentShare);
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        let share = self.0;
+        let left = share
+            .remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap_or(1);
+        if left <= 1 {
+            if let Some(parent) = share.parent.upgrade() {
+                parent
+                    .segments
+                    .lock()
+                    .expect("text share lock")
+                    .remove(&share.key);
+            }
+            if let Ok(mut scored) = share.scored.try_lock() {
+                *scored = Vec::new();
+            }
+        }
+    }
 }
 impl TextShare {
     /// A share for the subqueries of a multi-query when at least two of them are boosted over the
     /// same clause and filters, else `None` (a lone query keeps no copy of its scored windows).
     pub(crate) fn of_queries(queries: &[QueryRequest]) -> Option<Arc<Self>> {
-        let mut seen = std::collections::HashSet::new();
-        let shared = queries
+        let mut users: HashMap<String, usize> = HashMap::new();
+        for key in queries
             .iter()
             .filter(|q| q.limit.as_ref().and_then(Limit::per).is_none())
             .filter_map(share_key)
-            .any(|key| !seen.insert(key));
-        shared.then(Arc::default)
+        {
+            *users.entry(key).or_default() += 1;
+        }
+        users.values().any(|&n| n > 1).then(|| {
+            Arc::new_cyclic(|me| Self {
+                me: me.clone(),
+                segments: Mutex::default(),
+                users,
+            })
+        })
     }
     /// The segment's share for a subquery's clause and filters.
     pub(crate) fn segment(&self, docs_key: &str, q: &QueryRequest) -> Option<Arc<SegmentShare>> {
-        let key = format!("{docs_key}|{}", share_key(q)?);
+        let own = share_key(q)?;
+        let key = format!("{docs_key}|{own}");
         let mut segments = self.segments.lock().expect("text share lock");
-        Some(segments.entry(key).or_default().clone())
+        Some(
+            segments
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    Arc::new(SegmentShare {
+                        parent: self.me.clone(),
+                        key,
+                        remaining: self.users.get(&own).copied().unwrap_or(1).into(),
+                        bounds: Default::default(),
+                        scored: Default::default(),
+                        wanted: Default::default(),
+                    })
+                })
+                .clone(),
+        )
     }
 }
 /// What makes two subqueries' text work interchangeable: the clause and the filters (so the same
@@ -84,7 +173,7 @@ fn share_key(q: &QueryRequest) -> Option<String> {
     ))
 }
 impl SegmentShare {
-    /// The scores of `windows`' allowed rows, scoring only the windows no subquery has scored.
+    /// The scored blocks of `windows`' allowed rows, scoring only the windows no subquery has scored.
     async fn scores(
         &self,
         reader: &bf_text::SegmentReader,
@@ -96,22 +185,19 @@ impl SegmentShare {
         allowed: &RoaringBitmap,
         windows: &[usize],
         rows: usize,
-    ) -> std::io::Result<&[AtomicU32]> {
+    ) -> std::io::Result<Vec<(usize, Block)>> {
         self.wanted
             .lock()
             .expect("wanted windows lock")
             .extend_from_slice(windows);
         let mut scored = self.scored.lock().await;
-        if scored.is_empty() {
-            *scored = vec![false; rows.div_ceil(bf_text::WINDOW)];
-        }
-        let scores = self
-            .scores
-            .get_or_init(|| (0..rows).map(|_| AtomicU32::new(0)).collect());
         let mut missing = std::mem::take(&mut *self.wanted.lock().expect("wanted windows lock"));
         missing.sort_unstable();
         missing.dedup();
-        missing.retain(|&w| !scored[w]);
+        if scored.is_empty() {
+            scored.resize(rows.div_ceil(bf_text::WINDOW), None);
+        }
+        missing.retain(|&w| scored[w].is_none());
         let mut mask = RoaringBitmap::new();
         for &w in &missing {
             mask.extend(allowed.range(window_rows(w, rows)));
@@ -125,26 +211,53 @@ impl SegmentShare {
             let hits = reader
                 .search_prefetched(text.0, text.1, text.2, mask.len() as usize, Some(&mask))
                 .await?;
+            let mut blocks: Vec<Block> = missing.iter().map(|_| ScoreBlock::new()).collect();
             for hit in hits {
-                scores[hit.row as usize].store(hit.score.to_bits(), Ordering::Relaxed);
+                let w = hit.row as usize / bf_text::WINDOW;
+                let i = missing
+                    .binary_search(&w)
+                    .expect("a hit lies in a mask window");
+                Arc::get_mut(&mut blocks[i])
+                    .expect("a new block is unshared")
+                    .0[hit.row as usize % bf_text::WINDOW] = hit.score.to_bits();
             }
-            for w in missing {
-                scored[w] = true;
+            for (w, block) in missing.into_iter().zip(blocks) {
+                scored[w] = Some(block);
             }
         }
-        Ok(scores)
+        let mut got: Vec<(usize, Block)> = windows
+            .iter()
+            .map(|&w| (w, scored[w].clone().expect("a wanted window is scored")))
+            .collect();
+        got.sort_unstable_by_key(|(w, _)| *w);
+        Ok(got)
     }
 }
 /// A batch's scores by row.
-enum Lookup<'a> {
+enum Lookup {
     Owned(Scores),
-    Shared(&'a [AtomicU32]),
+    /// The batch's windows in ascending order, and the index of the one read last (rows are read in
+    /// ascending order, so it is nearly always the next read's window too).
+    Shared(Vec<(usize, Block)>, std::cell::Cell<usize>),
 }
-impl Lookup<'_> {
+impl Lookup {
+    fn shared(blocks: Vec<(usize, Block)>) -> Self {
+        Lookup::Shared(blocks, std::cell::Cell::new(0))
+    }
     fn get(&self, row: u32) -> f32 {
         match self {
             Lookup::Owned(scores) => scores.get(row),
-            Lookup::Shared(all) => f32::from_bits(all[row as usize].load(Ordering::Relaxed)),
+            Lookup::Shared(blocks, last) => {
+                let w = row as usize / bf_text::WINDOW;
+                let mut i = last.get();
+                if blocks[i].0 != w {
+                    i = blocks
+                        .binary_search_by_key(&w, |(w, _)| *w)
+                        .expect("a batch row lies in a scored window");
+                    last.set(i);
+                }
+                f32::from_bits(blocks[i].1.0[row as usize % bf_text::WINDOW])
+            }
         }
     }
 }
@@ -405,6 +518,7 @@ pub(crate) async fn select(
     share: Option<&SegmentShare>,
 ) -> Result<Option<Selection>, ApiError> {
     let started = std::time::Instant::now();
+    let _finish = share.map(Finish);
     let maxima = maxima(store, state, seg, boost.attribute()).await?;
     let Some(column) = maxima.0.as_ref() else {
         return Ok(None);
@@ -443,7 +557,7 @@ pub(crate) async fn select(
     order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut best: BinaryHeap<Contender> = BinaryHeap::new();
     let mut all_hits: Vec<bf_text::SearchHit> = Vec::new();
-    let mut shared_scores: Option<&[AtomicU32]> = None;
+    let mut shared_scores: Blocks = Vec::new();
     let (mut next, mut batch, mut opened, mut tied) = (0, FIRST_BATCH, 0, 0u64);
     let mut global: Option<f64> = None;
     while next < order.len() && k > 0 {
@@ -495,12 +609,17 @@ pub(crate) async fn select(
         // This batch's scores: from the search, or (in a sweep) the segment's shared array.
         let (scores, hits) = match share {
             Some(share) => {
-                let all = share
+                let blocks = share
                     .scores(reader, (query, stats, cfg), allowed, &opening, rows)
                     .await
                     .map_err(segment::index_error)?;
-                shared_scores = Some(all);
-                (Lookup::Shared(all), Vec::new())
+                if shared_scores.is_empty() {
+                    shared_scores.resize(rows.div_ceil(bf_text::WINDOW), None);
+                }
+                for (w, b) in &blocks {
+                    shared_scores[*w] = Some(b.clone());
+                }
+                (Lookup::shared(blocks), Vec::new())
             }
             None => {
                 let hits = reader
@@ -563,10 +682,15 @@ pub(crate) async fn select(
     for c in &best {
         selected.insert(c.row);
     }
-    if let Some(all) = shared_scores {
-        // A winner's hit is its score in the shared array (0 when it matches no term).
+    if share.is_some() {
+        // A winner's hit is its score in its window's block (0 when it matches no term).
         for row in &selected {
-            let score = f32::from_bits(all[row as usize].load(Ordering::Relaxed));
+            let score = f32::from_bits(
+                shared_scores[row as usize / bf_text::WINDOW]
+                    .as_ref()
+                    .expect("a winner's window was scored")
+                    .0[row as usize % bf_text::WINDOW],
+            );
             if score > 0.0 {
                 all_hits.push(bf_text::SearchHit { row, score });
             }
