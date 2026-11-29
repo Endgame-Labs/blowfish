@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.95] - 2026-11-29
+
 ### Changed
 
 - **Cold strong ID lookups are 1.4 to 1.7 times faster.** A cold `id Eq` or short `id In` query (up to 256 IDs) with `consistency: strong` waited for the unindexed WAL tail to be confirmed before it began seeking the IDs in the checkpoint and reading their rows, about a third of the query. It now starts that seek and row read as soon as the manifest arrives, in parallel with the tail, warming the same caches the unchanged read path then uses, so answers are computed exactly as before. On S3 with a 32-entry tail, p50 is 1.37 to 1.48 times faster; with an 8-entry tail, 1.60 to 1.66 times; with no tail, 1.20 to 1.31 times. It runs only when the namespace is opened cold, and it is dropped when the tail rewrites every requested ID.
@@ -700,7 +702,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.94...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.95...HEAD
+[0.1.95]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.95
 [0.1.94]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.94
 [0.1.93]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.93
 [0.1.92]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.92
