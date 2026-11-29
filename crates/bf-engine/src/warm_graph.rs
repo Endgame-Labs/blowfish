@@ -1439,7 +1439,7 @@ pub(crate) fn walk_eligible(
                     k,
                     allowed.len(),
                     e.graph.len(),
-                    c.quality.serving.unwrap_or(c.quality.trial),
+                    crate::g36_switch::pin_ef().unwrap_or(c.quality.serving.unwrap_or(c.quality.trial)),
                 )
                 .is_some()
         })
@@ -1474,7 +1474,7 @@ pub(crate) async fn walk(
             k,
             mask.len(),
             entry.graph.len(),
-            c.quality.serving.unwrap_or(c.quality.trial),
+            crate::g36_switch::pin_ef().unwrap_or(c.quality.serving.unwrap_or(c.quality.trial)),
         ) {
             Some(ef) => ef,
             None => return Ok(None),
@@ -1592,7 +1592,7 @@ pub(crate) async fn search(
             if scope.trial {
                 c.quality.trial
             } else {
-                c.quality.serving.unwrap_or(c.quality.trial)
+                crate::g36_switch::pin_ef().unwrap_or(c.quality.serving.unwrap_or(c.quality.trial))
             },
         )
     };
@@ -1888,7 +1888,7 @@ pub(crate) async fn search_ids(
         }
         effort::tier_ef(
             entry.graph.len(),
-            c.quality.serving.unwrap_or(c.quality.trial),
+            crate::g36_switch::pin_ef().unwrap_or(c.quality.serving.unwrap_or(c.quality.trial)),
         )
     };
     if k == 0
