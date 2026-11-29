@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.92] - 2026-11-29
+
 ### Fixed
 
 - **A writer on v0.1.87 to v0.1.91 could re-upload the same text segment forever:** v0.1.87 (text format 8) began treating format-7 text objects, which the releases just before it wrote, as needing an upgrade, but the upgrade returns format 7 unchanged by design. So the first time a v0.1.87 to v0.1.91 writer opened a namespace holding one, its text upgrade uploaded an identical copy of the object under a new name about 700 times a minute without ever publishing a manifest, holding that namespace's indexer and writing objects without bound. Format 7 now counts as current, and an upgrade whose result would still need upgrading fails with an error instead of looping. If you ran v0.1.87 to v0.1.91 on such a bucket, upgrade now: the copies it left are unreferenced, and garbage collection removes them once they are older than the retention window. Namespaces created by v0.1.87 or later are not affected.
@@ -676,7 +678,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.91...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.92...HEAD
+[0.1.92]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.92
 [0.1.91]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.91
 [0.1.90]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.90
 [0.1.89]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.89
