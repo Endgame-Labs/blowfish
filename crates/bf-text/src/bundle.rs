@@ -1,4 +1,4 @@
-//! Dictionary bundles for text formats 5 to 8. Long postings and phrase positions precede
+//! Dictionary bundles for text formats 5 to 9 (format 9 is format 8 plus `subword::add`). Long postings and phrase positions precede
 //! bundles; short postings share their term's directory and dictionary read.
 use super::*;
 use fst::Streamer;
@@ -75,7 +75,13 @@ fn dictionary(
 /// Repack the builder's intermediate colocated bytes. Every posting and directory
 /// has exactly one final address; no old-format records or duplicate postings remain.
 pub(super) fn bundle(bytes: Vec<u8>, compressed_positions: bool) -> io::Result<Vec<u8>> {
-    bundle_as(bytes, compressed_positions, VERSION_SLIM)
+    subword::add(bundle_as(bytes, compressed_positions, VERSION_SLIM)?)
+}
+
+/// A format-8 segment: what v0.1.92 wrote (slim records, no stored subword index).
+#[cfg(any(test, feature = "legacy-fixtures"))]
+pub(super) fn format_eight(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    bundle_as(bytes, true, VERSION_SLIM)
 }
 
 #[cfg(any(test, feature = "legacy-fixtures"))]
