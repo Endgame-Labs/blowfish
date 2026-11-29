@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.93] - 2026-11-29
+
 ### Changed
 
 - **Cold token-set filters are 4.7 times faster: text segment format 9 stores the subword index.** `ContainsAllTokens` and `ContainsAnyToken` on WordV3 and WordV4 used to build each segment's subword index by scanning its whole term dictionary, so a cold query read every segment's dictionary. Format 9 writes that index beside the dictionary in small fenced chunks (about 1 percent of the text object), and a cold query reads only the chunks for its tokens. On a 10M-row namespace on S3, a cold one-token filter falls from 4,408 to 934 ms and from 2,562 to 1,297 MB read; three tokens and `ContainsAnyToken` are about 5 times faster. Answers are identical. New segments are written in format 9; formats 7 and 8 stay readable and are left as written, so existing segments gain as they are rewritten. **Format note:** v0.1.92 and older cannot read format-9 text segments, so after this release writes to a bucket, do not go back to an older binary.
@@ -682,7 +684,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.92...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.93...HEAD
+[0.1.93]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.93
 [0.1.92]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.92
 [0.1.91]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.91
 [0.1.90]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.90
