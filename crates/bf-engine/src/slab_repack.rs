@@ -314,7 +314,7 @@ impl Engine {
             Step::Nothing => Ok(Job::Done(None)),
             Step::Rebuild => Ok(Job::Rebuild),
             Step::Built(built) => self
-                .repack_install(ns, attr, built, drive)
+                .repack_install(ns, attr, *built, drive)
                 .await
                 .map(|r| Job::Done(Some(r))),
         }
@@ -442,7 +442,7 @@ impl Engine {
         let covered = plan.covered.clone();
         let (dir, pages) = recluster::slab_directories(store, ns, attr, &slabs, index == 0).await?;
         report.seconds = started.elapsed().as_secs_f64();
-        Ok(Step::Built(Built {
+        Ok(Step::Built(Box::new(Built {
             job,
             replaces: set.dir.key.clone(),
             set: SlabSet {
@@ -457,7 +457,7 @@ impl Engine {
             },
             report,
             started,
-        }))
+        })))
     }
 
     /// Stage a built tier for the indexer's next publication and wait for it (`drive` runs the
@@ -602,14 +602,14 @@ enum Step {
     Nothing,
     /// A tier of a layout the repack does not rewrite: rebuild its base over the live rows.
     Rebuild,
-    Built(Built),
+    Built(Box<Built>),
 }
 
 impl Step {
     #[cfg(test)]
     fn built(self) -> Built {
         match self {
-            Step::Built(b) => b,
+            Step::Built(b) => *b,
             _ => panic!("nothing was built"),
         }
     }
