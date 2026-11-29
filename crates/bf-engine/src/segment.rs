@@ -303,8 +303,26 @@ fn block(body: &mut Vec<u8>, bytes: &[u8]) -> Block {
     b
 }
 
+/// Run CPU work that borrows from the caller (so it cannot go to `spawn_blocking`) and fans out
+/// on the Rayon pool, without parking the async executor: on a multi-threaded runtime the
+/// worker hands its other tasks off first. A segment build is one future, so serial CPU steps
+/// inside it would otherwise leave every other core idle (Round W13 measured 29 s of it in
+/// the NQ load).
+pub(crate) fn parallel<R>(work: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
+/// One encoded block and, for a compressed one, its uncompressed length.
+type EncodedBlock = (Vec<u8>, Option<usize>);
+
 /// Document-v2 keeps dense-vector shape metadata, but no vector payload. Every string column
 /// is zstd level 3, independently per 256-row block; checksums cover the compressed bytes.
+/// Blocks encode and compress across the Rayon pool and are appended in order.
 fn encode_documents(schema: &Schema, rows: &[&Document]) -> Result<(Vec<u8>, u64), ApiError> {
     let mut body = Vec::new();
     let mut dir = Directory::default();
@@ -327,17 +345,24 @@ fn encode_documents(schema: &Schema, rows: &[&Document]) -> Result<(Vec<u8>, u64
                     | AttributeType::Array(bf_types::ScalarType::String)
             )
         );
-        let mut blocks = Vec::new();
-        for chunk in rows.chunks(BLOCK_ROWS) {
-            let data = encode(&chunk.iter().map(|d| d.get(name)).collect::<Vec<_>>())?;
-            let b = if compressed {
-                let encoded = zstd::bulk::compress(&data, 3).map_err(index_error)?;
-                let mut b = block(&mut body, &encoded);
-                b.uncompressed_length = Some(data.len());
-                b
-            } else {
-                block(&mut body, &data)
-            };
+        use rayon::prelude::*;
+        let encoded: Vec<Result<EncodedBlock, ApiError>> = rows
+            .par_chunks(BLOCK_ROWS)
+            .map(|chunk| {
+                let data = encode(&chunk.iter().map(|d| d.get(name)).collect::<Vec<_>>())?;
+                if compressed {
+                    let packed = zstd::bulk::compress(&data, 3).map_err(index_error)?;
+                    Ok((packed, Some(data.len())))
+                } else {
+                    Ok((data, None))
+                }
+            })
+            .collect();
+        let mut blocks = Vec::with_capacity(encoded.len());
+        for result in encoded {
+            let (bytes, uncompressed) = result?;
+            let mut b = block(&mut body, &bytes);
+            b.uncompressed_length = uncompressed;
             blocks.push(b);
         }
         dir.columns.insert(
@@ -700,6 +725,21 @@ impl IdFilter {
             .collect()
     }
 }
+/// Read what [`lookup_many`] reads for a tail's IDs: the small ID filter, and the ID list when it is
+/// small (a large list is read only when the filter finds a candidate). A speculative warm-up
+/// that runs before the tail's IDs are known; failures are ignored.
+pub(crate) async fn warm_shadow_check(store: &Storage, segment: &Segment) {
+    let small = segment
+        .files
+        .get("ids")
+        .is_some_and(|f| f.size <= crate::indexed::RANGED_IDS_BYTES);
+    let _ = futures::future::join(id_filter(store, segment), async {
+        if small {
+            let _ = ids(store, segment).await;
+        }
+    })
+    .await;
+}
 /// The segment's ID filter, or `None` for a segment built before filters existed.
 async fn id_filter(store: &Storage, segment: &Segment) -> Result<Option<Arc<IdFilter>>, ApiError> {
     let Some(file) = segment.files.get("idfilter") else {
@@ -870,6 +910,7 @@ impl PackedColumn {
         }
     }
     /// Append a vector for row `row` (rows must be pushed in ascending order).
+    #[cfg(test)]
     pub fn push(&mut self, row: u32, v: &[f32]) -> Result<(), ApiError> {
         self.dtype
             .pack(v, self.dims, &mut self.data)
@@ -878,6 +919,120 @@ impl PackedColumn {
         Ok(())
     }
 }
+/// A distinct value of a filter column, keyed without formatting it. Two values share a key
+/// exactly when `Value::to_string` gives the same text (numbers by representation: an unsigned
+/// integer, a negative one, or an `f64` by its bits), which is how the column deduplicated
+/// before this key existed.
+#[derive(Hash, PartialEq, Eq)]
+enum FilterKey<'a> {
+    Null,
+    Bool(bool),
+    Unsigned(u64),
+    Negative(i64),
+    Float(u64),
+    Text(&'a str),
+    /// Arrays and objects (and any number outside the three forms) by their JSON text.
+    Json(String),
+}
+impl<'a> FilterKey<'a> {
+    fn of(value: &'a Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::String(s) => Self::Text(s),
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    Self::Unsigned(u)
+                } else if let Some(i) = n.as_i64() {
+                    Self::Negative(i)
+                } else if let Some(f) = n.as_f64().filter(|_| n.is_f64()) {
+                    Self::Float(f.to_bits())
+                } else {
+                    Self::Json(value.to_string())
+                }
+            }
+            _ => Self::Json(value.to_string()),
+        }
+    }
+}
+
+/// The distinct values of one filter column with the rows holding each, in the column's sort
+/// order (values that compare equal, such as `1` and `1.0`, keep their JSON-text order).
+fn filter_values(rows: &[&Document], name: &str) -> Vec<(Value, RoaringBitmap)> {
+    let mut at: std::collections::HashMap<FilterKey, usize> = std::collections::HashMap::new();
+    let mut values: Vec<(Value, RoaringBitmap)> = Vec::new();
+    for (row, doc) in rows.iter().enumerate() {
+        let value = doc.get(name).unwrap_or(&Value::Null);
+        let i = *at.entry(FilterKey::of(value)).or_insert_with(|| {
+            values.push((value.clone(), RoaringBitmap::new()));
+            values.len() - 1
+        });
+        values[i].1.insert(row as u32);
+    }
+    values.sort_by(|a, b| {
+        filter::compare(&a.0, &b.0).then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+    });
+    values
+}
+
+/// Pack attribute `name` of `rows` into a column, decoding rows in parallel (a row's vector
+/// arrives as base64 or a JSON array, and decoding it is most of the cost). Every worker writes
+/// its rows straight into their place in one buffer, so the column is never held twice, and the
+/// first failing row's error is the one returned, as in a serial loop.
+fn pack_documents(
+    rows: &[&Document],
+    name: &str,
+    dims: usize,
+    dtype: bf_vector::VectorType,
+) -> Result<PackedColumn, ApiError> {
+    use rayon::prelude::*;
+    const CHUNK: usize = 256;
+    let width = dims * dtype.width();
+    let present: Vec<Vec<u32>> = rows
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(c, chunk)| {
+            (0..chunk.len())
+                .filter(|&i| chunk[i].get(name).is_some_and(|v| !v.is_null()))
+                .map(|i| (c * CHUNK + i) as u32)
+                .collect()
+        })
+        .collect();
+    let mut data = vec![0u8; present.iter().map(Vec::len).sum::<usize>() * width];
+    let mut slots = Vec::with_capacity(present.len());
+    let mut rest = data.as_mut_slice();
+    for part in &present {
+        let (slot, tail) = rest.split_at_mut(part.len() * width);
+        slots.push(slot);
+        rest = tail;
+    }
+    let results: Vec<Result<(), ApiError>> = present
+        .par_iter()
+        .zip(slots)
+        .map(|(part, slot)| {
+            let mut scratch = Vec::with_capacity(width);
+            for (k, &row) in part.iter().enumerate() {
+                let value = rows[row as usize].get(name).ok_or_else(corrupt)?;
+                scratch.clear();
+                dtype
+                    .pack(&bf_types::decode_vector(value)?, dims, &mut scratch)
+                    .map_err(index_error)?;
+                slot[k * width..(k + 1) * width].copy_from_slice(&scratch);
+            }
+            Ok(())
+        })
+        .collect();
+    for result in results {
+        result?;
+    }
+    Ok(PackedColumn {
+        dims,
+        dtype,
+        rows: present.concat(),
+        data,
+    })
+}
+
 /// One deterministic ANN recipe for new segments and restored independent ownership.
 pub(crate) fn ann_builder(
     dims: usize,
@@ -962,21 +1117,21 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     let id = segment_id();
     let prefix = format!("ns/{ns}/segments/{id}");
     let mut files = BTreeMap::new();
+    let t0 = std::time::Instant::now();
     let rows: Vec<&Document> = docs.values().map(|d| d.borrow()).collect();
+    crate::ann::task_stage(t0, "seg rows collected", &id);
     for (name, config) in schema {
         if let Some((dims, dtype)) = dense_type(config)
             && !delegated.contains(name)
             && !vectors.contains_key(name)
         {
-            let mut column = PackedColumn::new(dims, dtype);
-            for (i, row) in rows.iter().enumerate() {
-                if let Some(v) = row.get(name).filter(|v| !v.is_null()) {
-                    column.push(i as u32, &bf_types::decode_vector(v)?)?;
-                }
-            }
-            vectors.insert(name.clone(), column);
+            vectors.insert(
+                name.clone(),
+                parallel(|| pack_documents(&rows, name, dims, dtype))?,
+            );
         }
     }
+    crate::ann::task_stage(t0, "seg vectors packed", &id);
     // Index builds are CPU-bound: start them on blocking workers as soon as a column's blocks
     // are written, so they overlap with document encoding and uploads below.
     let mut ann_jobs = Vec::new();
@@ -993,9 +1148,14 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
         }
         let metric = vector_metric(metric);
         // Leaf clusters: sqrt(rows).
+        // The job emits the final `.bfa` object itself, so the repack does not run on the
+        // async executor after the join.
+        let sid = id.clone();
         let job = tokio::task::spawn_blocking(move || {
-            ann_builder(dimensions, metric, dtype, packed.rows.len())?
-                .build_packed(packed.rows, packed.data)
+            let blob = ann_builder(dimensions, metric, dtype, packed.rows.len())?
+                .build_packed(packed.rows, packed.data)?;
+            crate::ann::task_stage(t0, "seg ann clustered", &sid);
+            bf_vector::Fragment::build_ann(&blob)
         });
         ann_jobs.push((name.clone(), column, job));
     }
@@ -1010,11 +1170,14 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             fts_jobs.push((name.clone(), column, job));
         }
     }
-    let (bytes, meta) = encode_documents(schema, &rows)?;
+    crate::ann::task_stage(t0, "seg jobs spawned", &id);
+    let (bytes, meta) = parallel(|| encode_documents(schema, &rows))?;
+    crate::ann::task_stage(t0, "seg encode_documents", &id);
     files.insert(
         "docs".into(),
         put_file(store, format!("{prefix}/docs.bfc"), bytes, meta).await?,
     );
+    crate::ann::task_stage(t0, "seg docs put", &id);
     let ids: Vec<_> = docs.keys().cloned().collect();
     let filter = IdFilter::build(&ids);
     files.insert(
@@ -1037,24 +1200,24 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
         "ids".into(),
         put_value(store, format!("{prefix}/ids.bfi"), &IdIndex { ids }).await?,
     );
+    crate::ann::task_stage(t0, "seg ids put", &id);
     let mut body = vec![];
     let mut dir = Directory::default();
-    for (name, cfg) in schema {
-        if name != "id" && cfg.filterable != Some(true) {
-            continue;
-        }
-        let mut values: BTreeMap<String, (Value, RoaringBitmap)> = BTreeMap::new();
-        for (row, doc) in rows.iter().enumerate() {
-            let value = doc.get(name).unwrap_or(&Value::Null);
-            values
-                .entry(value.to_string())
-                .or_insert_with(|| (value.clone(), RoaringBitmap::new()))
-                .1
-                .insert(row as u32);
-        }
-        let mut values: Vec<_> = values.into_values().collect();
-        values.sort_by(|a, b| filter::compare(&a.0, &b.0));
-        let b = block(&mut body, &encode(&values)?);
+    let filterable: Vec<&String> = schema
+        .iter()
+        .filter(|(name, cfg)| *name == "id" || cfg.filterable == Some(true))
+        .map(|(name, _)| name)
+        .collect();
+    // Each filterable column is independent: build and encode them across the pool.
+    let encoded = parallel(|| {
+        use rayon::prelude::*;
+        filterable
+            .par_iter()
+            .map(|name| encode(&filter_values(&rows, name)))
+            .collect::<Vec<_>>()
+    });
+    for (name, encoded) in filterable.into_iter().zip(encoded) {
+        let b = block(&mut body, &encoded?);
         dir.columns.insert(
             name.clone(),
             Column {
@@ -1065,6 +1228,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             },
         );
     }
+    crate::ann::task_stage(t0, "seg filters built", &id);
     let (bytes, meta) = finish(body, &dir)?;
     files.insert(
         "filters".into(),
@@ -1083,14 +1247,16 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             );
         }
     }
+    crate::ann::task_stage(t0, "seg filters put+trigram", &id);
     crate::sparse::build(store, &prefix, schema, docs, &mut files).await?;
+    crate::ann::task_stage(t0, "seg sparse", &id);
     // Await each index and upload it as soon as it is ready, all of them at once.
     let mut uploads = Vec::new();
     for (name, column, job) in ann_jobs {
-        let (store, prefix) = (store.clone(), prefix.clone());
+        let (store, prefix, sid) = (store.clone(), prefix.clone(), id.clone());
         uploads.push(Box::pin(async move {
-            let bytes = job.await.map_err(index_error)?.map_err(index_error)?;
-            let (bytes, meta) = bf_vector::Fragment::build_ann(&bytes).map_err(index_error)?;
+            let (bytes, meta) = job.await.map_err(index_error)?.map_err(index_error)?;
+            crate::ann::task_stage(t0, "seg ann job joined", &sid);
             let file = put_file(&store, format!("{prefix}/ann.{column}.bfa"), bytes, meta).await?;
             Ok::<_, ApiError>(vec![(format!("annv2:{name}"), file)])
         })
@@ -1099,9 +1265,10 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             >);
     }
     for (name, column, job) in fts_jobs {
-        let (store, prefix) = (store.clone(), prefix.clone());
+        let (store, prefix, sid) = (store.clone(), prefix.clone(), id.clone());
         uploads.push(Box::pin(async move {
             let (bytes, metadata_len, header) = job.await.map_err(index_error)??;
+            crate::ann::task_stage(t0, "seg fts job joined", &sid);
             let mut file = put_file(
                 &store,
                 format!("{prefix}/fts.{column}.bft"),
@@ -1113,18 +1280,19 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             Ok::<_, ApiError>(vec![(format!("fts:{name}"), file)])
         }));
     }
-    files.extend(
-        futures::future::try_join_all(uploads)
-            .await?
-            .into_iter()
-            .flatten(),
-    );
-    let live = put_value(
-        store,
-        format!("{prefix}/live.00000000000000000000.bfl"),
-        &(0..row_count).collect::<RoaringBitmap>(),
+    // The live-rows object does not depend on any index: write it alongside them.
+    let (uploaded, live) = futures::future::try_join(
+        futures::future::try_join_all(uploads),
+        put_value(
+            store,
+            format!("{prefix}/live.00000000000000000000.bfl"),
+            &(0..row_count).collect::<RoaringBitmap>(),
+        ),
     )
     .await?;
+    files.extend(uploaded.into_iter().flatten());
+    crate::ann::task_stage(t0, "seg uploads done", &id);
+
     Ok(Segment {
         id,
         wal_start: start,
@@ -2341,3 +2509,115 @@ mod id_filter_tests {
 #[cfg(test)]
 #[path = "document_tests.rs"]
 mod document_tests;
+
+#[cfg(test)]
+mod build_parallel_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The column build before typed keys: a `BTreeMap` keyed by each value's JSON text.
+    fn filter_values_reference(rows: &[&Document], name: &str) -> Vec<(Value, RoaringBitmap)> {
+        let mut values: BTreeMap<String, (Value, RoaringBitmap)> = BTreeMap::new();
+        for (row, doc) in rows.iter().enumerate() {
+            let value = doc.get(name).unwrap_or(&Value::Null);
+            values
+                .entry(value.to_string())
+                .or_insert_with(|| (value.clone(), RoaringBitmap::new()))
+                .1
+                .insert(row as u32);
+        }
+        let mut values: Vec<_> = values.into_values().collect();
+        values.sort_by(|a, b| filter::compare(&a.0, &b.0));
+        values
+    }
+
+    fn docs(values: Vec<Value>) -> Vec<Document> {
+        values
+            .into_iter()
+            .map(|v| {
+                let mut d = Document::new();
+                d.insert("a".into(), v);
+                d
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typed_filter_keys_encode_the_same_bytes_as_text_keys() {
+        let mut values = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(0.0),
+            json!(-0.0),
+            json!(1),
+            json!(1.0),
+            json!(-1),
+            json!(-1.5),
+            json!(u64::MAX),
+            json!(i64::MIN),
+            json!(2.5e300),
+            json!("1"),
+            json!("null"),
+            json!("a\"b"),
+            json!(""),
+            json!([1, 2]),
+            json!([1.0, 2.0]),
+            json!(["x"]),
+            json!({"k": 1}),
+            json!([]),
+        ];
+        // Repeats, in a scrambled order, so rows share values.
+        let base = values.clone();
+        for i in 0..200 {
+            values.push(base[(i * 7 + i / 3) % base.len()].clone());
+        }
+        let rows = docs(values);
+        let refs: Vec<&Document> = rows.iter().collect();
+        let want = encode(&filter_values_reference(&refs, "a")).unwrap();
+        let got = encode(&filter_values(&refs, "a")).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&want),
+            String::from_utf8_lossy(&got)
+        );
+        // A column absent from every document is all null.
+        let want = encode(&filter_values_reference(&refs, "missing")).unwrap();
+        assert_eq!(want, encode(&filter_values(&refs, "missing")).unwrap());
+    }
+
+    #[test]
+    fn parallel_packing_matches_a_serial_loop_and_reports_the_first_bad_row() {
+        let dims = 8;
+        let dtype = bf_vector::VectorType::F16;
+        let mut rows: Vec<Document> = (0..1500)
+            .map(|i| {
+                let mut d = Document::new();
+                if i % 11 != 0 {
+                    let v: Vec<f32> = (0..dims)
+                        .map(|k| ((i * 13 + k) % 17) as f32 * 0.25)
+                        .collect();
+                    d.insert("vector".into(), json!(v));
+                }
+                d
+            })
+            .collect();
+        let refs: Vec<&Document> = rows.iter().collect();
+        let mut serial = PackedColumn::new(dims, dtype);
+        for (i, row) in refs.iter().enumerate() {
+            if let Some(v) = row.get("vector").filter(|v| !v.is_null()) {
+                serial
+                    .push(i as u32, &bf_types::decode_vector(v).unwrap())
+                    .unwrap();
+            }
+        }
+        let got = pack_documents(&refs, "vector", dims, dtype).unwrap();
+        assert_eq!((got.rows, got.data), (serial.rows, serial.data));
+        // Two bad rows in different chunks: the lower row's error comes back.
+        rows[300].insert("vector".into(), json!([1.0, 2.0, 3.0]));
+        rows[1200].insert("vector".into(), json!("!!not base64!!"));
+        let refs: Vec<&Document> = rows.iter().collect();
+        let err = pack_documents(&refs, "vector", dims, dtype).err().unwrap();
+        assert_ne!(err.to_string(), "invalid base64 vector");
+    }
+}

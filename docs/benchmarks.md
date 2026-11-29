@@ -20202,6 +20202,43 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW35: batched BM25 window scoring (stopped at the profile: the window loop is about 19 percent of the query-thread samples, and the biggest cost is elsewhere)
+
+No code changed. Sol's idea was a scorer that walks the posting spans for a batch of windows at once and fuses candidate selection with scoring. The brief's gate was: stop unless candidate generation plus scoring across windows is at least 20 percent of warm 16-client CPU. **It is about 19 percent of the samples perf attributes to the server's user code (and under 12 percent of every sample, kernel included), and a fused scorer could only remove part of that, so I stopped.** The profile points at a different part of `search_internal`: the setup pass that scores every posting of the small terms.
+
+### Setup
+
+Local, this VM (load 5 to 9 from other workers). v0.1.93 `scale-server` release build (`debug = 1`), fixture `tmp/msmarco-1m-v021/store` copied to local disk (read only), 2 GiB raw cache, 4,000-byte blocks, server on CPUs 0 to 5 with two Rayon and two Tokio workers, `concurrent_bm25` on CPUs 6 and 7, the held-out odd-indexed 500 queries eight times per pass with every reply checked against truth (ordered IDs and score bits), two 1-client prewarm passes. Baseline on this VM: 1 client 485 to 573 q/s (p50 1.48 to 1.79 ms), 16 clients 2,715 to 3,086 q/s (p50 4.7 to 5.3 ms, p90 7.5 to 9.0 ms), RSS 0.5 GB. That matches BW31's 2,643 q/s.
+
+Profile: `perf record -F 1999` on the server PID (no call graphs) over eight 16-client passes. The 35,265 samples include 12,758 kernel or unresolved ones (the Tokio workers' network calls). I took the 8,939 samples inside the `search_internal` closure (45.9 percent of the samples `perf report` counts, as in BW31), mapped each instruction offset with `addr2line -i`, and took the outermost `segment.rs` line inside the closure. The table scales each bucket to that 45.9 percent.
+
+### Where `search_internal` goes (percent of `perf report` samples)
+
+| Part (lines of `segment.rs` at v0.1.93) | Share |
+| --- | ---: |
+| **Setup: score every posting of each small term into `row_bounds`** (`score_cached` 7.3, `row_bounds.add` 5.1, window maxima 1.8) | **14.4** |
+| Setup: fold `row_bounds` into window maxima | 4.2 |
+| Setup: term lookup, memo, spans | 3.4 |
+| Setup: dense bounds into `best` | 1.8 |
+| Window loop: scoring dense terms (`dense.get`, `score_cached`) | 6.3 |
+| Window loop: scoring sparse terms | 4.5 |
+| Window loop: dense candidate bit check | 2.2 |
+| Window loop: competitive filter (`allowed`, `row_bounds`) | 1.8 |
+| Window loop: candidate generation from the essential terms | 1.4 |
+| Window loop: top-k heap | 1.3 |
+| Window loop: bound sort, prefetch list, batch selection, window head | 1.9 |
+| Unattributed | 2.4 |
+
+Outside the closure: `cache_windows` (the per-query span vector for each non-dense term) 3.2, `Postings::window` 3.0, `crc32fast` 2.1, `select_nth_unstable` and its small sort 2.0, `Rows` drop 1.4, `SearchTerm::bound` 1.2, the bound sort's insertion sort 1.1, `malloc` and `free` 1.4.
+
+- **The window loop is 19.3 percent inside the closure, about 26 if all of `Postings::window`, `bound`, and the sorts are charged to it.** Of that, candidate generation is only 1.4 (plus the 2.2 dense bit check), so fusing "selection with scoring" has nearly nothing to fuse: **scoring is 10.8 and the rest is overhead around it**. A batched scorer would still read each dense byte and add each term's `f32` in the same order, so it could save the per-window bookkeeping (about 5 to 6 percent of the total) and not the loads. That bounds the idea near 1.05 times, against a pass bar of 1.2 times.
+- **The largest single part is setup, not windows.** The small-term pass (14.4 plus the 4.2 fold) is 18.6 percent. It scores each posting of every small term (`lengths[row]` and the saturation table, then a scatter into `row_bounds`), and the window loop scores the same postings again for the rows that survive. Reusing those scores needs one stored `f32` per small-term posting added in dictionary order (the sums in `row_bounds` mix terms in a different order than the final `f32` additions, so they cannot be reused). That would remove part of the 4.5 percent sparse scoring and cost writes in the setup, which is the same size as the gain. `cache_windows` (3.2 percent) is the other visible fixed cost, and I did not look at it.
+- **No single part is 20 percent, and none is a clear 1.2 times.** Halving the whole small-term setup would give about 1.10 times at 16 clients; I did not build it, because the idea in the brief (windows) is not where the time is, and BW5 and BW6 already took the per-window `partition_point` out.
+
+### Not done
+
+No A/B (nothing to compare), no debug workspace tests and no workspace clippy (no code changed, docs only on top of v0.1.93, as BW31). Not measured: cold, and the small-term setup change above.
+
 ## Round BW34: grouped BM25 stops when the page is full (1.7 to 2.7 times at 1 client), weight sweeps share their text (1.3 to 1.6 times bundles per second at 16 clients), and tie-heavy boosts skip tied windows (2 to 3 times)
 
 No setting (SPEC 25) and no format change. All three keep identical ordered IDs and score bits.
@@ -21747,3 +21784,412 @@ flipped each repetition. **base** is v0.1.92 (9cdaeea), **w12c** is W12c's last 
 - **Decision:** by the rule (neither arm meets the bar, so keep the higher 16-client rows per second), **half** stays. The edge over w12c is 1.4 percent on medians, far inside the noise, so this is
   closer to a coin flip than a win; half's 429s and p90 at 16 clients are worse than w12c's. If the 16-client bar matters, the answer is the base's pacing as shipped in v0.1.92 (W12b),
   which beat both arms here, and the coordinator may prefer to revert W12c and W12d. I did not change the window or the flush mark.
+
+## Round WS1: skip WAL bodies that cannot touch a cold ID lookup (stopped at the measure step: at most about 20 percent)
+
+Hypothesis (Sol, `briefs/ideas/1325-sol.md` #2): a commit record carries a small touched-ID filter, so a cold strong `id Eq` or short `id In`
+confirms every slot but fetches only the bodies that may name its IDs. Kill line: skipping could save under 25 percent of cold p50. It
+saves 14 to 24 percent here, and its ceiling (the whole body phase) is about 21 percent, so the round stopped before the full gate. No
+production code was merged; the prototype (a Bloom filter per commit record plus a query-local partial snapshot) was not kept.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64, Rust 1.100.1, Clang 19, NumKong stub), about 0.75 hours (roughly $0.40), S3 in the same
+region. `crates/bf-engine/examples/ws1_tail.rs` builds a namespace of 2,000 indexed rows plus a 32-entry unindexed tail: each entry is 40 rows
+of 4 KB random text (about 120 KB stored, so every body is out of line) plus a few designated IDs, so a lookup touches 0, 1, 4, or all 32 bodies
+(`eq0 eq1 eq4 eqall`, and the 10-ID `in0 in1 in4 inall`; the tail also overwrites one base row and deletes another). A cold sample is a fresh process
+(new store handle and engine) running one strong lookup ordered by ID. `bench/ws1/pairs.py` alternates the two builds, 20 pairs per case. Baseline
+is v0.1.92 (9cdaeea); the candidate is the prototype. Both read the same namespace, which the candidate wrote, so the baseline ignored the
+added record fields (confirming a v0.1.92 reader accepts the new records).
+
+### What a commit record carries (read from `crates/bf-wal`)
+
+`CommitRecord` is a JSON slot: `write_id`, `payload_seq`, `committed_at`, `tombstone`, `inline` (the whole entry when it is at most 64 KiB
+uncompressed), `redacted`, and `payload_bytes` (stored size of the out-of-line body). It has no `deny_unknown_fields`, so an added optional field is
+ignored by v0.1.92. Replay needs the body of every record that is not a tombstone, because the state takes the **schema, metric, and timestamps
+from the last batch applied** (not a delta) and drops attributes from earlier documents when a later schema lacks them. Writes are resolved before
+they are persisted (delete-by-filter, patch, and conditional writes arrive as explicit upserts and deletes), so the IDs of a body's batches are all
+it changes in a document. A skipped body is therefore safe when its IDs miss the probe, its (schema, metric) equals the last entry's, and the last
+entry is read; copy entries (version 8 write IDs) install a pin and must always be read.
+
+### Where the time goes (cold p50, ms, 20 pairs)
+
+Baseline v0.1.92 on the 32-entry tail, all cases within noise of each other: 303 to 356 ms (first run below), snapshot about 195 to 225 ms and
+execution (segment ID index, live bitmap, hydrating the row) about 85 to 105 ms. Inside the snapshot, traces of the candidate show the slot scan
+finishing at **90 to 110 ms** (the listing plus the confirming slot reads; this does not shrink) and the tail ending at 150 to 170 ms when all 32
+bodies are fetched, so **the bodies cost about 57 to 66 ms: 20 to 22 percent of the query**. A lookup touching one body ends its tail at 110 to
+155 ms, saving about 40 to 55 ms.
+
+Control (the first run: the prototype's skipping was not yet taking effect, so both arms read all 32 bodies; this is the harness noise floor):
+
+| Case | Base p50 | Cand p50 | Ratio |
+| --- | ---: | ---: | ---: |
+| eq0 | 309.5 | 318.3 | 0.97x |
+| eq1 | 355.9 | 332.0 | 1.07x |
+| eq4 | 319.1 | 314.2 | 1.02x |
+| eqall | 315.5 | 309.4 | 1.02x |
+| in0 | 302.6 | 312.7 | 0.97x |
+| in1 | 308.7 | 328.5 | 0.94x |
+| in4 | 316.7 | 322.2 | 0.98x |
+| inall | 305.3 | 316.3 | 0.97x |
+
+With skipping (31 of 32 bodies skipped for 0 hits, 27 for 1 and 4 hits; every reply digest identical to the baseline's):
+
+| Case | Base p50 / p90 | Cand p50 / p90 | Speedup |
+| --- | ---: | ---: | ---: |
+| eq0 (0 bodies) | 325.0 / 458.8 | 262.0 / 384.6 | 1.24x |
+| eq1 (1 body) | 315.5 / 331.2 | 257.2 / 297.5 | 1.23x |
+| eq4 (4 bodies) | 303.8 / 357.7 | 266.0 / 1060.1 | 1.14x |
+| in1 | 310.5 / 350.4 | 257.6 / 275.1 | 1.21x |
+| in4 | 315.4 / 334.3 | 267.4 / 292.2 | 1.18x |
+| eqall (all 32 bodies) | 292.7 / 315.6 | 297.7 / 343.0 | 0.98x |
+
+Even a perfect skip leaves the slot scan, the manifest read, and the segment work, so the best case is about 21 percent of p50 (1.27x), below the
+1.3x bar. Starting the last body early (it must always be read for the schema) would recover a few milliseconds, not 10 percent. Two limits make
+it smaller in practice: only **out-of-line** bodies (over 64 KiB uncompressed) have a GET to skip, since inline entries ride in the slot; and
+the saving grows with body size, so the 120 KB bodies here are close to the best case for a 32-entry tail. A tail of small writes gains nothing.
+
+Not measured (stopped before the gate): write throughput at 4 and 16 clients. Commit records written by the prototype were 434 bytes on average
+(p50 316, max 4,227), the filter being about 12 bits per ID (86 base64 characters for 41 IDs).
+
+### Prototype design (for a later round that finds a bigger win)
+
+Per record: a Bloom filter of the keys of the IDs upserted or deleted (up to 4,096 IDs, 12 bits and 8 probes each) and a hash of the entry's
+(schema, metric). A key puts a number and its decimal string, and every spelling of a UUID, in one class. A reader probing at most 64 integer or
+string IDs skips a body only if it is out of line, not redacted, not the last, its schema hash equals the last record's, and the filter says no.
+The partial state is query-local (`NamespaceState::partial`, never published), and a background full catch-up warms the namespace after the
+query. Performance counters (`approx_namespace_size`, `exhaustive_search_count`) count only the replayed bodies. Reasons it stopped: the gate
+was not reachable, and the design adds a format field, a second replay path, and a background warm for at most about 20 percent.
+
+## Round WS2: a cold strong ID lookup seeks the checkpoint while the WAL tail is confirmed (shipped: 1.37 to 1.66 times faster cold p50)
+
+Hypothesis (Sol, `briefs/ideas/1525-sol.md` #1): start a strong `id Eq` or short `id In` lookup's ID seek and row hydration when the manifest
+arrives, in parallel with the slot scan and the body reads, and apply the confirmed tail on top. Pass line: at least 1.25 times cold p50 on the
+32-entry tails, no case more than 3 percent slower, identical answers.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64), S3 in the same region, WS1's namespace (`crates/bf-engine/examples/ws1_tail.rs`: 2,000
+indexed rows plus a tail of 0, 8, or 32 entries of 40 rows with 4 KB text each, so every body is out of line). Each tail size is its own store
+prefix: a second `build` in a prefix started a background indexer that indexed the first namespace's tail, which a first attempt hit (13 GETs and
+95 ms instead of 71 and 300), so the namespaces are kept apart. Baseline is v0.1.93 (plus trace markers), candidate is this round's commit; both
+run the same example against the same namespace, one fresh process per sample, alternating order, 20 pairs per case. `eq0` and `in0` touch no tail
+body, `eq4` and `in4` touch 4 of them (an ID written in four entries; the `in` lists have 10 IDs). Every reply digest, cold and warm, matched
+across both arms in every sample.
+
+### Where the time went (measure step, v0.1.93, 32-entry tail, ms from query start)
+
+The manifest arrives at 26 to 33. The checkpoint warm (docs footers) ends 25 to 57 after it. The slot scan and the bodies end at 210 to 280. Only then
+did the segment work start: the ID seek (`filter_live`, 51 to 61 ms), the shadow check of the tail's IDs against the segment (`lookup_many`: the ID filter
+and the ID list, about 41 ms), and hydrating the row (under 1 ms here, its blocks were warm). About 95 to 100 ms, nearly a third of the query, ran
+after the tail although none of it depends on the tail's content. With no tail, the ID seek still began only after the checkpoint warm finished, 25 ms
+after the manifest.
+
+### What changed
+
+`OpenHint` (the snapshot's warm wave, which starts when the manifest arrives and runs beside the tail read) now carries the request when it is a
+strong ordered `id Eq` or `id In` of at most 256 IDs (`streaming::speculates`). For each checkpoint segment `streaming::speculate` runs the scan's own
+reads against the checkpoint: the ID seek, the hydration of the rows it finds (the same columns and 256-row blocks as `scan`), and the reads the tail's
+shadow check will make (the segment's ID filter, and its ID list when that is at most 128 KB, `segment::warm_shadow_check`). The results land in the
+predicate and block caches that `scan` reads through, and reads in flight are shared, so the unchanged scan applies the confirmed tail on top of
+identical bytes. That makes the answer the same as before by construction: overwrites, deletes, patches, conditional writes, deletes by filter, and a
+schema change all go through the same shadow and overlay code as today; a tail that changes the schema changes the cache keys, so the scan simply
+misses. A row the tail overwrites or deletes was fetched for nothing (wasted bytes, never a wrong row), and a tail that touches every requested ID
+drops the fetched rows with the cache. Tests: `tests/id_lookup_speculation.rs` (each tail operation against the exhaustive evaluator on a cold engine)
+and `streaming::speculation_tests` (which requests speculate).
+
+### Results (cold p50 / p90 in ms, 20 alternating pairs)
+
+| Tail | Case | Base p50 / p90 | Cand p50 / p90 | Speedup | GETs (median) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 | eq0 | 315.7 / 369.7 | 220.3 / 285.5 | 1.43x | 71 to 71 |
+| 32 | eq4 | 317.7 / 339.0 | 218.4 / 270.1 | 1.45x | 71 to 71 |
+| 32 | in0 | 321.4 / 372.4 | 217.5 / 229.6 | 1.48x | 72 to 72 |
+| 32 | in4 | 327.0 / 378.0 | 238.3 / 320.6 | 1.37x | 72 to 72 |
+| 8 | eq0 | 248.2 / 263.4 | 153.2 / 183.7 | 1.62x | 23 to 23 |
+| 8 | eq4 | 251.1 / 283.1 | 151.7 / 166.4 | 1.66x | 23 to 23 |
+| 8 | in0 | 252.3 / 388.4 | 157.2 / 191.6 | 1.60x | 24 to 24 |
+| 8 | in4 | 244.3 / 253.9 | 151.4 / 168.3 | 1.61x | 24 to 24 |
+| 0 | eq0 | 115.7 / 140.0 | 88.1 / 117.0 | 1.31x | 6 to 8 |
+| 0 | eq4 | 108.2 / 121.8 | 90.3 / 102.0 | 1.20x | 6 to 8 |
+| 0 | in0 | 116.0 / 139.5 | 92.8 / 98.5 | 1.25x | 7 to 9 |
+| 0 | in4 | 115.0 / 133.1 | 93.7 / 112.7 | 1.23x | 7 to 9 |
+
+No case is slower, and every 32-entry case clears 1.25 times. The GET count is unchanged with a tail (the shadow check's two GETs happened anyway, now earlier);
+with no tail it rises by 2 (the ID filter and the small ID list, read for a tail that does not exist). `eq4`/`in4` do not differ from `eq0`/`in0` because the bodies
+are read in the same wave whichever IDs they hold (WS1). The segments here are one tiny segment; a real checkpoint adds segments and bigger blocks, all of which the
+speculation reads concurrently, so the saving there is the seek and hydration time that previously followed the tail.
+
+Warm repeat (the same lookup again in the same process, median of 300 per sample, 10 pairs): 9.3 to 9.5 ms (eq0, 32-entry tail), 8.9 to 9.0 (in4, 32), and 9.3 to 9.1
+(eq0, no tail): within 2 percent, as expected (a warm strong lookup is one HEAD probe, and the hint is built but not run). The run cost about 1.9 hours of one c7gn.2xlarge
+(roughly $1); the instance, key pair, security group, and `tmp/ws2-20261129/` prefix are deleted.
+
+### Addendum (Round WS2b): review fixes
+
+An independent review found no wrong-answer path. Four fixes:
+
+1. **Warm opens no longer speculate.** `OpenHint::for_request` builds the ID speculation only under the same condition that prefetches an ANN scan (a cold open: no resident checkpoint). With a resident checkpoint the query searches it concurrently with the snapshot, so a second hydration only duplicated decode and predicate work. Unit test: `snapshot::id_lookup_gate_tests`.
+2. **A tail that shadows every requested ID cancels the speculation.** The speculation now runs as its own future in the snapshot wave (`snapshot.rs`, beside the tail read and the warm tasks). When the tail is confirmed and its upserts and deletes (already resolved to IDs in the WAL batches) cover every requested ID, `streaming::tail_shadows_every_id` fires a `Notify` and the speculation is dropped at its next await. The seek and hydration already run in that order (hydration starts after the seek), so a cancel before the seek ends skips the row reads. A wrong answer from the predicate costs time only. This was cheap, so no separate cost measurement was needed. Unit test: `streaming::speculation_tests`; the slow-seek case in `tests/id_lookup_speculation.rs` checks the answer against the exhaustive evaluator.
+3. The `speculates` docstring now says it covers strong and eventual reads.
+4. **Tests that prove the speculation runs** (`tests/id_lookup_speculation.rs`): a probing `ObjectStore` holds every WAL read while a cold lookup runs, waits until segment reads appear (the query cannot finish without them), then releases the tail and asserts that the scan made zero new segment reads, for no tail and for a short tail. With `speculate` forced to a no-op both fail (1 read before the tail, 4 or 5 after). New cases: a multi-segment namespace whose first segment has `live_generation != 0` (asc and desc), and the conditional write and delete-by-filter case now asserts its result (its old comment was wrong: 300 % 7 = 6, so the condition held).
+
+Not re-measured: the cold path is the same reads in the same wave (the speculation moved from a warm task to a sibling future in the same join), and the only changes are a drop on full shadow and no speculation on a warm open, which WS2's warm repeat showed was already within 2 percent.
+
+## Round W13: the serial steps in a bulk segment build (1.26 times the rows per second at 16 clients, 1.15 times at 4, with a lower p90 and less memory at both)
+
+W12b left the indexer as the limit of a saturated bulk load: segment builds took 66 to 76 s of the NQ load, and doubling the Rayon pool from 4 to 8
+threads cut that by only 10 s. Neon's 11:25 idea named four serial steps (zstd of the document blocks, the `build_ann` repack, the `ann-dirv2` rebuild per
+flush, and `value.to_string()` keys in `filter.bfx`). This round timed them first.
+
+### Method
+
+One on-demand c7gd.2xlarge (Graviton3, eight cores, 16 GiB, local NVMe), us-west-2, a private S3 prefix in the same region, the W11 harness
+(`w11_run.sh`: W4's 537 bodies of 5,000 rows, 1,024-dimension f16 cosine, four Tokio workers, 4 GiB memory cache, default 2 GB unindexed window, one
+1-row probe write a second, a final strong `Count`). **The Rayon pool is `RAYON_NUM_THREADS=8`, one thread per core, which is what an unset deployment
+gets.** (`w11_run.sh` defaults the variable to 4 when it is unset in the caller's environment, so the first trace below ran at 4, and every paired run passes 8
+explicitly.) The base is the v0.1.92 tag. Arms alternate on the same instance. Stage timers are `BF_TRACE_STAGES=1` (new points in the segment build:
+`seg ...` and `bs ...` lines). New scripts: `w13_queries.py` (ANN queries during the load, and a dump of exact and approximate answers after it) and
+`w13_compare.py` (one row per run, and a cross-arm answer comparison).
+
+### Trace: the four named steps are 11.5 s, but two unnamed serial steps are 29 s
+
+v0.1.92 plus timers, 16 clients, Rayon pool of 4 (a load of 101.6 s at 26.4K rows per second; CPU 42 percent busy on average). 14 indexer passes
+of 7.3 to 9.2 s each, 20 segments. Seconds on the critical path, summed over the load:
+
+| Step | Seconds | Note |
+| --- | ---: | --- |
+| Neon 1: zstd in `encode_documents` | 0.2 | the NQ load has no string columns, so nothing is compressed |
+| Neon 2: `build_ann` repack on the async thread | 6.8 | 0.5 to 1.0 s per segment, after the ANN job joined |
+| Neon 3: `ann-dirv2` rebuild per flush | 2.1 | 0.1 to 0.2 s per pass: it reads only the new fragments' footers, so it is not quadratic at 20 segments |
+| Neon 4: `filter.bfx` keys | 2.4 | 0.1 to 0.25 s per segment (only the `id` column here) |
+| The four together | 11.5 | under the round's 15 s stop line |
+| Not named: packing every row's vector out of its document (`decode_vector`, serial) | 20.6 | 1.4 to 1.6 s per large segment, on the async thread |
+| Not named: `build_segments` sizing each document with `serde_json::to_vec` | 8.8 | 0.6 to 0.8 s per pass, before any segment starts |
+
+A pass was 0.3 s of claim, 0.8 s of sizing, 1.5 s of vector packing, 2.6 s of ANN build (the only parallel part), 0.9 s of `build_ann`, 1.0 s of upload, and 0.5 s of
+publish. The two segments of a group are futures of one task, so each serial step also stalled the other segment. The coordinator agreed to continue.
+
+### Change
+
+All of it in the one build path, with no setting and no bucket format change:
+
+- **Sizing** (`indexer::build_segments`): a document's JSON length is counted with a counting writer (no `Vec`) and the documents are counted across the Rayon pool.
+- **Vector packing** (`segment::pack_documents`): rows decode in parallel, and each worker writes into its own slice of one buffer (no second copy of the column).
+- **`encode_documents`**: 256-row blocks encode and compress across the pool (zstd level 3, unchanged) and are appended in order, so `docs.bfc` is byte-identical.
+- **`filter.bfx`**: the columns build in parallel, keyed by a typed `FilterKey` (unsigned, negative, float bits, `&str`, or JSON text for arrays) instead of `Value::to_string()`, then
+  sorted by the same comparison with the JSON text as the tie-break, so the encoded bytes equal the old ones (a unit test compares them over mixed types, repeats, and an absent column).
+- **ANN object**: the blocking job returns the final `.bfa` object (`Fragment::build_ann` runs inside it), so nothing is repacked on the async thread. In-pool it takes 0.24 s.
+- **`live` object**: written alongside the index uploads instead of after them (+1 percent).
+- The CPU-bound steps run through `segment::parallel`, which uses `block_in_place` on a multi-threaded runtime so the worker's other tasks move off first.
+
+Not done: the `ann-dirv2` deferral. After the fixes it is 0.15 s of a 4.3 s pass at 20 segments (3.5 percent), and the coordinator agreed to skip it.
+An 8 MiB part size for the ANN upload made no difference (38.3K against 38.2K rows per second, one run each), so the upload stays as it was.
+
+### Paired results (alternating, same instance, Rayon pool 8, no queries during the load)
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Lone write p50 / p90, ms | Segment-build wall, s | Peak RSS, GB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16 | v0.1.92 | 31,227, 30,923 | 2,558, 2,571 / 3,447, 3,475 | 1,747, 1,688 / 2,346, 2,427 | 65.0, 66.3 | 4.96, 5.00 |
+| 16 | W13 | 39,336, 38,813 | 2,012, 2,066 / 2,419, 2,480 | 1,363, 1,443 / 1,781, 1,663 | 50.7, 52.3 | 4.44, 4.45 |
+| 4 | v0.1.92 | 30,380, 29,547 | 602, 611 / 884, 914 | 533, 524 / 788, 780 | 65.5, 65.5 | 4.12, 4.08 |
+| 4 | W13 | 35,146, 33,513 | 530, 563 / 679, 718 | 419, 396 / 558, 636 | 51.8, 52.7 | 2.94, 2.89 |
+
+Every run's final strong `Count` equalled the loaded rows plus the acknowledged probes. Against the bars:
+
+- **Rows per second at 16 clients, at least 1.25 times: met, 1.257 times** (39,075 against 31,075). Earlier candidate builds (before the `live` change) measured 1.22 to 1.24 times.
+- **Not worse at 4 clients: met, 1.146 times** (34,330 against 29,964).
+- **Write p90 not worse: met** (16 clients: 2,450 against 3,461 ms; 4 clients: 698 against 899 ms), and the lone write is faster.
+- **Peak RSS within 1.1 times: met** (0.89 times at 16 clients, 0.71 times at 4).
+- Segment-build wall time falls from 65.5 to 51.5 s (21 percent). A pass is now about 4.3 s: 0.35 s claim and live, 0.1 s sizing, 0.25 s packing, 2.0 s ANN clustering, 0.24 s `build_ann`,
+  0.9 s upload, 0.4 s dirs and publish. What is left is the ANN build itself (parallel) and the upload, which are network and CPU work with nothing to overlap
+  in a one-segment pass; overlapping consecutive passes is still the next lead.
+
+### Queries during and after the load
+
+`w13_queries.py` asks for the nearest neighbors of one of the first 4,000 loaded rows (strong consistency) every 2 s during the load: every one returned
+that row first, in both arms (27 to 34 queries per run, none missed; during-load query p50 / p90 was 519 / 974 ms on W13 against 570 / 1,036 ms on v0.1.92 at 16 clients). After the load it dumps a strong `Count`, an id-range filter, an id-`In` filter, and the ANN top 10 of 40 fixed rows
+(excluding the probe rows). Both arms, each at 16 and 4 clients (the runs below, W13 against the v0.1.92 run at 16 clients): the id-range and id-`In` filter results are identical row for row, every ANN
+top 1 is the same, and the top 10 overlaps 0.993 and 0.995 (the same overlap, 0.98 to 0.995, appears between two runs of v0.1.92, because segment boundaries differ from run to run).
+Every final count equalled the loaded rows plus the acknowledged probes. With these queries on, peak RSS at 16 clients was 6.19 GB against 5.87 GB (1.05 times), and the
+tail-block finding below applies to 4 clients.
+
+### A finding outside this round's scope: queries during a load can hold 16 tail snapshots of decoded vectors
+
+With the during-load queries on, the candidate at 4 clients peaked at 12.8 GB of RSS against the base's 5.4 to 6.6 GB. A jemalloc heap profile (`--features heap-profile`) put 85 percent of
+the live heap under `tail::VectorCache::block` (`tail.rs`), which `indexed::prepare` calls for each tail snapshot. `VectorCache` keeps one prepared `Block` of every
+decoded tail vector per (namespace identity, attribute) and clears only at `LATEST = 16` entries, and those blocks are not counted in the cache's byte budget. When the
+tail is small enough to "fit" the budget (a faster indexer keeps it small, as at 4 clients), every query on a new snapshot builds and keeps another block, so the
+cache holds up to 16 tails at about 5.5 KB a row. At 16 clients the tail is at the 2 GB window, never "fits", and RSS is 5.5 GB with queries against the base's 6.0 GB.
+With queries on at 4 clients the candidate peaked at 10.2 GB (12.8 GB in two earlier runs) against 5.7 GB. This predates W13 (v0.1.92 has the same code; the base shows it less because its slower indexer leaves a bigger tail), and the earlier rounds queried only after loads. I did not touch `tail.rs`.
+A fix would count the retained blocks against the byte budget, or keep one block per key.
+
+### Cost
+
+One c7gd.2xlarge on demand, 2.2 hours (12:08 to 14:18 UTC), about $0.8 plus a 60 GB volume. Terminated; the key pair, security group, and `tmp/w13-20261129/` prefix are deleted.
+
+### Addendum (Round W13b): prepared tail blocks now count against the vector budget
+
+**What held the memory.** `VectorCache` keeps one prepared `Block` per (namespace identity, attribute), and a block's rows hold `Arc<Vector>`s, so a block keeps its vectors alive even
+after the clock cache evicts them. The identity is a pointer that changes with writes, so during a load every new snapshot is a new key and up to `LATEST = 16` blocks lived at once, each
+up to the whole vector budget (one sixth of the 4 GiB memory cache, 683 MB), none of it counted. 16 times 683 MB is the 10 to 13 GB seen.
+
+**Change** (`tail.rs` only). The vector budget is split in half: the decoded-vector cache gets one half, and retained blocks get the other, charged at the same per-vector weight plus the row
+entry, so the two never hold more than the budget together (a unit test checks this over 40 namespaces times 3 snapshots). A superseded slot leaves the map and releases its charge as soon as a
+newer snapshot replaces it (a query still holding the old block keeps only that block alive, uncharged, until it finishes). A block that does not fit is refused (the per-row path serves the
+snapshot); a new block that would overflow evicts other slots first. `fits` now asks for the tail to fit the block half.
+
+**Measured** (same c7gd.2xlarge, Rayon pool 8, ANN query every 2 s during the load, arms alternating, two runs each; base is v0.1.92, W13 is `0d1cc62`, W13b is this commit):
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Query p50 / p90 during the load, ms | Peak RSS, GB |
+| --- | --- | --- | --- | --- | --- |
+| 4 | v0.1.92 | 28,565, 28,832 | 618, 613 / 904, 890 | 426, 451 / 959, 782 | 6.58, 5.49 |
+| 4 | W13 | 32,409, 34,874 | 545, 516 / 718, 675 | 1,759, 599 / 2,202, 2,174 | 12.68, 11.19 |
+| 4 | W13b | 31,934, 33,971 | 567, 533 / 705, 700 | 359, 387 / 551, 548 | 3.41, 3.40 |
+| 16 | v0.1.92 | 30,637, 30,511 | 2,498, 2,508 / 3,519, 3,495 | 486, 442 / 932, 1,014 | 6.03, 5.69 |
+| 16 | W13 | 37,093, 30,205 | 2,111, 2,280 / 2,673, 3,897 | 482, 683 / 753, 1,465 | 5.56, 6.77 |
+| 16 | W13b | 38,299, 37,549 | 2,013, 2,070 / 2,634, 2,673 | 486, 455 / 819, 897 | 4.90, 4.86 |
+
+- **Peak RSS at most 1.1 times v0.1.92's: met** (4 clients 3.40 against 6.04 GB, 0.56 times; 16 clients 4.88 against 5.86 GB, 0.83 times). W13 without the fix was 2.0 times at 4 clients.
+- **Rows per second at 16 clients, at least 1.2 times: met, 1.24 times** (37,924 against 30,574). At 4 clients 1.15 times. (The two W13 runs at 16 clients, 37.1K and 30.2K, show run-to-run noise on this instance.)
+- **Query p90 during the load not worse: met** (4 clients 550 against 870 ms; 16 clients 858 against 973 ms), and the query count in the load rose from 23 or 24 on W13 to 32 or 35 at 4 clients.
+- Every run's final `Count` was right, the id-range and id-`In` filters were identical row for row, ANN top 1 identical, and the top-10 overlap 0.982 to 0.990 (the usual run-to-run spread).
+
+Cost: one c7gd.2xlarge on demand, about 1.3 hours, about $0.5. Terminated; the key pair, security group, and `tmp/w13b-20261129/` prefix are deleted.
+
+
+## Round MB1: document upgrades publish 16 segments per manifest
+
+**Finding.** Of the per-segment maintenance passes, only the document rewrite in `reindex` published one segment per
+fenced batch. Each batch writes two full manifest slots (the epoch claim and the swap), so a pass over N segments wrote 2N
+manifests. The text upgrade (32 segments per index pass) and the ANN conversion (32 indexes per batch) were already
+batched, at most one slot pair per 32 segments, well under the one-per-four stop line.
+
+**Change.** `reindex` still converts documents one segment at a time (memory stays bounded), and now publishes the
+replacements in one fenced batch per 16 segments (`ReindexOptions::document_batch`) or per 30 seconds
+(`batch_wait`), whichever comes first. A crash or lost fence before a batch publishes leaves converted objects
+unreferenced for GC, and the next pass redoes them. A segment compacted away meanwhile is dropped from its batch and its
+new upload deleted, as before. Readers see the old or the new objects of a segment, never a mix.
+
+**Measured** (local file store, release build, 256 segments of 20 rows, documents and IDs made legacy; a concurrent BM25
+query loop ran during the pass; "before" is a batch of 1, which is the v0.1.93 code path):
+
+| Documents pass | Publications | Manifest slots | Manifest bytes | Wall time | Query p50 during |
+|---|---|---|---|---|---|
+| v0.1.93 (batch of 1) | 256 | 512 | 25.5 MB | 29.1 s | 37.7 ms |
+| MB1 (batch of 16) | 16 | 32 | 1.58 MB | 3.2 s | 19.5 ms |
+
+That is 16 times fewer manifest bytes, and a quicker pass. Timings are noisy (a 16.2 s and 1.9 s pair ran with no query
+loop). Every segment's non-document references are unchanged and the final manifests match in size. The local manifest
+is 1.9 KB per segment; the 100M namespace's is 46.5 MB, so a full document pass there goes from about 3,574 slots
+(about 166 GB) to about 224 slots (about 10 GB).
+
+Tests: `reindex::mb1_tests` (batch counts, unchanged references, kill before publish, replaced segment in a batch, timed
+partial batch). Measurements: `mb1_measure` (`MB1_RUN`, `MB1_SEGMENTS`, `MB1_BATCH`), ignored by default.
+
+## Round RV1: dead vectors after a delete: today's recluster reclaims them in a minute; a live-only slab repack would only matter below the 20 percent trigger (stopped at the measurement)
+
+The question: on an NQ store with 40 percent of its rows deleted, how many bytes do the dead vectors hold, what does v0.1.93 do with them, and what
+would a live-only repack of the slabs (keeping centers, codes, and the live vectors) save? The coordinator stopped the round after the measurement
+(below), so no production code is part of this round. I had already built and measured a prototype when I read that note; its numbers are in
+"Addendum: the prototype" for the record.
+
+### Setup
+
+One on-demand m7i.2xlarge (8 vCPUs, 32 GiB, 200 GiB gp3) in us-west-2, Ubuntu 24.04. Control: v0.1.93 (`44804f2`), release build. The store is a private
+`file://` copy of the retained v0.1.19 NQ fixture (all 2,681,468 rows, 1,024-d f16 cosine, 32 slabs; **vectors only, no title or text**, so it is
+smaller than D4b's full-text 8.30 GB store). v0.1.93 first settled it (upgrade, row-map backfill, segment ANN retirement, GC at 1 s retention). The
+delete is every row with `id % 5` in {0, 1}: 1,072,588 rows (40.0 percent), in one write request. The server uses CPUs 0 to 5, the harness CPUs 6 and 7.
+Harness: `bench/rv1/` (`arms.sh`, `delete.py`, `inventory.py`, `live_truth.py`, `snap.py`, `query.sh`, `summarize.py`) and
+`crates/bf-engine/examples/rv1_maint.rs`. Nothing was written to the retained fixtures or to S3.
+
+### (a) Settled bucket bytes by object group (decimal GB)
+
+| Object group | Settled, before the delete | After the delete, v0.1.93 recluster, after GC |
+| --- | ---: | ---: |
+| Slab ANN and row maps | 5.998 | 3.599 |
+| Filters, ids, live masks | 0.174 | 0.174 |
+| Documents | 0.021 | 0.021 |
+| ANN directories | 0.006 | 0.003 |
+| Other, metadata, WAL | 0.009 | 0.007 |
+| **Total** | **6.208** | **3.804** |
+
+The slab vectors are 2,681,468 x 2,048 B = 5.49 GB; the dead ones are 1,072,588 x 2,048 B = **2.197 GB**.
+
+### (b) What v0.1.93 does with the dead vectors
+
+A 40 percent delete leaves the tier 40 percent masked, over the 20 percent trigger (`MASKED_SHARE`), so the auto-recluster starts a `masked` base
+build about 2 s after the delete lands, installs it 62.2 s later (spill copy 3 s, assignment and refinement about 40 s, slab build and upload about
+18 s), and GC (1 s retention) reclaims the old slabs about a minute after that. It reclaims **100 percent** of the dead vector bytes (slab bytes fall
+by 2.40 GB; the extra 0.2 GB is the dead rows' codes and the smaller row maps). Deleting in 5,000-id batches instead starts the build mid-delete: a 92 s
+build over 2.06M rows, then a second 59 s build; both settle at 3.804 GB.
+
+The same full recluster, run alone on private copies of the 40-percent-deleted store (`rv1_maint recluster`, CPUs 0 to 5):
+
+| Run | Seconds | Bytes written | Process reads (page cache included) | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Warm page cache, three runs | 57.9, 59.5, 61.2 | 6.898 GB (about 3.6 GB of slabs and 3.3 GB of local spill) | 20.3 GB | 0.64 GB |
+| Dropped page caches | 118.3 | 6.898 GB | 20.3 GB | 0.63 GB |
+
+**Below 20 percent masked nothing reclaims**: the tier keeps the dead rows' codes and vectors until a rebuild.
+
+### (c) What a live-only repack saves
+
+Dead vectors are 2.197 GB at 40 percent, and the dead rows' codes and row maps add about 0.2 GB, so a repack that keeps the geometry saves about
+2.4 GB of 6.208 GB (3.80 to 3.84 GB left). On D4b's full-text 8.30 GB store that is about 5.9 GB, under the 6.4 GB line. But the 20 percent trigger means a
+repack only acts where the recluster does not: below 20 percent masked, the most it can reclaim on NQ is 20 percent of 5.49 GB = **1.1 GB** of vectors (about
+1.2 GB with codes), a store at most 1.25 times larger than it needs to be, under the 1.5 GB line. **Decision (coordinator): stop here.**
+
+### Addendum: the prototype (not merged)
+
+Before reading the stop note, I built the repack. It was not merged here; Round RV2 continues from it, and it is **not** part of
+this round's merge. What it is, and what it measured on the same host and the same 40-percent-deleted copy:
+
+- **Design.** `bf_vector::Fragment::repack_ann` rewrites a slab's ANN object to the rows a renumbering keeps: the same leaf centers, one-bit codes, section
+  centroid, and live exact vectors, with dead rows (and their codes) dropped and rows renumbered in ascending order per leaf. The engine job
+  (`slab_repack.rs`) rewrites every slab that has a dead row or a renumbered row, builds the directory over the new slabs, and swaps the tier in place in
+  the indexer's fenced publication (retiring the old slabs, directory, and row maps for GC after retention; branch pins hold them as they do today). It
+  triggers from a twentieth to a fifth of a tier masked.
+- **No format change, no fence.** A repacked slab is an ordinary current-format ANN object (same magic, version, and layout), so an older binary reads it
+  unchanged: v0.1.93 on the repacked store returns byte-identical ordered ids and distances (SHA-256 `6cff8c18...`) to the prototype. I did not need the
+  ordinal-translation bitmap or a manifest or bucket fence, which is what the "new slab format and version fence" cost assumed.
+- **Rebasing was needed.** The fixture's tier covers 40 segments, 31 of them merged away by compaction (lineage), so it is masked for good: rows deleted before
+  a merge are in no lineage map, so the "mask is full" shortcut never fires. A repack that kept the old numbering stayed masked and was 15 percent slower warm
+  (3.9 to 4.0 ms p50, against 3.4). The repack therefore renumbers every live row onto the current segments (the lineage remap applied once), so the new tier covers
+  them directly, drops the lineage, and needs no mask until the next delete.
+
+| Same host, same deletions | Repack (prototype) | Full recluster (v0.1.93) |
+| --- | ---: | ---: |
+| Seconds, warm page cache | 7.0 (four runs, 7.01 to 7.02) | 57.9 to 61.2 |
+| Seconds, dropped page caches | 18.4 (18.37, 18.40) | 118.3 |
+| Bytes written | 3.640 GB (3.624 GB of slabs) | 6.898 GB |
+| Bytes read | 5.982 GB (the old slabs) | 20.3 GB |
+| Peak RSS | 1.29 to 1.31 GB | 0.64 GB |
+| Settled store after GC | 3.841 GB | 3.804 GB |
+
+That is 8.3 to 8.7 times faster warm and 6.4 times cold, and 1.9 times fewer bytes written. The settled total is 6.208 to 3.841 GB (the repacked tier keeps its leaves; the recluster retrains
+them and makes 8,028).
+
+Query latency, one client over HTTP, ID-only top 10, 3 GiB raw cache, no disk cache, indexing off. Warm is 1,000 queries after a 1,000-query warm-up; cold is the
+first 1,000 queries after a restart with dropped page caches. Recall@10 is against the exact top 10 over the live rows, all 3,452 queries. Arms alternated
+(ABAB) on the same host. Control runs use the v0.1.93 binary on the masked tier (the 40-percent-deleted store before any reclaim).
+
+| Arm | Warm p50 / p90, ms | Cold p50 / p90, ms | Recall@10 |
+| --- | --- | --- | ---: |
+| Masked tier, v0.1.93 | 3.4 / 4.0, 3.4 / 4.0, 3.6 / 4.2, 3.5 / 4.1 | 58.0 / 155.5 (median of five); two earlier runs 57.2 / 150.6 and 57.0 / 152.1 | 0.957126 |
+| Repacked and rebased, prototype | 3.6 / 3.9, 3.6 / 4.0 | 56.1 / 157.7 (median of five; p50 55.7 to 56.7, p90 154.9 to 160.5) | 0.965324 |
+| Repacked and rebased, v0.1.93 binary | 3.3 / 3.7 | n/a | 0.965324 |
+| Repacked, not rebased (first version) | 3.9 / 4.4, 4.0 / 4.5 | 54.9 / 152.1, 54.4 / 153.6 | 0.965324 |
+| Reclustered, v0.1.93 | 2.9 / 3.2, 3.1 / 3.5 | 55.8 / 142.8, 56.7 / 142.8 | 0.960660 |
+
+Warm p50 and p90 are not worse than the masked tier's, and cold p50 is 3 percent better; cold p90 is 1 to 2 percent higher, inside the spread of the
+control's own runs (4 to 5 percent). **Recall is not identical: it is higher** (0.9653 against 0.9571). The probe budget is sized from the stored rows over the leaf count
+(`tier_probe_budget`), so the repacked tier, with 40 percent fewer rows in the same leaves, probes sqrt(2.68 / 1.61) = 1.29 times as many leaves, as a fresh layout of
+those rows would. At 10 percent dead the change is about 5 percent. The unit tests, where the plan does not change, return identical ordered rows and distances.
+
+End to end at 10 percent: on a copy of the settled store, the prototype server (indexing on) saw 268,147 rows deleted (`id % 10 == 0`, one request), started a `repack` build
+about a second later, and installed it 16.7 s later (read 5.98 GB, wrote 5.39 GB); the store settled from 6.208 to 5.614 GB, a saving of **0.59 GB**, against the 1.1 GB ceiling just
+below the trigger. Tests (prototype branch): identical ordered results and distances against the masked tier at the bf-vector and engine levels, renumbering, a branch pinned before the swap (its
+slabs survive GC), an upload that never publishes (GC reclaims exactly the orphans), a tier reached through lineage, and the trigger's decision at 5 percent and 20 percent.
+
+Cost: about 1.9 instance-hours of m7i.2xlarge on demand (about 0.40 US dollars an hour) plus EBS, under 1 US dollar. The instance, its key pair, and its security group are
+deleted, and no S3 prefix was written.

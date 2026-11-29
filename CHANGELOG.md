@@ -4,6 +4,24 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.95] - 2026-11-29
+
+### Changed
+
+- **Cold strong ID lookups are 1.4 to 1.7 times faster.** A cold `id Eq` or short `id In` query (up to 256 IDs) with `consistency: strong` waited for the unindexed WAL tail to be confirmed before it began seeking the IDs in the checkpoint and reading their rows, about a third of the query. It now starts that seek and row read as soon as the manifest arrives, in parallel with the tail, warming the same caches the unchanged read path then uses, so answers are computed exactly as before. On S3 with a 32-entry tail, p50 is 1.37 to 1.48 times faster; with an 8-entry tail, 1.60 to 1.66 times; with no tail, 1.20 to 1.31 times. It runs only when the namespace is opened cold, and it is dropped when the tail rewrites every requested ID.
+
+- **A document reindex writes 16 times fewer manifest bytes.** `blowfish reindex` converted documents one segment at a time and published each one in its own fenced transaction (two full manifest writes per segment), so a pass over N segments wrote 2N manifests. On a 100M-row namespace with 1,787 segments and a 46.5 MB manifest, that is about 166 GB of manifest writes. Segments still convert one at a time, but their replacements now publish 16 at a time (or every 30 seconds). On 256 segments, manifest bytes fall from 25.5 to 1.58 MB, the pass from 29.1 to 3.2 s, and query p50 during it from 37.7 to 19.5 ms. A crash before a batch publishes leaves its converted objects for GC, and the next pass converts them again.
+
+## [0.1.94] - 2026-11-29
+
+### Changed
+
+- **Bulk ingest is up to 1.26 times faster.** A segment build used to run most of its CPU work one step after another on the async thread: sizing each document, packing its vector, compressing document blocks, building filter columns (keyed by each value's string form), and re-parsing the finished ANN object. These steps now run in parallel on the build pool, filter columns use typed keys, and the ANN job returns the final object. On 2.68M 1,024-dimensional NQ rows on S3 (8 vCPUs), a 16-client bulk load runs at 39,075 rows per second instead of 31,075 (write p90 2.45 s instead of 3.46 s) and a 4-client load 1.15 times faster; segment builds take 51.5 s instead of 65.5 s. Objects and answers are unchanged.
+
+### Fixed
+
+- **The unindexed tail's prepared vector blocks count against the cache budget.** Vector queries over the unindexed tail keep a prepared block of its vectors per namespace, and up to 16 of them could live outside the decoded-cache budget. With faster segment builds keeping the tail small enough to use them, a bulk load with vector queries running reached 10 to 13 GB of RSS. Blocks are now charged to half of the budget (the decoded-vector cache gets the other half), superseded blocks are released when a newer snapshot replaces them, and a block that does not fit falls back to the per-row path. With queries running during the load, peak RSS is 0.56 times the previous release's at 4 clients and 0.83 times at 16, and query p90 is lower.
+
 ## [0.1.93] - 2026-11-29
 
 ### Changed
@@ -684,7 +702,9 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.93...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.95...HEAD
+[0.1.95]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.95
+[0.1.94]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.94
 [0.1.93]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.93
 [0.1.92]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.92
 [0.1.91]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.91

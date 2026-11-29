@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Round RV1 arms on one host: prepare a 40-percent-deleted copy, then repack or recluster a private
+# Round RV1 arms on one host: prepare a 40-percent-deleted copy, then recluster (or, with the
+# rv1-repack prototype's example, repack) a private
 # copy of it and settle (GC at zero retention), printing the step JSON and the inventory.
 # Usage:
 #   arms.sh prep                  store-settled -> store-del40 (delete 40 percent, index, GC)
 #   arms.sh arm NAME MODE [cold]  store-del40 -> arm-NAME, run MODE (repack|recluster|none), GC
-# Environment: EX (rv1_repack binary), ROOT (work dir, default ~/rv1). Everything runs pinned to CPUs 0-5.
+# Environment: EX (rv1_maint binary; the `repack` mode needs the rv1-repack prototype branch's `rv1_repack` build), ROOT (work dir, default ~/rv1). Everything runs pinned to CPUs 0-5.
 set -euo pipefail
-ROOT=${ROOT:-$HOME/rv1}; EX=${EX:-$ROOT/rv1_repack}; cd "$ROOT"
+ROOT=${ROOT:-$HOME/rv1}; EX=${EX:-$ROOT/rv1_maint}; cd "$ROOT"
 run() { taskset -c 0-5 "$EX" "$@"; }
 inv() { python3 "$ROOT/rv1/inventory.py" "$1" "${2:-}"; }
 case $1 in

@@ -1484,10 +1484,27 @@ fn pick(candidates: &[&bf_wal::Segment], config: &EngineConfig) -> Vec<String> {
     if ids.len() >= 2 { ids } else { vec![] }
 }
 
+/// The length of a document's compact JSON, counted without allocating it.
+fn json_size(doc: &bf_types::Document) -> Result<u64, ApiError> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, doc).map_err(segment::index_error)?;
+    Ok(count.0)
+}
+
 // A segment build owns only one bounded document batch at a time. The WAL overlay
 // is separately bounded by ingest backpressure. One oversized document stays atomic.
 #[allow(clippy::too_many_arguments)]
-async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone>(
+async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Sync>(
     store: &bf_storage::Storage,
     ns: &str,
     schema: &bf_types::Schema,
@@ -1499,13 +1516,21 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone>(
     delegated: &std::collections::BTreeSet<String>,
     config: &EngineConfig,
 ) -> Result<Vec<bf_wal::Segment>, ApiError> {
+    let bs0 = std::time::Instant::now();
     let mut batches = vec![];
     let mut batch = BTreeMap::new();
     let mut bytes = 0u64;
-    for (id, doc) in docs {
-        let size = serde_json::to_vec(std::borrow::Borrow::borrow(doc))
-            .map_err(segment::index_error)?
-            .len() as u64;
+    // Each document's JSON size (counted, not built) decides where a segment ends; counting
+    // is independent per document, so it fans out across the pool.
+    let sizes = segment::parallel(|| {
+        use rayon::prelude::*;
+        docs.values()
+            .collect::<Vec<_>>()
+            .par_iter()
+            .map(|doc| json_size(std::borrow::Borrow::borrow(*doc)))
+            .collect::<Result<Vec<u64>, ApiError>>()
+    })?;
+    for ((id, doc), size) in docs.iter().zip(sizes) {
         if !batch.is_empty()
             && (batch.len() >= config.max_segment_rows.max(1)
                 || bytes.saturating_add(size) > config.max_segment_bytes.max(1))
@@ -1519,6 +1544,7 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone>(
     if !batch.is_empty() {
         batches.push(batch);
     }
+    crate::ann::stage(bs0, "bs batched");
     // Hand each batch its share of the packed vectors (they cover `docs` in order).
     let mut batch_vectors: Vec<BTreeMap<String, segment::PackedColumn>> =
         (0..batches.len()).map(|_| BTreeMap::new()).collect();
@@ -1547,6 +1573,7 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone>(
             base += rows;
         }
     }
+    crate::ann::stage(bs0, "bs vectors split");
     drop(vectors);
     // Segments are independent: build a few at once, keeping their order.
     let mut out = Vec::with_capacity(batches.len());

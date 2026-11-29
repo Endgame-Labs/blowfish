@@ -22,6 +22,10 @@ pub(crate) struct OpenHint {
     /// dictionary chunks, term records, and corpus statistics chunks) in the snapshot wave.
     bm25: Vec<(String, serde_json::Value, bool)>,
     docs: bool,
+    /// An ID lookup on a cold open: its ID seek and row hydration start in the snapshot wave,
+    /// beside the WAL tail read, and are dropped if the tail shadows every requested ID (see
+    /// [`crate::streaming::speculate`]).
+    id_lookup: Option<Box<QueryRequest>>,
     /// Every sub-query can return text hits using only compact row-to-ID maps.
     only_text_ids: bool,
     /// Filters of ANN sub-queries: their per-segment bitmaps are opened in the snapshot wave.
@@ -91,6 +95,10 @@ impl OpenHint {
             text: BTreeSet::new(),
             bm25: Vec::new(),
             docs: false,
+            // Only a cold open speculates: with a resident checkpoint the query searches
+            // concurrently with the snapshot, and a second hydration would duplicate its work.
+            id_lookup: (prefetch_scan && crate::streaming::speculates(request))
+                .then(|| Box::new(request.clone())),
             only_text_ids: true,
             filters: Vec::new(),
         };
@@ -817,6 +825,7 @@ async fn catch_up_hinted_inner(
             speculative_tail = None;
             completed_tail = None;
         }
+        crate::ann::stage(Instant::now(), "manifest_arrived");
         if let Some((generation, m)) = manifest.map_err(log_error)? {
             if let Some(hint) = hint
                 && let Some(manager) = &hint.context.cache.staging
@@ -942,6 +951,7 @@ async fn catch_up_hinted_inner(
         };
         let tail = if let Some(hint) = hint.filter(|h| !state.segments.is_empty() && !h.searching) {
             // The checkpoint's files do not depend on the tail: open them meanwhile.
+            let shadowed = tokio::sync::Notify::new();
             let (segments, text) = (state.segments.clone(), state.text_stats.clone());
             let dirs = state.ann_dirs.clone();
             let slabs = state.ann_tiers.clone();
@@ -980,8 +990,33 @@ async fn catch_up_hinted_inner(
             } else {
                 Part::All
             };
+            // The ID speculation stops as soon as the confirmed tail shadows every requested ID.
+            let spec = async {
+                let Some(q) = hint.id_lookup.as_deref() else {
+                    return;
+                };
+                let work = futures::future::join_all(
+                    segments
+                        .iter()
+                        .map(|seg| crate::streaming::speculate(store, seg, &schema, q)),
+                );
+                tokio::select! {
+                    _ = work => {}
+                    () = shadowed.notified() => {}
+                }
+            };
+            let tail = async {
+                let result = tail.await;
+                if let (Some(q), Ok((entries, _))) = (hint.id_lookup.as_deref(), &result)
+                    && crate::streaming::tail_shadows_every_id(q, entries)
+                {
+                    shadowed.notify_one();
+                }
+                result
+            };
             tokio::join!(
                 tail,
+                spec,
                 hint.warm(
                     part,
                     store,
@@ -1596,5 +1631,27 @@ mod cold_tier_tests {
             "an uncovered ANN query still warms its ID dictionary"
         );
         assert!(engine.shutdown(std::time::Duration::from_secs(5)).await);
+    }
+}
+#[cfg(test)]
+mod id_lookup_gate_tests {
+    use super::*;
+
+    /// Only a cold open (the same condition that prefetches an ANN scan) speculates an ID lookup:
+    /// a warm open searches its resident checkpoint concurrently, so a second hydration would
+    /// only duplicate decode and predicate work.
+    #[test]
+    fn a_warm_open_does_not_speculate_an_id_lookup() {
+        let request: QueryRequest = serde_json::from_value(serde_json::json!(
+            {"rank_by":["id","asc"],"filters":["id","In",[1,2]],"limit":{"total":5}}
+        ))
+        .unwrap();
+        let context = crate::read_cache::ReadContext::new(std::sync::Arc::new(
+            crate::read_cache::DecodedCache::new(1 << 20, 1),
+        ));
+        let config = crate::EngineConfig::default();
+        let hint = |cold| OpenHint::for_request(&request, context.clone(), &config, cold);
+        assert!(hint(true).id_lookup.is_some());
+        assert!(hint(false).id_lookup.is_none());
     }
 }
