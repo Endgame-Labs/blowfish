@@ -20229,7 +20229,7 @@ The group walk alone (736 µs, with an unoptimized word loop) is already above t
 
 ### Verdict and notes
 
-Fails both kill criteria (CPU at most 0.75 times, and in the end the 1.30 times q/s). I did not implement it, add a format field, or run the HTTP A/B. Cases that might look different and were not tried: a corpus whose terms rarely repeat (short titles or product names), where the all-tf-1 share would be much higher and the idea deserves another look; there, the rank-space bitmaps would be additive per-term sections of the text segment (old segments keep the existing path). Not run: debug workspace tests and workspace clippy beyond the merge gate noted in the report (no engine code changed).
+Fails both kill criteria (CPU at most 0.75 times, and in the end the 1.30 times q/s). I did not implement it, add a format field, or run the HTTP A/B. Cases that might look different and were not tried: a corpus whose terms rarely repeat (short titles or product names), where the all-tf-1 share would be much higher and the idea deserves another look; there, the rank-space bitmaps would be additive per-term sections of the text segment (old segments keep the existing path). Gates: workspace clippy is clean, and the full debug workspace tests pass (809 passed, 0 failed; an earlier run failed one timing-sensitive `wal_probe` test while the VM was at load 17 to 21, and it passed on the rerun). Not run: the HTTP A/B.
 
 ## Round BW35: batched BM25 window scoring (stopped at the profile: the window loop is about 19 percent of the query-thread samples, and the biggest cost is elsewhere)
 
