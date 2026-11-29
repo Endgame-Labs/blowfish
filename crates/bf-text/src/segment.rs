@@ -1254,7 +1254,10 @@ pub fn subword_index_stats(bytes: &[u8]) -> io::Result<(usize, usize, usize, usi
             bytes,
             *offset as usize..*offset as usize + *len as usize,
         )?);
-        let map = SegmentReader::decode_bundle(&blob, header.footer[8..12] == 8u32.to_le_bytes())?;
+        let map = SegmentReader::decode_bundle(
+            &blob,
+            u32::from_le_bytes(header.footer[8..12].try_into().unwrap()) >= 8,
+        )?;
         let mut stream = map.stream();
         while let Some((term, handle)) = stream.next() {
             let before = pairs.len();

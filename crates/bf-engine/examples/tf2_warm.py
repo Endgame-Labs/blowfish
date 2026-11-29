@@ -5,7 +5,7 @@
 """Round TF2: warm token-filter latency for one read-only server (BW27's warm cases).
 
 Starts the server on a private copy, prewarms it with unseen tokens, then runs 45 queries per shape, each with
-tokens no other query uses, at one client. Filter-only queries rank by `id` ascending (IDs only).
+tokens no other query uses, at one client. Queries keep ids below 50,000 so the token filter, not the hydration of millions of rows, is what is timed; they rank by `id` ascending (IDs only).
 Usage: tf2_warm.py --config CFG.json --binary BIN --scratch .scratch/dir --label NAME [--words FILE]
 Prints one JSON object: per shape p50 and p90 in ms and the ordered-ID hash (equal across builds means the same answers).
 """
@@ -47,7 +47,7 @@ try:
     def query(op, text):
         t = time.perf_counter()
         r = c.post(f"/v2/namespaces/{cfg['namespace']}/query", json={
-            "filters": ["text", op, text], "rank_by": ["id", "asc"], "top_k": 10,
+            "filters": ["And", [["id", "Lt", 50000], ["text", op, text]]], "rank_by": ["id", "asc"], "top_k": 10,
             "include_attributes": ["id"], "consistency": {"level": "strong"}})
         r.raise_for_status()
         return (time.perf_counter() - t) * 1000, [row["id"] for row in r.json()["rows"]]

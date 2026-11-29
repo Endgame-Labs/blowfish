@@ -22,14 +22,16 @@ fn main() {
     };
     use std::io::Write;
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let slim = header.footer[8..12] == 8u32.to_le_bytes();
+    let slim = u32::from_le_bytes(header.footer[8..12].try_into().unwrap()) >= 8;
+    // Format 9 lists its subword chunks after the dictionary bundles.
+    let dictionary = header.dictionary_chunks();
     if bundles {
-        for (i, (first, _, len, _)) in header.chunks.iter().enumerate() {
+        for (i, (first, _, len, _)) in header.chunks[..dictionary].iter().enumerate() {
             writeln!(out, "{i}\t{}\t{len}", String::from_utf8_lossy(first)).unwrap();
         }
         return;
     }
-    for (i, (_, offset, len, _)) in header.chunks.iter().enumerate() {
+    for (i, (_, offset, len, _)) in header.chunks[..dictionary].iter().enumerate() {
         let blob = &bytes[*offset as usize..(*offset + *len as u64) as usize];
         let d = u32::from_le_bytes(blob[..4].try_into().unwrap()) as usize;
         let start = if slim { 16 } else { 8 };
