@@ -112,6 +112,10 @@ impl Scratch {
             beam: Vec::new(),
         }
     }
+    /// Node ids of the beam, best first.
+    pub fn beam_ids(&self) -> Vec<u32> {
+        self.beam.iter().map(|b| b.hit.id).collect()
+    }
     /// Mean Hamming distance (rounded up) of the beam's [`TAIL`] worst members.
     fn tail_hamming(&self) -> u16 {
         let n = TAIL.min(self.beam.len()).max(1);

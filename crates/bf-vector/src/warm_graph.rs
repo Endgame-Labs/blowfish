@@ -5,6 +5,8 @@
 //! defines a bucket format. Construction runs on the caller's rayon pool.
 mod binary;
 mod builder;
+#[doc(hidden)]
+mod experiment;
 mod navigation;
 mod quant;
 mod vamana;

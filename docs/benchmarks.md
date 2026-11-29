@@ -21704,6 +21704,58 @@ Resident graph bytes are the same in every arm (3,520,767,488; the adjacency is 
 
 **Shipped:** nothing changes in behavior. `vamana.rs` gets a comment on the squared-distance scale of `alpha` with these numbers, and a test (`prune_keeps_a_candidate_only_when_alpha_times_its_distance_to_the_pick_exceeds_its_own`) that pins the rule on a small set of unit vectors. `g33_sweep.py` (the `ef`-pinned sweep) is in `crates/bf-engine/examples/`. If anyone wants to chase alpha 1.1, it needs repeated builds per arm to separate it from build noise first.
 
+## Round G34: pruning the warm graph's edges that never lead to a winner (M4): stopped at the measure step, a mask learned from queries does not carry over to other queries
+
+**Question (Sol, `briefs/ideas/1825-sol.md` #1):** G33 showed recall is not what limits warm q/s, so would scoring fewer edges per expansion help? Trace which edges of the resident graph a walk uses on its way to the exact top 10, drop the rest (keeping at least K per node, and full lists where there is little evidence), and see what q/s that buys. Stop if no mask gives 1.2 times q/s at recall@10 within 0.002 of today's.
+
+**Setup:** the Apple M4 (10 cores, 16 GB), the frozen v0.1.19 NQ fixture's `data/` (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries, `truth.npy`'s exact top 10), release build of this branch's base (v0.1.95) plus hidden measurement hooks (`warm_graph/experiment.rs`: adjacency access and a walk with callbacks; no behavior change). `crates/bf-vector/examples/g34_mask.rs` builds the production graph in process (94 s on 10 threads, 3.50 GB), then works on the two halves of the queries: **even-indexed queries train, odd-indexed queries are held out** and never trace a mask. The walk is the production one (one-bit screen, SQ8 beam, shortlist 30, exact f16 rerank to the top 10). q/s is 16 threads in process (about 2.2 times the server's q/s, which also pays HTTP and JSON), 6 seconds per point, two rounds with the arm order reversed in the second. Traces use `ef` 100. An edge `u -> v` is **useful** for a query when `v` lies on the first-discovery chain from the entry to one of the exact top-10 rows that ended in the final beam. A mask keeps a node's useful slots plus its first K slots (the list is in prune order, nearest first), and keeps the full list where the node was never expanded by the trace. Recall is of the held-out half, against `truth.npy`. The run directory (data, binaries, adjacency dump) on the M4 and this VM's copies are deleted.
+
+### 1. What a walk uses (training half, `ef` 100)
+
+| Per query | Count |
+|---|---:|
+| Nodes expanded | 111 |
+| Edges scored (after the visited check and the one-bit screen) | 775 (7.0 per expansion, of a mean degree of 32.7) |
+| Useful edges (union on the hit paths) | 20.5 (2.7 percent of the scored edges) |
+| Expansions on a hit path | 15.7 |
+
+Of the 162,365 nodes (6.1 percent of 2,681,468) that the 1,726 training queries expanded, the number of slots that were ever useful is **0 for 87.0 percent, 1 for 9.8, 2 to 3 for 2.4, and 4 or more for 0.8** (weighted by expansions: 82.6, 10.6, 3.2, and 2.6 percent). Mean slots ever scored at those nodes: 6.8, ever useful: 0.20. So most edges are never useful *in a trace*. The trouble is that the traces do not repeat:
+
+- Only **25.5 percent** of the held-out half's expansions land on a node the training half expanded (the rest keep full lists under the rule).
+- Of the 31,991 held-out useful (node, slot) pairs, **3.5 percent** were also useful in training.
+
+### 2. Held-out recall@10 and q/s (median of two rounds; `base` is today's graph)
+
+| Arm | Mean degree (expansion-weighted) | Recall@10 at `ef` 64 / 80 / 100 / 125 | q/s at `ef` 64 / 80 / 100 / 125 | q/s at base's recall (0.9638), against base's 41,623 |
+|---|---|---|---|---|
+| base | 32.2 (32.8) | 0.9551 / 0.9638 / 0.9699 / 0.9732 | 47,367 / 41,623 / 36,297 / 31,602 | 1.00 |
+| train K=8 | 30.7 (26.9) | 0.9367 / 0.9488 / 0.9579 / 0.9647 | 50,760 / 44,750 / 39,184 / 33,997 | about 34,700 (**0.83**) |
+| train K=12 | | 0.9410 / 0.9522 / 0.9610 / 0.9670 | 50,159 / 44,313 / 38,978 / 33,760 | about 36,600 (**0.88**) |
+| train K=16 | | 0.9476 / 0.9551 / 0.9647 / 0.9694 | 49,771 / 43,944 / 38,499 / 33,325 | about 38,700 (**0.93**) |
+| first K slots, every node (no evidence), K=8 / 12 / 16 | 8 / 12 / 16 | at `ef` 80: 0.617 / 0.796 / 0.858 | 55,530 / 51,695 / 48,671 at `ef` 80 | recall never reaches 0.96 (K=16 0.929 at `ef` 200) |
+| **oracle K=8** (mask learned from the held-out half itself; leakage, an upper bound on perfect foresight) | 15.2 (8.6) | 0.9717 / 0.9727 / 0.9754 / 0.9768 | 79,252 / 68,302 / 56,897 / 46,601 | at least 79,252 (**1.9 or more**) |
+| oracle K=12 | | 0.9702 / 0.9725 / 0.9739 / 0.9751 | 71,036 / 62,331 / 52,965 / 43,732 | at least 71,036 (1.7 or more) |
+| oracle K=16 | | 0.9665 / 0.9728 / 0.9745 / 0.9767 | 63,950 / 56,163 / 48,882 / 40,830 | at least 63,950 (1.5 or more) |
+
+(`ef` 80 and 160 of the first run, `ef` 200, and every arm's second round are in the run logs; the first run's base was 0.9661 / 41,416 at `ef` 80. Recall at `ef` below 64 was not run, so the oracle's ratio is a floor.)
+
+### 3. Can the mask come from the namespace itself? (self-trace)
+
+The brief's option (b): use the namespace's own vectors as queries, with the winners taken from a wide walk (`ef` 300, exact f16 rerank, the query's own row removed). 100,000 sampled rows trace in 12.5 s here, 400,000 in 42 s, and they expand 90.6 and 99.1 percent of all nodes, so evidence is no longer scarce. It does not match the held-out NQ questions, though:
+
+| Self-trace sample | Held-out expansions at nodes it expanded | Held-out useful pairs it also found useful | Recall@10 at `ef` 125 (K=8 / 12 / 16) | q/s at `ef` 125 |
+|---|---:|---:|---|---|
+| 100,000 rows | 95.6 percent | 13.0 percent | 0.814 / 0.884 / 0.918 | 43,649 / 40,624 / 38,150 |
+| 400,000 rows | 99.8 percent | 28.1 percent | 0.818 / 0.883 / 0.923 | 44,977 / 41,510 / 38,768 |
+
+Recall stays 0.05 to 0.16 below base at `ef` 125 (0.9732) and below 0.93 even there, as bad as cutting every list to its first K slots. Passage-to-passage neighbors are not what a question's walk needs (a question's embedding and a passage's probably sit in different parts of the space; I did not test that), and 72 to 87 percent of the pairs a question needs are dropped. Option (a), the construction signal, was not built: the by-rank cut above (K=16 loses 0.05 to 0.11 of recall) shows the useful edges are spread across all ranks of the list, so a rule on the list's own order cannot find them.
+
+### Decision
+
+**Stopped at step 1 (killed): no mask learned without the held-out queries reaches the bar.** The trained masks lose recall at every `ef` (0.008 to 0.018 at `ef` 64 to 80) and win only 6 to 8 percent q/s at the same `ef`, so at equal recall they are 0.83 to 0.93 times base. The oracle shows the headroom is real (1.5 to 1.9 times or more) if the useful edges of a *new* question could be known, but the 25.5 percent coverage and the 3.5 percent overlap say that a question's useful edges are close to unique to it, and a larger sample of a different distribution (the namespace's own vectors) does not stand in for it. A mask from real past queries of the same namespace would be the only evidence source left, and a server has none at build time (SPEC 25 asks for one way, no setting, and the ordinary promotion path has no query log). Steps 2 and 3 were not run. This agrees with G33: a graph with mean degree 17.8 served the same q/s as one with 31.0.
+
+**Shipped:** no behavior change. The hidden hooks (`warm_graph/experiment.rs`, `Scratch::beam_ids`) and `crates/bf-vector/examples/g34_mask.rs` stay for a later round. Runtime for the whole round on the M4: about 20 minutes of builds and traces, 25 minutes of sweeps.
+
 ## Round W12c: pacing that only waits when the indexer is draining: killed (16 clients write p90 3.2 s against 4.2 s, but rows per second 8 percent lower)
 
 Not merged: neither W12c's rule nor W12d's beat v0.1.92's pacing at 16 clients, so v0.1.92's pacing stays.
