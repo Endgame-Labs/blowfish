@@ -81,10 +81,11 @@ impl Effort {
     /// 95 percent interval read that often crosses zero by luck: Round G32 measured a graph
     /// accepted on a window of 0.994 against IVF's 0.953 that was noise, and the effort stepped
     /// down on such windows (112, 89, 71) until recall against exact fell below IVF's. Samples
-    /// arrive slowly (tens a minute), so most decisions are early. The bar falls from 3.5 standard
-    /// errors on the first look to the plain 1.96 on a full window.
+    /// arrive slowly (tens a minute), so most decisions are early, and a full window slides, so it is
+    /// read again at every sample. The bar falls from 3.5 standard errors on the first look to 2.4
+    /// on a full window (the reported interval stays at 1.96).
     fn z(&self) -> f64 {
-        1.96 + 1.5 * (1. - self.len().min(WINDOW) as f64 / WINDOW as f64)
+        2.4 + 1.1 * (1. - self.len().min(WINDOW) as f64 / WINDOW as f64)
     }
     pub fn settled(&self) -> bool {
         self.serving == Some(self.trial)
@@ -125,11 +126,20 @@ impl Effort {
         }
         if self.len() >= FIRST {
             let (g, i, lower, upper) = self.bounds(self.z());
-            // Increase only with evidence of inferiority, or a persistent deficit at the
-            // bounded observation limit. A noisy eight-query window cannot ratchet effort.
-            if upper < 0. || (self.len() == WINDOW && g < i) {
+            // Increase only with evidence of inferiority, or a deficit beyond the dead band at
+            // the bounded observation limit. A noisy eight-query window cannot ratchet effort.
+            // A bare `g < i` on a full window is a coin flip for a graph at parity (the standard
+            // error is 0.0055), and it withdrew the serving effort: the graph stopped answering
+            // and a delta store fell from 12,400 to 1,760 q/s for two and a half minutes (Round
+            // G32). Only evidence (`upper < 0`) withdraws a serving effort; a deficit inside the
+            // window's bound raises the effort that is explored and leaves serving in place.
+            let band = {
+                let (_, _, lo, up) = self.statistics();
+                (up - lo) / 8.
+            };
+            if upper < 0. || (self.len() == WINDOW && g - i < -band) {
                 self.bad = self.bad.max(self.trial);
-                if self.serving == Some(self.trial) {
+                if upper < 0. && self.serving == Some(self.trial) {
                     self.serving = None;
                 }
                 if self.trial == MAX {
@@ -270,6 +280,38 @@ mod tests {
     /// Round G32: stepping down from a validated effort takes more than a point estimate at parity.
     /// With the standard error of a full window near 0.0055, a true deficit of 0.0104 (effort 112
     /// here) passed one window in thirty when `g >= i` was enough, and every step down drew again.
+    /// Round G32: re-testing the serving effort on a full window at parity must not withdraw it.
+    #[test]
+    fn a_serving_effort_at_parity_is_never_withdrawn_by_a_full_window() {
+        let mut withdrawn = 0;
+        for seed in 1..=200u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut e = Effort::new();
+            e.validated = true;
+            e.serving = Some(100);
+            e.trial = 100;
+            for _ in 0..(3 * WINDOW) {
+                let hard = uniform(&mut rng) < 0.04;
+                let pg = 0.96 + (uniform(&mut rng) - 0.5) * 0.28;
+                let pi = 0.96 + (uniform(&mut rng) - 0.5) * 0.28;
+                let (mut graph, mut ivf) = (0., 0.);
+                for _ in 0..10 {
+                    graph += f64::from(u8::from(!hard && uniform(&mut rng) < pg));
+                    ivf += f64::from(u8::from(!hard && uniform(&mut rng) < pi));
+                }
+                e.observe(graph / 10., ivf / 10.);
+                if e.serving.is_none() {
+                    withdrawn += 1;
+                    break;
+                }
+            }
+        }
+        assert!(
+            withdrawn <= 4,
+            "{withdrawn} of 200 parity runs lost their serving effort"
+        );
+    }
+
     #[test]
     fn a_step_below_a_serving_effort_needs_a_margin_over_ivf() {
         let mut passed = 0;
