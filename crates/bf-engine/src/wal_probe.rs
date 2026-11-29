@@ -46,7 +46,7 @@ const SLOW_RUN: u32 = 8;
 /// On a store whose probes are slow, this many queries waiting on probes make the next one share.
 const SHARE_FROM: usize = 24;
 /// The least time between two probe starts once queries share on a slow store.
-const TICK: Duration = Duration::from_micros(500);
+const TICK: Duration = Duration::from_micros(600);
 
 /// What one probe found. `Failed` keeps the backend error behind an `Arc`, since a round has
 /// many readers.
