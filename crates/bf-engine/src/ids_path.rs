@@ -152,7 +152,7 @@ impl Engine {
         let Some((attribute, vector, k)) = plain_shape(request) else {
             return Ok(None);
         };
-        if !query_worker::is_reactor() || self.0.config.models.is_some() {
+        if !query_worker::is_reactor() {
             return Ok(None);
         }
         let start = Instant::now();

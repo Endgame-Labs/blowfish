@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.91] - 2026-11-28
+
+### Changed
+
+- **A server with embedding or rerank models configured keeps the fast vector paths:** a query that asks for no model work (no `embed` expression anywhere in its ranking or subqueries, and no model `rerank_by`) now takes the same ID-only and resident warm-graph paths as on a server without models. Before, any configured model sent every vector query down the general path. On 100K NQ at 16 clients, plain `top_k 10` ID queries rise from 8,491 to 9,766 q/s (1.15 times). Answers are identical.
+
 ## [0.1.90] - 2026-11-28
 
 ### Changed
@@ -657,7 +663,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.90...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.91...HEAD
+[0.1.91]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.91
 [0.1.90]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.90
 [0.1.89]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.89
 [0.1.88]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.88
