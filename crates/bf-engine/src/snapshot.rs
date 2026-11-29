@@ -629,8 +629,11 @@ async fn catch_up_hinted_inner(
                     manager.checkpoint(&h.context.cache.key(""), wal.namespace())
                 })
             });
-        let mut speculative_tail =
-            checkpoint.map(|c| wal.tail_bounded(c.indexed_through, u64::MAX).boxed().fuse());
+        let mut speculative_tail = checkpoint.map(|c| {
+            wal.tail_sized_bounded(c.indexed_through, u64::MAX)
+                .boxed()
+                .fuse()
+        });
         let mut completed_tail = None;
         // The notice exists only for a cold unfiltered open; warm queries allocate nothing here.
         let (layouts_tx, layouts_rx) =
@@ -922,7 +925,7 @@ async fn catch_up_hinted_inner(
             let budget = cap.unwrap_or(u64::MAX).saturating_sub(state.tail_bytes);
             if prefix {
                 // An empty tail takes its first entry whatever the budget.
-                wal.tail_prefix(
+                wal.tail_sized_prefix(
                     state.seq,
                     if state.tail_bytes == 0 {
                         budget.max(1)
@@ -932,7 +935,7 @@ async fn catch_up_hinted_inner(
                 )
                 .await
             } else {
-                wal.tail_bounded(state.seq, budget)
+                wal.tail_sized_bounded(state.seq, budget)
                     .await
                     .map(|e| (e, false))
             }
@@ -998,15 +1001,19 @@ async fn catch_up_hinted_inner(
         match tail {
             Ok((entries, mut truncated)) => {
                 crate::ann::stage(Instant::now(), "snapshot tail and warm done");
-                for (taken, (seq, entry)) in entries.into_iter().enumerate() {
-                    let size = serde_json::to_vec(&entry).expect("WAL serializes").len() as u64;
+                for (taken, sized) in entries.into_iter().enumerate() {
+                    let bf_wal::SizedEntry {
+                        seq,
+                        entry,
+                        bytes: size,
+                    } = sized;
                     let first = prefix && state.tail_bytes == 0 && taken == 0;
                     if !first && cap.is_some_and(|cap| state.tail_bytes.saturating_add(size) > cap)
                     {
                         truncated = true;
                         break;
                     }
-                    crate::branch::replay(store, wal, seq, &entry, state).await?;
+                    crate::branch::replay_sized(store, wal, seq, entry, size, state).await?;
                 }
                 state.refreshed = Instant::now();
                 return Ok(truncated);

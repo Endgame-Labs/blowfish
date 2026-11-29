@@ -509,6 +509,82 @@ async fn tail_returns_many_external_payloads_in_wal_order() {
     assert_eq!(from.len(), 10);
 }
 
+/// The size an entry carries is exactly what serializing it gives, for inline, external, and
+/// tombstone entries alike, and the same through the prefix call.
+#[tokio::test]
+async fn sized_tails_carry_the_serialized_length() {
+    let (_store, wal) = memory_wal("sized").await;
+    for seq in 1..=9u64 {
+        let entry = match seq {
+            4 => document_entry("4-small".into()),
+            _ => external_entry(seq as usize),
+        };
+        wal.append(seq, &entry).await.unwrap();
+    }
+    let mut tombstone = WalEntry::new(vec![]);
+    tombstone.tombstone = true;
+    wal.append(10, &tombstone).await.unwrap();
+    for seq in 11..=14u64 {
+        wal.append(seq, &external_entry(seq as usize))
+            .await
+            .unwrap();
+    }
+    let check = |entries: &[SizedEntry]| {
+        for e in entries {
+            assert_eq!(e.bytes, serde_json::to_vec(&e.entry).unwrap().len() as u64);
+        }
+    };
+    let all = wal.tail_sized_bounded(0, u64::MAX).await.unwrap();
+    assert_eq!(
+        all.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        (10..=14).collect::<Vec<_>>()
+    );
+    check(&all);
+    let (prefix, more) = wal.tail_sized_prefix(10, 1).await.unwrap();
+    assert_eq!(prefix.len(), 1);
+    assert!(more);
+    check(&prefix);
+    let inline = wal.tail_sized_bounded(3, 1 << 20).await.unwrap();
+    assert!(!inline.is_empty());
+    check(&inline);
+    // The plain calls are the same entries without the size.
+    let plain = wal.tail(0).await.unwrap();
+    assert_eq!(plain.len(), all.len());
+    assert!(
+        plain
+            .iter()
+            .zip(&all)
+            .all(|((s, e), a)| *s == a.seq && e.write_id == a.entry.write_id)
+    );
+}
+
+/// Decoding leaves the polling task: with the only runtime thread busy-waiting on a timer, the
+/// decodes still finish, and many payloads stay in order.
+#[tokio::test(flavor = "current_thread")]
+async fn decoding_does_not_run_on_the_polling_task() {
+    let (_store, wal) = memory_wal("offtask").await;
+    for seq in 1..=24u64 {
+        wal.append(seq, &external_entry(seq as usize))
+            .await
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let (tail, ticks) = tokio::join!(wal.tail(0), async {
+        let mut ticks = 0u32;
+        while started.elapsed() < std::time::Duration::from_millis(2) || ticks == 0 {
+            tokio::task::yield_now().await;
+            ticks += 1;
+        }
+        ticks
+    });
+    let tail = tail.unwrap();
+    assert!(ticks > 0);
+    for (i, (seq, entry)) in tail.iter().enumerate() {
+        assert_eq!(*seq, i as u64 + 1);
+        assert_eq!(tag_of(entry), i + 1);
+    }
+}
+
 /// The replay starts at the last tombstone; payloads before it are never needed.
 #[tokio::test]
 async fn tail_starts_at_a_tombstone_in_the_middle() {
