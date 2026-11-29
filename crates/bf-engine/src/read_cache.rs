@@ -483,6 +483,13 @@ impl DecodedCache {
         value
     }
 }
+/// Aborts its task when dropped.
+pub(crate) struct AbortOnDrop(pub(crate) futures::future::AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 #[derive(Clone)]
 pub(crate) struct ReadContext {
     pub cache: Arc<DecodedCache>,
@@ -504,6 +511,9 @@ pub(crate) struct ReadContext {
     /// A discarded run that only warms caches (see `snapshot::SearchSpec`): it takes no part in
     /// warm-tier admission.
     pub(crate) speculative: bool,
+    /// Holds a speculative run that outlives the snapshot wave: dropped (and so aborted) when the
+    /// request's last context clone goes.
+    pub(crate) spec_guard: Arc<Mutex<Option<AbortOnDrop>>>,
     /// Snapshot-local BM25 shadow masks, shared with segment search workers.
     /// Never retained in the decoded cache or reused by a later query.
     pub text_shadowed: Option<Arc<std::collections::BTreeMap<String, roaring::RoaringBitmap>>>,
@@ -546,6 +556,7 @@ impl ReadContext {
             hot_graph: None,
             cold: true,
             speculative: true,
+            spec_guard: Arc::default(),
             ..self.clone()
         }
     }
@@ -564,6 +575,7 @@ impl ReadContext {
             local_ann_bytes: Arc::default(),
             cold: false,
             speculative: false,
+            spec_guard: Arc::default(),
             text_shadowed: None,
             text_tail: None,
             ann_memberships: Arc::default(),

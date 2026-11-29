@@ -19,7 +19,8 @@ stale)  # snapshot cold, blocks warm: every open is cold (retention 2 ms), the r
     echo "== base vs $other (WS3_STALE)"; WS3_STALE=1 WS3_WARM=7 uv run $here/pairs.py --base $BIN/base --cand $BIN/$other --pairs 20 \
       --cases mix32:mix:ann,mix32:mix:annf,mix32:mix:bm3
   done ;;
-load)   # 16 concurrent cold strong clients
+load)   # 16 concurrent cold strong clients (16 engines in one process: keep each one's idle pool small)
+  ulimit -n 65536; export BF_WARM_CONNECTIONS=${BF_WARM_CONNECTIONS:-16}
   for case in ann annf bm3; do for round in 1 2 3; do
     for arm in base cand base cand; do
       echo -n "$case $arm "; WS3_URL=$WS3_BASE/mix32 $BIN/$arm load mix $case 16 6

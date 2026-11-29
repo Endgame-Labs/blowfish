@@ -208,8 +208,8 @@ async fn the_query_after_a_held_tail_reads_nothing_new() {
                 fresh_tail(&e).await;
             }
             let (before, after, answer) = cold_query_with_held_tail(&probe, request(kind)).await;
-            // Without a tail the speculation is cancelled when the miss comes back, and the
-            // query reads the rest itself.
+            // The speculation is not cancelled when the tail returns (it keeps filling the caches),
+            // so with a tail the query makes no read the speculation had not already made.
             if tail {
                 assert_eq!(
                     before, after,

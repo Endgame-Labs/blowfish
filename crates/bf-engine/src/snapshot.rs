@@ -49,14 +49,23 @@ pub(crate) struct OpenHint {
 /// ranking statistics, wastes only the bytes of reads it no longer needs. The copy carries one
 /// sentinel in its shadowed set so the planners take the tail-present plan (an ANN query then asks
 /// for the extra winners it needs to drop shadowed rows, which is the pool the real run reads).
-/// The run is bounded as one query is: it holds a query permit (and is skipped when none is free),
-/// lives inside the request's future, is dropped as soon as the tail read finishes (any outcome), and its error is
-/// ignored. Its context has fresh counters, no hot-graph scope, and no warm-tier admission.
+/// The run is bounded as one query is: it holds a query permit (and is skipped when none is
+/// free) and a process-wide speculation slot (at most half the cores at once), it is a task the
+/// request's context owns (aborted when the request ends), and its error is ignored. It is not
+/// awaited: the snapshot ends when the tail read does, and the real run starts at once and shares
+/// whatever the speculation has already read or has in flight (the caches are single-flighted).
+/// Its context has fresh counters, no hot-graph scope, and no warm-tier admission.
 #[derive(Clone)]
 struct SearchSpec {
     request: Box<QueryRequest>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
+/// Speculative searches that may run at once in this process (half the cores, at least two).
+static SPECULATIONS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        let cores = std::thread::available_parallelism().map_or(2, usize::from);
+        std::sync::Arc::new(tokio::sync::Semaphore::new((cores / 2).max(2)))
+    });
 /// The ID the speculative state shadows: no real row is named so.
 pub(crate) const SENTINEL: &str = "\u{0}blowfish-speculative-tail";
 /// Whether a cold open of `request` runs [`SearchSpec`]: one strong ANN or BM25 query.
@@ -1059,9 +1068,6 @@ async fn catch_up_hinted_inner(
                     () = shadowed.notified() => {}
                 }
             };
-            // The search speculation stops as soon as the tail read finishes, whatever its outcome:
-            // the real run then starts at once and finds whatever reads already landed.
-            let tail_done = tokio::sync::Notify::new();
             let spec_state = hint.search.as_ref().map(|_| {
                 let mut copy = state.without_docs();
                 copy.shadowed.insert(Id::String(SENTINEL.into()));
@@ -1074,12 +1080,18 @@ async fn catch_up_hinted_inner(
                 let Ok(permit) = plan.permits.clone().try_acquire_owned() else {
                     return;
                 };
+                // Speculation is spare work: at most half the cores' worth run at once in the
+                // process, so a server full of cold opens keeps its CPU and bandwidth for the
+                // queries themselves.
+                let Ok(slot) = SPECULATIONS.clone().try_acquire_owned() else {
+                    return;
+                };
                 let (store, config, request) =
                     (store.clone(), hint.config.clone(), plan.request.clone());
                 let context = hint.context.speculative();
                 let run =
                     crate::query_worker::run_io(tokio::runtime::Handle::current(), async move {
-                        let _permit = permit;
+                        let _held = (permit, slot);
                         crate::read_cache::scope(
                             context,
                             crate::indexed::execute(&store, &copy, &request, &config, false),
@@ -1087,11 +1099,18 @@ async fn catch_up_hinted_inner(
                         .await
                         .map(drop)
                     });
-                tokio::select! {
-                    biased;
-                    () = tail_done.notified() => {}
-                    _ = run => {}
-                }
+                // The run is not awaited: the snapshot (and so the real query) starts the moment
+                // the tail is read, while the speculation keeps filling the single-flighted
+                // caches the real run reads. The request's context owns it, so it ends with the
+                // request (a speculation that finished earlier just drops its handle).
+                let (handle, registration) = futures::future::AbortHandle::new_pair();
+                tokio::spawn(futures::future::Abortable::new(run, registration));
+                *hint
+                    .context
+                    .spec_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(crate::read_cache::AbortOnDrop(handle));
             };
             let tail = async {
                 let result = tail.await;
@@ -1100,7 +1119,6 @@ async fn catch_up_hinted_inner(
                 {
                     shadowed.notify_one();
                 }
-                tail_done.notify_one();
                 result
             };
             tokio::join!(
