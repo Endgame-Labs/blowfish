@@ -1374,6 +1374,17 @@ async fn typed_fixture_kind(
     strings: bool,
     staged: bool,
 ) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
+    typed_fixture_models(uuids, strings, staged, false).await
+}
+/// [`typed_fixture_kind`] with `models` configuring one embedding model whose provider is a
+/// closed port: any request that reached it would fail, so a plain query that answers proves it
+/// took no model work.
+async fn typed_fixture_models(
+    uuids: bool,
+    strings: bool,
+    staged: bool,
+    models: bool,
+) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.scratch")
         .join(format!("g18-ids-{}", uuid::Uuid::new_v4()));
@@ -1396,6 +1407,15 @@ async fn typed_fixture_kind(
             indexing: false,
             recall_sample_rate: 0.,
             decoded_cache_bytes: 64 << 20,
+            models: models.then(|| {
+                bf_models::Models::new(
+                    serde_json::from_value(json!({
+                        "dead-embed": {"provider":"openai_embeddings","base_url":"http://127.0.0.1:9","dims":16,"retries":0},
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+            }),
             ..Default::default()
         },
     );
@@ -1582,6 +1602,68 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
     // Off the reactor it never applies.
     let request: QueryRequest = serde_json::from_value(ids_only(5, 10)).unwrap();
     assert!(e.query_ids("hot", &request).await.unwrap().is_none());
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+/// Round MF1: a server with models configured serves a plain numeric-vector query from the typed
+/// path, byte for byte as a server without models does, and declines (so the model path runs)
+/// for a request that embeds or reranks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_ids_path_serves_plain_queries_with_models_configured() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture_models(false, false, false, true).await;
+    assert!(e.0.config.models.is_some());
+    let io = tokio::runtime::Handle::current();
+    let engine = e.clone();
+    let queries = vectors.clone();
+    let reactor = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::query_worker::on_query_reactor(io, async move {
+                let mut taken = 0;
+                for i in [0, 17, 400, 1999] {
+                    let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":10});
+                    let request: QueryRequest = serde_json::from_value(body).unwrap();
+                    let answer = engine
+                        .query_ids("hot", &request)
+                        .await
+                        .unwrap()
+                        .expect("the typed path serves it with models configured");
+                    let mut response = engine.query("hot", request).await.unwrap();
+                    assert!(response.performance.embedding_ms.is_none());
+                    assert!(response.performance.rerank_ms.is_none());
+                    response.performance.server_total_ms = 0;
+                    response.performance.query_execution_ms = 0;
+                    let mut performance = answer.performance().clone();
+                    performance.server_total_ms = 0;
+                    performance.query_execution_ms = 0;
+                    let mut typed = answer;
+                    typed.performance = performance;
+                    let mut out = Vec::new();
+                    assert!(typed.write_json(&mut out));
+                    assert_eq!(out, serde_json::to_vec(&response).unwrap());
+                    taken += 1;
+                }
+                // Requests that need model work are declined by the typed path, and the general
+                // path sends them to the (dead) provider.
+                for body in [
+                    json!({"rank_by":["vector","ANN",queries[1]],"top_k":10,"rerank_by":{"model":"x","attribute":"t","query":"q"}}),
+                    json!({"rank_by":["vector","ANN",queries[1]],"top_k":10,"queries":[{"rank_by":["vector","ANN",queries[2]]}]}),
+                    json!({"rank_by":["vector","ANN",["Embed","hello"]],"top_k":10}),
+                ] {
+                    let request: QueryRequest = serde_json::from_value(body.clone()).unwrap();
+                    assert!(
+                        engine.query_ids("hot", &request).await.unwrap().is_none(),
+                        "must decline {body}"
+                    );
+                }
+                taken
+            }))
+    });
+    assert_eq!(reactor.await.unwrap(), 4);
     e.delete_namespace("hot").await.unwrap();
     drop(held);
     assert!(e.shutdown(Duration::from_secs(5)).await);

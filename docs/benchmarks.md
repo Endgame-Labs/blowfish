@@ -20903,6 +20903,41 @@ Pass bar for the round (1.35x) is not met, and no grouping change was made.
 Cost: one c7gd.2xlarge for 0.67 h (03:14 to 03:54 UTC, about $0.25 plus a 60 GB volume). The instance is terminated, the key
 pair and security group are deleted, and the `tmp/w11-20261129/` prefix is empty.
 
+## Round MF1: a server with models configured keeps the fast vector paths
+
+**Change.** `Engine::query_ids` (the typed ID-only path) and the resident inline check in `Engine::query_with_diagnostics`
+declined whenever `config.models` was set. They now ask `models::needs_models(request)`, which is true only when
+`query_with_models` would do model work: an `Embed` expression in `rank_by` (nested through `Sum`, `Max`, `Product`,
+`Saturate`, `Decay`, and `Dist`) or in any sub-query of `queries`, or an object `rerank_by`. Every other request takes the
+same paths with or without models, so there is no setting. The typed path's shape check (`plain_shape`) already excluded
+both on its own: it needs `rank_by` to be a numeric `Vector` (not `UnsupportedEmbed`), `queries` and `rerank_by` to be absent,
+and refuses filters, grouping, aggregation, `offset`, and any other attribute request. `query_with_models` adds nothing for
+such a request (`resolve_embeds` returns at once, `embedded` stays false, and `rerank_ms` stays `None`).
+
+**Tests.** `models::needs_models_tests` (the predicate over plain, nested, `queries`, and rerank shapes);
+`warm_graph::tests::typed_ids_path_serves_plain_queries_with_models_configured` (a promoted-graph engine whose only model
+provider is a closed port: the typed path serves plain queries, its bytes equal the general path's, and it declines embed,
+`queries`, and `rerank_by` requests); `tests/models.rs::plain_vector_queries_are_unchanged_by_configured_models` (the same
+plain query answers identically with and without models and carries no embedding or rerank fields, while an embed query and a
+reranked query still report `embedding_ms` and `rerank_ms`).
+
+**Measurement.** This VM (8 vCPU shared, 16 Python client processes, not pinned), the first 100,000 NQ rows (1,024-d f16 cosine,
+vectors only), automatic recluster tier, graph promoted the ordinary way (ef 64) on each server, indexing off, 2 GiB cache, one
+dead `openai_embeddings` model configured on both servers. Plain `top_k` 10 queries asking for `id`, 25 seconds per window, the
+two servers alternating, 3 pairs. Each server promoted its own graph from its own copy of the store.
+
+| Pair | v0.1.89 with models (q/s) | MF1 with models (q/s) |
+| ---: | ---: | ---: |
+| 1 | 8,279 | 9,041 |
+| 2 | 8,906 | 10,188 |
+| 3 | 8,289 | 10,068 |
+| mean | 8,491 | 9,766 |
+
+**1.15 times the throughput.** Recall@10 against the exact top 10 over the 100,000 rows (500 queries): 0.9852 (MF1) and 0.9872
+(v0.1.89); the two graphs were built separately, and both calibrated at ef 64 with paired-quality about 0.98. The byte equality of
+the two paths is checked by the tests above, not by this comparison. Server RSS was about 0.6 GB each; the VM's free memory did
+not move. The absolute rate is far below Round G18's (which ran on the 10-core M4 with the full corpus) because the clients share
+this VM's CPUs.
 ## Round W12: the serial commit worker is 1.6 times shorter, and a bulk load is now limited by the indexer (1.18 times faster at 16 clients, not the 1.3 the bar asked for)
 
 W11 left one lead: the commit worker spends about 140 ms of serial work per WAL entry on W4's full NQ load, which should cap

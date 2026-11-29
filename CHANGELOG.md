@@ -9,6 +9,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 - **A bulk load's commit worker does 1.6 times less serial work per entry, and a lone write behind a bulk load waits half as long:** a plain write of 64 KiB or more is expanded and normalized on the blocking pool before it queues (the worker reuses the rows only when the schema is still the one they were checked against), the entry's size is counted while its payload uploads, and its documents move into the state at replay instead of being cloned. On a c7gd.2xlarge, W4's full NQ load at 16 clients ran 1.18 times faster (28.0K against 23.7K rows per second) with the lone write at 1.6 s against 3.2 s at p50; the load is now limited by the indexer, and peak RSS is 1.4 times higher because the writer fills the 2 GB unindexed window.
 - **A backpressure 429 tells the writer when the running index pass will publish, not when the whole unindexed tail would be indexed:** `Retry-After` was 12.8 to 14.6 s on a 2 GB tail while the pass had about 7 s left, so 16 clients slept 59 of 129 s.
 
+## [0.1.91] - 2026-11-28
+
+### Changed
+
+- **A server with embedding or rerank models configured keeps the fast vector paths:** a query that asks for no model work (no `embed` expression anywhere in its ranking or subqueries, and no model `rerank_by`) now takes the same ID-only and resident warm-graph paths as on a server without models. Before, any configured model sent every vector query down the general path. On 100K NQ at 16 clients, plain `top_k 10` ID queries rise from 8,491 to 9,766 q/s (1.15 times). Answers are identical.
+
 ## [0.1.90] - 2026-11-28
 
 ### Changed
@@ -662,7 +668,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.90...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.91...HEAD
+[0.1.91]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.91
 [0.1.90]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.90
 [0.1.89]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.89
 [0.1.88]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.88

@@ -517,3 +517,63 @@ async fn rerank_errors_and_restrictions() {
         assert_eq!(query(&e, bad).await.unwrap_err().status, 400);
     }
 }
+
+/// Round MF1: a plain numeric-vector query answers the same on an engine with models configured
+/// as on one without, reports no embedding or rerank fields, and an embed query and a reranked
+/// query on the models engine still report theirs.
+#[tokio::test]
+async fn plain_vector_queries_are_unchanged_by_configured_models() {
+    let (with, _fake) = engine(false).await;
+    let without = Engine::with_config(
+        Storage::open(&StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+        EngineConfig {
+            indexing: false,
+            ..Default::default()
+        },
+    );
+    let rows = json!({"distance_metric":"cosine_distance","upsert_rows":[
+        {"id":1,"text":"brown fox","vector":[1,0,0,0]},
+        {"id":2,"text":"lazy dog","vector":[0.9,0.1,0,0]},
+        {"id":3,"text":"fox jumps","vector":[0,1,0,0]}]});
+    write(&with, rows.clone()).await.unwrap();
+    write(&without, rows).await.unwrap();
+    let plain = json!({"rank_by":["vector","ANN",[1,0.1,0,0]],"top_k":3});
+    let (mut a, mut b) = (
+        query(&with, plain.clone()).await.unwrap(),
+        query(&without, plain).await.unwrap(),
+    );
+    assert!(a["performance"].get("embedding_ms").is_none());
+    assert!(a["performance"].get("rerank_ms").is_none());
+    for v in [&mut a, &mut b] {
+        v["performance"] = json!(null);
+    }
+    assert_eq!(a, b);
+    assert_eq!(ids(&a), [2, 1, 3]);
+    // Embed and rerank still go through the models.
+    seed_n(&with).await;
+    let r = query(
+        &with,
+        json!({"rank_by":["text","ANN",["Embed","fox"]],"top_k":2}),
+    )
+    .await
+    .unwrap();
+    assert!(r["performance"]["embedding_tokens"].as_u64().unwrap() > 0);
+    assert!(r["performance"]["embedding_ms"].is_u64());
+    let r = query(
+        &with,
+        json!({"rank_by":["id","asc"],"limit":3,"include_attributes":["text"],
+        "rerank_by":{"model":"fake-rerank","attribute":"text","query":"fox"}}),
+    )
+    .await
+    .unwrap();
+    assert!(r["performance"]["rerank_ms"].is_u64());
+}
+async fn seed_n(e: &Engine) {
+    write(e, json!({"schema":{"text":{"type":"string","embed":"fake-embed"}},"upsert_rows":[
+        {"id":21,"text":"fox den","vector":[0,0,1,0]},{"id":22,"text":"dog bed","vector":[0,0,0,1]}]})).await.unwrap();
+}
