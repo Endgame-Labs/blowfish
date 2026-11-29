@@ -785,10 +785,12 @@ mod tests {
                 query(&normal, request(id)).await
             );
         }
-        assert_eq!(
-            compiled.hits.load(Ordering::Relaxed) - before_merge,
-            4,
-            "full live masks must retain the compiled tier after compaction"
+        // Each query opens the cleared namespace cold, so it may also run a speculative search
+        // (see `snapshot::SearchSpec`), which uses the resident compiled tier too: 4 to 8 hits.
+        let merged_hits = compiled.hits.load(Ordering::Relaxed) - before_merge;
+        assert!(
+            (4..=8).contains(&merged_hits),
+            "full live masks must retain the compiled tier after compaction: {merged_hits} hits"
         );
         // A concurrent reader cannot return an old speculative result over an unindexed write.
         writer.write("compiled", serde_json::from_value::<WriteRequest>(json!({
