@@ -118,3 +118,106 @@ async fn boosted_shapes_match_full_scoring_with_varied_scores() {
     let after = bf_engine::boost_outcomes();
     assert!(after.segments > before.segments, "{before:?} {after:?}");
 }
+
+/// A sweep of weights in one multi-query shares its text work (window bounds and scored windows),
+/// and every subquery still answers as its own full scoring does.
+async fn compare_sweeps(e: &bf_engine::Engine, tag: &str, sets: &[(&str, &str)]) {
+    let weight = |w: f64| json!(["Product", w, ["Attribute", "m"]]);
+    for (a, b) in sets {
+        let (ca, cb) = (clause(a), clause(b));
+        let sub = |rank: Value, k: u64, offset: u64, filtered: bool| {
+            let mut q = json!({"rank_by": rank, "top_k": k, "offset": offset, "include_attributes": ["m", "q"]});
+            if filtered {
+                q["filters"] = json!(["n", "NotEq", 0]);
+            }
+            q
+        };
+        let sum = |c: &Value, w: f64| json!(["Sum", [c.clone(), weight(w)]]);
+        let bundles = vec![
+            // The same clause, only the weight differs.
+            vec![
+                sub(sum(&ca, 0.2), 10, 0, false),
+                sub(sum(&ca, 5.0), 10, 0, false),
+            ],
+            vec![
+                sub(sum(&ca, 0.05), 10, 3, true),
+                sub(sum(&ca, 0.5), 10, 3, true),
+                sub(sum(&ca, 40.0), 10, 3, true),
+                sub(sum(&ca, 0.0), 10, 3, true),
+            ],
+            // Different page sizes, a bare attribute, a nest, and a plain clause among them.
+            vec![
+                sub(sum(&ca, 0.5), 1, 0, false),
+                sub(
+                    json!(["Sum", [ca.clone(), ["Attribute", "m"]]]),
+                    100,
+                    0,
+                    false,
+                ),
+                sub(
+                    json!(["Sum", [ca.clone(), ["Product", 8.0, ["Saturate", ["Attribute", "m"], {"midpoint": 30}]]]]),
+                    10,
+                    70,
+                    false,
+                ),
+                sub(ca.clone(), 10, 0, false),
+            ],
+            // Other filters and another clause do not share with these, and must not mix.
+            vec![
+                sub(sum(&ca, 0.5), 10, 0, false),
+                sub(sum(&ca, 0.5), 10, 0, true),
+                sub(sum(&cb, 0.5), 10, 0, false),
+                sub(sum(&ca, 3.0), 10, 0, true),
+            ],
+        ];
+        for (i, bundle) in bundles.into_iter().enumerate() {
+            let request: bf_types::QueryRequest =
+                serde_json::from_value(json!({"queries": bundle})).unwrap();
+            let got = e.query("t", request).await.unwrap().results.unwrap();
+            assert_eq!(got.len(), bundle.len());
+            for (j, (got, q)) in got.iter().zip(&bundle).enumerate() {
+                let q: bf_types::QueryRequest = serde_json::from_value(q.clone()).unwrap();
+                let full = e.query_exhaustive("t", q).await.unwrap().result;
+                assert_eq!(
+                    serde_json::to_string(got).unwrap(),
+                    serde_json::to_string(&full).unwrap(),
+                    "{tag} {a}|{b} bundle {i} query {j}"
+                );
+            }
+        }
+    }
+}
+async fn run_sweeps(e: &bf_engine::Engine, sets: &[(&str, &str)], f: fn(u64) -> String) {
+    compare_sweeps(e, "segments", sets).await;
+    write(
+        e,
+        json!({
+            "patch_rows": [{"id": 0, "text": "plain"}, {"id": 5, "text": "red fox red fox wolf w3 w3 w3"},
+                {"id": 77, "text": "blue bird w9 w9", "q": 99.5}, {"id": 100, "text": "nothing"}],
+            "deletes": [1, 2, 9, 13, 64, 501, 600, 1200, 2100],
+            "upsert_rows": batch_with(3000..3060, f),
+        }),
+    )
+    .await;
+    compare_sweeps(e, "tail", sets).await;
+    e.index_namespace("t", true).await.unwrap();
+    compare_sweeps(e, "reindexed", sets).await;
+}
+#[tokio::test]
+async fn weight_sweeps_share_text_and_match_full_scoring_with_ties() {
+    let e = node().await;
+    big_corpus(&e, text).await;
+    let before = bf_engine::boost_outcomes();
+    run_sweeps(&e, TIES, text).await;
+    let after = bf_engine::boost_outcomes();
+    assert!(after.reused > before.reused, "{before:?} {after:?}");
+}
+#[tokio::test]
+async fn weight_sweeps_share_text_and_match_full_scoring_with_varied_scores() {
+    let e = node().await;
+    big_corpus(&e, varied).await;
+    let before = bf_engine::boost_outcomes();
+    run_sweeps(&e, VARIED, varied).await;
+    let after = bf_engine::boost_outcomes();
+    assert!(after.reused > before.reused, "{before:?} {after:?}");
+}
