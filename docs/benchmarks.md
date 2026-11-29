@@ -20202,6 +20202,43 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW35: batched BM25 window scoring (stopped at the profile: the window loop is about 19 percent of the query-thread samples, and the biggest cost is elsewhere)
+
+No code changed. Sol's idea was a scorer that walks the posting spans for a batch of windows at once and fuses candidate selection with scoring. The brief's gate was: stop unless candidate generation plus scoring across windows is at least 20 percent of warm 16-client CPU. **It is about 19 percent of the samples perf attributes to the server's user code (and under 12 percent of every sample, kernel included), and a fused scorer could only remove part of that, so I stopped.** The profile points at a different part of `search_internal`: the setup pass that scores every posting of the small terms.
+
+### Setup
+
+Local, this VM (load 5 to 9 from other workers). v0.1.93 `scale-server` release build (`debug = 1`), fixture `tmp/msmarco-1m-v021/store` copied to local disk (read only), 2 GiB raw cache, 4,000-byte blocks, server on CPUs 0 to 5 with two Rayon and two Tokio workers, `concurrent_bm25` on CPUs 6 and 7, the held-out odd-indexed 500 queries eight times per pass with every reply checked against truth (ordered IDs and score bits), two 1-client prewarm passes. Baseline on this VM: 1 client 485 to 573 q/s (p50 1.48 to 1.79 ms), 16 clients 2,715 to 3,086 q/s (p50 4.7 to 5.3 ms, p90 7.5 to 9.0 ms), RSS 0.5 GB. That matches BW31's 2,643 q/s.
+
+Profile: `perf record -F 1999` on the server PID (no call graphs) over eight 16-client passes. The 35,265 samples include 12,758 kernel or unresolved ones (the Tokio workers' network calls). I took the 8,939 samples inside the `search_internal` closure (45.9 percent of the samples `perf report` counts, as in BW31), mapped each instruction offset with `addr2line -i`, and took the outermost `segment.rs` line inside the closure. The table scales each bucket to that 45.9 percent.
+
+### Where `search_internal` goes (percent of `perf report` samples)
+
+| Part (lines of `segment.rs` at v0.1.93) | Share |
+| --- | ---: |
+| **Setup: score every posting of each small term into `row_bounds`** (`score_cached` 7.3, `row_bounds.add` 5.1, window maxima 1.8) | **14.4** |
+| Setup: fold `row_bounds` into window maxima | 4.2 |
+| Setup: term lookup, memo, spans | 3.4 |
+| Setup: dense bounds into `best` | 1.8 |
+| Window loop: scoring dense terms (`dense.get`, `score_cached`) | 6.3 |
+| Window loop: scoring sparse terms | 4.5 |
+| Window loop: dense candidate bit check | 2.2 |
+| Window loop: competitive filter (`allowed`, `row_bounds`) | 1.8 |
+| Window loop: candidate generation from the essential terms | 1.4 |
+| Window loop: top-k heap | 1.3 |
+| Window loop: bound sort, prefetch list, batch selection, window head | 1.9 |
+| Unattributed | 2.4 |
+
+Outside the closure: `cache_windows` (the per-query span vector for each non-dense term) 3.2, `Postings::window` 3.0, `crc32fast` 2.1, `select_nth_unstable` and its small sort 2.0, `Rows` drop 1.4, `SearchTerm::bound` 1.2, the bound sort's insertion sort 1.1, `malloc` and `free` 1.4.
+
+- **The window loop is 19.3 percent inside the closure, about 26 if all of `Postings::window`, `bound`, and the sorts are charged to it.** Of that, candidate generation is only 1.4 (plus the 2.2 dense bit check), so fusing "selection with scoring" has nearly nothing to fuse: **scoring is 10.8 and the rest is overhead around it**. A batched scorer would still read each dense byte and add each term's `f32` in the same order, so it could save the per-window bookkeeping (about 5 to 6 percent of the total) and not the loads. That bounds the idea near 1.05 times, against a pass bar of 1.2 times.
+- **The largest single part is setup, not windows.** The small-term pass (14.4 plus the 4.2 fold) is 18.6 percent. It scores each posting of every small term (`lengths[row]` and the saturation table, then a scatter into `row_bounds`), and the window loop scores the same postings again for the rows that survive. Reusing those scores needs one stored `f32` per small-term posting added in dictionary order (the sums in `row_bounds` mix terms in a different order than the final `f32` additions, so they cannot be reused). That would remove part of the 4.5 percent sparse scoring and cost writes in the setup, which is the same size as the gain. `cache_windows` (3.2 percent) is the other visible fixed cost, and I did not look at it.
+- **No single part is 20 percent, and none is a clear 1.2 times.** Halving the whole small-term setup would give about 1.10 times at 16 clients; I did not build it, because the idea in the brief (windows) is not where the time is, and BW5 and BW6 already took the per-window `partition_point` out.
+
+### Not done
+
+No A/B (nothing to compare), no debug workspace tests and no workspace clippy (no code changed, docs only on top of v0.1.93, as BW31). Not measured: cold, and the small-term setup change above.
+
 ## Round BW34: grouped BM25 stops when the page is full (1.7 to 2.7 times at 1 client), weight sweeps share their text (1.3 to 1.6 times bundles per second at 16 clients), and tie-heavy boosts skip tied windows (2 to 3 times)
 
 No setting (SPEC 25) and no format change. All three keep identical ordered IDs and score bits.
