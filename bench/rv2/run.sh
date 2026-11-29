@@ -12,13 +12,41 @@ ROOT=${ROOT:-$HOME/rv1}; EX=${EX:-$ROOT/rv1_repack}; BIN=${BIN:-$ROOT/blowfish};
 HERE=$(cd "$(dirname "$0")" && pwd); export PATH=$HOME/.local/bin:$PATH
 run() { taskset -c 0-5 "$EX" "$@"; }
 start() {
-  BLOWFISH_INDEXING=false BLOWFISH_CACHE_MEMORY_BYTES=3221225472 BLOWFISH_RETENTION_MS=3600000 \
+  env ${NPROBE:+BLOWFISH_ANN_NPROBE=$NPROBE} BLOWFISH_INDEXING=${INDEXING:-false} BLOWFISH_CACHE_MEMORY_BYTES=3221225472 BLOWFISH_RETENTION_MS=3600000 \
     nohup taskset -c 0-5 "$BIN" serve --listen 127.0.0.1:18100 --storage-url "file://$1" >"logs/server-$2.log" 2>&1 &
   echo $! >server.pid
   until curl -s -o /dev/null http://127.0.0.1:18100/; do sleep 0.2; done
 }
 stop() { kill "$(cat server.pid)"; while kill -0 "$(cat server.pid)" 2>/dev/null; do sleep 0.3; done; }
 case $1 in
+sweep)
+  # sweep TAG MODE NPROBE...: one arm built once, then quality and warm latency at each explicit nprobe (default is 64).
+  TAG=$2; MODE=$3; shift 3; D=arm-$TAG-$MODE
+  [ -d "$D" ] || { echo "run 'KEEP=1 run.sh arm $TAG $MODE' first"; exit 1; }
+  for NP in "$@"; do
+    NPROBE=$NP start "$ROOT/$D" "$TAG-$MODE-np$NP"
+    taskset -c 6,7 uv run --with numpy python -I "$HERE/snap.py" "del/$TAG.truth.npy" --queries data/queries.npy --out "results/$TAG-$MODE-np$NP.snap.json" | sed "s/^/np=$NP /" | tee -a "results/sweep-$TAG-$MODE.txt"
+    taskset -c 6,7 uv run --with numpy python -I "$ROOT/nq/measure.py" data --tag "$TAG-$MODE-np$NP" --parts latency,throughput --clients 16 --cpus 6,7 --out "results/$TAG-$MODE-np$NP.jsonl" | tail -1 | sed "s/^/np=$NP /" | tee -a "results/sweep-$TAG-$MODE.txt"
+    stop
+  done ;;
+grow)
+  # grow TAG: repack del-TAG, then run a server with indexing on, re-insert every deleted row in five batches, and log the
+  # builds the trigger starts and the tier layout after each batch; finally recall against the original truth (all rows live again).
+  TAG=$2; D=grow-$TAG; rm -rf "$D"; cp -a "del-$TAG" "$D"; sync
+  run "$ROOT/$D" nq repack | tee "logs/step-grow-$TAG.json"
+  run "$ROOT/$D" nq gc >/dev/null
+  INDEXING=true start "$ROOT/$D" "grow-$TAG"
+  N=$(( $(stat -c %s "del/$TAG.ids") / 4 )); B=$(( (N + 4) / 5 ))
+  for k in 0 1 2 3 4; do
+    taskset -c 6,7 uv run --with numpy python -I "$HERE/insert.py" data "del/$TAG.ids" --count $B --offset $((k * B)) | tee -a "logs/grow-$TAG.out"
+    sleep 90
+    echo "after batch $k:" | tee -a "logs/grow-$TAG.out"; grep -E "recluster: (starting|tier installed|deferred)|repack: tier installed" "logs/server-grow-$TAG.log" | tail -4 | cut -c1-260 | tee -a "logs/grow-$TAG.out"
+  done
+  sleep 120; grep -E "recluster: (starting|tier installed)|repack: tier installed" "logs/server-grow-$TAG.log" | cut -c1-300 | tee -a "logs/grow-$TAG.out"
+  taskset -c 6,7 uv run --with numpy python -I "$HERE/snap.py" data/truth.npy --queries data/queries.npy --out "results/grow-$TAG.snap.json" | tee -a "logs/grow-$TAG.out"
+  stop
+  run "$ROOT/$D" nq describe | tee -a "logs/grow-$TAG.out"
+  rm -rf "$D" ;;
 settle)
   rm -rf store-settled; cp -a store-orig store-settled
   run "$ROOT/store-settled" nq settle | tee logs/settle.json ;;

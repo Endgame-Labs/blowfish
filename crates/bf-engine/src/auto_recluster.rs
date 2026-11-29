@@ -43,12 +43,19 @@ const BASE_GAIN: f64 = 1.25;
 const DELTA_SHARE: f64 = 0.04;
 const DELTA_GROWTH: f64 = 0.25;
 /// The delta (with the rows outside it) merges into a new base at this share of the base, and
-/// the tiers are rebuilt once deletes and updates mask this share of their rows.
+/// the tiers' leaves are retrained once deletes and updates have taken this share of the rows
+/// the base was trained over (`RETRAIN_SHARE`).
 const MERGE_SHARE: f64 = 0.5;
-const MASKED_SHARE: f64 = 0.2;
-/// Below [`MASKED_SHARE`], a tier whose rows are this much masked has its slabs rewritten without
-/// the dead rows (`slab_repack.rs`): same centers, codes, and live vectors, no retraining.
-pub(crate) const REPACK_SHARE: f64 = 0.05;
+/// Deletes and updates are reclaimed by rewriting a tier's slabs without the dead rows
+/// (`slab_repack.rs`: same leaves, codes, and live vectors, no retraining) once a tier's rows are
+/// this much masked.
+pub(crate) const REPACK_SHARE: f64 = 0.10;
+/// Repacking keeps the leaves, so each one holds fewer rows as rows go (round RV2: at matched
+/// recall a repacked NQ tier costs 4 percent of throughput at 40 percent deleted, about 12 at
+/// 60, and 23 at 80). Once the base holds this share fewer rows than its leaves were trained
+/// over, the tiers are rebuilt instead (a base over the live rows, with new coarse cells and
+/// leaves).
+pub(crate) const RETRAIN_SHARE: f64 = 0.5;
 /// A merge retrains the coarse cells once the rows have grown this many times past the rows
 /// they were trained over.
 const COARSE_GROWTH: u64 = 4;
@@ -136,6 +143,8 @@ impl Kind {
 pub(crate) struct Layout {
     pub covered_rows: u64,
     pub base_rows: u64,
+    /// Rows the base's coarse cells (and so its leaves) were trained over (0 when unknown).
+    pub trained_rows: u64,
     pub delta_rows: u64,
     pub uncovered_rows: u64,
     pub uncovered_segments: usize,
@@ -175,6 +184,7 @@ pub(crate) fn layout(
     let mut out = Layout {
         covered_rows,
         base_rows: tiers.first().map_or(0, SlabSet::rows),
+        trained_rows: tiers.first().map_or(0, |b| b.coarse_rows),
         delta_rows: tiers.iter().skip(1).map(SlabSet::rows).sum(),
         uncovered_rows,
         uncovered_segments: uncovered.len(),
@@ -261,8 +271,9 @@ pub(crate) fn decide(
 
 /// With a base installed: a merge once the delta and the rows outside it reach half the base, a
 /// delta once the rows outside the tiers reach [`DELTA_SHARE`] of the base and
-/// [`DELTA_GROWTH`] of the delta, a new base once [`MASKED_SHARE`] of the tiers' rows are
-/// masked, and otherwise nothing.
+/// [`DELTA_GROWTH`] of the delta, a new base (`shrunk`) once the base's live rows are
+/// [`RETRAIN_SHARE`] below the rows its leaves were trained over, a repack once [`REPACK_SHARE`] of
+/// the tiers' rows are masked, and otherwise nothing.
 fn next_tier(l: &Layout) -> Option<&'static str> {
     let (base, delta, outside) = (
         l.base_rows as f64,
@@ -275,14 +286,17 @@ fn next_tier(l: &Layout) -> Option<&'static str> {
     if delta + outside >= MERGE_SHARE * base {
         return Some("merge");
     }
-    // A delta first: it takes seconds and covers the new rows, where a masked rebuild takes as
-    // long as a base build, and steady updates would otherwise leave their rows outside the
-    // tiers for all of it.
+    // A delta first: it takes seconds and covers the new rows, where a rebuild takes as long as a
+    // base build, and steady updates would otherwise leave their rows outside the tiers for all
+    // of it.
     if l.uncovered_rows > 0 && outside >= (DELTA_SHARE * base).max(DELTA_GROWTH * delta) {
         return Some("delta");
     }
-    if l.masked_rows as f64 >= MASKED_SHARE * l.covered_rows as f64 {
-        return Some("masked");
+    // The base's live rows, over the rows its leaves were trained over (all of the masked rows
+    // are taken as the base's: a delta is small beside it).
+    let live = l.base_rows.saturating_sub(l.masked_rows) as f64;
+    if l.trained_rows > 0 && live < (1.0 - RETRAIN_SHARE) * l.trained_rows as f64 {
+        return Some("shrunk");
     }
     (l.masked_rows as f64 >= REPACK_SHARE * l.covered_rows as f64).then_some("repack")
 }
@@ -358,8 +372,15 @@ pub(crate) struct Target {
 }
 
 /// The build `kind` makes for `attr` over `manifest`. A delta leaves out the segments of a base
-/// building beside it (`building`).
-fn target(manifest: &Manifest, attr: &str, kind: Kind, building: &BTreeSet<String>) -> Target {
+/// building beside it (`building`). A base that `retrain`s trains its coarse cells again, over
+/// the rows that are live now, instead of reusing the old base's.
+fn target(
+    manifest: &Manifest,
+    attr: &str,
+    kind: Kind,
+    building: &BTreeSet<String>,
+    retrain: bool,
+) -> Target {
     let tiers = manifest
         .ann_tiers
         .get(attr)
@@ -404,7 +425,7 @@ fn target(manifest: &Manifest, attr: &str, kind: Kind, building: &BTreeSet<Strin
             segments: manifest.segments.clone(),
             coarse: base
                 .and_then(|b| b.coarse.clone().map(|f| (f, b.coarse_rows)))
-                .filter(|(_, rows)| all <= rows.saturating_mul(COARSE_GROWTH)),
+                .filter(|(_, rows)| !retrain && all <= rows.saturating_mul(COARSE_GROWTH)),
         },
     }
 }
@@ -1166,7 +1187,7 @@ impl Engine {
             Kind::Delta => self.0.jobs.building_base(ns).unwrap_or_default(),
             Kind::Base => BTreeSet::new(),
         };
-        let target = target(&manifest, attr, kind, &building);
+        let target = target(&manifest, attr, kind, &building, why == "shrunk");
         if target.segments.is_empty() {
             return Ok(None);
         }
@@ -1400,7 +1421,7 @@ impl Engine {
                 (acquire(kind).await, kind, BTreeSet::new())
             }
         };
-        let target = target(&manifest, &opts.attribute, kind, &building);
+        let target = target(&manifest, &opts.attribute, kind, &building, false);
         if target.segments.is_empty() {
             return Err(ApiError::new(
                 409,
@@ -1873,32 +1894,63 @@ mod tests {
     }
 
     #[test]
-    fn a_base_whose_rows_are_a_fifth_masked_is_rebuilt() {
+    fn deleted_rows_are_repacked_and_a_base_under_half_its_training_rows_is_rebuilt() {
         let segments: Vec<_> = (0..4).map(|i| segment(&format!("s{i}"), 100_000)).collect();
+        let covered = [
+            ("s0", 100_000),
+            ("s1", 100_000),
+            ("s2", 100_000),
+            ("s3", 100_000),
+        ];
+        let mut base = tier(&covered, 1);
+        base.coarse_rows = 400_000;
         let mut tiers = std::collections::BTreeMap::new();
-        tiers.insert(
-            "v".to_string(),
-            vec![tier(
-                &[
-                    ("s0", 100_000),
-                    ("s1", 100_000),
-                    ("s2", 100_000),
-                    ("s3", 100_000),
-                ],
-                1,
-            )],
-        );
-        let at = |live| decide(&segments, &tiers, &[], Some(live), false, false);
-        assert_eq!(at(400_000).0, Decision::Nothing);
-        // Below a twentieth masked, the dead rows stay; from there to a fifth, the slabs are
-        // repacked without them; from a fifth, the tier is rebuilt.
-        assert_eq!(at(381_000).0, Decision::Nothing);
-        assert_eq!(at(380_000).0, Decision::Build("v".into(), "repack"));
-        assert_eq!(at(330_000).0, Decision::Build("v".into(), "repack"));
-        let (decision, numbers) = at(320_000);
-        assert_eq!(decision, Decision::Build("v".into(), "masked"));
-        assert_eq!(numbers.unwrap().masked_rows, 80_000);
+        tiers.insert("v".to_string(), vec![base]);
+        let at = |tiers: &std::collections::BTreeMap<String, Vec<SlabSet>>, live| {
+            decide(&segments, tiers, &[], Some(live), false, false)
+        };
+        assert_eq!(at(&tiers, 400_000).0, Decision::Nothing);
+        // Below a tenth masked, the dead rows stay. From there, the slabs are repacked without
+        // them, until the base holds under half the rows its leaves were trained over: then the
+        // tier is rebuilt.
+        assert_eq!(at(&tiers, 361_000).0, Decision::Nothing);
+        assert_eq!(at(&tiers, 360_000).0, Decision::Build("v".into(), "repack"));
+        assert_eq!(at(&tiers, 200_000).0, Decision::Build("v".into(), "repack"));
+        let (decision, numbers) = at(&tiers, 199_000);
+        assert_eq!(decision, Decision::Build("v".into(), "shrunk"));
+        assert_eq!(numbers.unwrap().masked_rows, 201_000);
+        // A repack keeps the training rows: a tier already repacked once counts the earlier
+        // deletes, so a small further delete can tip it into a rebuild.
+        let covered = [
+            ("s0", 80_000),
+            ("s1", 80_000),
+            ("s2", 80_000),
+            ("s3", 80_000),
+        ];
+        let mut repacked = tier(&covered, 1);
+        repacked.coarse_rows = 400_000;
+        tiers.insert("v".to_string(), vec![repacked]);
+        assert_eq!(at(&tiers, 320_000).0, Decision::Nothing);
+        assert_eq!(at(&tiers, 210_000).0, Decision::Build("v".into(), "repack"));
+        assert_eq!(at(&tiers, 190_000).0, Decision::Build("v".into(), "shrunk"));
+        // A tier that does not know its training rows (built before they were recorded) repacks
+        // and never rebuilds for shrinking.
+        let mut unknown = tier(&covered, 1);
+        unknown.coarse_rows = 0;
+        tiers.insert("v".to_string(), vec![unknown]);
+        assert_eq!(at(&tiers, 150_000).0, Decision::Build("v".into(), "repack"));
         // Rows outside the tier are live rows the tier does not mask.
+        let mut base = tier(
+            &[
+                ("s0", 100_000),
+                ("s1", 100_000),
+                ("s2", 100_000),
+                ("s3", 100_000),
+            ],
+            1,
+        );
+        base.coarse_rows = 400_000;
+        tiers.insert("v".to_string(), vec![base]);
         let mut more = segments.clone();
         more.push(segment("n", 10_000));
         let (decision, numbers) = decide(&more, &tiers, &[], Some(405_000), false, false);

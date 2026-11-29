@@ -1,14 +1,15 @@
-//! Slab repack (round RV1): a tier whose rows are partly deleted or overwritten rewrites its
-//! slabs without the dead rows, keeping every leaf center, one-bit code, and live exact vector
+//! Slab repack (rounds RV1 and RV2): a tier whose rows are partly deleted or overwritten rewrites
+//! its slabs without the dead rows, keeping every leaf center, one-bit code, and live exact vector
 //! exactly as they are.
 //!
-//! A recluster tier keeps a dead row's code and full-precision vector until the next rebuild,
-//! and masks the row at query time. The rebuild only starts once a fifth of a tier is masked
-//! (`MASKED_SHARE`), so below that the bytes of dead rows (mostly 2 KB vectors at 1,024 dimensions
-//! in f16) stay forever. This job is the one way those bytes are reclaimed below the rebuild's
-//! threshold: for each slab that holds dead rows it writes a new slab object with the same
-//! leaves and the live rows only (`bf_vector::Fragment::repack_ann`), then a new directory over
-//! the slabs, and the indexer swaps the tier in place in its next fenced publication.
+//! A recluster tier keeps a dead row's code and full-precision vector, and masks the row at
+//! query time. This job is the one way those bytes are reclaimed (SPEC 25): the trigger starts it
+//! once a tenth of a tier's rows are masked (`REPACK_SHARE`), and only when the base holds half
+//! the rows its leaves were trained over (`RETRAIN_SHARE`: the leaves are getting too small) does
+//! a rebuild of the base over the live rows run instead. For each slab that
+//! holds dead rows the job writes a new slab object with the same leaves and the live rows only
+//! (`bf_vector::Fragment::repack_ann`), then a new directory over the slabs, and the indexer
+//! swaps the tier in place in its next fenced publication.
 //!
 //! * **No format change.** A repacked slab is an ordinary current-format ANN object (same
 //!   magic, version, and layout), so every reader, including older binaries, reads it unchanged.
@@ -734,8 +735,7 @@ mod tests {
         assert_eq!(answers(&merger, "t").await, later);
     }
 
-    /// The trigger repacks a tier once a twentieth of its rows are masked (and below a fifth, where
-    /// a rebuild would take over): the background job installs the same tier `repack` would.
+    /// The trigger repacks a tier once a tenth of its rows are masked : the background job installs the same tier `repack` would.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_trigger_repacks_a_tier_a_tenth_masked() {
         let store = Storage::open(&StorageConfig {
@@ -954,5 +954,37 @@ mod tests {
         assert_eq!(answers(&e, "t").await, masked);
         e.collect_garbage("t").await.unwrap();
         assert_eq!(answers(&engine(&store), "t").await, masked);
+    }
+
+    /// Once the base would hold half the rows its leaves were trained over, the
+    /// trigger rebuilds the tier instead: the new base is trained over the live rows (new coarse
+    /// cells, so the next decision starts from them), and answers match a never-reclaimed tier's
+    /// live rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tier_that_lost_half_of_its_training_rows_is_rebuilt_not_repacked() {
+        let store = memory_store().await;
+        let e = tiered(&store).await;
+        let trained = manifest(&store, "t").await.ann_tiers["vector"][0].coarse_rows;
+        assert_eq!(trained, 6000);
+        // Three fifths of the rows go: the leaves would be left with two fifths of their rows.
+        write(&e, "t", deleted(5, 3)).await;
+        let _shared = crate::warm_graph::ADMISSION_GATE.read().await;
+        let mut tier = manifest(&store, "t").await.ann_tiers["vector"][0].clone();
+        for _ in 0..2400 {
+            e.consider_recluster("t").await;
+            e.index_namespace("t", true).await.unwrap();
+            tier = manifest(&store, "t").await.ann_tiers["vector"][0].clone();
+            if tier.rows() != 6000 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(tier.rows(), 2400, "the tier holds the live rows");
+        assert_eq!(tier.coarse_rows, 2400, "its cells were trained over them");
+        for rows in answers(&e, "t").await.as_array().unwrap() {
+            for row in rows.as_array().unwrap() {
+                assert!(row["id"].as_u64().unwrap() % 5 >= 3, "{row}");
+            }
+        }
     }
 }

@@ -109,18 +109,28 @@ The indexer evaluates this after each publication, from manifest numbers only, s
    10% first proposed: on NQ, 5% of rows outside the base cost 35% more instructions per query, and a delta build of
    a few percent of the rows is cheap. The quarter-of-the-delta rule keeps a growing delta from being rebuilt more
    than about eight times before it merges.)
-4. **Merge:** the delta reaches half the base, or masked rows reach 20% of a tier. (Round R3 estimates masked rows
-   from manifest numbers: the tiers' rows minus the live rows outside the uncovered segments.) All rows are rebuilt into a new
-   base, and the delta is dropped.
-   **Repack (round RV1):** from `REPACK_SHARE` (a twentieth) to `MASKED_SHARE` of a tier's rows masked, the tier's
-   slabs are rewritten without their dead rows instead (`slab_repack.rs`). A repack keeps every leaf center,
-   one-bit code, and live exact vector, so it needs no k-means, no spill, and no encoding: on NQ (2.68M rows, 40%
-   deleted, one m7i.2xlarge) it takes 7 s warm and 18 s cold where the rebuild takes 58 s and 118 s, and writes
-   3.6 GB where the rebuild writes 6.9 GB. The new slabs are ordinary current-format ANN objects (no format fence, and
-   an older binary reads them), renumbered onto the current segments, so a tier reached through lineage becomes
-   mask-free again. The job runs under the same build slot, build record, and fenced installation as a rebuild; the
-   old slabs, directories, and row maps are retired in the publication that swaps the tier in place, so readers pinned
-   to an older manifest and branches keep reading them until GC. See `docs/benchmarks.md`, "Round RV1".
+4. **Merge:** the delta and the rows outside the tiers reach half the base. All rows are rebuilt into a new base, and
+   the delta is dropped.
+   **Deletes and updates: repack (rounds RV1 and RV2).** A tier masks the rows deleted or overwritten since it was
+   built (round R3 estimates the masked share from manifest numbers: the tiers' rows minus the live rows outside the
+   uncovered segments). Once a tenth of a tier's rows are masked, its slabs are rewritten without the dead rows
+   (`slab_repack.rs`): every leaf center, one-bit code, and live exact vector is kept, so there is no k-means, no
+   spill, and no encoding. On NQ (2.68M rows, 40% deleted, one m7i.2xlarge) it takes 7 s warm where the rebuild takes
+   60 s, and at 10M (40% deleted) 68 s where the rebuild takes 1,555 s (22.9 times), and it writes about half the
+   bytes. The new slabs are ordinary current-format ANN objects (no format fence, and an older binary reads them),
+   renumbered onto the current segments, so a tier reached through lineage becomes mask-free again. The job runs
+   under the same build slot, build record, and fenced installation as a rebuild; the old slabs, directories, and row
+   maps are retired in the publication that swaps the tier in place, so readers pinned to an older manifest and
+   branches keep reading them until GC. This is the one way deletes are reclaimed: there is no separate masked-rows
+   rebuild (RV2 deleted it).
+   **Retrain (`shrunk`).** A repack keeps the leaves, so each holds fewer rows as rows go, and the probe budget
+   (which follows the stored rows over the leaf count) grows to compensate. At matched recall a repacked NQ tier
+   costs about 4% of throughput at 40% deleted, 12% at 60%, and 23% at 80%, against a tier retrained over the live
+   rows. So when the base holds under half the rows its leaves were trained over (`RETRAIN_SHARE`), the trigger
+   builds a new base over the live rows instead of repacking, with new coarse cells. The trained-over count is the
+   base's `coarse_rows`, which a repack copies, so the rule counts the deletes of earlier repacks too and needs no
+   manifest change; a tier that does not record it (built before format 3) only repacks. The rebuild records the
+   live row count, so the rule starts over from it.
 5. **Bulk-load guard:** a bulk-rate flush in the last 5 minutes classifies the namespace as recently loading.
    While it has an unindexed tail or its last write was less than 2 seconds ago, steps 2 to 4 wait,
    including a first base with no covered rows and a delta beside an existing base build. No doubling
@@ -133,9 +143,8 @@ The indexer evaluates this after each publication, from manifest numbers only, s
    preserves the tier through format-4 lineage. Other rebuilds and deltas still wait when `tier()` without
    `force` would compact now. Using `force` here would also defer merges the indexer leaves alone under steady
    writes, allowing the rows outside the tiers to grow unnecessarily.
-7. **Order:** a merge first, then a delta, then a masked-rows rebuild. (A masked rebuild of NQ took 10 minutes
-   under 1,000 upserts a second, and with it ahead of the delta, the rows outside the tiers stayed above 20% while
-   it ran.)
+7. **Order:** a merge first, then a delta, then a retrain, then a repack. (A rebuild of NQ took 10 minutes under
+   1,000 upserts a second, and with it ahead of the delta, the rows outside the tiers stayed above 20% while it ran.)
 8. **Beside a base build:** while a new base builds, only a delta over the rows outside it is considered, by the
    delta thresholds of step 3 (see "Deltas beside a base build").
 
