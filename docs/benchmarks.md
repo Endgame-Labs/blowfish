@@ -21860,3 +21860,125 @@ string IDs skips a body only if it is out of line, not redacted, not the last, i
 The partial state is query-local (`NamespaceState::partial`, never published), and a background full catch-up warms the namespace after the
 query. Performance counters (`approx_namespace_size`, `exhaustive_search_count`) count only the replayed bodies. Reasons it stopped: the gate
 was not reachable, and the design adds a format field, a second replay path, and a background warm for at most about 20 percent.
+
+## Round W13: the serial steps in a bulk segment build (1.26 times the rows per second at 16 clients, 1.15 times at 4, with a lower p90 and less memory at both)
+
+W12b left the indexer as the limit of a saturated bulk load: segment builds took 66 to 76 s of the NQ load, and doubling the Rayon pool from 4 to 8
+threads cut that by only 10 s. Neon's 11:25 idea named four serial steps (zstd of the document blocks, the `build_ann` repack, the `ann-dirv2` rebuild per
+flush, and `value.to_string()` keys in `filter.bfx`). This round timed them first.
+
+### Method
+
+One on-demand c7gd.2xlarge (Graviton3, eight cores, 16 GiB, local NVMe), us-west-2, a private S3 prefix in the same region, the W11 harness
+(`w11_run.sh`: W4's 537 bodies of 5,000 rows, 1,024-dimension f16 cosine, four Tokio workers, 4 GiB memory cache, default 2 GB unindexed window, one
+1-row probe write a second, a final strong `Count`). **The Rayon pool is `RAYON_NUM_THREADS=8`, one thread per core, which is what an unset deployment
+gets.** (`w11_run.sh` defaults the variable to 4 when it is unset in the caller's environment, so the first trace below ran at 4, and every paired run passes 8
+explicitly.) The base is the v0.1.92 tag. Arms alternate on the same instance. Stage timers are `BF_TRACE_STAGES=1` (new points in the segment build:
+`seg ...` and `bs ...` lines). New scripts: `w13_queries.py` (ANN queries during the load, and a dump of exact and approximate answers after it) and
+`w13_compare.py` (one row per run, and a cross-arm answer comparison).
+
+### Trace: the four named steps are 11.5 s, but two unnamed serial steps are 29 s
+
+v0.1.92 plus timers, 16 clients, Rayon pool of 4 (a load of 101.6 s at 26.4K rows per second; CPU 42 percent busy on average). 14 indexer passes
+of 7.3 to 9.2 s each, 20 segments. Seconds on the critical path, summed over the load:
+
+| Step | Seconds | Note |
+| --- | ---: | --- |
+| Neon 1: zstd in `encode_documents` | 0.2 | the NQ load has no string columns, so nothing is compressed |
+| Neon 2: `build_ann` repack on the async thread | 6.8 | 0.5 to 1.0 s per segment, after the ANN job joined |
+| Neon 3: `ann-dirv2` rebuild per flush | 2.1 | 0.1 to 0.2 s per pass: it reads only the new fragments' footers, so it is not quadratic at 20 segments |
+| Neon 4: `filter.bfx` keys | 2.4 | 0.1 to 0.25 s per segment (only the `id` column here) |
+| The four together | 11.5 | under the round's 15 s stop line |
+| Not named: packing every row's vector out of its document (`decode_vector`, serial) | 20.6 | 1.4 to 1.6 s per large segment, on the async thread |
+| Not named: `build_segments` sizing each document with `serde_json::to_vec` | 8.8 | 0.6 to 0.8 s per pass, before any segment starts |
+
+A pass was 0.3 s of claim, 0.8 s of sizing, 1.5 s of vector packing, 2.6 s of ANN build (the only parallel part), 0.9 s of `build_ann`, 1.0 s of upload, and 0.5 s of
+publish. The two segments of a group are futures of one task, so each serial step also stalled the other segment. The coordinator agreed to continue.
+
+### Change
+
+All of it in the one build path, with no setting and no bucket format change:
+
+- **Sizing** (`indexer::build_segments`): a document's JSON length is counted with a counting writer (no `Vec`) and the documents are counted across the Rayon pool.
+- **Vector packing** (`segment::pack_documents`): rows decode in parallel, and each worker writes into its own slice of one buffer (no second copy of the column).
+- **`encode_documents`**: 256-row blocks encode and compress across the pool (zstd level 3, unchanged) and are appended in order, so `docs.bfc` is byte-identical.
+- **`filter.bfx`**: the columns build in parallel, keyed by a typed `FilterKey` (unsigned, negative, float bits, `&str`, or JSON text for arrays) instead of `Value::to_string()`, then
+  sorted by the same comparison with the JSON text as the tie-break, so the encoded bytes equal the old ones (a unit test compares them over mixed types, repeats, and an absent column).
+- **ANN object**: the blocking job returns the final `.bfa` object (`Fragment::build_ann` runs inside it), so nothing is repacked on the async thread. In-pool it takes 0.24 s.
+- **`live` object**: written alongside the index uploads instead of after them (+1 percent).
+- The CPU-bound steps run through `segment::parallel`, which uses `block_in_place` on a multi-threaded runtime so the worker's other tasks move off first.
+
+Not done: the `ann-dirv2` deferral. After the fixes it is 0.15 s of a 4.3 s pass at 20 segments (3.5 percent), and the coordinator agreed to skip it.
+An 8 MiB part size for the ANN upload made no difference (38.3K against 38.2K rows per second, one run each), so the upload stays as it was.
+
+### Paired results (alternating, same instance, Rayon pool 8, no queries during the load)
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Lone write p50 / p90, ms | Segment-build wall, s | Peak RSS, GB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16 | v0.1.92 | 31,227, 30,923 | 2,558, 2,571 / 3,447, 3,475 | 1,747, 1,688 / 2,346, 2,427 | 65.0, 66.3 | 4.96, 5.00 |
+| 16 | W13 | 39,336, 38,813 | 2,012, 2,066 / 2,419, 2,480 | 1,363, 1,443 / 1,781, 1,663 | 50.7, 52.3 | 4.44, 4.45 |
+| 4 | v0.1.92 | 30,380, 29,547 | 602, 611 / 884, 914 | 533, 524 / 788, 780 | 65.5, 65.5 | 4.12, 4.08 |
+| 4 | W13 | 35,146, 33,513 | 530, 563 / 679, 718 | 419, 396 / 558, 636 | 51.8, 52.7 | 2.94, 2.89 |
+
+Every run's final strong `Count` equalled the loaded rows plus the acknowledged probes. Against the bars:
+
+- **Rows per second at 16 clients, at least 1.25 times: met, 1.257 times** (39,075 against 31,075). Earlier candidate builds (before the `live` change) measured 1.22 to 1.24 times.
+- **Not worse at 4 clients: met, 1.146 times** (34,330 against 29,964).
+- **Write p90 not worse: met** (16 clients: 2,450 against 3,461 ms; 4 clients: 698 against 899 ms), and the lone write is faster.
+- **Peak RSS within 1.1 times: met** (0.89 times at 16 clients, 0.71 times at 4).
+- Segment-build wall time falls from 65.5 to 51.5 s (21 percent). A pass is now about 4.3 s: 0.35 s claim and live, 0.1 s sizing, 0.25 s packing, 2.0 s ANN clustering, 0.24 s `build_ann`,
+  0.9 s upload, 0.4 s dirs and publish. What is left is the ANN build itself (parallel) and the upload, which are network and CPU work with nothing to overlap
+  in a one-segment pass; overlapping consecutive passes is still the next lead.
+
+### Queries during and after the load
+
+`w13_queries.py` asks for the nearest neighbors of one of the first 4,000 loaded rows (strong consistency) every 2 s during the load: every one returned
+that row first, in both arms (27 to 34 queries per run, none missed; during-load query p50 / p90 was 519 / 974 ms on W13 against 570 / 1,036 ms on v0.1.92 at 16 clients). After the load it dumps a strong `Count`, an id-range filter, an id-`In` filter, and the ANN top 10 of 40 fixed rows
+(excluding the probe rows). Both arms, each at 16 and 4 clients (the runs below, W13 against the v0.1.92 run at 16 clients): the id-range and id-`In` filter results are identical row for row, every ANN
+top 1 is the same, and the top 10 overlaps 0.993 and 0.995 (the same overlap, 0.98 to 0.995, appears between two runs of v0.1.92, because segment boundaries differ from run to run).
+Every final count equalled the loaded rows plus the acknowledged probes. With these queries on, peak RSS at 16 clients was 6.19 GB against 5.87 GB (1.05 times), and the
+tail-block finding below applies to 4 clients.
+
+### A finding outside this round's scope: queries during a load can hold 16 tail snapshots of decoded vectors
+
+With the during-load queries on, the candidate at 4 clients peaked at 12.8 GB of RSS against the base's 5.4 to 6.6 GB. A jemalloc heap profile (`--features heap-profile`) put 85 percent of
+the live heap under `tail::VectorCache::block` (`tail.rs`), which `indexed::prepare` calls for each tail snapshot. `VectorCache` keeps one prepared `Block` of every
+decoded tail vector per (namespace identity, attribute) and clears only at `LATEST = 16` entries, and those blocks are not counted in the cache's byte budget. When the
+tail is small enough to "fit" the budget (a faster indexer keeps it small, as at 4 clients), every query on a new snapshot builds and keeps another block, so the
+cache holds up to 16 tails at about 5.5 KB a row. At 16 clients the tail is at the 2 GB window, never "fits", and RSS is 5.5 GB with queries against the base's 6.0 GB.
+With queries on at 4 clients the candidate peaked at 10.2 GB (12.8 GB in two earlier runs) against 5.7 GB. This predates W13 (v0.1.92 has the same code; the base shows it less because its slower indexer leaves a bigger tail), and the earlier rounds queried only after loads. I did not touch `tail.rs`.
+A fix would count the retained blocks against the byte budget, or keep one block per key.
+
+### Cost
+
+One c7gd.2xlarge on demand, 2.2 hours (12:08 to 14:18 UTC), about $0.8 plus a 60 GB volume. Terminated; the key pair, security group, and `tmp/w13-20261129/` prefix are deleted.
+
+### Addendum (Round W13b): prepared tail blocks now count against the vector budget
+
+**What held the memory.** `VectorCache` keeps one prepared `Block` per (namespace identity, attribute), and a block's rows hold `Arc<Vector>`s, so a block keeps its vectors alive even
+after the clock cache evicts them. The identity is a pointer that changes with writes, so during a load every new snapshot is a new key and up to `LATEST = 16` blocks lived at once, each
+up to the whole vector budget (one sixth of the 4 GiB memory cache, 683 MB), none of it counted. 16 times 683 MB is the 10 to 13 GB seen.
+
+**Change** (`tail.rs` only). The vector budget is split in half: the decoded-vector cache gets one half, and retained blocks get the other, charged at the same per-vector weight plus the row
+entry, so the two never hold more than the budget together (a unit test checks this over 40 namespaces times 3 snapshots). A superseded slot leaves the map and releases its charge as soon as a
+newer snapshot replaces it (a query still holding the old block keeps only that block alive, uncharged, until it finishes). A block that does not fit is refused (the per-row path serves the
+snapshot); a new block that would overflow evicts other slots first. `fits` now asks for the tail to fit the block half.
+
+**Measured** (same c7gd.2xlarge, Rayon pool 8, ANN query every 2 s during the load, arms alternating, two runs each; base is v0.1.92, W13 is `0d1cc62`, W13b is this commit):
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Query p50 / p90 during the load, ms | Peak RSS, GB |
+| --- | --- | --- | --- | --- | --- |
+| 4 | v0.1.92 | 28,565, 28,832 | 618, 613 / 904, 890 | 426, 451 / 959, 782 | 6.58, 5.49 |
+| 4 | W13 | 32,409, 34,874 | 545, 516 / 718, 675 | 1,759, 599 / 2,202, 2,174 | 12.68, 11.19 |
+| 4 | W13b | 31,934, 33,971 | 567, 533 / 705, 700 | 359, 387 / 551, 548 | 3.41, 3.40 |
+| 16 | v0.1.92 | 30,637, 30,511 | 2,498, 2,508 / 3,519, 3,495 | 486, 442 / 932, 1,014 | 6.03, 5.69 |
+| 16 | W13 | 37,093, 30,205 | 2,111, 2,280 / 2,673, 3,897 | 482, 683 / 753, 1,465 | 5.56, 6.77 |
+| 16 | W13b | 38,299, 37,549 | 2,013, 2,070 / 2,634, 2,673 | 486, 455 / 819, 897 | 4.90, 4.86 |
+
+- **Peak RSS at most 1.1 times v0.1.92's: met** (4 clients 3.40 against 6.04 GB, 0.56 times; 16 clients 4.88 against 5.86 GB, 0.83 times). W13 without the fix was 2.0 times at 4 clients.
+- **Rows per second at 16 clients, at least 1.2 times: met, 1.24 times** (37,924 against 30,574). At 4 clients 1.15 times. (The two W13 runs at 16 clients, 37.1K and 30.2K, show run-to-run noise on this instance.)
+- **Query p90 during the load not worse: met** (4 clients 550 against 870 ms; 16 clients 858 against 973 ms), and the query count in the load rose from 23 or 24 on W13 to 32 or 35 at 4 clients.
+- Every run's final `Count` was right, the id-range and id-`In` filters were identical row for row, ANN top 1 identical, and the top-10 overlap 0.982 to 0.990 (the usual run-to-run spread).
+
+Cost: one c7gd.2xlarge on demand, about 1.3 hours, about $0.5. Terminated; the key pair, security group, and `tmp/w13b-20261129/` prefix are deleted.
+

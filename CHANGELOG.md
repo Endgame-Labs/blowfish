@@ -4,6 +4,14 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Bulk ingest is up to 1.26 times faster.** A segment build used to run most of its CPU work one step after another on the async thread: sizing each document, packing its vector, compressing document blocks, building filter columns (keyed by each value's string form), and re-parsing the finished ANN object. These steps now run in parallel on the build pool, filter columns use typed keys, and the ANN job returns the final object. On 2.68M 1,024-dimensional NQ rows on S3 (8 vCPUs), a 16-client bulk load runs at 39,075 rows per second instead of 31,075 (write p90 2.45 s instead of 3.46 s) and a 4-client load 1.15 times faster; segment builds take 51.5 s instead of 65.5 s. Objects and answers are unchanged.
+
+### Fixed
+
+- **The unindexed tail's prepared vector blocks count against the cache budget.** Vector queries over the unindexed tail keep a prepared block of its vectors per namespace, and up to 16 of them could live outside the decoded-cache budget. With faster segment builds keeping the tail small enough to use them, a bulk load with vector queries running reached 10 to 13 GB of RSS. Blocks are now charged to half of the budget (the decoded-vector cache gets the other half), superseded blocks are released when a newer snapshot replaces them, and a block that does not fit falls back to the per-row path. With queries running during the load, peak RSS is 0.56 times the previous release's at 4 clients and 0.83 times at 16, and query p90 is lower.
+
 ## [0.1.93] - 2026-11-29
 
 ### Changed
