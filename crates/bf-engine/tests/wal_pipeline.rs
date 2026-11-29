@@ -749,7 +749,7 @@ async fn prenormalized_writers_stay_ordered_and_a_schema_change_loses_nothing() 
             for round in 1..=6i64 {
                 // Alternate row and columnar bodies, an upsert and a patch of the same row.
                 let body = if round % 2 == 1 {
-                    json!({"upsert_columns": {"id": [writer], "n": [round], "pad": ["x".repeat(2000)]}})
+                    json!({"upsert_columns": {"id": [writer], "n": [round], "pad": ["x".repeat(70_000)]}})
                 } else {
                     json!({"patch_rows": [{"id": writer, "n": round}]})
                 };

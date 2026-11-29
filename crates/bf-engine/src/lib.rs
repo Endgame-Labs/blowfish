@@ -615,6 +615,8 @@ pub struct Engine(Arc<Inner>);
 /// Writes per namespace holding normalized rows ahead of the commit worker. The worker takes one
 /// every ~140 ms; a few in hand keep it fed, and each holds a copy of its request's size.
 const PRENORMALIZE_WRITES: usize = 4;
+/// Smaller writes are cheaper to normalize in place than to hand to another thread and back.
+const PRENORMALIZE_MIN_BYTES: usize = 64 << 10;
 type PreSlot = std::sync::Mutex<Option<write::Prepared>>;
 enum Operation {
     Write(
@@ -971,7 +973,10 @@ impl Engine {
         // Expand and normalize a plain write's rows here, concurrently with other writers and
         // with the commit worker, so the worker only orders and commits them. Few at a time:
         // each expanded copy is as large as its request.
-        let pre = if copy.is_none() && write::can_prenormalize(&request) {
+        let pre = if copy.is_none()
+            && write::can_prenormalize(&request)
+            && write_document_bytes(&request) >= PRENORMALIZE_MIN_BYTES
+        {
             let permit = handle.prenormalize.clone().acquire_owned().await.ok();
             let state = handle.state.load();
             let shared = Arc::new(request);
@@ -1708,7 +1713,7 @@ async fn commit_sync(
             }
         }
         if current.tail_bytes >= config.max_unindexed_bytes {
-            let retry_ms = drain::retry_after_ms(current.tail_bytes);
+            let retry_ms = drain::retry_after_ms(wal.namespace(), current.tail_bytes);
             backpressure.record(current.created_at, retry_ms);
             break Err(
                 ApiError::new(429, "unindexed WAL exceeds backpressure limit")
@@ -1972,6 +1977,14 @@ async fn drain(
 /// dominate encoded vectors; scalar and collection overhead is rounded up. This is a batching
 /// budget, not a hard bound on the serialized WAL size or on an individual request.
 fn request_document_bytes(op: &Operation) -> usize {
+    let Operation::Write(req, ..) = op else {
+        return 0;
+    };
+    write_document_bytes(req)
+}
+
+/// `request_document_bytes` of one write request.
+fn write_document_bytes(req: &WriteRequest) -> usize {
     fn value_bytes(value: &Value) -> usize {
         match value {
             Value::String(s) => s.len().saturating_add(8),
@@ -1988,9 +2001,6 @@ fn request_document_bytes(op: &Operation) -> usize {
                 .saturating_add(value_bytes(value))
         })
     }
-    let Operation::Write(req, ..) = op else {
-        return 0;
-    };
     req.upsert_rows
         .iter()
         .flatten()
@@ -2137,7 +2147,7 @@ async fn commit_worker(
             record_stage("catch_up", stage);
         }
         if current.tail_bytes >= config.max_unindexed_bytes {
-            let retry_ms = drain::retry_after_ms(current.tail_bytes);
+            let retry_ms = drain::retry_after_ms(wal.namespace(), current.tail_bytes);
             backpressure.record(current.created_at, retry_ms);
             let e = ApiError::new(429, "unindexed WAL exceeds backpressure limit")
                 .with_retry_after_ms(retry_ms);
