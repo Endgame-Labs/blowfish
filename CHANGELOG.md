@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.94] - 2026-11-29
+
 ### Changed
 
 - **Bulk ingest is up to 1.26 times faster.** A segment build used to run most of its CPU work one step after another on the async thread: sizing each document, packing its vector, compressing document blocks, building filter columns (keyed by each value's string form), and re-parsing the finished ANN object. These steps now run in parallel on the build pool, filter columns use typed keys, and the ANN job returns the final object. On 2.68M 1,024-dimensional NQ rows on S3 (8 vCPUs), a 16-client bulk load runs at 39,075 rows per second instead of 31,075 (write p90 2.45 s instead of 3.46 s) and a 4-client load 1.15 times faster; segment builds take 51.5 s instead of 65.5 s. Objects and answers are unchanged.
@@ -692,7 +694,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.93...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.94...HEAD
+[0.1.94]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.94
 [0.1.93]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.93
 [0.1.92]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.92
 [0.1.91]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.91
