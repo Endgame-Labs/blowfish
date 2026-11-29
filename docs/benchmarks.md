@@ -21064,3 +21064,27 @@ two servers alternating, 3 pairs. Each server promoted its own graph from its ow
 the two paths is checked by the tests above, not by this comparison. Server RSS was about 0.6 GB each; the VM's free memory did
 not move. The absolute rate is far below Round G18's (which ran on the 10-core M4 with the full corpus) because the clients share
 this VM's CPUs.
+
+## Round G32b: G32's final binary on the M4: the delta store passes on speed (12,254 q/s, 1.61 times v0.1.86) and misses the recall floor by 0.0001; the no-delta A/B could not run (v0.1.91 did not promote in 60 minutes)
+
+**Setup:** Round G32's (the Apple M4, 10 cores, 16 GB; the frozen v0.1.19 fixture fetched again with presigned URLs, 26 GB; release binaries of this branch at 47cc1c9 and of the v0.1.91 tag; the 5 percent delta made by `g30_rewrite.py`, 134,073 rows, one delta slab; promotion with `g30_promote.py` (`G30_GRAPHS=2`, `G30_STORE`, `G32_PORT`); `g32_steady.py`, 15-second blocks, 16 connections, `top_k` 10, IDs only, recall@10 against the exact top 10 on the first 1,000 queries). The M4 was otherwise quiet for the steady run.
+
+### 1. Delta store, final binary
+
+Both graphs were usable at 22 minutes (the first graph ready at 16.5 minutes), then 30.06 minutes of steady load (116 blocks):
+
+| Measure | Result | Pass bar |
+|---|---|---|
+| q/s, mean (range) | **12,254** (11,317 to 13,027); 1.61 times v0.1.86's 7,630 | at least 12,200: met, by 0.4 percent |
+| p50 and p99, mean | 1.10 ms and 2.74 ms | |
+| Recall@10, mean | 0.9651 | |
+| Recall@10, **minimum** | **0.9607** (30 of 116 blocks, all at `ef` 90) | at least 0.9608 in every block: **missed by 0.0001** (one neighbor in 10,000) |
+| Both graphs usable | yes, in all 116 blocks, always at the same `ef` | |
+
+By `ef` (the controller's walk): 100 for minutes 0 to 8.3 (32 blocks, 12,696 q/s, recall 0.9632), **90 for 8.5 to 16 (30 blocks, 12,814 q/s, recall 0.9607)**, 142 for 16.3 to 18.1 (8 blocks, 11,502 q/s, 0.9701), 127 for 18.4 to 29.3 (43 blocks, 11,687 q/s, 0.9686), and 114 at the end (3 blocks, 12,094 q/s, 0.9668). So the lower-bound margin did not stop `ef` 90 from being accepted (the recall is the same on every block at one `ef`, because the query set is fixed), but 90 is only 0.0001 below the bar rather than 0.003 as in G32 (0.958); the controller then raised the effort twice and the throughput mean fell with it. I changed no code: the miss is within the exact-recall resolution of 1,000 queries, and a fix (a larger margin) would need another 50-minute delta run that did not fit the time box. If a hard 0.9608 floor matters, the margin needs to cover the gap between the 95 percent lower bound and recall against exact.
+
+### 2. No-delta store, equal recall: not measured
+
+Two servers (this branch and v0.1.91) were promoted side by side on clones of the plain store (heat 800 q/s each). This branch promoted in 37 minutes (ratio 0.152, `ef` 100, usable). **v0.1.91 had not promoted at the 60-minute cap**: its graph was built at 18.6 minutes, then sat unusable with `ef` 100 and a ratio of 0.0 while 288 samples read a paired quality of 0.971 against 0.968 (parity). It is the same coin-flip withdrawal G32 found; this is G32's finding 3 reappearing on the old binary, not a measurement of speed. The alternating A/B and the equal-`ef` comparison did not run: the round was already past its 2.5-hour box (the fixture fetch and two promotions took the time). Nothing was learned on whether the two controllers settle at one `ef` on the plain store, and the G32 figure (17,425 against 16,911 q/s, 2.9 percent, unequal `ef`) stands as the only no-delta A/B.
+
+Cleanup: the M4 run directory (fixture, stores, binaries) is deleted and nothing of mine is running there. About $2.4 of S3 transfer for the fixture; no EC2.
