@@ -50,7 +50,7 @@ pub(crate) struct OpenHint {
 /// sentinel in its shadowed set so the planners take the tail-present plan (an ANN query then asks
 /// for the extra winners it needs to drop shadowed rows, which is the pool the real run reads).
 /// The run is bounded as one query is: it holds a query permit (and is skipped when none is
-/// free) and a process-wide speculation slot (one at a time), it is a task the
+/// free), it is a task the
 /// request's context owns (aborted when the request ends), and its error is ignored. It is not
 /// awaited: the snapshot ends when the tail read does, and the real run starts at once and shares
 /// whatever the speculation has already read or has in flight (the caches are single-flighted).
@@ -60,12 +60,6 @@ struct SearchSpec {
     request: Box<QueryRequest>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
-/// Speculative searches that may run at once in this process: one. Speculation is spare work for
-/// an idle server; with 16 cold clients at once (one process, EC2 c7gn.2xlarge) every wider cap
-/// made the filtered ANN query's tail latency worse (p90 up to 6 s in one run, and one run that
-/// never finished), so a cold open that finds another speculation running just goes without.
-static SPECULATIONS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
 /// The ID the speculative state shadows: no real row is named so.
 pub(crate) const SENTINEL: &str = "\u{0}blowfish-speculative-tail";
 /// Whether a cold open of `request` runs [`SearchSpec`]: one strong ANN or BM25 query.
@@ -1080,17 +1074,12 @@ async fn catch_up_hinted_inner(
                 let Ok(permit) = plan.permits.clone().try_acquire_owned() else {
                     return;
                 };
-                // Speculation is spare work: one runs at a time in the process, so a server full
-                // of cold opens keeps its CPU and bandwidth for the queries themselves.
-                let Ok(slot) = SPECULATIONS.clone().try_acquire_owned() else {
-                    return;
-                };
                 let (store, config, request) =
                     (store.clone(), hint.config.clone(), plan.request.clone());
                 let context = hint.context.speculative();
                 let run =
                     crate::query_worker::run_io(tokio::runtime::Handle::current(), async move {
-                        let _held = (permit, slot);
+                        let _held = permit;
                         crate::read_cache::scope(
                             context,
                             crate::indexed::execute(&store, &copy, &request, &config, false),

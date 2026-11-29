@@ -734,19 +734,27 @@ impl RangeReader {
         if let Some(ready) = ready.take() {
             let _ = ready.send(());
         }
-        if !resident.is_empty() {
-            let from_blocks: Vec<_> = resident.iter().map(|&i| spans[i].clone()).collect();
-            let bytes = self.read_batch_with_stats(&from_blocks, stats).await?;
-            for (i, bytes) in resident.into_iter().zip(bytes) {
-                pieces[i] = Some(bytes);
-            }
-        }
-        let fetched: Vec<(usize, Bytes)> =
+        // Resident reads and flights are awaited together: a flight left unpolled while this
+        // reader waits on the block path could be the only thing driving a group that holds a
+        // fetch permit (see `read_batch_inner`).
+        let from_blocks: Vec<_> = resident.iter().map(|&i| spans[i].clone()).collect();
+        let (resident_bytes, fetched) = futures::future::try_join(
+            async {
+                if from_blocks.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    self.read_batch_with_stats(&from_blocks, stats).await
+                }
+            },
             futures::future::try_join_all(pending.into_iter().map(|(i, flight)| async move {
                 let bytes = flight.0.clone().await.map_err(Error::from_shared)?;
                 Ok::<_, Error>((i, bytes))
-            }))
-            .await?;
+            })),
+        )
+        .await?;
+        for (i, bytes) in resident.into_iter().zip(resident_bytes) {
+            pieces[i] = Some(bytes);
+        }
         for (i, bytes) in fetched {
             pieces[i] = Some(bytes);
         }
@@ -1041,19 +1049,18 @@ impl RangeReader {
             if let Some(ready) = ready.take() {
                 let _ = ready.send(());
             }
+            // Poll every waiter, in priority order. A group fetch runs only while a holder polls
+            // one of its flights, and it holds a fetch permit once started: a holder that left a
+            // waiter unpolled (a bounded buffer) could be the only one able to finish a group
+            // whose first reader was dropped, and the permit it holds would starve the waiters
+            // that are polled. The semaphore still limits the GETs actually in flight.
+            let waiters = pending.len().max(1);
             let fetched: Vec<_> = stream::iter(pending)
                 .map(|(index, flight)| async move {
                     let bytes = flight.0.clone().await.map_err(Error::from_shared)?;
                     Ok::<_, Error>((index, bytes))
                 })
-                // Poll enough block waiters to start all permitted coalesced GETs. The
-                // semaphore still limits actual I/O, including shared and overlapping groups.
-                .buffer_unordered(
-                    cache
-                        .config
-                        .fetch_concurrency
-                        .saturating_mul(cache.config.max_coalesce_blocks),
-                )
+                .buffer_unordered(waiters)
                 .try_collect()
                 .await?;
             blocks.extend(fetched);

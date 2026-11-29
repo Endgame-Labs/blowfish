@@ -17,7 +17,10 @@ pub struct EngineConfig {
     /// Maximum admitted query drivers, including plans waiting on I/O or a CPU worker.
     pub query_concurrency: usize,
     /// Run a cold strong ANN or BM25 query on the checkpoint while the WAL tail is read (see
-    /// `snapshot::SearchSpec`). Off only for tests that pin the exact read rounds of a query.
+    /// `snapshot::SearchSpec`). An internal test hook (SPEC 25): off only for tests that pin the
+    /// exact read rounds of a query. It is not a server setting, a CLI flag, or an environment
+    /// variable, and there is no reason to turn it off in production.
+    #[doc(hidden)]
     pub search_speculation: bool,
     /// Disable indexing to keep a WAL-only differential reference node.
     pub indexing: bool,
