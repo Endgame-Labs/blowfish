@@ -67,8 +67,8 @@ if mode == "during":
 else:
     res = {}
     res["count"] = query({"aggregate_by": {"n": ["Count"]}, "consistency": {"level": "strong"}})
-    res["range"] = query({"filters": ["And", [["id", "Gte", 1000], ["id", "Lt", 1100]]], "limit": {"total": 200}, "consistency": {"level": "strong"}})
-    res["in"] = query({"filters": ["id", "In", [0, 5, 4999, 5000, 123456, 2681467]], "limit": {"total": 100}, "consistency": {"level": "strong"}})
+    res["range"] = query({"rank_by": ["id", "asc"], "filters": ["And", [["id", "Gte", 1000], ["id", "Lt", 1100]]], "limit": {"total": 200}, "consistency": {"level": "strong"}})
+    res["in"] = query({"rank_by": ["id", "asc"], "filters": ["id", "In", [0, 5, 4999, 5000, 123456, 2681467]], "limit": {"total": 100}, "consistency": {"level": "strong"}})
     flt = {"filters": ["id", "Lt", 2681468]}
     res["ann"] = {}
     for row in list(range(0, 2681468, 2681468 // 40))[:40]:

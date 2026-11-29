@@ -32,9 +32,8 @@ def metric(run, name):
 
 
 def compare(a, b):
-    """Return (exact answers equal, ANN top-1 equal, mean top-10 overlap)."""
-    exact = all(a[k][1].get("rows") == b[k][1].get("rows") if k != "count" else
-                a[k][1].get("aggregations", {}).get("n") is not None for k in ("range", "in", "count"))
+    """Return (filter queries equal and non-empty, ANN top-1 equal, mean top-10 overlap)."""
+    exact = all(a[k][0] == 200 and a[k][1].get("rows") and a[k][1]["rows"] == b[k][1].get("rows") for k in ("range", "in"))
     top1 = all(a["ann"][r][:1] == b["ann"][r][:1] for r in a["ann"])
     ov = [len(set(a["ann"][r]) & set(b["ann"][r])) / max(1, len(a["ann"][r])) for r in a["ann"]]
     return exact, top1, sum(ov) / len(ov)
