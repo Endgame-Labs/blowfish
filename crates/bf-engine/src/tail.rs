@@ -3,6 +3,7 @@
 use bf_types::{ApiError, DistanceMetric, Document, decode_vector};
 use bf_vector::{CosineNorm, CosineQuery};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 type Key = (usize, Arc<str>);
@@ -216,6 +217,9 @@ impl Block {
 struct Slot {
     seq: u64,
     rows: usize,
+    /// The bytes this slot's block holds against the block budget; zero until it is built and
+    /// admitted, and again once it is released.
+    charged: std::sync::atomic::AtomicU64,
     block: OnceLock<Option<Arc<Block>>>,
 }
 
@@ -224,9 +228,23 @@ struct Slot {
 #[derive(Clone)]
 pub(crate) struct VectorCache {
     cache: Arc<crate::read_cache::ClockCache<Arc<Vector>, Key>>,
+    /// The whole budget: the decoded-vector cache gets half and retained blocks the other half,
+    /// so the two together never hold more than this.
     bytes: u64,
     /// The latest block per namespace and attribute (at most `LATEST` of them).
-    blocks: Arc<Mutex<HashMap<Key, Arc<Slot>>>>,
+    blocks: Arc<Mutex<Blocks>>,
+}
+
+/// The retained slots and the bytes their blocks are charged.
+#[derive(Default)]
+struct Blocks {
+    slots: HashMap<Key, Arc<Slot>>,
+    charged: u64,
+}
+
+/// The bytes a vector holds, as charged to the cache and to a block that references it.
+fn weigh(value: &Vector) -> u64 {
+    (value.values.len() * (size_of::<f32>() + 1) + value.attribute_bytes + 256) as u64
 }
 
 impl VectorCache {
@@ -235,11 +253,8 @@ impl VectorCache {
     pub(crate) fn new(bytes: u64) -> Self {
         Self {
             cache: Arc::new(crate::read_cache::ClockCache::new(
-                bytes,
-                |value: &Arc<Vector>| {
-                    (value.values.len() * (size_of::<f32>() + 1) + value.attribute_bytes + 256)
-                        as u64
-                },
+                bytes - bytes / 2,
+                |value: &Arc<Vector>| weigh(value),
             )),
             bytes,
             blocks: Default::default(),
@@ -248,17 +263,20 @@ impl VectorCache {
 
     pub(crate) fn clear(&self) {
         self.cache.clear();
-        self.blocks.lock().expect("tail blocks").clear();
+        let mut blocks = self.blocks.lock().expect("tail blocks");
+        blocks.slots.clear();
+        blocks.charged = 0;
     }
 
     /// Oversized tails still use any cached vectors, but do not churn the cache on every
     /// exhaustive pass. Their transient decodes allocate only the reference decoder's Vec.
     pub(crate) fn fits(&self, rows: usize, dimensions: usize, attribute_bytes: usize) -> bool {
         let per_row = (dimensions as u64)
-            .saturating_mul(4)
+            .saturating_mul(size_of::<f32>() as u64 + 1)
             .saturating_add(attribute_bytes as u64)
             .saturating_add(256);
-        rows as u64 <= self.bytes / per_row
+        // The block (which holds every row's vector) must fit its half of the budget.
+        rows as u64 <= self.bytes / 2 / per_row
     }
 
     /// Document Arcs are immutable. Schema changes use copy-on-write, and replacements
@@ -293,24 +311,30 @@ impl VectorCache {
         attribute: &Arc<str>,
         docs: impl ExactSizeIterator<Item = &'a Arc<Document>>,
     ) -> Option<Arc<Block>> {
+        let key = (identity, attribute.clone());
         let slot = {
             let mut blocks = self.blocks.lock().expect("tail blocks");
-            let key = (identity, attribute.clone());
             let stale = blocks
+                .slots
                 .get(&key)
                 .is_none_or(|slot| slot.seq != seq || slot.rows != docs.len());
             if stale {
-                if blocks.len() >= Self::LATEST && !blocks.contains_key(&key) {
-                    blocks.clear();
+                if blocks.slots.len() >= Self::LATEST && !blocks.slots.contains_key(&key) {
+                    blocks.slots.clear();
+                    blocks.charged = 0;
                 }
                 let slot = Arc::new(Slot {
                     seq,
                     rows: docs.len(),
+                    charged: 0.into(),
                     block: OnceLock::new(),
                 });
-                blocks.insert(key.clone(), slot);
+                // The superseded slot leaves the map now; its charge is released with it.
+                if let Some(old) = blocks.slots.insert(key.clone(), slot) {
+                    blocks.charged -= old.charged.swap(0, Ordering::Relaxed);
+                }
             }
-            blocks[&key].clone()
+            blocks.slots[&key].clone()
         };
         slot.block
             .get_or_init(|| {
@@ -327,9 +351,44 @@ impl VectorCache {
                         Ok((Arc::as_ptr(doc) as usize, vector))
                     })
                     .collect();
-                rows.ok().map(|rows| Arc::new(Block { rows }))
+                let block = Arc::new(Block { rows: rows.ok()? });
+                self.retain(&key, &slot, &block).then_some(block)
             })
             .clone()
+    }
+
+    /// Charges `block` to the block budget for `slot`, evicting other slots to make room.
+    /// `false` when it cannot be kept (the per-row path serves its snapshot). A slot that was
+    /// superseded while building is not charged: only the query that built it holds its block.
+    fn retain(&self, key: &Key, slot: &Arc<Slot>, block: &Block) -> bool {
+        let bytes = block
+            .rows
+            .iter()
+            .map(|(_, vector)| {
+                (size_of::<(usize, Option<Arc<Vector>>)>() as u64)
+                    + vector.as_deref().map_or(0, weigh)
+            })
+            .sum::<u64>();
+        let budget = self.bytes / 2;
+        let mut blocks = self.blocks.lock().expect("tail blocks");
+        if !blocks.slots.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+            return true;
+        }
+        if bytes > budget {
+            blocks.slots.remove(key);
+            return false;
+        }
+        while blocks.charged + bytes > budget {
+            let Some(other) = blocks.slots.keys().find(|k| *k != key).cloned() else {
+                break;
+            };
+            if let Some(old) = blocks.slots.remove(&other) {
+                blocks.charged -= old.charged.swap(0, Ordering::Relaxed);
+            }
+        }
+        blocks.charged += bytes;
+        slot.charged.store(bytes, Ordering::Relaxed);
+        true
     }
 }
 
@@ -594,7 +653,7 @@ mod tests {
     fn byte_budget_zero_budget_and_nonadmitting_reads() {
         let attribute: Arc<str> = "vector".into();
         let cache = VectorCache::new(64 * 1024);
-        assert!(cache.fits(8, 1024, 6));
+        assert!(cache.fits(6, 1024, 6));
         assert!(!cache.fits(100, 1024, 6));
         let docs: Vec<Arc<Document>> = (0..1000)
             .map(|id| {
@@ -612,6 +671,56 @@ mod tests {
         let disabled = VectorCache::new(0);
         disabled.get(&docs[0], &attribute, true).unwrap();
         assert_eq!(disabled.cache.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn blocks_and_cached_vectors_stay_within_one_budget() {
+        let attribute: Arc<str> = "vector".into();
+        let budget = 256 * 1024u64;
+        let cache = VectorCache::new(budget);
+        let make = |n: usize, salt: usize| -> Vec<Arc<Document>> {
+            (0..n)
+                .map(|id| {
+                    Arc::new(
+                        serde_json::from_value(json!({"id":id+salt,"vector":vec![1.0f32;64]}))
+                            .unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let check = |cache: &VectorCache| {
+            let charged = cache.blocks.lock().unwrap().charged;
+            assert!(charged + cache.cache.resident_bytes() <= budget);
+        };
+        let mut keep = Vec::new();
+        // Many namespaces, each a few snapshots, none of them dropping its documents.
+        for identity in 0..40usize {
+            for seq in 0..3u64 {
+                let docs = make(60 + seq as usize, identity * 1000);
+                assert!(cache.fits(docs.len(), 64, attribute.len()));
+                cache.block(identity, seq, &attribute, docs.iter());
+                check(&cache);
+                keep.push(docs);
+            }
+        }
+        // A superseded slot's charge is released: one key, many snapshots, one block charged.
+        let one = {
+            let blocks = cache.blocks.lock().unwrap();
+            blocks
+                .slots
+                .values()
+                .map(|s| s.charged.load(Ordering::Relaxed))
+                .sum::<u64>()
+        };
+        assert_eq!(one, cache.blocks.lock().unwrap().charged);
+        // A tail too big for the block budget is refused and leaves no charge for it.
+        let big = make(600, 9_000_000);
+        let before = cache.blocks.lock().unwrap().charged;
+        assert!(cache.block(999, 0, &attribute, big.iter()).is_none());
+        assert!(cache.blocks.lock().unwrap().charged <= before);
+        check(&cache);
+        cache.clear();
+        assert_eq!(cache.blocks.lock().unwrap().charged, 0);
     }
 
     #[tokio::test]
