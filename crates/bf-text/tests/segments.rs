@@ -1577,6 +1577,104 @@ fn a_format_eight_segment_written_by_v0_1_92_still_reads_and_answers_like_format
     }
 }
 
+/// The rows behind `tests/fixtures/v7_punct_segment.bft` (format 7 with punctuated terms).
+fn v7_punct_docs() -> Vec<Vec<Token>> {
+    let params = FtsParams::default();
+    v8_documents()
+        .iter()
+        .take(2000)
+        .enumerate()
+        .map(|(row, text)| {
+            if row % 500 == 499 {
+                vec![]
+            } else {
+                tokenize(text, &params)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn token_filters_on_format_seven_bytes_with_punctuated_terms_match_the_matcher() {
+    let old = include_bytes!("../tests/fixtures/v7_punct_segment.bft").to_vec();
+    let header = bf_text::text_header(&old).unwrap().unwrap();
+    assert_eq!(header.footer[8..12], 7u32.to_le_bytes());
+    let docs = v7_punct_docs();
+    let tokenizer = FtsParams::default().tokenizer;
+    let checked = check_boolean(&open(old.clone()), &docs, tokenizer);
+    assert!(checked > 200, "{checked}");
+    // The path production uses: a reader opened from a header kept elsewhere.
+    let by_header =
+        SegmentReader::open_with_header(Arc::new(MemoryRangeRead::from(old)), &header).unwrap();
+    assert_eq!(check_boolean(&by_header, &docs, tokenizer), checked);
+}
+
+#[test]
+fn a_format_eight_fixture_opened_from_its_header_answers_token_filters_like_the_matcher() {
+    let old = include_bytes!("../tests/fixtures/v8_segment.bft").to_vec();
+    let header = bf_text::text_header(&old).unwrap().unwrap();
+    let docs: Vec<Vec<Token>> = v8_documents()
+        .iter()
+        .enumerate()
+        .map(|(row, text)| {
+            if row % 500 == 499 {
+                vec![]
+            } else {
+                tokenize(text, &FtsParams::default())
+            }
+        })
+        .collect();
+    let reader =
+        SegmentReader::open_with_header(Arc::new(MemoryRangeRead::from(old)), &header).unwrap();
+    assert!(check_boolean(&reader, &docs, FtsParams::default().tokenizer) > 300);
+}
+
+#[test]
+fn decoded_subword_chunks_are_charged_to_the_cache_and_stay_bounded() {
+    let params = FtsParams::default();
+    let docs = compound_documents(6000);
+    let bytes = build(&docs, true, params.tokenizer);
+    let header = bf_text::text_header(&bytes).unwrap().unwrap();
+    assert!(header.chunks.len() > header.dictionary_chunks());
+    let reader =
+        SegmentReader::open_with_header(Arc::new(MemoryRangeRead::from(bytes)), &header).unwrap();
+    let charges = Arc::new(Mutex::new(Vec::new()));
+    let seen = charges.clone();
+    reader.set_memo_charge(
+        1 << 20,
+        Arc::new(move |bytes| seen.lock().unwrap().push(bytes)),
+    );
+    let before = reader.resident_bytes();
+    let q = |text: &str, prefix| {
+        Query::new(
+            vec![Token {
+                text: text.to_string(),
+                position: 0,
+                element: 0,
+            }],
+            prefix,
+        )
+    };
+    assert!(charges.lock().unwrap().is_empty());
+    let one = block_on(reader.contains_all_tokens(&q("common", false))).unwrap();
+    assert!(!one.is_empty());
+    let first = charges.lock().unwrap().last().copied();
+    assert!(first.is_some_and(|c| c > 0), "a decoded chunk is charged");
+    // Many prefixes decode many chunks; the charge only moves with what is resident, within a budget.
+    for start in 0..26u8 {
+        let text = ((b'a' + start) as char).to_string();
+        block_on(reader.contains_any_token(&q(&text, true))).unwrap();
+    }
+    let peak = charges.lock().unwrap().iter().copied().max().unwrap();
+    assert!(peak >= first.unwrap());
+    assert!(peak < (16 << 20), "peak charge {peak}");
+    assert_eq!(
+        reader.resident_bytes(),
+        before,
+        "the charge goes through the hook"
+    );
+}
+
 /// A lowercase word for `n` (base 26), so a dotted run of them stays one term under UAX #29.
 fn letters(mut n: usize) -> String {
     let mut out = String::new();

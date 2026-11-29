@@ -87,6 +87,8 @@ const MAX_BLOCK_BYTES: usize = 1026;
 const CHUNK_TERMS: usize = 2048;
 /// Decoded dictionary chunks kept per reader before the memo is reset.
 const MEMO_CHUNKS: usize = 512;
+/// Bytes of decoded subword chunks kept per reader before the memo is reset.
+const SUBWORD_MEMO_BYTES: usize = 8 << 20;
 /// Separate decoded posting budgets for sparse and dense lists.
 const MEMO_POSTING_BYTES: usize = 8 << 20;
 /// One decoded posting block: `(row, tf)` entries in row order, with a small table that maps a
@@ -1122,12 +1124,35 @@ struct SubwordIndex {
     stored: Option<StoredSubwords>,
 }
 /// One decoded subword chunk: `(subword, term handle)`, sorted.
-type SubwordPairs = Arc<Vec<(Box<str>, u64)>>;
+type SubwordPairs = Arc<subword::Chunk>;
 /// The subword chunks of a format-9 segment (see `subword.rs`).
 struct StoredSubwords {
     entries: Vec<ChunkEntry>,
     /// Decoded chunks by position. Reset when full, like the dictionary's.
-    memo: std::sync::Mutex<std::collections::HashMap<usize, SubwordPairs>>,
+    memo: std::sync::Mutex<SubwordMemo>,
+}
+/// Decoded subword chunks and the bytes they hold.
+#[derive(Default)]
+struct SubwordMemo {
+    chunks: std::collections::HashMap<usize, SubwordPairs>,
+    bytes: usize,
+}
+impl SubwordMemo {
+    /// Keep `decoded` chunks, resetting the memo first when they would not fit the chunk count or
+    /// `budget` bytes (a chunk alone over the budget is still kept for the next query).
+    fn admit(&mut self, decoded: Vec<(usize, SubwordPairs)>, budget: usize) {
+        let added: usize = decoded.iter().map(|(_, p)| p.bytes()).sum();
+        if self.chunks.len() + decoded.len() > MEMO_CHUNKS || self.bytes + added > budget {
+            self.chunks.clear();
+            self.bytes = 0;
+        }
+        for (c, pairs) in decoded {
+            self.bytes += pairs.bytes();
+            if let Some(old) = self.chunks.insert(c, pairs) {
+                self.bytes -= old.bytes();
+            }
+        }
+    }
 }
 impl SubwordIndex {
     fn stored(entries: Vec<ChunkEntry>) -> Self {
@@ -3583,7 +3608,7 @@ impl SegmentReader {
         {
             let memo = stored.memo.lock().unwrap();
             for c in chunks.clone() {
-                match memo.get(&c) {
+                match memo.chunks.get(&c) {
                     Some(pairs) => {
                         have.insert(c, pairs.clone());
                     }
@@ -3612,18 +3637,29 @@ impl SegmentReader {
                 verify(&bytes, entry.crc)?;
                 decoded.push((c, Arc::new(subword::decode(&bytes, &entry.first)?)));
             }
-            let mut memo = stored.memo.lock().unwrap();
-            if memo.len() + decoded.len() > MEMO_CHUNKS {
-                memo.clear();
-            }
-            for (c, pairs) in decoded {
-                have.insert(c, pairs.clone());
-                memo.insert(c, pairs);
+            let total = {
+                let mut memo = stored.memo.lock().unwrap();
+                for (c, pairs) in &decoded {
+                    have.insert(*c, pairs.clone());
+                }
+                memo.admit(decoded, SUBWORD_MEMO_BYTES);
+                memo.bytes
+            };
+            // Charge the cache what the memo holds now, as the built index is charged.
+            let charge = {
+                let mut memo = self.decoded.lock().unwrap();
+                memo.subword_bytes = total;
+                let charge = memo.charge();
+                memo.reported = charge;
+                charge
+            };
+            if let Some(hook) = self.memo_charge.get() {
+                hook(charge);
             }
         }
         Ok(have
             .values()
-            .flat_map(|pairs| SubwordIndex::lookup(pairs, text, prefix))
+            .flat_map(|chunk| chunk.lookup(text, prefix))
             .collect())
     }
     /// The subword index, built by one dictionary scan the first time a boolean token query needs it.
@@ -3949,6 +3985,55 @@ impl Ranked {
             self.sorted = target;
         }
         self.items[i]
+    }
+}
+
+#[cfg(test)]
+mod subword_memo_tests {
+    use super::*;
+
+    fn chunk(words: usize) -> SubwordPairs {
+        let pairs: Vec<(Box<str>, u64)> = (0..words)
+            .map(|w| (format!("w{w:06}").into(), (w as u64) << DF_BITS | 1))
+            .collect();
+        let encoded = subword::encode(&pairs).unwrap();
+        assert_eq!(encoded.len(), 1);
+        Arc::new(subword::decode(&encoded[0].1, encoded[0].0.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn the_memo_counts_its_decoded_bytes_and_resets_at_its_budget() {
+        let one = chunk(300);
+        // A decoded pair costs a handle and a share of one word, not a copied word.
+        assert!(one.bytes() < 300 * 80, "{}", one.bytes());
+        let mut memo = SubwordMemo::default();
+        let budget = one.bytes() * 3 + 1;
+        memo.admit(vec![(0, one.clone())], budget);
+        assert_eq!(memo.bytes, one.bytes());
+        memo.admit(vec![(1, one.clone()), (2, one.clone())], budget);
+        assert_eq!((memo.chunks.len(), memo.bytes), (3, one.bytes() * 3));
+        // The fourth does not fit: the memo resets and keeps only the new chunk.
+        memo.admit(vec![(3, one.clone())], budget);
+        assert_eq!((memo.chunks.len(), memo.bytes), (1, one.bytes()));
+        // Re-admitting a held chunk does not double-count it.
+        memo.admit(vec![(3, one.clone())], budget);
+        assert_eq!(memo.bytes, one.bytes());
+        // A chunk over the budget alone is still kept.
+        memo.admit(vec![(4, one.clone())], 1);
+        assert_eq!((memo.chunks.len(), memo.bytes), (1, one.bytes()));
+    }
+
+    #[test]
+    fn a_group_shares_one_word_across_its_handles() {
+        let pairs: Vec<(Box<str>, u64)> = (0..1000u64)
+            .map(|h| ("com".into(), (h << DF_BITS) | 1))
+            .collect();
+        let encoded = subword::encode(&pairs).unwrap();
+        let chunk = subword::decode(&encoded[0].1, b"com").unwrap();
+        assert_eq!(chunk.lookup("com", false).count(), 1000);
+        assert_eq!(chunk.lookup("co", true).count(), 1000);
+        assert_eq!(chunk.lookup("coma", false).count(), 0);
+        assert!(chunk.bytes() < 1000 * 9 + 200, "{}", chunk.bytes());
     }
 }
 

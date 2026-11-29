@@ -21614,6 +21614,27 @@ are not slower. I did not rerun BW27's 1M local fixture, and the baseline's warm
 - A first conversion that added the index to the format-7 objects in place made them unreadable (`FST error`: format 9 is read with format 8's records). The paired run caught it in seconds as a 503; `subword::add` now refuses format 7, with a test.
 - Per-pair detail is not kept (the run directories were deleted with the instance).
 
+### Addendum (Round TF2b): the stored subword memo is charged, and shares its words
+
+A review found that a format-9 reader's decoded subword chunks (up to 512 per reader) were charged to no budget, and that every decoded pair held its own copy of the word (40 to 60 bytes against about 3 encoded).
+Now a decoded chunk keeps each distinct subword once with a start offset into one handle array (8 bytes per pair plus the words), the memo's bytes go through the same charge hook as the built index
+(`subword_bytes`), and the memo resets when it passes 8 MiB (as well as at 512 chunks). Format 9's bytes did not change. Tests: the memo's byte count and reset at its budget, one word shared by 1,000 handles,
+the charge reaching the cache hook, a format-7 fixture with punctuated terms (`v7_punct_segment.bft`, from `tf2b_fixture7.rs`) checked against the matcher by `contains_all_tokens` and `contains_any_token`
+(including through `open_with_header`), and the format-8 fixture opened through `open_with_header` too. The tests also caught a bug in the first version of the new group lookup (a miss past the last word returned every handle).
+
+Local check (`tf2b_memo.rs`, release, one in-memory format-9 segment of 300,000 URL-like rows, 13.5 MB, 2,695 chunks, heap counted by a global allocator after 8 cold queries: `com`, `www`, `h5`, prefixes `x7`, `a`, `b`, `c`, `zz`):
+
+| | Before (`1550932`) | After |
+| --- | ---: | ---: |
+| Live heap after the 8 queries (reader, decoded subword chunks, postings memo) | 40.9 MB | 21.7 MB |
+| Charge reported to the cache for the subword memo | 0 | 7.5 MB |
+| Cold / repeat time, `com` (300,000 rows), 3 runs each | 328 to 406 ms | 325 to 410 ms |
+| Cold time, `h5` (308 rows) | 36 to 64 ms | 47 to 60 ms |
+| Cold time, `a` prefix (34,364 rows) | 34 to 55 ms | 56 to 71 ms |
+
+Timings are in the noise of this shared VM (the `a` prefix case ran 15 to 20 ms slower in two of three runs; its time is mostly the 34,364-row bitmap, not the chunk decode), and I did not repeat the 10M cold or warm
+S3 runs: the change only alters how a decoded chunk is stored in memory, not what is read. The charge is a conservative per-chunk estimate (words, group table, handles, and allocator overhead); the live heap above also holds the posting memo and the reader, so the two are not directly comparable.
+
 ### Resources
 
 One c7gn.4xlarge on demand from 10:35 to about 12:00 UTC (about 1.5 hours, about $2). The instance, key pair, security group, and `tmp/tf2/` (two 100 GB copies) are deleted, with no multipart uploads of mine left. Scripts: `tf2_pairs.sh`,
