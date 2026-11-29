@@ -29,6 +29,7 @@ pub use cluster::{
 pub use directory::upgrade;
 pub use directory::{
     DirEntry, DirSegment, Directory, Fragment, Membership, Page, PagedDirectory, PartialIndex,
+    Repacked,
 };
 pub use format::{ANN_FORMAT_VERSION, FORMAT_VERSION, metadata_len};
 pub use index::{

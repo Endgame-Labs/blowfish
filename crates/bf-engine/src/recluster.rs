@@ -132,7 +132,9 @@ fn shutting_down() -> ApiError {
 }
 
 /// Run `f` on a blocking thread, inside the build pool.
-async fn on_pool<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+pub(crate) async fn on_pool<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(move || pool().install(f))
         .await
         .map_err(segment::index_error)
