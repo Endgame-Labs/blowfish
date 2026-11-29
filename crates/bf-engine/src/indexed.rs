@@ -379,9 +379,24 @@ async fn prepare(
     {
         let k = q.total().unwrap_or(10) + q.offset;
         let columns = projection_columns(state, q, narrow_columns);
-        if let Some((scores, docs)) =
-            crate::ann::search(store, state, q, attribute, vector, config, k, &columns).await?
-        {
+        // A filter naming at most `k` IDs matches at most `k` rows: rank just those, exactly.
+        let short = q
+            .filters
+            .as_ref()
+            .and_then(|f| crate::short_ids::id_bound(f, &state.schema))
+            .is_some_and(|n| n <= k);
+        let found = if short {
+            crate::short_ids::search(store, state, q, attribute, vector, k, &columns).await?
+        } else {
+            None
+        };
+        let found = match found {
+            Some(found) => Some(found),
+            None => {
+                crate::ann::search(store, state, q, attribute, vector, config, k, &columns).await?
+            }
+        };
+        if let Some((scores, docs)) = found {
             let mut out = result_state(state);
             out.docs = crate::shared(docs);
             let scores = merge_tail(state, q, attribute, vector, false, scores, &mut out)?;
