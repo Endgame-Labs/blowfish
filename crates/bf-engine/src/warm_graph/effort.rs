@@ -105,9 +105,9 @@ impl Effort {
     /// a point estimate at or above IVF. A step *below* an effort that was already serving must
     /// show that the graph is no more than 0.002 below IVF at the interval's lower bound: at 512
     /// samples the standard error is about 0.0055, so a bare `g >= i` let a true deficit of 0.01
-    /// through about one window in eight, and a margin of half the radius still let one of 0.003
-    /// through (the M4 delta store accepted effort 90 on a window of 0.9670 against 0.9615 and
-    /// served recall 0.958 against IVF's 0.9608; Round G32). Every step down repeats the draw.
+    /// through about one window in eight, and a margin of half the radius did not stop the M4 delta
+    /// store accepting effort 90 on a window of 0.9670 against 0.9615 and serving recall 0.958
+    /// against IVF's 0.9608 (Round G32). Every step down repeats the draw.
     fn proves_parity(&self, g: f64, i: f64) -> bool {
         if !self.validated || g >= 0.999 {
             return true;
@@ -353,8 +353,7 @@ mod tests {
             accepted(0.),
             accepted(-0.01),
         );
-        // Before this round a bare `g >= i` accepted 39 of 300 draws of the first, and a margin
-        // of half the radius accepted 6 or more of the second (the M4 delta store, effort 90).
+        // Before this round a bare `g >= i` accepted 39 of 300 draws of the first.
         assert!(large <= 2, "{large} of 300 accepted a 0.0104 deficit");
         assert!(small <= 12, "{small} of 300 accepted a 0.0032 deficit");
         assert!(
