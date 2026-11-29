@@ -29,8 +29,23 @@ struct Faults {
     /// The next PUT whose key contains this waits until the gate is opened (once).
     gate: Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
     gated: std::sync::atomic::AtomicUsize,
+    /// Every key written, in order.
+    puts: Mutex<Vec<String>>,
 }
 impl Faults {
+    /// Forget the writes so far.
+    fn clear_puts(&self) {
+        self.puts.lock().unwrap().clear();
+    }
+    /// Writes since the last clear whose key contains `pattern`.
+    fn puts(&self, pattern: &str) -> usize {
+        self.puts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.contains(pattern))
+            .count()
+    }
     /// Hold the next PUT matching `pattern`; notifying the returned handle lets it through.
     fn gate(&self, pattern: &str) -> Arc<tokio::sync::Notify> {
         let open = Arc::new(tokio::sync::Notify::new());
@@ -102,6 +117,7 @@ impl ObjectStore for Faults {
         payload: PutPayload,
         opts: PutOptions,
     ) -> StoreResult<PutResult> {
+        self.puts.lock().unwrap().push(path.to_string());
         let hangs = self
             .hang
             .lock()
@@ -141,6 +157,7 @@ impl ObjectStore for Faults {
         path: &Path,
         opts: PutMultipartOptions,
     ) -> StoreResult<Box<dyn MultipartUpload>> {
+        self.puts.lock().unwrap().push(path.to_string());
         if self.check(path).is_some() {
             return failure();
         }
@@ -753,4 +770,364 @@ async fn write_rows_unindexed(engine: &Engine, ids: std::ops::Range<usize>) {
         )
         .await
         .unwrap();
+}
+
+/// A server killed after its last slab upload and before the install publication: the build ran
+/// to the end, its record names the finished tier, and the manifest never changed.
+async fn kill_before_install(faults: &Faults, engine: &Engine, scratch: &std::path::Path) {
+    faults.hung.store(0, std::sync::atomic::Ordering::Release);
+    faults.hang(Some("ns/t/manifest/"));
+    let build = tokio::spawn({
+        let (engine, opts) = (engine.clone(), options(scratch));
+        async move { engine.recluster("t", &opts).await }
+    });
+    faults.hung().await;
+    build.abort();
+    let _ = build.await;
+    faults.hang(None);
+}
+fn restarted(store: &Storage) -> Engine {
+    Engine::with_config(
+        store.clone(),
+        EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            retention: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+}
+async fn records(store: &Storage, kind: &str) -> Vec<String> {
+    keys(store, "ns/t/indexer/")
+        .await
+        .into_iter()
+        .filter(|k| k.contains(&format!("/{kind}-")))
+        .collect()
+}
+/// The build records of the killed process, which GC honors for twenty minutes: stale for these tests.
+async fn age_build_records(store: &Storage) {
+    for record in records(store, "build").await {
+        store.delete(&record).await.unwrap();
+    }
+}
+async fn slab_objects(store: &Storage) -> Vec<String> {
+    keys(store, "ns/t/slabs/").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_adopts_a_finished_build_without_uploading_a_slab() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    assert!(tiers(&store).await.is_empty());
+    assert_eq!(records(&store, "built").await.len(), 1);
+    let uploaded = slab_objects(&store).await;
+    assert!(uploaded.len() > 3, "{uploaded:?}");
+    // GC (retention zero) keeps a finished build's objects while its record is fresh, even once
+    // the build records of the dead process are stale.
+    age_build_records(&store).await;
+    let engine = restarted(&store);
+    engine.collect_garbage("t").await.unwrap();
+    assert_eq!(slab_objects(&store).await, uploaded);
+    faults.clear_puts();
+    let report = engine
+        .recluster("t", &options(scratch.path()))
+        .await
+        .unwrap();
+    assert_eq!(report.rows, 6000);
+    assert_eq!(faults.puts("/slabs/"), 0, "no slab is uploaded again");
+    assert_eq!(slab_objects(&store).await, uploaded);
+    let installed = tiers(&store).await;
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].slabs.len(), report.slabs);
+    // The record is gone, and every installed object survives GC.
+    assert!(records(&store, "built").await.is_empty());
+    engine.collect_garbage("t").await.unwrap();
+    assert_eq!(
+        slab_objects(&store).await,
+        referenced_slab_objects(&store).await
+    );
+    let fresh = reader(&store);
+    for q in [17usize, 2500, 5999] {
+        assert_eq!(top(&fresh, q).await, json!(q));
+    }
+    assert!(std::fs::read_dir(scratch.path()).unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_before_the_restart_rejects_adoption_and_the_old_objects_are_reclaimed() {
+    for delete in [false, true] {
+        let (faults, store, engine) = setup().await;
+        let scratch = tempfile::tempdir().unwrap();
+        kill_before_install(&faults, &engine, scratch.path()).await;
+        drop(engine);
+        let old = slab_objects(&store).await;
+        let engine = restarted(&store);
+        if delete {
+            engine
+                .write(
+                    "t",
+                    serde_json::from_value(json!({"deletes": [5]})).unwrap(),
+                )
+                .await
+                .unwrap();
+        } else {
+            write_rows_unindexed(&engine, 6000..6100).await;
+        }
+        faults.clear_puts();
+        engine
+            .recluster("t", &options(scratch.path()))
+            .await
+            .unwrap();
+        assert!(faults.puts("/slabs/") > 0, "the build runs again");
+        assert!(records(&store, "built").await.is_empty());
+        let referenced = referenced_slab_objects(&store).await;
+        assert!(referenced.iter().all(|k| !old.contains(k)));
+        // The rejected build's objects are orphans once its process's records are stale.
+        age_build_records(&store).await;
+        engine.collect_garbage("t").await.unwrap();
+        assert_eq!(slab_objects(&store).await, referenced);
+        let fresh = reader(&store);
+        assert_eq!(top(&fresh, 17).await, json!(17));
+        if !delete {
+            assert_eq!(top(&fresh, 6050).await, json!(6050));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_taken_before_the_restart_rejects_adoption() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let engine = restarted(&store);
+    engine
+        .write(
+            "b",
+            serde_json::from_value(json!({"branch_from_namespace": "t"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    faults.clear_puts();
+    engine
+        .recluster("t", &options(scratch.path()))
+        .await
+        .unwrap();
+    assert!(faults.puts("/slabs/") > 0, "the build runs again");
+    let branch = engine
+        .query(
+            "b",
+            serde_json::from_value(json!({"rank_by": ["vector", "ANN", vector(17)], "top_k": 1}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(branch.result.rows.unwrap()[0]["id"], json!(17));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_or_corrupt_slab_rejects_adoption() {
+    for corrupt in [false, true] {
+        let (faults, store, engine) = setup().await;
+        let scratch = tempfile::tempdir().unwrap();
+        kill_before_install(&faults, &engine, scratch.path()).await;
+        drop(engine);
+        let victim = slab_objects(&store)
+            .await
+            .into_iter()
+            .find(|k| k.contains(".bfa"))
+            .unwrap();
+        if corrupt {
+            // The same size, one byte changed.
+            let mut bytes = store.get(&victim).await.unwrap().to_vec();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xff;
+            store.put(&victim, bytes).await.unwrap();
+        } else {
+            store.delete(&victim).await.unwrap();
+        }
+        let engine = restarted(&store);
+        faults.clear_puts();
+        engine
+            .recluster("t", &options(scratch.path()))
+            .await
+            .unwrap();
+        assert!(faults.puts("/slabs/") > 0, "the build runs again");
+        assert!(records(&store, "built").await.is_empty());
+        let referenced = referenced_slab_objects(&store).await;
+        assert!(!referenced.contains(&victim));
+        for q in [17usize, 5999] {
+            assert_eq!(top(&reader(&store), q).await, json!(q));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kill_during_adoption_is_safe_on_the_next_restart() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let uploaded = slab_objects(&store).await;
+    // The first restart's adoption dies at its install publication.
+    let second = restarted(&store);
+    faults.clear_puts();
+    kill_before_install(&faults, &second, scratch.path()).await;
+    drop(second);
+    assert_eq!(faults.puts("/slabs/"), 0);
+    assert!(tiers(&store).await.is_empty());
+    assert_eq!(records(&store, "built").await.len(), 1);
+    // GC between the two restarts keeps the build.
+    age_build_records(&store).await;
+    let third = restarted(&store);
+    third.collect_garbage("t").await.unwrap();
+    assert_eq!(slab_objects(&store).await, uploaded);
+    let report = third
+        .recluster("t", &options(scratch.path()))
+        .await
+        .unwrap();
+    assert_eq!(report.rows, 6000);
+    assert_eq!(faults.puts("/slabs/"), 0, "still no slab is uploaded");
+    assert_eq!(tiers(&store).await.len(), 1);
+    assert!(records(&store, "built").await.is_empty());
+    for q in [17usize, 2500, 5999] {
+        assert_eq!(top(&reader(&store), q).await, json!(q));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_server_cannot_adopt_a_build_the_first_already_installed() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let (first, second) = (restarted(&store), restarted(&store));
+    first
+        .recluster("t", &options(scratch.path()))
+        .await
+        .unwrap();
+    let installed = tiers(&store).await;
+    faults.clear_puts();
+    // The record went with the install: the second server finds nothing to adopt, so it builds
+    // its own tier over the same rows, and the first one's objects are retired, not shared.
+    second
+        .recluster("t", &options(scratch.path()))
+        .await
+        .unwrap();
+    assert!(faults.puts("/slabs/") > 0);
+    let now = tiers(&store).await;
+    assert_eq!(now.len(), 1);
+    assert_ne!(now[0].dir.key, installed[0].dir.key);
+    assert_eq!(top(&reader(&store), 4321).await, json!(4321));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_background_indexer_adopts_before_its_first_pass() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let uploaded = slab_objects(&store).await;
+    faults.clear_puts();
+    let server = Engine::with_config(
+        store.clone(),
+        EngineConfig {
+            index_interval: Duration::from_millis(50),
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while tiers(&store).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the background indexer installs the finished build");
+    assert_eq!(faults.puts("/slabs/"), 0);
+    assert_eq!(slab_objects(&store).await, uploaded);
+    assert_eq!(top(&server, 4321).await, json!(4321));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !records(&store, "built").await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the record is deleted once the tier is installed");
+    assert!(server.shutdown(Duration::from_secs(30)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_install_held_up_past_its_window_keeps_its_objects_from_gc() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let uploaded = slab_objects(&store).await;
+    age_build_records(&store).await;
+    // The restarted server adopts the build, and its install publication stalls.
+    let adopter = restarted(&store);
+    faults.hung.store(0, std::sync::atomic::Ordering::Release);
+    faults.hang(Some("ns/t/manifest/"));
+    let install = tokio::spawn({
+        let (adopter, opts) = (adopter.clone(), options(scratch.path()));
+        async move { adopter.recluster("t", &opts).await }
+    });
+    faults.hung().await;
+    faults.hang(None);
+    // Its record's window is over (as an hour on, which a bucket's clock cannot be made to show).
+    for record in records(&store, "built").await {
+        store.delete(&record).await.unwrap();
+    }
+    // GC on another server must still keep the tier the manifest is about to point at.
+    restarted(&store).collect_garbage("t").await.unwrap();
+    assert_eq!(slab_objects(&store).await, uploaded);
+    install.abort();
+    let _ = install.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recluster_with_other_options_does_not_adopt_and_an_equal_one_reports_the_real_layout() {
+    let (faults, store, engine) = setup().await;
+    let scratch = tempfile::tempdir().unwrap();
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let engine = restarted(&store);
+    // Explicit settings that differ from the finished build's are honored, not overridden.
+    faults.clear_puts();
+    let other = ReclusterOptions {
+        cells: 2,
+        cluster_rows: 80,
+        ..options(scratch.path())
+    };
+    let built = engine.recluster("t", &other).await.unwrap();
+    assert!(
+        faults.puts("/slabs/") > 0,
+        "the build runs with its own settings"
+    );
+    assert_eq!(built.cluster_rows, 80);
+    assert!(built.clusters > 0);
+    // Same again, from a fresh kill: an exact match is adopted, with the build's real numbers.
+    let (faults, store, engine) = setup().await;
+    kill_before_install(&faults, &engine, scratch.path()).await;
+    drop(engine);
+    let first = restarted(&store);
+    faults.clear_puts();
+    let adopted = first
+        .recluster("t", &options(scratch.path()))
+        .await
+        .unwrap();
+    assert_eq!(faults.puts("/slabs/"), 0);
+    assert_eq!(adopted.cluster_rows, 50);
+    assert!(adopted.clusters > 0);
+    // Installed: the adoption's hold records are gone (the dead build's own age out).
+    assert!(
+        records(&store, "build")
+            .await
+            .iter()
+            .all(|k| !k.contains("-hold"))
+    );
+    assert!(records(&store, "built").await.is_empty());
 }

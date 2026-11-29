@@ -13,6 +13,7 @@ import argparse, asyncio, json, os, re, time
 from pathlib import Path
 import httpx
 
+UINTS = ("pr", "m1", "m50", "m90")  # uint attributes may stand alone; a float needs Max
 QUERIES = Path(__file__).parent / "data" / "bm25-msmarco.json"
 
 
@@ -78,7 +79,7 @@ def build(queries, n):
 
     def boost(w, attr):
         # A float attribute must sit under Max (or Saturate or Decay); a uint may stand alone.
-        base = ["Attribute", attr] if attr == "pr" else ["Max", [["Attribute", attr], 0]]
+        base = ["Attribute", attr] if attr in UINTS else ["Max", [["Attribute", attr], 0]]
         expr = base if w == 1 else ["Product", w, base]
         return lambda t: req(["Sum", [["text", "BM25", t], expr]])
 
@@ -97,6 +98,10 @@ def build(queries, n):
         "sat200": slices(sat, texts),
         "pr0.2+filter": slices(lambda t: dict(boost(0.2, "pr")(t), filters=["id", "Gte", 200000]), texts),
     }
+    # Round BW33: sparse uint attributes (m1 misses 1 row in 100,000, m50 half the rows, m90 nine in ten).
+    for attr in ("m1", "m50", "m90"):
+        for w in (0.2, 5):
+            out[f"{attr}x{w}"] = slices(boost(w, attr), texts)
     return out
 
 

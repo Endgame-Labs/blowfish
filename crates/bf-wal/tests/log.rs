@@ -561,6 +561,36 @@ async fn tail_reports_reclaimed_payloads_and_honors_the_byte_budget() {
     );
 }
 
+/// A prefix replay takes whole entries within the budget, reports whether more remain, and
+/// always takes the first entry, so an entry larger than the budget still makes progress.
+#[tokio::test]
+async fn tail_prefix_takes_whole_entries_and_always_the_first() {
+    let (_store, wal) = memory_wal("prefix").await;
+    for seq in 1..=6u64 {
+        wal.append(seq, &external_entry(seq as usize))
+            .await
+            .unwrap();
+    }
+    let size = |entry: &bf_wal::WalEntry| serde_json::to_vec(entry).unwrap().len() as u64;
+    let all = wal.tail(0).await.unwrap();
+    let (two, more) = wal
+        .tail_prefix(0, size(&all[0].1) + size(&all[1].1))
+        .await
+        .unwrap();
+    assert_eq!(two.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![1, 2]);
+    assert!(more);
+    let (tiny, more) = wal.tail_prefix(2, 1).await.unwrap();
+    assert_eq!(tiny.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![3]);
+    assert!(more);
+    let (rest, more) = wal.tail_prefix(5, 1).await.unwrap();
+    assert_eq!(rest.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![6]);
+    assert!(!more);
+    let (everything, more) = wal.tail_prefix(0, u64::MAX).await.unwrap();
+    assert_eq!(everything.len(), 6);
+    assert!(!more);
+    assert!(wal.tail_prefix(6, 1).await.unwrap().0.is_empty());
+}
+
 /// Cleanup racing a reader: the reader either sees every payload or restarts at the tombstone.
 #[tokio::test]
 async fn tail_survives_payloads_reclaimed_mid_read() {

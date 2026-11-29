@@ -1,4 +1,4 @@
-//! Dictionary bundles for text formats 5, 6, and 7. Long postings and phrase positions precede
+//! Dictionary bundles for text formats 5 to 8. Long postings and phrase positions precede
 //! bundles; short postings share their term's directory and dictionary read.
 use super::*;
 use fst::Streamer;
@@ -13,10 +13,15 @@ struct Term {
     blocks: Vec<BlockMeta>,
     payloads: Vec<Vec<u8>>,
     compact: bool,
+    /// Format 8: records without checksums (the bundle's covers them), sized for a bundle base of 0.
+    slim: bool,
+    positions: bool,
 }
 impl Term {
     fn record_size(&self) -> usize {
-        if self.compact {
+        if self.slim {
+            compact::encode_slim_record(&self.blocks, self.positions, 0).len()
+        } else if self.compact {
             compact::record_size(&self.blocks)
         } else {
             RECORD_HEADER + BLOCK_META * self.blocks.len() + 4
@@ -32,27 +37,37 @@ impl Term {
     }
 }
 
-/// Reserve a dictionary region before assigning absolute directory addresses.
-/// Its padding breaks the dependency between FST size and its encoded offsets.
-fn dictionary(terms: &[Term], base: u64) -> io::Result<(Vec<u8>, usize)> {
-    let mut reserve = terms.iter().map(|t| t.text.len() + 16).sum::<usize>();
-    for _ in 0..16 {
-        let mut offset = base + 8 + reserve as u64;
+/// Build a bundle's FST with every record's absolute address in its values. The addresses depend on the
+/// FST's own length, so find a fixed point: reserve the length of the last build, and rebuild until the
+/// FST fits (it then leaves at most a few bytes of padding).
+fn dictionary(
+    terms: &[Term],
+    sizes: &[usize],
+    base: u64,
+    header: u64,
+) -> io::Result<(Vec<u8>, usize)> {
+    let build = |reserve: usize| -> io::Result<Vec<u8>> {
+        let mut offset = base + header + reserve as u64;
         let mut builder = fst::MapBuilder::memory();
-        for term in terms {
+        for (term, size) in terms.iter().zip(sizes) {
             if offset >> (64 - DF_BITS) != 0 {
                 return Err(input("text segment too large"));
             }
             builder
                 .insert(&term.text, (offset << DF_BITS) | u64::from(term.df))
                 .map_err(|e| invalid(&e.to_string()))?;
-            offset += term.stored_size() as u64;
+            offset += *size as u64;
         }
-        let bytes = builder.into_inner().map_err(|e| invalid(&e.to_string()))?;
+        builder.into_inner().map_err(|e| invalid(&e.to_string()))
+    };
+    let mut reserve = build(0)?.len();
+    for round in 0..16 {
+        let bytes = build(reserve)?;
         if bytes.len() <= reserve {
             return Ok((bytes, reserve));
         }
-        reserve = bytes.len() + bytes.len() / 8 + 32;
+        // A fixed point normally takes two or three rounds; after eight, leave slack so it ends.
+        reserve = bytes.len() + if round >= 8 { bytes.len() / 8 + 32 } else { 0 };
     }
     Err(input("dictionary reservation did not converge"))
 }
@@ -60,20 +75,20 @@ fn dictionary(terms: &[Term], base: u64) -> io::Result<(Vec<u8>, usize)> {
 /// Repack the builder's intermediate colocated bytes. Every posting and directory
 /// has exactly one final address; no old-format records or duplicate postings remain.
 pub(super) fn bundle(bytes: Vec<u8>, compressed_positions: bool) -> io::Result<Vec<u8>> {
-    bundle_as(bytes, compressed_positions, true, true)
+    bundle_as(bytes, compressed_positions, VERSION_SLIM)
 }
 
 #[cfg(any(test, feature = "legacy-fixtures"))]
 pub(super) fn legacy_bundle(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
-    bundle_as(bytes, false, false, false)
+    bundle_as(bytes, false, VERSION_BUNDLED)
 }
 
-fn bundle_as(
-    bytes: Vec<u8>,
-    compressed_positions: bool,
-    output_compressed: bool,
-    output_compact: bool,
-) -> io::Result<Vec<u8>> {
+fn bundle_as(bytes: Vec<u8>, compressed_positions: bool, output: u32) -> io::Result<Vec<u8>> {
+    let (output_compressed, output_compact, output_slim) = (
+        output >= VERSION_COMPRESSED,
+        output >= VERSION_COMPACT,
+        output >= VERSION_SLIM,
+    );
     let footer = checked_slice(&bytes, bytes.len().saturating_sub(FOOTER)..bytes.len())?;
     let header = text_header(&bytes)?.ok_or_else(|| invalid("text header missing"))?;
     let version = u32::from_le_bytes(footer[8..12].try_into().unwrap());
@@ -105,7 +120,7 @@ fn bundle_as(
         verify(blob, *crc)?;
         let blob = Bytes::copy_from_slice(blob);
         let map = if version >= VERSION_BUNDLED {
-            SegmentReader::decode_bundle(&blob)?
+            SegmentReader::decode_bundle(&blob, false)?
         } else {
             fst::Map::new(blob).map_err(|e| invalid(&e.to_string()))?
         };
@@ -196,6 +211,8 @@ fn bundle_as(
                 blocks,
                 payloads,
                 compact: output_compact,
+                slim: output_slim,
+                positions: has_positions,
             });
         }
     }
@@ -234,13 +251,52 @@ fn bundle_as(
     for group in groups {
         let chunk = &mut terms[group];
         let base = out.len() as u64;
-        let (dict, reserve) = dictionary(chunk, base)?;
-        let mut blob = vec![0; 8 + reserve];
+        let header = if output_slim { 16 } else { 8 };
+        let pos_base = if output_slim && has_positions {
+            chunk[0].blocks[0].positions
+        } else {
+            0
+        };
+        // Format 8 sizes its records here, once the bundle's base position offset is known; older
+        // formats size them from their fixed layouts.
+        let slim_records = if output_slim {
+            chunk
+                .iter()
+                .map(|t| compact::encode_slim_record(&t.blocks, has_positions, pos_base))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let sizes = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if output_slim {
+                    slim_records[i].len()
+                        + if t.blocks.len() <= SMALL_BLOCKS {
+                            t.blocks.iter().map(|b| b.size as usize).sum()
+                        } else {
+                            0
+                        }
+                } else {
+                    t.stored_size()
+                }
+            })
+            .collect::<Vec<_>>();
+        let (dict, reserve) = dictionary(chunk, &sizes, base, header)?;
+        let mut blob = vec![0; header as usize + reserve];
         blob[..4].copy_from_slice(&(dict.len() as u32).to_le_bytes());
         blob[4..8].copy_from_slice(&(reserve as u32).to_le_bytes());
-        blob[8..8 + dict.len()].copy_from_slice(&dict);
-        for term in chunk.iter_mut() {
-            let record_size = term.record_size();
+        if output_slim {
+            blob[8..16].copy_from_slice(&pos_base.to_le_bytes());
+        }
+        blob[header as usize..header as usize + dict.len()].copy_from_slice(&dict);
+        for (i, term) in chunk.iter_mut().enumerate() {
+            let record_size = if output_slim {
+                slim_records[i].len()
+            } else {
+                term.record_size()
+            };
             let mut payload = Vec::new();
             if term.blocks.len() <= SMALL_BLOCKS {
                 for (b, raw) in term.blocks.iter_mut().zip(&term.payloads) {
@@ -248,7 +304,9 @@ fn bundle_as(
                     payload.extend_from_slice(raw);
                 }
             }
-            if output_compact {
+            if output_slim {
+                blob.extend_from_slice(&slim_records[i]);
+            } else if output_compact {
                 blob.extend(compact::encode_record(&term.blocks));
             } else {
                 let start = blob.len();
@@ -278,16 +336,7 @@ fn bundle_as(
     let index_crc = crc32fast::hash(&index);
     out.extend(index);
     let mut footer = footer.to_vec();
-    footer[8..12].copy_from_slice(
-        &if output_compact {
-            VERSION_COMPACT
-        } else if output_compressed {
-            VERSION_COMPRESSED
-        } else {
-            VERSION_BUNDLED
-        }
-        .to_le_bytes(),
-    );
+    footer[8..12].copy_from_slice(&output.to_le_bytes());
     footer[32..40].copy_from_slice(&lengths_offset.to_le_bytes());
     footer[40..48].copy_from_slice(&positions_start.to_le_bytes());
     footer[48..56].copy_from_slice(&dictionary_offset.to_le_bytes());
@@ -324,7 +373,13 @@ fn packed_postings(bytes: &[u8], b: &BlockMeta) -> io::Result<Vec<(u32, u32)>> {
 
 #[cfg(any(test, feature = "legacy-fixtures"))]
 pub(super) fn format_six(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
-    bundle_as(bytes, true, true, false)
+    bundle_as(bytes, true, VERSION_COMPRESSED)
+}
+
+/// A format-7 segment: what v0.1.86 wrote (record size words, CRCs, absolute offsets).
+#[cfg(any(test, feature = "legacy-fixtures"))]
+pub(super) fn format_seven(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    bundle_as(bytes, true, VERSION_COMPACT)
 }
 
 fn frequencies(bytes: &[u8], count: u32) -> io::Result<Vec<u32>> {

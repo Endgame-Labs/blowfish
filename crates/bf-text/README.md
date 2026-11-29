@@ -69,11 +69,22 @@ has an FST, checksummed term directories, and the posting payloads for terms wit
 most 32 blocks. Its encoding is `FST length (u32) | reserved bytes (u32) | FST |
 padding | term directories and short postings`. The dictionary region is reserved
 before assigning absolute directory offsets, avoiding a circular dependency on
-FST size. A format-7 directory contains `record bytes (u32) | posting base (u64) |
+FST size; the reservation is the fixed point of the FST's own length, so it leaves at most a few
+bytes of padding. A format-7 directory contains `record bytes (u32) | posting base (u64) |
 position base (u64) | block records | crc32`. Document frequency comes from the
 FST handle; block counts and final-block row counts follow from that frequency.
 Each block records unsigned LEB128 first row, last-minus-first row, maximum TF,
 minimum length, posting bytes, and position bytes, followed by two u32 frame CRCs.
+Format 8 (the format new segments are written in) drops what the bundle CRC already
+covers. Its bundle starts `FST length (u32) | reserved bytes (u32) | position base (u64)`, and a
+term's directory is `position offset (LEB128, from the bundle's position base; absent
+without positions) | first posting offset (LEB128, long terms only) | per block: first
+row, last-minus-first, maximum TF, minimum length, posting bytes, then, with positions,
+position bytes and a position CRC (u32), then, for long terms, a posting CRC (u32)`.
+There is no size word and no directory CRC, and a short term's postings start where its
+directory ends. A short term's postings are therefore read only from a bundle that passed
+its CRC (`read_slim_ranges`); a long term's blocks are read by range and keep their CRCs,
+and so does every position block. Format 7 stays readable as written.
 Posting and position offsets advance by the corresponding frame sizes. A bundle CRC
 protects the complete range. Phrase positions remain independent. Each position
 block starts with a one-byte flag: zero omits array element ordinals, and one

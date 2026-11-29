@@ -4,6 +4,23 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.88] - 2026-11-28
+
+### Changed
+
+- **A server with a large unindexed WAL backlog indexes it in bounded prefixes instead of decoding all of it first:** The indexer's catch-up replayed every unindexed WAL entry into memory before it built the first segment, so a restart on 2.68 million NQ rows (1,024-dimensional) with the whole load unindexed peaked at 20.8 GB. It now replays whole entries up to `max_unindexed_bytes` (the writers' own backpressure limit), builds and publishes that prefix through the ordinary fenced publication, releases it, and repeats, so a kill between prefixes leaves the earlier ones installed and the rest in the WAL. The same restart peaks at 4.3 GB on a 32 GB machine and 2.2 GB under an 8 GB limit, and is ready to recluster in 156 s instead of 196 s. Every row was present after a `kill -9` between prefixes. A strong read that arrives while the backlog drains still decodes what is left. No setting and no format change. See Round RM1 in `docs/benchmarks.md`.
+
+## [0.1.87] - 2026-11-28
+
+### Changed
+
+- **Attribute-boosted BM25 stays fast when some rows have no value for the attribute:** `Sum(BM25, weight * attribute)` used to fall back to the ordinal scorer for a whole segment if one row lacked the attribute (130 to 330 ms on 1M rows). A missing value reads as 0, as it always did, so the segment now keeps the numbers with a presence bitmap and counts 0 in the maximum of every window that holds a missing row. One missing value per segment, half missing, and nine in ten missing run at 18 to 32 ms warm p50 (5.7 to 10.9 times faster), with identical answers and scores on 5,400 measured queries. A sparse column costs 1.02 MB per million rows at 10 percent coverage (8.06 at 100 percent). No setting and no format change.
+- **Segments of an attribute-boosted BM25 query share the `k`th best total:** each segment's window walk now stops at the larger of its own `k`th total and the `k`th among every segment's scored rows, so 39.5 percent of the candidate windows are opened instead of 59.2, server CPU per query falls 12 to 44 percent, and 16-client throughput rises 1.2 to 1.6 times. Answers and scores are identical on 6,400 measured queries.
+
+- **Text segments are 20 percent smaller, and a cold BM25 query reads 24 percent fewer dictionary bytes (text segment format 8):** New text segments drop the checksums the dictionary bundle's CRC already covers (a size word and CRC per term record, a CRC per short-term posting block), the FST padding, and the fields a reader can derive (each short term's posting offset, a position offset as a varint from the bundle's base). Every byte a query reads is still checksummed: short-term postings are served only from a bundle that passed its CRC, and long-term and position blocks keep their own. On the same 1M MS MARCO passages the text segments are 20.3 to 20.5 percent smaller, with identical ordered IDs and score bits on 400 queries (phrase filters included), and warm and cold times within 2 percent of v0.1.86. Format-7 segments stay readable. **Downgrade:** v0.1.86 and older refuse a format-8 segment with `unknown text segment format` (they never misread it), and there is no path back: going to an older release means rebuilding the text indexes.
+
+- **A restarted server adopts a recluster build that finished but was not installed, instead of rebuilding it:** A server killed after the last slab upload and before the install used to rebuild the tier from scratch and leave the uploaded slabs for GC. The job now writes a record of the finished tier (`ns/<ns>/indexer/built-<id>.json`) with a fingerprint of its source and a checksum of each object's edges. On restart, before the first index pass, the server adopts the tier if no row was written or deleted, no branch was taken, and every object is intact, and installs it through the ordinary fenced publication; otherwise it rebuilds as before. On 600,000 NQ rows an unchanged restart installs in 2.4 s instead of 38.7 s with no slab uploaded. A tier waiting to install stays safe from GC until its install is decided, and a manual `recluster` with explicit settings adopts only a build made with exactly those. No setting and no format change to the manifest. See Round RA1 in `docs/benchmarks.md`.
+
 ## [0.1.86] - 2026-11-28
 
 ### Changed
@@ -625,7 +642,9 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.86...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.88...HEAD
+[0.1.88]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.88
+[0.1.87]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.87
 [0.1.86]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.86
 [0.1.85]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.85
 [0.1.84]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.84
