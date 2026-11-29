@@ -164,11 +164,15 @@ pub struct BoostOutcomes {
     pub opened: u64,
     /// Windows a subquery took from another subquery's scoring (a sweep of weights).
     pub reused: u64,
+    /// Windows with no possible text match skipped because they can only tie the `k`th total
+    /// with IDs above the `k`th row's.
+    pub tied: u64,
 }
 static SEGMENTS: AtomicU64 = AtomicU64::new(0);
 static CANDIDATES: AtomicU64 = AtomicU64::new(0);
 static OPENED: AtomicU64 = AtomicU64::new(0);
 static REUSED: AtomicU64 = AtomicU64::new(0);
+static TIED: AtomicU64 = AtomicU64::new(0);
 /// How many windows the boosted path considered and opened, for tests and benchmarks.
 pub fn boost_outcomes() -> BoostOutcomes {
     BoostOutcomes {
@@ -176,6 +180,7 @@ pub fn boost_outcomes() -> BoostOutcomes {
         candidates: CANDIDATES.load(Ordering::Relaxed),
         opened: OPENED.load(Ordering::Relaxed),
         reused: REUSED.load(Ordering::Relaxed),
+        tied: TIED.load(Ordering::Relaxed),
     }
 }
 
@@ -439,7 +444,7 @@ pub(crate) async fn select(
     let mut best: BinaryHeap<Contender> = BinaryHeap::new();
     let mut all_hits: Vec<bf_text::SearchHit> = Vec::new();
     let mut shared_scores: Option<&[AtomicU32]> = None;
-    let (mut next, mut batch, mut opened) = (0, FIRST_BATCH, 0);
+    let (mut next, mut batch, mut opened, mut tied) = (0, FIRST_BATCH, 0, 0u64);
     let mut global: Option<f64> = None;
     while next < order.len() && k > 0 {
         // The segment's own `k`th total, or the `k`th among every segment's scored rows if higher.
@@ -461,6 +466,24 @@ pub(crate) async fn select(
                 break;
             }
             next += 1;
+            // A window no query term occurs in totals exactly `boost(maximum)` at best, so when
+            // that is below the segment's `k`th total, or ties it and every ID in the window is
+            // above the `k`th row's, no row of it can place (a tie goes to the lower ID).
+            if best.len() == k
+                && text.get(w).copied().unwrap_or(0.0) == 0.0
+                && let Some(worst) = best.peek()
+            {
+                let best_total = term_at(boost.term, column.maxima[w]);
+                if best_total < worst.score
+                    || (best_total == worst.score
+                        && allowed
+                            .range(window_rows(w, rows))
+                            .all(|row| ids[row as usize] >= *worst.id))
+                {
+                    tied += 1;
+                    continue;
+                }
+            }
             taken += 1;
             opening.push(w);
             mask.extend(allowed.range(window_rows(w, rows)));
@@ -517,6 +540,7 @@ pub(crate) async fn select(
     SEGMENTS.fetch_add(1, Ordering::Relaxed);
     CANDIDATES.fetch_add(order.len() as u64, Ordering::Relaxed);
     OPENED.fetch_add(opened as u64, Ordering::Relaxed);
+    TIED.fetch_add(tied, Ordering::Relaxed);
     if crate::ann::trace_stages() {
         let ideal = best.peek().map_or(0, |worst| {
             order
