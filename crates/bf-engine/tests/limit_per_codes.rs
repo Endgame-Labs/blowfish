@@ -140,3 +140,74 @@ async fn bounded_group_search_widens_until_every_group_is_full() {
         e.index_namespace("t", true).await.unwrap();
     }
 }
+
+/// A page that only a few groups of one segment can fill ends that segment's search early, while
+/// other segments hold better rows of the same groups (displacing its winners) and a group's next
+/// row sits far below its cut. Four segments with different score profiles per group, many ties,
+/// skewed groups (group 0 holds half the rows), and every page shape against the full scorer.
+#[tokio::test]
+async fn grouped_search_stops_early_across_segments_with_displacement() {
+    let rows = |ids: std::ops::Range<u64>| -> Vec<Value> {
+        ids.map(|id| {
+            // Skewed: half the rows are in group 0, the rest spread over 1 to 19.
+            let h = (id * 2654435761) % 1000;
+            let g = if h % 2 == 0 { 0 } else { 1 + (h / 2) % 19 };
+            // The segment (by id range) and the group decide how often the query word repeats, so
+            // a group's best rows are in different segments and scores tie in bunches. Groups 1 to
+            // 8 are the high scorers: a first search sees eight groups, short of a page of ten.
+            let seg = id / 700;
+            let reps = match g {
+                1..=8 => 5 + ((h / 7 + seg) % 2) as usize,
+                0 => 1 + ((h / 7 + seg) % 6) as usize,
+                _ => 1 + ((h / 7 + g) % 3) as usize,
+            };
+            let text = format!(
+                "{} {}",
+                "needle ".repeat(reps),
+                "filler ".repeat((h % 9) as usize)
+            );
+            json!({"id": id, "text": text, "g": g, "h": id % 3})
+        })
+        .collect()
+    };
+    let e = node().await;
+    let schema = json!({"text": {"type": "string", "full_text_search": true},
+        "g": {"type": "uint", "filterable": true}, "h": {"type": "uint", "filterable": true}});
+    write(&e, json!({"schema": schema, "upsert_rows": rows(0..700)})).await;
+    e.index_namespace("t", true).await.unwrap();
+    for start in [700, 1400, 2100] {
+        write(&e, json!({"upsert_rows": rows(start..start + 700)})).await;
+        e.index_namespace("t", true).await.unwrap();
+    }
+    write(
+        &e,
+        json!({"deletes": [3, 4, 700, 1405, 2102], "upsert_rows": rows(2800..2900),
+            "patch_rows": [{"id": 5, "g": 3}, {"id": 710, "g": 0}]}),
+    )
+    .await;
+    for phase in ["segments and tail", "reindexed"] {
+        for query in ["needle", "needle filler", "filler"] {
+            for attributes in [vec!["g"], vec!["h"], vec!["g", "h"]] {
+                for (total, per, offset) in [
+                    (1, 1, 0),
+                    (10, 1, 0),
+                    (10, 2, 3),
+                    (25, 3, 0),
+                    (5, 1, 14),
+                    (60, 2, 0),
+                ] {
+                    let q = json!({"rank_by": clause(query), "limit": {"total": total,
+                        "per": {"attributes": attributes, "limit": per}}, "offset": offset,
+                        "include_attributes": ["g"]});
+                    identical(
+                        &e,
+                        q,
+                        &format!("{phase} {query} per {attributes:?} {total}/{per}+{offset}"),
+                    )
+                    .await;
+                }
+            }
+        }
+        e.index_namespace("t", true).await.unwrap();
+    }
+}

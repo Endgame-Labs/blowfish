@@ -28,7 +28,10 @@ mod statistics;
 mod stop;
 mod streaming;
 mod sum_text;
-pub use boosted::{BoostOutcomes, boost_outcomes};
+pub use boosted::{
+    BoostOutcomes, boost_outcomes, reset_shared_score_peak, shared_score_bytes,
+    shared_score_peak_bytes,
+};
 pub use sum_text::{SumOutcomes, sum_outcomes};
 mod tail;
 #[cfg(test)]

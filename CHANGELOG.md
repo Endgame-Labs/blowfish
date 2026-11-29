@@ -4,6 +4,14 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.89] - 2026-11-28
+
+### Changed
+
+- **Grouped BM25 (`limit.per`) stops once the page is full:** a segment stops when it holds `limit.total + offset` capped winners above every score it has not seen yet, and its first shortlist is sized by the page. On 1M MS MARCO, a two-column grouped query falls from 15.3 to 8.4 ms p50 at 1 client, a three-column one from 26.3 to 10.7 ms, and 16-client throughput rises 1.6 to 2.8 times. Answers are identical.
+- **A `multi_query` that sweeps boost weights over one text clause scores each text window once:** subqueries that differ only in the weight on the same attribute share window bounds and text scores, held as small per-window blocks that are released when every subquery has finished a segment (memory grows with the windows opened, not with the namespace). Two weights run 1.05 to 1.16 times and four weights 1.31 to 1.46 times the bundles per second at 16 clients. Answers are identical.
+- **Attribute-boosted BM25 skips windows with no text match that could only tie the `k`th total with higher IDs:** 2.3 to 2.8 times faster p50 on tie-heavy queries with no text match. Answers are identical.
+
 ## [0.1.88] - 2026-11-28
 
 ### Changed
@@ -642,7 +650,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.88...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.89...HEAD
+[0.1.89]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.89
 [0.1.88]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.88
 [0.1.87]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.87
 [0.1.86]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.86

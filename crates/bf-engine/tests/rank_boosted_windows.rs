@@ -33,9 +33,17 @@ async fn windows_are_skipped_and_the_answer_is_exact() {
             )
             .await;
         }
-        // A weak boost over a rare word leaves most windows unable to reach the kth total (the
-        // other cases hold ties among high boosts, which every such window must open for).
+        // A weak boost over a rare word leaves most windows unable to reach the kth total. The
+        // rare word `w600` also holds ties among high boosts: windows with no match that can only
+        // tie the kth total with IDs above the kth row's are skipped.
         let after = bf_engine::boost_outcomes();
+        if a == "w600" {
+            assert!(after.tied > before.tied, "{before:?} {after:?}");
+            assert!(
+                (after.opened - before.opened) * 2 < after.candidates - before.candidates,
+                "opened too many windows for a tie-heavy rare word: {before:?} {after:?}"
+            );
+        }
         assert!(after.segments > before.segments, "{after:?}");
         skipped.get_or_insert((
             after.opened - before.opened,
