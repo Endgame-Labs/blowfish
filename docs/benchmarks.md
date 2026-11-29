@@ -21754,7 +21754,48 @@ Recall stays 0.05 to 0.16 below base at `ef` 125 (0.9732) and below 0.93 even th
 
 **Stopped at step 1 (killed): no mask learned without the held-out queries reaches the bar.** The trained masks lose recall at every `ef` (0.008 to 0.018 at `ef` 64 to 80) and win only 6 to 8 percent q/s at the same `ef`, so at equal recall they are 0.83 to 0.93 times base. The oracle shows the headroom is real (1.5 to 1.9 times or more) if the useful edges of a *new* question could be known, but the 25.5 percent coverage and the 3.5 percent overlap say that a question's useful edges are close to unique to it, and a larger sample of a different distribution (the namespace's own vectors) does not stand in for it. A mask from real past queries of the same namespace would be the only evidence source left, and a server has none at build time (SPEC 25 asks for one way, no setting, and the ordinary promotion path has no query log). Steps 2 and 3 were not run. This agrees with G33: a graph with mean degree 17.8 served the same q/s as one with 31.0.
 
-**Shipped:** no behavior change. The hidden hooks (`warm_graph/experiment.rs`, `Scratch::beam_ids`) and `the round's mask example (on the round's branch, not merged)` stay for a later round. Runtime for the whole round on the M4: about 20 minutes of builds and traces, 25 minutes of sweeps.
+**Shipped:** no behavior change. The round's measurement hooks and mask example stayed on its branch and were not merged. Runtime for the whole round on the M4: about 20 minutes of builds and traces, 25 minutes of sweeps.
+
+## Round G35: a shallow graph walk finished from its best exact hits (M4): stopped at the kill test, an extra hop seeded from exact winners finds nothing the walk missed
+
+**Question (Sol, `briefs/ideas/2025-sol.md` #2):** the warm walk spends about 111 expansions per query, 15.7 of them on a path to a winner (G34). Walk shallow (small `ef`), exactly rerank the shortlist as today, then score the not-yet-visited neighbors of the best 2 to 4 *exact* hits with SQ8, exactly rerank the best of those, and optionally repeat. Model: 1.37 times q/s at equal recall. Pass: 1.25 times q/s at equal held-out recall@10 (0.9638 to 0.965). The risk named in the brief: a shallow walk misses a whole neighborhood, which no local hop recovers.
+
+**Setup:** the Apple M4 (shared Mac mini), the frozen v0.1.19 NQ fixture's `data/` (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries, `truth.npy`'s exact top 10), release build, the production graph built in process (about 100 s on 10 threads, 3.50 GB), and the **odd-indexed (held-out) queries**. `the round's hop example (on the round's branch, not merged)` with the hidden hook `HotGraph::exp_shallow` (`warm_graph/experiment.rs`; no behavior change) runs the production walk (one-bit screen, SQ8 beam) at `ef`, exactly reranks the best 30 by SQ8, then for each hop takes the best `seeds` exact hits, scores their unvisited neighbors with SQ8 (neighbors already exactly scored or in the beam are skipped; a variant also skips every node the walk visited), and exactly reranks the SQ8-best `extra` of them. q/s is 16 threads in process, 6 to 8 seconds per point.
+
+### Recall: the hop adds nothing
+
+Recall@10, same build within a table (the graph build is not deterministic: base at `ef` 48 measured 0.9399, 0.9426, and 0.9460 on three builds, so only compare arms of one run):
+
+| Arm | Recall@10 | SQ8 scores per query | Exact scores per query |
+|---|---:|---:|---:|
+| `ef` 32, no hop | 0.9143 | 400 | 30 |
+| `ef` 32, 4 seeds, 1 hop, 10 extra | 0.9145 | 490 | 40 |
+| `ef` 32, 10 seeds, 2 hops, 100 extra | 0.9177 (another build; its no-hop base 0.9171) | 822 | 230 |
+| `ef` 48, no hop | 0.9426 | 502 | 30 |
+| `ef` 48, 4 seeds, 1 hop, 10 or 30 extra | 0.9426 | 586 | 40 or 60 |
+| `ef` 48, 10 seeds, 2 hops, 100 extra | 0.9461 (base 0.9460) | 911 | 230 |
+| `ef` 48, shortlist 48, no hop | 0.9426 | 502 | 48 |
+| `ef` 64, 4 seeds, 1 hop, 10 extra | 0.9600 (base 0.9600) | 673 | 40 |
+| `ef` 80, 4 seeds, 1 hop, 10 extra | 0.9646 (base 0.9646) | 755 | 40 |
+
+Across 2 to 4 seeds, 1 or 2 hops, and `ef` 16 to 80, the hop gains 0.0000 to 0.0002 recall, even when it exactly scores 130 to 230 extra neighbors, and a wider exact shortlist gains nothing either. The unvisited-only variant is identical to no hop. So the misses of a shallow walk are whole neighborhoods, exactly the risk the brief named: no neighbor of a rank-1 to 4 exact hit is a winner the walk did not already hold. The walk's recall is set by `ef` alone, and the hop only adds work.
+
+### q/s at equal recall (round 0 of a clean pair; the Mac's load average ran 13 to 33 from other agents, so only same-run ratios count)
+
+| Arm | Recall@10 | q/s (two rounds, reversed) | Against base at the same recall |
+|---|---:|---|---:|
+| base `ef` 80 | 0.9646 | 40,652 (27,525 to 40,652) | 1.00 |
+| `ef` 80 plus 1 hop (4 seeds, 10 extra) | 0.9646 | 36,960 (35,627 to 36,960) | **0.91** |
+| base `ef` 64 | 0.9600 | 40,552 | |
+| `ef` 64 plus 1 hop | 0.9600 | 40,166 | 0.99 |
+
+The first sweep (before the pair) had the same shape: shallow arms ran faster at the same `ef` (`ef` 16: 81,000 q/s, `ef` 32: 57,000, `ef` 48: 47,000, against 39,400 for `ef` 80), but none reached 0.9648 (their recall was 0.84, 0.91, and 0.94), and no hop moved it. At 0.9638 to 0.965 the only arms that qualify run at `ef` 80, where the hop costs 9 percent.
+
+### Decision
+
+**Stopped at step 1 (killed): 0.91 to 0.99 times base q/s at equal recall, against a bar of 1.25.** Step 2 (implementation and the HTTP measurement against Qdrant) was not run. The hop cannot help because its recall gain is nil; trading `ef` for hops fails at every `ef`. Together with G33 and G34, walk recall comes from the beam width, and neither a smaller beam finished locally nor fewer edges per expansion beats a plain `ef` choice.
+
+**Shipped:** no behavior change. The round's measurement hook and hop example stayed on its branch and were not merged.
 
 ## Round W12c: pacing that only waits when the indexer is draining: killed (16 clients write p90 3.2 s against 4.2 s, but rows per second 8 percent lower)
 
