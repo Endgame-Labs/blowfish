@@ -549,21 +549,23 @@ impl Fragment {
         Ok((out, resident_len as u64))
     }
 
-    /// Rewrite one version-2 ANN object (a slab) so it keeps only the rows in `live`, with every
-    /// leaf center, one-bit code, and exact vector of those rows copied unchanged. Each leaf's
-    /// rows stay in ascending order, so a scan sees the live rows in the same relative order
-    /// and scores them from the same codes: a query with `live` as its filter gets the same
-    /// ordered rows and distances from the old object and from the new one. A leaf left with no
-    /// rows is dropped. The section's centroid, which every code's `<b, c - g>` factor is
-    /// relative to, is carried over as it was.
+    /// Rewrite one version-2 ANN object (a slab) so it keeps only the rows `map` renames, with
+    /// every leaf center, one-bit code, and exact vector of those rows copied unchanged.
+    /// `map(row)` is the row's new number, or `None` when the row is dropped (dead). A leaf keeps
+    /// its rows in ascending order of their new numbers, so with an order-preserving `map` (the
+    /// identity, for one) a scan sees the live rows in the same relative order and scores them
+    /// from the same codes: a query with the live rows as its filter gets the same ordered rows
+    /// and distances from the old object and from the new one. A leaf left with no rows is
+    /// dropped. The section's centroid, which every code's `<b, c - g>` factor is relative to,
+    /// is carried over as it was.
     ///
     /// `object` is the whole old object and `metadata_len` its resident length. Returns the new
     /// object and its resident length, or `None` when the layout is not the blocked fast-scan
-    /// one (nothing is rewritten) or `live` holds none of the object's rows.
+    /// one (nothing is rewritten) or `map` keeps none of the object's rows.
     pub fn repack_ann(
         object: &[u8],
         metadata_len: u64,
-        live: &RoaringBitmap,
+        map: &(dyn Fn(u32) -> Option<u32> + Sync),
     ) -> Result<Option<Repacked>> {
         let resident = usize::try_from(metadata_len).map_err(|_| bad("invalid metadata range"))?;
         let payload_end = object
@@ -636,18 +638,22 @@ impl Fragment {
                 check_crc(codes, e.codes_crc)?;
                 let vectors = slice(&e.vectors)?;
                 check_crc(vectors, e.vectors_crc)?;
-                // Ordinals of the rows that stay, in ascending row order.
-                let keep: Vec<usize> = rows
+                // The rows that stay: `(new number, old ordinal)`, in ascending new number.
+                let mut stay: Vec<(u32, usize)> = rows
                     .iter()
                     .enumerate()
-                    .filter(|(_, row)| live.contains(*row))
-                    .map(|(ordinal, _)| ordinal)
+                    .filter_map(|(ordinal, row)| map(row).map(|new| (new, ordinal)))
                     .collect();
-                if keep.is_empty() {
+                if stay.is_empty() {
                     return Ok(None);
                 }
+                stay.sort_unstable();
+                let keep: Vec<usize> = stay.iter().map(|(_, ordinal)| *ordinal).collect();
                 let m = keep.len();
-                let new_rows: RoaringBitmap = rows.iter().filter(|r| live.contains(*r)).collect();
+                let new_rows: RoaringBitmap = stay.iter().map(|(new, _)| *new).collect();
+                if new_rows.len() != m as u64 {
+                    return Err(bad("two rows renumbered to one"));
+                }
                 let mut new_blob =
                     Vec::with_capacity(center.len() + 8 + new_rows.serialized_size() + 4 * m + 4);
                 new_blob.extend_from_slice(center);

@@ -2,10 +2,11 @@
 //! `file://` store, then collect garbage, printing one JSON line per step with wall time, process
 //! I/O, and peak RSS. Indexing is off, so no automatic recluster or repack runs between steps.
 //!
-//! Usage: rv1_repack STORE_DIR NAMESPACE settle|delete|repack|recluster|gc [SCRATCH_DIR]
+//! Usage: rv1_repack STORE_DIR NAMESPACE settle|delete|repack|recluster|gc|describe [SCRATCH_DIR | MODULUS DEAD]
 //!
 //! * `settle` runs index passes until idle (upgrades, row-map backfill, retirement), then GC.
-//! * `delete` deletes the rows whose `id % 5` is 0 or 1 (40 percent of NQ's 2,681,468 rows).
+//! * `delete [MODULUS DEAD]` deletes the rows whose `id % MODULUS < DEAD` (default 5 and 2: 40 percent
+//!   of NQ's 2,681,468 rows).
 //! * `repack` runs the slab repack in the foreground; `recluster` a full rebuild of the base.
 //! * `gc` collects garbage with zero retention.
 //!
@@ -41,7 +42,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         return Err(
-            "expected STORE_DIR NAMESPACE settle|delete|repack|recluster|gc [SCRATCH]".into(),
+            "expected STORE_DIR NAMESPACE settle|delete|repack|recluster|gc|describe [SCRATCH]"
+                .into(),
         );
     }
     let (ns, step) = (args[1].as_str(), args[2].as_str());
@@ -70,7 +72,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             serde_json::json!({ "passes": passes })
         }
         "delete" => {
-            let ids: Vec<u32> = (0..2_681_468u32).filter(|i| i % 5 < 2).collect();
+            let modulus: u32 = args.get(3).map_or(Ok(5), |v| v.parse())?;
+            let dead: u32 = args.get(4).map_or(Ok(2), |v| v.parse())?;
+            let ids: Vec<u32> = (0..2_681_468u32).filter(|i| i % modulus < dead).collect();
             for chunk in ids.chunks(200_000) {
                 let body = serde_json::json!({ "deletes": chunk });
                 engine
@@ -107,6 +111,45 @@ async fn main() -> Result<(), Box<dyn Error>> {
             serde_json::json!({
                 "rows": report.rows, "slabs": report.slabs, "clusters": report.clusters,
                 "job_seconds": report.seconds,
+            })
+        }
+        "describe" => {
+            let wal = bf_wal::Wal::new(
+                Storage::open(&StorageConfig {
+                    url: format!("file://{}", args[0]),
+                    ..Default::default()
+                })
+                .await?,
+                ns,
+            )?;
+            let (_, m) = wal.latest_manifest().await?.ok_or("no manifest")?;
+            let tiers: Vec<_> = m.ann_tiers["vector"]
+                .iter()
+                .map(|t| {
+                    let present = t
+                        .covered
+                        .iter()
+                        .filter(|c| m.segments.iter().any(|s| s.id == c.segment))
+                        .count();
+                    let current = t
+                        .covered
+                        .iter()
+                        .filter(|c| {
+                            m.segments.iter().any(|s| {
+                                s.id == c.segment && s.live_generation == c.live_generation
+                            })
+                        })
+                        .count();
+                    serde_json::json!({
+                        "slabs": t.slabs.len(), "rows": t.rows(), "covers": t.covered.len(),
+                        "covers_present": present, "covers_at_live_generation": current,
+                        "masked": current != t.covered.len(),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "segments": m.segments.len(), "lineage": m.lineage.len(), "tiers": tiers,
+                "retired_objects": m.retired.len(),
             })
         }
         "gc" => {

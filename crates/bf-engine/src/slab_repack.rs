@@ -20,9 +20,13 @@
 //!   branch) keeps reading them until garbage collection, after the usual retention.
 //! * **Crash safety.** The job's build record protects its uploads from GC while it runs. A
 //!   crash before the publication leaves only unreferenced objects for GC.
-//! * **Cover generations.** The new tier records each still-present covered segment's live
-//!   generation as of its snapshot, so (with no later deletes) the tier needs no mask at all.
-//!   That is why every slab with a dead row is rewritten, never a subset.
+//! * **Rebased onto the current segments.** A tier whose covered segments were merged by
+//!   compaction reaches its rows through lineage maps, and (since the rows deleted before the
+//!   build are in no map) can never be mask-free again. The repack renumbers every live row to
+//!   its place in the current segments (the same remap lineage gives, applied once), so the new
+//!   tier covers those segments directly, records their live generations as of the snapshot,
+//!   and needs no mask until another row is deleted. Every slab with a dead row, or a row
+//!   whose number changes, is rewritten; the rest are carried over.
 use crate::{
     Engine,
     auto_recluster::{self, INSTALL_TIMEOUT, Kind, REPACK_SHARE},
@@ -30,7 +34,6 @@ use crate::{
     recluster, segment, slab_rows,
 };
 use bf_types::ApiError;
-use bf_vector::RoaringBitmap;
 use bf_wal::{Manifest, Segment, SlabSet};
 use futures::{StreamExt, TryStreamExt};
 use std::sync::Arc;
@@ -56,12 +59,16 @@ pub struct RepackReport {
     pub seconds: f64,
 }
 
-/// What a tier holds, against its live mask.
+/// What a tier holds, against its live mask, and where its live rows go.
 struct Plan {
-    at: lineage::Placement,
-    mask: Arc<RoaringBitmap>,
-    /// `(rows, live rows)` of each slab.
-    slabs: Vec<(u64, u64)>,
+    /// Each old global row's new number, or `u32::MAX` for a dead row.
+    renumber: Arc<Vec<u32>>,
+    /// The segments the new tier covers, in manifest order, with their new bases.
+    covered: Vec<bf_wal::SlabCover>,
+    /// The manifest positions of those segments.
+    targets: Vec<usize>,
+    /// Per slab: `(rows, live rows, whether it must be rewritten)`.
+    slabs: Vec<(u64, u64, bool)>,
 }
 impl Plan {
     fn rows(&self) -> u64 {
@@ -72,7 +79,7 @@ impl Plan {
     }
 }
 
-/// The tier's dead rows, or `None` when it can't be repacked or has none.
+/// The tier's dead rows and renumbering, or `None` when it can't be repacked or has none.
 async fn plan(
     store: &bf_storage::Storage,
     manifest: &Manifest,
@@ -94,6 +101,59 @@ async fn plan(
     let Some(mask) = crate::ann::tier_mask_over(store, &manifest.segments, set, &at).await? else {
         return Ok(None);
     };
+    // The segments now holding the tier's rows, in manifest order, with their new bases.
+    let mut targets = std::collections::BTreeSet::new();
+    for place in &at.places {
+        match place {
+            Place::Here(i) => {
+                targets.insert(*i);
+            }
+            Place::Moved(parts) => targets.extend(parts.iter().map(|(i, _)| *i)),
+        }
+    }
+    let targets: Vec<usize> = targets.into_iter().collect();
+    let mut base = 0u64;
+    let mut covered = Vec::with_capacity(targets.len());
+    let mut bases = std::collections::HashMap::new();
+    for &i in &targets {
+        let seg = &manifest.segments[i];
+        bases.insert(i, base as u32);
+        covered.push(bf_wal::SlabCover {
+            segment: seg.id.clone(),
+            base: base as u32,
+            rows: seg.row_count,
+            live_generation: seg.live_generation,
+        });
+        base += u64::from(seg.row_count);
+        if base >= u64::from(u32::MAX) {
+            return Ok(None);
+        }
+    }
+    let old_total = set
+        .covered
+        .last()
+        .map_or(0, |c| c.base as usize + c.rows as usize);
+    let mut renumber = vec![u32::MAX; old_total];
+    for (p, c) in set.covered.iter().enumerate() {
+        match &at.places[p] {
+            Place::Here(i) => {
+                for local in 0..c.rows {
+                    if mask.contains(c.base + local) {
+                        renumber[(c.base + local) as usize] = bases[i] + local;
+                    }
+                }
+            }
+            Place::Moved(parts) => {
+                for (i, map) in parts {
+                    for (from, to) in map.pairs() {
+                        if mask.contains(c.base + from) {
+                            renumber[(c.base + from) as usize] = bases[i] + to;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let maps = futures::future::try_join_all(
         set.slabs
             .iter()
@@ -106,10 +166,17 @@ async fn plan(
             .as_ref()
             .and_then(|m| m.row_ids())
             .ok_or_else(segment::corrupt)?;
-        let live = ids.iter().filter(|r| mask.contains(**r)).count() as u64;
-        slabs.push((ids.len() as u64, live));
+        let get = |r: u32| renumber.get(r as usize).copied().unwrap_or(u32::MAX);
+        let live = ids.iter().filter(|r| get(**r) != u32::MAX).count() as u64;
+        let moved = ids.iter().any(|r| get(*r) != *r);
+        slabs.push((ids.len() as u64, live, live != ids.len() as u64 || moved));
     }
-    let plan = Plan { at, mask, slabs };
+    let plan = Plan {
+        renumber: Arc::new(renumber),
+        covered,
+        targets,
+        slabs,
+    };
     Ok((plan.dead() > 0).then_some(plan))
 }
 
@@ -121,7 +188,7 @@ async fn rewrite(
     attr: &str,
     id: String,
     slab: Segment,
-    mask: Arc<RoaringBitmap>,
+    renumber: Arc<Vec<u32>>,
 ) -> Result<(Option<Segment>, u64, u64), ApiError> {
     let ann = slab
         .files
@@ -130,8 +197,15 @@ async fn rewrite(
     let bytes = segment::read_whole_uncached(store, ann).await?;
     let read = bytes.len() as u64;
     let meta = ann.metadata_len;
-    let repacked =
-        recluster::on_pool(move || bf_vector::Fragment::repack_ann(&bytes, meta, &mask)).await?;
+    let repacked = recluster::on_pool(move || {
+        bf_vector::Fragment::repack_ann(&bytes, meta, &|row| {
+            renumber
+                .get(row as usize)
+                .copied()
+                .filter(|n| *n != u32::MAX)
+        })
+    })
+    .await?;
     let Some(repacked) = repacked.map_err(segment::index_error)? else {
         // `plan` counted live rows in this slab, so `None` means its layout is not one this
         // job rewrites (or nothing is live, which `plan` rules out for a slab it rewrites).
@@ -241,7 +315,30 @@ impl Engine {
             // Nothing live: a rebuild (or the tier's retirement) handles it, not this job.
             return Ok(None);
         }
-        let job = self.start_job(ns, Kind::Base, &[], manifest).await?;
+        // A background job stays inside the memory a slab build may use: each slab in flight
+        // holds its old object and its replacement (about 12 KB a row in the builder's budget).
+        let largest = plan.slabs.iter().map(|s| s.0).max().unwrap_or(0);
+        let in_flight = if force {
+            2
+        } else {
+            match auto_recluster::slab_rows(self, false) {
+                Some(rows) if rows as u64 >= 2 * largest => 2,
+                Some(rows) if rows as u64 >= largest => 1,
+                _ => {
+                    auto_recluster::defer(ns, "memory", None);
+                    return Ok(None);
+                }
+            }
+        };
+        // The segments the new tier covers are protected from compaction until it installs.
+        let covered_segments: Vec<Segment> = plan
+            .targets
+            .iter()
+            .map(|i| manifest.segments[*i].clone())
+            .collect();
+        let job = self
+            .start_job(ns, Kind::Base, &covered_segments, manifest)
+            .await?;
         let mut report = RepackReport {
             slabs: set.slabs.len(),
             rows_before: plan.rows(),
@@ -254,54 +351,49 @@ impl Engine {
             slabs = set.slabs.len(),
             "repack: rewriting slabs without their dead rows"
         );
-        // Two slabs at a time: each is read whole and its replacement built in memory.
+        // Each slab is read whole and its replacement built in memory.
         let work: Vec<_> = set
             .slabs
             .iter()
             .enumerate()
             .map(|(n, slab)| {
                 let id = format!("{}{n:05}", job.slab_prefix());
-                let dead = plan.slabs[n].0 != plan.slabs[n].1;
-                (id, slab.clone(), dead, plan.slabs[n].1)
+                let (_, live, rewrite) = plan.slabs[n];
+                (id, slab.clone(), rewrite, live)
             })
             .collect();
         let rewritten: Vec<(Option<Segment>, u64, u64)> = futures::stream::iter(work.clone())
-            .map(|(id, slab, dead, live)| {
-                let (mask, store) = (plan.mask.clone(), store.clone());
+            .map(|(id, slab, changed, live)| {
+                let (renumber, store, job) = (plan.renumber.clone(), store.clone(), &job);
                 async move {
-                    if !dead {
-                        return Ok::<_, ApiError>((Some(slab), 0, 0));
-                    }
                     if live == 0 {
-                        return Ok((None, 0, 0));
+                        return Ok::<_, ApiError>((None, 0, 0));
                     }
-                    rewrite(&store, ns, attr, id, slab, mask).await
+                    if !changed {
+                        return Ok((Some(slab), 0, 0));
+                    }
+                    // Between slabs, let a queued flush or compaction run first.
+                    job.pause().await;
+                    rewrite(&store, ns, attr, id, slab, renumber).await
                 }
             })
-            .buffered(2)
+            .buffered(in_flight)
             .try_collect()
             .await?;
         let mut slabs = Vec::with_capacity(rewritten.len());
-        for ((_, _, dead, _), (slab, read, written)) in work.iter().zip(rewritten) {
+        for ((_, _, changed, _), (slab, read, written)) in work.iter().zip(rewritten) {
             report.bytes_read += read;
             report.bytes_written += written;
             match slab {
                 Some(s) => {
-                    report.rewritten += usize::from(*dead);
+                    report.rewritten += usize::from(*changed);
                     slabs.push(s);
                 }
                 None => report.emptied += 1,
             }
         }
         report.rows_after = slabs.iter().map(|s| u64::from(s.row_count)).sum();
-        // Each present covered segment's rows are all live as of this snapshot: record its
-        // generation, so the tier needs no mask until another row is deleted.
-        let mut covered = set.covered.clone();
-        for (c, place) in covered.iter_mut().zip(&plan.at.places) {
-            if let Place::Here(at) = place {
-                c.live_generation = manifest.segments[*at].live_generation;
-            }
-        }
+        let covered = plan.covered.clone();
         let (dir, pages) = recluster::slab_directories(store, ns, attr, &slabs, index == 0).await?;
         report.seconds = started.elapsed().as_secs_f64();
         Ok(Some(Built {
@@ -575,6 +667,73 @@ mod tests {
         assert_ne!(later, masked);
     }
 
+    /// A tier whose covered segments were merged is reached through lineage maps, and stays masked
+    /// for good (rows deleted before the merge are in no map). The repack rebases it onto the
+    /// merged segment: the new tier covers it directly, the lineage goes, and the answers stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tier_reached_through_lineage_is_rebased_onto_the_current_segments() {
+        let store = Storage::open(&StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let e = tiered(&store).await;
+        write(&e, "t", deleted(10, 3)).await;
+        let merger = Engine::with_config(
+            store.clone(),
+            EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                retention: Duration::ZERO,
+                compaction_segments: 2,
+                max_segment_rows: 8192,
+                ..Default::default()
+            },
+        );
+        while merger.index_namespace("t", true).await.unwrap() {}
+        let m = manifest(&store, "t").await;
+        assert_eq!(m.segments.len(), 1, "the covered segments were merged");
+        assert_eq!(m.lineage.len(), 2);
+        assert!(
+            m.ann_tiers["vector"][0]
+                .covered
+                .iter()
+                .all(|c| c.segment != m.segments[0].id)
+        );
+        let masked = answers(&merger, "t").await;
+
+        let report = merger.repack("t", "vector").await.unwrap();
+        assert_eq!(report.rows_after, 4200);
+        let m = manifest(&store, "t").await;
+        let tier = &m.ann_tiers["vector"][0];
+        assert_eq!(tier.covered.len(), 1);
+        assert_eq!(tier.covered[0].segment, m.segments[0].id);
+        assert_eq!(
+            tier.covered[0].live_generation,
+            m.segments[0].live_generation
+        );
+        assert!(
+            m.lineage.is_empty(),
+            "no tier reaches a merged segment any more"
+        );
+        assert_eq!(answers(&merger, "t").await, masked);
+        // Deletes after the rebase mask the new numbering correctly.
+        write(&merger, "t", deleted(10, 5)).await;
+        let later = answers(&merger, "t").await;
+        assert_ne!(later, masked);
+        for rows in later.as_array().unwrap() {
+            for row in rows.as_array().unwrap() {
+                assert!(row["id"].as_u64().unwrap() % 10 >= 5, "{row}");
+            }
+        }
+        merger.collect_garbage("t").await.unwrap();
+        assert_eq!(answers(&merger, "t").await, later);
+        // A second repack (the later deletes) keeps the answers too.
+        merger.repack("t", "vector").await.unwrap();
+        assert_eq!(answers(&merger, "t").await, later);
+    }
+
     /// The trigger repacks a tier once a twentieth of its rows are masked (and below a fifth, where
     /// a rebuild would take over): the background job installs the same tier `repack` would.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -590,7 +749,7 @@ mod tests {
         let masked = answers(&e, "t").await;
         let _shared = crate::warm_graph::ADMISSION_GATE.read().await;
         let mut rows = 6000;
-        for _ in 0..400 {
+        for _ in 0..2400 {
             e.consider_recluster("t").await;
             e.index_namespace("t", true).await.unwrap();
             rows = manifest(&store, "t").await.ann_tiers["vector"][0].rows();

@@ -112,6 +112,15 @@ The indexer evaluates this after each publication, from manifest numbers only, s
 4. **Merge:** the delta reaches half the base, or masked rows reach 20% of a tier. (Round R3 estimates masked rows
    from manifest numbers: the tiers' rows minus the live rows outside the uncovered segments.) All rows are rebuilt into a new
    base, and the delta is dropped.
+   **Repack (round RV1):** from `REPACK_SHARE` (a twentieth) to `MASKED_SHARE` of a tier's rows masked, the tier's
+   slabs are rewritten without their dead rows instead (`slab_repack.rs`). A repack keeps every leaf center,
+   one-bit code, and live exact vector, so it needs no k-means, no spill, and no encoding: on NQ (2.68M rows, 40%
+   deleted, one m7i.2xlarge) it takes 7 s warm and 18 s cold where the rebuild takes 58 s and 118 s, and writes
+   3.6 GB where the rebuild writes 6.9 GB. The new slabs are ordinary current-format ANN objects (no format fence, and
+   an older binary reads them), renumbered onto the current segments, so a tier reached through lineage becomes
+   mask-free again. The job runs under the same build slot, build record, and fenced installation as a rebuild; the
+   old slabs, directories, and row maps are retired in the publication that swaps the tier in place, so readers pinned
+   to an older manifest and branches keep reading them until GC. See `docs/benchmarks.md`, "Round RV1".
 5. **Bulk-load guard:** a bulk-rate flush in the last 5 minutes classifies the namespace as recently loading.
    While it has an unindexed tail or its last write was less than 2 seconds ago, steps 2 to 4 wait,
    including a first base with no covered rows and a delta beside an existing base build. No doubling

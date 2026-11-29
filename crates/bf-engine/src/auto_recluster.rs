@@ -534,6 +534,22 @@ impl Jobs {
                 discard(ns, &pending, "superseded");
                 return None;
             };
+            // The tier covers segments as they were at its snapshot: a merge since then
+            // (compaction was protected only once its job registered) invalidates its rows.
+            let present: HashMap<&str, u32> = manifest
+                .segments
+                .iter()
+                .map(|s| (s.id.as_str(), s.row_count))
+                .collect();
+            if !pending
+                .set
+                .covered
+                .iter()
+                .all(|c| present.get(c.segment.as_str()) == Some(&c.rows))
+            {
+                discard(ns, &pending, "coverage");
+                return None;
+            }
             let old = std::mem::replace(&mut installed[at], pending.set.clone());
             // Slabs the repack left alone, and the cells, are in both tiers and stay.
             let kept: BTreeSet<String> = installed.iter().flat_map(tier_keys).collect();
@@ -822,7 +838,7 @@ pub(crate) fn building() -> bool {
 
 /// Memory a slab build may use: the budget after the block cache, the decoded cache, the
 /// unindexed limit, and a segment build if one is running, as rows of a slab; `None` below the floor.
-fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
+pub(crate) fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
     let config = &engine.0.config;
     let (cache, _) = engine.0.store.cache_limits();
     let in_flight = if INDEXING.load(Ordering::Acquire) > 0 {
@@ -1411,7 +1427,7 @@ impl Engine {
 }
 
 /// Count and log a deferred build.
-fn defer(ns: &str, reason: &'static str, numbers: Option<Layout>) {
+pub(crate) fn defer(ns: &str, reason: &'static str, numbers: Option<Layout>) {
     metrics::counter!("blowfish_recluster_deferred_total", "reason" => reason).increment(1);
     tracing::info!(namespace = ns, reason, numbers = ?numbers, "recluster: deferred");
 }
