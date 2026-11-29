@@ -129,6 +129,9 @@ pub(crate) struct WalProbe {
     slow: AtomicU32,
     /// Queries now waiting on a probe on a slow store.
     waiting: AtomicUsize,
+    /// Test hook run as a tick round's guard starts to drop, before it looks at the round.
+    #[cfg(test)]
+    before_abandon: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for WalProbe {
@@ -139,6 +142,8 @@ impl Default for WalProbe {
             cheap: AtomicBool::new(true),
             slow: AtomicU32::new(0),
             waiting: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_abandon: Mutex::new(None),
         }
     }
 }
@@ -165,11 +170,23 @@ struct TickLead<'a> {
 }
 impl Drop for TickLead<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        self.probe.hook_before_abandon();
+        // Look at `started` and mark the round under the state lock: a query that arrives in
+        // between starts the round under the same lock, so its probe's answer is never thrown away.
+        let mut state = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.timer && self.round.started.load(Ordering::Relaxed) {
             return;
         }
         let _ = self.round.outcome.set(Outcome::Abandoned);
-        self.probe.close(&self.round);
+        if state
+            .open
+            .as_ref()
+            .is_some_and(|open| Arc::ptr_eq(open, &self.round))
+        {
+            state.open = None;
+        }
+        drop(state);
         self.round.done.notify_waiters();
     }
 }
@@ -390,15 +407,10 @@ impl WalProbe {
         drop(guard);
     }
 
-    /// Stop `round` taking members.
-    fn close(&self, round: &Arc<TickRound>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state
-            .open
-            .as_ref()
-            .is_some_and(|open| Arc::ptr_eq(open, round))
-        {
-            state.open = None;
+    #[cfg(test)]
+    fn hook_before_abandon(&self) {
+        if let Some(hook) = self.before_abandon.lock().unwrap().as_ref() {
+            hook();
         }
     }
 
@@ -785,5 +797,198 @@ mod tests {
             .unwrap();
         assert!(new.is_some(), "the later key saw the object");
         old.await.unwrap().unwrap();
+    }
+
+    /// A probe that fails, after `latency`, with the time it was sent in the message.
+    fn failing_head(
+        base: Instant,
+        latency: Duration,
+    ) -> impl std::future::Future<Output = Result<Option<()>, Error>> {
+        let sent = base.elapsed().as_nanos();
+        async move {
+            tokio::time::sleep(latency).await;
+            Err(Error::Io(std::io::Error::other(sent.to_string())))
+        }
+    }
+
+    /// The send time (nanoseconds after the test's base) a failed probe carried.
+    fn sent_at(error: &Error) -> u128 {
+        match error {
+            Error::Shared(inner) => sent_at(inner),
+            Error::Io(io) => io.to_string().parse().unwrap(),
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_tick_probe_fails_every_member_and_never_says_missing() {
+        let probe = Arc::new(WalProbe::default());
+        let base = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..48 {
+            let probe = probe.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut results = Vec::new();
+                for _ in 0..10 {
+                    results.push(
+                        probe
+                            .exists_on_tick("wal/6", || {
+                                failing_head(base, Duration::from_millis(3))
+                            })
+                            .await,
+                    );
+                }
+                results
+            }));
+        }
+        for task in tasks {
+            for result in task.await.unwrap() {
+                assert!(
+                    matches!(result, Err(Error::Shared(_) | Error::Io(_))),
+                    "a failed probe must fail its members, got {result:?}"
+                );
+            }
+        }
+        let state = probe.state.lock().unwrap();
+        assert!(state.open.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_query_uses_a_probe_sent_after_it_arrived() {
+        let probe = Arc::new(WalProbe::default());
+        let base = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..64 {
+            let probe = probe.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut checked = 0;
+                for _ in 0..40 {
+                    let arrived = base.elapsed().as_nanos();
+                    let result = probe
+                        .exists_on_tick("wal/8", || failing_head(base, Duration::from_millis(2)))
+                        .await;
+                    let sent = sent_at(&result.expect_err("the probe carries its send time"));
+                    assert!(
+                        sent >= arrived,
+                        "a query that arrived at {arrived} used a probe sent at {sent}"
+                    );
+                    checked += 1;
+                }
+                checked
+            }));
+        }
+        let mut total = 0;
+        for task in tasks {
+            total += task.await.unwrap();
+        }
+        assert_eq!(total, 64 * 40);
+    }
+
+    type Later =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<()>, Error>> + Send>>;
+
+    #[tokio::test]
+    async fn a_timer_dropped_as_a_query_starts_its_round_wastes_no_probe() {
+        let remote = Remote::new(Duration::from_millis(1));
+        let probe = Arc::new(WalProbe::default());
+        // A recent start makes the next arrival wait for the tick.
+        probe
+            .exists_on_tick("wal/1", || remote.head())
+            .await
+            .unwrap();
+        let before = remote.starts.lock().unwrap().len();
+        // The next arrival is within a tick of the start just made.
+        probe.state.lock().unwrap().last_start = Some(tokio::time::Instant::now());
+        let timer = {
+            let (remote, probe) = (remote.clone(), probe.clone());
+            tokio::spawn(async move { probe.exists_on_tick("wal/1", || remote.head()).await })
+        };
+        // Let the timer register as the open round.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(probe.state.lock().unwrap().open.is_some());
+        // A second query arrives, once the tick has passed, exactly as the timer's guard starts to
+        // drop: it is polled once from the hook, which starts the open round and its probe.
+        let later: Arc<Mutex<Option<Later>>> = Arc::new(Mutex::new(Some(Box::pin({
+            let (remote, probe) = (remote.clone(), probe.clone());
+            async move { probe.exists_on_tick("wal/1", || remote.head()).await }
+        }))));
+        let started = later.clone();
+        *probe.before_abandon.lock().unwrap() = Some(Box::new(move || {
+            let mut slot = started.lock().unwrap();
+            if let Some(mut query) = slot.take() {
+                std::thread::sleep(TICK * 2);
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                assert!(query.as_mut().poll(&mut cx).is_pending());
+                *slot = Some(query);
+            }
+        }));
+        timer.abort();
+        assert!(timer.await.unwrap_err().is_cancelled());
+        let query = later.lock().unwrap().take().expect("the query ran");
+        assert!(query.await.unwrap().is_none());
+        assert_eq!(
+            remote.starts.lock().unwrap().len() - before,
+            1,
+            "the query's round was abandoned and its probe repeated"
+        );
+        assert!(probe.state.lock().unwrap().open.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exists_switching_between_cheap_and_tick_paths_never_misses_an_acknowledged_write() {
+        let store = store().await;
+        let probe = Arc::new(WalProbe::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let acked = Arc::new(AtomicBool::new(false));
+        let noise: Vec<_> = (0..64)
+            .map(|_| {
+                let (store, probe, stop, acked) =
+                    (store.clone(), probe.clone(), stop.clone(), acked.clone());
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let write_was_acked = acked.load(Ordering::SeqCst);
+                        let found = probe.exists(&store, "wal/7").await.unwrap();
+                        assert!(
+                            found || !write_was_acked,
+                            "a query that began after the acknowledgment missed the write"
+                        );
+                    }
+                })
+            })
+            .collect();
+        // A crowd of queries is always waiting, so the slow path takes the tick whenever it is on.
+        probe.waiting.store(SHARE_FROM, Ordering::Relaxed);
+        let toggler = {
+            let (probe, stop) = (probe.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut flips = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    probe
+                        .cheap
+                        .store(flips.is_multiple_of(2), Ordering::Relaxed);
+                    flips += 1;
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        store.put("wal/7", "x").await.unwrap();
+        acked.store(true, Ordering::SeqCst);
+        for _ in 0..300 {
+            assert!(probe.exists(&store, "wal/7").await.unwrap());
+        }
+        stop.store(true, Ordering::Relaxed);
+        toggler.await.unwrap();
+        for task in noise {
+            task.await.unwrap();
+        }
+        assert_eq!(probe.waiting.load(Ordering::Relaxed), SHARE_FROM);
+        assert!(
+            probe.state.lock().unwrap().last_start.is_some(),
+            "the tick path was never used"
+        );
     }
 }

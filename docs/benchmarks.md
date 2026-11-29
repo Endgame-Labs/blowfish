@@ -20972,6 +20972,8 @@ On a store whose probes are slow (an object store over a network, recognized as 
    probe starts, so every probe began after all of its members arrived: a write acknowledged before a query arrives is always seen, as in G17. A leader that is cancelled hands the round to its joiners
    (the drop guards from G17, one for the runner and one for the timer). Probes on a store that answers in under 2 ms (a local disk) take the same path as in v0.1.90, so local `file://` behavior is unchanged.
 
+Round WP1b pinned the rule down with direct tests (`wal_probe.rs`): a failed tick probe fails every member and never answers "does not exist"; every query's probe was sent after it arrived (64 queries by 40 rounds, send time carried in the probe's result); the full `exists()` path switching between the cheap and tick paths under load never misses an acknowledged write; and a timer's drop guard now checks `started` under the state lock, so a round another arrival has just started is never abandoned (no wasted probe).
+
 The first design had no gate (every slow-store query waited for the tick) and failed on latency, at every tick length: probes started by a timer added about 1.2 ms to p50 and 0.7 ms to p90 at 16 clients
 (1 ms tick), and 22 percent of q/s at 64 clients, because tokio timers have 1 ms granularity. Starting by arrival cut that, but a tick that gives 5 times fewer HEADs at 64 clients still added 1.1 ms to p50 and
 1.4 ms to p90 at 16 clients (500 us). HEAD reduction matters only when queries are many, so the gate leaves 16 clients exactly as they were.
