@@ -490,6 +490,23 @@ pub(crate) async fn catch_up(
 ) -> Result<(), ApiError> {
     catch_up_hinted(wal, state, cap, store, None).await
 }
+/// Catch up by a bounded prefix of the WAL: whole entries are replayed until the resident tail
+/// would exceed `cap` bytes, except that an empty tail always takes one entry, so a single entry
+/// larger than `cap` still makes progress. Returns whether entries remain beyond the prefix.
+/// Memory held by the replay is about `cap` however long the backlog is (a restart after a
+/// long outage, or a lagging indexer), where `catch_up` decodes all of it.
+pub(crate) async fn catch_up_prefix(
+    wal: &Wal,
+    state: &mut NamespaceState,
+    cap: u64,
+    store: &Storage,
+) -> Result<bool, ApiError> {
+    // Boxed like `catch_up_hinted`: the inner future is large, and held inline it would swell
+    // every caller's future (the indexer's) and overflow a worker's stack.
+    catch_up_hinted_inner(wal, state, Some(cap), store, None, true)
+        .boxed()
+        .await
+}
 /// A manifest that republishes the checkpoint this state already holds (garbage collection and
 /// epoch claims do) changes nothing the state depends on, so it must not discard the resident
 /// tail: rebuilding would download every unindexed WAL payload again.
@@ -567,7 +584,12 @@ pub(crate) fn catch_up_hinted<'a>(
     store: &'a Storage,
     hint: Option<&'a OpenHint>,
 ) -> futures::future::BoxFuture<'a, Result<(), ApiError>> {
-    catch_up_hinted_inner(wal, state, cap, store, hint).boxed()
+    async move {
+        catch_up_hinted_inner(wal, state, cap, store, hint, false)
+            .await
+            .map(|_| ())
+    }
+    .boxed()
 }
 
 async fn catch_up_hinted_inner(
@@ -576,7 +598,8 @@ async fn catch_up_hinted_inner(
     cap: Option<u64>,
     store: &Storage,
     hint: Option<&OpenHint>,
-) -> Result<(), ApiError> {
+    prefix: bool,
+) -> Result<bool, ApiError> {
     // Always refresh the manifest before reading a potentially reclaimed tail.
     // A concurrent GC can still race this read; one fresh checkpoint retry resolves it.
     for attempt in 0..3 {
@@ -880,6 +903,7 @@ async fn catch_up_hinted_inner(
                     }
                 };
                 if let Ok(entries) = result {
+                    let entries = (entries, false);
                     // The probe began after this query began. A slot committed after its
                     // first miss is a concurrent write, and can belong to the next snapshot.
                     // Writes acknowledged before the query are included by the normal WAL
@@ -895,11 +919,23 @@ async fn catch_up_hinted_inner(
                 metrics::counter!("blowfish_wal_speculation_total", "outcome" => "fallback")
                     .increment(1);
             }
-            wal.tail_bounded(
-                state.seq,
-                cap.unwrap_or(u64::MAX).saturating_sub(state.tail_bytes),
-            )
-            .await
+            let budget = cap.unwrap_or(u64::MAX).saturating_sub(state.tail_bytes);
+            if prefix {
+                // An empty tail takes its first entry whatever the budget.
+                wal.tail_prefix(
+                    state.seq,
+                    if state.tail_bytes == 0 {
+                        budget.max(1)
+                    } else {
+                        budget
+                    },
+                )
+                .await
+            } else {
+                wal.tail_bounded(state.seq, budget)
+                    .await
+                    .map(|e| (e, false))
+            }
         };
         let tail = if let Some(hint) = hint.filter(|h| !state.segments.is_empty() && !h.searching) {
             // The checkpoint's files do not depend on the tail: open them meanwhile.
@@ -960,17 +996,20 @@ async fn catch_up_hinted_inner(
             tail.await
         };
         match tail {
-            Ok(entries) => {
+            Ok((entries, mut truncated)) => {
                 crate::ann::stage(Instant::now(), "snapshot tail and warm done");
-                for (seq, entry) in entries {
+                for (taken, (seq, entry)) in entries.into_iter().enumerate() {
                     let size = serde_json::to_vec(&entry).expect("WAL serializes").len() as u64;
-                    if cap.is_some_and(|cap| state.tail_bytes.saturating_add(size) > cap) {
+                    let first = prefix && state.tail_bytes == 0 && taken == 0;
+                    if !first && cap.is_some_and(|cap| state.tail_bytes.saturating_add(size) > cap)
+                    {
+                        truncated = true;
                         break;
                     }
                     crate::branch::replay(store, wal, seq, &entry, state).await?;
                 }
                 state.refreshed = Instant::now();
-                return Ok(());
+                return Ok(truncated);
             }
             Err(bf_wal::Error::Pruned | bf_wal::Error::Format) if attempt < 2 => continue,
             Err(e) => return Err(log_error(e)),

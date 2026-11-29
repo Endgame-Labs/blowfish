@@ -20557,6 +20557,72 @@ Known limits: edge checksums do not see a byte changed in the middle of a slab o
 restart has no local prestage copy, so its first queries read slabs through the normal cache; and the restart
 memory peak on the full fixture (20.8 GB) is separate from this round and worth its own look.
 
+## Round RM1: a restart with a WAL backlog stays within the memory budget
+
+Round RA1 saw a restart on full NQ (2,681,468 rows, 1,024-d f16) peak at 20.8 GB, so it measured 600K rows instead.
+This round finds the phase that holds that peak and bounds it.
+
+### Where the memory was
+
+Measured on an r7g.xlarge (4 vCPU, 32 GB, us-west-2), a private copy of the NQ corpus (vectors only), release builds, no
+cgroup (so the default budgets of a 32 GB machine: `max_unindexed_bytes` 2 GB, `max_segment_rows` 200K). RSS was sampled
+every second (`bench/nq/restart_mem.sh`), with jemalloc's allocator counters and a heap profile at the peak.
+
+| Restart state | Peak RSS |
+|---|---:|
+| All rows indexed, recluster pending, no adoption record | 1.25 GB (the first 7 s; the recluster stays under 0.5 GB) |
+| The same with RA1's adoption record | 0.04 GB |
+| The same with one row written before the restart (rebuild) | about 1 GB |
+| **All 2.68M rows unindexed in the WAL (537 entries, 5 GB on disk)** | **20.8 GB** |
+
+The first three states, which RA1 used, do not hold memory: everything is already in segments, and the recluster streams.
+The 20.8 GB is a restart with an unindexed backlog. The timeline of that restart: replay runs from 0 to 58 s and RSS
+climbs linearly to 19 GB (jemalloc `allocated` 17.6 GB, about 6.6 KB per row, all of it the decoded tail in
+`NamespaceState::docs`). The first index pass starts at 88 s and builds 14 segments from it with RSS flat at 19.9 GB,
+publishes at 194 s, and frees the tail. The heap profile at the peak (19.7 GB live) puts 91.4 percent (18.0 GB) under
+`index_namespace` → `catch_up` → `replay` → `apply`, and 3.6 percent in `build_segments`.
+
+Writes stop at `max_unindexed_bytes` (backpressure), but the indexer's catch-up passed no cap, so a restart replayed
+the whole backlog before it built the first segment. The build and recluster phases were already bounded.
+
+### The change
+
+`Wal::tail_prefix` and `snapshot::catch_up_prefix` replay whole entries until the resident tail would pass
+`max_unindexed_bytes`; an empty tail always takes its first entry, so an entry larger than the cap still makes progress.
+`index_namespace` repeats its pass while entries remain. Each pass is an ordinary fenced publication with
+`indexed_through` at the prefix's end, so the steps need no new crash handling: a kill between two leaves the earlier
+ones installed and the rest in the WAL. No setting and no format change.
+
+### Measured
+
+Same instance, same snapshot of the backlog store, paired:
+
+| Restart with the full-NQ backlog | Peak RSS | Time until indexing is done (recluster starts) |
+|---|---:|---:|
+| Before, 32 GB budgets | 20.8 GB | 196 s |
+| After, 32 GB budgets (cap 2 GB) | **4.3 GB** | **156 s** |
+| After, in an 8 GB cgroup (cap 1 GB) | **2.2 GB** | 152 s |
+
+The peak is under 8 GB in both, and recovery is faster (0.8 times), not slower: the first segment is built while later
+entries are still being read.
+
+Kill test (`bench/nq/restart_kill.sh`): `kill -9` after 3 published prefixes, restart, and a strong count query returned
+2,681,468 rows at once and again after indexing finished (every acknowledged row present). Unit tests
+(`a_wal_backlog_is_indexed_in_bounded_prefixes`, `tail_prefix_takes_whole_entries_and_always_the_first`) check that each
+pass advances `indexed_through` by at most the cap, that the pass count matches the backlog, and that a new engine on the
+same store finishes the job with every row present.
+
+### Known limit
+
+A strong read (or a write, which checks the namespace first) that arrives while the backlog is draining decodes
+whatever is still unindexed: in the kill test the count query came right after the restart and the second run peaked
+at 13.1 GB. A strong read must see every acknowledged write, so bounding it needs a policy decision (for example, the
+read waiting for the drain, or answering 503 while the backlog exceeds the cap), which this round did not make. In
+normal operation the backlog stays under the cap, because writes are rejected beyond it; the large backlog appears after
+an outage with indexing off, a smaller memory limit than before, or several writers.
+
+The EC2 instance (r7g.xlarge, about 1.4 hours, about $0.40), its key pair, and its security group are gone; no S3 prefix
+was used.
 ### Review fixes (Round RA1b)
 
 An independent review found four problems, now fixed in the one path:

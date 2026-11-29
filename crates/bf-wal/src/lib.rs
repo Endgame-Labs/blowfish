@@ -1033,7 +1033,24 @@ impl Wal {
         max_bytes: u64,
     ) -> Result<Vec<(u64, WalEntry)>, Error> {
         let budget = std::sync::Arc::new(FetchBudget::default());
-        self.tail_with_budget(after, max_bytes, &budget).await
+        Ok(self
+            .tail_with_budget(after, max_bytes, false, &budget)
+            .await?
+            .0)
+    }
+
+    /// The longest prefix of whole entries after `after` whose decoded size stays within
+    /// `max_bytes`, except that the first entry is always included (so a single entry larger
+    /// than the budget still makes progress). Also returns whether entries remain beyond the
+    /// prefix: a replay that decodes only the prefix, publishes it, and repeats holds at most
+    /// about `max_bytes` of the backlog at a time.
+    pub async fn tail_prefix(
+        &self,
+        after: u64,
+        max_bytes: u64,
+    ) -> Result<(Vec<(u64, WalEntry)>, bool), Error> {
+        let budget = std::sync::Arc::new(FetchBudget::default());
+        self.tail_with_budget(after, max_bytes, true, &budget).await
     }
 
     /// `tail_bounded` with a narrower byte budget for fetched payloads, also returning the most
@@ -1046,7 +1063,10 @@ impl Wal {
         fetch_bytes: u64,
     ) -> Result<(Vec<(u64, WalEntry)>, u64), Error> {
         let budget = std::sync::Arc::new(FetchBudget::with_limit(fetch_bytes));
-        let entries = self.tail_with_budget(after, max_bytes, &budget).await?;
+        let entries = self
+            .tail_with_budget(after, max_bytes, false, &budget)
+            .await?
+            .0;
         let peak = budget.window.lock().expect("fetch window").peak;
         Ok((entries, peak))
     }
@@ -1055,8 +1075,9 @@ impl Wal {
         &self,
         after: u64,
         max_bytes: u64,
+        first_always: bool,
         budget: &std::sync::Arc<FetchBudget>,
-    ) -> Result<Vec<(u64, WalEntry)>, Error> {
+    ) -> Result<(Vec<(u64, WalEntry)>, bool), Error> {
         use futures::StreamExt;
         let mut previous_head = None;
         loop {
@@ -1066,6 +1087,7 @@ impl Wal {
             let mut entries = vec![];
             let mut pruned = false;
             let mut included_bytes = 0u64;
+            let mut truncated = false;
             // Out-of-line payloads are fetched concurrently (a cold reader of n of them paid n
             // serial round trips), yielded in WAL order, so entries are applied, budgeted, and
             // failed exactly as the serial loop did. Every fetch, including the speculative ones
@@ -1141,7 +1163,10 @@ impl Wal {
                 match materialized {
                     Ok(entry) => {
                         let size = serde_json::to_vec(&entry)?.len() as u64;
-                        if included_bytes.saturating_add(size) > max_bytes {
+                        if included_bytes.saturating_add(size) > max_bytes
+                            && !(first_always && entries.is_empty())
+                        {
+                            truncated = true;
                             break;
                         }
                         included_bytes += size;
@@ -1155,7 +1180,7 @@ impl Wal {
                 }
             }
             if !pruned {
-                return Ok(entries);
+                return Ok((entries, truncated));
             }
             // A deletion may have committed after the record scan. Rescan to see
             // its tombstone; an unchanged head with a missing body is corruption.

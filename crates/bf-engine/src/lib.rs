@@ -377,6 +377,8 @@ struct Handle {
     commits: GroupCommit<Operation, Result<WriteResponse, ApiError>>,
     backpressure: Arc<auto_recluster::LoadBackpressure>,
     row_map_probe: std::sync::atomic::AtomicUsize,
+    /// Set by an index pass that replayed only a prefix of the WAL: more entries remain.
+    backlog: std::sync::atomic::AtomicBool,
     /// Shares the strong-read "is the next WAL entry there" probe among concurrent queries.
     wal_probe: wal_probe::WalProbe,
     /// The object key of the WAL slot after the last one a query probed, kept while the
@@ -719,6 +721,7 @@ impl Engine {
             commits,
             backpressure: backpressure.clone(),
             row_map_probe: std::sync::atomic::AtomicUsize::new(0),
+            backlog: std::sync::atomic::AtomicBool::new(false),
             wal_probe: wal_probe::WalProbe::default(),
             wal_next: std::sync::Mutex::new(None),
         });

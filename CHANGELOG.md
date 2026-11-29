@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A server with a large unindexed WAL backlog indexes it in bounded prefixes instead of decoding all of it first:** The indexer's catch-up replayed every unindexed WAL entry into memory before it built the first segment, so a restart on 2.68 million NQ rows (1,024-dimensional) with the whole load unindexed peaked at 20.8 GB. It now replays whole entries up to `max_unindexed_bytes` (the writers' own backpressure limit), builds and publishes that prefix through the ordinary fenced publication, releases it, and repeats, so a kill between prefixes leaves the earlier ones installed and the rest in the WAL. The same restart peaks at 4.3 GB on a 32 GB machine and 2.2 GB under an 8 GB limit, and is ready to recluster in 156 s instead of 196 s. Every row was present after a `kill -9` between prefixes. A strong read that arrives while the backlog drains still decodes what is left. No setting and no format change. See Round RM1 in `docs/benchmarks.md`.
+
+
 ## [0.1.87] - 2026-11-28
 
 ### Changed
