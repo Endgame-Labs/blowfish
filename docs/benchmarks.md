@@ -21082,3 +21082,130 @@ by the indexer (74 to 76 s of segment-build wall time), so the remaining worker-
 Cost: two c7gd.2xlarge instances, 1.45 hours (05:08 to 06:34 UTC) and 0.9 hours (06:37 to 07:30 UTC), about $0.9 in all plus two 60 GB
 volumes. Both are terminated, both key pairs and security groups are deleted, and the `tmp/w12-20261129/` and `tmp/w12b-20261129/`
 prefixes are empty.
+
+## Round W12b: where the memory and the slow writes came from, and pacing a load to the indexer (p90 now no worse at 4, 8, and 16 clients; peak RSS is the full window, not a leak)
+
+W12 made a saturated bulk load 1.29 times faster but failed two bars: peak RSS 1.35 to 1.5 times v0.1.91, and write p90 at 16 clients 5.5 to 6.3 s
+against 3.4 to 3.8 s. This round measured both causes. Neither was a leak or a queue ahead of the commit worker.
+
+### Method
+
+One on-demand c7gd.2xlarge (Graviton3, eight cores, 16 GiB, local NVMe), us-west-2, a private S3 prefix in the same region, the W12 harness
+(`w11_run.sh`: W4's 537 bodies of 5,000 rows, 1,024-dimension f16 cosine, four Tokio and four Rayon workers, 4 GiB memory cache, default 2 GB
+unindexed window, one 1-row probe write a second, a final strong `Count`). Arms alternate: **base** is v0.1.91, **change** is W12's last commit
+(d34f08d, the 429 arm), and **pace** is W12b (change plus the pacing below). New scripts: `w12b_sample.py` (RSS once a second, optionally the unindexed
+tail), `w12b_peak.py`, and `w12b_waits.py` (429 counts, advertised and actual waits, the share of the slow tail that slept).
+Sampling the tail calls the metadata endpoint, which takes a state snapshot and slowed the base to 18.3K rows per second (21.1K without), so the
+paired runs sample RSS only and the tail series below is from separate diagnostic runs.
+
+### Peak RSS: the unindexed tail is the memory, and the change fills the window
+
+4 clients, tail sampled every 1.5 s (diagnostic runs, so throughput is not comparable):
+
+| Arm | Peak RSS | Unindexed tail at the peak | Largest tail | RSS per GB of tail (slope over the run) |
+| --- | ---: | --- | ---: | ---: |
+| base | 2.59 GB | 1.04 GB, 190K rows | 1.04 GB | 1.61 GB |
+| change | 4.15 GB | 1.95 GB, 355K rows | 2.03 GB | 1.54 GB |
+
+Both arms follow the same line, about 1 GB plus 1.5 GB for every GB of tail, so the change uses more memory because its tail gets 2 times
+bigger, not because each byte costs more. The base never gets there: its slower writer (4.6 entries a second) leaves the indexer ahead, and
+its tail peaks at 1.04 GB. The faster writer fills the window the backpressure limit allows (2 GB, one eighth of 16 GiB) and sits against it.
+The allocator is not hiding much: `BF_MEM_LOG_SECS` shows RSS 7 and 21 percent above live heap at the two highest samples (4.16 GB against 3.89 allocated, 4.20 against 3.48).
+
+A jemalloc heap profile (`--features heap-profile`, `lg_prof_sample:19`, a dump every 6 s, 4 clients) says what the live heap is. Totals include
+the profiler's own bookkeeping, so read the columns as shares:
+
+| Dump | Sampled total | Tail documents (`pre_normalize`'s rows, kept as the tail) | Segment build | Request bodies | Expanded columns waiting to normalize |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6 | 3.39 GB | 2.13 GB | 0.55 GB | 0.12 GB | 0.21 GB |
+| 8 | 2.91 GB | 1.76 GB | 0.56 GB | 0.24 GB | 0.15 GB |
+| 10 | 3.58 GB | 2.64 GB | 0.02 GB | 0.28 GB | 0.25 GB |
+| 12 | 3.08 GB | 1.96 GB | 0.58 GB | 0.15 GB | 0.17 GB |
+
+The tail's documents are 60 to 74 percent of the live heap, a running segment build is about 0.55 GB, in-flight request bodies 0.1 to 0.3 GB,
+and the rows waiting in the pre-normalization step (four at most) 0.1 to 0.25 GB. So the "extra" memory W12 added (pre-normalized rows, entries
+held while the payload uploads, moved entries) is about 0.3 to 0.5 GB together; the other 1.5 GB is a fuller tail, which is the 2 GB cap doing its job.
+
+What the window costs in throughput is the trade (pace arm, one run per cell, default window 2 GB against 1.3 GB and, at 16 clients, 1.0 GB):
+
+| Clients | Window | Rows/s | Write p50 / p90, ms | Peak RSS, GB |
+| --- | --- | ---: | --- | ---: |
+| 4 | 2 GB | 26,742 (two runs) | 687 / 1,043 | 4.29 |
+| 4 | 1.3 GB | 24,860 | 723 / 1,064 | 3.22 |
+| 8 | 2 GB | 27,346 | 1,381 / 2,176 | 4.77 |
+| 8 | 1.3 GB | 25,643 | 1,521 / 2,259 | 3.38 |
+| 16 | 2 GB | 28,023 (four runs) | 2,813 / 3,842 | 5.14 |
+| 16 | 1.3 GB | 25,344 | 2,846 / 4,816 | 3.95 |
+| 16 | 1.0 GB | 24,400 | 2,839 / 5,233 | 3.46 |
+
+A 1.3 GB window gives 1.13 to 1.18 times the base's RSS at 4 and 16 clients and loses 7 to 10 percent of the rows per second. I did not change the
+default window: it is a memory decision (SPEC), and the bars cannot both be met by it.
+
+### Write p90: the slow writes were the 429 sleeps, and a wait for a pass cannot be removed, only spread
+
+`w12b_waits.py` on the W12 arm at 16 clients (four runs): 112 to 164 of 537 requests (21 to 31 percent) got a 429, advertised `Retry-After`
+0.5 to 7 s (median 3.2 to 5.5 s), and slept 3.2 to 5.0 s on average. **Every one of the 54 requests above the p90 had slept** (54 of 54 in all
+four runs). Their final attempt, the one that was admitted, took 1.5 s at the median and 1.9 s at p90: queueing ahead of the commit worker is not
+the cause. The tail is full because the indexer is the limit: passes run back to back (7 s each, 0.35 s between them, 6 to 7 s of it segment
+building; a trace of 15 passes), so a 2 GB window plus a writer faster than the indexer means writers meet the limit once a pass and wait for
+the publish together, then the slow ones lose the race to the rest.
+
+Two things tried first, both measured at 16 clients with one to three runs:
+
+- Holding a write at the limit until the running pass ends (FIFO, no 429, no sleep; reverted). No 429s at all, but rows per second (27.3K) and
+  p90 (5.8 s) did not move: the wait is the pass, wherever it is spent. It also turned a protocol-level 429 into a 20 s connection hold, so I dropped it.
+- A lower flush mark (`BF_BULK_FLUSH_BYTES` 0.75, 1.0, and 1.25 GB): no effect (28.9K, 28.2K, 29.1K; p90 5.4 to 6.9 s), because the tail is always
+  above any mark at pass start.
+
+The change that works is **pacing**: past half the window, each commit group waits `group bytes / indexer drain rate x (how far the tail is
+between half and all of the window)` before it commits, at most 2 s (`drain::pace_ms`, in the commit worker). The drain rate is the smoothed
+rate the 429 hint already uses. The tail then climbs more slowly, the wait is spread over every request, and the writers that would have met the
+limit together arrive at it separately. A closed loop of writers settles where the delay equals their excess over the indexer.
+
+### Paired results (alternating, same instance)
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Lone write p50 / p90, ms | Peak RSS, GB | 429s | All rows |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 4 | v0.1.91 | 21,592, 20,647 | 910, 943 / 1,072, 1,136 | 879, 881 / 1,062, 1,093 | 2.78, 2.69 | 0, 0 | yes |
+| 4 | change | 27,240, 26,111 | 559, 585 / 854, 934 | 463, 482 / 1,427, 1,439 | 4.35, 4.27 | 31, 32 | yes |
+| 4 | pace | 26,396, 27,089 | 697, 677 / 1,065, 1,020 | 543, 560 / 968, 899 | 4.30, 4.28 | 10, 11 | yes |
+| 8 | v0.1.91 | 16,760, 16,988 | 2,374, 2,333 / 2,452, 2,422 | 1,405, 1,346 / 1,471, 1,436 | 2.16, 2.11 | 0, 0 | yes |
+| 8 | change | 27,058, 27,414 | 844, 847 / 4,057, 4,160 | 915, 783 / 3,016, 3,261 | 4.51, 4.54 | 92, 88 | yes |
+| 8 | pace | 27,240, 27,451 | 1,384, 1,377 / 2,172, 2,180 | 948, 946 / 1,771, 1,470 | 4.63, 4.91 | 20, 31 | yes |
+| 16 | v0.1.91 | 22,828, 22,222, 22,638, 22,847 | 3,473 to 3,581 / 3,668 to 3,733 | 3,262 to 3,413 / 3,551 to 3,588 | 3.37 to 3.60 | 0 | yes |
+| 16 | change | 29,187, 28,802, 29,125, 29,387 | 1,704 to 1,755 / 5,598 to 7,396 | 1,147 to 1,238 / 3,357 to 5,267 | 4.81 to 5.00 | 112 to 179 | yes |
+| 16 | pace | 28,035, 27,760, 29,071, 27,226 | 2,714 to 2,869 / 3,641 to 4,026 | 1,565 to 1,848 / 2,367 to 2,653 | 5.07 to 5.19 | 99 to 131 | yes |
+
+Every run's final count equalled its loaded rows plus its acknowledged probes (all 24 paired runs). Against the bars (mean of runs):
+
+- **Rows per second at 16 clients, at least 1.25 times: pace 1.238 times (28,023 against 22,634), not met by 1 percent; the change without pacing
+  1.287 times.** At 4 clients pace is 1.27 times and at 8 clients 1.62 times (the base's dip at 8 is W12's starved-worker effect).
+- **Not worse at 4 clients: met** (1.27 times, p50 687 against 927 ms, p90 1,043 against 1,104 ms, lone write 551 against 880 ms).
+- **p90 not worse at 4 and 8 clients: met** (4: 1,043 against 1,104 ms; 8: 2,176 against 2,437 ms). At 16 clients p90 is 3,842 against 3,688 ms,
+  4 percent worse and no longer the 5.5 to 7.4 s the change measured; p50 is 2,813 against 3,504 ms and the lone write 1.7 against 3.3 s.
+  The change without pacing fails p90 at 8 clients (4.1 s against 2.4 s).
+- **Peak RSS within 1.15 times: not met, and that is the documented full-window case.** Pace is 1.57 times at 4 clients, 2.2 at 8 (the base
+  stays near 2.1 GB when it writes at 17K rows a second), and 1.47 at 16, because every arm that writes faster than the indexer drains keeps a
+  2 GB window full. A 1.3 GB window meets the bar at 4 and 16 clients (1.18 and 1.13 times) for 7 to 10 percent of rows per second.
+
+### Each lever's share at 16 clients (rows per second, base 22,634)
+
+| Step | Rows/s | Source |
+| --- | ---: | --- |
+| W12's worker work, 429 hint, off-reactor staging, read-only check (change) | 29,125 (+6,500) | this round's four runs; W12 measured +4,400, +1,400, +1,000 for the three groups |
+| Pacing from half the window (pace) | 28,023 (-1,100) | the cost of spreading the wait: p90 6.6 to 3.8 s at 16 clients, 4.1 to 2.2 s at 8 |
+| Hold at the limit (reverted) | 27,307 (one run) | no 429s, same p90 |
+| Lower flush mark, 0.75 to 1.25 GB (not kept) | 28,200 to 29,100 | no change |
+
+### What this means
+
+1. Peak RSS above the base is the window working as designed: the faster writer keeps 2 GB of unindexed WAL (plus a 0.55 GB segment build) resident.
+   It is bounded by `max_unindexed_bytes`. Whether 2 GB (5 GB of RSS on a 16 GiB machine) or a smaller window is the right default is Kyle's call;
+   the table above is the trade.
+2. The slow writes at saturation were retry sleeps for a pass, not worker queueing. Pacing removes most of the 429s at 4 and 8 clients (31 to
+   10, and 90 to 25) and about 20 percent at 16, and brings p90 back to the base's.
+3. Rows per second at saturation is the indexer's: 7 s passes over 270K rows with 1 s of fixed work around each. Overlapping passes or a second
+   flush slot is still the lead for more.
+
+Cost: one c7gd.2xlarge, 2.15 hours (07:35 to 09:44 UTC), about $0.8 plus a 60 GB volume. Terminated; the key pair, security group, and
+`tmp/w12b-20261129/` prefix are deleted.
