@@ -5,12 +5,16 @@
 //! defines a bucket format. Construction runs on the caller's rayon pool.
 mod binary;
 mod builder;
+#[doc(hidden)]
+mod experiment;
 mod navigation;
 mod quant;
 mod vamana;
 mod vectors;
 use crate::{Error, Result, RoaringBitmap, rabitq};
 pub use builder::HotGraphBuilder;
+#[doc(hidden)]
+pub use experiment::{ShallowOpts, ShallowStats};
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};

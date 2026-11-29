@@ -112,6 +112,10 @@ impl Scratch {
             beam: Vec::new(),
         }
     }
+    /// Round G35 hook: mark `id` visited in this query's set; true when it was new.
+    pub fn visit(&mut self, id: u32) -> bool {
+        self.visited.insert(id)
+    }
     /// Mean Hamming distance (rounded up) of the beam's [`TAIL`] worst members.
     fn tail_hamming(&self) -> u16 {
         let n = TAIL.min(self.beam.len()).max(1);
