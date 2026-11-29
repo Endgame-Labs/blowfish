@@ -98,11 +98,11 @@ try:
         s = status()
         g = s["graphs"][0] if s["graphs"] else None
         cal = g and g["calibration"]
-        rest = [{k: x[k] for k in ("heat_seconds", "building")} | {"usable": x["calibration"] and x["calibration"]["usable"]} for x in s["graphs"]]
+        rest = [{k: x[k] for k in ("heat_seconds", "building")} | {"usable": x["calibration"] and x["calibration"]["usable"], "ef": x["calibration"] and x["calibration"]["ef"], "trial_ef": x["calibration"] and x["calibration"]["trial_ef"], "ratio": x["calibration"] and x["calibration"]["graph_cost_ratio"]} for x in s["graphs"]]
         row = {"t": round(t), "samples_total": sample_count(), "heat": g and round(g["heat_seconds"]),
                "building": g and g["building"], "query_rate": g and round(g["query_rate"]),
                "cal": cal and {k: cal[k] for k in ("ef", "trial_ef", "usable", "samples",
-                                                  "paired_quality", "build_wall_seconds")}, "all": rest}
+                                                  "paired_quality", "build_wall_seconds", "graph_cost_ratio", "trial_cpu_seconds", "promotion_cpu_cost_seconds")}, "all": rest}
         out.write(json.dumps(row) + "\n")
         out.flush()
         print(json.dumps(row), flush=True)
