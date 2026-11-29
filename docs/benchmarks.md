@@ -21037,8 +21037,48 @@ sleeping 13 s at a time.
    writers wait. Overlapping segment builds, or indexing the first 1.5 GB while the next fills (a second flush slot), would
    convert the 1.38 times diagnostic into the default. The 2 GB window is one eighth of memory by design, so a bigger window
    is a memory trade (6.7 GB peak RSS), not a free change.
-3. The state-lock wait (30 to 55 ms per entry) is probably Tokio thread scheduling: `Wal::stage` serializes and compresses on
-   the Tokio threads. Moving that to the blocking pool is the cheapest remaining worker change.
+3. The state-lock wait is fixed below (it was the read-only check, not the indexer).
 
-Cost: one c7gd.2xlarge for 1.45 hours (05:08 to 06:34 UTC, about $0.55 plus a 60 GB volume). The instance is terminated, the
-key pair and security group are deleted, and the `tmp/w12-20261129/` prefix is empty.
+### Second pass: who waited on the state lock (coordinator's question), and each lever's share
+
+A lock-hold timer on the indexer's and the worker's sites showed the indexer holds the lock for about 2 s of a 100 s run, so
+it was not the indexer. The holder was every write request itself: `check_writable` (the read-only check at the top of
+`Engine::write`) called a strong `snapshot`, which takes the state lock, probes the next WAL slot, and then **copies the
+whole `NamespaceState`, including the unindexed tail's maps (hundreds of thousands of entries during a load), once per write
+request**, on a Tokio thread. 16 clients made that copy 5 times a second, which is the lock wait and most of the reactor
+starvation behind the 8-client dip. It now reads the published state when one shared WAL probe says no newer slot exists
+(`fresh_state`, the path queries already used) and falls back to the snapshot otherwise, so freshness is unchanged; it
+also refreshes `refreshed` as the snapshot did, so a lone write still skips the worker's WAL listing.
+
+I also moved `Wal::stage`'s serialization and compression (about 100 ms of CPU per large entry) off the reactor threads
+(`block_in_place` on a multi-threaded runtime), as the coordinator asked.
+
+New instance (c7gd.2xlarge, same load and harness), v0.1.90 with the metric against three builds, alternating:
+**a** the change measured above (pre-normalization, replay, 429 hint); **b** a plus the off-reactor stage; **c** b plus the
+read-only check, on the v0.1.91 tree (the model-path change in 0.1.91 does not touch ingest).
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Lone write p50 / p90, ms | Peak RSS, GB | State-lock wait, ms | Retries |
+| --- | --- | ---: | --- | --- | ---: | ---: | ---: |
+| 16 | v0.1.90 | 24,036, 23,039 | 3,281, 3,335 / 3,449, 3,839 | 3,147, 3,190 / 3,266, 3,696 | 3.63, 3.67 | 51, 57 | 0 |
+| 16 | a | 28,578, 27,303 | 2,038, 2,083 / 5,364, 5,247 | 1,609, 1,555 / 3,207, 2,915 | 5.08, 5.11 | 35, 30 | 134, 151 |
+| 16 | b | 30,007, 28,605 | 2,051, 2,198 / 5,267, 4,854 | 1,445, 1,524 / 2,212, 1,936 | 5.11, 5.17 | 29, 38 | 130, 153 |
+| 16 | c | 30,634, 30,047 | 1,603, 1,520 / 6,339, 5,520 | 1,058, 1,011 / 4,630, 4,472 | 5.00, 4.80 | 9, 8 | 188, 176 |
+| 4 | v0.1.90 | 23,644, 22,449 | 809, 839 / 974, 1,028 | 812, 815 / 963, 1,007 | 2.90, 2.86 | 17 | 0 |
+| 4 | b | 27,087, 27,321 | 665, 652 / 879, 869 | 558, 488 / 776, 735 | 4.62, 4.52 | 16 | 8, 8 |
+| 4 | c | 27,967, 28,416 | 505, 507 / 854, 750 | 435, 417 / 1,382, 1,478 | 4.38, 4.41 | 6 | 60, 41 |
+| 8 | v0.1.90 | 18,427 | 2,141 / 2,231 | 1,164 / 1,274 | 2.22 | 6 | 0 |
+| 8 | b | 28,182 | 1,137 / 2,669 | 1,044 / 2,510 | 4.86 | 17 | 88 |
+| 8 | c | 29,264 | 866 / 2,807 | 774 / 3,245 | 4.61 | 5 | 111 |
+
+All 17 runs counted exactly the loaded rows plus acknowledged probes. Shares at 16 clients (mean rows per second, base 23,540):
+the worker work and the 429 hint (a) add 4,400 (27,940); the off-reactor stage (b) adds 1,400 more, within run-to-run noise
+(29,310); the read-only check (c) adds 1,000 more (30,340) and cuts the lock wait from 30 ms to 8 ms. **c is 1.29 times the
+base at 16 clients** (1.23 times at 4, 1.59 times at 8), against the bar's 1.3: not met, by 1%. The bar's other items:
+p50 and the lone write's p50 are 2 and 3 times better; **p90 is worse at 16 clients** (5.5 to 6.3 s against 3.4 to 3.8 s:
+writers that hit the unindexed-WAL window sleep until the pass publishes), better at 4 clients; **peak RSS is 1.35 times at 16
+clients, 1.5 times at 4, not within 1.15**, because the faster writer keeps the 2 GB unindexed window full. The load is limited
+by the indexer (74 to 76 s of segment-build wall time), so the remaining worker-side wins show up as latency, not rows per second.
+
+Cost: two c7gd.2xlarge instances, 1.45 hours (05:08 to 06:34 UTC) and 0.9 hours (06:37 to 07:30 UTC), about $0.9 in all plus two 60 GB
+volumes. Both are terminated, both key pairs and security groups are deleted, and the `tmp/w12-20261129/` and `tmp/w12b-20261129/`
+prefixes are empty.
