@@ -22402,3 +22402,27 @@ from 10 percent with the path off, by 4 to 7 percent in q/s and 0.002 in recall 
 
 Two m7i.2xlarge hosts on demand (about 0.40 US dollars an hour each) for about 3.3 and 2.1 hours, a 450 to 500 GiB gp3 volume each, plus one 11.8 GB staged object in this account's bucket for about 25 minutes (copied to the Mac mini, deleted): about 4 US dollars in all.
 Both instances are terminated, the security group and key pair are gone, `tmp/rv2/` is empty, and the Mac mini's run directory is deleted.
+
+### Round RV2b addendum: review fixes
+
+- **GC protection.** A staged repack's directory and pages are written under `segments/ann-dir3-*`, outside the
+  job's build-record prefix, and nothing held them. The staged tier now has a hold (the adoption hold's build
+  record naming every object, refreshed until the install has an outcome), and a repack that errors or is
+  dropped withdraws its staged tier. `gc_while_a_repacked_tier_is_staged_keeps_its_objects` runs GC with zero
+  retention between staging and the install, and fails without the hold.
+- **`RETRAIN_SHARE` counts the leaves' training rows.** `coarse_rows` is carried through merges and reused cells,
+  while leaves are retrained on every base build, so the rule was wrong both ways. A new additive `SlabSet`
+  field, `leaf_rows` (skipped when zero; zero means unknown, so such a tier only repacks), records them. Note for
+  the merge: `SlabSet` denies unknown fields, so a binary older than this change cannot read a manifest whose
+  base carries `leaf_rows` (the same cost `coarse_rows` had when it was added). The `decide` unit test now models
+  a real repack (covered rows unchanged, slab rows shrunk).
+- **Trigger progress.** A repack that finds no tier to rewrite backs the same manifest generation off for an
+  hour; a tier with no live row no longer stops a later tier from being repacked (an all-dead delta is still
+  retired only by a merge or compaction). A slab of densely numbered rows (a one-slab tier of a fresh namespace)
+  or of a vector too short to pad to eight lanes cannot be repacked in place (the 409 forever); those tiers now
+  take the base rebuild, foreground and background (`every_layout_a_slab_build_makes_can_be_repacked`). Slab
+  builds never make flat sections.
+- **Lost publication reply.** A replacing tier already installed is reported as installed instead of
+  superseded; a coverage mismatch is discarded (unit test for both).
+- Not added: a mid-build delete on a tier rebased through lineage, and a compaction between the snapshot and
+  `start_job` end to end (the coverage discard is covered by the unit test above).

@@ -131,9 +131,18 @@ The indexer evaluates this after each publication, from manifest numbers only, s
    costs 5 to 9% of throughput from 20% to 60% deleted and 23% at 80%, against a tier retrained over the live
    rows. So when the base holds under half the rows its leaves were trained over (`RETRAIN_SHARE`), the trigger
    builds a new base over the live rows instead of repacking, with new coarse cells. The trained-over count is the
-   base's `coarse_rows`, which a repack copies, so the rule counts the deletes of earlier repacks too and needs no
-   manifest change; a tier that does not record it (built before format 3) only repacks. The rebuild records the
+   base's `leaf_rows` (additive in `SlabSet`, absent means unknown): every base build trains its leaves afresh over
+   the live rows it covers, even when it reuses the coarse cells, and a repack copies the number, so the rule
+   counts the deletes of earlier repacks too. `coarse_rows` is not that count (a merge carries it forward). A tier
+   without it (built before) only repacks. The rebuild records the
    live row count, so the rule starts over from it.
+   **Staged repack, layouts.** A staged repack's objects are held against GC by a build record naming every
+   one (the directory and pages live outside the job's slab prefix), until the install has an outcome; a repack
+   that errors or is cancelled withdraws its staged tier. A tier whose slabs the repack cannot rewrite in place (a
+   slab of rows numbered densely from zero, which carries a membership map, or a vector too short to pad to eight
+   lanes) takes the base rebuild (`shrunk`) instead, so no layout a slab build makes is left unreclaimed. When no
+   tier can be repacked (dead rows lie outside the tiers), the same manifest generation is not evaluated again for
+   an hour.
 5. **Bulk-load guard:** a bulk-rate flush in the last 5 minutes classifies the namespace as recently loading.
    While it has an unindexed tail or its last write was less than 2 seconds ago, steps 2 to 4 wait,
    including a first base with no covered rows and a delta beside an existing base build. No doubling

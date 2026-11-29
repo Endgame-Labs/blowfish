@@ -70,6 +70,10 @@ struct Plan {
     targets: Vec<usize>,
     /// Per slab: `(rows, live rows, whether it must be rewritten)`.
     slabs: Vec<(u64, u64, bool)>,
+    /// Whether a slab has a layout `repack_ann` does not rewrite: one holding rows numbered
+    /// densely from zero carries a membership map. The tier is rebuilt over its live rows instead
+    /// (a rebuild renumbers nothing, so it is never dense again once a row is dead).
+    dense: bool,
 }
 impl Plan {
     fn rows(&self) -> u64 {
@@ -162,12 +166,15 @@ async fn plan(
     )
     .await?;
     let mut slabs = Vec::with_capacity(set.slabs.len());
+    let mut dense = false;
     for map in maps {
         let ids = map
             .as_ref()
             .and_then(|m| m.row_ids())
             .ok_or_else(segment::corrupt)?;
         let get = |r: u32| renumber.get(r as usize).copied().unwrap_or(u32::MAX);
+        // Ascending and unique, so every row below the count means the rows are 0..count.
+        dense |= ids.last().is_some_and(|last| (*last as usize) < ids.len());
         let live = ids.iter().filter(|r| get(**r) != u32::MAX).count() as u64;
         let moved = ids.iter().any(|r| get(*r) != *r);
         slabs.push((ids.len() as u64, live, live != ids.len() as u64 || moved));
@@ -177,6 +184,7 @@ async fn plan(
         covered,
         targets,
         slabs,
+        dense,
     };
     Ok((plan.dead() > 0).then_some(plan))
 }
@@ -190,7 +198,7 @@ async fn rewrite(
     id: String,
     slab: Segment,
     renumber: Arc<Vec<u32>>,
-) -> Result<(Option<Segment>, u64, u64), ApiError> {
+) -> Result<Option<(Option<Segment>, u64, u64)>, ApiError> {
     let ann = slab
         .files
         .get(&format!("annv2:{attr}"))
@@ -208,12 +216,10 @@ async fn rewrite(
     })
     .await?;
     let Some(repacked) = repacked.map_err(segment::index_error)? else {
-        // `plan` counted live rows in this slab, so `None` means its layout is not one this
-        // job rewrites (or nothing is live, which `plan` rules out for a slab it rewrites).
-        return Err(ApiError::new(
-            409,
-            "a slab of this tier cannot be repacked in place",
-        ));
+        // `plan` counted live rows in this slab, so `None` means its layout is not one this job
+        // rewrites (a flat section, a membership map, or a vector that does not pad to a multiple
+        // of eight): the tier is rebuilt instead.
+        return Ok(None);
     };
     let written = repacked.object.len() as u64;
     let blob = bytes::Bytes::from(repacked.object);
@@ -229,7 +235,7 @@ async fn rewrite(
     out.row_count = repacked.rows;
     out.files.insert(slab_rows::role(attr), rows);
     out.files.insert(format!("annv2:{attr}"), new_ann);
-    Ok((Some(out), read, written))
+    Ok(Some((Some(out), read, written)))
 }
 
 impl Engine {
@@ -246,13 +252,34 @@ impl Engine {
             .await
             .map_err(crate::log_error)?
             .ok_or_else(|| ApiError::new(404, "namespace has no checkpoint"))?;
-        self.0
+        let job = self
+            .0
             .stop
             .clone()
             .run(self.repack_job(ns, attr, &manifest, true, true))
             .await
-            .unwrap_or_else(|| Err(ApiError::new(503, "the server is shutting down")))?
-            .ok_or_else(|| ApiError::new(409, "no tier of this attribute holds a dead row"))
+            .unwrap_or_else(|| Err(ApiError::new(503, "the server is shutting down")))?;
+        match job {
+            Job::Done(report) => report
+                .ok_or_else(|| ApiError::new(409, "no tier of this attribute holds a dead row")),
+            // The same base rebuild the trigger runs for such a tier.
+            Job::Rebuild => {
+                let report = self
+                    .0
+                    .stop
+                    .clone()
+                    .run(self.background_build(ns, attr, "shrunk", true))
+                    .await
+                    .unwrap_or_else(|| Err(ApiError::new(503, "the server is shutting down")))?
+                    .ok_or_else(|| ApiError::new(409, "the base could not be rebuilt now"))?;
+                Ok(RepackReport {
+                    rows_after: report.rows,
+                    slabs: report.slabs,
+                    seconds: report.seconds,
+                    ..Default::default()
+                })
+            }
+        }
     }
 
     /// The background form of the job (see `consider_recluster`).
@@ -261,16 +288,18 @@ impl Engine {
         ns: &str,
         attr: &str,
         manifest: &Manifest,
-    ) -> Result<Option<recluster::ReclusterReport>, ApiError> {
-        Ok(self
-            .repack_job(ns, attr, manifest, false, false)
-            .await?
-            .map(|r| recluster::ReclusterReport {
-                rows: r.rows_after,
-                slabs: r.slabs,
-                seconds: r.seconds,
-                ..Default::default()
-            }))
+    ) -> Result<Outcome, ApiError> {
+        Ok(
+            match self.repack_job(ns, attr, manifest, false, false).await? {
+                Job::Done(r) => Outcome::Done(r.map(|r| recluster::ReclusterReport {
+                    rows: r.rows_after,
+                    slabs: r.slabs,
+                    seconds: r.seconds,
+                    ..Default::default()
+                })),
+                Job::Rebuild => Outcome::Rebuild,
+            },
+        )
     }
 
     async fn repack_job(
@@ -280,11 +309,15 @@ impl Engine {
         manifest: &Manifest,
         force: bool,
         drive: bool,
-    ) -> Result<Option<RepackReport>, ApiError> {
-        let Some(built) = self.repack_build(ns, attr, manifest, force).await? else {
-            return Ok(None);
-        };
-        self.repack_install(ns, attr, built, drive).await.map(Some)
+    ) -> Result<Job, ApiError> {
+        match self.repack_build(ns, attr, manifest, force).await? {
+            Step::Nothing => Ok(Job::Done(None)),
+            Step::Rebuild => Ok(Job::Rebuild),
+            Step::Built(built) => self
+                .repack_install(ns, attr, built, drive)
+                .await
+                .map(|r| Job::Done(Some(r))),
+        }
     }
 
     /// Rewrite the slabs of the first tier with dead rows (at [`REPACK_SHARE`] of its rows, or any
@@ -295,7 +328,7 @@ impl Engine {
         attr: &str,
         manifest: &Manifest,
         force: bool,
-    ) -> Result<Option<Built>, ApiError> {
+    ) -> Result<Step, ApiError> {
         let started = std::time::Instant::now();
         let store = &self.0.store;
         let tiers = manifest.ann_tiers.get(attr).cloned().unwrap_or_default();
@@ -304,17 +337,25 @@ impl Engine {
             let Some(plan) = plan(store, manifest, attr, set).await? else {
                 continue;
             };
+            // A tier with no live row has nothing to rewrite into: a later tier may still do.
+            if plan.slabs.iter().all(|s| s.1 == 0) {
+                continue;
+            }
             if force || plan.dead() as f64 >= REPACK_SHARE * plan.rows() as f64 {
                 chosen = Some((index, set.clone(), plan));
                 break;
             }
         }
         let Some((index, set, plan)) = chosen else {
-            return Ok(None);
+            // The trigger's estimate counts dead rows outside the tiers as well: not again for
+            // this manifest generation.
+            self.0
+                .jobs
+                .retry_at_least(ns, auto_recluster::RETRY_NO_REPACK);
+            return Ok(Step::Nothing);
         };
-        if plan.slabs.iter().all(|s| s.1 == 0) {
-            // Nothing live: a rebuild (or the tier's retirement) handles it, not this job.
-            return Ok(None);
+        if plan.dense {
+            return Ok(Step::Rebuild);
         }
         // A background job stays inside the memory a slab build may use: each slab in flight
         // holds its old object and its replacement (about 12 KB a row in the builder's budget).
@@ -327,7 +368,7 @@ impl Engine {
                 Some(rows) if rows as u64 >= largest => 1,
                 _ => {
                     auto_recluster::defer(ns, "memory", None);
-                    return Ok(None);
+                    return Ok(Step::Nothing);
                 }
             }
         };
@@ -363,24 +404,28 @@ impl Engine {
                 (id, slab.clone(), rewrite, live)
             })
             .collect();
-        let rewritten: Vec<(Option<Segment>, u64, u64)> = futures::stream::iter(work.clone())
-            .map(|(id, slab, changed, live)| {
-                let (renumber, store, job) = (plan.renumber.clone(), store.clone(), &job);
-                async move {
-                    if live == 0 {
-                        return Ok::<_, ApiError>((None, 0, 0));
+        let rewritten: Vec<Option<(Option<Segment>, u64, u64)>> =
+            futures::stream::iter(work.clone())
+                .map(|(id, slab, changed, live)| {
+                    let (renumber, store, job) = (plan.renumber.clone(), store.clone(), &job);
+                    async move {
+                        if live == 0 {
+                            return Ok::<_, ApiError>(Some((None, 0, 0)));
+                        }
+                        if !changed {
+                            return Ok(Some((Some(slab), 0, 0)));
+                        }
+                        // Between slabs, let a queued flush or compaction run first.
+                        job.pause().await;
+                        rewrite(&store, ns, attr, id, slab, renumber).await
                     }
-                    if !changed {
-                        return Ok((Some(slab), 0, 0));
-                    }
-                    // Between slabs, let a queued flush or compaction run first.
-                    job.pause().await;
-                    rewrite(&store, ns, attr, id, slab, renumber).await
-                }
-            })
-            .buffered(in_flight)
-            .try_collect()
-            .await?;
+                })
+                .buffered(in_flight)
+                .try_collect()
+                .await?;
+        let Some(rewritten) = rewritten.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(Step::Rebuild);
+        };
         let mut slabs = Vec::with_capacity(rewritten.len());
         for ((_, _, changed, _), (slab, read, written)) in work.iter().zip(rewritten) {
             report.bytes_read += read;
@@ -397,7 +442,7 @@ impl Engine {
         let covered = plan.covered.clone();
         let (dir, pages) = recluster::slab_directories(store, ns, attr, &slabs, index == 0).await?;
         report.seconds = started.elapsed().as_secs_f64();
-        Ok(Some(Built {
+        Ok(Step::Built(Built {
             job,
             replaces: set.dir.key.clone(),
             set: SlabSet {
@@ -549,6 +594,38 @@ impl Drop for Staged {
             self.withdraw();
         }
     }
+}
+
+/// What `repack_build` found.
+enum Step {
+    /// No tier to repack (or deferred).
+    Nothing,
+    /// A tier of a layout the repack does not rewrite: rebuild its base over the live rows.
+    Rebuild,
+    Built(Built),
+}
+
+impl Step {
+    #[cfg(test)]
+    fn built(self) -> Built {
+        match self {
+            Step::Built(b) => b,
+            _ => panic!("nothing was built"),
+        }
+    }
+}
+
+/// What a repack job did.
+enum Job {
+    Done(Option<RepackReport>),
+    Rebuild,
+}
+
+/// The background form's result.
+pub(crate) enum Outcome {
+    Done(Option<recluster::ReclusterReport>),
+    /// The tier is not one the repack rewrites: the caller rebuilds the base.
+    Rebuild,
 }
 
 /// A repacked tier, uploaded and not yet published.
@@ -896,7 +973,7 @@ mod tests {
             .repack_build("t", "vector", &m, true)
             .await
             .unwrap()
-            .unwrap();
+            .built();
         assert!(slab_bytes(&store, "t").await > referenced);
         built.replaces = "ns/t/slabs/gone/dir".into();
         let result = e.repack_install("t", "vector", built, true).await;
@@ -933,7 +1010,7 @@ mod tests {
             .repack_build("t", "vector", &m, true)
             .await
             .unwrap()
-            .unwrap();
+            .built();
         let keys = auto_recluster::tier_keys(&built.set);
         let staged = e.repack_stage("t", "vector", built).await;
         e.collect_garbage("t").await.unwrap();
@@ -954,10 +1031,63 @@ mod tests {
             .repack_build("t", "vector", &m, true)
             .await
             .unwrap()
-            .unwrap();
+            .built();
         let staged = e.repack_stage("t", "vector", built).await;
         drop(staged);
         assert!(!e.0.jobs.has_pending("t"));
+    }
+
+    /// Every layout a slab build makes is one the repack rewrites: a tier of one slab holding rows
+    /// numbered densely from zero (which carries a membership map), and one of a vector too short
+    /// to pad to a multiple of eight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_layout_a_slab_build_makes_can_be_repacked() {
+        for (dims, cells, max_slab_rows) in
+            [(64usize, 1usize, 6000usize), (3, 4, 3000), (64, 1, 100_000)]
+        {
+            let store = memory_store().await;
+            let e = engine(&store);
+            let vec = |id: usize| -> Vec<f32> {
+                (0..dims)
+                    .map(|d| ((id * 7919 + d * 104729) as f64).sin() as f32)
+                    .collect()
+            };
+            for batch in 0..2 {
+                let docs: Vec<_> = (batch * 3000..(batch + 1) * 3000)
+                    .map(|id| json!({"id": id, "vector": vec(id)}))
+                    .collect();
+                write(
+                    &e,
+                    "t",
+                    json!({"distance_metric": "euclidean_squared",
+                        "schema": {"vector": {"type": format!("[{dims}]f16"), "ann": true}},
+                        "upsert_rows": docs}),
+                )
+                .await;
+            }
+            let parent =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/rv2b");
+            std::fs::create_dir_all(&parent).unwrap();
+            let scratch = tempfile::tempdir_in(parent).unwrap();
+            e.recluster(
+                "t",
+                &ReclusterOptions {
+                    attribute: "vector".into(),
+                    cells,
+                    cluster_rows: 60,
+                    max_slab_rows,
+                    scratch: scratch.path().to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+            write(&e, "t", deleted(10, 3)).await;
+            let report = e.repack("t", "vector").await;
+            assert!(
+                report.as_ref().is_ok_and(|r| r.rows_after == 4200),
+                "dims {dims} cells {cells} slab {max_slab_rows}: {report:?}"
+            );
+        }
     }
 
     async fn memory_store() -> Storage {
@@ -983,7 +1113,7 @@ mod tests {
             .repack_build("t", "vector", &m, true)
             .await
             .unwrap()
-            .unwrap();
+            .built();
         // The later delete (and an upsert of rows the tier holds) arrive while the job is staged.
         let ups: Vec<_> = (3000..3040)
             .map(|id| json!({"id": id, "vector": vector(id + 100_000)}))

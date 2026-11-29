@@ -69,6 +69,10 @@ const BULK_WINDOW: Duration = Duration::from_secs(300);
 /// deliberately shorter than the history window: a completed load must not wait five minutes.
 const LOAD_QUIET: Duration = Duration::from_secs(2);
 /// How soon a deferred evaluation runs again, though nothing was published since.
+/// How long the same manifest generation waits to be evaluated again after a repack found no tier
+/// it can rewrite (the trigger's masked estimate counts dead rows outside the tiers too). A new
+/// generation is evaluated at once.
+pub(crate) const RETRY_NO_REPACK: Duration = Duration::from_secs(3600);
 const RETRY_DEFERRED: Duration = Duration::from_secs(60);
 /// How soon a failed build is tried again.
 const RETRY_FAILED: Duration = Duration::from_secs(600);
@@ -531,6 +535,13 @@ impl Jobs {
             entry.1 = Some(Instant::now() + wait);
         }
     }
+    /// Like [`Self::retry_later`], but never earlier than a retry already set.
+    pub(crate) fn retry_at_least(&self, ns: &str, wait: Duration) {
+        if let Some(entry) = self.lock().evaluated.get_mut(ns) {
+            let at = Instant::now() + wait;
+            entry.1 = Some(entry.1.map_or(at, |old| old.max(at)));
+        }
+    }
     /// Take the namespace's waiting tier (a base before a delta) for installation in `manifest`.
     /// Returns a guard that puts it back unless [`Installing::published`] is called, or `None`
     /// when there is none (or it was dropped: its covered segments changed, the base covers its
@@ -556,6 +567,12 @@ impl Jobs {
                 .cloned()
                 .unwrap_or_default();
             let Some(at) = installed.iter().position(|t| t.dir.key == replaces) else {
+                // A publication whose reply was lost already installed this tier: its outcome is
+                // success, not a supersession.
+                if installed.iter().any(|t| t.dir.key == pending.set.dir.key) {
+                    let _ = pending.outcome.send(Some(true));
+                    return None;
+                }
                 discard(ns, &pending, "superseded");
                 return None;
             };
@@ -1139,7 +1156,10 @@ impl Engine {
                 "recluster: starting a build"
             );
             let stop = engine.0.stop.clone();
-            let Some(result) = stop.run(engine.background_build(&ns, &attr, why)).await else {
+            let Some(result) = stop
+                .run(engine.background_build(&ns, &attr, why, false))
+                .await
+            else {
                 // Its record stays until it is stale; the next start builds again.
                 tracing::info!(
                     namespace = ns.as_str(),
@@ -1156,7 +1176,7 @@ impl Engine {
                     "recluster: tier installed"
                 ),
                 // Deferred (memory, disk, or another lease holder), or discarded.
-                Ok(None) => engine.0.jobs.retry_later(&ns, RETRY_DEFERRED),
+                Ok(None) => engine.0.jobs.retry_at_least(&ns, RETRY_DEFERRED),
                 Err(e) => {
                     engine.0.jobs.retry_later(&ns, RETRY_FAILED);
                     metrics::counter!("blowfish_recluster_builds_total", "outcome" => "failed")
@@ -1167,11 +1187,12 @@ impl Engine {
         });
     }
 
-    async fn background_build(
+    pub(crate) async fn background_build(
         &self,
         ns: &str,
         attr: &str,
         why: &'static str,
+        drive: bool,
     ) -> Result<Option<recluster::ReclusterReport>, ApiError> {
         let wal = Wal::new(self.0.store.clone(), ns).map_err(log_error)?;
         let Some((_, manifest)) = wal.latest_manifest().await.map_err(log_error)? else {
@@ -1187,9 +1208,15 @@ impl Engine {
         {
             return Ok(None);
         }
-        if why == "repack" {
-            return self.background_repack(ns, attr, &manifest).await;
-        }
+        // A tier whose layout the repack does not rewrite takes the base rebuild instead.
+        let why = if why == "repack" {
+            match self.background_repack(ns, attr, &manifest).await? {
+                crate::slab_repack::Outcome::Done(report) => return Ok(report),
+                crate::slab_repack::Outcome::Rebuild => "shrunk",
+            }
+        } else {
+            why
+        };
         let kind = Kind::of(why);
         let building = match kind {
             Kind::Delta => self.0.jobs.building_base(ns).unwrap_or_default(),
@@ -1231,7 +1258,7 @@ impl Engine {
             max_slab_rows,
             "recluster: building"
         );
-        self.build_and_install(ns, &manifest, &target, &opts, false)
+        self.build_and_install(ns, &manifest, &target, &opts, drive)
             .await
             .map(Some)
     }
@@ -1727,6 +1754,64 @@ mod tests {
             "format": format
         }))
         .unwrap()
+    }
+
+    /// A repacked tier whose publication succeeded but whose reply was lost is already installed:
+    /// the next pass reports success, not a supersession. A tier built over segments that a
+    /// merge changed before its job registered is discarded for coverage.
+    #[test]
+    fn a_replacing_tier_already_installed_succeeds_and_a_changed_coverage_is_discarded() {
+        let covered = [("s0", 100)];
+        let old = tier(&covered, 1);
+        let mut new = tier(&covered, 1);
+        new.dir.key = "new".into();
+        let jobs = Jobs::default();
+        let mut manifest = Manifest {
+            format_version: 1,
+            schema: bf_types::Schema::new(),
+            distance_metric: Default::default(),
+            id_type: bf_types::AttributeType::Scalar(bf_types::ScalarType::Uint),
+            created_at: chrono::Utc::now(),
+            indexed_through: 0,
+            indexer_epoch: 1,
+            deleted: false,
+            segments: vec![segment("s0", 100)],
+            stats: Default::default(),
+            text_stats: None,
+            ann_dirs: Default::default(),
+            ann_tiers: Default::default(),
+            lineage: Default::default(),
+            updated_at: None,
+            retired: vec![],
+            checkpoints: vec![],
+            pruned_through: 0,
+            bulk_load_at: None,
+            root: false,
+        };
+        manifest.ann_tiers.insert("v".into(), vec![new.clone()]);
+        let rx = jobs.stage_replacing(
+            "n",
+            "v",
+            new.clone(),
+            Kind::Base,
+            Duration::ZERO,
+            Some(old.dir.key.clone()),
+        );
+        assert!(jobs.install("n", &mut manifest).is_none());
+        assert_eq!(*rx.borrow(), Some(true));
+
+        manifest.ann_tiers.insert("v".into(), vec![old.clone()]);
+        manifest.segments = vec![segment("s0", 90)];
+        let rx = jobs.stage_replacing(
+            "n",
+            "v",
+            new,
+            Kind::Base,
+            Duration::ZERO,
+            Some(old.dir.key.clone()),
+        );
+        assert!(jobs.install("n", &mut manifest).is_none());
+        assert_eq!(*rx.borrow(), Some(false));
     }
 
     #[test]
