@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A server with embedding or rerank models configured keeps the fast vector paths:** a query that asks for no model work (no `embed` expression anywhere in its ranking or subqueries, and no model `rerank_by`) now takes the same ID-only and resident warm-graph paths as on a server without models. Before, any configured model sent every vector query down the general path. On 100K NQ at 16 clients, plain `top_k 10` ID queries rise from 8,491 to 9,766 q/s (1.15 times). Answers are identical.
+
 ## [0.1.90] - 2026-11-28
 
 ### Changed

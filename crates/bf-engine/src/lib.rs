@@ -1000,7 +1000,7 @@ impl Engine {
         request: QueryRequest,
     ) -> Result<(QueryResponse, QueryDiagnostics), ApiError> {
         if query_worker::is_reactor() {
-            let resident = self.0.config.models.is_none()
+            let resident = !(self.0.config.models.is_some() && models::needs_models(&request))
                 && self.0.namespaces.load().get(ns).is_some_and(|handle| {
                     let state = handle.state.load();
                     state.exists
