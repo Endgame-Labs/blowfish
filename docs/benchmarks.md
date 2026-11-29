@@ -22194,7 +22194,7 @@ slabs survive GC), an upload that never publishes (GC reclaims exactly the orpha
 Cost: about 1.9 instance-hours of m7i.2xlarge on demand (about 0.40 US dollars an hour) plus EBS, under 1 US dollar. The instance, its key pair, and its security group are
 deleted, and no S3 prefix was written.
 
-## Round RV2: deletes are reclaimed by repacking slabs (shipped); a base under half its training rows is rebuilt; the compiled warm path costs mask-free tiers 16 to 37 percent of their throughput (lead)
+## Round RV2: deletes are reclaimed by repacking slabs (shipped); a base under half its training rows is rebuilt; the compiled warm path costs mask-free tiers 16 to 29 percent of their throughput (lead)
 
 Question: should the slab repack of RV1 replace the masked recluster as the one way deletes are reclaimed (SPEC 25), and should it run below
 the 20 percent trigger? Answer: **yes, it replaces the masked rebuild at every delete share, and a full rebuild remains for one case**: when the
@@ -22251,7 +22251,7 @@ Default probes (64), 3 GiB cache, one host. "masked" is the tier left alone (not
 | | repack | 5.8 | 3.01 | 3.208 | 0.9636 | 0.9573 | 3.7 / 4.2 | 976 |
 | | recluster | 50.4 | 5.67 | 3.162 | 0.9525 | 0.9474 | 3.4 / 3.7 | 1,227 |
 
-The repack is 7 to 10 times faster at every share and writes about half the bytes. Its recall is above the masked tier's everywhere and at or above the recluster's from 20
+The repack is 8 to 10 times faster at every share and writes about half the bytes. Its recall is above the masked tier's everywhere and at or above the recluster's from 20
 percent up (by 0.002 at 20, 0.005 at 40, 0.009 at 60, 0.014 at 80, and 0.011 when whole regions go); at 10 and 12 percent it is 0.0006 and 0.0016 below a recluster (a share that
 no recluster runs at today), a recluster whose own recall moves by that much between builds. The higher recall is the probe budget again: the leaves are the same, so a repack probes more of
 them, and that costs throughput (the next table).
@@ -22325,12 +22325,12 @@ Switching that path off (an experiment-only environment check, not committed), s
 | 10% (Mac mini M4, 3 GiB, two runs) | 2,058 to 2,066 | 1,718 to 1,727 | 2,038 to 2,098 | |
 | 10% (Mac mini M4, 10 GiB) | 1,817 | 1,796 | 2,108 | |
 
-With the path off, a repack is **7 percent faster than the masked tier at 10 percent and 18 percent faster at 40 (at higher recall, 0.9617 against 0.9571)** on EC2, and equal to it on the M4 (2,038 to 2,098 against 2,058 to 2,066, at higher recall). The
-profile shows the compiled path spending its extra time in `FastQuery::reset` (10.8 percent against 5.5 percent for the plain path's `FastQuery::new`) and in the per-slab resident scans (32 slabs), 37 percent more CPU per
-query at 16 clients. It declines (`leaf_missing`, `exact_row_missing`) on the first pass and then serves the second pass's queries, and is still slower than the plain path; a bigger cache does not change that.
+With the path off, a repack is **4 to 7 percent faster than the masked tier at 10 percent and 16 to 18 percent faster at 40 (at higher recall, 0.9617 against 0.9571)** on EC2, and equal to it on the M4 (2,038 to 2,098 against 2,058 to 2,066, at higher recall). The
+profile shows the compiled path spending its extra time in `FastQuery::reset` (10.8 percent against 5.5 percent for the plain path's `FastQuery::new`) and in the per-slab resident scans (32 slabs), about 37 percent more CPU per
+query at 16 clients (the plain path's throughput is 1.19 to 1.41 times the compiled path's). It declines (`leaf_missing`, `exact_row_missing`) on the first pass and then serves the second pass's queries, and is still slower than the plain path; a bigger cache does not change that.
 This is the path every freshly rebuilt tier already takes, so it is the same cost the masked rebuild imposes at 20 percent and above today; the repack only makes it reachable at lower shares. I did not touch it: it is outside this round's files and it moves every
 mask-free tier's numbers. Hence the trigger stays at 20 percent (no new regression), and **lowering `REPACK_SHARE` to 0.10 is one constant once the compiled path is no slower than the plain one** (the repack wins at matched recall
-from 10 percent with the path off, by 7 percent in q/s and 0.002 in recall at 10 percent).
+from 10 percent with the path off, by 4 to 7 percent in q/s and 0.002 in recall at 10 percent).
 
 ### What changed
 
@@ -22341,7 +22341,7 @@ from 10 percent with the path off, by 7 percent in q/s and 0.002 in recall at 10
 
 ### Leads for the coordinator
 
-1. **The compiled warm path is slower than the plain path for mask-free tiers on NQ** (16 to 37 percent q/s, both on x86 and on the M4, with 3, 10, and 12 GiB caches). It costs every recluster tier, not only a repacked one; the table above and `perf` profiles
+1. **The compiled warm path is slower than the plain path for mask-free tiers on NQ** (16 to 29 percent of q/s, both on x86 and on the M4, with 3, 10, and 12 GiB caches). It costs every recluster tier, not only a repacked one; the table above and `perf` profiles
    (`FastQuery::reset` per slab, 10.8 percent) are the starting point. Fixing it unblocks `REPACK_SHARE` at 0.10 and would speed up every tier the system builds.
 2. A leaf-merge repack (merge the small leaves of a slab and re-encode only those) would close the 5 to 9 percent matched-recall gap and the cold p90 gap at 20 to 60 percent without a retrain; the one-bit codes are per leaf center, so it re-encodes the merged leaves, not the slab.
 3. The rebuild at 10M moves a tier from 640-row to 200-row leaves once it falls under 10M rows (cold p90 250 against 159 ms above).

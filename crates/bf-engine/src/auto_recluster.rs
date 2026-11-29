@@ -50,7 +50,7 @@ const MERGE_SHARE: f64 = 0.5;
 /// (`slab_repack.rs`: same leaves, codes, and live vectors, no retraining) once a tier's rows are
 /// this much masked: the share at which the rebuild this replaces started. Round RV2 measured the
 /// repack paying for itself in bytes from a tenth of a tier, but a tier without a mask takes the
-/// compiled warm path, which costs NQ 16 to 37 percent of its throughput at default settings
+/// compiled warm path, which costs NQ 16 to 29 percent of its throughput at default settings
 /// against the plain path a masked tier takes (the same cost a freshly built tier pays), so a
 /// lower share waits for that path to be fixed.
 pub(crate) const REPACK_SHARE: f64 = 0.20;

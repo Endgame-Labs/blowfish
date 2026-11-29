@@ -124,7 +124,7 @@ The indexer evaluates this after each publication, from manifest numbers only, s
    branches keep reading them until GC. This is the one way deletes are reclaimed: there is no separate masked-rows
    rebuild (RV2 deleted it). The share is the old rebuild's: below it the dead rows stay. RV2 measured the repack
    paying for itself in bytes from a tenth of a tier, but a tier with no mask takes the compiled warm path, and on
-   NQ that path costs 16 to 37 percent of the throughput the plain path a masked tier takes gives (a freshly
+   NQ that path costs 16 to 29 percent of the throughput the plain path a masked tier takes gives (a freshly
    rebuilt tier pays the same), so a lower share waits for that path to be fixed (`docs/benchmarks.md`, "Round RV2").
    **Retrain (`shrunk`).** A repack keeps the leaves, so each holds fewer rows as rows go, and the probe budget
    (which follows the stored rows over the leaf count) grows to compensate. At matched recall a repacked NQ tier
