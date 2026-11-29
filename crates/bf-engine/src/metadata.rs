@@ -69,13 +69,30 @@ impl Engine {
         ))
     }
     pub(crate) async fn check_writable(&self, ns: &str) -> Result<(), ApiError> {
-        let state = match self.snapshot(ns, &Consistency::Strong).await {
-            Ok((s, _)) => s,
-            Err(e) if e.status == 404 => return Ok(()),
-            Err(e) => return Err(e),
+        // Every write asks. A strong snapshot copies the whole unindexed tail under the state
+        // lock, which a bulk load pays on every request; the namespace's incarnation is all this
+        // needs, and the published state gives it once it is known to be current.
+        let created_at = match self.fresh_state(ns).await? {
+            Some(state) => {
+                // The probe found no newer slot: that is what lets the commit worker skip its
+                // own WAL listing before a write (see `refreshed`), as the snapshot did.
+                if state.refreshed.elapsed() >= std::time::Duration::from_secs(1) {
+                    let handle = self.handle(ns).await?;
+                    let mut current = handle.state.lock().await;
+                    if current.seq == state.seq {
+                        current.refreshed = std::time::Instant::now();
+                    }
+                }
+                state.created_at
+            }
+            None => match self.snapshot(ns, &Consistency::Strong).await {
+                Ok((s, _)) => s.created_at,
+                Err(e) if e.status == 404 => return Ok(()),
+                Err(e) => return Err(e),
+            },
         };
         if self
-            .settings(ns, &state.created_at.to_rfc3339())
+            .settings(ns, &created_at.to_rfc3339())
             .await?
             .1
             .read_only

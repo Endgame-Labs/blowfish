@@ -390,6 +390,8 @@ struct Handle {
     commits: GroupCommit<Operation, Result<WriteResponse, ApiError>>,
     backpressure: Arc<auto_recluster::LoadBackpressure>,
     row_map_probe: std::sync::atomic::AtomicUsize,
+    /// Bounds the writes whose rows are being normalized or wait, normalized, for the commit worker.
+    prenormalize: Arc<tokio::sync::Semaphore>,
     /// Set by an index pass that replayed only a prefix of the WAL: more entries remain.
     backlog: std::sync::atomic::AtomicBool,
     /// Shares the strong-read "is the next WAL entry there" probe among concurrent queries.
@@ -612,11 +614,20 @@ impl RecallSampler {
 /// Cloneable namespace engine. Separate instances safely share a CAS-capable bucket.
 #[derive(Clone)]
 pub struct Engine(Arc<Inner>);
+/// A write's rows normalized before it was queued (see `write::pre_normalize`), taken once by
+/// the commit worker; a retried write finds it empty and is prepared from the request again.
+/// Writes per namespace holding normalized rows ahead of the commit worker. The worker takes one
+/// every ~140 ms; a few in hand keep it fed, and each holds a copy of its request's size.
+const PRENORMALIZE_WRITES: usize = 4;
+/// Smaller writes are cheaper to normalize in place than to hand to another thread and back.
+const PRENORMALIZE_MIN_BYTES: usize = 64 << 10;
+type PreSlot = std::sync::Mutex<Option<write::Prepared>>;
 enum Operation {
     Write(
         Box<WriteRequest>,
         Option<Box<branch::Source>>,
         auto_recluster::PendingWrite,
+        PreSlot,
     ),
     Delete(auto_recluster::PendingWrite),
 }
@@ -738,6 +749,7 @@ impl Engine {
             commits,
             backpressure: backpressure.clone(),
             row_map_probe: std::sync::atomic::AtomicUsize::new(0),
+            prenormalize: Arc::new(tokio::sync::Semaphore::new(PRENORMALIZE_WRITES)),
             backlog: std::sync::atomic::AtomicBool::new(false),
             wal_probe: wal_probe::WalProbe::default(),
             wal_next: std::sync::Mutex::new(None),
@@ -860,6 +872,34 @@ impl Engine {
         }
         Ok((state.clone(), warm))
     }
+    /// The published state, when it is a loaded, checkpointed namespace and the next WAL slot does
+    /// not exist yet (one shared probe), so it is as current as a strong snapshot would be: without
+    /// taking the state lock or copying the state.
+    async fn fresh_state(&self, ns: &str) -> Result<Option<Arc<NamespaceState>>, ApiError> {
+        let handle = self.handle(ns).await?;
+        let state = handle.state.load();
+        if state.exists
+            && state.seq > 0
+            && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0)
+        {
+            let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
+            match handle.wal_probe.exists(&self.0.store, &key).await {
+                Ok(false) => {
+                    let current = handle.state.load();
+                    if current.seq == state.seq
+                        && current.manifest_seq == state.manifest_seq
+                        && current.checkpoint_refreshed.elapsed()
+                            < self.0.config.retention.div_f64(2.0)
+                    {
+                        return Ok(Some(current));
+                    }
+                }
+                Ok(true) => {}
+                Err(error) => return Err(storage_error(error)),
+            }
+        }
+        Ok(None)
+    }
     async fn query_snapshot(
         &self,
         ns: &str,
@@ -867,29 +907,10 @@ impl Engine {
         hint: snapshot::OpenHint,
         backend: &Arc<bf_storage::BackendStats>,
     ) -> Result<(Arc<NamespaceState>, bool), ApiError> {
-        if matches!(consistency, Consistency::Strong) {
-            let handle = self.handle(ns).await?;
-            let state = handle.state.load();
-            if state.exists
-                && state.seq > 0
-                && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0)
-            {
-                let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
-                match handle.wal_probe.exists(&self.0.store, &key).await {
-                    Ok(false) => {
-                        let current = handle.state.load();
-                        if current.seq == state.seq
-                            && current.manifest_seq == state.manifest_seq
-                            && current.checkpoint_refreshed.elapsed()
-                                < self.0.config.retention.div_f64(2.0)
-                        {
-                            return Ok((current, true));
-                        }
-                    }
-                    Ok(true) => {}
-                    Err(error) => return Err(storage_error(error)),
-                }
-            }
+        if matches!(consistency, Consistency::Strong)
+            && let Some(state) = self.fresh_state(ns).await?
+        {
+            return Ok((state, true));
         }
         if query_worker::is_reactor() {
             let (engine, ns, consistency) = (self.clone(), ns.to_owned(), consistency.clone());
@@ -962,12 +983,39 @@ impl Engine {
         } else {
             false
         };
+        // Expand and normalize a plain write's rows here, concurrently with other writers and
+        // with the commit worker, so the worker only orders and commits them. Few at a time:
+        // each expanded copy is as large as its request.
+        let pre = if copy.is_none()
+            && write::can_prenormalize(&request)
+            && write_document_bytes(&request) >= PRENORMALIZE_MIN_BYTES
+        {
+            let permit = handle.prenormalize.clone().acquire_owned().await.ok();
+            let state = handle.state.load();
+            let shared = Arc::new(request);
+            let (shared, prepared) = tokio::task::spawn_blocking(move || {
+                let prepared = write::pre_normalize(&shared, &state);
+                (shared, prepared)
+            })
+            .await
+            .map_err(segment::index_error)?;
+            request = Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
+            prepared.map(|mut prepared| {
+                if let Some(permit) = permit {
+                    prepared.hold(permit);
+                }
+                prepared
+            })
+        } else {
+            None
+        };
         let response = handle
             .commits
             .submit(Operation::Write(
                 Box::new(request),
                 copy,
                 handle.backpressure.begin(),
+                std::sync::Mutex::new(pre),
             ))
             .await??;
         if inherited_read_only {
@@ -1678,7 +1726,7 @@ async fn commit_sync(
             }
         }
         if current.tail_bytes >= config.max_unindexed_bytes {
-            let retry_ms = drain::retry_after_ms(current.tail_bytes);
+            let retry_ms = drain::retry_after_ms(wal.namespace(), current.tail_bytes);
             backpressure.record(current.created_at, retry_ms);
             break Err(
                 ApiError::new(429, "unindexed WAL exceeds backpressure limit")
@@ -1696,10 +1744,10 @@ async fn commit_sync(
         let mut batches = vec![];
         let mut results = vec![];
         for p in pending {
-            let Operation::Write(req, copy, _activity) = &p.request else {
+            let Operation::Write(req, copy, _activity, ..) = &p.request else {
                 unreachable!()
             };
-            match write::prepare(&working, req, copy.as_deref(), resolved.take()) {
+            match write::prepare(&working, req, copy.as_deref(), resolved.take(), None) {
                 Ok((batch, result)) => {
                     working.apply(&batch, 0);
                     if let Some(source) = copy {
@@ -1716,7 +1764,7 @@ async fn commit_sync(
             break Ok(results);
         }
         let mut entry = WalEntry::new(batches);
-        if let Operation::Write(_, Some(source), _activity) = &pending[0].request
+        if let Operation::Write(_, Some(source), _activity, ..) = &pending[0].request
             && let Err(e) = branch::stage(store, wal, &mut entry, source).await
         {
             break Err(e);
@@ -1750,17 +1798,37 @@ struct Flight {
     seq: u64,
     entry: Arc<WalEntry>,
     upload: tokio::task::JoinHandle<Result<bf_wal::Staged, bf_wal::Error>>,
+    /// The entry's serialized size, counted off the commit worker while the payload uploads.
+    size: tokio::task::JoinHandle<u64>,
     pending: Vec<Op>,
     results: Vec<WriteResult>,
     start: Instant,
+}
+
+/// The byte length of `entry` as JSON (what a replay records as its tail size), counted without
+/// building the bytes.
+fn serialized_size(entry: &WalEntry) -> u64 {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, entry).expect("WAL serializes");
+    count.0
 }
 
 /// Operations that cannot be evaluated against in-flight groups: deletes, copies, and writes
 /// that scan the whole namespace.
 fn is_barrier(op: &Operation) -> bool {
     match op {
-        Operation::Delete(_activity) | Operation::Write(_, Some(_), _activity) => true,
-        Operation::Write(req, None, _activity) => {
+        Operation::Delete(_activity) | Operation::Write(_, Some(_), _activity, ..) => true,
+        Operation::Write(req, None, _activity, ..) => {
             req.delete_by_filter.is_some() || req.patch_by_filter.is_some()
         }
     }
@@ -1779,7 +1847,7 @@ async fn commit_front(
     staged: Result<Result<bf_wal::Staged, bf_wal::Error>, tokio::task::JoinError>,
     backlog: &mut VecDeque<Op>,
 ) {
-    let Some(front) = flights.pop_front() else {
+    let Some(mut front) = flights.pop_front() else {
         return;
     };
     let staged = match staged {
@@ -1816,8 +1884,26 @@ async fn commit_front(
                     Ok(_) => {
                         record_stage("append", stage);
                         let stage = Instant::now();
-                        match branch::replay(store, wal, front.seq, &front.entry, &mut current)
-                            .await
+                        // The payload upload finished, so nothing else holds the entry: move its
+                        // documents into the state instead of cloning them, and use the size
+                        // counted while the upload ran instead of serializing the entry again.
+                        // Await the size task first: it holds a clone of the `Arc`, so unwrapping
+                        // before it finishes would deep-clone the entry under the state lock.
+                        let counted = (&mut front.size).await.ok();
+                        let entry =
+                            std::mem::replace(&mut front.entry, Arc::new(WalEntry::new(vec![])));
+                        let entry =
+                            Arc::try_unwrap(entry).unwrap_or_else(|shared| (*shared).clone());
+                        let bytes = counted.unwrap_or_else(|| serialized_size(&entry));
+                        match branch::replay_sized(
+                            store,
+                            wal,
+                            front.seq,
+                            entry,
+                            bytes,
+                            &mut current,
+                        )
+                        .await
                         {
                             Ok(()) => {
                                 record_stage("replay", stage);
@@ -1904,6 +1990,14 @@ async fn drain(
 /// dominate encoded vectors; scalar and collection overhead is rounded up. This is a batching
 /// budget, not a hard bound on the serialized WAL size or on an individual request.
 fn request_document_bytes(op: &Operation) -> usize {
+    let Operation::Write(req, ..) = op else {
+        return 0;
+    };
+    write_document_bytes(req)
+}
+
+/// `request_document_bytes` of one write request.
+fn write_document_bytes(req: &WriteRequest) -> usize {
     fn value_bytes(value: &Value) -> usize {
         match value {
             Value::String(s) => s.len().saturating_add(8),
@@ -1920,9 +2014,6 @@ fn request_document_bytes(op: &Operation) -> usize {
                 .saturating_add(value_bytes(value))
         })
     }
-    let Operation::Write(req, _, _) = op else {
-        return 0;
-    };
     req.upsert_rows
         .iter()
         .flatten()
@@ -2046,6 +2137,8 @@ async fn commit_worker(
         // A single oversized request is allowed, and barriers retain their original ordering.
         const GROUP_DOCUMENT_BYTES: usize = 32 << 20;
         tokio::task::yield_now().await;
+        metrics::histogram!("blowfish_commit_queued_at_pickup")
+            .record((backlog.len() + receiver.len()) as f64);
         let pending = collect_pending(first, &mut backlog, &mut receiver, GROUP_DOCUMENT_BYTES);
         record_stage("batch", start);
         let stage = Instant::now();
@@ -2066,8 +2159,28 @@ async fn commit_worker(
             }
             record_stage("catch_up", stage);
         }
+        // Past half the limit, slow the commit rate toward the indexer's drain rate (see
+        // `drain::pace_ms`): a smooth delay on every group beats running into the limit, where
+        // all writers wait out a whole index pass together and the slowest see 429s.
+        let group_bytes: u64 = pending
+            .iter()
+            .map(|p| request_document_bytes(&p.request) as u64)
+            .sum();
+        let pace = drain::pace_ms(
+            group_bytes,
+            current.tail_bytes,
+            config.max_unindexed_bytes / 2,
+            config.max_unindexed_bytes,
+        );
+        if pace > 0 && current.tail_bytes < config.max_unindexed_bytes {
+            drop(current);
+            let stage = Instant::now();
+            tokio::time::sleep(std::time::Duration::from_millis(pace)).await;
+            record_stage("pace", stage);
+            current = state.lock().await;
+        }
         if current.tail_bytes >= config.max_unindexed_bytes {
-            let retry_ms = drain::retry_after_ms(current.tail_bytes);
+            let retry_ms = drain::retry_after_ms(wal.namespace(), current.tail_bytes);
             backpressure.record(current.created_at, retry_ms);
             let e = ApiError::new(429, "unindexed WAL exceeds backpressure limit")
                 .with_retry_after_ms(retry_ms);
@@ -2090,14 +2203,22 @@ async fn commit_worker(
         let stage = Instant::now();
         let mut batches = vec![];
         let mut results = vec![];
-        for p in &pending {
-            let Operation::Write(req, None, _activity) = &p.request else {
+        for (index, p) in pending.iter().enumerate() {
+            let Operation::Write(req, None, _activity, pre) = &p.request else {
                 unreachable!("barriers never reach the pipeline")
             };
-            match write::prepare(&working, req, None, resolved.take()) {
+            match write::prepare(
+                &working,
+                req,
+                None,
+                resolved.take(),
+                pre.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            ) {
                 Ok((batch, result)) => {
                     let stage = Instant::now();
-                    working.apply(&batch, 0);
+                    if index + 1 < pending.len() {
+                        working.apply(&batch, 0);
+                    }
                     record_stage("prepare_apply", stage);
                     batches.push(batch);
                     results.push(Ok(result));
@@ -2117,10 +2238,15 @@ async fn commit_worker(
             let (wal, entry) = (wal.clone(), entry.clone());
             tokio::spawn(async move { wal.stage(seq, &entry).await })
         };
+        let size = {
+            let entry = entry.clone();
+            tokio::task::spawn_blocking(move || serialized_size(&entry))
+        };
         flights.push_back(Flight {
             seq,
             entry,
             upload,
+            size,
             pending,
             results,
             start,
@@ -2457,6 +2583,7 @@ mod commit_group_tests {
                 ),
                 None,
                 activity,
+                PreSlot::default(),
             ),
             reply,
         }
@@ -2466,7 +2593,7 @@ mod commit_group_tests {
         pending
             .iter()
             .map(|p| {
-                let Operation::Write(req, _, _) = &p.request else {
+                let Operation::Write(req, ..) = &p.request else {
                     panic!("expected a write")
                 };
                 req.upsert_rows.as_ref().unwrap()[0]["id"].as_u64().unwrap()
