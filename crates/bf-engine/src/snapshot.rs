@@ -26,6 +26,10 @@ pub(crate) struct OpenHint {
     /// beside the WAL tail read, and are dropped if the tail shadows every requested ID (see
     /// [`crate::streaming::speculate`]).
     id_lookup: Option<Box<QueryRequest>>,
+    /// A cold strong ANN or BM25 query: it runs once on the checkpoint alone in the snapshot wave,
+    /// beside the WAL tail read, and the query's own run later finds its reads in the caches (see
+    /// [`SearchSpec`]).
+    search: Option<SearchSpec>,
     /// Every sub-query can return text hits using only compact row-to-ID maps.
     only_text_ids: bool,
     /// Filters of ANN sub-queries: their per-segment bitmaps are opened in the snapshot wave.
@@ -34,6 +38,42 @@ pub(crate) struct OpenHint {
     /// wave too, overlapping the WAL tail read.
     scan: Option<(String, std::sync::Arc<[f32]>, usize)>,
     config: crate::EngineConfig,
+}
+/// A cold strong ANN or BM25 query that runs on the checkpoint before the WAL tail is confirmed.
+///
+/// The checkpoint's files do not depend on the tail, and neither do most of the reads the search
+/// makes: the leaf scan, the exact-vector rerank, the winners' documents, the posting windows. So
+/// the snapshot wave runs the query itself on a checkpoint-only copy of the state and throws the
+/// answer away. Every read goes through the same single-flighted, immutable-keyed caches the real
+/// run reads, so the answer is identical by construction; a tail that shadows rows, or changes the
+/// ranking statistics, wastes only the bytes of reads it no longer needs. The copy carries one
+/// sentinel in its shadowed set so the planners take the tail-present plan (an ANN query then asks
+/// for the extra winners it needs to drop shadowed rows, which is the pool the real run reads).
+/// The run is bounded as one query is: it holds a query permit (and is skipped when none is free),
+/// lives inside the request's future, is dropped when the tail turns out to be empty (the real run
+/// then reads a smaller pool), and its error is ignored.
+#[derive(Clone)]
+struct SearchSpec {
+    request: Box<QueryRequest>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+/// The ID the speculative state shadows: no real row is named so.
+const SENTINEL: &str = "\u{0}blowfish-speculative-tail";
+/// Whether a cold open of `request` runs [`SearchSpec`]: one strong ANN or BM25 query.
+pub(crate) fn speculates_search(request: &QueryRequest) -> bool {
+    matches!(request.consistency, Consistency::Strong)
+        && request.queries.is_none()
+        && request.aggregate_by.is_none()
+        && request.limit.as_ref().and_then(Limit::per).is_none()
+        && match &request.rank_by {
+            Some(RankBy::Vector { exact: false, .. }) => true,
+            Some(rank) => {
+                let mut clauses = vec![];
+                crate::indexed::text_clauses(rank, &mut clauses);
+                !clauses.is_empty()
+            }
+            None => false,
+        }
 }
 /// Which part of the warm-up to run.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +139,7 @@ impl OpenHint {
             // concurrently with the snapshot, and a second hydration would duplicate its work.
             id_lookup: (prefetch_scan && crate::streaming::speculates(request))
                 .then(|| Box::new(request.clone())),
+            search: None,
             only_text_ids: true,
             filters: Vec::new(),
         };
@@ -163,6 +204,19 @@ impl OpenHint {
             ));
         }
         hint
+    }
+    /// Run `request` on the checkpoint during a cold open (see [`SearchSpec`]), holding `permits`.
+    pub(crate) fn speculate_search(
+        &mut self,
+        request: &QueryRequest,
+        permits: std::sync::Arc<tokio::sync::Semaphore>,
+    ) {
+        if speculates_search(request) {
+            self.search = Some(SearchSpec {
+                request: Box::new(request.clone()),
+                permits,
+            });
+        }
     }
     /// Open (and cache) segment metadata. Failures are ignored: the query reports them.
     #[allow(clippy::too_many_arguments)]
@@ -1005,6 +1059,39 @@ async fn catch_up_hinted_inner(
                     () = shadowed.notified() => {}
                 }
             };
+            // The search speculation reads the pool a tail needs, so it stops when there is none.
+            let empty_tail = tokio::sync::Notify::new();
+            let spec_state = hint.search.as_ref().map(|_| {
+                let mut copy = state.without_docs();
+                copy.shadowed.insert(Id::String(SENTINEL.into()));
+                std::sync::Arc::new(copy)
+            });
+            let search = async {
+                let (Some(plan), Some(copy)) = (hint.search.as_ref(), spec_state) else {
+                    return;
+                };
+                let Ok(permit) = plan.permits.clone().try_acquire_owned() else {
+                    return;
+                };
+                let (store, config, request) =
+                    (store.clone(), hint.config.clone(), plan.request.clone());
+                let mut context = hint.context.clone();
+                context.cold = true;
+                let run =
+                    crate::query_worker::run_io(tokio::runtime::Handle::current(), async move {
+                        let _permit = permit;
+                        crate::read_cache::scope(
+                            context,
+                            crate::indexed::execute(&store, &copy, &request, &config, false),
+                        )
+                        .await
+                        .map(drop)
+                    });
+                tokio::select! {
+                    _ = run => {}
+                    () = empty_tail.notified() => {}
+                }
+            };
             let tail = async {
                 let result = tail.await;
                 if let (Some(q), Ok((entries, _))) = (hint.id_lookup.as_deref(), &result)
@@ -1012,11 +1099,17 @@ async fn catch_up_hinted_inner(
                 {
                     shadowed.notify_one();
                 }
+                if let Ok((entries, _)) = &result
+                    && entries.is_empty()
+                {
+                    empty_tail.notify_one();
+                }
                 result
             };
             tokio::join!(
                 tail,
                 spec,
+                search,
                 hint.warm(
                     part,
                     store,

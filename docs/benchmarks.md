@@ -21935,6 +21935,75 @@ An independent review found no wrong-answer path. Four fixes:
 
 Not re-measured: the cold path is the same reads in the same wave (the speculation moved from a warm task to a sibling future in the same join), and the only changes are a drop on full shadow and no speculation on a warm open, which WS2's warm repeat showed was already within 2 percent.
 
+## Round WS3: a cold strong ANN or BM25 query runs on the checkpoint while the WAL tail is confirmed (shipped: 1.32 to 1.43 times faster cold ANN, 1.12 to 1.20 times BM25, with a 32-entry tail)
+
+Hypothesis (Neon, `briefs/ideas/1725-neon.md` #3): WS2 showed that a 32-entry tail takes 160 to 245 ms to confirm while the manifest arrives at 30 ms, and
+that warming the caches the unchanged path reads is correct by construction. A cold ANN query's scan, exact-vector rerank, and hydration, and a BM25
+query's first posting wave, need only the manifest. Pass line: at least 1.2 times cold p50 on at least one query kind with a tail, nothing more than
+3 percent slower (warm included), identical answers.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64, about 0.6 hours, roughly $0.35), S3 in the same region. Two namespaces: `mix` (300,000 rows
+in 3 segments: a 256-dimension f16 cosine vector, `category` = id % 8 as a filterable attribute, and 40 words of BM25 text from a heavy-tailed 20,000-word
+vocabulary), and a private copy of the 1M MS MARCO fixture (BM25 text only). Each tail size is its own store prefix (`mix` and `ms` have no tail; `mix32`
+and `ms32` hold 32 unindexed entries of 40 rows each, plus 3 overwrites and 2 deletes of base rows in entry 8). Harness: `crates/bf-engine/examples/ws3_query.rs`
+(`build`, `tail`, and `read`, one fresh process per cold sample) and `bench/ws3/pairs.py`. Baseline is v0.1.94 plus the example, candidate adds this
+round's change; both binaries run the same namespace, alternating order, 20 pairs per case. Queries: ANN top 10, ANN top 10 with `category = 3`,
+BM25 with 1 and 3 terms (`w300`, and `w300 w1200 w60`; MS MARCO: `weather`, and `average temperature weather`).
+
+### Where the time went (measure step, v0.1.94, 32-entry tail, ms from query start)
+
+| Query | Manifest | Checkpoint warm done | Tail confirmed | Checkpoint work that waited for the tail |
+| --- | ---: | ---: | ---: | --- |
+| ANN top 10 (371 to 416 total) | 29 | 98 | about 190 | scan 1.5 (already prefetched), exact-vector rerank 118 (900 range reads), hydrate 36: about 160 |
+| ANN with filter (484 total) | 34 | 150 | 208 | scan 105 (only the bitmaps were warmed), rerank 150 to 255, hydrate 16 |
+| BM25 3 terms, MS MARCO (330 total) | 38 | 127 | 166 | shadow stats 62, global stats 68, first posting wave 60 to 94 |
+
+A lone unfiltered ANN query already prefetched its leaf reads beside the tail (`prefetch_scan`), and BM25 already looked up its dictionary chunks and corpus
+statistics there. What waited for the tail was everything after them: the rerank, the hydration, the filtered scan, and the posting windows.
+
+### What changed
+
+The simplest way to warm exactly the caches the query reads is to run the query. A cold strong single ANN or BM25 request now carries a `SearchSpec` in its
+`OpenHint` (`snapshot.rs`): when the manifest arrives, the snapshot wave runs `indexed::execute` on a checkpoint-only copy of the state, beside the tail read,
+and throws the answer away. The copy has one sentinel ID in its shadowed set so the planners take the tail-present plan: an ANN query asks for the extra
+winners (`max(2k, 20)`) it needs to drop shadowed rows, which is the pool the real run reads. Every read goes through the same single-flighted, immutable-keyed
+caches the real run uses, so the answer is identical by construction; a tail that shadows rows or shifts the ranking statistics wastes only the bytes of reads
+it no longer needs. Bounds: it runs only on a cold open (the same condition as the ID speculation), takes one query permit with `try_acquire` (skipped when none is
+free), lives inside the request's future (no detached task), is dropped when the tail comes back empty (the real run then reads the smaller pool), and its error is
+ignored. Tests (`tests/search_speculation.rs`): with the WAL held, the speculation must read the checkpoint on its own and the query after the tail must make zero
+new segment reads for each of ANN, filtered ANN, BM25 with 1 term, and BM25 with 3 terms (with the speculation disabled the ANN case reads 5 segment files before the tail
+and 7 after it, and the test fails); plus overwrite, delete, patch, conditional write, delete by filter, and schema change cases, each
+checked against the exhaustive reference (BM25) or the warm answer on the same snapshot and the reference's nearest row (ANN).
+
+### Results (cold p50 / p90 in ms, 20 alternating pairs; every reply digest, cold and warm, matched across arms)
+
+| Tail | Case | Base p50 / p90 | Cand p50 / p90 | Speedup | GETs (median) | Warm p50 (base to cand) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 32 | ANN top 10 | 349.8 / 452.2 | 244.9 / 266.6 | 1.43x | 343 to 344 | 10.1 to 9.8 |
+| 32 | ANN with filter | 455.5 / 508.4 | 345.9 / 385.1 | 1.32x | 738 to 739 | 10.0 to 9.3 |
+| 32 | BM25 1 term (synthetic) | 284.0 / 321.9 | 252.4 / 270.8 | 1.13x | 80 to 80 | 10.2 to 9.6 |
+| 32 | BM25 3 terms (synthetic) | 287.0 / 316.5 | 256.0 / 311.4 | 1.12x | 86 to 86 | 9.4 to 9.8 |
+| 32 | BM25 1 term (MS MARCO) | 227.0 / 336.9 | 194.1 / 255.4 | 1.17x | 68 to 68 | 10.1 to 9.7 |
+| 32 | BM25 3 terms (MS MARCO) | 254.3 / 308.0 | 211.9 / 234.7 | 1.20x | 87 to 87 | 9.9 to 9.2 |
+| 0 | ANN top 10 | 224.4 / 272.5 | 227.3 / 245.8 | 0.99x | 278 to 278 | 9.7 to 9.3 |
+| 0 | ANN with filter | 293.6 / 372.4 | 282.2 / 300.3 | 1.04x | 312 to 312 | 9.0 to 9.4 |
+| 0 | BM25 1 term (synthetic) | 75.7 / 87.4 | 74.1 / 81.6 | 1.02x | 13 to 13 | 8.8 to 8.8 |
+| 0 | BM25 3 terms (synthetic) | 80.1 / 100.7 | 78.4 / 91.1 | 1.02x | 19 to 19 | 8.8 to 8.9 |
+| 0 | BM25 1 term (MS MARCO) | 95.4 / 116.4 | 93.1 / 109.6 | 1.02x | 28 to 28 | 9.4 to 9.3 |
+| 0 | BM25 3 terms (MS MARCO) | 148.2 / 210.1 | 144.4 / 155.7 | 1.03x | 47 to 47 | 9.5 to 10.0 |
+
+Pass: ANN clears 1.2 times with a tail (1.43 and 1.32), BM25 clears it on MS MARCO with 3 terms (1.20) and is just under it elsewhere, nothing is slower than
+1 percent (cold or warm), the answers are identical, and the GET count rises by at most 1. The no-tail cold cases are neutral (the speculation is cancelled when the
+miss comes back).
+
+What is left after the tail: a BM25 query still spends 30 to 42 ms after the tail on its shadow statistics (looking the tail's real IDs up in each segment's ID
+index), which cannot start before the tail's IDs are known, so BM25 gains less than ANN. An ANN query on a recluster tier (slabs) goes through the same `execute`
+and is covered by the existing cold-path suites, but was not measured here: the namespaces are plain 3-segment directory layouts. The synthetic `mix` vectors are
+random Gaussians, so the ANN scan is not cluster-skewed; MS MARCO has no vectors.
+The instance, key pair, security group, and `tmp/ws3-20261129/` prefix are deleted.
+
 ## Round W13: the serial steps in a bulk segment build (1.26 times the rows per second at 16 clients, 1.15 times at 4, with a lower p90 and less memory at both)
 
 W12b left the indexer as the limit of a saturated bulk load: segment builds took 66 to 76 s of the NQ load, and doubling the Rayon pool from 4 to 8

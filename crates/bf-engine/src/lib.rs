@@ -1161,6 +1161,9 @@ impl Engine {
             cached.is_none() && staged.is_none(),
         );
         hint.searching = staged.is_some();
+        if cached.is_none() && staged.is_none() {
+            hint.speculate_search(&request, self.0.queries.clone());
+        }
         let snapshot = async {
             let result = backend
                 .scope(
