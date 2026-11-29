@@ -892,6 +892,7 @@ impl PackedColumn {
         }
     }
     /// Append a vector for row `row` (rows must be pushed in ascending order).
+    #[cfg(test)]
     pub fn push(&mut self, row: u32, v: &[f32]) -> Result<(), ApiError> {
         self.dtype
             .pack(v, self.dims, &mut self.data)
@@ -957,8 +958,9 @@ fn filter_values(rows: &[&Document], name: &str) -> Vec<(Value, RoaringBitmap)> 
 }
 
 /// Pack attribute `name` of `rows` into a column, decoding rows in parallel (a row's vector
-/// arrives as base64 or a JSON array, and decoding it is most of the cost). Chunks join in row
-/// order, and the first failing row's error is the one returned, as in a serial loop.
+/// arrives as base64 or a JSON array, and decoding it is most of the cost). Every worker writes
+/// its rows straight into their place in one buffer, so the column is never held twice, and the
+/// first failing row's error is the one returned, as in a serial loop.
 fn pack_documents(
     rows: &[&Document],
     name: &str,
@@ -967,26 +969,50 @@ fn pack_documents(
 ) -> Result<PackedColumn, ApiError> {
     use rayon::prelude::*;
     const CHUNK: usize = 256;
-    let parts: Vec<Result<PackedColumn, ApiError>> = rows
+    let width = dims * dtype.width();
+    let present: Vec<Vec<u32>> = rows
         .par_chunks(CHUNK)
         .enumerate()
         .map(|(c, chunk)| {
-            let mut part = PackedColumn::new(dims, dtype);
-            for (i, row) in chunk.iter().enumerate() {
-                if let Some(v) = row.get(name).filter(|v| !v.is_null()) {
-                    part.push((c * CHUNK + i) as u32, &bf_types::decode_vector(v)?)?;
-                }
-            }
-            Ok(part)
+            (0..chunk.len())
+                .filter(|&i| chunk[i].get(name).is_some_and(|v| !v.is_null()))
+                .map(|i| (c * CHUNK + i) as u32)
+                .collect()
         })
         .collect();
-    let mut column = PackedColumn::new(dims, dtype);
-    for part in parts {
-        let part = part?;
-        column.rows.extend(part.rows);
-        column.data.extend(part.data);
+    let mut data = vec![0u8; present.iter().map(Vec::len).sum::<usize>() * width];
+    let mut slots = Vec::with_capacity(present.len());
+    let mut rest = data.as_mut_slice();
+    for part in &present {
+        let (slot, tail) = rest.split_at_mut(part.len() * width);
+        slots.push(slot);
+        rest = tail;
     }
-    Ok(column)
+    let results: Vec<Result<(), ApiError>> = present
+        .par_iter()
+        .zip(slots)
+        .map(|(part, slot)| {
+            let mut scratch = Vec::with_capacity(width);
+            for (k, &row) in part.iter().enumerate() {
+                let value = rows[row as usize].get(name).ok_or_else(corrupt)?;
+                scratch.clear();
+                dtype
+                    .pack(&bf_types::decode_vector(value)?, dims, &mut scratch)
+                    .map_err(index_error)?;
+                slot[k * width..(k + 1) * width].copy_from_slice(&scratch);
+            }
+            Ok(())
+        })
+        .collect();
+    for result in results {
+        result?;
+    }
+    Ok(PackedColumn {
+        dims,
+        dtype,
+        rows: present.concat(),
+        data,
+    })
 }
 
 /// One deterministic ANN recipe for new segments and restored independent ownership.
