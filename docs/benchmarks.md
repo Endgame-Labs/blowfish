@@ -20902,3 +20902,108 @@ Pass bar for the round (1.35x) is not met, and no grouping change was made.
 
 Cost: one c7gd.2xlarge for 0.67 h (03:14 to 03:54 UTC, about $0.25 plus a 60 GB volume). The instance is terminated, the key
 pair and security group are deleted, and the `tmp/w11-20261129/` prefix is empty.
+
+## Round W12: the serial commit worker is 1.6 times shorter, and a bulk load is now limited by the indexer (1.18 times faster at 16 clients, not the 1.3 the bar asked for)
+
+W11 left one lead: the commit worker spends about 140 ms of serial work per WAL entry on W4's full NQ load, which should cap
+a namespace near 7 entries per second however many clients write. This round measured that with enough clients, moved the
+work off the worker, and then found the next limit.
+
+### Method
+
+One on-demand c7gd.2xlarge (Graviton3, eight cores, 16 GiB, local NVMe), us-west-2, a private S3 prefix in the same region.
+W4's load: 537 prepared bodies of 5,000 rows (2,681,468 vectors, 1,024 dimensions, f16, cosine, base64 f32), the
+`write_admission.py --stages` wrapper, four Tokio and four Rayon workers, 4 GiB memory cache, default indexing, compaction, and
+backpressure (a 2 GB unindexed-WAL window), server and loader at nice 19, OS caches dropped before each run, one 1-row write a
+second into the same namespace (`w11_probe.py`), and a final strong `Count` that must equal the loaded rows plus the
+acknowledged probes (it did in all 27 runs). `w11_run.sh` takes `CLIENTS`; `w12_summary.py` prints one row per run. The base
+binary is v0.1.90 plus one metric (`blowfish_commit_queued_at_pickup`, the requests waiting at the worker when it picks one
+up). Arms alternate on the same instance, base and change, 2 runs each.
+
+### Measurement: the worker's cap is reached, and it is about 207 ms per entry
+
+| Clients | Rows/s | Entries/s | Write p50 / p90, ms | Queued at pickup (mean, max) | Peak RSS |
+| --- | ---: | ---: | --- | --- | ---: |
+| 4 (W11) | 22,874 | 4.6 | 827 / 1,077 | 0.34, 3 | 2.7 GB |
+| 8 | 17,776 and 18,035 | 3.6 | 2,207 / 2,309 | 3.4, 6 | 2.2 GB |
+| 16 | 24,107 | 4.8 | 3,301 / 3,428 | 6.3, 8 | 3.5 GB |
+
+At 16 clients the worker always has work (about six requests wait), so its serial path sets the pace: **207 ms per entry**
+(4.8 per second), not 140 ms. Mean milliseconds per entry: state-lock wait 49, prepare 65 (normalize 39, expand 5, extract 7,
+apply 4.5, clone 2), for_writes 4, conditional commit 27, replay 44. The 49 ms of lock wait is new information: the worker's
+own holds do not contend (it is one task), the indexer holds the lock for only about 2 s of a 100 s run (measured with a
+scratch hold timer), so the wait is most likely the commit task being rescheduled when four Tokio threads are busy (not isolated further) (HTTP parsing,
+and `Wal::stage` serializing and compressing about 100 ms of CPU per entry on them). At 8 clients the same delay showed up in
+the `batch` stage (99 ms for one `yield_now`), which is why 8 clients is slower than 4 on v0.1.90 (reproduced three times).
+
+### Change
+
+- **Rows are normalized before they queue.** A plain write of at least 64 KiB (no schema change, metric, deletes, or filters;
+  every attribute already in the schema) expands its columns, normalizes its ids and values, and checks its vectors on the
+  blocking pool, concurrently with other writers (`write::pre_normalize`, at most four expanded copies per namespace). The
+  worker uses those rows only if the schema it evaluates against equals the one they were checked against; otherwise, and
+  on any error or retry, it redoes the request in full, so errors and ordering are exactly what they were.
+- **Replay publishes instead of rebuilding.** The entry's JSON size is counted on the blocking pool while the payload uploads,
+  and after the conditional commit the entry's documents move into the state (no clone, no second serialization).
+- **Smaller serial steps.** The in-group `apply` runs only when a later request in the group needs it, and the batch takes
+  documents out of the working state instead of copying them.
+- **A backpressure 429 waits for the running index pass** (`drain::begin` and `drain::retry_after_ms`). The tail only shrinks
+  when a pass publishes, but the hint was the time to index the whole 2 GB tail (12.8 to 14.6 s, the same for all 16 clients)
+  while a pass over 1.5 GB at its measured rate has only about 7 s left on average. Without this, the faster worker only ran
+  into the wall sooner and idled: 59 of 129 s per client were retry sleeps.
+
+Per entry at 16 clients (mean ms): prepare 65 to 9, replay 44 to 15, lock wait 49 to 30 to 36; the conditional commit (28) is
+unchanged. With a 4 GB unindexed window (diagnostic arm below) the worker's cycle drops from 193 to 118 ms.
+
+### Paired results (alternating, same instance; two runs per arm)
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Lone write p50 / p90, ms | Peak RSS, GB | Retries |
+| --- | --- | ---: | --- | --- | ---: | ---: |
+| 16 | v0.1.90 | 23,441, 23,953, 23,489, 23,719 | 3,315 to 3,364 / 3,461 to 3,602 | 3,210 to 3,296 / 3,293 to 3,463 | 3.46 to 3.64 | 0 |
+| 16 | change | 28,345, 27,694 | 2,263, 2,225 / 4,905, 4,906 | 1,626, 1,598 / 3,187, 2,647 | 5.01, 5.04 | 152, 153 |
+| 4 | v0.1.90 | 22,957, 23,318, 23,337, 22,357 | 819 to 857 / 951 to 1,011 | 795 to 843 / 911 to 1,000 | 2.72 to 2.88 | 0 |
+| 4 | change | 27,056, 27,627 | 633, 639 / 897, 853 | 537, 513 / 782, 785 | 4.35, 4.47 | 16, 24 |
+| 8 | v0.1.90 | 18,035, 17,672 | 2,198, 2,217 / 2,258, 2,359 | 1,233, 1,255 / 1,294, 1,409 | 2.25, 2.19 | 0 |
+| 8 | change | 24,843 | 1,574 / 1,719 | 1,091 / 1,705 | 3.13 | 0 |
+
+Every run counted exactly the loaded rows plus its acknowledged probes. Against the pass bar:
+
+- **At least 1.3 times rows per second at 16 clients: not met, 1.18 times** (27,990 against 23,650). At 4 clients it is 1.19 times
+  (27,340 against 23,000), and at 8 clients 1.39 times (the base's dip at 8 is the starved-worker effect above).
+- **No worse at 4 clients, and p90 and the lone write not worse: met at 4 clients** (p90 and lone write p50 are lower), and met
+  at 8 and 16 clients for p50 and the lone write p50. **At 16 clients p90 is worse** (4.9 s against 3.5 s), because the
+  clients that get a 429 sleep until the index pass publishes.
+- **Peak RSS within 1.15 times: not met, 1.4 to 1.6 times at 4 and 16 clients** (1.35 times at 8). The change fills the whole
+  2 GB unindexed window (the base stays under it), and the indexer builds 100,000-row segments while it is full.
+
+### Why the load is now limited by the indexer
+
+Rows per second does not follow the worker any further because the **indexer's drain rate is the limit**: building the 27
+segments takes 74 to 76 s of wall time in every arm (`blowfish_segment_build_millis_total`), and the tail only shrinks when a
+pass publishes. The two diagnostic arms (16 clients, one run each, both binaries):
+
+| Arm | Rows/s | Write p50 / p90, ms | Peak RSS, GB | Retries |
+| --- | ---: | --- | ---: | ---: |
+| 4 GB window (`BF_MAX_UNINDEXED_BYTES`), v0.1.90 | 23,681 | 3,338 / 3,472 | 3.40 | 0 |
+| 4 GB window, change | **32,793 (1.38 times)** | 2,386 / 2,997 | 6.71 | 0 |
+| Flush at 1 GB (`BF_BULK_FLUSH_BYTES`), v0.1.90 | 23,728 | 3,320 / 3,488 | 3.43 | 0 |
+| Flush at 1 GB, change (without the 429 hint) | 23,513 | 1,761 / 14,833 | 4.99 | 64 |
+
+With room to run ahead the change loads 1.38 times faster, so the worker work is real; with the default window the load
+waits for the indexer. Before the 429 hint was changed the same binary measured 20,719 and 23,481 rows per second at 16 clients
+and 20,665 and 20,578 at 4 (p90 14.8 s at 16): faster writes alone made the load slower than v0.1.90 by hitting the wall and
+sleeping 13 s at a time.
+
+### What this means for the next round
+
+1. The commit worker is no longer the limit: its serial path is about 1.6 times shorter, and a lone write waits half as long
+   behind a bulk load (p50 3.2 s to 1.6 s at 16 clients).
+2. The next ingest lead is the indexer: the same load builds segments for 75 s of wall time on an eight-core machine while
+   writers wait. Overlapping segment builds, or indexing the first 1.5 GB while the next fills (a second flush slot), would
+   convert the 1.38 times diagnostic into the default. The 2 GB window is one eighth of memory by design, so a bigger window
+   is a memory trade (6.7 GB peak RSS), not a free change.
+3. The state-lock wait (30 to 55 ms per entry) is probably Tokio thread scheduling: `Wal::stage` serializes and compresses on
+   the Tokio threads. Moving that to the blocking pool is the cheapest remaining worker change.
+
+Cost: one c7gd.2xlarge for 1.45 hours (05:08 to 06:34 UTC, about $0.55 plus a 60 GB volume). The instance is terminated, the
+key pair and security group are deleted, and the `tmp/w12-20261129/` prefix is empty.

@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A bulk load's commit worker does 1.6 times less serial work per entry, and a lone write behind a bulk load waits half as long:** a plain write of 64 KiB or more is expanded and normalized on the blocking pool before it queues (the worker reuses the rows only when the schema is still the one they were checked against), the entry's size is counted while its payload uploads, and its documents move into the state at replay instead of being cloned. On a c7gd.2xlarge, W4's full NQ load at 16 clients ran 1.18 times faster (28.0K against 23.7K rows per second) with the lone write at 1.6 s against 3.2 s at p50; the load is now limited by the indexer, and peak RSS is 1.4 times higher because the writer fills the 2 GB unindexed window.
+- **A backpressure 429 tells the writer when the running index pass will publish, not when the whole unindexed tail would be indexed:** `Retry-After` was 12.8 to 14.6 s on a 2 GB tail while the pass had about 7 s left, so 16 clients slept 59 of 129 s.
+
 ## [0.1.90] - 2026-11-28
 
 ### Changed
