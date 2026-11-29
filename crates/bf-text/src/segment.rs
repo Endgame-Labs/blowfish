@@ -4273,3 +4273,7 @@ mod posting_cache_tests {
 #[cfg(test)]
 #[path = "experiments.rs"]
 mod experiments;
+
+#[cfg(test)]
+#[path = "bw36_measure.rs"]
+mod bw36_measure;
