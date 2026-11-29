@@ -21924,6 +21924,17 @@ Warm repeat (the same lookup again in the same process, median of 300 per sample
 (eq0, no tail): within 2 percent, as expected (a warm strong lookup is one HEAD probe, and the hint is built but not run). The run cost about 1.9 hours of one c7gn.2xlarge
 (roughly $1); the instance, key pair, security group, and `tmp/ws2-20261129/` prefix are deleted.
 
+### Addendum (Round WS2b): review fixes
+
+An independent review found no wrong-answer path. Four fixes:
+
+1. **Warm opens no longer speculate.** `OpenHint::for_request` builds the ID speculation only under the same condition that prefetches an ANN scan (a cold open: no resident checkpoint). With a resident checkpoint the query searches it concurrently with the snapshot, so a second hydration only duplicated decode and predicate work. Unit test: `snapshot::id_lookup_gate_tests`.
+2. **A tail that shadows every requested ID cancels the speculation.** The speculation now runs as its own future in the snapshot wave (`snapshot.rs`, beside the tail read and the warm tasks). When the tail is confirmed and its upserts and deletes (already resolved to IDs in the WAL batches) cover every requested ID, `streaming::tail_shadows_every_id` fires a `Notify` and the speculation is dropped at its next await. The seek and hydration already run in that order (hydration starts after the seek), so a cancel before the seek ends skips the row reads. A wrong answer from the predicate costs time only. This was cheap, so no separate cost measurement was needed. Unit test: `streaming::speculation_tests`; the slow-seek case in `tests/id_lookup_speculation.rs` checks the answer against the exhaustive evaluator.
+3. The `speculates` docstring now says it covers strong and eventual reads.
+4. **Tests that prove the speculation runs** (`tests/id_lookup_speculation.rs`): a probing `ObjectStore` holds every WAL read while a cold lookup runs, waits until segment reads appear (the query cannot finish without them), then releases the tail and asserts that the scan made zero new segment reads, for no tail and for a short tail. With `speculate` forced to a no-op both fail (1 read before the tail, 4 or 5 after). New cases: a multi-segment namespace whose first segment has `live_generation != 0` (asc and desc), and the conditional write and delete-by-filter case now asserts its result (its old comment was wrong: 300 % 7 = 6, so the condition held).
+
+Not re-measured: the cold path is the same reads in the same wave (the speculation moved from a warm task to a sibling future in the same join), and the only changes are a drop on full shadow and no speculation on a warm open, which WS2's warm repeat showed was already within 2 percent.
+
 ## Round W13: the serial steps in a bulk segment build (1.26 times the rows per second at 16 clients, 1.15 times at 4, with a lower p90 and less memory at both)
 
 W12b left the indexer as the limit of a saturated bulk load: segment builds took 66 to 76 s of the NQ load, and doubling the Rayon pool from 4 to 8
