@@ -40,6 +40,12 @@ pub struct ReindexOptions {
     pub batch_bytes: u64,
     /// Publish after this many converted indexes.
     pub batch_indexes: usize,
+    /// Publish after this many converted document and ID pairs. Each publication writes two
+    /// full manifests (the epoch claim and the swap), so one per segment makes a pass over N
+    /// segments write 2N manifests, quadratic in the namespace's size.
+    pub document_batch: usize,
+    /// Publish a partial document batch once its oldest conversion has waited this long.
+    pub batch_wait: std::time::Duration,
 }
 impl Default for ReindexOptions {
     fn default() -> Self {
@@ -47,6 +53,8 @@ impl Default for ReindexOptions {
             dry_run: false,
             batch_bytes: 1 << 30,
             batch_indexes: 32,
+            document_batch: 16,
+            batch_wait: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -306,6 +314,11 @@ impl Engine {
             .map_err(log_error)?
             .ok_or_else(|| ApiError::new(404, "namespace has no checkpoint"))?
             .1;
+        // Segments convert one at a time, which bounds memory, and their replacements publish
+        // together. A crash or a lost fence before a batch publishes leaves its converted objects
+        // unreferenced for GC, and the next pass converts those segments again.
+        let mut batch: Vec<Converted> = Vec::new();
+        let mut oldest = std::time::Instant::now();
         for seg in &latest.segments {
             if !segment::upgrade::needs_upgrade(store, seg).await? {
                 continue;
@@ -313,10 +326,23 @@ impl Engine {
             let converted =
                 crate::vector_locator::scope_manifest(&latest, convert_documents(store, ns, seg))
                     .await?;
-            let bytes = converted.bytes;
-            report.bytes_written += bytes;
-            // One segment per publication bounds memory and makes interrupted upgrades resumable.
-            self.publish_batch(&wal, ns, Batch::Documents(vec![converted]), &mut report)
+            report.bytes_written += converted.bytes;
+            if batch.is_empty() {
+                oldest = std::time::Instant::now();
+            }
+            batch.push(converted);
+            if batch.len() >= opts.document_batch.max(1) || oldest.elapsed() >= opts.batch_wait {
+                self.publish_batch(
+                    &wal,
+                    ns,
+                    Batch::Documents(std::mem::take(&mut batch)),
+                    &mut report,
+                )
+                .await?;
+            }
+        }
+        if !batch.is_empty() {
+            self.publish_batch(&wal, ns, Batch::Documents(batch), &mut report)
                 .await?;
         }
         report.seconds = t0.elapsed().as_secs_f64();
@@ -895,3 +921,6 @@ mod document_migration_tests;
 #[cfg(test)]
 #[path = "document_benchmark.rs"]
 mod document_benchmark;
+#[cfg(test)]
+#[path = "mb1_tests.rs"]
+mod mb1_tests;
