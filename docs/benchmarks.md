@@ -21634,3 +21634,33 @@ A fix would count the retained blocks against the byte budget, or keep one block
 ### Cost
 
 One c7gd.2xlarge on demand, 2.2 hours (12:08 to 14:18 UTC), about $0.8 plus a 60 GB volume. Terminated; the key pair, security group, and `tmp/w13-20261129/` prefix are deleted.
+
+### Addendum (Round W13b): prepared tail blocks now count against the vector budget
+
+**What held the memory.** `VectorCache` keeps one prepared `Block` per (namespace identity, attribute), and a block's rows hold `Arc<Vector>`s, so a block keeps its vectors alive even
+after the clock cache evicts them. The identity is a pointer that changes with writes, so during a load every new snapshot is a new key and up to `LATEST = 16` blocks lived at once, each
+up to the whole vector budget (one sixth of the 4 GiB memory cache, 683 MB), none of it counted. 16 times 683 MB is the 10 to 13 GB seen.
+
+**Change** (`tail.rs` only). The vector budget is split in half: the decoded-vector cache gets one half, and retained blocks get the other, charged at the same per-vector weight plus the row
+entry, so the two never hold more than the budget together (a unit test checks this over 40 namespaces times 3 snapshots). A superseded slot leaves the map and releases its charge as soon as a
+newer snapshot replaces it (a query still holding the old block keeps only that block alive, uncharged, until it finishes). A block that does not fit is refused (the per-row path serves the
+snapshot); a new block that would overflow evicts other slots first. `fits` now asks for the tail to fit the block half.
+
+**Measured** (same c7gd.2xlarge, Rayon pool 8, ANN query every 2 s during the load, arms alternating, two runs each; base is v0.1.92, W13 is `0d1cc62`, W13b is this commit):
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Query p50 / p90 during the load, ms | Peak RSS, GB |
+| --- | --- | --- | --- | --- | --- |
+| 4 | v0.1.92 | 28,565, 28,832 | 618, 613 / 904, 890 | 426, 451 / 959, 782 | 6.58, 5.49 |
+| 4 | W13 | 32,409, 34,874 | 545, 516 / 718, 675 | 1,759, 599 / 2,202, 2,174 | 12.68, 11.19 |
+| 4 | W13b | 31,934, 33,971 | 567, 533 / 705, 700 | 359, 387 / 551, 548 | 3.41, 3.40 |
+| 16 | v0.1.92 | 30,637, 30,511 | 2,498, 2,508 / 3,519, 3,495 | 486, 442 / 932, 1,014 | 6.03, 5.69 |
+| 16 | W13 | 37,093, 30,205 | 2,111, 2,280 / 2,673, 3,897 | 482, 683 / 753, 1,465 | 5.56, 6.77 |
+| 16 | W13b | 38,299, 37,549 | 2,013, 2,070 / 2,634, 2,673 | 486, 455 / 819, 897 | 4.90, 4.86 |
+
+- **Peak RSS at most 1.1 times v0.1.92's: met** (4 clients 3.40 against 6.04 GB, 0.56 times; 16 clients 4.88 against 5.86 GB, 0.83 times). W13 without the fix was 2.0 times at 4 clients.
+- **Rows per second at 16 clients, at least 1.2 times: met, 1.24 times** (37,924 against 30,574). At 4 clients 1.15 times. (The two W13 runs at 16 clients, 37.1K and 30.2K, show run-to-run noise on this instance.)
+- **Query p90 during the load not worse: met** (4 clients 550 against 870 ms; 16 clients 858 against 973 ms), and the query count in the load rose from 23 or 24 on W13 to 32 or 35 at 4 clients.
+- Every run's final `Count` was right, the id-range and id-`In` filters were identical row for row, ANN top 1 identical, and the top-10 overlap 0.982 to 0.990 (the usual run-to-run spread).
+
+Cost: one c7gd.2xlarge on demand, about 1.3 hours, about $0.5. Terminated; the key pair, security group, and `tmp/w13b-20261129/` prefix are deleted.
+
