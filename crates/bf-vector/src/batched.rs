@@ -90,10 +90,14 @@ fn configure_thread() {
     READY.with(|_| {});
 }
 
-/// Whether the CPU has native ARM BF16 matrix instructions.
+/// Whether the CPU has native BF16 matrix instructions that Round T8 and Round XB1 reviewed:
+/// ARM NEON BFDOT, or x86 AVX-512 BF16 (NumKong's Genoa family: Sapphire Rapids and Zen 4).
 /// Callers can retain an ordinary f32 path on other processors.
 pub fn bf16_matrix_accelerated() -> bool {
-    Kernels::get().capability == numkong::cap::NEONBFDOT
+    matches!(
+        Kernels::get().capability,
+        numkong::cap::NEONBFDOT | numkong::cap::GENOA
+    )
 }
 
 /// Rows rounded to BF16 once, with conservative norms of each row and its rounding error.
@@ -349,6 +353,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Round XB1's guarded sweep: for every output width 1..=130, many row counts, and the
+    /// production dimensions, the dispatched multiply must write exactly rows x columns floats
+    /// (canaries before and after the output stay intact, and no output cell is left unwritten),
+    /// leave its inputs and the packed centers unchanged, and stay inside the dot certificate.
+    #[test]
+    fn guarded_matrix_sweep_writes_only_the_output_and_meets_the_certificate() {
+        const CANARY: u32 = 0x7fc0_dead;
+        const GUARD: usize = 1024;
+        let kernels = Kernels::get();
+        println!(
+            "certified BF16 capability: {:#x} (NEONBFDOT {:#x}, GENOA {:#x})",
+            kernels.capability,
+            numkong::cap::NEONBFDOT,
+            numkong::cap::GENOA
+        );
+        let (mut worst_error, mut worst_ratio, mut calls) = (0f64, 0f64, 0usize);
+        for dims in [96usize, 384, 768, 1024, 1536] {
+            let data: Vec<Vec<f32>> = (0..300 + 130)
+                .map(|i| {
+                    (0..dims)
+                        .map(|d| ((i * 7919 + d * 104729) as f64).sin() as f32 * 0.1)
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<_> = data.iter().map(Vec::as_slice).collect();
+            let all_rows = Bf16DotRows::new(&refs[130..]);
+            for count in 1..=130usize {
+                let centers = Bf16DotCenters::new(&refs[..count]);
+                let packed_before = centers.packed.clone();
+                for rows in [
+                    1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65,
+                    127, 128, 129, 255, 256, 257, 300,
+                ] {
+                    let selected: Vec<usize> = (0..rows).collect();
+                    let mut input = Vec::new();
+                    for r in &selected {
+                        input.extend_from_slice(&all_rows.data[r * dims..(r + 1) * dims]);
+                    }
+                    let input_before: Vec<u16> = input.iter().map(|x| x.0).collect();
+                    let mut out = vec![f32::from_bits(CANARY); GUARD + rows * count + GUARD];
+                    // SAFETY: the same contract as Bf16DotCenters::dots, except that the
+                    // output sits inside guard regions so any stray store is observed.
+                    unsafe {
+                        (kernels.dots)(
+                            input.as_ptr(),
+                            centers.packed.as_ptr().cast(),
+                            out.as_mut_ptr().add(GUARD),
+                            rows,
+                            count,
+                            dims,
+                            dims * 2,
+                            count * 4,
+                        );
+                    }
+                    calls += 1;
+                    let canary = |x: &f32| x.to_bits() == CANARY;
+                    assert!(
+                        out[..GUARD].iter().all(canary),
+                        "write before output: dims={dims} cols={count} rows={rows}"
+                    );
+                    assert!(
+                        out[GUARD + rows * count..].iter().all(canary),
+                        "write past output: dims={dims} cols={count} rows={rows}"
+                    );
+                    assert!(
+                        !out[GUARD..GUARD + rows * count].iter().any(canary),
+                        "unwritten output cell: dims={dims} cols={count} rows={rows}"
+                    );
+                    assert!(
+                        input.iter().map(|x| x.0).eq(input_before.iter().copied()),
+                        "input changed: dims={dims} cols={count} rows={rows}"
+                    );
+                    assert!(
+                        centers
+                            .packed
+                            .iter()
+                            .zip(&packed_before)
+                            .all(|(a, b)| a.0 == b.0),
+                        "packed centers changed: dims={dims} cols={count} rows={rows}"
+                    );
+                    for r in [0, rows / 2, rows - 1] {
+                        let (a, b, ea, eb) = (
+                            all_rows.norm_upper(r),
+                            centers.max_norm_upper(),
+                            all_rows.error_upper(r),
+                            centers.max_error_upper(),
+                        );
+                        let ne = (dims as f64 + 32.) * f64::from(f32::EPSILON);
+                        let bound =
+                            ea * b + eb * a + ea * eb + ne / (1. - ne) * (a + ea) * (b + eb);
+                        for c in 0..count {
+                            let exact: f64 = data[130 + r]
+                                .iter()
+                                .zip(&data[c])
+                                .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                                .sum();
+                            let error = (f64::from(out[GUARD + r * count + c]) - exact).abs();
+                            assert!(
+                                error <= bound,
+                                "dims={dims} cols={count} rows={rows} row={r} center={c}"
+                            );
+                            worst_error = worst_error.max(error);
+                            worst_ratio = worst_ratio.max(error / bound);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "XB1 guarded sweep: {calls} calls, largest dot error vs f64 {worst_error:.12}, largest error/bound {worst_ratio:.6}"
+        );
     }
 
     #[test]
