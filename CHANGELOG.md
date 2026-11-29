@@ -6,6 +6,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
+- **Cold strong ID lookups are 1.4 to 1.7 times faster.** A cold `id Eq` or short `id In` query (up to 256 IDs) with `consistency: strong` waited for the unindexed WAL tail to be confirmed before it began seeking the IDs in the checkpoint and reading their rows, about a third of the query. It now starts that seek and row read as soon as the manifest arrives, in parallel with the tail, warming the same caches the unchanged read path then uses, so answers are computed exactly as before. On S3 with a 32-entry tail, p50 is 1.37 to 1.48 times faster; with an 8-entry tail, 1.60 to 1.66 times; with no tail, 1.20 to 1.31 times. It runs only when the namespace is opened cold, and it is dropped when the tail rewrites every requested ID.
+
 - **A document reindex writes 16 times fewer manifest bytes.** `blowfish reindex` converted documents one segment at a time and published each one in its own fenced transaction (two full manifest writes per segment), so a pass over N segments wrote 2N manifests. On a 100M-row namespace with 1,787 segments and a 46.5 MB manifest, that is about 166 GB of manifest writes. Segments still convert one at a time, but their replacements now publish 16 at a time (or every 30 seconds). On 256 segments, manifest bytes fall from 25.5 to 1.58 MB, the pass from 29.1 to 3.2 s, and query p50 during it from 37.7 to 19.5 ms. A crash before a batch publishes leaves its converted objects for GC, and the next pass converts them again.
 
 ## [0.1.94] - 2026-11-29
