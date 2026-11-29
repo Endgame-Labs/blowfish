@@ -21756,6 +21756,58 @@ Recall stays 0.05 to 0.16 below base at `ef` 125 (0.9732) and below 0.93 even th
 
 **Shipped:** no behavior change. The hidden hooks (`warm_graph/experiment.rs`, `Scratch::beam_ids`) and `the round's mask example (on the round's branch, not merged)` stay for a later round. Runtime for the whole round on the M4: about 20 minutes of builds and traces, 25 minutes of sweeps.
 
+## Round G36: the warm vector request path around the walk (M4): the three layers are 11 percent of server CPU, and built and measured together they give 1.02 times, so nothing ships
+
+**Question (Neon, `briefs/ideas/2125-neon.md` #4):** the in-process walk with the exact f16 rerank runs about 31,600 q/s at `ef` 125 (G34), and the HTTP server about 18,000 (G23). Would an exact fast float parser for the `rank_by` vector, a synchronous rerank from the mapped slab with each slab's CRC checked once, and a lighter `query_ids` close that gap (modeled 1.30 times at `ef` 125, 1.40 at `ef` 64)? Stop if the three together are under 20 percent of server CPU.
+
+**Setup:** the Apple M4 (shared Mac mini, 10 cores, 16 GB), full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries), the frozen v0.1.19 fixture (store and `data/`; the Mac fetched it from the bucket with presigned URLs, because the tailnet link to this VM ran at 2 MB/s), release binaries, indexing off, the graph promoted the ordinary way (`g15_promote.py`, 22 minutes to usable), IDs only, the native driver (`native_drive`, 16 connections, 10 seconds per arm after a serial quality pass over 1,000 queries). `ef` was pinned by a temporary file the server re-read every 250 ms, and every arm pair ran on **one promoted server** through a second temporary switch file, so both arms used one graph (G35: builds are nondeterministic). Neither hook is in the tree. The profiles are macOS `sample` (8 seconds, 1 ms) of the server under load; `g36_sample.py` partitions the busy samples (parked leaves removed) by the nearest named frame going up from each leaf.
+
+### 1. Profile (v0.1.95's code path; share of busy server samples)
+
+| Layer | `ef` 125, `top_k` 10 | `ef` 64, `top_k` 10 | `ef` 125, `top_k` 100 |
+|---|---:|---:|---:|
+| Walk (`search_prefetched`: screen, SQ8, visited set, beam) | 56.1 | 40.7 | 42.6 |
+| **JSON number parse and vector element visitor** (`serde_json::de`, `Element`) | **7.2** | **11.5** | **4.0** |
+| Rerank: futures, `BTreeMap`, `try_join_all`, `measure_phase` | **0.2** | 0.3 | 0.2 |
+| Rerank: per-row CRC32 | **0.3** | 0.0 | 0.1 |
+| Rerank: mapped read, f16 decode, distance (inherent) | 14.1 | 22.3 | 28.9 |
+| **`ids_path` layer** (heat `observe` 0.1, WAL probe 0.4, `thread_cpu` 0.7, the rest 2.3) | **3.5** | 3.7 | 3.7 |
+| Rayon workers idle in `swtch_pri` (not the query path) | 8.7 | 16.5 | 26.2 |
+| Socket write and read, hyper, tokio, allocator, and the rest | 9.8 | 12.5 | 5.8 |
+
+Neon's three numbers: the JSON parse is 7.2 percent (his 9), the rerank futures and CRC together are 0.5 percent (his 8.6: the 2.6 percent that G23 measured for the CRC is 0.3 here, with the aarch64 hardware instruction, and the futures are 0.2), and the `ids_path` overhead is 3.5. **Together they are 11 percent of busy server CPU at `ef` 125 (15 at `ef` 64, 8 at `top_k` 100), under the brief's 20 percent line**, so the ceiling if all three cost nothing is 1.13 times at `ef` 125 and 1.18 at `ef` 64, not 1.30 and 1.40. Most of the rerank's 14 to 29 percent is reading 30 or 100 full vectors, decoding f16, and the distance: that is the work, not wrapper overhead.
+
+The gap between 31,600 q/s in process and about 18,500 over HTTP is not mostly these layers. The rest is the socket and HTTP framing (10 to 12 percent), the rayon idle spin below, and the driver and server sharing the same 10 cores (the driver took 0.2 cores).
+
+**Idle rayon workers burn 9 to 26 percent of the server's busy samples.** `cthread_yield` under `rayon_core::registry::WorkerThread::wait_until_cold` (the eight rayon workers, parked in a yield loop) is 7,437 of 8,425 `swtch_pri` samples at `top_k` 100; the tokio blocking pool's `parking_lot` lock (the older G23 finding: about 850 samples here, from `ann_dir::search`'s `spawn_blocking` and the pool's own wait) is the rest. A warm graph query never uses rayon. This inflates the server CPU per query that the drivers report (`cpu_us`) and may take cycles from the reactors on a 10-core machine; I did not test it (it needs a server restart, and so a new 22-minute promotion). A later round could try fewer rayon workers on a warm-graph server, or a sleep in place of the yield, and compare q/s on one promoted server.
+
+### 2. What I built anyway (commits 1a764a9, 788ab1a, and 6ded912; reverted in the branch tip)
+
+All three layers, each behind one bit of the temporary switch, so that the A/B could run on one graph:
+
+1. **An exact fast parse of the vector** (`fastvec.rs`): `serde_json` as this workspace builds it (no `float_roundtrip`) computes a JSON number as `significand as f64`, times or divided by an exact power of ten. The parser ran that same arithmetic on the same digits for numbers of up to 19 significant digits and a power of ten of at most 22, and declined (the whole body goes to `serde_json`) on anything else. It found the array as the one `"ANN",[` or `"kNN",[` in the body, parsed it, parsed the body with the array replaced by `[0]`, and put the floats back only if the request's own vector was that placeholder. Tests: bit-for-bit equality with `serde_json` on edge floats (Q3's `1.0000000596046449` and its neighbors, `-0.0`, integers, exponents) and on 200,000 random `f32` values written as the shortest `f64` text, and equal parse results (or equal errors) for decoys and malformed bodies. (Floats with a power of ten past 22, such as `1e-45`, would have gone the ordinary way.)
+2. **A rerank that checks each stored row's checksum on its first read, and not on every later one, for a mapped local store** (`RangeRead::local_immutable`, a bit set per cluster in `Index`), with the slab grouping as one sorted vector and each future polled in place. **What it detects:** a row corrupted on disk before the process first read it (the first read checks it, as before), at the first query that touches it. **What it no longer detects:** a bit flip in memory, or a change to the file's bytes, after a row's first read while the index is open. The index lives as long as its graph entry. Reads from object storage, the disk cache, and one-pass scans (`bypass`) kept a checksum on every read, and a test covered both kinds of source. A whole-slab check at map time would have read the full 5.5 GB vector section at open, and so lost the mapping's laziness on a 16 GB machine, which is why the check was per row at first read.
+3. **A lighter `query_ids`**: the WAL probe first and then the search (no `tokio::join!`, no `Arc<AtomicU64>`), and `thread_cpu` read on one query in 16 (it feeds only the heat tracker's baseline for a graph that is not yet ready).
+
+### 3. Measurement (one promoted server, order O N N O O N N O, `top_k` 10 and 100, 10 seconds per arm; O is v0.1.95's path (switch 0), N all three (switch 7))
+
+| `ef` | `top_k` | arm | q/s (runs) | median | server CPU per query | p50 (ms) | recall@10 |
+|---:|---:|---|---|---:|---:|---:|---:|
+| 125 | 10 | O | 18,518; 18,570; 18,479; 18,463; 18,508; 17,335 | **18,494** | 475 us | 0.73 | 0.9649 |
+| 125 | 10 | N | 18,954; 18,912; 18,877; 18,903 | **18,908** (**1.022x**) | 466 us | 0.70 | 0.9649 |
+| 64 | 10 | O | 22,417; 22,345; 22,452; 22,346 | **22,382** | 392 us | 0.61 | 0.9473 |
+| 64 | 10 | N | 22,984; 22,858; 22,891; 22,945 | **22,918** (**1.024x**) | 380 us | 0.59 | 0.9473 |
+| 125 | 100 | O | 10,349; 10,410; 10,401; 10,375 | **10,388** | 879 us | 1.32 | 0.9540 |
+| 125 | 100 | N | 10,542; 10,484; 10,490; 10,493 | **10,492** (**1.010x**) | 866 us | 1.31 | 0.9540 |
+
+The response SHA-256 over all 1,000 quality-pass queries is identical in every arm (`aadf5857…` at `ef` 125, `629bcae7…` at `ef` 64, `d5ed4b75…` at `top_k` 100), and recall is unchanged. Ablation at `ef` 125, `top_k` 10 (two runs each, same server): the fast parse alone 18,716 (1.012x), the rerank alone 18,622 (1.007x), the light `query_ids` alone 18,047 (0.976x, noisy: 18,495 and 17,598), none 18,494.
+
+**Not passed:** the bar was 1.25 times at `ef` 125 (1.30 at `ef` 64), and the three layers together give 1.02 times at both. The parse is worth about 1 percent of q/s where its profile share is 7 to 11 percent; I did not separate why (the replacement still scans the body, copies it once, and parses it a second time with the placeholder). **Shipped: nothing.** The checksum-once rerank also weakens an integrity check for 0.5 percent of CPU, which is the wrong trade. The tree's code is v0.1.95's (8b9a5f0) plus `g36_arms.py` and `g36_sample.py` (the switch they name is not in the tree).
+
+**For a later round:** (a) the rayon idle spin above (9 to 26 percent of busy samples); (b) the rerank's own 14 to 29 percent: a fused f16 dot over the mapped bytes, with no decode into a `Vec<f32>` (`extend_f16` is 4 to 6 percent by itself, `memmove` and `memset` about 2 more); (c) the HTTP framing, which is 10 to 12 percent and outside this round's crates.
+
+Cleanup: the M4 run directory (fixture, store, binaries, samples) is deleted and nothing of mine runs there; the fixture was fetched to the Mac with presigned URLs for 25 GB of S3 transfer (about $2.3); no EC2; no bucket writes; `.scratch/g36` removed.
+
 ## Round W12c: pacing that only waits when the indexer is draining: killed (16 clients write p90 3.2 s against 4.2 s, but rows per second 8 percent lower)
 
 Not merged: neither W12c's rule nor W12d's beat v0.1.92's pacing at 16 clients, so v0.1.92's pacing stays.
