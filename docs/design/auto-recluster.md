@@ -125,7 +125,7 @@ The indexer evaluates this after each publication, from manifest numbers only, s
    rebuild (RV2 deleted it).
    **Retrain (`shrunk`).** A repack keeps the leaves, so each holds fewer rows as rows go, and the probe budget
    (which follows the stored rows over the leaf count) grows to compensate. At matched recall a repacked NQ tier
-   costs about 4% of throughput at 40% deleted, 12% at 60%, and 23% at 80%, against a tier retrained over the live
+   costs 5 to 9% of throughput from 20% to 60% deleted and 23% at 80%, against a tier retrained over the live
    rows. So when the base holds under half the rows its leaves were trained over (`RETRAIN_SHARE`), the trigger
    builds a new base over the live rows instead of repacking, with new coarse cells. The trained-over count is the
    base's `coarse_rows`, which a repack copies, so the rule counts the deletes of earlier repacks too and needs no

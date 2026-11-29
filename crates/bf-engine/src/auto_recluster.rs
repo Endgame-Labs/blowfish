@@ -51,8 +51,8 @@ const MERGE_SHARE: f64 = 0.5;
 /// this much masked.
 pub(crate) const REPACK_SHARE: f64 = 0.10;
 /// Repacking keeps the leaves, so each one holds fewer rows as rows go (round RV2: at matched
-/// recall a repacked NQ tier costs 4 percent of throughput at 40 percent deleted, about 12 at
-/// 60, and 23 at 80). Once the base holds this share fewer rows than its leaves were trained
+/// recall a repacked NQ tier costs 5 to 9 percent of throughput from 20 to 60 percent deleted,
+/// and 23 at 80). Once the base holds this share fewer rows than its leaves were trained
 /// over, the tiers are rebuilt instead (a base over the live rows, with new coarse cells and
 /// leaves).
 pub(crate) const RETRAIN_SHARE: f64 = 0.5;

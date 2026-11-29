@@ -12,7 +12,7 @@ ROOT=${ROOT:-$HOME/rv1}; EX=${EX:-$ROOT/rv1_repack}; BIN=${BIN:-$ROOT/blowfish};
 HERE=$(cd "$(dirname "$0")" && pwd); export PATH=$HOME/.local/bin:$PATH
 run() { taskset -c 0-5 "$EX" "$@"; }
 start() {
-  env ${NPROBE:+BLOWFISH_ANN_NPROBE=$NPROBE} BLOWFISH_INDEXING=${INDEXING:-false} BLOWFISH_CACHE_MEMORY_BYTES=3221225472 BLOWFISH_RETENTION_MS=3600000 \
+  env ${NPROBE:+BLOWFISH_ANN_NPROBE=$NPROBE} BLOWFISH_INDEXING=${INDEXING:-false} ${CACHE_ENV:-BLOWFISH_CACHE_MEMORY_BYTES=3221225472} BLOWFISH_RETENTION_MS=3600000 \
     nohup taskset -c 0-5 "$BIN" serve --listen 127.0.0.1:18100 --storage-url "file://$1" >"logs/server-$2.log" 2>&1 &
   echo $! >server.pid
   until curl -s -o /dev/null http://127.0.0.1:18100/; do sleep 0.2; done
@@ -25,8 +25,8 @@ sweep)
   [ -d "$D" ] || { echo "run 'KEEP=1 run.sh arm $TAG $MODE' first"; exit 1; }
   for NP in "$@"; do
     NPROBE=$NP start "$ROOT/$D" "$TAG-$MODE-np$NP"
-    taskset -c 6,7 uv run --with numpy python -I "$HERE/snap.py" "del/$TAG.truth.npy" --queries data/queries.npy --out "results/$TAG-$MODE-np$NP.snap.json" | sed "s/^/np=$NP /" | tee -a "results/sweep-$TAG-$MODE.txt"
-    taskset -c 6,7 uv run --with numpy python -I "$ROOT/nq/measure.py" data --tag "$TAG-$MODE-np$NP" --parts latency,throughput --clients 16 --cpus 6,7 --out "results/$TAG-$MODE-np$NP.jsonl" | tail -1 | sed "s/^/np=$NP /" | tee -a "results/sweep-$TAG-$MODE.txt"
+    taskset -c 6,7 uv run --with numpy python -I "$HERE/snap.py" "del/$TAG.truth.npy" --queries data/queries.npy --out "results/$TAG-$MODE-np$NP.snap.json" | sed "s/^/np=$NP /" | tee -a "results/sweep-$TAG-$MODE${SWEEPTAG:-}.txt"
+    taskset -c 6,7 uv run --with numpy python -I "$ROOT/nq/measure.py" data --tag "$TAG-$MODE-np$NP" --parts latency,throughput --clients 16 --cpus 6,7 --out "results/$TAG-$MODE-np$NP.jsonl" | tail -1 | sed "s/^/np=$NP /" | tee -a "results/sweep-$TAG-$MODE${SWEEPTAG:-}.txt"
     stop
   done ;;
 grow)

@@ -88,8 +88,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             // A file of little-endian u32 ids (written by bench/rv2/mkdel.py).
             let raw = std::fs::read(args.get(3).ok_or("delete-file needs a FILE of u32 ids")?)?;
             let ids: Vec<u32> = raw
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect();
             for chunk in ids.chunks(200_000) {
                 let body = serde_json::json!({ "deletes": chunk });
