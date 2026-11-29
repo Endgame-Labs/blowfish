@@ -86,10 +86,58 @@ fn common_prefix(a: &str, b: &str) -> usize {
     (0..=n).rev().find(|&i| b.is_char_boundary(i)).unwrap_or(0)
 }
 
-/// Decode one chunk's pairs, which `fence` must begin.
-pub(super) fn decode(blob: &[u8], fence: &[u8]) -> io::Result<Vec<(Box<str>, u64)>> {
+/// One decoded chunk: each distinct subword once, with the handles sharing it. A pair costs
+/// 8 bytes here, not a copied word plus a handle.
+#[derive(Debug, Default)]
+pub(super) struct Chunk {
+    /// `(subword, start)` ascending; a group's handles are `handles[start..next start]`.
+    groups: Vec<(Box<str>, u32)>,
+    handles: Vec<u64>,
+}
+
+impl Chunk {
+    /// Handles of terms having a subword equal to `text`, or starting with it.
+    pub(super) fn lookup<'a>(
+        &'a self,
+        text: &'a str,
+        prefix: bool,
+    ) -> impl Iterator<Item = u64> + 'a {
+        let first = self.groups.partition_point(|(w, _)| &**w < text);
+        let matching = self.groups[first..].iter().take_while(move |(w, _)| {
+            if prefix {
+                w.starts_with(text)
+            } else {
+                &**w == text
+            }
+        });
+        let count = matching.count();
+        let (start, end) = if count == 0 {
+            (0, 0)
+        } else {
+            let end = match self.groups.get(first + count) {
+                Some(g) => g.1 as usize,
+                None => self.handles.len(),
+            };
+            (self.groups[first].1 as usize, end)
+        };
+        self.handles[start..end].iter().copied()
+    }
+
+    /// Bytes this chunk holds resident, with allocator overhead.
+    pub(super) fn bytes(&self) -> usize {
+        self.groups
+            .iter()
+            .map(|(w, _)| w.len() + std::mem::size_of::<(Box<str>, u32)>() + 16)
+            .sum::<usize>()
+            + self.handles.len() * 8
+            + 64
+    }
+}
+
+/// Decode one chunk, which `fence` must begin.
+pub(super) fn decode(blob: &[u8], fence: &[u8]) -> io::Result<Chunk> {
     let mut c = Cursor::new(blob);
-    let mut out = Vec::new();
+    let mut out = Chunk::default();
     let mut word = String::new();
     while c.at < blob.len() {
         let shared = varint(&mut c)? as usize;
@@ -105,9 +153,10 @@ pub(super) fn decode(blob: &[u8], fence: &[u8]) -> io::Result<Vec<(Box<str>, u64
         if word.is_empty() || count == 0 || count > blob.len() {
             return Err(invalid("invalid subword group"));
         }
-        if out.is_empty() && word.as_bytes() != fence {
+        if out.groups.is_empty() && word.as_bytes() != fence {
             return Err(invalid("subword chunk does not begin at its fence"));
         }
+        let start = out.handles.len();
         let mut offsets = Vec::with_capacity(count);
         let mut offset = 0u64;
         for i in 0..count {
@@ -121,14 +170,14 @@ pub(super) fn decode(blob: &[u8], fence: &[u8]) -> io::Result<Vec<(Box<str>, u64
                 .ok_or_else(|| invalid("subword handle overflow"))?;
             offsets.push(offset);
         }
-        let word: Box<str> = word.as_str().into();
         for offset in offsets {
             let df = u64::from(varint(&mut c)?);
             if df == 0 || df > DF_MASK {
                 return Err(invalid("invalid subword document frequency"));
             }
-            out.push((word.clone(), (offset << DF_BITS) | df));
+            out.handles.push((offset << DF_BITS) | df);
         }
+        out.groups.push((word.as_str().into(), start as u32));
     }
     Ok(out)
 }
