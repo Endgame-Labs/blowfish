@@ -110,14 +110,14 @@ fn proto(
     let mut cur_len = u32::MAX;
     let mut cur = [0.0f32; 16];
     let fill = |len: u32, cur: &mut [f32; 16]| {
-        for s in 1..ngroups {
+        for (s, slot) in cur.iter_mut().enumerate().take(ngroups).skip(1) {
             let mut acc = 0.0f32;
             for (i, td) in tds.iter().enumerate() {
                 if s >> i & 1 != 0 {
                     acc += td.weight.score_cached(1, len, sat);
                 }
             }
-            cur[s] = acc;
+            *slot = acc;
         }
     };
     let floor_of = |heap: &BinaryHeap<std::cmp::Reverse<SearchHit>>| {
@@ -244,7 +244,7 @@ fn bw36_measure() {
             }
             let mut rank_len: Vec<u32> = order.iter().map(|&r| lens[r as usize]).collect();
             // Pad so a word's first rank is always readable.
-            while rank_len.len() % 64 != 0 {
+            while !rank_len.len().is_multiple_of(64) {
                 rank_len.push(u32::MAX);
             }
             Seg {
