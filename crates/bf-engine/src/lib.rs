@@ -2155,23 +2155,24 @@ async fn commit_worker(
             }
             record_stage("catch_up", stage);
         }
-        // At the limit with an index pass running, hold this group (and so, in order, everything
-        // queued behind it) until the pass ends instead of answering 429: the tail only shrinks
-        // when a pass publishes, and clients that sleep and race again are served out of order
-        // (the slow ones wait several passes' worth). No pass running, or a pass that outlasts
-        // `drain::MAX_HOLD`: the 429 and its Retry-After, as before.
-        let held = Instant::now();
-        while current.tail_bytes >= config.max_unindexed_bytes
-            && drain::pass_running(wal.namespace())
-            && held.elapsed() < drain::MAX_HOLD
-        {
-            let ended = drain::ended(wal.namespace());
-            let notified = ended.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+        // Past the flush mark, slow the commit rate toward the indexer's drain rate (see
+        // `drain::pace_ms`): a smooth delay on every group beats running into the limit, where
+        // all writers wait out a whole index pass together and the slowest see 429s.
+        let group_bytes: u64 = pending
+            .iter()
+            .map(|p| request_document_bytes(&p.request) as u64)
+            .sum();
+        let pace = drain::pace_ms(
+            group_bytes,
+            current.tail_bytes,
+            config.bulk_flush_bytes.min(config.max_unindexed_bytes),
+            config.max_unindexed_bytes,
+        );
+        if pace > 0 && current.tail_bytes < config.max_unindexed_bytes {
             drop(current);
-            let left = drain::MAX_HOLD.saturating_sub(held.elapsed());
-            let _ = tokio::time::timeout(left, notified).await;
+            let stage = Instant::now();
+            tokio::time::sleep(std::time::Duration::from_millis(pace)).await;
+            record_stage("pace", stage);
             current = state.lock().await;
         }
         if current.tail_bytes >= config.max_unindexed_bytes {
@@ -2387,61 +2388,6 @@ mod tail_tests {
             !state.fast_forward(&manifest(1), 4, 1),
             "a missing tail prefix cannot be reused"
         );
-    }
-
-    /// A write at the backpressure limit waits for the running index pass instead of getting a 429,
-    /// and is admitted in arrival order once the tail has shrunk; with no pass running it is
-    /// rejected at once.
-    #[tokio::test]
-    async fn a_write_at_the_limit_waits_for_the_running_pass() {
-        let store = Storage::open(&bf_storage::StorageConfig {
-            url: "memory://".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let engine = Engine::with_config(
-            store,
-            EngineConfig {
-                indexing: false,
-                recall_sample_rate: 0.0,
-                max_unindexed_bytes: 1,
-                ..Default::default()
-            },
-        );
-        let write = |id: u64| {
-            let engine = engine.clone();
-            async move {
-                engine
-                    .write(
-                        "hold",
-                        serde_json::from_value(json!({"upsert_rows":[{"id":id}]})).unwrap(),
-                    )
-                    .await
-            }
-        };
-        write(1).await.unwrap();
-        assert_eq!(
-            write(2).await.unwrap_err().status,
-            429,
-            "no pass is running"
-        );
-        let pass = drain::begin("hold", 1);
-        let first = tokio::spawn(write(2));
-        let second = tokio::spawn(write(3));
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(
-            !first.is_finished() && !second.is_finished(),
-            "held, not rejected"
-        );
-        engine.index_namespace("hold", true).await.unwrap();
-        drop(pass);
-        // The first held write goes through. The second may share its group or be held again with
-        // no pass running (a 429): it must not fail any other way.
-        first.await.unwrap().unwrap();
-        if let Err(e) = second.await.unwrap() {
-            assert_eq!(e.status, 429);
-        }
     }
 
     #[tokio::test]
