@@ -162,7 +162,7 @@ or `.bfb` fragment writer remains.
 
 `Bf16DotRows` rounds a batch once and retains conservative L2 bounds on the original rows and their
 conversion errors. `Bf16DotCenters` packs centers once and scores selected rows with FP32
-accumulation through NumKong. `bf16_matrix_accelerated()` identifies native ARM BF16 hardware.
+accumulation through NumKong. `bf16_matrix_accelerated()` identifies native BF16 hardware (ARM NEON BFDOT and x86 AVX-512 BF16).
 These are temporary compute buffers, independent of the index format.
 
 The conversion bounds do not include dot-product accumulation error. A caller using these scores
