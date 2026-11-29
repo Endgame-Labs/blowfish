@@ -77,8 +77,11 @@ pub struct WalEntry {
     #[serde(default)]
     pub tombstone: bool,
 }
-/// Payloads of at least this size are uploaded as concurrent parts of `WAL_PART` bytes.
-const WAL_MULTIPART_MIN: usize = 8 << 20;
+/// Payloads of at least this size are uploaded as concurrent parts of `WAL_PART` bytes. Below it
+/// one PUT is faster: Round W11 timed both on a c7gd.2xlarge in the bucket's region (p50 ms, single
+/// vs multipart: 8 MiB 93 vs 176, 10 MiB 114 vs 208, 16 MiB 171 vs 211, 24 MiB 241 vs 219), so the
+/// crossover is about 20 MiB. The multipart path pays a create and a complete round trip.
+const WAL_MULTIPART_MIN: usize = 20 << 20;
 const WAL_PART: usize = 5 << 20;
 impl WalEntry {
     /// A new group-commit entry with a stable identity for ambiguous retries.
