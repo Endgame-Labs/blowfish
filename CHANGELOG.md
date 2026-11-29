@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.90] - 2026-11-28
+
 ### Changed
 
 - **WAL replay is 6.6 times faster, and a strong read of a cold WAL tail is twice as fast:** each WAL entry is now decoded and sized once, on a small bounded pool of blocking threads, and its documents move into the namespace state instead of being cloned. Before, the polling task decoded every entry serially and re-serialized it three times just to count its bytes. Replaying a 500,000-row unindexed backlog falls from 26.6 to 4.1 s at the same peak memory, and a cold strong read whose reply waits on a 32-entry tail falls from 64 to 31 ms p50. The byte budgets count the same bytes as before, and replies and state are identical.
@@ -655,7 +657,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.89...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.90...HEAD
+[0.1.90]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.90
 [0.1.89]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.89
 [0.1.88]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.88
 [0.1.87]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.87
