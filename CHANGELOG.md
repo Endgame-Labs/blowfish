@@ -7,6 +7,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 ### Changed
 
 - **WAL replay is 6.6 times faster, and a strong read of a cold WAL tail is twice as fast:** each WAL entry is now decoded and sized once, on a small bounded pool of blocking threads, and its documents move into the namespace state instead of being cloned. Before, the polling task decoded every entry serially and re-serialized it three times just to count its bytes. Replaying a 500,000-row unindexed backlog falls from 26.6 to 4.1 s at the same peak memory, and a cold strong read whose reply waits on a 32-entry tail falls from 64 to 31 ms p50. The byte budgets count the same bytes as before, and replies and state are identical.
+- **WAL payloads upload as one PUT up to 20 MiB (was 8 MiB):** on a c7gd.2xlarge in the bucket's region a 10 MiB payload takes 114 ms as one PUT and 208 ms as multipart, and the two cross at about 20 MiB. A full NQ load's uploads fall from about 230 to 155 ms; end-to-end load throughput is unchanged, because uploads overlap and the serial commit worker sets the pace.
 
 ## [0.1.89] - 2026-11-28
 

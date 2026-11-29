@@ -20830,3 +20830,75 @@ and the W9 and W9b suites pass unchanged.
 
 S3 end to end (local only, as scoped). The restart path under RM1's cap (2 GB prefixes) was not re-run at full-NQ scale; it takes
 the same decode and move code, so its prefixes should replay about as fast, and its bound is unchanged because sizes are identical.
+
+## Round W11: bulk writes never share a WAL entry because nothing is queued to share (grouping killed; one PUT up to 20 MiB shipped, equal end to end)
+
+Hypothesis (Neon, `briefs/ideas/0225-neon.md` #3): `collect_pending` counts a request's vectors at their unpacked size
+(`request_document_bytes`, 32 MiB group budget), so two 5,000-row NQ requests never merge, and each 9.3 MB payload crosses
+`WAL_MULTIPART_MIN` (8 MiB) and pays a multipart upload. Counting packed bytes and raising the threshold should give at least
+1.35x. Step 1 was to measure and to stop if grouping could not help.
+
+### Method
+
+One on-demand c7gd.2xlarge (Graviton3, eight cores, 16 GiB, local NVMe), us-west-2, a private S3 prefix in the same region,
+W4's load: 537 prepared bodies of 5,000 rows (2,681,468 vectors, 1,024 dimensions, f16, cosine, base64 f32), four clients, the
+`write_admission.py --stages` wrapper, four Tokio and four Rayon workers, 4 GiB memory cache, default indexing, compaction, and
+backpressure, server and loader at nice 19, OS caches dropped before each run. Every run also sends one lone 1-row write with a
+vector every second into the same namespace (`w11_probe.py`), and finishes with a strong `Count` that must equal the loaded rows
+plus the acknowledged probes (it did in all seven runs). The corpus came from the read-only `tmp/nq-fixture-v019/data/` fixture;
+the bodies come from `w11_prepare.py`, and `w11_run.sh` runs one arm. The measurement binary was v0.1.88 plus scratch-only
+`eprintln!` lines (group size, queued requests at pickup, per-payload size and upload time, per-commit time).
+
+### Measurement (three runs, the last with a working probe; the others agree within 5%)
+
+| Measure | Value |
+| --- | --- |
+| Requests per WAL entry | 1.00 (537 requests, 537 entries; the only multi-request groups are a 1 KB probe riding along, 42 of 561) |
+| Requests queued at the commit worker when it picks up a 5,000-row request | 0 in 381 of 537 pickups, 1 in 106, 2 in 42, 3 in 8 (mean 0.34; two or more only 9% of the time) |
+| Entries in flight at that pickup | 0: 29, 1: 137, 2: 260, 3: 108, 4: 3 |
+| Payload | 9.97 MB (compressed and packed); 536 of 537 are at least 8 MiB, so they went multipart |
+| Payload upload (`payload_put`), overlapped in the pipeline | mean 231 ms, p50 221, p90 281 |
+| Conditional commit of the slot (serial) | mean 28.7 ms, p50 26, p90 33 |
+| Replay after each commit (serial, state lock held) | mean 43 ms |
+| Load | 117 s, 22,874 rows/s, write p50 827 ms, p90 1,077 ms, peak RSS 2.71 GB |
+| Lone 1-row write during the load | p50 781 ms, p90 1,060 ms, max 1,489 ms (66 probes) |
+
+**Grouping is killed.** Neon's reading of the code is right (packed bytes are not counted, so two requests never merge), but
+it does not matter: with four closed-loop clients the worker finds a second request queued at 9% of pickups. A packed count
+would merge a pair only then, and a merged group makes both writers wait for one bigger upload and commit. Nothing was changed
+in `collect_pending`.
+
+**What the serial path costs.** The commit worker is one task. Per entry it spends normalization 41 ms, other prepare work
+21 ms (extract 8, apply 4, clone and expand), the conditional commit 29 ms, and the replay 43 ms: about **140 ms per entry**,
+which caps one namespace's commit worker near **7 entries per second** (about 35,000 rows per second at 5,000 rows each) once
+more clients load it. The measured 4.6 entries per second leaves it about 65 to 70% busy. Shortening that serial path
+(normalization and replay are the two largest; the commit PUT is the third) is the next ingest lead, not grouping.
+
+### Multipart threshold (idle instance, single PUT against 5 MiB concurrent parts, alternating, 8 reps, p50 ms)
+
+| MiB | 2 | 4 | 6 | 8 | 10 | 12 | 16 | 24 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One PUT | 44 | 60 | 75 | 93 | 114 | 132 | 171 | 241 |
+| Multipart | 169 | 182 | 182 | 176 | 208 | 224 | 211 | 219 |
+
+One PUT wins up to about 20 MiB (the multipart path pays a create and a complete round trip). `WAL_MULTIPART_MIN` moved from
+8 MiB to 20 MiB, with the numbers in the comment (`w11_put_sizes.py` reproduces the table).
+
+### Paired load, v0.1.88 against the change (same instance, alternating base, change, change, base)
+
+| Run | Rows/s | Write p50, ms | Write p90, ms | Lone write p50 / p90, ms | Peak RSS, GB | Upload mean, ms | Rows present |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| v0.1.88 (1) | 23,514 | 811 | 1,007 | 801 / 1,004 | 2.83 | 226 | yes |
+| Change (1) | 22,832 | 853 | 1,038 | 839 / 1,029 | 2.82 | 158 | yes |
+| Change (2) | 23,440 | 820 | 988 | 782 / 952 | 3.01 | 151 | yes |
+| v0.1.88 (2) | 23,283 | 825 | 1,016 | 813 / 968 | 2.81 | 234 | yes |
+
+The upload itself is 33% faster (about 230 to 155 ms), but **end-to-end throughput, write p50 and p90, and the lone write are
+unchanged** (23,399 against 23,136 rows per second, within the 3% run-to-run spread), and peak RSS is the same within its
+noise (2.58 to 3.01 GB across the seven runs of both binaries). My first projection (about 1.1x from a 95 ms shorter request
+path) was wrong: the upload runs in the pipeline, off the critical path of a four-client closed loop whose pace is set by the
+serial worker above. The change stays because it is one constant, never slower, and shortens the upload of a lone large write.
+Pass bar for the round (1.35x) is not met, and no grouping change was made.
+
+Cost: one c7gd.2xlarge for 0.67 h (03:14 to 03:54 UTC, about $0.25 plus a 60 GB volume). The instance is terminated, the key
+pair and security group are deleted, and the `tmp/w11-20261129/` prefix is empty.
