@@ -325,8 +325,8 @@ fn scan_columns(schema: &Schema, q: &QueryRequest) -> BTreeSet<String> {
 }
 /// The most IDs of one `id In` list whose rows a cold open fetches before the tail is known.
 const SPECULATED_IDS: usize = 256;
-/// Whether `q` is a strong-read ID lookup (`id Eq` or a short `id In`, ordered) whose segment work
-/// [`speculate`] can start before the WAL tail is confirmed.
+/// Whether `q` is an ID lookup (`id Eq` or a short `id In`, ordered, at either consistency) whose
+/// segment work [`speculate`] can start before the WAL tail is confirmed.
 pub(crate) fn speculates(q: &QueryRequest) -> bool {
     q.queries.is_none()
         && q.aggregate_by.is_none()
@@ -350,6 +350,40 @@ pub(crate) fn speculates(q: &QueryRequest) -> bool {
             }
             _ => false,
         }
+}
+/// The IDs an [`speculates`] query asks for.
+fn requested_ids(q: &QueryRequest) -> Vec<Id> {
+    let value = match &q.filters {
+        Some(Filter::Compare { value, .. }) => value,
+        _ => return vec![],
+    };
+    let one = std::slice::from_ref(value);
+    let values = value.as_array().map_or(one, Vec::as_slice);
+    values
+        .iter()
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect()
+}
+/// Whether the tail's upserts and deletes touch every ID `q` asks for, so the checkpoint rows the
+/// speculation fetched would all be discarded. A wrong `true` or `false` only costs time.
+pub(crate) fn tail_shadows_every_id(q: &QueryRequest, entries: &[bf_wal::SizedEntry]) -> bool {
+    let wanted = requested_ids(q);
+    if wanted.is_empty() {
+        return false;
+    }
+    let mut touched = std::collections::BTreeSet::new();
+    for e in entries {
+        for b in &e.entry.batches {
+            touched.extend(b.deletes.iter().cloned());
+            touched.extend(
+                b.upserts
+                    .iter()
+                    .filter_map(|d| d.get("id"))
+                    .filter_map(|v| serde_json::from_value::<Id>(v.clone()).ok()),
+            );
+        }
+    }
+    wanted.iter().all(|id| touched.contains(id))
 }
 /// Run `scan`'s reads for one checkpoint segment ahead of the confirmed WAL tail: the ID seek, the
 /// rows it finds, and the files the tail's shadow check will read. Every result lands in the
@@ -525,5 +559,52 @@ mod speculation_tests {
         assert!(!speculates(&request(
             json!({"rank_by": ["vector", "ANN", [1.0]], "filters": ["id", "Eq", 7], "top_k": 5})
         )));
+    }
+    fn entry(upserts: Vec<Value>, deletes: Vec<Id>) -> bf_wal::SizedEntry {
+        let now = chrono::Utc::now();
+        let batch = bf_wal::WriteBatch {
+            upserts: upserts
+                .into_iter()
+                .map(|v| v.as_object().unwrap().clone())
+                .collect(),
+            deletes,
+            schema: Default::default(),
+            distance_metric: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        bf_wal::SizedEntry {
+            seq: 1,
+            entry: bf_wal::WalEntry::new(vec![batch]),
+            bytes: 0,
+        }
+    }
+    #[test]
+    fn the_tail_shadows_every_id_only_when_it_touches_all_of_them() {
+        let q = request(
+            json!({"rank_by":["id","asc"],"filters":["id","In",[1,2,3]],"limit":{"total":5}}),
+        );
+        let one =
+            request(json!({"rank_by":["id","asc"],"filters":["id","Eq",7],"limit":{"total":5}}));
+        assert!(!tail_shadows_every_id(&q, &[]));
+        // Upserts and deletes, across two entries, cover 1, 2, and 3.
+        let tail = [
+            entry(vec![json!({"id":1}), json!({"id":2})], vec![]),
+            entry(vec![], vec![Id::Uint(3)]),
+        ];
+        assert!(tail_shadows_every_id(&q, &tail));
+        assert!(!tail_shadows_every_id(&q, &tail[..1]));
+        assert!(!tail_shadows_every_id(
+            &q,
+            &[entry(vec![json!({"id":9})], vec![Id::Uint(1)])]
+        ));
+        assert!(tail_shadows_every_id(
+            &one,
+            &[entry(vec![json!({"id":7})], vec![])]
+        ));
+        assert!(!tail_shadows_every_id(
+            &one,
+            &[entry(vec![json!({"id":"7"})], vec![])]
+        ));
     }
 }
