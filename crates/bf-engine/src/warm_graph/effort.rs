@@ -101,17 +101,19 @@ impl Effort {
             self.trial
         }
     }
-    /// A full window accepts a trial at parity. The first acceptance (nothing serving yet) takes a
-    /// point estimate at or above IVF. A step *below* an effort already serving must also clear
-    /// half the interval's radius: at 512 samples the standard error is about 0.0055, so a bare
-    /// `g >= i` let a true deficit of 0.01 through about one window in thirty, and every step
-    /// down repeats the draw (Round G32).
+    /// A full window accepts a trial at parity. The first acceptance (nothing validated yet) takes
+    /// a point estimate at or above IVF. A step *below* an effort that was already serving must
+    /// show that the graph is no more than 0.002 below IVF at the interval's lower bound: at 512
+    /// samples the standard error is about 0.0055, so a bare `g >= i` let a true deficit of 0.01
+    /// through about one window in eight, and a margin of half the radius still let one of 0.003
+    /// through (the M4 delta store accepted effort 90 on a window of 0.9670 against 0.9615 and
+    /// served recall 0.958 against IVF's 0.9608; Round G32). Every step down repeats the draw.
     fn proves_parity(&self, g: f64, i: f64) -> bool {
         if !self.validated || g >= 0.999 {
             return true;
         }
-        let (_, _, lower, upper) = self.statistics();
-        g - i >= (upper - lower) / 4.
+        let (_, _, lower, _) = self.statistics();
+        g >= i && lower > -0.002
     }
     pub fn observe(&mut self, graph: f64, ivf: f64) -> Update {
         let previous = self.serving;
@@ -314,40 +316,57 @@ mod tests {
 
     #[test]
     fn a_step_below_a_serving_effort_needs_a_margin_over_ivf() {
-        let mut passed = 0;
-        for seed in 1..=300u64 {
-            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-            let mut e = Effort::new();
-            e.trial = 125;
-            e.validated = true;
-            e.serving = Some(125);
-            e.trial = 112;
-            for _ in 0..WINDOW {
-                let hard = uniform(&mut rng) < 0.04;
-                // Per-query luck for each plan (a paired deviation near 0.125), the graph 0.0104
-                // behind IVF at this effort.
-                let pg = 0.9496 + (uniform(&mut rng) - 0.5) * 0.28;
-                let pi = 0.96 + (uniform(&mut rng) - 0.5) * 0.28;
-                let (mut graph, mut ivf) = (0., 0.);
-                for _ in 0..10 {
-                    graph += f64::from(u8::from(!hard && uniform(&mut rng) < pg));
-                    ivf += f64::from(u8::from(!hard && uniform(&mut rng) < pi));
-                }
-                e.observe(graph / 10., ivf / 10.);
-                if e.serving == Some(112) {
-                    passed += 1;
-                    break;
-                }
-                if e.trial != 112 {
-                    break;
+        // The share of full windows that accept a step whose graph is `deficit` below IVF.
+        let accepted = |deficit: f64| {
+            let mut passed = 0;
+            for seed in 1..=300u64 {
+                let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let mut e = Effort::new();
+                e.validated = true;
+                e.serving = Some(125);
+                e.trial = 112;
+                for _ in 0..WINDOW {
+                    let hard = uniform(&mut rng) < 0.04;
+                    // Per-query luck for each plan (a paired deviation near 0.125).
+                    let pg = 0.96 - deficit + (uniform(&mut rng) - 0.5) * 0.28;
+                    let pi = 0.96 + (uniform(&mut rng) - 0.5) * 0.28;
+                    let (mut graph, mut ivf) = (0., 0.);
+                    for _ in 0..10 {
+                        graph += f64::from(u8::from(!hard && uniform(&mut rng) < pg));
+                        ivf += f64::from(u8::from(!hard && uniform(&mut rng) < pi));
+                    }
+                    e.observe(graph / 10., ivf / 10.);
+                    if e.serving == Some(112) {
+                        passed += 1;
+                        break;
+                    }
+                    if e.trial != 112 {
+                        break;
+                    }
                 }
             }
-        }
+            passed
+        };
+        let (large, small, parity, better) = (
+            accepted(0.0104),
+            accepted(0.0032),
+            accepted(0.),
+            accepted(-0.01),
+        );
+        // Before this round a bare `g >= i` accepted 39 of 300 draws of the first, and a margin
+        // of half the radius accepted 6 or more of the second (the M4 delta store, effort 90).
+        assert!(large <= 2, "{large} of 300 accepted a 0.0104 deficit");
+        assert!(small <= 12, "{small} of 300 accepted a 0.0032 deficit");
         assert!(
-            passed <= 9,
-            "{passed} of 300 windows accepted a 0.0104 deficit"
+            better > parity,
+            "a real gain must pass more often ({better} vs {parity})"
+        );
+        assert!(
+            better >= 60,
+            "a gain of 0.01 must usually pass: {better} of 300"
         );
     }
+
     #[test]
     fn an_early_difficult_window_cannot_ratchet_and_failed_lower_trials_keep_serving() {
         let mut e = Effort::new();
