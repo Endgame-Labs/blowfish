@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **WAL payloads upload as one PUT up to 20 MiB (was 8 MiB):** on a c7gd.2xlarge in the bucket's region a 10 MiB payload takes 114 ms as one PUT and 208 ms as multipart, and the two cross at about 20 MiB. A full NQ load's uploads fall from about 230 to 155 ms; end-to-end load throughput is unchanged, because uploads overlap and the serial commit worker sets the pace.
+
 ## [0.1.89] - 2026-11-28
 
 ### Changed
