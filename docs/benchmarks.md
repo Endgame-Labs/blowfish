@@ -17645,7 +17645,7 @@ clustered per-query lists) and `c32_pairs.py` summarizes paired runs.
 One c7gn.4xlarge on demand, 14:58 to 17:29 UTC (2.5 hours), about $2.6, under the $6 cap. The instance, key pair, security group,
 and the S3 prefix are deleted.
 
-## Round C47: an exact path for short `id` lists is not worth building (stop rule)
+## Round C47: an exact path for short `id` lists is not worth building (stop rule), and a writer loop on format-7 text objects, fixed
 
 An ANN query filtered by `id In` or `id Eq` naming at most `top_k` IDs has an exact answer, so I built a path that
 seeks those rows, reads their vectors, and scores them exactly, with no ANN planning. The trace stopped the round:
@@ -17691,12 +17691,34 @@ history as `3dc2336` and reverted.
 The 245 ms ID-seek chain (the slowest of 61 segments) and the 60 MB of row maps that the warm barrier waits for. A short ID
 list does not need the row maps if vectors are read by (segment, row) from the segment's own ANN object.
 
-### Writer finding (not this round's scope)
+### The writer loop: format-7 text objects were rewritten forever (v0.1.87 to v0.1.91), fixed
 
 The v0.1.91 writer, opened on the retained C5 copy, looped on one small segment: it uploaded an identical 1.3 MB
 `fts.<uuid>.bft` object about 700 times a minute (15,700 copies in 20 minutes) while the manifest stayed at its first
-version and CPU stayed near 8 percent. v0.1.70 on a fresh copy repaired normally. It looks like the text upgrade retrying
-without committing.
+version and CPU stayed near 8 percent. v0.1.70 on a fresh copy repaired normally.
+
+**Cause.** Text format 8 (TF1, commit `3dfad16`, first released in v0.1.87) changed `TextHeader::is_current()` from
+"format 7" to "format 8", so every format-7 text object counted as pending an upgrade. `bf_text::upgrade_segment` still returns
+format-7 bytes unchanged on purpose ("format 7 stays readable", TF1). `text_upgrade::upgrade` repeats
+`segment::upgrade_text` until nothing is pending, inside one indexing pass that publishes nothing until it returns. Each turn
+re-uploaded the same bytes under a new key, stored the same not-current header, and returned the old key, so the next turn picked
+the same file again. No manifest was published, nothing backed off, and nothing ended. The segment that looped on the C5
+fixture holds a format-7 object (footer version 7). Any bucket with format-7 text objects hit it the first time a writer opened
+the namespace, from v0.1.87 on; v0.1.86 and earlier were not affected (there, current meant format 7).
+
+**Fix.** `is_current()` now accepts formats 7 and 8, so the upgrade agrees with the converter and leaves format 7 alone, as TF1
+designed. And `upgrade_text` refuses to upload a result that still needs an upgrade, returning an error, so a future mismatch
+fails the pass loudly instead of looping.
+
+**Regression test.** `a_format_seven_text_object_is_left_alone_and_the_pass_ends` (`tests/text_upgrade.rs`) puts a format-7
+text object, with its manifest header, into a namespace and runs the indexing pass under a 20-second timeout. Before the fix
+the pass never ends (the test fails by timeout); after it, the pass ends with the object untouched, no object written, and the
+same query answers. `a_format_seven_segment_written_by_v0_1_86_still_reads` also asserts the fixture is current.
+
+**On the real fixture.** A fresh private copy of the retained C5 checkpoint, opened by the fixed writer on a c7gn.4xlarge:
+the manifest advanced from 598 to 904 and stopped, 55 row maps were published, and the repair finished in 10.5 minutes with
+1,885 objects, as the v0.1.70 writer did (11 minutes). The unfixed v0.1.91 writer, on its own copy, was still looping after
+20 minutes with 16,000 objects.
 
 ### Harness
 
@@ -17705,8 +17727,9 @@ overwritten IDs). Absent, deleted, and overwritten cases were not run because th
 
 ### Cost
 
-One c7gn.4xlarge on demand, 07:04 to 08:01 UTC (about one hour, about $1), under the $8 cap. The instance, key pair,
-security group, and the S3 prefix (114 GB, with no multipart uploads left) are deleted.
+Two on-demand c7gn.4xlarge sessions, 07:04 to 08:01 UTC (the trace and the loop) and 08:41 to 09:01 UTC (the fix on a fresh
+copy), about $1.4 in all, under the $12 cap. Each session's instance, key pair, security group, and S3 prefix (up to 114 GB,
+with no multipart uploads left) were deleted.
 
 ## Round G18: a typed ID-only path from graph hits to response bytes, top_k 10 is 1.41 times faster at 16 clients with byte-identical responses
 
