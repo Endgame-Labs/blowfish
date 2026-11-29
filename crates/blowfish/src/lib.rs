@@ -1,5 +1,6 @@
 //! HTTP adapter for the exhaustive engine, with replaceable authorization.
 mod admin;
+mod fastvec;
 mod legacy;
 mod operations;
 pub mod reactors;
@@ -608,9 +609,26 @@ fn trace_query_stages() -> bool {
 /// `serde_path_to_error`'s per-value path tracking (several percent of a vector query's CPU).
 /// Only a body that fails to parse is parsed again through `Json`, for its error path.
 struct FastJson<T, const STAGES: bool = false>(T);
+/// A request body type and how it is parsed from valid JSON bytes: `serde_json`, or a faster
+/// parse with the same result.
+trait FastBody: serde::de::DeserializeOwned {
+    fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
+        serde_json::from_slice(bytes)
+    }
+}
+impl FastBody for WriteRequest {}
+impl FastBody for QueryRequest {
+    fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
+        if bf_engine::g36_switch::bits() & 1 != 0 {
+            fastvec::parse_query(bytes)
+        } else {
+            serde_json::from_slice(bytes)
+        }
+    }
+}
 impl<T, S, const STAGES: bool> FromRequest<S> for FastJson<T, STAGES>
 where
-    T: serde::de::DeserializeOwned,
+    T: FastBody,
     S: Send + Sync,
 {
     type Rejection = JsonRejection;
@@ -633,7 +651,7 @@ where
         let started = std::time::Instant::now();
         let bytes = axum::body::Bytes::from_request(req, state).await?;
         let collected = started.elapsed();
-        let parsed = serde_json::from_slice(&bytes);
+        let parsed = T::parse(&bytes);
         if STAGES {
             let seconds = |d: std::time::Duration| d.as_secs_f64();
             metrics::histogram!("blowfish_commit_stage_seconds", "stage" => "http_receive")

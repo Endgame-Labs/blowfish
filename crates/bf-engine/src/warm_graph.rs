@@ -1701,33 +1701,64 @@ async fn ranked_rows(
         ((thread_cpu() - navigation_started).max(0.) * 1e9) as u64,
         Ordering::Relaxed,
     );
-    let mut by_source: BTreeMap<usize, Vec<(usize, usize, bf_vector::CosineNorm)>> =
-        BTreeMap::new();
-    for (row, norm) in hits {
-        let [slab, cluster, ordinal] = entry.locations.get(row).ok_or_else(segment::corrupt)?;
-        by_source.entry(slab as usize).or_default().push((
-            cluster as usize,
-            ordinal as usize,
-            norm,
-        ));
-    }
     let prepared = CosineQuery::new(vector).map_err(segment::index_error)?;
-    let mut exact = measure_phase(
-        &entry.phase_cpu[1],
-        futures::future::try_join_all(by_source.into_iter().map(|(slab, locations)| {
-            let prepared = &prepared;
-            async move {
-                entry.sources[slab]
-                    .rerank_cosine_candidates(prepared, k, locations)
-                    .await
-                    .map_err(segment::index_error)
-            }
-        })),
-    )
-    .await?
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
+    let mut exact = if crate::g36_switch::bits() & 2 != 0 {
+        // The hits grouped by slab in one sorted vector, each slab reranked in turn: a mapped
+        // read never waits, so there is nothing to run beside it, and each future is polled
+        // right here before it would be queued.
+        let mut located = Vec::with_capacity(hits.len());
+        for (row, norm) in hits {
+            let [slab, cluster, ordinal] = entry.locations.get(row).ok_or_else(segment::corrupt)?;
+            located.push((slab as usize, cluster as usize, ordinal as usize, norm));
+        }
+        located.sort_unstable_by_key(|c| (c.0, c.1, c.2));
+        let mut exact = Vec::with_capacity(located.len());
+        let mut at = 0;
+        while at < located.len() {
+            let slab = located[at].0;
+            let end = at + located[at..].partition_point(|c| c.0 == slab);
+            let group: Vec<_> = located[at..end].iter().map(|c| (c.1, c.2, c.3)).collect();
+            at = end;
+            let mut rerank = std::pin::pin!(entry.sources[slab].rerank_cosine_candidates(
+                &prepared,
+                k,
+                group
+            ));
+            let found = match futures::poll!(rerank.as_mut()) {
+                std::task::Poll::Ready(found) => found,
+                std::task::Poll::Pending => rerank.await,
+            };
+            exact.extend(found.map_err(segment::index_error)?);
+        }
+        exact
+    } else {
+        let mut by_source: BTreeMap<usize, Vec<(usize, usize, bf_vector::CosineNorm)>> =
+            BTreeMap::new();
+        for (row, norm) in hits {
+            let [slab, cluster, ordinal] = entry.locations.get(row).ok_or_else(segment::corrupt)?;
+            by_source.entry(slab as usize).or_default().push((
+                cluster as usize,
+                ordinal as usize,
+                norm,
+            ));
+        }
+        measure_phase(
+            &entry.phase_cpu[1],
+            futures::future::try_join_all(by_source.into_iter().map(|(slab, locations)| {
+                let prepared = &prepared;
+                async move {
+                    entry.sources[slab]
+                        .rerank_cosine_candidates(prepared, k, locations)
+                        .await
+                        .map_err(segment::index_error)
+                }
+            })),
+        )
+        .await?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+    };
     exact.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     exact.truncate(k);
     // A scan sees every allowed row, so fewer than `k` answers is the complete answer.

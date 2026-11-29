@@ -166,6 +166,10 @@ pub struct Index<R: RangeRead> {
     /// Cluster blobs come from a fragment written before v0.1.15, whose blobs carry no
     /// checksum (see [`Self::decode_cluster`]).
     legacy_blobs: bool,
+    /// Per cluster, which stored vector rows already passed their checksum on an immutable local
+    /// source (see [`RangeRead::local_immutable`]): such a row is checked when first read, and
+    /// not again for as long as this index lives. Allocated per cluster at its first rerank.
+    checked: Vec<std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>>>,
 }
 impl<R: RangeRead> Index<R> {
     /// Open an index with two metadata reads: fixed footer, then directory.
@@ -252,12 +256,14 @@ impl<R: RangeRead> Index<R> {
                 rq.padded,
             ))
         });
+        let checked = (0..metadata.clusters.len()).map(|_| Default::default()).collect();
         Ok(Self {
             reader,
             metadata,
             rq,
             reference,
             legacy_blobs: false,
+            checked,
         })
     }
     /// Parse only the metadata of a complete in-memory index blob (no payload reads are possible).
@@ -312,13 +318,36 @@ impl<R: RangeRead> Index<R> {
             parents: Vec::new(),
             clusters,
         };
+        let checked = (0..metadata.clusters.len()).map(|_| Default::default()).collect();
         Ok(Self {
             reader,
             metadata,
             rq,
             reference: Some(reference),
             legacy_blobs: false,
+            checked,
         })
+    }
+    /// Whether row `i` of cluster `cid` has already passed its checksum on a local immutable source.
+    fn row_checked(&self, cid: usize, i: usize) -> bool {
+        self.checked
+            .get(cid)
+            .and_then(std::sync::OnceLock::get)
+            .is_some_and(|bits| {
+                bits[i / 64].load(std::sync::atomic::Ordering::Relaxed) >> (i % 64) & 1 != 0
+            })
+    }
+    /// Record that row `i` of cluster `cid` passed its checksum.
+    fn mark_row_checked(&self, cid: usize, i: usize) {
+        if let Some(cell) = self.checked.get(cid) {
+            let rows = self.metadata.clusters[cid].len();
+            let bits = cell.get_or_init(|| {
+                (0..rows.div_ceil(64))
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            });
+            bits[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Relaxed);
+        }
     }
     /// Install a directory cluster blob (rotated center, row set, row checksums).
     pub(crate) fn install_cluster(&mut self, cid: usize, blob: &[u8]) -> Result<()> {
@@ -1379,9 +1408,12 @@ impl<R: RangeRead> Index<R> {
         let t_cpu = std::time::Instant::now();
         let mut result = Vec::with_capacity(locations.len());
         let mut decoded = Vec::with_capacity(self.dims());
+        // A local immutable source checks each row's checksum when the row is first read.
+        let once = self.reader.local_immutable();
         for ((cid, start, end, whole), bytes) in plans.into_iter().zip(blocks) {
             let c = &self.metadata.clusters[cid];
-            if whole {
+            let by_row = once && c.row_crcs.len() == c.len();
+            if whole && !by_row {
                 check_crc(&bytes, c.vectors_crc)?;
             }
             for i in start..end {
@@ -1390,7 +1422,12 @@ impl<R: RangeRead> Index<R> {
                 }
                 let vbytes = &bytes[(i - start) * width..(i - start + 1) * width];
                 // A whole cluster's vectors were checked at once above.
-                if !whole {
+                if by_row {
+                    if !self.row_checked(cid, i) {
+                        check_crc(vbytes, c.row_crcs[i])?;
+                        self.mark_row_checked(cid, i);
+                    }
+                } else if !whole {
                     check_crc(vbytes, c.row_crcs[i])?;
                 }
                 decoded.clear();

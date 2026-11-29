@@ -2445,6 +2445,11 @@ impl bf_vector::RangeRead for ObjectReader {
     fn caches_blocks(&self) -> bool {
         true
     }
+    fn local_immutable(&self) -> bool {
+        // A mapped store serves every read from the file's pages; a one-pass scan (`bypass`) and
+        // any other store keep the checksum on every read.
+        !self.bypass && self.store.has_mapped_reads()
+    }
 }
 
 #[async_trait::async_trait]

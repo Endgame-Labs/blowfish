@@ -15,6 +15,14 @@ pub trait RangeRead: Send + Sync {
     }
     /// Fetch an exclusive byte range.
     fn read(&self, range: Range<u64>) -> impl Future<Output = io::Result<Bytes>> + Send;
+    /// Whether every byte comes from a local immutable file mapped in memory, never from the network
+    /// or a block cache. An index then checks each stored vector row's checksum when it first
+    /// reads the row, and not on every later read: what the first check cannot see is a flip in
+    /// memory, or a change to the file, after it. Sources that fetch bytes (object storage, a disk
+    /// cache) return `false` and keep a checksum on every read.
+    fn local_immutable(&self) -> bool {
+        false
+    }
     /// Fetch ranges in input order. Override to coalesce or share cache misses.
     fn read_batch(
         &self,
@@ -97,6 +105,9 @@ impl<R: RangeRead + ?Sized> RangeRead for std::sync::Arc<R> {
     }
     fn caches_blocks(&self) -> bool {
         (**self).caches_blocks()
+    }
+    fn local_immutable(&self) -> bool {
+        (**self).local_immutable()
     }
     fn read_batch_exact(
         &self,
