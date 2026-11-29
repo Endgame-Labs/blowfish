@@ -2,11 +2,11 @@
 //! `file://` store, then collect garbage, printing one JSON line per step with wall time, process
 //! I/O, and peak RSS. Indexing is off, so no automatic recluster or repack runs between steps.
 //!
-//! Usage: rv1_repack STORE_DIR NAMESPACE settle|delete|repack|recluster|gc|describe [SCRATCH_DIR | MODULUS DEAD]
+//! Usage: rv1_repack STORE_DIR NAMESPACE settle|delete|delete-file|repack|recluster|gc|describe [SCRATCH_DIR | MODULUS DEAD | IDS_FILE]
 //!
 //! * `settle` runs index passes until idle (upgrades, row-map backfill, retirement), then GC.
 //! * `delete [MODULUS DEAD]` deletes the rows whose `id % MODULUS < DEAD` (default 5 and 2: 40 percent
-//!   of NQ's 2,681,468 rows).
+//!   of NQ's 2,681,468 rows). `delete-file FILE` deletes the little-endian u32 ids in FILE.
 //! * `repack` runs the slab repack in the foreground; `recluster` a full rebuild of the base.
 //! * `gc` collects garbage with zero retention.
 //!
@@ -75,6 +75,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let modulus: u32 = args.get(3).map_or(Ok(5), |v| v.parse())?;
             let dead: u32 = args.get(4).map_or(Ok(2), |v| v.parse())?;
             let ids: Vec<u32> = (0..2_681_468u32).filter(|i| i % modulus < dead).collect();
+            for chunk in ids.chunks(200_000) {
+                let body = serde_json::json!({ "deletes": chunk });
+                engine
+                    .write(ns, serde_json::from_value::<WriteRequest>(body)?)
+                    .await?;
+            }
+            while engine.index_namespace(ns, true).await? {}
+            serde_json::json!({ "deleted": ids.len() })
+        }
+        "delete-file" => {
+            // A file of little-endian u32 ids (written by bench/rv2/mkdel.py).
+            let raw = std::fs::read(args.get(3).ok_or("delete-file needs a FILE of u32 ids")?)?;
+            let ids: Vec<u32> = raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
             for chunk in ids.chunks(200_000) {
                 let body = serde_json::json!({ "deletes": chunk });
                 engine

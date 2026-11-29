@@ -836,4 +836,123 @@ mod tests {
         e.repack("t", "vector").await.unwrap();
         assert_eq!(answers(&e, "t").await, expected);
     }
+
+    async fn memory_store() -> Storage {
+        Storage::open(&StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A delete that lands after the repack took its snapshot and before it installs is not lost:
+    /// the new tier records the live generations of its snapshot, so the later delete masks it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_between_the_snapshot_and_the_install_still_masks() {
+        let (store, control_store) = (memory_store().await, memory_store().await);
+        let (e, control) = (tiered(&store).await, tiered(&control_store).await);
+        for engine in [&e, &control] {
+            write(engine, "t", deleted(10, 3)).await;
+        }
+        let m = manifest(&store, "t").await;
+        let built = e
+            .repack_build("t", "vector", &m, true)
+            .await
+            .unwrap()
+            .unwrap();
+        // The later delete (and an upsert of rows the tier holds) arrive while the job is staged.
+        let ups: Vec<_> = (3000..3040)
+            .map(|id| json!({"id": id, "vector": vector(id + 100_000)}))
+            .collect();
+        for engine in [&e, &control] {
+            write(engine, "t", deleted(10, 6)).await;
+            write(engine, "t", json!({"upsert_rows": ups})).await;
+        }
+        e.repack_install("t", "vector", built, true).await.unwrap();
+        let expected = answers(&control, "t").await;
+        assert_eq!(answers(&e, "t").await, expected);
+        for rows in expected.as_array().unwrap() {
+            for row in rows.as_array().unwrap() {
+                let id = row["id"].as_u64().unwrap();
+                // The upserted ids are live again, whatever the earlier delete said.
+                assert!(id % 10 >= 6 || (3000..3040).contains(&id), "{row}");
+            }
+        }
+        // A fresh engine (no caches) and a collection pass agree too.
+        e.collect_garbage("t").await.unwrap();
+        assert_eq!(answers(&engine(&store), "t").await, expected);
+        // The delete is masked, so the next repack removes those rows for good.
+        e.repack("t", "vector").await.unwrap();
+        assert_eq!(answers(&e, "t").await, expected);
+    }
+
+    /// Rows inserted and updated after a repack behave as on a tier never repacked, and the
+    /// trigger's numbers follow the repacked tier's rows: a delta is due against the new base size.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writes_after_a_repack_match_a_tier_never_repacked() {
+        let (store, control_store) = (memory_store().await, memory_store().await);
+        let (e, control) = (tiered(&store).await, tiered(&control_store).await);
+        for engine in [&e, &control] {
+            write(engine, "t", deleted(10, 4)).await;
+        }
+        e.repack("t", "vector").await.unwrap();
+        let new: Vec<_> = (6000..6700)
+            .map(|id| json!({"id": id, "vector": vector(id)}))
+            .collect();
+        let updated: Vec<_> = (100..160)
+            .map(|id| json!({"id": id, "vector": vector(id + 50_000)}))
+            .collect();
+        for engine in [&e, &control] {
+            write(engine, "t", json!({"upsert_rows": new})).await;
+            write(engine, "t", json!({"upsert_rows": updated})).await;
+        }
+        assert_eq!(answers(&e, "t").await, answers(&control, "t").await);
+        let m = manifest(&store, "t").await;
+        let (decision, layout) = auto_recluster::decide(
+            &m.segments,
+            &m.ann_tiers,
+            &m.lineage,
+            Some(3600 + 700),
+            false,
+            false,
+        );
+        let layout = layout.expect("the trigger reads the layout");
+        assert_eq!(layout.base_rows, 3600);
+        assert!(
+            matches!(decision, auto_recluster::Decision::Build(_, "delta")),
+            "{decision:?} {layout:?}"
+        );
+    }
+
+    /// A slab none of whose rows are live leaves the tier, and the repacked tier keeps answering
+    /// as the masked one did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slab_with_no_live_row_leaves_the_tier() {
+        let store = memory_store().await;
+        let e = tiered(&store).await;
+        let m = manifest(&store, "t").await;
+        let set = &m.ann_tiers["vector"][0];
+        assert!(set.slabs.len() >= 2);
+        let rows = slab_rows::load(&store, &set.slabs[0], "vector")
+            .await
+            .unwrap()
+            .unwrap();
+        // Rows are numbered like the ids they were written with.
+        let dead: Vec<u32> = rows.row_ids().unwrap().to_vec();
+        write(&e, "t", json!({ "deletes": dead })).await;
+        let masked = answers(&e, "t").await;
+        let report = e.repack("t", "vector").await.unwrap();
+        assert_eq!(report.emptied, 1, "{report:?}");
+        assert_eq!(
+            report.slabs - 1,
+            manifest(&store, "t").await.ann_tiers["vector"][0]
+                .slabs
+                .len()
+        );
+        assert_eq!(report.rows_after, 6000 - dead.len() as u64);
+        assert_eq!(answers(&e, "t").await, masked);
+        e.collect_garbage("t").await.unwrap();
+        assert_eq!(answers(&engine(&store), "t").await, masked);
+    }
 }
