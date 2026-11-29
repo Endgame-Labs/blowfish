@@ -17645,6 +17645,69 @@ clustered per-query lists) and `c32_pairs.py` summarizes paired runs.
 One c7gn.4xlarge on demand, 14:58 to 17:29 UTC (2.5 hours), about $2.6, under the $6 cap. The instance, key pair, security group,
 and the S3 prefix are deleted.
 
+## Round C47: an exact path for short `id` lists is not worth building (stop rule)
+
+An ANN query filtered by `id In` or `id Eq` naming at most `top_k` IDs has an exact answer, so I built a path that
+seeks those rows, reads their vectors, and scores them exactly, with no ANN planning. The trace stopped the round:
+the ANN stages are 21 to 28 percent of a cold 4-ID query (the stop line was 30), and the built path is **slower**
+(candidate/base p50 1.466, 354 to 519 ms). The engine change is reverted; no product code ships from this round.
+
+Measured 2026-11-29 on one on-demand c7gn.4xlarge (us-west-2), baseline v0.1.91 (`5c800bb`), on a private copy of the
+retained C5 10M checkpoint, repaired by the v0.1.70 writer (61 segments, 60 row maps, 11 minutes). Servers read-only,
+CPUs 0-7 for server and client, 8 Rayon workers, 64 probes, strong consistency, top ten, IDs only, 256 KiB blocks,
+32-block coalescing, zero disk cache, a full engine-cache drop before every request, arms alternating.
+
+### Trace (median of 12 cold 4-ID `In` queries, baseline, request-relative ms)
+
+| Event | ms |
+| --- | ---: |
+| Request p50 | 354 |
+| Snapshot warm starts | about 50 |
+| Last of 61 per-segment ID seeks done | 245 |
+| 60 MB of slab row maps loaded | 280 |
+| Warm barrier (`snapshot_warm_done`) | 282 |
+| Rerank done | 351 |
+| Hydrate done | 353 |
+
+After the barrier, the ANN stages (tier placement, directory, centers, probes, scan, rerank, hydrate) take **89 ms (21%)**.
+Adding the 37 ms between the last ID seek and the end of the row-map load, which only the ANN needs, gives 101 ms (28%).
+Bytes: 109.6 MB, of which 60.1 MB are row maps, 29.6 docs, 14.1 other, and 7.6 routing.
+
+The exact path cannot reach 1.3 times on this fixture even at zero compute cost: the ID seeks (the slowest of 61
+segment chains) end at 245 ms, and it needs at least one more vector round trip (about 45 ms) after them, so the floor is
+about 290 ms against 354 (1.2 times at best).
+
+### The built path, measured
+
+12 cold pairs: p50 354 to 519 ms (candidate/base 1.466, 95% interval 1.32 to 1.56), the same GETs (491 and 495) and bytes
+(109.6 and 111.7 MB), identical ordered IDs and distances in every pair. The warm phase still reads every row map, and the
+exact path's vector read and ID hydration add four dependent read waves after the barrier (427, 470, 475, and 563 ms in
+one query). The code was correct: `short_id_lists_are_exact_over_segments_and_the_tail` matched the reference evaluator
+for absent, deleted, overwritten, moved, and tail-only IDs, with `And` filters, `Eq`, and two `top_k` values. It is in
+history as `3dc2336` and reverted.
+
+### What would help
+
+The 245 ms ID-seek chain (the slowest of 61 segments) and the 60 MB of row maps that the warm barrier waits for. A short ID
+list does not need the row maps if vectors are read by (segment, row) from the segment's own ANN object.
+
+### Writer finding (not this round's scope)
+
+The v0.1.91 writer, opened on the retained C5 copy, looped on one small segment: it uploaded an identical 1.3 MB
+`fts.<uuid>.bft` object about 700 times a minute (15,700 copies in 20 minutes) while the manifest stayed at its first
+version and CPU stayed near 8 percent. v0.1.70 on a fresh copy repaired normally. It looks like the text upgrade retrying
+without committing.
+
+### Harness
+
+`cold_ab.py` gained `--id-op Eq` and `--id-pool FILE` (draw each query's IDs from a list of absent, deleted, or
+overwritten IDs). Absent, deleted, and overwritten cases were not run because the round stopped at the trace.
+
+### Cost
+
+One c7gn.4xlarge on demand, 07:04 to 08:01 UTC (about one hour, about $1), under the $8 cap. The instance, key pair,
+security group, and the S3 prefix (114 GB, with no multipart uploads left) are deleted.
+
 ## Round G18: a typed ID-only path from graph hits to response bytes, top_k 10 is 1.41 times faster at 16 clients with byte-identical responses
 
 **Setup:** the Round G17 setup on the Apple M4 (shared Mac mini): full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries), the frozen v0.1.19 fixture, 16 client processes with one keep-alive connection each,
