@@ -868,6 +868,34 @@ impl Engine {
         }
         Ok((state.clone(), warm))
     }
+    /// The published state, when it is a loaded, checkpointed namespace and the next WAL slot does
+    /// not exist yet (one shared probe), so it is as current as a strong snapshot would be: without
+    /// taking the state lock or copying the state.
+    async fn fresh_state(&self, ns: &str) -> Result<Option<Arc<NamespaceState>>, ApiError> {
+        let handle = self.handle(ns).await?;
+        let state = handle.state.load();
+        if state.exists
+            && state.seq > 0
+            && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0)
+        {
+            let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
+            match handle.wal_probe.exists(&self.0.store, &key).await {
+                Ok(false) => {
+                    let current = handle.state.load();
+                    if current.seq == state.seq
+                        && current.manifest_seq == state.manifest_seq
+                        && current.checkpoint_refreshed.elapsed()
+                            < self.0.config.retention.div_f64(2.0)
+                    {
+                        return Ok(Some(current));
+                    }
+                }
+                Ok(true) => {}
+                Err(error) => return Err(storage_error(error)),
+            }
+        }
+        Ok(None)
+    }
     async fn query_snapshot(
         &self,
         ns: &str,
@@ -875,29 +903,10 @@ impl Engine {
         hint: snapshot::OpenHint,
         backend: &Arc<bf_storage::BackendStats>,
     ) -> Result<(Arc<NamespaceState>, bool), ApiError> {
-        if matches!(consistency, Consistency::Strong) {
-            let handle = self.handle(ns).await?;
-            let state = handle.state.load();
-            if state.exists
-                && state.seq > 0
-                && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0)
-            {
-                let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
-                match handle.wal_probe.exists(&self.0.store, &key).await {
-                    Ok(false) => {
-                        let current = handle.state.load();
-                        if current.seq == state.seq
-                            && current.manifest_seq == state.manifest_seq
-                            && current.checkpoint_refreshed.elapsed()
-                                < self.0.config.retention.div_f64(2.0)
-                        {
-                            return Ok((current, true));
-                        }
-                    }
-                    Ok(true) => {}
-                    Err(error) => return Err(storage_error(error)),
-                }
-            }
+        if matches!(consistency, Consistency::Strong)
+            && let Some(state) = self.fresh_state(ns).await?
+        {
+            return Ok((state, true));
         }
         if query_worker::is_reactor() {
             let (engine, ns, consistency) = (self.clone(), ns.to_owned(), consistency.clone());
