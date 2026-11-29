@@ -302,22 +302,10 @@ impl Scan<'_> {
         }
     }
 }
-pub(crate) fn supports(q: &QueryRequest) -> bool {
-    q.queries.is_none() && (q.aggregate_by.is_some() || matches!(q.rank_by, Some(RankBy::Order(_))))
-}
-async fn scan<'q>(
-    store: &Storage,
-    state: &NamespaceState,
-    q: &'q QueryRequest,
-) -> Result<Scan<'q>, ApiError> {
-    let mut scan = Scan {
-        q,
-        winners: Winners::default(),
-        groups: BTreeMap::new(),
-    };
-    // Scalars stay bounded to one 256-row block. Requested vectors remain opt-in.
-    let columns: BTreeSet<_> = state
-        .schema
+/// The columns a scan reads. Scalars stay bounded to one 256-row block. Requested vectors remain
+/// opt-in.
+fn scan_columns(schema: &Schema, q: &QueryRequest) -> BTreeSet<String> {
+    schema
         .iter()
         .filter(|(name, cfg)| {
             cfg.data_type
@@ -333,9 +321,91 @@ async fn scan<'q>(
                 }
         })
         .map(|(name, _)| name.clone())
-        .collect();
+        .collect()
+}
+/// The most IDs of one `id In` list whose rows a cold open fetches before the tail is known.
+const SPECULATED_IDS: usize = 256;
+/// Whether `q` is a strong-read ID lookup (`id Eq` or a short `id In`, ordered) whose segment work
+/// [`speculate`] can start before the WAL tail is confirmed.
+pub(crate) fn speculates(q: &QueryRequest) -> bool {
+    q.queries.is_none()
+        && q.aggregate_by.is_none()
+        && matches!(q.rank_by, Some(RankBy::Order(_)))
+        && match &q.filters {
+            Some(Filter::Compare {
+                attribute,
+                op: FilterOp::Eq,
+                ..
+            }) => attribute == "id",
+            Some(Filter::Compare {
+                attribute,
+                op: FilterOp::In,
+                value,
+                ..
+            }) => {
+                attribute == "id"
+                    && value
+                        .as_array()
+                        .is_some_and(|ids| ids.len() <= SPECULATED_IDS)
+            }
+            _ => false,
+        }
+}
+/// Run `scan`'s reads for one checkpoint segment ahead of the confirmed WAL tail: the ID seek, the
+/// rows it finds, and the files the tail's shadow check will read. Every result lands in the
+/// shared caches that `scan` reads through, so the scan that follows applies the confirmed tail to
+/// identical bytes and returns the same rows as it would without this. A row the tail overwrites
+/// or deletes was fetched for nothing (a wasted read, never a wrong answer); a tail that changes
+/// the schema changes the cache keys, so the scan simply misses. Failures are ignored: the scan
+/// reports them.
+pub(crate) async fn speculate(
+    store: &Storage,
+    seg: &bf_wal::Segment,
+    schema: &Schema,
+    q: &QueryRequest,
+) {
+    let Some(f) = q.filters.as_ref() else {
+        return;
+    };
+    if filter::validate(f, schema, false).is_err() {
+        return;
+    }
+    let columns = scan_columns(schema, q);
+    let seek = async {
+        let Ok(live) = segment::filter_live(store, seg, f, schema).await else {
+            return;
+        };
+        crate::ann::stage(std::time::Instant::now(), "speculate_seek_done");
+        let mut blocks: BTreeMap<u32, roaring::RoaringBitmap> = BTreeMap::new();
+        for row in live.iter() {
+            blocks.entry(row / 256).or_default().insert(row);
+        }
+        let _ =
+            futures::future::join_all(blocks.values().map(|selected| {
+                segment::projected_documents(store, seg, selected, Some(&columns))
+            }))
+            .await;
+        crate::ann::stage(std::time::Instant::now(), "speculate_hydrated");
+    };
+    futures::future::join(seek, segment::warm_shadow_check(store, seg)).await;
+}
+pub(crate) fn supports(q: &QueryRequest) -> bool {
+    q.queries.is_none() && (q.aggregate_by.is_some() || matches!(q.rank_by, Some(RankBy::Order(_))))
+}
+async fn scan<'q>(
+    store: &Storage,
+    state: &NamespaceState,
+    q: &'q QueryRequest,
+) -> Result<Scan<'q>, ApiError> {
+    let mut scan = Scan {
+        q,
+        winners: Winners::default(),
+        groups: BTreeMap::new(),
+    };
+    let columns = scan_columns(&state.schema, q);
     for seg in &state.segments {
         let allowed = snapshot::allowed(store, state, seg, q.filters.as_ref()).await?;
+        crate::ann::stage(std::time::Instant::now(), "scan_allowed_done");
         let mut rows = allowed.iter().peekable();
         while let Some(first) = rows.peek().copied() {
             let block = first / 256;
@@ -349,6 +419,7 @@ async fn scan<'q>(
                 doc.retain(|name, _| state.schema.contains_key(name));
                 scan.row(id, doc)?;
             }
+            crate::ann::stage(std::time::Instant::now(), "scan_hydrated");
         }
     }
     for (id, doc) in &state.docs {
@@ -378,6 +449,7 @@ pub(crate) async fn execute(
     state: &NamespaceState,
     q: &QueryRequest,
 ) -> Result<QueryResponse, ApiError> {
+    crate::ann::stage(std::time::Instant::now(), "scan_start");
     let mut scan = scan(store, state, q).await?;
     if q.rank_by.is_some() {
         let mut candidates = state.clone();
@@ -424,4 +496,34 @@ pub(crate) async fn execute(
         performance: Default::default(),
         billing: Default::default(),
     })
+}
+
+#[cfg(test)]
+mod speculation_tests {
+    use super::*;
+
+    fn request(body: Value) -> QueryRequest {
+        serde_json::from_value(body).unwrap()
+    }
+    #[test]
+    fn only_short_ordered_id_lookups_speculate() {
+        let order = json!(["id", "asc"]);
+        for (filters, expected) in [
+            (json!(["id", "Eq", 7]), true),
+            (json!(["id", "In", [1, 2, 3]]), true),
+            (json!(["id", "In", (0..300).collect::<Vec<_>>()]), false),
+            (json!(["id", "Gt", 7]), false),
+            (json!(["n", "Eq", 7]), false),
+            (json!(["And", [["id", "Eq", 7], ["n", "Eq", 1]]]), false),
+        ] {
+            let q = request(json!({"rank_by": order, "filters": filters, "limit": {"total": 5}}));
+            assert_eq!(speculates(&q), expected, "{filters}");
+        }
+        assert!(!speculates(&request(
+            json!({"rank_by": ["id", "asc"], "limit": {"total": 5}})
+        )));
+        assert!(!speculates(&request(
+            json!({"rank_by": ["vector", "ANN", [1.0]], "filters": ["id", "Eq", 7], "top_k": 5})
+        )));
+    }
 }

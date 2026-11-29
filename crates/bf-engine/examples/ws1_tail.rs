@@ -152,12 +152,37 @@ async fn main() {
                     ..Default::default()
                 },
             );
+            let warm_request = request.clone();
+            let now_us = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros())
+            };
+            eprintln!("STAGE_TIME query_start {}", now_us());
             let t = Instant::now();
-            let r = engine.query(ns, request).await.unwrap();
+            let (r, diag) = engine.query_with_diagnostics(ns, request).await.unwrap();
+            let gets: u64 = diag
+                .backend
+                .iter()
+                .filter(|m| m.operation.starts_with("get"))
+                .map(|m| m.requests)
+                .sum();
             let ms = t.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("STAGE_TIME query_end {}", now_us());
+            if std::env::var("WS1_WARM").is_ok() {
+                // A second, warm strong lookup in the same process (the resident checkpoint
+                // skips the tail once the next slot is known to be absent).
+                let t = Instant::now();
+                let w = engine.query(ns, warm_request).await.unwrap();
+                println!(
+                    "warm_ms={:.1} warm_rows={:016x}",
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    fnv(serde_json::to_string(&w.result.rows).unwrap().as_bytes())
+                );
+            }
             let rows = serde_json::to_string(&r.result.rows).unwrap();
             println!(
-                "ms={ms:.1} rows={:016x} n={}",
+                "ms={ms:.1} gets={gets} rows={:016x} n={}",
                 fnv(rows.as_bytes()),
                 r.result.rows.as_ref().map_or(0, |r| r.len())
             );

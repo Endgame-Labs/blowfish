@@ -700,6 +700,21 @@ impl IdFilter {
             .collect()
     }
 }
+/// Read what [`lookup_many`] reads for a tail's IDs: the small ID filter, and the ID list when it is
+/// small (a large list is read only when the filter finds a candidate). A speculative warm-up
+/// that runs before the tail's IDs are known; failures are ignored.
+pub(crate) async fn warm_shadow_check(store: &Storage, segment: &Segment) {
+    let small = segment
+        .files
+        .get("ids")
+        .is_some_and(|f| f.size <= crate::indexed::RANGED_IDS_BYTES);
+    let _ = futures::future::join(id_filter(store, segment), async {
+        if small {
+            let _ = ids(store, segment).await;
+        }
+    })
+    .await;
+}
 /// The segment's ID filter, or `None` for a segment built before filters existed.
 async fn id_filter(store: &Storage, segment: &Segment) -> Result<Option<Arc<IdFilter>>, ApiError> {
     let Some(file) = segment.files.get("idfilter") else {

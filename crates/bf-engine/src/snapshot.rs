@@ -22,6 +22,9 @@ pub(crate) struct OpenHint {
     /// dictionary chunks, term records, and corpus statistics chunks) in the snapshot wave.
     bm25: Vec<(String, serde_json::Value, bool)>,
     docs: bool,
+    /// A strong ID lookup: its ID seek and row hydration start in the snapshot wave, beside the
+    /// WAL tail read (see [`crate::streaming::speculate`]).
+    id_lookup: Option<Box<QueryRequest>>,
     /// Every sub-query can return text hits using only compact row-to-ID maps.
     only_text_ids: bool,
     /// Filters of ANN sub-queries: their per-segment bitmaps are opened in the snapshot wave.
@@ -91,6 +94,7 @@ impl OpenHint {
             text: BTreeSet::new(),
             bm25: Vec::new(),
             docs: false,
+            id_lookup: crate::streaming::speculates(request).then(|| Box::new(request.clone())),
             only_text_ids: true,
             filters: Vec::new(),
         };
@@ -390,6 +394,15 @@ impl OpenHint {
                             Ok(())
                         }
                         .boxed(),
+                    );
+                }
+            }
+            if with_rest && let Some(q) = self.id_lookup.as_deref() {
+                for seg in segments {
+                    tasks.push(
+                        crate::streaming::speculate(store, seg, schema, q)
+                            .map(|()| Ok(()))
+                            .boxed(),
                     );
                 }
             }
@@ -817,6 +830,7 @@ async fn catch_up_hinted_inner(
             speculative_tail = None;
             completed_tail = None;
         }
+        crate::ann::stage(Instant::now(), "manifest_arrived");
         if let Some((generation, m)) = manifest.map_err(log_error)? {
             if let Some(hint) = hint
                 && let Some(manager) = &hint.context.cache.staging
