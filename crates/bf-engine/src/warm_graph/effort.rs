@@ -6,6 +6,7 @@ const MAX: usize = 4096;
 const FIRST: usize = 32;
 const WINDOW: usize = 512;
 
+#[derive(Clone)]
 pub(super) struct Effort {
     pub trial: usize,
     pub serving: Option<usize>,
@@ -25,6 +26,15 @@ impl Effort {
             bad: 0,
             samples: VecDeque::new(),
         }
+    }
+    /// True before any observation has moved or accepted anything: a controller just created.
+    pub fn is_fresh(&self) -> bool {
+        self.serving.is_none() && self.trial == MIN && self.bad == 0 && self.samples.is_empty()
+    }
+    /// Forget the window (keeping the serving effort, the trial, and the failed lower bound), so
+    /// the next samples measure the plan as it is now.
+    pub fn restart_window(&mut self) {
+        self.samples.clear();
     }
     pub fn len(&self) -> usize {
         self.samples.len()

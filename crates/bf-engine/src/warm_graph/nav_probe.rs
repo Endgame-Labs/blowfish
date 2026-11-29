@@ -228,6 +228,7 @@ async fn same_graph_navigation_cpu() {
             usable: false,
             graph_ratio: 0.,
             build_seconds: 0.,
+            sampled: false,
         }),
         _reservation: reservation,
         installed_at: Instant::now(),

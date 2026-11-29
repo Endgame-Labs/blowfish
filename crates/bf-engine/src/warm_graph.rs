@@ -233,6 +233,8 @@ struct Calibration {
     /// like a loss against a `top_k` 10 baseline, and the graph stopped serving.
     graph_ratio: f64,
     build_seconds: f64,
+    /// Whether a trial sample has included this tier since it became ready (Round G32).
+    sampled: bool,
 }
 impl Calibration {
     /// CPU seconds a graph query saves against IVF, given the warm IVF cost.
@@ -502,18 +504,91 @@ impl Scope {
         used.sort();
         used.dedup();
         let n_keys = used.len();
+        if !recall.is_finite() || !reference.is_finite() {
+            return;
+        }
         let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = Vec::new();
-        for key in used {
+        // Round G32: a sample is the recall of the whole plan (every tier that answered, each at
+        // its own effort), so the tiers of one namespace share one effort controller. Separate
+        // controllers each accepted their own effort against samples that also carried the other
+        // tier's effort, and the pair that was finally served (each tier's lowest accepted
+        // effort) was never measured together.
+        let Some(first) = used.first() else {
+            return;
+        };
+        let group: Vec<Key> = entries
+            .iter()
+            .filter(|(k, h)| {
+                k.namespace == first.namespace
+                    && k.generation == first.generation
+                    && k.attribute == first.attribute
+                    && h.ready.is_some()
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let state = |entries: &BTreeMap<Key, Heat>, key: &Key| {
+            entries.get(key).and_then(|h| h.ready.as_ref()).map(|e| {
+                e.calibration
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .quality
+                    .clone()
+            })
+        };
+        let newcomer = used.iter().filter(|k| group.contains(k)).any(|k| {
+            entries
+                .get(k)
+                .and_then(|h| h.ready.as_ref())
+                .is_some_and(|e| {
+                    !e.calibration
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sampled
+                })
+        });
+        let Some(mut shared) = used
+            .iter()
+            .chain(group.iter())
+            .filter_map(|k| state(&entries, k))
+            .find(|q| !q.is_fresh())
+            .or_else(|| group.iter().find_map(|k| state(&entries, k)))
+        else {
+            return;
+        };
+        // A tier that just became ready adopts the shared effort; the window restarts so that
+        // the next samples measure the plan with that tier in it.
+        if !shared.is_fresh() && newcomer {
+            shared.restart_window();
+        }
+        let window = shared.statistics();
+        let update = shared.observe(recall, reference);
+        if update.changed || update.accepted {
+            tracing::info!(
+                tiers = group.len(),
+                trial = shared.trial,
+                serving = ?shared.serving,
+                accepted = update.accepted,
+                window_graph = window.0,
+                window_ivf = window.1,
+                "warm graph effort moved"
+            );
+        }
+        for key in group {
             if let Some(h) = entries.get_mut(&key)
                 && let Some(entry) = h.ready.as_ref()
             {
                 let mut c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
-                if !recall.is_finite() || !reference.is_finite() {
+                c.quality = shared.clone();
+                if !used.contains(&key) {
                     continue;
                 }
-                let update = c.quality.observe(recall, reference);
-                if update.accepted {
+                c.sampled = true;
+                if update.accepted
+                    || (c.graph_ratio == 0. && c.trial_ratio > 0. && shared.serving.is_some())
+                {
+                    // The second case is a tier that joined an accepted effort: its first
+                    // measured ratio stands in until the next acceptance replaces it.
                     c.graph_ratio = c.trial_ratio;
                 }
                 if update.changed {
@@ -1146,6 +1221,7 @@ impl Engine {
                 graph_ratio: 0.,
                 // Include a conservative allowance for source metadata and CRC decoding.
                 build_seconds: (built.build_cpu + built.source_cpu) * 1.1,
+                sampled: false,
             }),
             _reservation: built.reservation,
             installed_at: Instant::now(),

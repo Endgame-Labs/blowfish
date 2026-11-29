@@ -857,6 +857,7 @@ fn saving_is_a_fraction_of_the_current_ivf_cost_so_a_top_k_change_cannot_flip_it
         usable: false,
         graph_ratio: 0.2,
         build_seconds: 1.,
+        sampled: false,
     };
     assert!(
         (c.saving(0.0017) - 0.00136).abs() < 1e-9,
@@ -2192,6 +2193,89 @@ async fn a_two_tier_plan_feeds_the_cost_model_of_both_graphs() {
     assert!(!cost::apply(&entries, &[ef, efs[1] + 1], 0.9, 1., 8));
     assert_eq!(second.calibration.lock().unwrap().trial_ratio, 0.);
     let _ = request;
+    let mut entries = e.0.hot_graph.entries.lock().unwrap();
+    entries.remove(&key);
+    entries.remove(&other);
+}
+/// Round G32: a trial sample is the recall of the whole plan, so a base and its delta share one
+/// effort controller. With one controller each, a tier was accepted at its own effort against
+/// samples that also carried the other tier's effort, and the pair finally served (each tier's
+/// lowest accepted effort) was never measured together: on a store with a delta `ef` drifted
+/// from 112 to 71 while the paired check read parity, and recall against exact fell below IVF's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tiers_of_a_plan_share_one_effort_and_a_new_tier_adopts_it() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, _vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let other = Key {
+        tier: format!("{}-delta", key.tier),
+        ..key.clone()
+    };
+    let second = Arc::new(admitted_entry(&e, set).await);
+    for (k, entry) in [(&key, &held), (&other, &second)] {
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 100.;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(entry.clone());
+        e.0.hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .insert(k.clone(), heat);
+        let mut c = entry.calibration.lock().unwrap();
+        c.quality = effort::Effort::new();
+        c.build_seconds = 1.;
+    }
+    let both = |ratio: f64| {
+        let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+        *scope.used.lock().unwrap() = Some(vec![key.clone(), other.clone()]);
+        for entry in [&held, &second] {
+            entry.calibration.lock().unwrap().trial_ratio = ratio;
+        }
+        scope.record_ivf_cpu(0.01);
+        scope
+    };
+    // The base alone reaches an accepted effort: the plan is at parity over a full window.
+    for _ in 0..512 {
+        let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+        *scope.used.lock().unwrap() = Some(vec![key.clone()]);
+        held.calibration.lock().unwrap().trial_ratio = 0.1;
+        scope.record_ivf_cpu(0.01);
+        scope.feedback(1., 1.);
+    }
+    assert!(held.calibration.lock().unwrap().quality.serving.is_some());
+    assert!(!second.calibration.lock().unwrap().sampled);
+    // The delta joins: its first sample brings it to the base's effort, and from then on the two
+    // never differ, however the samples move the trial effort.
+    both(0.1).feedback(1., 1.);
+    let mut moved = false;
+    for n in 0..1200 {
+        let scope = both(0.1);
+        // A deficit on every other sample, then parity: the shared effort moves.
+        let (recall, reference) = if n % 3 == 0 { (0.7, 1.) } else { (1., 1.) };
+        scope.feedback(recall, reference);
+        let a = held.calibration.lock().unwrap();
+        let b = second.calibration.lock().unwrap();
+        assert_eq!(a.quality.trial, b.quality.trial, "sample {n}");
+        assert_eq!(a.quality.serving, b.quality.serving, "sample {n}");
+        assert_eq!(a.quality.len(), b.quality.len(), "sample {n}");
+        moved |= a.quality.trial != 64;
+    }
+    assert!(
+        moved,
+        "the controller must have moved for the check to mean anything"
+    );
+    let b = second.calibration.lock().unwrap();
+    assert!(
+        b.graph_ratio > 0.,
+        "a tier that joined has a measured ratio"
+    );
+    drop(b);
     let mut entries = e.0.hot_graph.entries.lock().unwrap();
     entries.remove(&key);
     entries.remove(&other);
