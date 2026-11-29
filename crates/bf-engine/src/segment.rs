@@ -317,6 +317,9 @@ pub(crate) fn parallel<R>(work: impl FnOnce() -> R) -> R {
     }
 }
 
+/// One encoded block and, for a compressed one, its uncompressed length.
+type EncodedBlock = (Vec<u8>, Option<usize>);
+
 /// Document-v2 keeps dense-vector shape metadata, but no vector payload. Every string column
 /// is zstd level 3, independently per 256-row block; checksums cover the compressed bytes.
 /// Blocks encode and compress across the Rayon pool and are appended in order.
@@ -343,7 +346,7 @@ fn encode_documents(schema: &Schema, rows: &[&Document]) -> Result<(Vec<u8>, u64
             )
         );
         use rayon::prelude::*;
-        let encoded: Vec<Result<(Vec<u8>, Option<usize>), ApiError>> = rows
+        let encoded: Vec<Result<EncodedBlock, ApiError>> = rows
             .par_chunks(BLOCK_ROWS)
             .map(|chunk| {
                 let data = encode(&chunk.iter().map(|d| d.get(name)).collect::<Vec<_>>())?;
@@ -2516,9 +2519,7 @@ mod build_parallel_tests {
             .into_iter()
             .map(|v| {
                 let mut d = Document::new();
-                if !v.is_null() || d.len() == 0 {
-                    d.insert("a".into(), v);
-                }
+                d.insert("a".into(), v);
                 d
             })
             .collect()
