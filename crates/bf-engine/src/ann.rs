@@ -640,7 +640,14 @@ pub(crate) async fn graph_mask(
         base.push_str(map);
     }
     let key = format!("{base}|{}|{}", state.seq, state.shadowed.len());
-    let cell = {
+    // A speculative state (one sentinel ID) is resolved but never memoized: its entries would
+    // replace the incremental base of the next real snapshot and block the real state's own.
+    let speculative = state
+        .shadowed
+        .contains(&Id::String(crate::snapshot::SENTINEL.into()));
+    let cell = if speculative {
+        ShadowCell::default()
+    } else {
         let mut masks = SHADOW_MASKS.lock().unwrap_or_else(|e| e.into_inner());
         match masks.get(&key) {
             Some((input, cell)) if same_mask(input, mask) => cell.clone(),
@@ -668,6 +675,9 @@ pub(crate) async fn graph_mask(
                 })
                 .map(|(_, ids, live)| (ids.clone(), live.clone()));
             let live = shadow_free_rows(store, state, set, at, mask, previous).await?;
+            if speculative {
+                return Ok::<_, ApiError>(live);
+            }
             let mut latest = SHADOW_LATEST.lock().unwrap_or_else(|e| e.into_inner());
             if latest.len() >= 16 {
                 latest.clear();
@@ -932,10 +942,15 @@ async fn from_slabs(
             };
             stage(t0, "slabs_predicates");
 
+            // A speculative run is not a query's first sighting: it must not count toward (or
+            // trigger) a compiled tier's admission.
+            let speculative = crate::read_cache::context().is_some_and(|c| c.speculative);
             let warm = warm_eligible
-                .then(|| crate::warm_ann::WarmTier::for_tier(&set.dir.key, dir.clone()))
+                .then(|| {
+                    crate::warm_ann::WarmTier::for_query(&set.dir.key, dir.clone(), speculative)
+                })
                 .flatten();
-            if warm_eligible && warm.is_none() {
+            if warm_eligible && !speculative && warm.is_none() {
                 metrics::counter!("blowfish_warm_declined_total", "reason" => "no_tier")
                     .increment(1);
             }

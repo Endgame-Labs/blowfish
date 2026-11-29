@@ -147,6 +147,15 @@ pub(crate) fn inline_plan(
 }
 
 impl WarmTier {
+    /// `for_tier` for a query's own run. A speculative run (see `snapshot::SearchSpec`) may use a
+    /// tier that already exists, but is never a sighting: it leaves the admission count alone.
+    pub fn for_query(key: &str, directory: Arc<Directory>, speculative: bool) -> Option<Arc<Self>> {
+        if speculative {
+            read_cache::get::<Self>(key, 0)
+        } else {
+            Self::for_tier(key, directory)
+        }
+    }
     /// A first query uses only the normal cold path. A second query can reserve a compiled
     /// view if its complete code working set and exact-vector cache fit the decoded budget.
     pub fn for_tier(key: &str, directory: Arc<Directory>) -> Option<Arc<Self>> {
@@ -680,6 +689,22 @@ mod tests {
         .await;
         // Large enough for the rejection marker in the general pool, far too small for the tier.
         let tiny = engine(&store, 256);
+        // A speculative run is never a sighting: it creates no admission marker, so the first
+        // real query is still the first sighting.
+        let directory = crate::ann_dir::load(&store, &manifest.ann_tiers["vector"][0].dir, None)
+            .await
+            .unwrap();
+        let spec_key = key.clone();
+        read_cache::scope(
+            read_cache::ReadContext::new(tiny.0.read_cache.clone()).speculative(),
+            async move {
+                for _ in 0..3 {
+                    assert!(WarmTier::for_query(&spec_key, directory.clone(), true).is_none());
+                }
+                assert!(read_cache::get::<Seen>(&spec_key, 0).is_none());
+            },
+        )
+        .await;
         for _ in 0..3 {
             assert_eq!(
                 query(&tiny, request(2111)).await,

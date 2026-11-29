@@ -52,6 +52,19 @@ impl Rng {
             .join(" ")
     }
 }
+/// `WS3_STALE=1` makes every open of the namespace cold (retention of 2 ms), while the block caches
+/// stay warm: the "snapshot cold, blocks warm" case when `WS3_WARM` repeats the query.
+fn read_config() -> EngineConfig {
+    let mut config = EngineConfig {
+        indexing: false,
+        recall_sample_rate: 0.0,
+        ..Default::default()
+    };
+    if std::env::var("WS3_STALE").is_ok() {
+        config.retention = Duration::from_millis(2);
+    }
+    config
+}
 async fn open() -> Storage {
     Storage::open(&StorageConfig {
         url: std::env::var("WS3_URL").expect("WS3_URL"),
@@ -196,14 +209,7 @@ async fn main() {
         }
         "read" => {
             let request: bf_types::QueryRequest = serde_json::from_value(query_for(&a[3])).unwrap();
-            let engine = Engine::with_config(
-                open().await,
-                EngineConfig {
-                    indexing: false,
-                    recall_sample_rate: 0.0,
-                    ..Default::default()
-                },
-            );
+            let engine = Engine::with_config(open().await, read_config());
             let warm_request = request.clone();
             let t = Instant::now();
             let (r, diag) = engine.query_with_diagnostics(ns, request).await.unwrap();
@@ -242,6 +248,54 @@ async fn main() {
                 println!("{rows}");
             }
         }
-        _ => panic!("build|tail|read"),
+        "load" => {
+            // `load <ns> <case> <clients> <rounds>`: each round opens `clients` fresh engines (every
+            // query is a cold open) and runs one query on each at once. Prints the p50 and p90 of the
+            // per-query latency and the queries per second over the rounds' wall time.
+            let clients: usize = a[4].parse().unwrap();
+            let rounds: usize = a[5].parse().unwrap();
+            let request: bf_types::QueryRequest = serde_json::from_value(query_for(&a[3])).unwrap();
+            let (mut lat, mut wall, mut digests) = (vec![], 0.0, std::collections::BTreeSet::new());
+            for _ in 0..rounds {
+                let mut engines = vec![];
+                for _ in 0..clients {
+                    engines.push(Engine::with_config(open().await, read_config()));
+                }
+                let start = Arc::new(tokio::sync::Barrier::new(clients + 1));
+                let tasks: Vec<_> = engines
+                    .into_iter()
+                    .map(|engine| {
+                        let (request, ns, start) = (request.clone(), ns.to_string(), start.clone());
+                        tokio::spawn(async move {
+                            start.wait().await;
+                            let t = Instant::now();
+                            let r = engine.query(&ns, request).await.unwrap();
+                            (
+                                t.elapsed().as_secs_f64() * 1000.0,
+                                fnv(serde_json::to_string(&r.result.rows).unwrap().as_bytes()),
+                            )
+                        })
+                    })
+                    .collect();
+                start.wait().await;
+                let t = Instant::now();
+                for task in tasks {
+                    let (ms, digest) = task.await.unwrap();
+                    lat.push(ms);
+                    digests.insert(digest);
+                }
+                wall += t.elapsed().as_secs_f64();
+            }
+            lat.sort_by(|a, b| a.total_cmp(b));
+            let at = |q: f64| lat[((lat.len() - 1) as f64 * q).round() as usize];
+            println!(
+                "p50={:.1} p90={:.1} qps={:.2} digests={}",
+                at(0.5),
+                at(0.9),
+                lat.len() as f64 / wall,
+                digests.len()
+            );
+        }
+        _ => panic!("build|tail|read|load"),
     }
 }

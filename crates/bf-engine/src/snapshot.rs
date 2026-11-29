@@ -50,15 +50,15 @@ pub(crate) struct OpenHint {
 /// sentinel in its shadowed set so the planners take the tail-present plan (an ANN query then asks
 /// for the extra winners it needs to drop shadowed rows, which is the pool the real run reads).
 /// The run is bounded as one query is: it holds a query permit (and is skipped when none is free),
-/// lives inside the request's future, is dropped when the tail turns out to be empty (the real run
-/// then reads a smaller pool), and its error is ignored.
+/// lives inside the request's future, is dropped as soon as the tail read finishes (any outcome), and its error is
+/// ignored. Its context has fresh counters, no hot-graph scope, and no warm-tier admission.
 #[derive(Clone)]
 struct SearchSpec {
     request: Box<QueryRequest>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
 /// The ID the speculative state shadows: no real row is named so.
-const SENTINEL: &str = "\u{0}blowfish-speculative-tail";
+pub(crate) const SENTINEL: &str = "\u{0}blowfish-speculative-tail";
 /// Whether a cold open of `request` runs [`SearchSpec`]: one strong ANN or BM25 query.
 pub(crate) fn speculates_search(request: &QueryRequest) -> bool {
     matches!(request.consistency, Consistency::Strong)
@@ -1059,8 +1059,9 @@ async fn catch_up_hinted_inner(
                     () = shadowed.notified() => {}
                 }
             };
-            // The search speculation reads the pool a tail needs, so it stops when there is none.
-            let empty_tail = tokio::sync::Notify::new();
+            // The search speculation stops as soon as the tail read finishes, whatever its outcome:
+            // the real run then starts at once and finds whatever reads already landed.
+            let tail_done = tokio::sync::Notify::new();
             let spec_state = hint.search.as_ref().map(|_| {
                 let mut copy = state.without_docs();
                 copy.shadowed.insert(Id::String(SENTINEL.into()));
@@ -1075,8 +1076,7 @@ async fn catch_up_hinted_inner(
                 };
                 let (store, config, request) =
                     (store.clone(), hint.config.clone(), plan.request.clone());
-                let mut context = hint.context.clone();
-                context.cold = true;
+                let context = hint.context.speculative();
                 let run =
                     crate::query_worker::run_io(tokio::runtime::Handle::current(), async move {
                         let _permit = permit;
@@ -1088,8 +1088,9 @@ async fn catch_up_hinted_inner(
                         .map(drop)
                     });
                 tokio::select! {
+                    biased;
+                    () = tail_done.notified() => {}
                     _ = run => {}
-                    () = empty_tail.notified() => {}
                 }
             };
             let tail = async {
@@ -1099,11 +1100,7 @@ async fn catch_up_hinted_inner(
                 {
                     shadowed.notify_one();
                 }
-                if let Ok((entries, _)) = &result
-                    && entries.is_empty()
-                {
-                    empty_tail.notify_one();
-                }
+                tail_done.notify_one();
                 result
             };
             tokio::join!(

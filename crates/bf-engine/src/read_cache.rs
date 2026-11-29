@@ -501,6 +501,9 @@ pub(crate) struct ReadContext {
     pub local_ann_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// First search after opening a namespace; cold staged reranks can submit local I/O together.
     pub cold: bool,
+    /// A discarded run that only warms caches (see `snapshot::SearchSpec`): it takes no part in
+    /// warm-tier admission.
+    pub(crate) speculative: bool,
     /// Snapshot-local BM25 shadow masks, shared with segment search workers.
     /// Never retained in the decoded cache or reused by a later query.
     pub text_shadowed: Option<Arc<std::collections::BTreeMap<String, roaring::RoaringBitmap>>>,
@@ -530,6 +533,22 @@ impl ReadContext {
             ..self.clone()
         }
     }
+    /// A speculative run's context: the same caches, but fresh counters, no hot-graph scope, and
+    /// no warm-tier admission, so the discarded run cannot touch the real request's accounting.
+    pub(crate) fn speculative(&self) -> Self {
+        Self {
+            cpu_nanos: Arc::default(),
+            stats: Arc::default(),
+            backend: Arc::default(),
+            ann_rows: Arc::default(),
+            document_scan_rows: Arc::default(),
+            local_ann_bytes: Arc::default(),
+            hot_graph: None,
+            cold: true,
+            speculative: true,
+            ..self.clone()
+        }
+    }
     /// A context with fresh statistics that admits its reads.
     pub fn new(cache: Arc<DecodedCache>) -> Self {
         Self {
@@ -544,6 +563,7 @@ impl ReadContext {
             document_scan_rows: Arc::default(),
             local_ann_bytes: Arc::default(),
             cold: false,
+            speculative: false,
             text_shadowed: None,
             text_tail: None,
             ann_memberships: Arc::default(),
@@ -654,6 +674,24 @@ pub(crate) fn insert_predicate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_speculative_context_shares_caches_but_not_counters_or_graph_scope() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let real = ReadContext::new(Arc::new(DecodedCache::new(1 << 20, 2)));
+        let spec = real.speculative();
+        assert!(spec.speculative && spec.cold && spec.hot_graph.is_none() && !real.speculative);
+        spec.cpu_nanos.fetch_add(5, Relaxed);
+        spec.ann_rows.fetch_add(5, Relaxed);
+        spec.local_ann_bytes.fetch_add(5, Relaxed);
+        spec.document_scan_rows.fetch_add(5, Relaxed);
+        assert_eq!(real.cpu_nanos.load(Relaxed), 0);
+        assert_eq!(real.ann_rows.load(Relaxed), 0);
+        assert_eq!(real.local_ann_bytes.load(Relaxed), 0);
+        assert_eq!(real.document_scan_rows.load(Relaxed), 0);
+        assert!(!Arc::ptr_eq(&real.stats, &spec.stats));
+        assert!(!Arc::ptr_eq(&real.backend, &spec.backend));
+        assert!(Arc::ptr_eq(&real.cache, &spec.cache));
+    }
     use super::*;
 
     #[tokio::test]

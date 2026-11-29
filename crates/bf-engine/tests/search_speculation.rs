@@ -348,3 +348,34 @@ async fn tail_that_changes_the_schema_matches_the_reference() {
         serde_json::to_value(expected.result).unwrap()
     );
 }
+
+/// A tail that deletes more of the nearest rows than the speculation's pool slack (`max(2k, 20)`
+/// extra winners): the answer must still be the warm answer, with none of the deleted rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tail_that_deletes_more_winners_than_the_pool_slack_gives_the_same_answer() {
+    let (probe, e) = probed().await;
+    let query = vector(77);
+    let dist = |id: u64| -> f32 {
+        vector(id)
+            .iter()
+            .zip(&query)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum()
+    };
+    let mut order: Vec<u64> = (0..ROWS).collect();
+    order.sort_by(|a, b| dist(*a).total_cmp(&dist(*b)));
+    let doomed: Vec<u64> = order[..60].to_vec();
+    write(&e, json!({ "deletes": doomed })).await;
+    // The IVF scan is approximate, so compare the cold answer with the same engine's warm one
+    // (which does not speculate), not with the exhaustive order.
+    let cold = Engine::with_config(open_on(&probe).await, config());
+    let q = request("ann");
+    let first = serde_json::to_value(cold.query("s", q.clone()).await.unwrap().result).unwrap();
+    let warm = serde_json::to_value(cold.query("s", q).await.unwrap().result).unwrap();
+    assert_eq!(first, warm, "cold and warm answers differ");
+    let got = ids(&first);
+    assert_eq!(got.len(), 10);
+    for id in &doomed {
+        assert!(!got.contains(&json!(id)), "deleted row {id} came back");
+    }
+}
