@@ -495,6 +495,10 @@ struct RecallSampler {
 /// union truth is checked against the real one and cannot drift.
 const AUDIT_EVERY: u64 = 16;
 const RECALL_SAMPLE_DUTY: u32 = 50;
+/// The wait after a cheap (union-truth) sample, in multiples of what it took. A cheap sample is a
+/// few ANN queries, so the exhaustive duty left a warm graph's effort controller about four
+/// samples a minute under load (Round G32); this gives it five to ten times as many.
+const CHEAP_SAMPLE_DUTY: u32 = 6;
 impl Default for RecallSampler {
     fn default() -> Self {
         Self {
@@ -545,7 +549,7 @@ impl Drop for Sampling {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let next = match self.kind {
-            SampleKind::Cheap => paced,
+            SampleKind::Cheap => now + took * CHEAP_SAMPLE_DUTY,
             SampleKind::Exhaustive => {
                 *exhaustive = paced.max(self.started + self.interval);
                 now

@@ -1587,11 +1587,14 @@ pub(crate) async fn search(
         if !scope.trial && !c.usable {
             return Ok(None);
         }
-        if scope.trial {
-            c.quality.trial
-        } else {
-            c.quality.serving.unwrap_or(c.quality.trial)
-        }
+        effort::tier_ef(
+            entry.graph.len(),
+            if scope.trial {
+                c.quality.trial
+            } else {
+                c.quality.serving.unwrap_or(c.quality.trial)
+            },
+        )
     };
     if k == 0
         || k > MAX_K
@@ -1883,7 +1886,10 @@ pub(crate) async fn search_ids(
         if !c.usable {
             return None;
         }
-        c.quality.serving.unwrap_or(c.quality.trial)
+        effort::tier_ef(
+            entry.graph.len(),
+            c.quality.serving.unwrap_or(c.quality.trial),
+        )
     };
     if k == 0
         || k > MAX_K

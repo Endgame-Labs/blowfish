@@ -6,10 +6,23 @@ const MAX: usize = 4096;
 const FIRST: usize = 32;
 const WINDOW: usize = 512;
 
+/// The beam a tier of `rows` rows walks when the shared effort is `ef` (Round G32). One effort
+/// is calibrated for the plan, but a small tier (a delta holding a few percent of the rows)
+/// supplies only its few best neighbors and a walk on a small graph reaches them at a narrower
+/// beam: a 134,073-row delta walked at the base's beam cost 232 of 702 microseconds. The beam
+/// shrinks with the fourth root of the tier's size against a million rows (never below
+/// [`MIN`]), the plan the controller measures is the plan it serves, and a tier of a million rows
+/// or more walks at `ef` itself.
+pub(super) fn tier_ef(rows: usize, ef: usize) -> usize {
+    let share = (rows as f64 / 1_000_000.).min(1.).powf(0.25);
+    ((ef as f64 * share).ceil() as usize).clamp(MIN.min(ef), ef)
+}
 #[derive(Clone)]
 pub(super) struct Effort {
     pub trial: usize,
     pub serving: Option<usize>,
+    /// An effort has been accepted at some time (it may have been withdrawn since).
+    validated: bool,
     bad: usize,
     samples: VecDeque<(f64, f64)>,
 }
@@ -23,6 +36,7 @@ impl Effort {
         Self {
             trial: MIN,
             serving: None,
+            validated: false,
             bad: 0,
             samples: VecDeque::new(),
         }
@@ -43,6 +57,10 @@ impl Effort {
     /// Query units preserve correlation among a query's neighbors. A variance floor prevents
     /// an all-equal early window from claiming zero uncertainty.
     pub fn statistics(&self) -> (f64, f64, f64, f64) {
+        self.bounds(1.96)
+    }
+    /// The same, with the interval `z` standard errors wide.
+    fn bounds(&self, z: f64) -> (f64, f64, f64, f64) {
         let n = self.len();
         if n == 0 {
             return (0., 0., -1., 1.);
@@ -56,8 +74,17 @@ impl Effort {
             .map(|(g, i)| (g - i - gap).powi(2))
             .sum::<f64>()
             / n.saturating_sub(1).max(1) as f64;
-        let radius = 1.96 * ((variance + 0.25 / n as f64) / n as f64).sqrt();
+        let radius = z * ((variance + 0.25 / n as f64) / n as f64).sqrt();
         (graph, ivf, gap - radius, gap + radius)
+    }
+    /// Standard errors an early decision needs. The window is read after every sample, and a
+    /// 95 percent interval read that often crosses zero by luck: Round G32 measured a graph
+    /// accepted on a window of 0.994 against IVF's 0.953 that was noise, and the effort stepped
+    /// down on such windows (112, 89, 71) until recall against exact fell below IVF's. Samples
+    /// arrive slowly (tens a minute), so most decisions are early. The bar falls from 3.5 standard
+    /// errors on the first look to the plain 1.96 on a full window.
+    fn z(&self) -> f64 {
+        1.96 + 1.5 * (1. - self.len().min(WINDOW) as f64 / WINDOW as f64)
     }
     pub fn settled(&self) -> bool {
         self.serving == Some(self.trial)
@@ -73,6 +100,18 @@ impl Effort {
             self.trial
         }
     }
+    /// A full window accepts a trial at parity. The first acceptance (nothing serving yet) takes a
+    /// point estimate at or above IVF. A step *below* an effort already serving must also clear
+    /// half the interval's radius: at 512 samples the standard error is about 0.0055, so a bare
+    /// `g >= i` let a true deficit of 0.01 through about one window in thirty, and every step
+    /// down repeats the draw (Round G32).
+    fn proves_parity(&self, g: f64, i: f64) -> bool {
+        if !self.validated || g >= 0.999 {
+            return true;
+        }
+        let (_, _, lower, upper) = self.statistics();
+        g - i >= (upper - lower) / 4.
+    }
     pub fn observe(&mut self, graph: f64, ivf: f64) -> Update {
         let previous = self.serving;
         let before = self.trial;
@@ -85,7 +124,7 @@ impl Effort {
             }
         }
         if self.len() >= FIRST {
-            let (g, i, lower, upper) = self.statistics();
+            let (g, i, lower, upper) = self.bounds(self.z());
             // Increase only with evidence of inferiority, or a persistent deficit at the
             // bounded observation limit. A noisy eight-query window cannot ratchet effort.
             if upper < 0. || (self.len() == WINDOW && g < i) {
@@ -104,12 +143,13 @@ impl Effort {
                 } else {
                     self.trial = (self.trial * 5).div_ceil(4).min(MAX);
                 }
-            } else if lower > 0. || (self.len() == WINDOW && g >= i) {
+            } else if lower > 0. || (self.len() == WINDOW && g >= i && self.proves_parity(g, i)) {
                 // Accept on a positive lower bound, or on a full window with no deficit. A
                 // shorter window's mean alone is too noisy: at 150 queries the interval is
                 // about +-0.022, and a 0.015 deficit passed on luck (Round G26).
                 // Preserve a validated serving effort while cheaper trials explore below it.
                 self.serving = Some(self.trial);
+                self.validated = true;
                 if self.len() == WINDOW && lower > 0. {
                     self.bad = 0; // Revisit an old lower bound after sustained excess quality.
                 }
@@ -174,6 +214,97 @@ mod tests {
                 "unbounded noise-driven oscillation: {changes}"
             );
         }
+    }
+    /// Round G32: the graph's recall at the effort the controller settles on must not sit below
+    /// IVF's, whatever the noise. The graph matches IVF's true recall (0.96) at effort 100 and
+    /// loses 0.0005 per step below it; the samples arrive slowly (about 40 a minute), so the
+    /// controller sees a few dozen to a few hundred of them per effort. Before this round it looked
+    /// at every sample with a 95 percent interval, so a dip it could not see (a true deficit of
+    /// 0.01 to 0.03 is invisible in 60 samples) was taken for parity, and the effort drifted down.
+    #[test]
+    fn the_settled_effort_never_sits_below_ivf_by_more_than_the_noise_floor() {
+        let mut worst: f64 = 0.;
+        let mut lowest = usize::MAX;
+        for seed in 1..=40u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut e = Effort::new();
+            for _ in 0..6_000 {
+                let probability = (0.91 + e.trial as f64 * 0.0005).min(0.999);
+                let hard = uniform(&mut rng) < 0.04;
+                let mut graph = 0.;
+                let mut ivf = 0.;
+                for _ in 0..10 {
+                    let u = uniform(&mut rng);
+                    graph += f64::from(u8::from(!hard && u < probability));
+                    ivf += f64::from(u8::from(!hard && u < 0.96));
+                }
+                e.observe(graph / 10., ivf / 10.);
+            }
+            let serving = e.serving.expect("an effort is accepted") as f64;
+            let gap = ((0.91 + serving * 0.0005).min(0.999) - 0.96).min(0.);
+            worst = worst.min(gap);
+            lowest = lowest.min(serving as usize);
+        }
+        assert!(
+            worst > -0.0035,
+            "a settled effort sat {worst:.4} below IVF (lowest serving {lowest})"
+        );
+    }
+    #[test]
+    fn a_small_tier_walks_a_narrower_beam_and_a_large_one_the_shared_effort() {
+        assert_eq!(tier_ef(2_681_468, 125), 125);
+        assert_eq!(tier_ef(1_000_000, 100), 100);
+        let delta = tier_ef(134_073, 100);
+        assert!((MIN..100).contains(&delta), "{delta}");
+        assert_eq!(tier_ef(134_073, 125), 76);
+        assert_eq!(tier_ef(500, 100), MIN, "never below the construction floor");
+        assert_eq!(tier_ef(500, MIN), MIN);
+        let mut last = 0;
+        for rows in [1_000, 10_000, 100_000, 1_000_000, 10_000_000] {
+            let ef = tier_ef(rows, 200);
+            assert!(ef >= last, "monotone in the tier's size");
+            last = ef;
+        }
+    }
+
+    /// Round G32: stepping down from a validated effort takes more than a point estimate at parity.
+    /// With the standard error of a full window near 0.0055, a true deficit of 0.0104 (effort 112
+    /// here) passed one window in thirty when `g >= i` was enough, and every step down drew again.
+    #[test]
+    fn a_step_below_a_serving_effort_needs_a_margin_over_ivf() {
+        let mut passed = 0;
+        for seed in 1..=300u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut e = Effort::new();
+            e.trial = 125;
+            e.validated = true;
+            e.serving = Some(125);
+            e.trial = 112;
+            for _ in 0..WINDOW {
+                let hard = uniform(&mut rng) < 0.04;
+                // Per-query luck for each plan (a paired deviation near 0.125), the graph 0.0104
+                // behind IVF at this effort.
+                let pg = 0.9496 + (uniform(&mut rng) - 0.5) * 0.28;
+                let pi = 0.96 + (uniform(&mut rng) - 0.5) * 0.28;
+                let (mut graph, mut ivf) = (0., 0.);
+                for _ in 0..10 {
+                    graph += f64::from(u8::from(!hard && uniform(&mut rng) < pg));
+                    ivf += f64::from(u8::from(!hard && uniform(&mut rng) < pi));
+                }
+                e.observe(graph / 10., ivf / 10.);
+                if e.serving == Some(112) {
+                    passed += 1;
+                    break;
+                }
+                if e.trial != 112 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            passed <= 9,
+            "{passed} of 300 windows accepted a 0.0104 deficit"
+        );
     }
     #[test]
     fn an_early_difficult_window_cannot_ratchet_and_failed_lower_trials_keep_serving() {
