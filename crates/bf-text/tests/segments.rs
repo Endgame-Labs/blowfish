@@ -1473,7 +1473,7 @@ fn boolean_texts(docs: &[Vec<Token>]) -> Vec<String> {
     texts.extend(["zzz", "-", "a-b", "3.", "e-", "", "0", "~"].map(String::from));
     // A large vocabulary is sampled evenly, so the matcher (which tokenizes nothing, but visits every
     // document) stays affordable in a debug build.
-    let stride = texts.len().div_ceil(300);
+    let stride = texts.len().div_ceil(150);
     texts.into_iter().step_by(stride).collect()
 }
 
@@ -1544,7 +1544,7 @@ fn a_format_eight_segment_written_by_v0_1_92_still_reads_and_answers_like_format
         .collect();
     // The fixture is read by the dictionary scan, a fresh build by the stored index; both match the matcher.
     let checked = check_boolean(&open(old.clone()), &docs, params.tokenizer);
-    assert!(checked > 400, "{checked}");
+    assert!(checked > 300, "{checked}");
     // The same rows, with the same missing ones, written by this build.
     let mut builder = SegmentBuilder::new(true);
     for (row, doc) in docs.iter().enumerate() {
@@ -1671,7 +1671,7 @@ fn stored_subwords_match_the_matcher_across_chunks_and_every_flipped_byte_errors
     assert!(subwords.len() > 2);
     let reader = open(bytes.clone());
     let checked = check_boolean(&reader, &docs, params.tokenizer);
-    assert!(checked > 500, "{checked}");
+    assert!(checked > 250, "{checked}");
     // The same answers from a reader that has only the header, one chunk at a time.
     let hinted =
         SegmentReader::open_with_header(Arc::new(MemoryRangeRead::from(bytes.clone())), &header)

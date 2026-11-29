@@ -671,6 +671,11 @@ mod tests {
             assert_eq!(upgrade_segment(nine.clone()).unwrap().unwrap(), nine);
             assert_eq!(subword::add(eight.clone()).unwrap(), nine);
             assert_eq!(subword::add(nine.clone()).unwrap(), nine);
+            // Format 7 lays its records out differently, so it cannot take the index: it stays format 7.
+            let seven =
+                bundle::format_seven(builder(600, positions).finish_colocated_impl(true).unwrap())
+                    .unwrap();
+            assert!(subword::add(seven).is_err());
             compare_segments(eight, nine, &QUERIES, positions);
         }
     }

@@ -133,8 +133,9 @@ pub(super) fn decode(blob: &[u8], fence: &[u8]) -> io::Result<Vec<(Box<str>, u64
     Ok(out)
 }
 
-/// Turn format-7 or format-8 bytes into format 9 by writing the subword index between the dictionary
-/// bundles and the lengths. Nothing before the lengths moves, so every term handle stays valid, and the
+/// Turn format-8 bytes into format 9 by writing the subword index between the dictionary
+/// bundles and the lengths. (Format 9 is format 8's records and bundles, so a format-7 segment, whose
+/// records are laid out differently, cannot take one: it is read as written.) Nothing before the lengths moves, so every term handle stays valid, and the
 /// postings and dictionary are copied as they are. A format-9 segment is returned unchanged.
 pub(super) fn add(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     let footer = checked_slice(&bytes, bytes.len().saturating_sub(FOOTER)..bytes.len())?;
@@ -148,8 +149,8 @@ pub(super) fn add(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     if version == VERSION_SUBWORD {
         return Ok(bytes);
     }
-    if version != VERSION_COMPACT && version != VERSION_SLIM {
-        return Err(invalid("a subword index needs a format 7 or 8 segment"));
+    if version != VERSION_SLIM {
+        return Err(invalid("a subword index needs a format 8 segment"));
     }
     let header = text_header(&bytes)?.ok_or_else(|| invalid("text header missing"))?;
     let lengths = u64::from_le_bytes(footer[32..40].try_into().unwrap()) as usize;
@@ -158,8 +159,7 @@ pub(super) fn add(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     for (_, offset, len, crc) in &header.chunks {
         let blob = checked_slice(&bytes, *offset as usize..*offset as usize + *len as usize)?;
         verify(blob, *crc)?;
-        let map =
-            SegmentReader::decode_bundle(&Bytes::copy_from_slice(blob), version == VERSION_SLIM)?;
+        let map = SegmentReader::decode_bundle(&Bytes::copy_from_slice(blob), true)?;
         let mut stream = map.stream();
         while let Some((term, handle)) = fst::Streamer::next(&mut stream) {
             if !compound_pairs(term, handle, &mut pairs) {
