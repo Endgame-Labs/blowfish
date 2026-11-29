@@ -17645,6 +17645,92 @@ clustered per-query lists) and `c32_pairs.py` summarizes paired runs.
 One c7gn.4xlarge on demand, 14:58 to 17:29 UTC (2.5 hours), about $2.6, under the $6 cap. The instance, key pair, security group,
 and the S3 prefix are deleted.
 
+## Round C47: an exact path for short `id` lists is not worth building (stop rule), and a writer loop on format-7 text objects, fixed
+
+An ANN query filtered by `id In` or `id Eq` naming at most `top_k` IDs has an exact answer, so I built a path that
+seeks those rows, reads their vectors, and scores them exactly, with no ANN planning. The trace stopped the round:
+the ANN stages are 21 to 28 percent of a cold 4-ID query (the stop line was 30), and the built path is **slower**
+(candidate/base p50 1.466, 354 to 519 ms). The engine change is reverted; no product code ships from this round.
+
+Measured 2026-11-29 on one on-demand c7gn.4xlarge (us-west-2), baseline v0.1.91 (`5c800bb`), on a private copy of the
+retained C5 10M checkpoint, repaired by the v0.1.70 writer (61 segments, 60 row maps, 11 minutes). Servers read-only,
+CPUs 0-7 for server and client, 8 Rayon workers, 64 probes, strong consistency, top ten, IDs only, 256 KiB blocks,
+32-block coalescing, zero disk cache, a full engine-cache drop before every request, arms alternating.
+
+### Trace (median of 12 cold 4-ID `In` queries, baseline, request-relative ms)
+
+| Event | ms |
+| --- | ---: |
+| Request p50 | 354 |
+| Snapshot warm starts | about 50 |
+| Last of 61 per-segment ID seeks done | 245 |
+| 60 MB of slab row maps loaded | 280 |
+| Warm barrier (`snapshot_warm_done`) | 282 |
+| Rerank done | 351 |
+| Hydrate done | 353 |
+
+After the barrier, the ANN stages (tier placement, directory, centers, probes, scan, rerank, hydrate) take **89 ms (21%)**.
+Adding the 37 ms between the last ID seek and the end of the row-map load, which only the ANN needs, gives 101 ms (28%).
+Bytes: 109.6 MB, of which 60.1 MB are row maps, 29.6 docs, 14.1 other, and 7.6 routing.
+
+The exact path cannot reach 1.3 times on this fixture even at zero compute cost: the ID seeks (the slowest of 61
+segment chains) end at 245 ms, and it needs at least one more vector round trip (about 45 ms) after them, so the floor is
+about 290 ms against 354 (1.2 times at best).
+
+### The built path, measured
+
+12 cold pairs: p50 354 to 519 ms (candidate/base 1.466, 95% interval 1.32 to 1.56), the same GETs (491 and 495) and bytes
+(109.6 and 111.7 MB), identical ordered IDs and distances in every pair. The warm phase still reads every row map, and the
+exact path's vector read and ID hydration add four dependent read waves after the barrier (427, 470, 475, and 563 ms in
+one query). The code was correct: `short_id_lists_are_exact_over_segments_and_the_tail` matched the reference evaluator
+for absent, deleted, overwritten, moved, and tail-only IDs, with `And` filters, `Eq`, and two `top_k` values. It is in
+history as `3dc2336` and reverted.
+
+### What would help
+
+The 245 ms ID-seek chain (the slowest of 61 segments) and the 60 MB of row maps that the warm barrier waits for. A short ID
+list does not need the row maps if vectors are read by (segment, row) from the segment's own ANN object.
+
+### The writer loop: format-7 text objects were rewritten forever (v0.1.87 to v0.1.91), fixed
+
+The v0.1.91 writer, opened on the retained C5 copy, looped on one small segment: it uploaded an identical 1.3 MB
+`fts.<uuid>.bft` object about 700 times a minute (15,700 copies in 20 minutes) while the manifest stayed at its first
+version and CPU stayed near 8 percent. v0.1.70 on a fresh copy repaired normally.
+
+**Cause.** Text format 8 (TF1, commit `3dfad16`, first released in v0.1.87) changed `TextHeader::is_current()` from
+"format 7" to "format 8", so every format-7 text object counted as pending an upgrade. `bf_text::upgrade_segment` still returns
+format-7 bytes unchanged on purpose ("format 7 stays readable", TF1). `text_upgrade::upgrade` repeats
+`segment::upgrade_text` until nothing is pending, inside one indexing pass that publishes nothing until it returns. Each turn
+re-uploaded the same bytes under a new key, stored the same not-current header, and returned the old key, so the next turn picked
+the same file again. No manifest was published, nothing backed off, and nothing ended. The segment that looped on the C5
+fixture holds a format-7 object (footer version 7). Any bucket with format-7 text objects hit it the first time a writer opened
+the namespace, from v0.1.87 on; v0.1.86 and earlier were not affected (there, current meant format 7).
+
+**Fix.** `is_current()` now accepts formats 7 and 8, so the upgrade agrees with the converter and leaves format 7 alone, as TF1
+designed. And `upgrade_text` refuses to upload a result that still needs an upgrade, returning an error, so a future mismatch
+fails the pass loudly instead of looping.
+
+**Regression test.** `a_format_seven_text_object_is_left_alone_and_the_pass_ends` (`tests/text_upgrade.rs`) puts a format-7
+text object, with its manifest header, into a namespace and runs the indexing pass under a 20-second timeout. Before the fix
+the pass never ends (the test fails by timeout); after it, the pass ends with the object untouched, no object written, and the
+same query answers. `a_format_seven_segment_written_by_v0_1_86_still_reads` also asserts the fixture is current.
+
+**On the real fixture.** A fresh private copy of the retained C5 checkpoint, opened by the fixed writer on a c7gn.4xlarge:
+the manifest advanced from 598 to 904 and stopped, 55 row maps were published, and the repair finished in 10.5 minutes with
+1,885 objects, as the v0.1.70 writer did (11 minutes). The unfixed v0.1.91 writer, on its own copy, was still looping after
+20 minutes with 16,000 objects.
+
+### Harness
+
+`cold_ab.py` gained `--id-op Eq` and `--id-pool FILE` (draw each query's IDs from a list of absent, deleted, or
+overwritten IDs). Absent, deleted, and overwritten cases were not run because the round stopped at the trace.
+
+### Cost
+
+Two on-demand c7gn.4xlarge sessions, 07:04 to 08:01 UTC (the trace and the loop) and 08:41 to 09:01 UTC (the fix on a fresh
+copy), about $1.4 in all, under the $12 cap. Each session's instance, key pair, security group, and S3 prefix (up to 114 GB,
+with no multipart uploads left) were deleted.
+
 ## Round G18: a typed ID-only path from graph hits to response bytes, top_k 10 is 1.41 times faster at 16 clients with byte-identical responses
 
 **Setup:** the Round G17 setup on the Apple M4 (shared Mac mini): full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries), the frozen v0.1.19 fixture, 16 client processes with one keep-alive connection each,
@@ -21065,6 +21151,82 @@ the two paths is checked by the tests above, not by this comparison. Server RSS 
 not move. The absolute rate is far below Round G18's (which ran on the 10-core M4 with the full corpus) because the clients share
 this VM's CPUs.
 
+
+## Round WP1: the WAL-next probe on S3 shares from 24 waiting queries up (HEADs 6.3 to 7.9 times fewer at 64 and 256 clients, 256-client q/s 1.18 times, 16 clients unchanged)
+
+**Setup:** one on-demand c7gn.4xlarge (16 Graviton3 vCPUs, Ubuntu 24.04 arm64, us-west-2), server pinned to CPUs 0 to 7 and 16 client processes on CPUs 8 to 15, over a private S3 prefix in the
+same region (instance profile, no keys). The namespace is the first 200,000 NQ rows (1,024-d f16 cosine, vectors only, loaded through `bench/nq/load.py`, one automatic recluster, `nprobe` 64),
+read-only, with the warm graph promoted the ordinary way (`graph_heat.py --production`: about 19 minutes of heat to `usable`, 512 calibration samples). Every query is a strong
+`top_k` 10 ID-only ANN, and the warm graph answered all of them. Clients are `bench/wp1/drive.py`: closed loop, one keep-alive connection per client, request bodies encoded before the clock
+starts, 5 s warm-up and 20 s measured per run. HEADs per second and their statuses come from the server's own `blowfish_object_store_requests_total{op="head"}`, and CPU per query from
+`/proc` (all server threads, user plus kernel). The server binary held both probes behind a temporary switch file (read every 250 ms, in the EC2 binary only, never committed; Round G17's
+method), so the arms alternate on **one promoted server**: the same graph, caches, connections, and S3 connection pool. "old" is v0.1.90's probe exactly (every strong query sends its own `HEAD`).
+
+### The probe is the limit (baseline, v0.1.90)
+
+| clients | q/s | p50 ms | p90 ms | HEADs per s | S3 503s | server CPU ms per query |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 1,700 | 8.98 | 11.8 | 1,700 | 0 | 0.67 |
+| 64 | 6,919 | 8.79 | 11.5 | 6,910 | 0 | 0.67 |
+| 256 | 12,149 | 20.6 | 25.7 | 12,130 | 0 | 0.66 |
+
+(four runs each, means). A `HEAD` takes about 8 ms in region, so every query's latency is that `HEAD` (the search runs beside it), and HEADs per second equal q/s: 6.9 thousand a second at 64 clients and
+12.1 thousand at 256, past the 3,000 stop line. S3 answered every one with 404 and **never sent a SlowDown** (503) even at 12 thousand a second on one prefix, so the cost is request count,
+TLS and request CPU, and money, not throttling: the probes were about 15 percent of the server's CPU per query (0.67 to 0.57 ms when they went away).
+
+### What changed
+
+On a store whose probes are slow (an object store over a network, recognized as before after 8 probes over 2 ms), `wal_probe.rs` now does two things instead of probing alone:
+
+1. **Below 24 queries waiting on probes, a query probes for itself**, as before. Each probe overlaps the search, and a few requests in flight are cheap, so sharing at low concurrency only adds latency.
+2. **From 24 waiting, probes start on a tick of 600 microseconds, and any number may be in flight.** A query that arrives once a tick has passed since the last start probes at once, for itself and for every query
+   that joined while it was too soon. A query that arrives sooner joins the round that starts next, and a timer starts that round if no other query arrives first. A round closes to joiners the moment its
+   probe starts, so every probe began after all of its members arrived: a write acknowledged before a query arrives is always seen, as in G17. A leader that is cancelled hands the round to its joiners
+   (the drop guards from G17, one for the runner and one for the timer). Probes on a store that answers in under 2 ms (a local disk) take the same path as in v0.1.90, so local `file://` behavior is unchanged.
+
+Round WP1b pinned the rule down with direct tests (`wal_probe.rs`): a failed tick probe fails every member and never answers "does not exist"; every query's probe was sent after it arrived (64 queries by 40 rounds, send time carried in the probe's result); the full `exists()` path switching between the cheap and tick paths under load never misses an acknowledged write; and a timer's drop guard now checks `started` under the state lock, so a round another arrival has just started is never abandoned (no wasted probe).
+
+The first design had no gate (every slow-store query waited for the tick) and failed on latency, at every tick length: probes started by a timer added about 1.2 ms to p50 and 0.7 ms to p90 at 16 clients
+(1 ms tick), and 22 percent of q/s at 64 clients, because tokio timers have 1 ms granularity. Starting by arrival cut that, but a tick that gives 5 times fewer HEADs at 64 clients still added 1.1 ms to p50 and
+1.4 ms to p90 at 16 clients (500 us). HEAD reduction matters only when queries are many, so the gate leaves 16 clients exactly as they were.
+
+### Choosing the tick (one run each, share-from 24)
+
+| tick | HEADs per s at 64 / 256 clients | q/s at 64 / 256 | p50 ms at 64 / 256 |
+|---:|---:|---:|---:|
+| old | 6,946 / 12,094 | 6,956 / 12,112 | 8.79 / 20.9 |
+| 500 us | 1,303 / 1,801 | 6,306 / 14,270 | 9.86 / 17.7 |
+| 750 us | 876 / 1,231 | 5,764 / 14,457 | 10.6 / 17.5 |
+| 1,000 us | 690 / 943 | 5,731 / 14,451 | 10.8 / 17.1 |
+
+At 16 clients every tick matched "old" (the gate keeps them off the tick), and at 32 clients the tick costs 1.2 to 2.1 ms of p50 for 3.3 to 4.2 times fewer HEADs. 600 us is the shortest tick measured with a
+clear margin over the 5 times target at 64 clients (500 us gave 5.3 times, and one more noisy run could miss it).
+
+### Paired result (v0.1.90 against 600 us, share-from 24; four alternating rounds, forward then reversed, means of four 20 s runs)
+
+| clients | arm | q/s | p50 ms | p90 ms | p99 ms | HEADs per s | server CPU ms per query |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 16 | v0.1.90 | 1,700 | 8.98 | 11.8 | 18.8 | 1,699 | 0.67 |
+| 16 | tick | 1,713 | 8.95 | 11.76 | 18.6 | 1,711 | 0.67 |
+| 64 | v0.1.90 | 6,919 | 8.79 | 11.5 | 18.1 | 6,910 | 0.67 |
+| 64 | tick | 6,021 | 10.26 | 13.0 | 19.7 | 1,101 | 0.58 |
+| 256 | v0.1.90 | 12,149 | 20.6 | 25.7 | 33.7 | 12,130 | 0.66 |
+| 256 | tick | 14,334 | 17.55 | 21.5 | 28.2 | 1,525 | 0.56 |
+
+- **HEADs per second: 6.3 times fewer at 64 clients and 8.0 times fewer at 256** (target 5 times). No SlowDown, no error, and every HEAD answered `not_found`.
+- **16 clients: the same** (p50 8.98 and 8.95 ms, p90 11.8 and 11.76 ms, q/s 1,700 and 1,713): the gate keeps them off the tick, so the arms differ only by noise.
+- **256 clients: q/s 1.18 times** (12,149 to 14,334), p50 3.1 ms lower and p90 4.1 ms lower, and 15 percent less server CPU per query (the saved HEADs). The server is CPU-bound there (12 thousand q/s at 0.66 ms is
+  eight cores).
+- **64 clients: q/s is 13 percent lower** (6,919 to 6,021) and p50 1.5 ms higher. This is the cost to know about: the clients are latency-bound (64 in flight over an 8.8 ms `HEAD` is 7.3 thousand q/s), so
+  the wait for a shared probe (up to one tick, plus timer slop) costs throughput, and the CPU saved by fewer HEADs buys nothing back until the server is the limit. A namespace with 100 or more concurrent
+  strong queries gains, and one with 24 to 60 pays about one tick of latency for far fewer requests.
+
+Tests added to `wal_probe.rs` (all with a fake remote store whose answer is the object as it looked when the probe started, so a late probe cannot hide a miss): a write acknowledged before the query
+arrives is seen with 32 noisy queriers and several probes in flight, probes start at least one tick apart and fewer than a quarter as many as queries, an idle namespace probes at once, a new key never joins an
+old key's round, a dropped leader or timer never strands joiners (200 rounds), and fewer than 24 queries each send their own probe while 96 share. G17's tests pass unchanged.
+
+**Cost:** one c7gn.4xlarge for about 2.0 hours (about 2 US dollars) plus several million S3 HEAD requests (a few dollars at 0.4 cent per thousand); the instance, key pair, security group, and S3 prefix are deleted.
+
 ## Round G32b: G32's final binary on the M4: the delta store passes on speed (12,254 q/s, 1.61 times v0.1.86) and misses the recall floor by 0.0001; the no-delta A/B could not run (v0.1.91 did not promote in 60 minutes)
 
 **Setup:** Round G32's (the Apple M4, 10 cores, 16 GB; the frozen v0.1.19 fixture fetched again with presigned URLs, 26 GB; release binaries of this branch at 47cc1c9 and of the v0.1.91 tag; the 5 percent delta made by `g30_rewrite.py`, 134,073 rows, one delta slab; promotion with `g30_promote.py` (`G30_GRAPHS=2`, `G30_STORE`, `G32_PORT`); `g32_steady.py`, 15-second blocks, 16 connections, `top_k` 10, IDs only, recall@10 against the exact top 10 on the first 1,000 queries). The M4 was otherwise quiet for the steady run.
@@ -21089,6 +21251,297 @@ Two servers (this branch and v0.1.91) were promoted side by side on clones of th
 
 Cleanup: the M4 run directory (fixture, stores, binaries) is deleted and nothing of mine is running there. About $2.4 of S3 transfer for the fixture; no EC2.
 
+## Round W12: the serial commit worker is 1.6 times shorter, and a bulk load is now limited by the indexer (1.18 times faster at 16 clients, not the 1.3 the bar asked for)
+
+W11 left one lead: the commit worker spends about 140 ms of serial work per WAL entry on W4's full NQ load, which should cap
+a namespace near 7 entries per second however many clients write. This round measured that with enough clients, moved the
+work off the worker, and then found the next limit.
+
+### Method
+
+One on-demand c7gd.2xlarge (Graviton3, eight cores, 16 GiB, local NVMe), us-west-2, a private S3 prefix in the same region.
+W4's load: 537 prepared bodies of 5,000 rows (2,681,468 vectors, 1,024 dimensions, f16, cosine, base64 f32), the
+`write_admission.py --stages` wrapper, four Tokio and four Rayon workers, 4 GiB memory cache, default indexing, compaction, and
+backpressure (a 2 GB unindexed-WAL window), server and loader at nice 19, OS caches dropped before each run, one 1-row write a
+second into the same namespace (`w11_probe.py`), and a final strong `Count` that must equal the loaded rows plus the
+acknowledged probes (it did in all 27 runs). `w11_run.sh` takes `CLIENTS`; `w12_summary.py` prints one row per run. The base
+binary is v0.1.90 plus one metric (`blowfish_commit_queued_at_pickup`, the requests waiting at the worker when it picks one
+up). Arms alternate on the same instance, base and change, 2 runs each.
+
+### Measurement: the worker's cap is reached, and it is about 207 ms per entry
+
+| Clients | Rows/s | Entries/s | Write p50 / p90, ms | Queued at pickup (mean, max) | Peak RSS |
+| --- | ---: | ---: | --- | --- | ---: |
+| 4 (W11) | 22,874 | 4.6 | 827 / 1,077 | 0.34, 3 | 2.7 GB |
+| 8 | 17,776 and 18,035 | 3.6 | 2,207 / 2,309 | 3.4, 6 | 2.2 GB |
+| 16 | 24,107 | 4.8 | 3,301 / 3,428 | 6.3, 8 | 3.5 GB |
+
+At 16 clients the worker always has work (about six requests wait), so its serial path sets the pace: **207 ms per entry**
+(4.8 per second), not 140 ms. Mean milliseconds per entry: state-lock wait 49, prepare 65 (normalize 39, expand 5, extract 7,
+apply 4.5, clone 2), for_writes 4, conditional commit 27, replay 44. The 49 ms of lock wait is new information: the worker's
+own holds do not contend (it is one task), the indexer holds the lock for only about 2 s of a 100 s run (measured with a
+scratch hold timer), so the wait is most likely the commit task being rescheduled when four Tokio threads are busy (not isolated further) (HTTP parsing,
+and `Wal::stage` serializing and compressing about 100 ms of CPU per entry on them). At 8 clients the same delay showed up in
+the `batch` stage (99 ms for one `yield_now`), which is why 8 clients is slower than 4 on v0.1.90 (reproduced three times).
+
+### Change
+
+- **Rows are normalized before they queue.** A plain write of at least 64 KiB (no schema change, metric, deletes, or filters;
+  every attribute already in the schema) expands its columns, normalizes its ids and values, and checks its vectors on the
+  blocking pool, concurrently with other writers (`write::pre_normalize`, at most four expanded copies per namespace). The
+  worker uses those rows only if the schema it evaluates against equals the one they were checked against; otherwise, and
+  on any error or retry, it redoes the request in full, so errors and ordering are exactly what they were.
+- **Replay publishes instead of rebuilding.** The entry's JSON size is counted on the blocking pool while the payload uploads,
+  and after the conditional commit the entry's documents move into the state (no clone, no second serialization).
+- **Smaller serial steps.** The in-group `apply` runs only when a later request in the group needs it, and the batch takes
+  documents out of the working state instead of copying them.
+- **A backpressure 429 waits for the running index pass** (`drain::begin` and `drain::retry_after_ms`). The tail only shrinks
+  when a pass publishes, but the hint was the time to index the whole 2 GB tail (12.8 to 14.6 s, the same for all 16 clients)
+  while a pass over 1.5 GB at its measured rate has only about 7 s left on average. Without this, the faster worker only ran
+  into the wall sooner and idled: 59 of 129 s per client were retry sleeps.
+
+Per entry at 16 clients (mean ms): prepare 65 to 9, replay 44 to 15, lock wait 49 to 30 to 36; the conditional commit (28) is
+unchanged. With a 4 GB unindexed window (diagnostic arm below) the worker's cycle drops from 193 to 118 ms.
+
+### Paired results (alternating, same instance; two runs per arm)
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Lone write p50 / p90, ms | Peak RSS, GB | Retries |
+| --- | --- | ---: | --- | --- | ---: | ---: |
+| 16 | v0.1.90 | 23,441, 23,953, 23,489, 23,719 | 3,315 to 3,364 / 3,461 to 3,602 | 3,210 to 3,296 / 3,293 to 3,463 | 3.46 to 3.64 | 0 |
+| 16 | change | 28,345, 27,694 | 2,263, 2,225 / 4,905, 4,906 | 1,626, 1,598 / 3,187, 2,647 | 5.01, 5.04 | 152, 153 |
+| 4 | v0.1.90 | 22,957, 23,318, 23,337, 22,357 | 819 to 857 / 951 to 1,011 | 795 to 843 / 911 to 1,000 | 2.72 to 2.88 | 0 |
+| 4 | change | 27,056, 27,627 | 633, 639 / 897, 853 | 537, 513 / 782, 785 | 4.35, 4.47 | 16, 24 |
+| 8 | v0.1.90 | 18,035, 17,672 | 2,198, 2,217 / 2,258, 2,359 | 1,233, 1,255 / 1,294, 1,409 | 2.25, 2.19 | 0 |
+| 8 | change | 24,843 | 1,574 / 1,719 | 1,091 / 1,705 | 3.13 | 0 |
+
+Every run counted exactly the loaded rows plus its acknowledged probes. Against the pass bar:
+
+- **At least 1.3 times rows per second at 16 clients: not met, 1.18 times** (27,990 against 23,650). At 4 clients it is 1.19 times
+  (27,340 against 23,000), and at 8 clients 1.39 times (the base's dip at 8 is the starved-worker effect above).
+- **No worse at 4 clients, and p90 and the lone write not worse: met at 4 clients** (p90 and lone write p50 are lower), and met
+  at 8 and 16 clients for p50 and the lone write p50. **At 16 clients p90 is worse** (4.9 s against 3.5 s), because the
+  clients that get a 429 sleep until the index pass publishes.
+- **Peak RSS within 1.15 times: not met, 1.4 to 1.6 times at 4 and 16 clients** (1.35 times at 8). The change fills the whole
+  2 GB unindexed window (the base stays under it), and the indexer builds 100,000-row segments while it is full.
+
+### Why the load is now limited by the indexer
+
+Rows per second does not follow the worker any further because the **indexer's drain rate is the limit**: building the 27
+segments takes 74 to 76 s of wall time in every arm (`blowfish_segment_build_millis_total`), and the tail only shrinks when a
+pass publishes. The two diagnostic arms (16 clients, one run each, both binaries):
+
+| Arm | Rows/s | Write p50 / p90, ms | Peak RSS, GB | Retries |
+| --- | ---: | --- | ---: | ---: |
+| 4 GB window (`BF_MAX_UNINDEXED_BYTES`), v0.1.90 | 23,681 | 3,338 / 3,472 | 3.40 | 0 |
+| 4 GB window, change | **32,793 (1.38 times)** | 2,386 / 2,997 | 6.71 | 0 |
+| Flush at 1 GB (`BF_BULK_FLUSH_BYTES`), v0.1.90 | 23,728 | 3,320 / 3,488 | 3.43 | 0 |
+| Flush at 1 GB, change (without the 429 hint) | 23,513 | 1,761 / 14,833 | 4.99 | 64 |
+
+With room to run ahead the change loads 1.38 times faster, so the worker work is real; with the default window the load
+waits for the indexer. Before the 429 hint was changed the same binary measured 20,719 and 23,481 rows per second at 16 clients
+and 20,665 and 20,578 at 4 (p90 14.8 s at 16): faster writes alone made the load slower than v0.1.90 by hitting the wall and
+sleeping 13 s at a time.
+
+### What this means for the next round
+
+1. The commit worker is no longer the limit: its serial path is about 1.6 times shorter, and a lone write waits half as long
+   behind a bulk load (p50 3.2 s to 1.6 s at 16 clients).
+2. The next ingest lead is the indexer: the same load builds segments for 75 s of wall time on an eight-core machine while
+   writers wait. Overlapping segment builds, or indexing the first 1.5 GB while the next fills (a second flush slot), would
+   convert the 1.38 times diagnostic into the default. The 2 GB window is one eighth of memory by design, so a bigger window
+   is a memory trade (6.7 GB peak RSS), not a free change.
+3. The state-lock wait is fixed below (it was the read-only check, not the indexer).
+
+### Second pass: who waited on the state lock (coordinator's question), and each lever's share
+
+A lock-hold timer on the indexer's and the worker's sites showed the indexer holds the lock for about 2 s of a 100 s run, so
+it was not the indexer. The holder was every write request itself: `check_writable` (the read-only check at the top of
+`Engine::write`) called a strong `snapshot`, which takes the state lock, probes the next WAL slot, and then **copies the
+whole `NamespaceState`, including the unindexed tail's maps (hundreds of thousands of entries during a load), once per write
+request**, on a Tokio thread. 16 clients made that copy 5 times a second, which is the lock wait and most of the reactor
+starvation behind the 8-client dip. It now reads the published state when one shared WAL probe says no newer slot exists
+(`fresh_state`, the path queries already used) and falls back to the snapshot otherwise, so freshness is unchanged; it
+also refreshes `refreshed` as the snapshot did, so a lone write still skips the worker's WAL listing.
+
+I also moved `Wal::stage`'s serialization and compression (about 100 ms of CPU per large entry) off the reactor threads
+(`block_in_place` on a multi-threaded runtime), as the coordinator asked.
+
+New instance (c7gd.2xlarge, same load and harness), v0.1.90 with the metric against three builds, alternating:
+**a** the change measured above (pre-normalization, replay, 429 hint); **b** a plus the off-reactor stage; **c** b plus the
+read-only check, on the v0.1.91 tree (the model-path change in 0.1.91 does not touch ingest).
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Lone write p50 / p90, ms | Peak RSS, GB | State-lock wait, ms | Retries |
+| --- | --- | ---: | --- | --- | ---: | ---: | ---: |
+| 16 | v0.1.90 | 24,036, 23,039 | 3,281, 3,335 / 3,449, 3,839 | 3,147, 3,190 / 3,266, 3,696 | 3.63, 3.67 | 51, 57 | 0 |
+| 16 | a | 28,578, 27,303 | 2,038, 2,083 / 5,364, 5,247 | 1,609, 1,555 / 3,207, 2,915 | 5.08, 5.11 | 35, 30 | 134, 151 |
+| 16 | b | 30,007, 28,605 | 2,051, 2,198 / 5,267, 4,854 | 1,445, 1,524 / 2,212, 1,936 | 5.11, 5.17 | 29, 38 | 130, 153 |
+| 16 | c | 30,634, 30,047 | 1,603, 1,520 / 6,339, 5,520 | 1,058, 1,011 / 4,630, 4,472 | 5.00, 4.80 | 9, 8 | 188, 176 |
+| 4 | v0.1.90 | 23,644, 22,449 | 809, 839 / 974, 1,028 | 812, 815 / 963, 1,007 | 2.90, 2.86 | 17 | 0 |
+| 4 | b | 27,087, 27,321 | 665, 652 / 879, 869 | 558, 488 / 776, 735 | 4.62, 4.52 | 16 | 8, 8 |
+| 4 | c | 27,967, 28,416 | 505, 507 / 854, 750 | 435, 417 / 1,382, 1,478 | 4.38, 4.41 | 6 | 60, 41 |
+| 8 | v0.1.90 | 18,427 | 2,141 / 2,231 | 1,164 / 1,274 | 2.22 | 6 | 0 |
+| 8 | b | 28,182 | 1,137 / 2,669 | 1,044 / 2,510 | 4.86 | 17 | 88 |
+| 8 | c | 29,264 | 866 / 2,807 | 774 / 3,245 | 4.61 | 5 | 111 |
+
+All 17 runs counted exactly the loaded rows plus acknowledged probes. Shares at 16 clients (mean rows per second, base 23,540):
+the worker work and the 429 hint (a) add 4,400 (27,940); the off-reactor stage (b) adds 1,400 more, within run-to-run noise
+(29,310); the read-only check (c) adds 1,000 more (30,340) and cuts the lock wait from 30 ms to 8 ms. **c is 1.29 times the
+base at 16 clients** (1.23 times at 4, 1.59 times at 8), against the bar's 1.3: not met, by 1%. The bar's other items:
+p50 and the lone write's p50 are 2 and 3 times better; **p90 is worse at 16 clients** (5.5 to 6.3 s against 3.4 to 3.8 s:
+writers that hit the unindexed-WAL window sleep until the pass publishes), better at 4 clients; **peak RSS is 1.35 times at 16
+clients, 1.5 times at 4, not within 1.15**, because the faster writer keeps the 2 GB unindexed window full. The load is limited
+by the indexer (74 to 76 s of segment-build wall time), so the remaining worker-side wins show up as latency, not rows per second.
+
+Cost: two c7gd.2xlarge instances, 1.45 hours (05:08 to 06:34 UTC) and 0.9 hours (06:37 to 07:30 UTC), about $0.9 in all plus two 60 GB
+volumes. Both are terminated, both key pairs and security groups are deleted, and the `tmp/w12-20261129/` and `tmp/w12b-20261129/`
+prefixes are empty.
+
+## Round W12b: where the memory and the slow writes came from, and pacing a load to the indexer (p90 now no worse at 4, 8, and 16 clients; peak RSS is the full window, not a leak)
+
+W12 made a saturated bulk load 1.29 times faster but failed two bars: peak RSS 1.35 to 1.5 times v0.1.91, and write p90 at 16 clients 5.5 to 6.3 s
+against 3.4 to 3.8 s. This round measured both causes. Neither was a leak or a queue ahead of the commit worker.
+
+### Method
+
+One on-demand c7gd.2xlarge (Graviton3, eight cores, 16 GiB, local NVMe), us-west-2, a private S3 prefix in the same region, the W12 harness
+(`w11_run.sh`: W4's 537 bodies of 5,000 rows, 1,024-dimension f16 cosine, four Tokio and four Rayon workers, 4 GiB memory cache, default 2 GB
+unindexed window, one 1-row probe write a second, a final strong `Count`). Arms alternate: **base** is v0.1.91, **change** is W12's last commit
+(d34f08d, the 429 arm), and **pace** is W12b (change plus the pacing below). New scripts: `w12b_sample.py` (RSS once a second, optionally the unindexed
+tail), `w12b_peak.py`, and `w12b_waits.py` (429 counts, advertised and actual waits, the share of the slow tail that slept).
+Sampling the tail calls the metadata endpoint, which takes a state snapshot and slowed the base to 18.3K rows per second (21.1K without), so the
+paired runs sample RSS only and the tail series below is from separate diagnostic runs.
+
+### Peak RSS: the unindexed tail is the memory, and the change fills the window
+
+4 clients, tail sampled every 1.5 s (diagnostic runs, so throughput is not comparable):
+
+| Arm | Peak RSS | Unindexed tail at the peak | Largest tail | RSS per GB of tail (slope over the run) |
+| --- | ---: | --- | ---: | ---: |
+| base | 2.59 GB | 1.04 GB, 190K rows | 1.04 GB | 1.61 GB |
+| change | 4.15 GB | 1.95 GB, 355K rows | 2.03 GB | 1.54 GB |
+
+Both arms follow the same line, about 1 GB plus 1.5 GB for every GB of tail, so the change uses more memory because its tail gets 2 times
+bigger, not because each byte costs more. The base never gets there: its slower writer (4.6 entries a second) leaves the indexer ahead, and
+its tail peaks at 1.04 GB. The faster writer fills the window the backpressure limit allows (2 GB, one eighth of 16 GiB) and sits against it.
+The allocator is not hiding much: `BF_MEM_LOG_SECS` shows RSS 7 and 21 percent above live heap at the two highest samples (4.16 GB against 3.89 allocated, 4.20 against 3.48).
+
+A jemalloc heap profile (`--features heap-profile`, `lg_prof_sample:19`, a dump every 6 s, 4 clients) says what the live heap is. Totals include
+the profiler's own bookkeeping, so read the columns as shares:
+
+| Dump | Sampled total | Tail documents (`pre_normalize`'s rows, kept as the tail) | Segment build | Request bodies | Expanded columns waiting to normalize |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6 | 3.39 GB | 2.13 GB | 0.55 GB | 0.12 GB | 0.21 GB |
+| 8 | 2.91 GB | 1.76 GB | 0.56 GB | 0.24 GB | 0.15 GB |
+| 10 | 3.58 GB | 2.64 GB | 0.02 GB | 0.28 GB | 0.25 GB |
+| 12 | 3.08 GB | 1.96 GB | 0.58 GB | 0.15 GB | 0.17 GB |
+
+The tail's documents are 60 to 74 percent of the live heap, a running segment build is about 0.55 GB, in-flight request bodies 0.1 to 0.3 GB,
+and the rows waiting in the pre-normalization step (four at most) 0.1 to 0.25 GB. So the "extra" memory W12 added (pre-normalized rows, entries
+held while the payload uploads, moved entries) is about 0.3 to 0.5 GB together; the other 1.5 GB is a fuller tail, which is the 2 GB cap doing its job.
+
+What the window costs in throughput is the trade (pace arm, one run per cell, default window 2 GB against 1.3 GB and, at 16 clients, 1.0 GB):
+
+| Clients | Window | Rows/s | Write p50 / p90, ms | Peak RSS, GB |
+| --- | --- | ---: | --- | ---: |
+| 4 | 2 GB | 26,742 (two runs) | 687 / 1,043 | 4.29 |
+| 4 | 1.3 GB | 24,860 | 723 / 1,064 | 3.22 |
+| 8 | 2 GB | 27,346 | 1,381 / 2,176 | 4.77 |
+| 8 | 1.3 GB | 25,643 | 1,521 / 2,259 | 3.38 |
+| 16 | 2 GB | 28,023 (four runs) | 2,813 / 3,842 | 5.14 |
+| 16 | 1.3 GB | 25,344 | 2,846 / 4,816 | 3.95 |
+| 16 | 1.0 GB | 24,400 | 2,839 / 5,233 | 3.46 |
+
+A 1.3 GB window gives 1.13 to 1.18 times the base's RSS at 4 and 16 clients and loses 7 to 10 percent of the rows per second. I did not change the
+default window: it is a memory decision (SPEC), and the bars cannot both be met by it.
+
+### Write p90: the slow writes were the 429 sleeps, and a wait for a pass cannot be removed, only spread
+
+`w12b_waits.py` on the W12 arm at 16 clients (four runs): 112 to 164 of 537 requests (21 to 31 percent) got a 429, advertised `Retry-After`
+0.5 to 7 s (median 3.2 to 5.5 s), and slept 3.2 to 5.0 s on average. **Every one of the 54 requests above the p90 had slept** (54 of 54 in all
+four runs). Their final attempt, the one that was admitted, took 1.5 s at the median and 1.9 s at p90: queueing ahead of the commit worker is not
+the cause. The tail is full because the indexer is the limit: passes run back to back (7 s each, 0.35 s between them, 6 to 7 s of it segment
+building; a trace of 15 passes), so a 2 GB window plus a writer faster than the indexer means writers meet the limit once a pass and wait for
+the publish together, then the slow ones lose the race to the rest.
+
+Two things tried first, both measured at 16 clients with one to three runs:
+
+- Holding a write at the limit until the running pass ends (FIFO, no 429, no sleep; reverted). No 429s at all, but rows per second (27.3K) and
+  p90 (5.8 s) did not move: the wait is the pass, wherever it is spent. It also turned a protocol-level 429 into a 20 s connection hold, so I dropped it.
+- A lower flush mark (`BF_BULK_FLUSH_BYTES` 0.75, 1.0, and 1.25 GB): no effect (28.9K, 28.2K, 29.1K; p90 5.4 to 6.9 s), because the tail is always
+  above any mark at pass start.
+
+The change that works is **pacing**: past half the window, each commit group waits `group bytes / indexer drain rate x (how far the tail is
+between half and all of the window)` before it commits, at most 2 s (`drain::pace_ms`, in the commit worker). The drain rate is the smoothed
+rate the 429 hint already uses. The tail then climbs more slowly, the wait is spread over every request, and the writers that would have met the
+limit together arrive at it separately. A closed loop of writers settles where the delay equals their excess over the indexer.
+
+### Paired results (alternating, same instance)
+
+| Clients | Arm | Rows/s | Write p50 / p90, ms | Lone write p50 / p90, ms | Peak RSS, GB | 429s | All rows |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 4 | v0.1.91 | 21,592, 20,647 | 910, 943 / 1,072, 1,136 | 879, 881 / 1,062, 1,093 | 2.78, 2.69 | 0, 0 | yes |
+| 4 | change | 27,240, 26,111 | 559, 585 / 854, 934 | 463, 482 / 1,427, 1,439 | 4.35, 4.27 | 31, 32 | yes |
+| 4 | pace | 26,396, 27,089 | 697, 677 / 1,065, 1,020 | 543, 560 / 968, 899 | 4.30, 4.28 | 10, 11 | yes |
+| 8 | v0.1.91 | 16,760, 16,988 | 2,374, 2,333 / 2,452, 2,422 | 1,405, 1,346 / 1,471, 1,436 | 2.16, 2.11 | 0, 0 | yes |
+| 8 | change | 27,058, 27,414 | 844, 847 / 4,057, 4,160 | 915, 783 / 3,016, 3,261 | 4.51, 4.54 | 92, 88 | yes |
+| 8 | pace | 27,240, 27,451 | 1,384, 1,377 / 2,172, 2,180 | 948, 946 / 1,771, 1,470 | 4.63, 4.91 | 20, 31 | yes |
+| 16 | v0.1.91 | 22,828, 22,222, 22,638, 22,847 | 3,473 to 3,581 / 3,668 to 3,733 | 3,262 to 3,413 / 3,551 to 3,588 | 3.37 to 3.60 | 0 | yes |
+| 16 | change | 29,187, 28,802, 29,125, 29,387 | 1,704 to 1,755 / 5,598 to 7,396 | 1,147 to 1,238 / 3,357 to 5,267 | 4.81 to 5.00 | 112 to 179 | yes |
+| 16 | pace | 28,035, 27,760, 29,071, 27,226 | 2,714 to 2,869 / 3,641 to 4,026 | 1,565 to 1,848 / 2,367 to 2,653 | 5.07 to 5.19 | 99 to 131 | yes |
+
+Every run's final count equalled its loaded rows plus its acknowledged probes (all 24 paired runs). Against the bars (mean of runs):
+
+- **Rows per second at 16 clients, at least 1.25 times: pace 1.238 times (28,023 against 22,634), not met by 1 percent; the change without pacing
+  1.287 times.** At 4 clients pace is 1.27 times and at 8 clients 1.62 times (the base's dip at 8 is W12's starved-worker effect).
+- **Not worse at 4 clients: met** (1.27 times, p50 687 against 927 ms, p90 1,043 against 1,104 ms, lone write 551 against 880 ms).
+- **p90 not worse at 4 and 8 clients: met** (4: 1,043 against 1,104 ms; 8: 2,176 against 2,437 ms). At 16 clients p90 is 3,842 against 3,688 ms,
+  4 percent worse and no longer the 5.5 to 7.4 s the change measured; p50 is 2,813 against 3,504 ms and the lone write 1.7 against 3.3 s.
+  The change without pacing fails p90 at 8 clients (4.1 s against 2.4 s).
+- **Peak RSS within 1.15 times: not met, and that is the documented full-window case.** Pace is 1.57 times at 4 clients, 2.2 at 8 (the base
+  stays near 2.1 GB when it writes at 17K rows a second), and 1.47 at 16, because every arm that writes faster than the indexer drains keeps a
+  2 GB window full. A 1.3 GB window meets the bar at 4 and 16 clients (1.18 and 1.13 times) for 7 to 10 percent of rows per second.
+
+### Each lever's share at 16 clients (rows per second, base 22,634)
+
+| Step | Rows/s | Source |
+| --- | ---: | --- |
+| W12's worker work, 429 hint, off-reactor staging, read-only check (change) | 29,125 (+6,500) | this round's four runs; W12 measured +4,400, +1,400, +1,000 for the three groups |
+| Pacing from half the window (pace) | 28,023 (-1,100) | the cost of spreading the wait: p90 6.6 to 3.8 s at 16 clients, 4.1 to 2.2 s at 8 |
+| Hold at the limit (reverted) | 27,307 (one run) | no 429s, same p90 |
+| Lower flush mark, 0.75 to 1.25 GB (not kept) | 28,200 to 29,100 | no change |
+
+### What this means
+
+1. Peak RSS above the base is the window working as designed: the faster writer keeps 2 GB of unindexed WAL (plus a 0.55 GB segment build) resident.
+   It is bounded by `max_unindexed_bytes`. Whether 2 GB (5 GB of RSS on a 16 GiB machine) or a smaller window is the right default is Kyle's call;
+   the table above is the trade.
+2. The slow writes at saturation were retry sleeps for a pass, not worker queueing. Pacing removes most of the 429s at 4 and 8 clients (31 to
+   10, and 90 to 25) and about 20 percent at 16, and brings p90 back to the base's.
+3. Rows per second at saturation is the indexer's: 7 s passes over 270K rows with 1 s of fixed work around each. Overlapping passes or a second
+   flush slot is still the lead for more.
+
+Cost: one c7gd.2xlarge, 2.15 hours (07:35 to 09:44 UTC), about $0.8 plus a 60 GB volume. Terminated; the key pair, security group, and
+`tmp/w12b-20261129/` prefix are deleted.
+
+### Optional lever (coordinator's note): the segment build and the Rayon pool
+
+Every run above (and W12's) pinned `RAYON_NUM_THREADS=4` on eight vCPUs. A second c7gd.2xlarge, 16 clients, alternating, two runs each, same
+bodies and harness (`w11_run.sh` now takes `TOKIO_WORKER_THREADS` and `RAYON_NUM_THREADS` from the environment):
+
+| Arm | Rayon threads | Rows/s | Segment-build wall time, s | Write p50 / p90, ms | Peak RSS, GB |
+| --- | ---: | --- | --- | --- | --- |
+| v0.1.91 | 4 | 22,742, 22,691 | 78.0, 80.7 | 3,445, 3,503 / 3,691, 3,704 | 3.37, 3.68 |
+| v0.1.91 | 8 | 22,575, 23,060 | 71.7, 70.4 | 3,486, 3,431 / 3,651, 3,594 | 2.96, 2.98 |
+| pace | 4 | 28,696, 27,978 | 75.8, 76.8 | 2,733, 2,803 / 3,933, 3,766 | 5.17, 5.08 |
+| pace | 8 | 31,361, 31,309 | 66.5, 66.0 | 2,578, 2,464 / 3,415, 3,490 | 4.99, 5.01 |
+
+The build does use idle cores, but it scales poorly: doubling the pool cuts segment-build wall time 13 percent (pace) and 10 percent (base),
+and the indexer-limited load gains **10.6 percent** (28.3K to 31.3K rows per second, p90 3.8 s to 3.5 s). The base does not move (it is limited by its
+worker, not the indexer). Against the same pool size pace is 1.24 times v0.1.91 at 4 threads and **1.37 times at 8**. No code change is needed:
+with `RAYON_NUM_THREADS` unset the global pool already has one thread per core, so a real deployment already runs the 8-thread case; only the
+benchmark pin hid it. Most of a pass's 6 to 7 s is not parallel, which is why overlapping passes still looks like the bigger lead.
+
+Cost of the second instance: 0.7 hour (09:46 to 10:26 UTC), about $0.3. Terminated and cleaned up the same way.
 ## Round G33: Vamana's alpha on squared distance (M4): killed, a higher second-pass alpha lowers recall at every `ef`, and recall is not what limits q/s
 
 **Question:** `Codes::between` is `1 - dot` on unit vectors, which is half the squared L2 distance, so the second-pass `alpha` of 1.2 acts like 1.095 in the unsquared L2 terms DiskANN uses (1.2 to 1.35). Would 1.44 to 1.75 (the same range in L2 terms) build a graph that needs fewer expansions at equal recall?

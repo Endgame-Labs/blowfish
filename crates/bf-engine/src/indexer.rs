@@ -618,6 +618,8 @@ impl Engine {
             return Ok(false);
         }
         crate::ann::stage(t0, "idx lock+clone");
+        // Rejected writes wait for this pass to publish (see `drain::retry_after_ms`).
+        let _pass = crate::drain::begin(ns, state.tail_bytes);
         // Past every early return: this pass builds or compacts, so freed pages should leave quickly.
         let _busy = bf_alloc::busy();
         // A recluster build waits between slabs while this runs.

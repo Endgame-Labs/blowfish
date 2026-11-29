@@ -1251,7 +1251,7 @@ async fn for_writes_inner(
     let mut hydrate = BTreeSet::new();
     let mut filters: Vec<&Filter> = vec![];
     for p in pending {
-        let Operation::Write(req, _, _activity) = &p.request else {
+        let Operation::Write(req, _, _activity, ..) = &p.request else {
             continue;
         };
         for f in req
@@ -1340,7 +1340,7 @@ async fn for_writes_inner(
             Ok(c) => {
                 let pure = overlay.is_empty()
                     && matches!(pending, [p] if matches!(&p.request,
-                        Operation::Write(req, None, _) if is_pure_delete(req)));
+                        Operation::Write(req, None, ..) if is_pure_delete(req)));
                 if pure {
                     // The validated ID set is the delete batch: load nothing.
                     let mut ids = c.tail;

@@ -63,6 +63,12 @@ P.add_argument("--id-mode", choices=["random", "clustered"], default="random")
 P.add_argument("--id-max", type=int, default=10_000_000)
 P.add_argument("--id-span", type=int, default=0, help="clustered: width of the ID range (default 8 per ID, at least 4096)")
 P.add_argument("--id-seed", type=int, default=32)
+P.add_argument("--id-op", choices=["In", "Eq"], default="In", help="Round C47: with --id-in 1, filter by Eq instead of In")
+P.add_argument(
+    "--id-pool",
+    type=Path,
+    help="Round C47: JSON list of IDs; each query's --id-in IDs are drawn from it (absent, deleted, or overwritten IDs)",
+)
 P.add_argument(
     "--warm-repeats",
     type=int,
@@ -151,12 +157,17 @@ if a.id_in and a.filters is not None:
 def id_in_filter(i):
     """The same N IDs for both arms of query i; random or inside one ID range."""
     rng = np.random.default_rng(a.id_seed * 1_000_003 + i)
-    if a.id_mode == "random":
+    if a.id_pool:
+        pool = json.loads(a.id_pool.read_text())
+        ids = rng.choice(pool, size=a.id_in, replace=False)
+    elif a.id_mode == "random":
         ids = rng.choice(a.id_max, size=a.id_in, replace=False)
     else:
         span = a.id_span or max(8 * a.id_in, 4096)
         base = int(rng.integers(0, a.id_max - span))
         ids = base + rng.choice(span, size=a.id_in, replace=False)
+    if a.id_op == "Eq":
+        return ["id", "Eq", int(ids[0])]
     return ["id", "In", [int(x) for x in ids]]
 
 

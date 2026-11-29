@@ -825,6 +825,17 @@ pub(crate) async fn upgrade_text(
             .await
             .map_err(index_error)??
     };
+    // The caller repeats this until no text object is pending. A result that still counts as pending
+    // would be uploaded again on every turn, inside one pass that publishes nothing, so refuse it.
+    if header
+        .as_ref()
+        .is_none_or(|h| text_header_of(h).is_ok_and(|h| !h.is_current()))
+    {
+        return Err(index_error(format!(
+            "text upgrade of {key} in segment {} produced a layout that still needs an upgrade",
+            seg.id
+        )));
+    }
     let mut file = put_file(
         store,
         format!(

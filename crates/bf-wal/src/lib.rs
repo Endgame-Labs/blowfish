@@ -165,6 +165,17 @@ pub struct SizedEntry {
     /// `serde_json::to_vec(&entry).len()`.
     pub bytes: u64,
 }
+/// Run CPU-heavy work (serializing and compressing a large entry takes about 100 ms) without
+/// holding a reactor thread: on a multi-threaded runtime the thread's queued tasks move to
+/// another worker first, so the commit worker and HTTP handlers keep running.
+fn off_reactor<R>(work: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
 fn encode_payload(json: &[u8], version: u8) -> Result<Vec<u8>, Error> {
     // One-shot compression reads the contiguous JSON in place; the streaming encoder copies it
     // through a small buffer, which costs about 20% more on payloads zstd can barely shrink.
@@ -722,7 +733,7 @@ impl Wal {
         let (json, version) = if entry.tombstone {
             (vec![], FORMAT_VERSION)
         } else {
-            entry.to_json()?
+            off_reactor(|| entry.to_json())?
         };
         record_stage("serialize", started);
         metrics::histogram!("blowfish_wal_uncompressed_bytes").record(json.len() as f64);
@@ -731,7 +742,7 @@ impl Wal {
         let mut payload_bytes = None;
         if !entry.tombstone && !inline {
             let started = std::time::Instant::now();
-            let payload = encode_payload(&json, version)?;
+            let payload = off_reactor(|| encode_payload(&json, version))?;
             record_stage("compress", started);
             let len = payload.len();
             payload_bytes = Some(len as u64);

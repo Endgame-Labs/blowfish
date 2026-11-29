@@ -721,3 +721,139 @@ async fn byte_bounded_backlog_obeys_pipeline_depth_and_replays_exactly() {
         .unwrap();
     assert_eq!(count.result.aggregations.unwrap()["count"], 2049);
 }
+
+/// Rows are expanded and normalized before they queue, many writers at once. Each writer's own
+/// writes still apply in the order it made them (every write is acknowledged before the next
+/// starts), a write that adds an attribute while others are in flight invalidates their
+/// normalization without losing anything, and a fresh node replaying the log sees exactly what
+/// the live node serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prenormalized_writers_stay_ordered_and_a_schema_change_loses_nothing() {
+    let backend = Arc::new(Slow::default());
+    let (engine, _store) = engine(&backend).await;
+    engine
+        .write(
+            "pre",
+            serde_json::from_value(json!({
+                "schema": {"n": {"type": "int"}, "pad": {"type": "string", "filterable": false}},
+                "upsert_rows": [{"id": 1000, "n": 0, "pad": "seed"}],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut tasks = vec![];
+    for writer in 0..16u64 {
+        let engine = engine.clone();
+        tasks.push(tokio::spawn(async move {
+            for round in 1..=6i64 {
+                // Alternate row and columnar bodies, an upsert and a patch of the same row.
+                let body = if round % 2 == 1 {
+                    json!({"upsert_columns": {"id": [writer], "n": [round], "pad": ["x".repeat(70_000)]}})
+                } else {
+                    json!({"patch_rows": [{"id": writer, "n": round}]})
+                };
+                engine
+                    .write("pre", serde_json::from_value(body).unwrap())
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    // Meanwhile a writer introduces a new attribute: writes normalized against the old schema
+    // must be redone, not dropped.
+    let schema_writer = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            for round in 0..4i64 {
+                engine
+                    .write(
+                        "pre",
+                        serde_json::from_value(json!({"upsert_rows": [{"id": 2000 + round, "n": round, format!("added{round}"): "v"}]}))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    for t in tasks {
+        t.await.unwrap();
+    }
+    schema_writer.await.unwrap();
+    let read = |engine: Engine| async move {
+        let response = engine
+            .query(
+                "pre",
+                serde_json::from_value(
+                    json!({"rank_by":["id","asc"],"top_k":1000,"include_attributes":["n"]}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        response
+            .result
+            .rows
+            .unwrap()
+            .iter()
+            .map(|r| (r["id"].as_u64().unwrap(), r["n"].as_i64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let live = read(engine.clone()).await;
+    let mut expected: Vec<(u64, i64)> = (0..16).map(|w| (w, 6)).collect();
+    expected.push((1000, 0));
+    expected.extend((0..4).map(|r| (2000 + r as u64, r)));
+    assert_eq!(live, expected, "each writer's last write won, in order");
+    let (fresh, _) = engine_fresh(&backend).await;
+    assert_eq!(read(fresh).await, live, "the log replays to the live state");
+}
+
+/// A write that loses its slot to another node publishes nothing from its prepared rows: the
+/// retry is evaluated again against the winner's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_slot_publishes_nothing_prenormalized_and_the_retry_sees_the_winner() {
+    let backend = Arc::new(Slow::default());
+    let (a, store) = engine(&backend).await;
+    let (b, _) = engine(&backend).await;
+    a.write(
+        "lost",
+        serde_json::from_value(
+            json!({"schema":{"n":{"type":"int"}},"upsert_rows":[{"id":1,"n":0}]}),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    // b catches up, then both race: every write is acknowledged, none is lost or doubled, and
+    // the two nodes agree on the same contiguous log.
+    assert_eq!(ids(&b, "lost").await, BTreeSet::from([1]));
+    let mut tasks = vec![];
+    for i in 0..12u64 {
+        let engine = if i % 2 == 0 { a.clone() } else { b.clone() };
+        tasks.push(tokio::spawn(async move {
+            engine
+                .write(
+                    "lost",
+                    serde_json::from_value(
+                        json!({"upsert_columns": {"id": [10 + i], "n": [i as i64]}}),
+                    )
+                    .unwrap(),
+                )
+                .await
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    let want: BTreeSet<u64> = BTreeSet::from([1])
+        .union(&(10..22).collect())
+        .copied()
+        .collect();
+    assert_eq!(ids(&a, "lost").await, want);
+    assert_eq!(ids(&b, "lost").await, want);
+    let (fresh, _) = engine_fresh(&backend).await;
+    assert_eq!(ids(&fresh, "lost").await, want);
+    // Small writes share entries, but the log has no gaps: the fresh node above replayed all of it.
+    assert!(slots(&store, "lost").await >= 2);
+}
