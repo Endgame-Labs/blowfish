@@ -1499,6 +1499,7 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone>(
     delegated: &std::collections::BTreeSet<String>,
     config: &EngineConfig,
 ) -> Result<Vec<bf_wal::Segment>, ApiError> {
+    let bs0 = std::time::Instant::now();
     let mut batches = vec![];
     let mut batch = BTreeMap::new();
     let mut bytes = 0u64;
@@ -1519,6 +1520,7 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone>(
     if !batch.is_empty() {
         batches.push(batch);
     }
+    crate::ann::stage(bs0, "bs batched");
     // Hand each batch its share of the packed vectors (they cover `docs` in order).
     let mut batch_vectors: Vec<BTreeMap<String, segment::PackedColumn>> =
         (0..batches.len()).map(|_| BTreeMap::new()).collect();
@@ -1547,6 +1549,7 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone>(
             base += rows;
         }
     }
+    crate::ann::stage(bs0, "bs vectors split");
     drop(vectors);
     // Segments are independent: build a few at once, keeping their order.
     let mut out = Vec::with_capacity(batches.len());

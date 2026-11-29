@@ -964,6 +964,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     let mut files = BTreeMap::new();
     let t0 = std::time::Instant::now();
     let rows: Vec<&Document> = docs.values().map(|d| d.borrow()).collect();
+    crate::ann::task_stage(t0, "seg rows collected", &id);
     for (name, config) in schema {
         if let Some((dims, dtype)) = dense_type(config)
             && !delegated.contains(name)
@@ -978,6 +979,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             vectors.insert(name.clone(), column);
         }
     }
+    crate::ann::task_stage(t0, "seg vectors packed", &id);
     // Index builds are CPU-bound: start them on blocking workers as soon as a column's blocks
     // are written, so they overlap with document encoding and uploads below.
     let mut ann_jobs = Vec::new();
