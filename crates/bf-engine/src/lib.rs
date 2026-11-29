@@ -1883,14 +1883,14 @@ async fn commit_front(
                         // The payload upload finished, so nothing else holds the entry: move its
                         // documents into the state instead of cloning them, and use the size
                         // counted while the upload ran instead of serializing the entry again.
+                        // Await the size task first: it holds a clone of the `Arc`, so unwrapping
+                        // before it finishes would deep-clone the entry under the state lock.
+                        let counted = (&mut front.size).await.ok();
                         let entry =
                             std::mem::replace(&mut front.entry, Arc::new(WalEntry::new(vec![])));
                         let entry =
                             Arc::try_unwrap(entry).unwrap_or_else(|shared| (*shared).clone());
-                        let bytes = match (&mut front.size).await {
-                            Ok(bytes) => bytes,
-                            Err(_) => serialized_size(&entry),
-                        };
+                        let bytes = counted.unwrap_or_else(|| serialized_size(&entry));
                         match branch::replay_sized(
                             store,
                             wal,
