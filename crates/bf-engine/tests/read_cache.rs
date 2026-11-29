@@ -820,7 +820,14 @@ async fn cold_ann_over_twenty_segments_uses_the_directory() {
         serde_json::from_value(q).unwrap()
     };
     for (ids_only, max_waves) in [(true, 3), (false, 4)] {
-        let engine = Engine::with_config(store(backend.clone()).await, config());
+        let engine = Engine::with_config(
+            store(backend.clone()).await,
+            // The held read rounds below count every read, including a speculative search's.
+            EngineConfig {
+                search_speculation: false,
+                ..config()
+            },
+        );
         backend.reset_waves();
         backend.ranges.lock().unwrap().clear();
         backend.paths.lock().unwrap().clear();
