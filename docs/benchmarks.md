@@ -21747,3 +21747,79 @@ flipped each repetition. **base** is v0.1.92 (9cdaeea), **w12c** is W12c's last 
 - **Decision:** by the rule (neither arm meets the bar, so keep the higher 16-client rows per second), **half** stays. The edge over w12c is 1.4 percent on medians, far inside the noise, so this is
   closer to a coin flip than a win; half's 429s and p90 at 16 clients are worse than w12c's. If the 16-client bar matters, the answer is the base's pacing as shipped in v0.1.92 (W12b),
   which beat both arms here, and the coordinator may prefer to revert W12c and W12d. I did not change the window or the flush mark.
+
+## Round WS1: skip WAL bodies that cannot touch a cold ID lookup (stopped at the measure step: at most about 20 percent)
+
+Hypothesis (Sol, `briefs/ideas/1325-sol.md` #2): a commit record carries a small touched-ID filter, so a cold strong `id Eq` or short `id In`
+confirms every slot but fetches only the bodies that may name its IDs. Kill line: skipping could save under 25 percent of cold p50. It
+saves 14 to 24 percent here, and its ceiling (the whole body phase) is about 21 percent, so the round stopped before the full gate. No
+production code was merged; the prototype (a Bloom filter per commit record plus a query-local partial snapshot) was not kept.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64, Rust 1.100.1, Clang 19, NumKong stub), about 0.75 hours (roughly $0.40), S3 in the same
+region. `crates/bf-engine/examples/ws1_tail.rs` builds a namespace of 2,000 indexed rows plus a 32-entry unindexed tail: each entry is 40 rows
+of 4 KB random text (about 120 KB stored, so every body is out of line) plus a few designated IDs, so a lookup touches 0, 1, 4, or all 32 bodies
+(`eq0 eq1 eq4 eqall`, and the 10-ID `in0 in1 in4 inall`; the tail also overwrites one base row and deletes another). A cold sample is a fresh process
+(new store handle and engine) running one strong lookup ordered by ID. `bench/ws1/pairs.py` alternates the two builds, 20 pairs per case. Baseline
+is v0.1.92 (9cdaeea); the candidate is the prototype. Both read the same namespace, which the candidate wrote, so the baseline ignored the
+added record fields (confirming a v0.1.92 reader accepts the new records).
+
+### What a commit record carries (read from `crates/bf-wal`)
+
+`CommitRecord` is a JSON slot: `write_id`, `payload_seq`, `committed_at`, `tombstone`, `inline` (the whole entry when it is at most 64 KiB
+uncompressed), `redacted`, and `payload_bytes` (stored size of the out-of-line body). It has no `deny_unknown_fields`, so an added optional field is
+ignored by v0.1.92. Replay needs the body of every record that is not a tombstone, because the state takes the **schema, metric, and timestamps
+from the last batch applied** (not a delta) and drops attributes from earlier documents when a later schema lacks them. Writes are resolved before
+they are persisted (delete-by-filter, patch, and conditional writes arrive as explicit upserts and deletes), so the IDs of a body's batches are all
+it changes in a document. A skipped body is therefore safe when its IDs miss the probe, its (schema, metric) equals the last entry's, and the last
+entry is read; copy entries (version 8 write IDs) install a pin and must always be read.
+
+### Where the time goes (cold p50, ms, 20 pairs)
+
+Baseline v0.1.92 on the 32-entry tail, all cases within noise of each other: 303 to 356 ms (first run below), snapshot about 195 to 225 ms and
+execution (segment ID index, live bitmap, hydrating the row) about 85 to 105 ms. Inside the snapshot, traces of the candidate show the slot scan
+finishing at **90 to 110 ms** (the listing plus the confirming slot reads; this does not shrink) and the tail ending at 150 to 170 ms when all 32
+bodies are fetched, so **the bodies cost about 57 to 66 ms: 20 to 22 percent of the query**. A lookup touching one body ends its tail at 110 to
+155 ms, saving about 40 to 55 ms.
+
+Control (the first run: the prototype's skipping was not yet taking effect, so both arms read all 32 bodies; this is the harness noise floor):
+
+| Case | Base p50 | Cand p50 | Ratio |
+| --- | ---: | ---: | ---: |
+| eq0 | 309.5 | 318.3 | 0.97x |
+| eq1 | 355.9 | 332.0 | 1.07x |
+| eq4 | 319.1 | 314.2 | 1.02x |
+| eqall | 315.5 | 309.4 | 1.02x |
+| in0 | 302.6 | 312.7 | 0.97x |
+| in1 | 308.7 | 328.5 | 0.94x |
+| in4 | 316.7 | 322.2 | 0.98x |
+| inall | 305.3 | 316.3 | 0.97x |
+
+With skipping (31 of 32 bodies skipped for 0 hits, 27 for 1 and 4 hits; every reply digest identical to the baseline's):
+
+| Case | Base p50 / p90 | Cand p50 / p90 | Speedup |
+| --- | ---: | ---: | ---: |
+| eq0 (0 bodies) | 325.0 / 458.8 | 262.0 / 384.6 | 1.24x |
+| eq1 (1 body) | 315.5 / 331.2 | 257.2 / 297.5 | 1.23x |
+| eq4 (4 bodies) | 303.8 / 357.7 | 266.0 / 1060.1 | 1.14x |
+| in1 | 310.5 / 350.4 | 257.6 / 275.1 | 1.21x |
+| in4 | 315.4 / 334.3 | 267.4 / 292.2 | 1.18x |
+| eqall (all 32 bodies) | 292.7 / 315.6 | 297.7 / 343.0 | 0.98x |
+
+Even a perfect skip leaves the slot scan, the manifest read, and the segment work, so the best case is about 21 percent of p50 (1.27x), below the
+1.3x bar. Starting the last body early (it must always be read for the schema) would recover a few milliseconds, not 10 percent. Two limits make
+it smaller in practice: only **out-of-line** bodies (over 64 KiB uncompressed) have a GET to skip, since inline entries ride in the slot; and
+the saving grows with body size, so the 120 KB bodies here are close to the best case for a 32-entry tail. A tail of small writes gains nothing.
+
+Not measured (stopped before the gate): write throughput at 4 and 16 clients. Commit records written by the prototype were 434 bytes on average
+(p50 316, max 4,227), the filter being about 12 bits per ID (86 base64 characters for 41 IDs).
+
+### Prototype design (for a later round that finds a bigger win)
+
+Per record: a Bloom filter of the keys of the IDs upserted or deleted (up to 4,096 IDs, 12 bits and 8 probes each) and a hash of the entry's
+(schema, metric). A key puts a number and its decimal string, and every spelling of a UUID, in one class. A reader probing at most 64 integer or
+string IDs skips a body only if it is out of line, not redacted, not the last, its schema hash equals the last record's, and the filter says no.
+The partial state is query-local (`NamespaceState::partial`, never published), and a background full catch-up warms the namespace after the
+query. Performance counters (`approx_namespace_size`, `exhaustive_search_count`) count only the replayed bodies. Reasons it stopped: the gate
+was not reachable, and the design adds a format field, a second replay path, and a background warm for at most about 20 percent.
