@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A document reindex writes 16 times fewer manifest bytes.** `blowfish reindex` converted documents one segment at a time and published each one in its own fenced transaction (two full manifest writes per segment), so a pass over N segments wrote 2N manifests. On a 100M-row namespace with 1,787 segments and a 46.5 MB manifest, that is about 166 GB of manifest writes. Segments still convert one at a time, but their replacements now publish 16 at a time (or every 30 seconds). On 256 segments, manifest bytes fall from 25.5 to 1.58 MB, the pass from 29.1 to 3.2 s, and query p50 during it from 37.7 to 19.5 ms. A crash before a batch publishes leaves its converted objects for GC, and the next pass converts them again.
+
 ## [0.1.94] - 2026-11-29
 
 ### Changed

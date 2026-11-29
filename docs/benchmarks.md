@@ -21982,3 +21982,32 @@ snapshot); a new block that would overflow evicts other slots first. `fits` now 
 
 Cost: one c7gd.2xlarge on demand, about 1.3 hours, about $0.5. Terminated; the key pair, security group, and `tmp/w13b-20261129/` prefix are deleted.
 
+
+## Round MB1: document upgrades publish 16 segments per manifest
+
+**Finding.** Of the per-segment maintenance passes, only the document rewrite in `reindex` published one segment per
+fenced batch. Each batch writes two full manifest slots (the epoch claim and the swap), so a pass over N segments wrote 2N
+manifests. The text upgrade (32 segments per index pass) and the ANN conversion (32 indexes per batch) were already
+batched, at most one slot pair per 32 segments, well under the one-per-four stop line.
+
+**Change.** `reindex` still converts documents one segment at a time (memory stays bounded), and now publishes the
+replacements in one fenced batch per 16 segments (`ReindexOptions::document_batch`) or per 30 seconds
+(`batch_wait`), whichever comes first. A crash or lost fence before a batch publishes leaves converted objects
+unreferenced for GC, and the next pass redoes them. A segment compacted away meanwhile is dropped from its batch and its
+new upload deleted, as before. Readers see the old or the new objects of a segment, never a mix.
+
+**Measured** (local file store, release build, 256 segments of 20 rows, documents and IDs made legacy; a concurrent BM25
+query loop ran during the pass; "before" is a batch of 1, which is the v0.1.93 code path):
+
+| Documents pass | Publications | Manifest slots | Manifest bytes | Wall time | Query p50 during |
+|---|---|---|---|---|---|
+| v0.1.93 (batch of 1) | 256 | 512 | 25.5 MB | 29.1 s | 37.7 ms |
+| MB1 (batch of 16) | 16 | 32 | 1.58 MB | 3.2 s | 19.5 ms |
+
+That is 16 times fewer manifest bytes, and a quicker pass. Timings are noisy (a 16.2 s and 1.9 s pair ran with no query
+loop). Every segment's non-document references are unchanged and the final manifests match in size. The local manifest
+is 1.9 KB per segment; the 100M namespace's is 46.5 MB, so a full document pass there goes from about 3,574 slots
+(about 166 GB) to about 224 slots (about 10 GB).
+
+Tests: `reindex::mb1_tests` (batch counts, unchanged references, kill before publish, replaced segment in a batch, timed
+partial batch). Measurements: `mb1_measure` (`MB1_RUN`, `MB1_SEGMENTS`, `MB1_BATCH`), ignored by default.
