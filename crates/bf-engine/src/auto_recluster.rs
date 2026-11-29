@@ -147,7 +147,7 @@ impl Kind {
 pub(crate) struct Layout {
     pub covered_rows: u64,
     pub base_rows: u64,
-    /// Rows the base's coarse cells (and so its leaves) were trained over (0 when unknown).
+    /// Rows the base's leaves were trained over (0 when unknown).
     pub trained_rows: u64,
     pub delta_rows: u64,
     pub uncovered_rows: u64,
@@ -188,7 +188,7 @@ pub(crate) fn layout(
     let mut out = Layout {
         covered_rows,
         base_rows: tiers.first().map_or(0, SlabSet::rows),
-        trained_rows: tiers.first().map_or(0, |b| b.coarse_rows),
+        trained_rows: tiers.first().map_or(0, |b| b.leaf_rows),
         delta_rows: tiers.iter().skip(1).map(SlabSet::rows).sum(),
         uncovered_rows,
         uncovered_segments: uncovered.len(),
@@ -767,6 +767,10 @@ pub(crate) struct Job {
 impl Job {
     pub(crate) async fn finish_job(self, store: &bf_storage::Storage, ns: &str) {
         self.finish(store, ns).await;
+    }
+    /// This build's ID.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
     }
     /// The ID prefix of this build's slabs (`ns/<ns>/slabs/<prefix>...` holds its objects).
     pub(crate) fn slab_prefix(&self) -> &str {
@@ -1907,7 +1911,7 @@ mod tests {
             ("s3", 100_000),
         ];
         let mut base = tier(&covered, 1);
-        base.coarse_rows = 400_000;
+        base.leaf_rows = 400_000;
         let mut tiers = std::collections::BTreeMap::new();
         tiers.insert("v".to_string(), vec![base]);
         let at = |tiers: &std::collections::BTreeMap<String, Vec<SlabSet>>, live| {
@@ -1923,26 +1927,36 @@ mod tests {
         let (decision, numbers) = at(&tiers, 199_000);
         assert_eq!(decision, Decision::Build("v".into(), "shrunk"));
         assert_eq!(numbers.unwrap().masked_rows, 201_000);
-        // A repack keeps the training rows: a tier already repacked once counts the earlier
+        // A repack keeps the segments' rows covered and the leaves' training rows, and shrinks
+        // only the slabs: a tier already repacked once (to 320,000 rows) counts the earlier
         // deletes, so a small further delete can tip it into a rebuild.
-        let covered = [
-            ("s0", 80_000),
-            ("s1", 80_000),
-            ("s2", 80_000),
-            ("s3", 80_000),
-        ];
         let mut repacked = tier(&covered, 1);
-        repacked.coarse_rows = 400_000;
+        repacked.leaf_rows = 400_000;
+        repacked.slabs[0].row_count = 320_000;
         tiers.insert("v".to_string(), vec![repacked]);
         assert_eq!(at(&tiers, 320_000).0, Decision::Nothing);
-        assert_eq!(at(&tiers, 210_000).0, Decision::Build("v".into(), "repack"));
+        assert_eq!(at(&tiers, 250_000).0, Decision::Build("v".into(), "repack"));
         assert_eq!(at(&tiers, 190_000).0, Decision::Build("v".into(), "shrunk"));
-        // A tier that does not know its training rows (built before they were recorded) repacks
-        // and never rebuilds for shrinking.
+        // A tier that does not know its leaves' training rows (built before they were recorded)
+        // repacks and never rebuilds for shrinking.
         let mut unknown = tier(&covered, 1);
-        unknown.coarse_rows = 0;
+        unknown.leaf_rows = 0;
         tiers.insert("v".to_string(), vec![unknown]);
         assert_eq!(at(&tiers, 150_000).0, Decision::Build("v".into(), "repack"));
+        // Coarse cells trained at 100,000 rows and carried through merges say nothing about the
+        // leaves: a base of 400,000 rows (leaves trained over all of them) is not "shrunk" at
+        // 300,000 live rows, and one whose leaves were trained over 400,000 is "shrunk" at
+        // 190,000 whatever its coarse rows.
+        let mut carried = tier(&covered, 1);
+        carried.coarse_rows = 100_000;
+        carried.leaf_rows = 400_000;
+        tiers.insert("v".to_string(), vec![carried.clone()]);
+        assert_eq!(at(&tiers, 300_000).0, Decision::Build("v".into(), "repack"));
+        assert_eq!(at(&tiers, 190_000).0, Decision::Build("v".into(), "shrunk"));
+        carried.leaf_rows = 100_000;
+        carried.coarse_rows = 400_000;
+        tiers.insert("v".to_string(), vec![carried]);
+        assert_eq!(at(&tiers, 100_000).0, Decision::Build("v".into(), "repack"));
         // Rows outside the tier are live rows the tier does not mask.
         let mut base = tier(
             &[
@@ -1953,7 +1967,7 @@ mod tests {
             ],
             1,
         );
-        base.coarse_rows = 400_000;
+        base.leaf_rows = 400_000;
         tiers.insert("v".to_string(), vec![base]);
         let mut more = segments.clone();
         more.push(segment("n", 10_000));

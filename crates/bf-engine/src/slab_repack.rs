@@ -408,6 +408,7 @@ impl Engine {
                 format: set.format,
                 coarse: set.coarse.clone(),
                 coarse_rows: set.coarse_rows,
+                leaf_rows: set.leaf_rows,
             },
             report,
             started,
@@ -415,7 +416,8 @@ impl Engine {
     }
 
     /// Stage a built tier for the indexer's next publication and wait for it (`drive` runs the
-    /// index passes from here). A tier that is not installed leaves its objects to GC.
+    /// index passes from here). A tier that is not installed is withdrawn and its objects are
+    /// left to GC.
     async fn repack_install(
         &self,
         ns: &str,
@@ -423,15 +425,26 @@ impl Engine {
         built: Built,
         drive: bool,
     ) -> Result<RepackReport, ApiError> {
-        metrics::gauge!("blowfish_recluster_running").set(1.0);
-        let _gauge = scopeguard(|| metrics::gauge!("blowfish_recluster_running").set(0.0));
+        self.repack_stage(ns, attr, built)
+            .await
+            .repack_wait(drive)
+            .await
+    }
+
+    /// Hold the new tier's objects (its directory and pages live outside the job's slab prefix,
+    /// so the job's own record does not name them), then stage it. The hold keeps a build record
+    /// naming every object fresh until the tier's outcome, as an adopted recluster tier's does,
+    /// so a deferred install outlives GC.
+    async fn repack_stage(&self, ns: &str, attr: &str, built: Built) -> Staged {
         let Built {
             job,
             set,
             replaces,
-            mut report,
+            report,
             started,
         } = built;
+        let hold = crate::adopt::Hold::start(&self.0.store, ns, job.id(), &set).await;
+        let dir = set.dir.key.clone();
         let rx = self.0.jobs.stage_replacing(
             ns,
             attr,
@@ -440,8 +453,68 @@ impl Engine {
             std::time::Duration::ZERO,
             Some(replaces),
         );
-        let installed = self.wait_installed(ns, rx, drive, INSTALL_TIMEOUT).await?;
-        job.finish_job(&self.0.store, ns).await;
+        Staged {
+            engine: self.clone(),
+            ns: ns.to_string(),
+            dir,
+            rx: Some(rx),
+            job: Some(job),
+            hold: Some(hold),
+            report,
+            started,
+        }
+    }
+}
+
+/// A repacked tier staged for installation, from staging until its outcome. Dropping it early (a
+/// cancelled caller) withdraws the staged tier, so a tier is never left installable without a
+/// hold on its objects.
+struct Staged {
+    engine: Engine,
+    ns: String,
+    dir: String,
+    rx: Option<tokio::sync::watch::Receiver<Option<bool>>>,
+    job: Option<auto_recluster::Job>,
+    hold: Option<crate::adopt::Hold>,
+    report: RepackReport,
+    started: std::time::Instant,
+}
+impl Staged {
+    fn withdraw(&mut self) {
+        self.rx = None;
+        self.engine
+            .0
+            .jobs
+            .withdraw_unwatched(&self.ns, Kind::Base, &self.dir);
+    }
+
+    async fn repack_wait(mut self, drive: bool) -> Result<RepackReport, ApiError> {
+        metrics::gauge!("blowfish_recluster_running").set(1.0);
+        let _gauge = scopeguard(|| metrics::gauge!("blowfish_recluster_running").set(0.0));
+        let rx = self.rx.take().expect("staged once");
+        let outcome = self
+            .engine
+            .wait_installed(&self.ns, rx, drive, INSTALL_TIMEOUT)
+            .await;
+        let installed = outcome.as_ref().is_ok_and(|installed| *installed);
+        if !installed {
+            self.withdraw();
+        }
+        if let Some(hold) = self.hold.take() {
+            hold.release().await;
+        }
+        if let Some(job) = self.job.take() {
+            job.finish_job(&self.engine.0.store, &self.ns).await;
+        }
+        let ns = self.ns.as_str();
+        let installed = match outcome {
+            Ok(installed) => installed,
+            Err(e) => {
+                metrics::counter!("blowfish_slab_repacks_total", "outcome" => "discarded")
+                    .increment(1);
+                return Err(e);
+            }
+        };
         if !installed {
             metrics::counter!("blowfish_slab_repacks_total", "outcome" => "discarded").increment(1);
             return Err(ApiError::new(
@@ -450,11 +523,12 @@ impl Engine {
             ));
         }
         metrics::counter!("blowfish_slab_repacks_total", "outcome" => "installed").increment(1);
+        let mut report = self.report.clone();
         metrics::counter!("blowfish_slab_repack_bytes_total", "direction" => "read")
             .increment(report.bytes_read);
         metrics::counter!("blowfish_slab_repack_bytes_total", "direction" => "written")
             .increment(report.bytes_written);
-        report.seconds = started.elapsed().as_secs_f64();
+        report.seconds = self.started.elapsed().as_secs_f64();
         tracing::info!(
             namespace = ns,
             rewritten = report.rewritten,
@@ -467,6 +541,13 @@ impl Engine {
             "repack: tier installed"
         );
         Ok(report)
+    }
+}
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.rx.is_some() {
+            self.withdraw();
+        }
     }
 }
 
@@ -835,6 +916,48 @@ mod tests {
         // And the repack still works afterwards.
         e.repack("t", "vector").await.unwrap();
         assert_eq!(answers(&e, "t").await, expected);
+    }
+
+    /// GC that runs while a repacked tier is staged (its install delayed past the retention) keeps
+    /// every object the tier names, the directory and pages included, and the tier installs and
+    /// answers afterwards. A staged tier that is dropped without an outcome is withdrawn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gc_while_a_repacked_tier_is_staged_keeps_its_objects() {
+        let (store, control_store) = (memory_store().await, memory_store().await);
+        let (e, control) = (tiered(&store).await, tiered(&control_store).await);
+        for engine in [&e, &control] {
+            write(engine, "t", deleted(10, 3)).await;
+        }
+        let m = manifest(&store, "t").await;
+        let built = e
+            .repack_build("t", "vector", &m, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = auto_recluster::tier_keys(&built.set);
+        let staged = e.repack_stage("t", "vector", built).await;
+        e.collect_garbage("t").await.unwrap();
+        for key in &keys {
+            assert!(store.get(key).await.is_ok(), "GC deleted staged {key}");
+        }
+        staged.repack_wait(true).await.unwrap();
+        assert_eq!(answers(&e, "t").await, answers(&control, "t").await);
+        assert_eq!(
+            answers(&engine(&store), "t").await,
+            answers(&control, "t").await
+        );
+
+        // Dropped before an outcome: the tier is withdrawn, never left installable unheld.
+        write(&e, "t", deleted(10, 6)).await;
+        let m = manifest(&store, "t").await;
+        let built = e
+            .repack_build("t", "vector", &m, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let staged = e.repack_stage("t", "vector", built).await;
+        drop(staged);
+        assert!(!e.0.jobs.has_pending("t"));
     }
 
     async fn memory_store() -> Storage {

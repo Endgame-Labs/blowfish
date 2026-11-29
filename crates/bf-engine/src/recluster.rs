@@ -685,6 +685,12 @@ impl Engine {
                 pages,
                 format: bf_wal::TIER_FORMAT_VERSION,
                 coarse_rows: coarse_file.as_ref().map_or(0, |(_, rows)| *rows),
+                // A delta's leaves are not the trigger's concern (it reads the base's).
+                leaf_rows: if target.kind == Kind::Base {
+                    present.len() as u64
+                } else {
+                    0
+                },
                 coarse: coarse_file.map(|(file, _)| file),
             },
             report: ReclusterReport {

@@ -2820,6 +2820,7 @@ mod tests {
             format: bf_wal::TIER_FORMAT_VERSION,
             coarse: None,
             coarse_rows: 0,
+            leaf_rows: 0,
         };
         (store, set, ann, end)
     }
