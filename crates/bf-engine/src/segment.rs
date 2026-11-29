@@ -962,6 +962,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     let id = segment_id();
     let prefix = format!("ns/{ns}/segments/{id}");
     let mut files = BTreeMap::new();
+    let t0 = std::time::Instant::now();
     let rows: Vec<&Document> = docs.values().map(|d| d.borrow()).collect();
     for (name, config) in schema {
         if let Some((dims, dtype)) = dense_type(config)
@@ -1010,11 +1011,14 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             fts_jobs.push((name.clone(), column, job));
         }
     }
+    crate::ann::task_stage(t0, "seg jobs spawned", &id);
     let (bytes, meta) = encode_documents(schema, &rows)?;
+    crate::ann::task_stage(t0, "seg encode_documents", &id);
     files.insert(
         "docs".into(),
         put_file(store, format!("{prefix}/docs.bfc"), bytes, meta).await?,
     );
+    crate::ann::task_stage(t0, "seg docs put", &id);
     let ids: Vec<_> = docs.keys().cloned().collect();
     let filter = IdFilter::build(&ids);
     files.insert(
@@ -1037,6 +1041,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
         "ids".into(),
         put_value(store, format!("{prefix}/ids.bfi"), &IdIndex { ids }).await?,
     );
+    crate::ann::task_stage(t0, "seg ids put", &id);
     let mut body = vec![];
     let mut dir = Directory::default();
     for (name, cfg) in schema {
@@ -1065,6 +1070,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             },
         );
     }
+    crate::ann::task_stage(t0, "seg filters built", &id);
     let (bytes, meta) = finish(body, &dir)?;
     files.insert(
         "filters".into(),
@@ -1083,14 +1089,18 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             );
         }
     }
+    crate::ann::task_stage(t0, "seg filters put+trigram", &id);
     crate::sparse::build(store, &prefix, schema, docs, &mut files).await?;
+    crate::ann::task_stage(t0, "seg sparse", &id);
     // Await each index and upload it as soon as it is ready, all of them at once.
     let mut uploads = Vec::new();
     for (name, column, job) in ann_jobs {
-        let (store, prefix) = (store.clone(), prefix.clone());
+        let (store, prefix, sid) = (store.clone(), prefix.clone(), id.clone());
         uploads.push(Box::pin(async move {
             let bytes = job.await.map_err(index_error)?.map_err(index_error)?;
+            crate::ann::task_stage(t0, "seg ann job joined", &sid);
             let (bytes, meta) = bf_vector::Fragment::build_ann(&bytes).map_err(index_error)?;
+            crate::ann::task_stage(t0, "seg build_ann", &sid);
             let file = put_file(&store, format!("{prefix}/ann.{column}.bfa"), bytes, meta).await?;
             Ok::<_, ApiError>(vec![(format!("annv2:{name}"), file)])
         })
@@ -1099,9 +1109,10 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             >);
     }
     for (name, column, job) in fts_jobs {
-        let (store, prefix) = (store.clone(), prefix.clone());
+        let (store, prefix, sid) = (store.clone(), prefix.clone(), id.clone());
         uploads.push(Box::pin(async move {
             let (bytes, metadata_len, header) = job.await.map_err(index_error)??;
+            crate::ann::task_stage(t0, "seg fts job joined", &sid);
             let mut file = put_file(
                 &store,
                 format!("{prefix}/fts.{column}.bft"),
@@ -1119,6 +1130,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             .into_iter()
             .flatten(),
     );
+    crate::ann::task_stage(t0, "seg uploads done", &id);
     let live = put_value(
         store,
         format!("{prefix}/live.00000000000000000000.bfl"),
