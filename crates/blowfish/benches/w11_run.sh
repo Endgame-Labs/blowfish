@@ -20,9 +20,12 @@ for _ in $(seq 100); do curl -sf "http://127.0.0.1:$PORT/metrics" >/dev/null && 
 rm -f "$RUN/stop"
 python3 "$BENCH/crates/blowfish/benches/w11_probe.py" "$RUN/probe.jsonl" "$RUN/stop" --port "$PORT" --after "$RUN/requests.jsonl" &
 PROBE=$!
+# W12b: sample RSS and the unindexed tail once a second.
+python3 "$BENCH/crates/blowfish/benches/w12b_sample.py" "$RUN/samples.jsonl" "$RUN/stop" "$SERVER" --port "$PORT" --tail-every "${TAIL_EVERY:-0}" &
+SAMPLER=$!
 nice -n 19 uv run python -B "$BENCH/crates/blowfish/benches/write_admission.py" "$BODIES" \
   --trace "$RUN/requests.jsonl" --port "$PORT" --namespace w2 --clients "${CLIENTS:-4}" --stages >"$RUN/load.json"
-touch "$RUN/stop"; wait "$PROBE"
+touch "$RUN/stop"; wait "$PROBE"; wait "$SAMPLER" || true
 grep VmHWM /proc/$SERVER/status >"$RUN/rss.txt"
 cat "$RUN/load.json" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read().splitlines()[-1]); print(json.dumps({k:d[k] for k in ("writes","retries","latency_ms")}))'
 # Strong count of every row (loaded rows plus acknowledged probes).

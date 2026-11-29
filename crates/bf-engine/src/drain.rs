@@ -1,7 +1,8 @@
 //! How fast the indexer drains the unindexed WAL, so a backpressure 429 can say when to retry.
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// Smoothed indexing throughput in bytes per second (0 before the first publish).
 static RATE: Mutex<f64> = Mutex::new(0.0);
@@ -14,8 +15,33 @@ const UNKNOWN_RETRY_MS: u64 = 1_000;
 /// that is running now finishes, not when the whole tail has been indexed.
 static PASSES: Mutex<BTreeMap<String, (Instant, u64)>> = Mutex::new(BTreeMap::new());
 
+/// Wakes writers held at the backpressure limit when a namespace's index pass ends.
+static ENDED: Mutex<BTreeMap<String, Arc<Notify>>> = Mutex::new(BTreeMap::new());
+
+/// The longest a write is held at the limit for one pass to publish (longer, and it gets the 429).
+pub(crate) const MAX_HOLD: Duration = Duration::from_secs(20);
+
 /// A running index pass over `bytes` of tail; dropping it ends the pass.
 pub(crate) struct Pass(String);
+
+/// Whether an index pass over `ns`'s tail is running now, so a held write has a publish to wait for.
+pub(crate) fn pass_running(ns: &str) -> bool {
+    PASSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(ns)
+}
+
+/// Signals when a pass over `ns` ends (published or abandoned). Take `notified()` and `enable()` it
+/// before releasing the state lock, so an end between the check and the wait is not missed.
+pub(crate) fn ended(ns: &str) -> Arc<Notify> {
+    ENDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(ns.to_owned())
+        .or_default()
+        .clone()
+}
 
 /// Note that an index pass over `bytes` of `ns`'s tail has begun.
 pub(crate) fn begin(ns: &str, bytes: u64) -> Pass {
@@ -32,6 +58,7 @@ impl Drop for Pass {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.0);
+        ended(&self.0).notify_waiters();
     }
 }
 
