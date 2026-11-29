@@ -10,7 +10,7 @@ PORT=${PORT:-18100}
 mkdir -p "$RUN"
 export PATH=$HOME/.local/bin:$PATH AWS_REGION=${AWS_REGION:-us-west-2}
 sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
-TOKIO_WORKER_THREADS=4 RAYON_NUM_THREADS=4 BLOWFISH_CACHE_MEMORY_BYTES=4294967296 \
+TOKIO_WORKER_THREADS=${TOKIO_WORKER_THREADS:-4} RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-4} BLOWFISH_CACHE_MEMORY_BYTES=4294967296 \
   nice -n 19 "$BIN" serve --listen "127.0.0.1:$PORT" --storage-url "s3://$BUCKET/$PREFIX" >"$RUN/server.out" 2>"$RUN/server.log" &
 SERVER=$!
 echo $SERVER >"$RUN/server.pid"
