@@ -20,7 +20,8 @@ for _ in $(seq 100); do curl -sf "http://127.0.0.1:$PORT/metrics" >/dev/null && 
 rm -f "$RUN/stop"
 python3 "$BENCH/crates/blowfish/benches/w11_probe.py" "$RUN/probe.jsonl" "$RUN/stop" --port "$PORT" --after "$RUN/requests.jsonl" &
 PROBE=$!
-# W13: ANN queries while the load runs (QUERIES=0 turns them off), and the answer dump after it.
+# W13: ANN queries while the load runs (QUERIES=0 turns them off), and the answer dump after it
+# (AFTER=1 keeps the dump when QUERIES=0, for a load that must not be disturbed).
 CORPUS=${CORPUS:-/mnt/nvme/corpus.f16}
 if [ "${QUERIES:-1}" = 1 ]; then
   python3 "$BENCH/crates/blowfish/benches/w13_queries.py" during "$RUN/during.jsonl" "$RUN/stop" "$CORPUS" --port "$PORT" &
@@ -39,4 +40,4 @@ curl -s -X POST "http://127.0.0.1:$PORT/v2/namespaces/w2/query" -H 'content-type
   -d '{"aggregate_by":{"n":["Count"]}}' >"$RUN/count.json"
 cat "$RUN/count.json"; echo
 curl -s "http://127.0.0.1:$PORT/metrics" >"$RUN/metrics.txt"
-if [ "${QUERIES:-1}" = 1 ]; then python3 "$BENCH/crates/blowfish/benches/w13_queries.py" after "$RUN/after.json" "$CORPUS" --port "$PORT"; fi
+if [ "${QUERIES:-1}" = 1 ] || [ "${AFTER:-0}" = 1 ]; then python3 "$BENCH/crates/blowfish/benches/w13_queries.py" after "$RUN/after.json" "$CORPUS" --port "$PORT"; fi
