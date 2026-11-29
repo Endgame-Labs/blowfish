@@ -509,6 +509,8 @@ pub(crate) struct ReadContext {
     /// Parsed tier maps handed from snapshot warming to this request's ANN plans. General
     /// cache eviction must not make the same request decode these large maps a second time.
     pub(crate) ann_memberships: Arc<Mutex<HashMap<String, Memberships>>>,
+    /// Text work shared by the boosted subqueries of one multi-query (see `boosted::TextShare`).
+    pub(crate) boost_share: Option<Arc<crate::boosted::TextShare>>,
 }
 pub(crate) type Memberships = Vec<Option<Arc<bf_vector::Membership>>>;
 impl ReadContext {
@@ -545,6 +547,7 @@ impl ReadContext {
             text_shadowed: None,
             text_tail: None,
             ann_memberships: Arc::default(),
+            boost_share: None,
         }
     }
 }

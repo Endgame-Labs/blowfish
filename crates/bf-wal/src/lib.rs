@@ -77,8 +77,11 @@ pub struct WalEntry {
     #[serde(default)]
     pub tombstone: bool,
 }
-/// Payloads of at least this size are uploaded as concurrent parts of `WAL_PART` bytes.
-const WAL_MULTIPART_MIN: usize = 8 << 20;
+/// Payloads of at least this size are uploaded as concurrent parts of `WAL_PART` bytes. Below it
+/// one PUT is faster: Round W11 timed both on a c7gd.2xlarge in the bucket's region (p50 ms, single
+/// vs multipart: 8 MiB 93 vs 176, 10 MiB 114 vs 208, 16 MiB 171 vs 211, 24 MiB 241 vs 219), so the
+/// crossover is about 20 MiB. The multipart path pays a create and a complete round trip.
+const WAL_MULTIPART_MIN: usize = 20 << 20;
 const WAL_PART: usize = 5 << 20;
 impl WalEntry {
     /// A new group-commit entry with a stable identity for ambiguous retries.
@@ -126,6 +129,41 @@ impl WalEntry {
         }
         Ok(entry)
     }
+}
+/// Payloads decoded at once, across every tail read in the process: each decode holds its whole
+/// JSON text and entry, so a few at a time keep the extra memory small and still use the cores.
+static DECODERS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+    tokio::sync::Semaphore::new(
+        std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 4),
+    )
+});
+/// The length `serde_json::to_vec(entry)` would have, without building it.
+fn json_len(entry: &WalEntry) -> u64 {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, entry).expect("WAL serializes");
+    count.0
+}
+/// A replayed entry with its serialized size, counted once where it was decoded.
+#[derive(Debug, Clone)]
+pub struct SizedEntry {
+    /// The slot.
+    pub seq: u64,
+    /// The entry.
+    pub entry: WalEntry,
+    /// `serde_json::to_vec(&entry).len()`.
+    pub bytes: u64,
 }
 fn encode_payload(json: &[u8], version: u8) -> Result<Vec<u8>, Error> {
     // One-shot compression reads the contiguous JSON in place; the streaming encoder copies it
@@ -851,13 +889,25 @@ impl Wal {
         record: &CommitRecord,
         prefetched: Option<bytes::Bytes>,
     ) -> Result<WalEntry, Error> {
+        Ok(self.materialize_sized(record, prefetched).await?.0)
+    }
+    /// `materialize`, also returning the entry's serialized size (what `serde_json::to_vec` would
+    /// give). A stored payload is decoded and measured on the blocking pool, a few at a time, so
+    /// the task polling the tail never decodes: entries still come back in the order asked.
+    async fn materialize_sized(
+        &self,
+        record: &CommitRecord,
+        prefetched: Option<bytes::Bytes>,
+    ) -> Result<(WalEntry, u64), Error> {
         if record.tombstone {
-            return Ok(WalEntry {
+            let entry = WalEntry {
                 write_id: record.write_id,
                 committed_at: record.committed_at,
                 batches: vec![],
                 tombstone: true,
-            });
+            };
+            let bytes = json_len(&entry);
+            return Ok((entry, bytes));
         }
         if record.redacted {
             return Err(Error::Pruned);
@@ -869,7 +919,7 @@ impl Wal {
             {
                 return Err(Error::Format);
             }
-            return Ok(entry.clone());
+            return Ok((entry.clone(), json_len(entry)));
         }
         let bytes = match prefetched {
             Some(bytes) => bytes,
@@ -879,11 +929,26 @@ impl Wal {
                 Err(e) => return Err(e.into()),
             },
         };
-        let entry = WalEntry::decode(&bytes)?;
+        let permit = DECODERS.acquire().await.map_err(|_| Error::Format)?;
+        // The permit moves into the blocking task, so it is released when the
+        // decode finishes, not when this future is next polled: a parked or
+        // cancelled reader never holds a decode slot it is not using.
+        let (entry, size) = match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let entry = WalEntry::decode(&bytes)?;
+            let size = json_len(&entry);
+            Ok::<_, Error>((entry, size))
+        })
+        .await
+        {
+            Ok(decoded) => decoded?,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => return Err(Error::Format),
+        };
         if entry.write_id != record.write_id || entry.tombstone {
             return Err(Error::Format);
         }
-        Ok(entry)
+        Ok((entry, size))
     }
     /// Read a slot. A reclaimed pre-tombstone payload returns `Error::Pruned`.
     pub async fn read(&self, seq: u64) -> Result<Option<WalEntry>, Error> {
@@ -1032,6 +1097,20 @@ impl Wal {
         after: u64,
         max_bytes: u64,
     ) -> Result<Vec<(u64, WalEntry)>, Error> {
+        Ok(self
+            .tail_sized_bounded(after, max_bytes)
+            .await?
+            .into_iter()
+            .map(|e| (e.seq, e.entry))
+            .collect())
+    }
+
+    /// `tail_bounded` with each entry's serialized size, counted once as it was decoded.
+    pub async fn tail_sized_bounded(
+        &self,
+        after: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<SizedEntry>, Error> {
         let budget = std::sync::Arc::new(FetchBudget::default());
         Ok(self
             .tail_with_budget(after, max_bytes, false, &budget)
@@ -1049,6 +1128,19 @@ impl Wal {
         after: u64,
         max_bytes: u64,
     ) -> Result<(Vec<(u64, WalEntry)>, bool), Error> {
+        let (entries, more) = self.tail_sized_prefix(after, max_bytes).await?;
+        Ok((
+            entries.into_iter().map(|e| (e.seq, e.entry)).collect(),
+            more,
+        ))
+    }
+
+    /// `tail_prefix` with each entry's serialized size.
+    pub async fn tail_sized_prefix(
+        &self,
+        after: u64,
+        max_bytes: u64,
+    ) -> Result<(Vec<SizedEntry>, bool), Error> {
         let budget = std::sync::Arc::new(FetchBudget::default());
         self.tail_with_budget(after, max_bytes, true, &budget).await
     }
@@ -1066,7 +1158,10 @@ impl Wal {
         let entries = self
             .tail_with_budget(after, max_bytes, false, &budget)
             .await?
-            .0;
+            .0
+            .into_iter()
+            .map(|e| (e.seq, e.entry))
+            .collect();
         let peak = budget.window.lock().expect("fetch window").peak;
         Ok((entries, peak))
     }
@@ -1077,7 +1172,7 @@ impl Wal {
         max_bytes: u64,
         first_always: bool,
         budget: &std::sync::Arc<FetchBudget>,
-    ) -> Result<(Vec<(u64, WalEntry)>, bool), Error> {
+    ) -> Result<(Vec<SizedEntry>, bool), Error> {
         use futures::StreamExt;
         let mut previous_head = None;
         loop {
@@ -1154,15 +1249,14 @@ impl Wal {
                             },
                             None => (None, permit),
                         };
-                        (seq, self.materialize(&record, body).await, permit)
+                        (seq, self.materialize_sized(&record, body).await, permit)
                     });
                 }
                 let Some((seq, materialized, _permit)) = in_flight.next().await else {
                     break;
                 };
                 match materialized {
-                    Ok(entry) => {
-                        let size = serde_json::to_vec(&entry)?.len() as u64;
+                    Ok((entry, size)) => {
                         if included_bytes.saturating_add(size) > max_bytes
                             && !(first_always && entries.is_empty())
                         {
@@ -1170,7 +1264,11 @@ impl Wal {
                             break;
                         }
                         included_bytes += size;
-                        entries.push((seq, entry));
+                        entries.push(SizedEntry {
+                            seq,
+                            entry,
+                            bytes: size,
+                        });
                     }
                     Err(Error::Pruned) => {
                         pruned = true;

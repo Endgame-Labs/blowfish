@@ -1780,6 +1780,83 @@ mod tests {
     /// A backlog of unindexed WAL entries (a restart after an outage, or a lagging indexer) is
     /// indexed in prefixes of about `max_unindexed_bytes`, each its own publication, never decoded
     /// whole; and a crash between prefixes loses nothing.
+    /// A cold replay (entries decoded and sized on the blocking pool, documents moved into the
+    /// state) leaves the same state as the writer's own: the same sequence, tail size, entry
+    /// sizes, and rows.
+    #[tokio::test]
+    async fn a_cold_replay_matches_the_writers_state() {
+        use serde_json::json;
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        };
+        let writer = Engine::with_config(store.clone(), config.clone());
+        let pad = "y".repeat(4000);
+        for entry in 0..12u64 {
+            let rows: Vec<_> = (0..10u64)
+                .map(|i| json!({"id": (entry * 7 + i) % 90, "pad": format!("{pad}{entry}-{i}")}))
+                .collect();
+            let mut request = json!({"upsert_rows": rows});
+            if entry == 0 {
+                request["schema"] = json!({"pad": {"type": "string", "filterable": false}});
+            }
+            if entry == 5 {
+                request["deletes"] = json!([1, 2, 3]);
+            }
+            writer
+                .write("n", serde_json::from_value(request).unwrap())
+                .await
+                .unwrap();
+        }
+        let (seq, bytes, sizes, rows) = {
+            let handle = writer.handle("n").await.unwrap();
+            let state = handle.state.lock().await;
+            let mut docs: Vec<_> = state
+                .docs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            docs.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+            (
+                state.seq,
+                state.tail_bytes,
+                state.entries.iter().map(|e| e.bytes).collect::<Vec<_>>(),
+                docs,
+            )
+        };
+        assert_eq!(seq, 12);
+        let reader = Engine::with_config(store.clone(), config);
+        reader
+            .query(
+                "n",
+                serde_json::from_value(json!({"limit": 1, "rank_by": ["id", "asc"]})).unwrap(),
+            )
+            .await
+            .unwrap();
+        let handle = reader.handle("n").await.unwrap();
+        let state = handle.state.lock().await;
+        assert_eq!(state.seq, seq);
+        assert_eq!(state.tail_bytes, bytes);
+        assert_eq!(
+            state.entries.iter().map(|e| e.bytes).collect::<Vec<_>>(),
+            sizes
+        );
+        let mut docs: Vec<_> = state
+            .docs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        docs.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+        assert_eq!(docs, rows);
+    }
+
     #[tokio::test]
     async fn a_wal_backlog_is_indexed_in_bounded_prefixes() {
         use serde_json::json;

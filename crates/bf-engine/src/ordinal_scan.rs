@@ -178,9 +178,15 @@ async fn tuple_codes(
 pub(crate) struct GroupedSearch {
     codes: TupleCodes,
     per: usize,
+    /// The page's reach: `limit.total + offset` rows of the capped ranking.
+    page: usize,
+    first_k: usize,
 }
 /// Rows the first bounded search asks for; each widening multiplies it by [`WIDEN`].
 const FIRST_K: usize = 512;
+/// The first search of a page that the groups can fill asks for this many rows per page row, at least [`MIN_FIRST_K`].
+const PAGE_SHORTLIST: usize = 4;
+const MIN_FIRST_K: usize = 32;
 const WIDEN: usize = 4;
 impl GroupedSearch {
     /// The plan for this query and segment, or `None` when the exhaustive scorer must run: the
@@ -204,9 +210,23 @@ impl GroupedSearch {
         Ok(tuple_codes(store, state, seg, &per.attributes, rows)
             .await?
             .filter(TupleCodes::dense)
-            .map(|codes| Self {
-                codes,
-                per: per.limit,
+            .map(|codes| {
+                let page = q.total().unwrap_or(10) + q.offset;
+                // When the groups cannot hold more than a page, only every group full ends the
+                // search early, so start where BW30 did. Otherwise a few times the page is enough
+                // for most queries, and a skewed one widens.
+                let first_k = if (codes.space as usize).saturating_mul(per.limit) <= page {
+                    FIRST_K
+                } else {
+                    page.saturating_mul(PAGE_SHORTLIST)
+                        .clamp(MIN_FIRST_K, FIRST_K)
+                };
+                Self {
+                    codes,
+                    per: per.limit,
+                    page,
+                    first_k,
+                }
             }))
     }
 
@@ -225,7 +245,7 @@ impl GroupedSearch {
         Fut: std::future::Future<Output = std::io::Result<Vec<bf_text::SearchHit>>>,
     {
         let mut present: Option<Vec<bool>> = None;
-        let mut k = FIRST_K;
+        let mut k = self.first_k;
         loop {
             let mut hits = search(k).await?;
             if hits.len() < k || k as u64 >= allowed.len() {
@@ -238,7 +258,12 @@ impl GroupedSearch {
             for h in &hits {
                 held[self.codes.tuple(h.row) as usize] += 1;
             }
-            if held.iter().all(|&n| n >= self.per) {
+            // Capped winners strictly above the cut: a row below the cut has at least this many
+            // capped rows ahead of it, in the segment or (when another segment's rows displace some
+            // of these from their groups) in the group that displaced them, so it cannot reach
+            // the page. Every group full is the other way out (the whole capped ranking is known).
+            let winners: usize = held.iter().map(|&n| n.min(self.per)).sum();
+            if winners >= self.page || held.iter().all(|&n| n >= self.per) {
                 return Ok(hits);
             }
             // A group short of `per` is fine when no allowed row belongs to it.

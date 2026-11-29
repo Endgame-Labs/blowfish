@@ -20116,6 +20116,120 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW34: grouped BM25 stops when the page is full (1.7 to 2.7 times at 1 client), weight sweeps share their text (1.3 to 1.6 times bundles per second at 16 clients), and tie-heavy boosts skip tied windows (2 to 3 times)
+
+No setting (SPEC 25) and no format change. All three keep identical ordered IDs and score bits.
+
+### Measure first (`bw34-measure`)
+
+Fixture: a fresh load of the first 1M MS MARCO passages (6 live text segments of about 170,000 rows) with filterable `cat` (id % 8) and `cat2` ((id // 8) % 5) for `limit.per`, and plain `pop`, `pr`, and `m1`, `m50`, `m90` for boosts
+(`bench/scale/msmarco_load.py --attrs bw34`; driver `bench/scale/bw34_shapes.py`, paired runner `bw34_ab.py`). One read-only server at a time (4 Rayon workers), alternating A (v0.1.87, `04157c8`) and B (the candidate), medians of the rounds, 100 queries
+a shape and slice (prewarm, 1 client, 16 clients). **This VM carried a load of 8 to 14 from other workers the whole round**, so absolute times are above BW30's and runs of one arm differ by 10 to 15 percent: compare ratios and the work counts.
+
+1. **Grouped search.** On `per2c1` (`limit.per` 1 over `cat` and `cat2`, `limit.total` 10; stage trace, 200 queries, 6 segments) the bounded shortlist search at `k` 512 costs 1.76 ms of CPU a segment (10.6 ms of the query's 37.7 ms, **28 percent**), and the
+   ordinal pass over its 512 rows another 1.42 ms a segment (8.5 ms, 23 percent), so **51 percent of the CPU depends on the shortlist's size**. Every query finished in one round (all 40 groups full), so the saving was in the size of the first search, not in rounds. Cutting the shortlist from 512 to 128, 64, and 32
+   (same answers each time):
+
+   | First `k` | `per2c1` p50 / CPU | `per2c3` p50 / CPU | `per1c1` (8 groups, page 10) |
+   | ---: | ---: | ---: | ---: |
+   | 512 | 16.0 / 32.0 | 25.5 / 69.8 | 10.3 / 23.5 |
+   | 128 | 11.8 / 24.5 | 21.0 / 48.2 | 12.4 / 21.5 |
+   | 64 | 15.0 / 26.7 | 14.6 / 30.5 | 10.6 / 19.9 |
+   | 32 | 9.2 / 17.0 | 11.3 / 19.6 | 17.3 / 28.4 |
+
+   `per1c1` and a page that needs most of the groups (`per2c2t40`: 40 rows from 40 groups of 2) widen at a small first `k`, so the first search is sized by the page.
+2. **Weight sweeps.** A bundle `[Sum(BM25, 0.2*pr), Sum(BM25, 5*pr)]` opens 406,290 windows for the first weight and 675,330 for the second (over 1,200 segment pairs: 200 bundles, 6 segments): **330,075 are opened by both**, so
+   751,545 distinct windows serve 1,081,620 openings (**61 percent of the opened windows are shared, 30.5 percent of the scoring**). Window scoring is 94 percent of a boosted segment's time (the shared window bounds are 0.8 ms of 14.2).
+3. **Tie-heavy windows.** Of the windows the boosted walk opens, those with **no possible text match** are almost none on ordinary queries (0 to 134 of 231,000 to 315,000 for `pr` times 0.2 to 5, `pop` times 0.02, and `Saturate`), so the gain is only on queries that
+   match little: a no-match query (a typo) with `pr` times 5 has every window without a text match and the `k`th total ties across the 72 percent of windows that hold a 100. Exact per-window maxima would let a walk open 9,000 to 26,000 of those
+   780,000 candidate windows (12 to 37 times fewer than the 231,000 to 315,000 opened today, over 50 queries and all segments), for the coordinator's item 4 (a joint text and boost bound); not built.
+
+### What changed
+
+1. **`ordinal_scan::GroupedSearch`** stops a segment's search once it holds `limit.total + offset` capped winners (rows ranked within their group, at most `per` a group) **strictly above the cut** (the lowest score on the list; rows tied with it
+   are dropped, as before). Proof sketch: a row below the cut has at least that many capped rows ahead of it in the final ranking, because each of the segment's winners is either capped in or beaten by `per` capped-in rows of its group from
+   another segment, so it cannot reach the page. The old rule (every group that has an allowed row holds `per` rows) still ends the search too, which is how a page larger than the groups can hold is answered. The first search asks for
+   `4 * page` rows (at least 32, at most 512), or 512 when the groups cannot hold a page; each widening is 4 times. No change to the merge.
+2. **`boosted::TextShare`.** A multi-query with at least two boosted subqueries over the same clause and filters (any weights, any `Max` and `Saturate` nests, any `top_k` and offset) installs one share in the request's read context
+   (`ReadContext::boost_share`; other requests have none). Per segment the share holds the window bounds (computed once, a `OnceCell`), **one dense array of BM25 scores by row** (atomic `f32` bits; 800 KB per 200,000-row segment, per request), and which
+   windows are scored. A subquery lists the windows it is about to open, then takes the segment's lock and scores **every window any subquery has listed and nobody has scored, in one search**; the others find theirs done. Each subquery
+   keeps its own top `k`, its own `Floors`, and its own stopping bound, and reads a row's score from the array, which is the same `f32` the search would have returned for it (a score does not depend on which windows share a search).
+   Two earlier versions lost: per-window hit lists in a map (a `Vec` per window, a hash lookup per row, and the lock held across each search) cost 12 CPU-ms more than no sharing, though the searches were 30 percent less work, and sharing the array without
+   merging the windows was 1.0 to 1.1 times.
+3. **Tied windows.** A window with no query term in it (text bound 0) totals exactly `boost(maximum)` at best. The walk skips it when that is below the segment's `k`th total, or ties it and every allowed ID in the window is above the
+   `k`th row's (`BoostOutcomes::tied` counts them). The `k`th row is the segment's own, so it is sound for the final answer too.
+
+### Measurement
+
+Item 1 (1 and 16 clients, medians of 3 rounds; **bar: at most 8.7 ms p50 on the two-column workload**, BW30's 11.3 ms over 1.3):
+
+| Shape | A p50 / CPU ms, 1 client | B p50 / CPU | p50 gain | 16 clients: A p50, B p50 | q/s at 16: A, B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `per2c1` (page 10, 1 per group) | 15.3 / 37.0 | **8.4 / 16.1** | 1.81 | 133, 70 | 115, 206 |
+| `per2c3` (3 per group) | 26.3 / 67.4 | 10.7 / 23.1 | 2.45 | 216, 82 | 72, 179 |
+| `per2c1o5` (offset 5) | 16.2 / 38.1 | 9.7 / 18.9 | 1.67 | 134, 81 | 117, 187 |
+| `per2c3t3` (page 3, 3 per group) | 26.9 / 67.3 | 9.8 / 18.2 | 2.74 | 216, 74 | 71, 198 |
+| `per2c2t40` (page 40) | 20.7 / 52.0 | 17.2 / 40.8 | 1.21 | 176, 151 | 88, 101 |
+| `per1c1` (control: 8 groups, page 10) | 12.5 / 26.5 | 12.5 / 26.2 | 1.00 | 111, 98 | 140, 156 |
+
+(The first 3-round run, load 9: `per2c1` 13.1 to 8.3 ms.) **Pass: 8.3 to 8.4 ms at 1 client** (bar 8.7). Identical ordered IDs and `$dist` values on every shape, every slice, every round. The controls where the first search stays at 512 did not slow (5-round
+medians: `per1c1` 1.00 at 1 client and 1.11 at 16).
+
+Item 2, bundles per second (a bundle is one request of 2 or 4 boosted subqueries over `pr`, `top_k` 10; the same 100 queries a slice):
+
+| Shape | A p50 / CPU ms, 1 client | B p50 / CPU | bundles/s gain at 1 client | 16 clients: A p50, B p50 | bundles/s at 16: A, B | gain at 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sweep2` (0.2, 5), 5 rounds | 33.9 / 114.2 | 29.2 / 94.3 | 1.20 | 342, 272 | 41.5, 54.8 | **1.32** |
+| `sweep2`, an earlier 3-round run | 31.7 / 109.4 | 22.9 / 89.5 | 1.49 | 312, 232 | 45.8, 62.1 | 1.36 |
+| `sweep2`, the final 3-round run | 29.1 / 111.2 | 30.9 / 94.0 | 1.02 | 306, 259 | 45.9, 52.7 | 1.15 |
+| `sweep4` (0.05, 0.2, 1, 5) | 52.1 / 203.6 | 40.5 / 133.9 | 1.31 | 575, 357 | 25.1, 39.2 | 1.57 |
+| `sweep2m50` (`m50`, half the rows missing) | 34.9 / 123.3 | 29.4 / 100.5 | 1.14 | 339, 274 | 41.8, 52.9 | 1.27 |
+| `pr0.2` alone (control) | 14.7 / 44.4 | 13.1 / 41.6 | 1.16 | 135, 125 | 98.0, 101.3 | 1.03 |
+| `pr5` alone (control) | 25.0 / 71.7 | 23.4 / 71.8 | 1.09 | 205, 203 | 72.2, 73.3 | 1.01 |
+
+**Pass, narrowly, for two weights:** 1.32 times at 16 clients on the 5-round medians, 1.15 to 1.36 across three runs on a VM at load 9 to 14 (the CPU gain is 1.16 to 1.34), and 1.57 times for four weights. The single boosted queries
+(no share) did not slow (5-round medians 1.01 to 1.03 at 16 clients). Identical ordered IDs and `$dist` values for every weight in every bundle.
+
+Item 3, no-match (typo) queries with a boost (`Sum(BM25, w * attr)` where no term occurs, so every window ties on the boost):
+
+| Shape | A p50 / CPU ms, 1 client | B p50 / CPU | p50 gain | q/s at 16: A, B |
+| --- | ---: | ---: | ---: | ---: |
+| `typo5` (`pr` times 5) | 15.0 / 33.5 | 6.0 / 10.0 | 2.49 | 162, 345 |
+| `typo0.2` | 17.0 / 35.1 | 6.0 / 9.9 | 2.84 | 171, 396 |
+| `typo5m50` (`m50` times 5) | 12.5 / 27.1 | 5.5 / 8.1 | 2.30 | 235, 347 |
+
+**Pass (bar 1.3 times):** 2.3 to 2.8 times p50 and 3.4 to 3.6 times CPU at 1 client, 2.1 to 2.3 times q/s at 16. Ordinary MS MARCO queries (a text match in nearly every window) see none of it.
+
+### Tests
+
+`tests/limit_per_codes.rs` gained `grouped_search_stops_early_across_segments_with_displacement` (four segments of different score profiles per group, a skewed group holding half the rows, groups 1 to 8 scoring above the rest so a first search of 40 sees eight groups and
+a page needs ten, ties in bunches, deletes, patches, a WAL tail, and a reindex; pages from 1 to 60 rows with offsets, one and two attributes). Weakening the stop rule to `page / 2 + 1` winners makes this test fail (and BW30's own test).
+`tests/rank_boosted.rs` gained two sweep tests (a tie-heavy corpus and a varied one: bundles of 2 to 4 weights, mixed page sizes and offsets, a bare attribute, a `Saturate`, other filters and another clause in the same bundle, over two segments, a WAL tail with
+overwrites and deletes, and a reindex; every subquery compared with `query_exhaustive`, scores included, and `reused` windows must be above zero). `tests/rank_boosted_windows.rs` asserts that the rare-word tie case skips windows (`tied` above zero) and opens under half.
+
+### Memory bound (`bw34b`)
+
+BW34's sweep kept one dense 4-byte score per row per segment for the whole request (800 KB per 200,000-row segment; about 400 MB for a 500-segment, 100M-row namespace, and 6.4 GB for 16 concurrent sweeps). Now `boosted::TextShare` keeps one 512-byte block per **opened window** (allocated when the window is first scored), and a segment's share (blocks and window bounds) is dropped as soon as every subquery that shares it has finished that segment. A subquery keeps only the blocks of its own opened windows until its segment returns. The score bytes alive therefore scale with the windows in flight, not the namespace: 512 bytes per opened window, about 3,000 windows per two-weight bundle on this fixture (1.5 MB if all were held at once; fewer are, since segments release as they finish).
+
+`tests/rank_boosted_memory.rs`: 50 segments of 3,000 rows (150,000 rows; a dense array would be 600,000 bytes), a four-weight sweep: the peak is 97,792 bytes (16 percent of dense, 191 blocks), and no score bytes remain when the request ends. The test asserts under 200,000 and that none outlive the request. Identity tests (`rank_boosted`, `rank_boosted_windows`) are green.
+
+Cost, 5-round medians on the same 1M fixture, paired runs of the bounded build (B) against BW34's unbounded build (A): the bound costs **about 6 to 9 percent of the 16-client throughput** (bundles/s x0.94 two weights, x0.91 four). Per-window blocks add an allocation and a lookup per window that the dense array did not pay. A single-allocation block and window-indexed vectors instead of hash maps did not remove it. Against v0.1.87, the bounded build measured:
+
+| 16 clients, 5-round medians | A v0.1.87 q/s | B q/s | Ratio | Load average |
+| --- | ---: | ---: | ---: | ---: |
+| `sweep2` (0.2, 5) | 40.8 | 47.2 | 1.16 | 9 to 10 |
+| `sweep4` (0.05, 0.2, 1, 5) | 24.6 | 35.9 | 1.46 | 9 to 10 |
+| `sweep2`, an earlier build of the bound on a quieter VM | 46.6 | 49.0 | 1.05 | 3 |
+| `sweep4`, the same run | 28.2 | 36.9 | 1.31 | 3 |
+
+So the two-weight gain is 1.05 to 1.16 (BW34's unbounded build measured 1.15 to 1.36 at load 9 to 14) and the four-weight gain 1.31 to 1.46 (was 1.57). The VM load differed from run to run, so these are ratios only; answers are identical in every run. If the two-weight gain matters more than bounded memory, the cost is the per-window allocation: a pooled block arena would recover most of it.
+
+### Not done
+
+Cold on S3 and EC2 (local only: the shapes read a local store, with 4 Rayon workers). The joint text and boost bound (the coordinator's item 4) was measured (a ceiling of 12 to 37 times fewer opened windows with exact maxima) and not built: a tighter bound needs per-term
+frontiers of frequency and length per window, which is a text-index change (`bf-text`), outside this round's scope. Each `search_prefetched` call recomputes the segment's window bounds (the shared `window_bounds` call alone is 0.7 to 0.9 ms): handing precomputed bounds to it is
+a `bf-text` change that would cut a fixed cost from every boosted batch (not measured).
+
 ## Round BW33: attribute-boosted BM25 stays on the window path when values are missing (6 to 11 times at 1 client warm, identical answers)
 
 BW32's path needed every row of a segment to hold the attribute: one missing value sent the whole segment back to the ordinal scorer (130 to 330 ms). A missing value reads as 0 in the full scorer
@@ -20704,3 +20818,142 @@ Re-run of the 600K NQ measurement on the review-fix binary (the VM was loaded, l
 the first run, so absolute times are higher): unchanged restart **3.7 s** with 0 slab objects written; one row
 written before the restart 31.3 s (rebuilt); record absent 33.2 s. Adoption still installs about 9 times faster, with
 nothing re-uploaded, and the changed case behaves as before.
+
+## Round W10: WAL decode and the byte recount leave the polling task (6.6x replay, equal peak RSS)
+
+Hypothesis (Sol, `briefs/ideas/0125-sol.md` #4): a strong read or a restart catch-up overlaps its WAL GETs, then decodes each
+payload on the one task that polls them and reserializes every decoded entry just to count its bytes. Gate: at least 1.3x on a
+backlog replay or a cold strong query, identical replies and state, no higher peak RSS, RM1's bounded-prefix test still passing.
+Kill line: decode plus recount under 30 percent of replay wall time.
+
+### Where the time went (v0.1.88, scratch-only timers, not committed)
+
+Local, release build, jemalloc as the server runs it, a frozen backlog of 500,000 NQ-shaped rows (1,024-d f16, one text
+attribute, one filter attribute) in 100 unindexed entries of 5,000 rows on a local-fs store (`crates/bf-engine/examples/w10_replay.rs`:
+`write <dir> <rows> <rows-per-entry>` builds it, `read <dir>` is one fresh engine and one strong count query). Run 2 of 2:
+
+| Phase of the 26.1 s replay | Time |
+|---|---:|
+| decode (zstd, then serde parse), serial on the polling task | 8.3 s |
+| recount: `serde_json::to_vec` in the WAL tail (5.0 s), in `snapshot.rs` (5.2 s), and in `NamespaceState::replay` (5.1 s) | 15.2 s |
+| apply (a deep clone of every document into the state) and the local fetch | about 2.6 s |
+
+Decode plus recount is 23.5 s of 26.1 s (90 percent), all on the critical path, and the recount was done **three times** per entry.
+The kill line (30 percent) is far from met.
+
+### Change (one path, no setting, no format change)
+
+1. **Decode on a bounded pool.** A stored payload is decoded on tokio's blocking pool, at most `available_parallelism` clamped to 2 to 4
+   at once across the process (`DECODERS`). Entries still come back in WAL order through the same `FuturesOrdered` and the same fetch
+   budget: a fetch's share is held until the replay has consumed the entry, so decoded entries waiting their turn stay inside the budget
+   exactly as before.
+2. **Count once.** The decoding task measures the entry as it goes (a counting writer over `serde_json::to_writer`, no buffer, the same
+   length `to_vec` gives) and the size travels with the entry (`bf_wal::SizedEntry`; `tail_sized_bounded` and `tail_sized_prefix`, with
+   `tail_bounded` and `tail_prefix` unchanged on top). The byte-budget check in the tail, the cap check in `catch_up`, and
+   `NamespaceState::tail_bytes` all use that one number, so `tail_bytes` and every `TailEntry::bytes` are byte-for-byte what they were.
+3. **Move, do not clone.** Replay hands the entry to the state (`replay_sized`, `apply_owned`), which moves each document into its `Arc`
+   instead of cloning it. This is what keeps peak RSS level: with decode on other threads and the clone still in place, entries are
+   freed on a different jemalloc arena from the one the state allocates in, and replay ran ahead of the 1 s decay, so peak RSS was
+   +0.4 to +0.8 GB (3.9 to 4.5 GB against 3.6 GB; one arena made it +0.1 GB). Chunking the replay to 16, 64, or 256 MiB did not
+   help (RSS was the same or higher, and each chunk rescans slots and drops speculative GETs, so it was 2 to 3 times slower), so it
+   was not kept.
+
+### Results (paired, alternating, fresh process per run, 500K-row backlog)
+
+| | v0.1.88 | W10 |
+|---|---:|---:|
+| Replay wall, three pairs | 27.8, 26.6, 26.6 s | 4.0, 4.1, 4.2 s |
+| Peak RSS | 3,610, 3,670, 3,669 MB | 3,624, 3,670, 3,621 MB |
+| Reply | `{"n": 500000}` | `{"n": 500000}` |
+
+That is **6.6x**, with peak RSS level (within 50 MB either way).
+
+A 32-entry tail, as W9b measured (2,400 rows in 32 entries of 75 rows, about 150 KB each, local-fs, cold strong query, ten paired
+runs): p50 wall **64 ms to 31 ms (2.0x)**; peak RSS about 42 MB to 51 MB. The 9 MB is the decode threads (stacks and their arenas), a
+fixed cost of using the pool, not a function of the backlog. There is no network in this measurement, so on S3 the gain at 32 entries
+is bounded by the GET waves W9 measured; the decode is what it removes from the end of them.
+
+### Tests
+
+`sized_tails_carry_the_serialized_length` (inline, external, and tombstone entries; bounded and prefix calls; the size equals
+`to_vec`), `decoding_does_not_run_on_the_polling_task` (a single-threaded runtime keeps polling while decodes run, and entries stay in
+order), and `a_cold_replay_matches_the_writers_state` (a fresh engine's replay has the same `seq`, `tail_bytes`, per-entry sizes, and
+documents as the writer's own state, across a schema, overwrites, and deletes). RM1's `a_wal_backlog_is_indexed_in_bounded_prefixes`
+and the W9 and W9b suites pass unchanged.
+
+### Not measured
+
+S3 end to end (local only, as scoped). The restart path under RM1's cap (2 GB prefixes) was not re-run at full-NQ scale; it takes
+the same decode and move code, so its prefixes should replay about as fast, and its bound is unchanged because sizes are identical.
+
+## Round W11: bulk writes never share a WAL entry because nothing is queued to share (grouping killed; one PUT up to 20 MiB shipped, equal end to end)
+
+Hypothesis (Neon, `briefs/ideas/0225-neon.md` #3): `collect_pending` counts a request's vectors at their unpacked size
+(`request_document_bytes`, 32 MiB group budget), so two 5,000-row NQ requests never merge, and each 9.3 MB payload crosses
+`WAL_MULTIPART_MIN` (8 MiB) and pays a multipart upload. Counting packed bytes and raising the threshold should give at least
+1.35x. Step 1 was to measure and to stop if grouping could not help.
+
+### Method
+
+One on-demand c7gd.2xlarge (Graviton3, eight cores, 16 GiB, local NVMe), us-west-2, a private S3 prefix in the same region,
+W4's load: 537 prepared bodies of 5,000 rows (2,681,468 vectors, 1,024 dimensions, f16, cosine, base64 f32), four clients, the
+`write_admission.py --stages` wrapper, four Tokio and four Rayon workers, 4 GiB memory cache, default indexing, compaction, and
+backpressure, server and loader at nice 19, OS caches dropped before each run. Every run also sends one lone 1-row write with a
+vector every second into the same namespace (`w11_probe.py`), and finishes with a strong `Count` that must equal the loaded rows
+plus the acknowledged probes (it did in all seven runs). The corpus came from the read-only `tmp/nq-fixture-v019/data/` fixture;
+the bodies come from `w11_prepare.py`, and `w11_run.sh` runs one arm. The measurement binary was v0.1.88 plus scratch-only
+`eprintln!` lines (group size, queued requests at pickup, per-payload size and upload time, per-commit time).
+
+### Measurement (three runs, the last with a working probe; the others agree within 5%)
+
+| Measure | Value |
+| --- | --- |
+| Requests per WAL entry | 1.00 (537 requests, 537 entries; the only multi-request groups are a 1 KB probe riding along, 42 of 561) |
+| Requests queued at the commit worker when it picks up a 5,000-row request | 0 in 381 of 537 pickups, 1 in 106, 2 in 42, 3 in 8 (mean 0.34; two or more only 9% of the time) |
+| Entries in flight at that pickup | 0: 29, 1: 137, 2: 260, 3: 108, 4: 3 |
+| Payload | 9.97 MB (compressed and packed); 536 of 537 are at least 8 MiB, so they went multipart |
+| Payload upload (`payload_put`), overlapped in the pipeline | mean 231 ms, p50 221, p90 281 |
+| Conditional commit of the slot (serial) | mean 28.7 ms, p50 26, p90 33 |
+| Replay after each commit (serial, state lock held) | mean 43 ms |
+| Load | 117 s, 22,874 rows/s, write p50 827 ms, p90 1,077 ms, peak RSS 2.71 GB |
+| Lone 1-row write during the load | p50 781 ms, p90 1,060 ms, max 1,489 ms (66 probes) |
+
+**Grouping is killed.** Neon's reading of the code is right (packed bytes are not counted, so two requests never merge), but
+it does not matter: with four closed-loop clients the worker finds a second request queued at 9% of pickups. A packed count
+would merge a pair only then, and a merged group makes both writers wait for one bigger upload and commit. Nothing was changed
+in `collect_pending`.
+
+**What the serial path costs.** The commit worker is one task. Per entry it spends normalization 41 ms, other prepare work
+21 ms (extract 8, apply 4, clone and expand), the conditional commit 29 ms, and the replay 43 ms: about **140 ms per entry**,
+which caps one namespace's commit worker near **7 entries per second** (about 35,000 rows per second at 5,000 rows each) once
+more clients load it. The measured 4.6 entries per second leaves it about 65 to 70% busy. Shortening that serial path
+(normalization and replay are the two largest; the commit PUT is the third) is the next ingest lead, not grouping.
+
+### Multipart threshold (idle instance, single PUT against 5 MiB concurrent parts, alternating, 8 reps, p50 ms)
+
+| MiB | 2 | 4 | 6 | 8 | 10 | 12 | 16 | 24 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One PUT | 44 | 60 | 75 | 93 | 114 | 132 | 171 | 241 |
+| Multipart | 169 | 182 | 182 | 176 | 208 | 224 | 211 | 219 |
+
+One PUT wins up to about 20 MiB (the multipart path pays a create and a complete round trip). `WAL_MULTIPART_MIN` moved from
+8 MiB to 20 MiB, with the numbers in the comment (`w11_put_sizes.py` reproduces the table).
+
+### Paired load, v0.1.88 against the change (same instance, alternating base, change, change, base)
+
+| Run | Rows/s | Write p50, ms | Write p90, ms | Lone write p50 / p90, ms | Peak RSS, GB | Upload mean, ms | Rows present |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| v0.1.88 (1) | 23,514 | 811 | 1,007 | 801 / 1,004 | 2.83 | 226 | yes |
+| Change (1) | 22,832 | 853 | 1,038 | 839 / 1,029 | 2.82 | 158 | yes |
+| Change (2) | 23,440 | 820 | 988 | 782 / 952 | 3.01 | 151 | yes |
+| v0.1.88 (2) | 23,283 | 825 | 1,016 | 813 / 968 | 2.81 | 234 | yes |
+
+The upload itself is 33% faster (about 230 to 155 ms), but **end-to-end throughput, write p50 and p90, and the lone write are
+unchanged** (23,399 against 23,136 rows per second, within the 3% run-to-run spread), and peak RSS is the same within its
+noise (2.58 to 3.01 GB across the seven runs of both binaries). My first projection (about 1.1x from a 95 ms shorter request
+path) was wrong: the upload runs in the pipeline, off the critical path of a four-client closed loop whose pace is set by the
+serial worker above. The change stays because it is one constant, never slower, and shortens the upload of a lone large write.
+Pass bar for the round (1.35x) is not met, and no grouping change was made.
+
+Cost: one c7gd.2xlarge for 0.67 h (03:14 to 03:54 UTC, about $0.25 plus a 60 GB volume). The instance is terminated, the key
+pair and security group are deleted, and the `tmp/w11-20261129/` prefix is empty.

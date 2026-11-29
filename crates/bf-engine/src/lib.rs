@@ -28,7 +28,10 @@ mod statistics;
 mod stop;
 mod streaming;
 mod sum_text;
-pub use boosted::{BoostOutcomes, boost_outcomes};
+pub use boosted::{
+    BoostOutcomes, boost_outcomes, reset_shared_score_peak, shared_score_bytes,
+    shared_score_peak_bytes,
+};
 pub use sum_text::{SumOutcomes, sum_outcomes};
 mod tail;
 #[cfg(test)]
@@ -230,30 +233,34 @@ impl NamespaceState {
         }
     }
     fn apply(&mut self, b: &WriteBatch, seq: u64) {
+        self.apply_owned(b.clone(), seq);
+    }
+    /// Apply a batch, moving its documents into the state instead of copying them.
+    fn apply_owned(&mut self, b: WriteBatch, seq: u64) {
         self.exists = true;
         if self.schema.keys().any(|name| !b.schema.contains_key(name)) {
             for doc in self.docs.values_mut() {
                 Arc::make_mut(doc).retain(|name, _| b.schema.contains_key(name));
             }
         }
-        self.schema = b.schema.clone();
+        self.schema = b.schema;
         self.metric = b.distance_metric;
         self.created_at = b.created_at;
         self.updated_at = b.updated_at;
-        for id in &b.deletes {
-            self.docs.remove(id);
-            self.shadowed.insert(id.clone());
+        for id in b.deletes {
+            self.docs.remove(&id);
             if seq > 0 {
                 self.marks.insert(id.clone(), seq);
             }
+            self.shadowed.insert(id);
         }
-        for doc in &b.upserts {
+        for doc in b.upserts {
             let id: Id = serde_json::from_value(doc["id"].clone()).expect("validated ID");
             self.shadowed.insert(id.clone());
             if seq > 0 {
                 self.marks.insert(id.clone(), seq);
             }
-            self.docs.insert(id, Arc::new(doc.clone()));
+            self.docs.insert(id, Arc::new(doc));
         }
     }
     /// Apply a not-yet-committed batch for write evaluation: its schema and metric, and only the
@@ -285,22 +292,28 @@ impl NamespaceState {
         }
     }
     fn replay(&mut self, seq: u64, entry: &WalEntry) {
-        if entry.tombstone {
+        let bytes = serde_json::to_vec(entry).expect("WAL serializes").len() as u64;
+        self.replay_sized(seq, entry.clone(), bytes);
+    }
+    /// `replay` for an entry whose serialized size is already known; its documents move into
+    /// the state, so nothing is copied and the entry's own memory is not freed afterward.
+    pub(crate) fn replay_sized(&mut self, seq: u64, entry: WalEntry, bytes: u64) {
+        let (tombstone, at) = (entry.tombstone, entry.committed_at);
+        if tombstone {
             let manifest_seq = self.manifest_seq;
             *self = Self::default();
             self.manifest_seq = manifest_seq;
         }
-        for batch in &entry.batches {
-            self.apply(batch, seq);
+        for batch in entry.batches {
+            self.apply_owned(batch, seq);
         }
-        self.tail_since.get_or_insert(entry.committed_at);
+        self.tail_since.get_or_insert(at);
         self.seq = seq;
-        let bytes = serde_json::to_vec(entry).expect("WAL serializes").len() as u64;
         self.tail_bytes += bytes;
         self.entries.push(TailEntry {
             seq,
             bytes,
-            at: entry.committed_at,
+            at,
             copy: false,
         });
     }
