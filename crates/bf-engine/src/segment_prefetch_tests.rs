@@ -733,6 +733,104 @@ async fn stalled_nonwinning_projection_is_canceled_after_winner_hydration() {
     assert!(engine.shutdown(Duration::from_secs(5)).await);
 }
 
+/// FL2: the speculation slot is released only when the speculative run's advisory tasks have
+/// finished. Aborting a spawned task cannot stop a poll it is already in, so such a task outlives
+/// the run: with the slot released at once, it could insert decoded blocks after the next
+/// `drop_caches` (the cause of the old `stalled_nonwinning_projection` hang: the winners' blocks
+/// were cached again, so speculation never issued its read), and a second speculation could start
+/// while it still worked. The hook stops one advisory task mid-poll for as long as the test wants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_speculation_slot_waits_for_its_advisory_tasks() {
+    let backend = Arc::new(Delayed::default());
+    let store = Storage::from_backend_with_cache(
+        backend.clone(),
+        Path::default(),
+        false,
+        false,
+        bf_storage::CacheConfig {
+            memory_bytes: 16 << 20,
+            block_size: 512,
+            max_coalesce_blocks: 8,
+            hedge_budget: 0.0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let engine = crate::Engine::with_config(
+        store.clone(),
+        crate::EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        },
+    );
+    let rows: Vec<_> = (0..4096u32)
+        .map(|id| serde_json::json!({"id":id,"vector":vector(id),"title":title(id)}))
+        .collect();
+    engine
+        .write(
+            "straggler",
+            serde_json::from_value(serde_json::json!({
+                "distance_metric":"euclidean_squared", "upsert_rows":rows
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    engine.index_namespace("straggler", true).await.unwrap();
+    let (_, manifest) = bf_wal::Wal::new(store.clone(), "straggler")
+        .unwrap()
+        .latest_manifest()
+        .await
+        .unwrap()
+        .unwrap();
+    let path = Path::from(manifest.segments[0].files["docs"].key.as_str());
+    let request: bf_types::QueryRequest = serde_json::from_value(serde_json::json!({
+        "rank_by":["vector","ANN",vector(7)],"top_k":10,"include_attributes":["title"]
+    }))
+    .unwrap();
+    speculation_slot_free(&engine).await;
+    engine.drop_caches().await;
+    // The query's own document reads wait at the gate until the straggler exists, so the query
+    // cannot end (and abort speculation) before speculation has spawned its advisory task.
+    backend.close_gate(path, vec![0..u64::MAX]);
+    let straggler = crate::ann_dir::straggler::Gate::arm("straggler/");
+    // A failed assertion must not leave the stopped task holding a runtime worker.
+    struct Unstick(Arc<crate::ann_dir::straggler::Gate>);
+    impl Drop for Unstick {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _unstick = Unstick(straggler.clone());
+    let reader = engine.clone();
+    let query = tokio::spawn(async move { reader.query("straggler", request).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !straggler.reached() {
+        assert!(
+            tokio::time::Instant::now() < deadline && !query.is_finished(),
+            "speculation must spawn an advisory document task"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    backend.open_gate();
+    query.await.unwrap().unwrap();
+    // The request ended, so its speculative run is aborted and dropped; the advisory task is
+    // still inside its poll. The slot must stay held for as long as it is.
+    for _ in 0..40 {
+        assert_eq!(
+            engine.0.speculation.available_permits(),
+            0,
+            "the slot was released while an advisory task still ran"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    straggler.release();
+    speculation_slot_free(&engine).await;
+    assert!(engine.shutdown(Duration::from_secs(5)).await);
+}
+
 /// Waits until the engine's one speculation slot is free. A query that ends aborts its
 /// speculation, but the aborted run releases the slot only at its next poll, which a loaded
 /// machine can delay; a query that opens while the slot is held goes without speculation, by

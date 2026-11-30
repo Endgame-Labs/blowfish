@@ -514,6 +514,8 @@ pub(crate) struct ReadContext {
     /// Holds a speculative run that outlives the snapshot wave: dropped (and so aborted) when the
     /// request's last context clone goes.
     pub(crate) spec_guard: Arc<Mutex<Option<AbortOnDrop>>>,
+    /// Released when the last clone of this context drops (see [`ReadContext::holding`]).
+    pub(crate) hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Snapshot-local BM25 shadow masks, shared with segment search workers.
     /// Never retained in the decoded cache or reused by a later query.
     pub text_shadowed: Option<Arc<std::collections::BTreeMap<String, roaring::RoaringBitmap>>>,
@@ -557,8 +559,19 @@ impl ReadContext {
             cold: true,
             speculative: true,
             spec_guard: Arc::default(),
+            hold: None,
             ..self.clone()
         }
+    }
+    /// Keep `guard` alive until the last clone of this context is dropped, which is when every
+    /// task that carries it has finished. A speculative run holds its query permit and its engine
+    /// slot this way. Its advisory tasks are spawned, and aborting a spawned task cannot stop a
+    /// poll that is already running, so a task can outlive the run that spawned it: if the slot
+    /// were released with the run, such a task could insert decoded blocks after the next
+    /// `drop_caches`, and a second speculation could start while it still worked.
+    pub(crate) fn holding(mut self, guard: impl std::any::Any + Send + Sync) -> Self {
+        self.hold = Some(Arc::new(guard));
+        self
     }
     /// A context with fresh statistics that admits its reads.
     pub fn new(cache: Arc<DecodedCache>) -> Self {
@@ -576,6 +589,7 @@ impl ReadContext {
             cold: false,
             speculative: false,
             spec_guard: Arc::default(),
+            hold: None,
             text_shadowed: None,
             text_tail: None,
             ann_memberships: Arc::default(),

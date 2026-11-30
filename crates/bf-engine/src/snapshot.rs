@@ -1106,10 +1106,11 @@ async fn catch_up_hinted_inner(
                 };
                 let (store, config, request) =
                     (store.clone(), hint.config.clone(), plan.request.clone());
-                let context = hint.context.speculative();
+                // The permit and the slot travel with the context, not with this run: they are
+                // released when the last advisory task that carries the context has finished.
+                let context = hint.context.speculative().holding((permit, slot));
                 let run =
                     crate::query_worker::run_io(tokio::runtime::Handle::current(), async move {
-                        let _held = (permit, slot);
                         crate::read_cache::scope(
                             context,
                             crate::indexed::execute(&store, &copy, &request, &config, false),
