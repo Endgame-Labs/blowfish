@@ -5,6 +5,7 @@ use crate::tokenize;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Instant;
 
 fn root() -> PathBuf {
@@ -418,6 +419,9 @@ fn bw40_ab() {
     );
     println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (name, phrase, queries) in &shapes.all {
+        if std::env::var("BW40_ONLY").is_ok_and(|only| !only.split(',').any(|o| name.contains(o))) {
+            continue;
+        }
         let run = |readers: &[SegmentReader], new: bool| -> (u64, Vec<RoaringBitmap>) {
             let mut masks = Vec::new();
             let t = cpu_ns();
@@ -500,38 +504,91 @@ fn bw40_dump_queries() {
     .unwrap();
 }
 
-/// A segment read with HTTP range requests (presigned S3 URL), one OS thread per request so reads overlap.
+/// A segment read with HTTP range requests (presigned S3 URL), one OS thread per request so reads overlap. Like the
+/// engine's range cache, it fetches 256 KiB aligned blocks and shares one in-flight fetch per block, so the GET count
+/// is the engine's, not one GET per posting block.
 struct HttpRange {
     agent: ureq::Agent,
     url: String,
     len: u64,
     gets: Arc<std::sync::atomic::AtomicU64>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
+    blocks: Mutex<
+        HashMap<
+            u64,
+            futures::future::Shared<futures::channel::oneshot::Receiver<Result<Bytes, String>>>,
+        >,
+    >,
+}
+const HTTP_BLOCK: u64 = 256 << 10;
+impl HttpRange {
+    fn block(
+        &self,
+        index: u64,
+    ) -> futures::future::Shared<futures::channel::oneshot::Receiver<Result<Bytes, String>>> {
+        use futures::FutureExt;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut blocks = self.blocks.lock().unwrap();
+        if let Some(f) = blocks.get(&index) {
+            return f.clone();
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let shared = rx.shared();
+        blocks.insert(index, shared.clone());
+        let range = index * HTTP_BLOCK..((index + 1) * HTTP_BLOCK).min(self.len);
+        self.gets.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(range.end - range.start, Relaxed);
+        let (agent, url) = (self.agent.clone(), self.url.clone());
+        std::thread::spawn(move || {
+            // At most 32 requests in flight, so connections are reused and the resolver is not flooded.
+            static IN_FLIGHT: (std::sync::Mutex<usize>, std::sync::Condvar) =
+                (std::sync::Mutex::new(0), std::sync::Condvar::new());
+            let mut n = IN_FLIGHT.0.lock().unwrap();
+            while *n >= 32 {
+                n = IN_FLIGHT.1.wait(n).unwrap();
+            }
+            *n += 1;
+            drop(n);
+            let mut attempt = 0;
+            let r = loop {
+                let r = (|| -> Result<Vec<u8>, ureq::Error> {
+                    agent
+                        .get(&url)
+                        .header("Range", format!("bytes={}-{}", range.start, range.end - 1))
+                        .call()?
+                        .into_body()
+                        .read_to_vec()
+                })();
+                attempt += 1;
+                if r.is_ok() || attempt == 4 {
+                    break r;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            *IN_FLIGHT.0.lock().unwrap() -= 1;
+            IN_FLIGHT.1.notify_one();
+            let _ = tx.send(r.map(Bytes::from).map_err(|e| e.to_string()));
+        });
+        shared
+    }
 }
 #[async_trait::async_trait]
 impl RangeRead for HttpRange {
     async fn read(&self, range: Range<u64>) -> io::Result<Bytes> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let (tx, rx) = futures::channel::oneshot::channel();
-        let (agent, url) = (self.agent.clone(), self.url.clone());
-        self.gets.fetch_add(1, Relaxed);
-        self.bytes.fetch_add(range.end - range.start, Relaxed);
-        std::thread::spawn(move || {
-            let r = (|| -> Result<Vec<u8>, ureq::Error> {
-                agent
-                    .get(&url)
-                    .header("Range", format!("bytes={}-{}", range.start, range.end - 1))
-                    .call()?
-                    .into_body()
-                    .read_to_vec()
-            })();
-            let _ = tx.send(r);
-        });
-        let v = rx
-            .await
-            .map_err(|_| io::Error::other("thread died"))?
-            .map_err(io::Error::other)?;
-        Ok(Bytes::from(v))
+        let first = range.start / HTTP_BLOCK;
+        let last = (range.end - 1) / HTTP_BLOCK;
+        let mut out = Vec::with_capacity((range.end - range.start) as usize);
+        for index in first..=last {
+            let block = self
+                .block(index)
+                .await
+                .map_err(|_| io::Error::other("fetch thread died"))?
+                .map_err(io::Error::other)?;
+            let start = range.start.max(index * HTTP_BLOCK) - index * HTTP_BLOCK;
+            let end = range.end.min((index + 1) * HTTP_BLOCK) - index * HTTP_BLOCK;
+            out.extend_from_slice(&block[start as usize..end as usize]);
+        }
+        Ok(Bytes::from(out))
     }
     fn len(&self) -> u64 {
         self.len
@@ -560,20 +617,24 @@ fn bw40_cold() {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_idle_connections_per_host(128)
         .max_idle_connections(512)
+        .max_idle_age(std::time::Duration::from_secs(3))
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
         .build()
         .into();
     let (gets, bytes) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let open = || -> Vec<SegmentReader> {
         urls.iter()
             .map(|u| {
-                let len: u64 = agent
-                    .head(u)
-                    .call()
-                    .unwrap()
+                // A presigned URL signs GET only, so the length comes from a one-byte range read's Content-Range.
+                let response = agent.get(u).header("Range", "bytes=0-0").call().unwrap();
+                let len: u64 = response
                     .headers()
-                    .get("content-length")
+                    .get("content-range")
                     .unwrap()
                     .to_str()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
                     .unwrap()
                     .parse()
                     .unwrap();
@@ -583,8 +644,10 @@ fn bw40_cold() {
                     len,
                     gets: gets.clone(),
                     bytes: bytes.clone(),
+                    blocks: Mutex::new(HashMap::new()),
                 };
-                futures::executor::block_on(SegmentReader::open(Arc::new(src))).unwrap()
+                futures::executor::block_on(SegmentReader::open(Arc::new(src)))
+                    .expect("open segment")
             })
             .collect()
     };
@@ -595,6 +658,9 @@ fn bw40_cold() {
     for shape in &shapes {
         let name = shape["name"].as_str().unwrap();
         let phrase = shape["phrase"].as_bool().unwrap();
+        if std::env::var("BW40_ONLY").is_ok_and(|only| !only.split(',').any(|o| name.contains(o))) {
+            continue;
+        }
         let queries: Vec<Query> = shape["queries"]
             .as_array()
             .unwrap()
@@ -623,7 +689,9 @@ fn bw40_cold() {
             let order = if qi % 2 == 0 { [0, 1] } else { [1, 0] };
             let mut masks = Vec::new();
             for arm in order {
+                let opened = Instant::now();
                 let readers = open();
+                let open_ms = opened.elapsed().as_secs_f64() * 1e3;
                 gets.store(0, Relaxed);
                 bytes.store(0, Relaxed);
                 let start = Instant::now();
@@ -638,6 +706,11 @@ fn bw40_cold() {
                     })))
                     .unwrap();
                 t[arm] = start.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "  {name} q{qi} arm{arm}: open {open_ms:.0} ms, query {:.1} ms, {} GETs",
+                    t[arm],
+                    gets.load(Relaxed)
+                );
                 g[arm] += gets.load(Relaxed);
                 b[arm] += bytes.load(Relaxed);
                 masks.push((arm, rows));

@@ -3528,6 +3528,8 @@ impl SegmentReader {
         metas: &BTreeMap<u64, Arc<TermMeta>>,
         within: Option<&RoaringBitmap>,
     ) -> io::Result<RoaringBitmap> {
+        // A running set over a sixteenth of the rows overlaps nearly every 128-row block: skip the per-block checks.
+        let within = within.filter(|w| w.len() * 16 < u64::from(self.num_docs()));
         let mut out = RoaringBitmap::new();
         for id in ids {
             let meta = &metas[id];
