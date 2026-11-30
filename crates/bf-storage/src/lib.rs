@@ -28,11 +28,28 @@ use uuid::Uuid;
 
 const MAGIC: &[u8; 8] = b"BFPUT001";
 const HEADER: usize = 24;
-/// How often the connection warmer re-touches its idle connections. S3 closes an idle connection
-/// somewhere between 20 and 40 seconds (and any connection after 100 requests), so the refresh has
-/// to come well inside 20 seconds; a longer interval finds closed connections and the next wave
-/// pays a TLS handshake per request.
-const WARM_REFRESH: Duration = Duration::from_secs(15);
+/// How often the connection warmer re-touches its idle connections, and how often it looks. S3
+/// closes a connection that has been idle for about five seconds (Round C52: a connection reused
+/// after 5 seconds, a new one after 6; tcpdump shows S3 sending a TLS close_notify and a FIN to
+/// most of an idle pool at once), and any connection after 100 requests. The refresh has to come
+/// inside that: at 15 seconds the pool held its connections for about five seconds of every
+/// fifteen, so a query after a quiet spell found a few dozen sockets and paid a TLS handshake per
+/// missing one.
+const WARM_REFRESH: Duration = Duration::from_secs(3);
+/// How often the warmer wakes: a refresh is at most this much late.
+const WARM_TICK: Duration = Duration::from_secs(1);
+
+/// Whether the warmer should touch its pool now: it is short of its target, or the last touch is
+/// a refresh interval old.
+fn refresh_due(
+    now: std::time::Instant,
+    last_refresh: Option<std::time::Instant>,
+    target: usize,
+    warmed: usize,
+) -> bool {
+    target > 0
+        && (target > warmed || last_refresh.is_none_or(|t| now.duration_since(t) >= WARM_REFRESH))
+}
 /// Safe storage errors. Backend messages are retained as sources, not displayed to HTTP clients.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -321,8 +338,9 @@ impl Storage {
     /// pays a TLS handshake per request (measured at about 65 ms each, and about half the wall
     /// time of a 250-request wave). The pool follows the largest recent wave (see `PoolSizer`),
     /// grows within seconds of a bigger wave, and decays to a small floor after an idle period, so
-    /// an idle server does not pay for hundreds of keepalive HEADs. Refreshes every
-    /// [`WARM_REFRESH`], before S3 closes an idle connection.
+    /// an idle server does not pay for hundreds of keepalive HEADs (about 0.8 US cents an hour at
+    /// the floor of 16, and 12 cents an hour at 256). Refreshes every [`WARM_REFRESH`], before S3
+    /// closes an idle connection.
     fn spawn_connection_warmer(&self, mut sizer: PoolSizer) {
         if sizer.fixed == Some(0) {
             return;
@@ -344,14 +362,13 @@ impl Storage {
                 let peak = activity.take_peak();
                 let now = std::time::Instant::now();
                 let target = sizer.observe(peak, now);
-                let due = last_refresh.is_none_or(|t| now.duration_since(t) >= WARM_REFRESH);
-                if target > 0 && (due || target > warmed) {
+                if refresh_due(now, last_refresh, target, warmed) {
                     // HEAD of a missing key answers 404 on a connection that then returns to the pool.
                     futures::future::join_all((0..target).map(|_| backend.head(&path))).await;
                     warmed = target;
                     last_refresh = Some(std::time::Instant::now());
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(WARM_TICK).await;
             }
         });
     }
@@ -1019,6 +1036,24 @@ impl PoolSizer {
 #[cfg(test)]
 mod pool_sizer_tests {
     use super::*;
+    #[test]
+    fn the_warm_pool_is_touched_inside_the_idle_limit_of_s3() {
+        // S3 closes a connection idle for about five seconds (Round C52).
+        assert!(WARM_REFRESH + WARM_TICK < Duration::from_secs(5));
+        let t0 = std::time::Instant::now();
+        assert!(refresh_due(t0, None, 16, 0), "the first touch is immediate");
+        let touched = Some(t0);
+        assert!(!refresh_due(t0 + Duration::from_secs(2), touched, 16, 16));
+        assert!(refresh_due(t0 + WARM_REFRESH, touched, 16, 16));
+        assert!(
+            refresh_due(t0 + Duration::from_secs(1), touched, 64, 16),
+            "a bigger pool grows at once"
+        );
+        assert!(
+            !refresh_due(t0 + WARM_REFRESH, touched, 0, 0),
+            "a zero target never touches"
+        );
+    }
     #[test]
     fn follows_the_largest_wave_and_decays_when_idle() {
         let t0 = std::time::Instant::now();
