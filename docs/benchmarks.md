@@ -20202,6 +20202,44 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW38: leader-first BM25 segment ordering and whole-segment pruning (stopped at the kill test: 0.97 to 1.07 times the CPU, and a perfect threshold could skip only 0.6 to 5.4 percent of segments)
+
+No engine code changed. Neon's idea (0325 #4): score the one or two segments with the highest `sum_t w_t * seg_max_t` first, then skip every segment whose bound cannot reach that floor, and pass the floor into the surviving segments before their small-term setup pass. **Result: identical ordered IDs and score bits on all 500 queries on both fixtures, but CPU per query is 0.97 to 1.07 times today's on 5 segments and 1.02 times on 32 (bar: at most 0.72), because the segment bounds almost never fall below a floor, and the leaders' floor reaches only 70 to 89 percent of the final k-th score.**
+
+### Setup (`bw38-measure`)
+
+The first 1M MS MARCO passages (the BW35 corpus, `tmp/msmarco-1m-v021/corpus.jsonl`) rebuilt locally as 5 segments of 200,000 rows (`prepare_msmarco`'s split, standing in for BW35's fixture) and 32 segments of 31,250 rows (standing in for 10M). The 500 odd-indexed queries of `bench/scale/data/bm25-msmarco.json`, top-10, global statistics, one thread, warm (a truth pass and a warm-up pass first), `search_internal` per segment with a shared threshold, as the engine does. Time is thread CPU (`/proc/thread-self/schedstat`); the VM ran at a load of 11 to 13, so each arm is the median of four interleaved passes. The test is `leader_msmarco` (ignored, in `experiments.rs`; `prepare_split_msmarco` builds the segments).
+
+No format change was needed to test it: the segment's per-term maximum is the exact maximum of `factor(tf, length)` over the term's postings, computed once in memory (the stored `BlockMeta` already has `max_tf` and `min_length`, which would give a looser bound than this one). Each segment's bound is the sum over query terms of `weight.score_saturation(max)` with the search's rounding margin, so the test gives the idea the tightest bound it could have. Arms: **Unshared** (every segment from threshold 0, the worst a racing fan-out can do), **Sequential** (segments in order with a shared floor, the best a racing fan-out can do and today's in-process model since BW33), **Leaders(1)** and **Leaders(2)** (segments in descending bound order, the first 1 or 2 always searched, the rest skipped once the floor is above their bound), and **Ideal** (the final k-th score as the floor from the start, a ceiling no ordering can beat).
+
+### Numbers
+
+| Arm | 5 segments: CPU per query | 32 segments: CPU per query |
+| --- | ---: | ---: |
+| Unshared | 2,634 µs | 3,494 µs |
+| **Sequential (today, best case)** | **2,009 µs** | **3,204 µs** |
+| Leaders(1) | 2,144 µs (1.07 times) | 3,276 µs (1.02 times) |
+| Leaders(2) | 1,943 µs (0.97 times) | 3,270 µs (1.02 times) |
+| Ideal floor (ceiling) | 1,639 µs (0.82 times) | 2,784 µs (0.87 times) |
+| Segments searched per query (Leaders) | 4.99 of 5 | 31.7 of 32 |
+| Rows scored per query: Sequential / Leaders(2) / Ideal | 5,260 / 5,200 / 3,302 | 15,926 / 15,805 / 15,484 |
+| 1-client p50 wall, serial arms: Sequential / Leaders(1) / Leaders(2) | 1,349 / 1,430 / 1,349 µs | 2,823 / 2,968 / 2,724 µs |
+| Floor after the leaders over the final k-th score (median, p10) | 1 leader 0.86 (0.74), 2 leaders 0.88 (0.79) | 1 leader 0.70 (0.56), 2 leaders 0.73 (0.59) |
+| Segments whose bound is below the final k-th score (what a perfect floor could skip) | **0.6 percent** | **5.4 percent** |
+
+Leaders(2) looks like 0.74 times against Unshared on 5 segments, but Unshared is not today: the fan-out already shares the k-th score, so that saving is BW33's, not this idea's.
+
+### Why it fails
+
+- **The bound is the sum of independent term maxima.** In MS MARCO's long queries each term's best posting sits in a different row, so the sum overshoots every real score. Even with the exact final k-th score as the floor, only 0.6 percent (5 segments) and 5.4 percent (32 segments) of segments have a bound below it. Whole-segment pruning has almost nothing to skip, and a tighter per-term maximum cannot fix a bound that adds unrelated maxima.
+- **The leaders do not seed a near-final floor.** The idea expected 92 to 98 percent of the final k-th score. One leader of 31,250 rows reaches a median 0.70 of it, and two reach 0.73; with 200,000 rows, 0.86 and 0.88. A segment holds only its own share of the top ten.
+- **Even a perfect floor is not enough.** The Ideal arm (the final k-th score as the floor from row 0 of every segment, which no leader order can reach) is 0.82 times on 5 segments and 0.87 times on 32, still above the 0.72 bar, and it does not remove the small-term setup pass (the part of the idea that would need a loosened bound, and so more opened windows). Setup is 18.6 percent of CPU (BW35), so removing all of it, for free, from the Ideal arm would still stop near 0.7 on 5 segments and well above it on 32.
+- **Serializing the leaders costs latency** where nothing is pruned: Leaders(1) is 6 and 5 percent slower at one client in this serial model (Leaders(2) was 0 and 4 percent faster, within noise). The brief's bound is 5 percent.
+
+### Verdict
+
+Fails the CPU bar on both fixtures (at most 0.72 times; measured 0.97 to 1.07 and 1.02), and Leaders(1) is at or past the 1-client limit. I did not implement it, add a format field, or run the HTTP A/B. Not tried: a tighter bound that keeps joint information across terms (a per-pair maximum is a quadratic number of entries), and a floor seeded from a sample of rows instead of whole segments; both are new ideas. Cases that might look different: far more segments than 32 with queries of one or two terms, where a single posting dominates the bound. Gates: see the done message.
+
 ## Round BW37: reuse exact BM25 term scores across queries (stopped at the kill test: 0.78 times the CPU only with every term already cached, and 0.95 to 1.0 times inside the 8 MiB budget)
 
 No setting and no engine change merged. Sol's idea (0125 #4): cache each hot small term's exact per-posting scores and window maxima, and reuse them in the setup pass of other queries that contain the term. **Result: identical ordered IDs and score bits on all 500 queries, but the in-process CPU bar (at most 0.8 times, inside the existing cache budget) is missed: 0.78 times needs 112 MB of entries for the five segments (22 MB each, 2.7 times the 8 MiB-per-pool budget), and with that cache sized to 8 MiB per segment the hit rate is 22.6 percent and the CPU is 0.95 to 1.0 times today's.**
