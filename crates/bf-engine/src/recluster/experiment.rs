@@ -128,6 +128,7 @@ fn replay_leaf_assignment() {
 /// Round AS1 kill test: how many rows would a batch (center, radius) certificate settle?
 /// Measured on the real first-pass output, with an optimistic oracle batching and a plain
 /// consecutive one. Squared-distance slack for float error is ignored (it only helps the bound).
+#[allow(clippy::needless_range_loop)] // strategy and size index the accumulator and pick the batching.
 pub(super) fn as1_measure(
     present: &[u32],
     read_row: &(dyn Fn(u32, &mut Vec<u8>) -> Vec<f32> + Sync),
