@@ -1378,8 +1378,10 @@ fn mask_eligible_in(
     let key = KeyRef::new(namespace, state, attribute, set);
     let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(h) = entries.get_mut(&key as &dyn KeyView) {
+        // The demand is unchanged by the deletes, so `first` stays: the tier that replaces this one
+        // (a repack) inherits it and does not earn the dwell gate again (Round G38). The retry
+        // window alone holds this tier back, as the reset of `first` did.
         h.ready = None;
-        h.first = Instant::now();
         h.retry = Instant::now() + RETRY;
     }
     false

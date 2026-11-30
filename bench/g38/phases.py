@@ -4,7 +4,7 @@ import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1])]
 polls = [r for r in rows if r["kind"] == "poll" and "graphs" in r]
 drives = [r for r in rows if r["kind"] == "drive" and "p50" in r]
-inst = [r["t"] for r in rows if r["kind"] == "installed"][::2]  # each event is printed once per file line
+inst = [r["t"] for r in rows if r["kind"] == "installed"]
 inst = sorted(set(inst))
 serv = sorted(set(r["t"] for r in rows if r["kind"] == "serving"))
 print("events:", [(r["kind"], r["t"]) for r in rows if r["kind"] not in ("poll", "drive")][:40])
