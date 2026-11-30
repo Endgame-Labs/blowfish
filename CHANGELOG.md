@@ -4,6 +4,16 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.99] - 2026-11-29
+
+### Changed
+
+- **Cold strong ANN queries with an unindexed WAL tail are about 1.3 times faster.** A cold vector or BM25 query with `consistency: strong` waited for the tail to be confirmed before it began searching the checkpoint. It now searches the checkpoint while the tail is read and merges the tail's rows when they arrive, with identical answers: cold ANN 1.28 times, filtered ANN 1.31 times, and BM25 1.08 to 1.11 times faster with a 32-entry tail on S3 (one such early search runs at a time per process, because uncapped they competed for bandwidth and raised filtered p90). Warm queries and queries without a tail are unchanged.
+
+### Fixed
+
+- Cold queries could hang forever with 0 percent CPU when a request sharing a coalesced object-store read was cancelled (client disconnect, timeout, or an aborted early search) while another request waited on the same read, or while a read held a fetch permit nobody was polling; under concurrent cold ANN and filtered ANN load this stalled whole requests. One cause was a lost wakeup in `futures` `Shared` (0.3.34) when a clone is dropped right after another task's wake. The range cache now uses its own shared-fetch primitive: no lost wakeup (a cancelled waiter hands off any pending wake), it never blocks a worker thread while a fetch is polled, and a panic inside a fetch fails its waiters instead of leaving them pending. A filtered ANN query on a namespace whose recluster tier covers only some segments could also stall warm-up on unpolled filter reads; warm-up now polls them.
+
 ## [0.1.98] - 2026-11-29
 
 ### Changed
@@ -721,7 +731,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.98...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.99...HEAD
+[0.1.99]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.99
 [0.1.98]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.98
 [0.1.97]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.97
 [0.1.96]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.96
