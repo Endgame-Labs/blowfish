@@ -20202,6 +20202,40 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW37: reuse exact BM25 term scores across queries (stopped at the kill test: 0.78 times the CPU only with every term already cached, and 0.95 to 1.0 times inside the 8 MiB budget)
+
+No setting and no engine change merged. Sol's idea (0125 #4): cache each hot small term's exact per-posting scores and window maxima, and reuse them in the setup pass of other queries that contain the term. **Result: identical ordered IDs and score bits on all 500 queries, but the in-process CPU bar (at most 0.8 times, inside the existing cache budget) is missed: 0.78 times needs 112 MB of entries for the five segments (22 MB each, 2.7 times the 8 MiB-per-pool budget), and with that cache sized to 8 MiB per segment the hit rate is 22.6 percent and the CPU is 0.95 to 1.0 times today's.**
+
+### Setup (`bw37-measure`)
+
+The BW35 corpus (the first 1M MS MARCO passages as five 200,000-row segments from `prepare_msmarco`), global statistics, top-10, one thread, warm, `search_internal` with a shared threshold across the five segments (as in BW36). The 500 odd-indexed queries of `bench/scale/data/bm25-msmarco.json` are the held-out stream, and the 500 even-indexed ones are the warm-up set. Time is thread CPU (`/proc/thread-self/schedstat`), because this VM ran at a load of 13 to 21 (single runs vary by 15 percent, so the A/B alternates the two arms four times and I quote the medians). The prototype (an ignored test, `bw37_measure.rs`, plus a test-only switch in the small-term setup pass of `search_internal`) caches per `(segment, term, idf bits, query-weight bits)`: one `f32` per posting in block order and the sparse window maxima. A hit adds the stored scores to `row_bounds` and copies the maxima, skipping `score_cached` and the maxima scan. The window loop, the fold, and the final scoring are untouched, so the score bits cannot change.
+
+### Numbers
+
+| Measure | Value |
+| --- | ---: |
+| Small-term uses in the 500 held-out queries (5 segments) | 6,768 |
+| Share already cached after the separate 500-query warm-up set, unbounded | **36.7 percent** (2,485) |
+| Same, entries capped at 8 MiB per segment (the existing pool size) | **22.6 percent** (1,532); 2 MiB: 8.6 percent |
+| Distinct cached entries: after the warm-up set / after warm-up plus held-out | 5,516 / 9,842 (about half the held-out uses are of terms never seen before) |
+| Memory per cached term (mean) | **11.4 KB** (12.7 KB after warm-up): 4 bytes a posting plus 16 bytes per touched window |
+| Total memory, unbounded | 70 MB after the warm-up set, **112 MB** after both |
+| Ordered IDs and score bits vs today | **identical, 500 of 500, every arm** |
+| CPU per query, today (interleaved medians) | about 2,070 µs |
+| Every held-out term already cached (ceiling) | about 1,610 µs = **0.78 times** (112 MB) |
+| Cache built from the warm-up set, held-out stream, unbounded | 2,170 to 2,320 µs including the misses that fill it, no gain |
+| Cap 8 MiB per segment, warm | 0.95 to 1.0 times (noise is larger than the difference) |
+
+The ceiling is only the setup's `score_cached` and window-maxima share. The scatter into `row_bounds` (its sums depend on the query's other terms, so they cannot be cached) and the fold stay, which is why a perfect cache gives 0.78 and not less. Dropping `row_bounds` for cached terms would loosen the bounds (the co-occurrence tightening goes away), and the extra windows it opens would eat the saving; I did not try it.
+
+### Invalidation (what would have shipped)
+
+The entry's key holds every input of a score: the term's block offset (so the segment and the term), the bits of its IDF (which carries the document count and this term's document frequency) and of its query weight (query frequency and `k3`), and the entry lives inside the segment's `Saturation` table, which is replaced when the average document length, `k1`, or `b` changes, so those three drop every entry with the table. A write that changes a term's document frequency or the corpus size changes the IDF bits, so the next query misses and rebuilds instead of reading the old entry. Nothing reads stale statistics, and old keys are only memory until eviction. Live or filtered rows do not enter the setup pass (it scores every posting), so they are not part of the key.
+
+### Verdict
+
+Fails the kill bar (CPU at most 0.8 times inside the existing cache budget): the ceiling is 0.78 with 2.7 times the budget, and the budgeted cache gives about 1.0. The reason is the workload: MS MARCO queries are long (5 or more terms in 70 percent of queries), their small terms are mostly rare words that do not repeat across queries, and the entries that would repeat are the larger ones. I did not run the HTTP A/B. Not tried: weighting admission by use count (a hit-count-aware cache would raise the 22.6 percent, but even every term cached stops at 0.78). Gates: see the done message.
+
 ## Round BW36: rank common BM25 term combinations by document length (stopped at the kill test: 6 times the CPU, and 30 percent of queries qualify)
 
 No engine code changed. Sol's idea: for a query of 2 to 4 terms, every row in which each present term occurs exactly once scores by *which* terms are present and the row's length alone, so group rows by that set (bitmap intersections over a length-ordered row ranking), take the shortest `k` of each group, and score rows with a repeated term the normal way. **Result: identical ordered IDs and score bits on every applicable query, but 6.1 times today's CPU on those queries, and only 30 percent of the 500 queries qualify, so even a free prototype caps the whole-workload gain near 1.05 times (bar 1.30).**
