@@ -1,0 +1,189 @@
+# /// script
+# dependencies = ["numpy==2.5.4"]
+# ///
+"""Round G38: time a tier replacement under steady 16-client warm traffic.
+
+Usage: uv run cutover.py RUN_DIR BINARY LABEL
+RUN_DIR holds fixture/{store,data} and `drive` (the native_drive binary). The script clones the store (APFS
+copy-on-write), starts the server with indexing on, drives 16 connections without pause, waits for the promoted
+graph, then does two cutovers: delete a slice of rows (the repack trigger) and watch the replacement tier install
+and its graph build, calibrate, and serve. Every 2 seconds it records the server's ann query counter, each tier's
+graph status, and the installed tier keys (read from the store's manifest-latest). Results: RUN_DIR/LABEL-*.jsonl.
+"""
+import http.client, json, os, pathlib, re, signal, subprocess, sys, threading, time
+import numpy as np
+
+run, binary, label = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve(), sys.argv[3]
+PORT = 18443
+CAP = float(os.environ.get("G38_CAP_MIN", "45")) * 60
+store = run / f"store-{label}"
+data = run / "fixture/data"
+t0 = time.time()
+log = (run / f"{label}-timeline.jsonl").open("w")
+lock = threading.Lock()
+
+
+def emit(kind, **row):
+    row = {"t": round(time.time() - t0, 1), "kind": kind, **row}
+    with lock:
+        log.write(json.dumps(row) + "\n")
+        log.flush()
+    if kind != "poll":
+        print(json.dumps(row), flush=True)
+
+
+def get(path):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+    try:
+        c.request("GET", path)
+        r = c.getresponse()
+        return r.read()
+    finally:
+        c.close()
+
+
+def post(path, body):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=600)
+    try:
+        c.request("POST", path, json.dumps(body), {"content-type": "application/json"})
+        r = c.getresponse()
+        raw = r.read()
+        assert r.status == 200, (r.status, raw[:200])
+    finally:
+        c.close()
+
+
+def installs():
+    """How many tiers the server's recluster job has installed (its log line), and how many builds started."""
+    text = (run / f"server-{label}.log").read_bytes()
+    return text.count(b"recluster: tier installed"), text.count(b"recluster: starting a build")
+
+
+def ann_count():
+    t = get("/metrics")
+    return sum(float(v) for v in re.findall(rb'^blowfish_query_requests_total\{[^}]*kind="ann"[^}]*\} (\S+)', t, re.M))
+
+
+def poller(stop):
+    last = None
+    while not stop.is_set():
+        try:
+            s = json.loads(get("/_blowfish/v1/status"))["hot_graphs"].get("nq", {"graphs": []})
+            emit("poll", ann=ann_count(), installs=installs(),
+                 graphs=[{"building": g["building"], "heat": round(g["heat_seconds"]),
+                          "cal": g["calibration"] and {k: g["calibration"][k] for k in
+                                ("ef", "usable", "samples", "build_wall_seconds", "resident_bytes")}}
+                         for g in s["graphs"]])
+        except Exception as e:  # noqa: BLE001
+            emit("poll", error=repr(e))
+        stop.wait(2)
+
+
+def rss(pid):
+    return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout or 0) // 1024
+
+
+truth = {"file": "truth.npy"}
+
+
+def driver(stop, server_pid):
+    env = dict(os.environ, NATIVE_DRIVE_ROWS="400")
+    while not stop.is_set():
+        env["NATIVE_DRIVE_TRUTH"] = truth["file"]
+        r = subprocess.run([str(run / "drive"), str(data), str(PORT), "bf", "10", "10", "0", "", str(server_pid)],
+                           env=env, capture_output=True, text=True)
+        try:
+            j = json.loads(r.stdout.strip().splitlines()[-1])
+            emit("drive", qps=round(j["qps"]), p50=round(j["p50_ms"], 2), p90=round(j["p90_ms"], 2),
+                 recall=round(j["recall"], 4), truth=truth["file"], rss_mib=rss(server_pid))
+        except Exception:  # noqa: BLE001
+            emit("drive", error=(r.stdout + r.stderr)[-200:])
+
+
+def delete_slice(mod, rem):
+    ids = [i for i in range(2_681_468) if i % mod == rem and i not in dead]
+    dead.update(ids)
+    for lo in range(0, len(ids), 20000):
+        post("/v2/namespaces/nq", {"deletes": ids[lo:lo + 20000]})
+    return len(ids)
+
+
+def live_truth(path):
+    t = np.load(data / "truth.npy")
+    mask = np.zeros(2_681_468, bool)
+    mask[list(dead)] = True
+    out = np.full((len(t), 10), -1, np.int32)
+    for i, row in enumerate(t):
+        live = row[~mask[row]][:10]
+        out[i, :len(live)] = live
+    np.save(path, out)
+
+
+dead = set()
+if not store.exists():
+    subprocess.run(["cp", "-cR", str(run / "store-settled"), str(store)], check=True)
+(run / "tmp").mkdir(exist_ok=True)
+(run / f"server-{label}.toml").write_text("\n".join([
+    f'listen = "127.0.0.1:{PORT}"', "require_auth = false", "[engine]", "indexing = true", "ann_nprobe = 64",
+    "[storage]", f'url = "{store.as_uri()}"', "[storage.cache]", f"memory_bytes = {4 * 2**30}", "disk_bytes = 0",
+    "block_size = 4000", "max_coalesce_blocks = 512", "fetch_concurrency = 512"]) + "\n")
+env = dict(os.environ, RAYON_NUM_THREADS="8", TOKIO_WORKER_THREADS="8", BF_ANN_NPROBE="64",
+           BF_DECODED_CACHE_BYTES=str(4 * 2**30), TMPDIR=str(run / "tmp"))
+sf = (run / f"server-{label}.log").open("wb")
+server = subprocess.Popen([str(binary), "serve", "--config", str(run / f"server-{label}.toml")],
+                          stdout=sf, stderr=sf, env=env, start_new_session=True)
+(run / f"{label}.pid").write_text(str(server.pid))
+stop = threading.Event()
+try:
+    for _ in range(300):
+        try:
+            get("/_blowfish/v1/status")
+            break
+        except OSError:
+            time.sleep(1)
+    emit("started", pid=server.pid)
+    live_truth_done = False
+    threading.Thread(target=poller, args=(stop,), daemon=True).start()
+    threading.Thread(target=driver, args=(stop, server.pid), daemon=True).start()
+
+    def usable():
+        g = json.loads(get("/_blowfish/v1/status"))["hot_graphs"].get("nq", {"graphs": []})["graphs"]
+        return bool(g) and all(x["calibration"] and x["calibration"]["usable"] for x in g)
+
+    def wait_usable(what, start):
+        while time.time() - start < CAP:
+            if usable():
+                emit("serving", what=what, after_s=round(time.time() - start))
+                return True
+            time.sleep(2)
+        emit("timeout", what=what)
+        return False
+
+    begin = time.time()
+    if not wait_usable("initial promotion", begin):
+        raise SystemExit("never promoted")
+    time.sleep(60)
+    for n, (mod, rem) in enumerate([(4, 0), (4, 1)], 1):
+        before = installs()[0]
+        emit("cutover_start", n=n)
+        count = delete_slice(mod, rem)
+        live_truth(data / f"truth_live{n}.npy")
+        truth["file"] = f"truth_live{n}.npy"
+        emit("deleted", n=n, rows=count)
+        started = time.time()
+        while installs()[0] == before and time.time() - started < 1800:
+            time.sleep(1)
+        installed = time.time()
+        emit("installed", n=n, after_delete_s=round(installed - started))
+        time.sleep(3)
+        if not wait_usable(f"cutover {n}", installed):
+            break
+        time.sleep(120)
+finally:
+    stop.set()
+    time.sleep(1)
+    try:
+        os.killpg(server.pid, signal.SIGTERM)
+        server.wait(timeout=60)
+    except Exception:  # noqa: BLE001
+        pass

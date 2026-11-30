@@ -307,7 +307,7 @@ fn main() {
     let n = latencies.len() as f64;
     let result = serde_json::json!({
         "driver": "native", "engine": engine, "k": k, "ef": ef, "queries": latencies.len(), "seconds": elapsed,
-        "qps": n / elapsed, "p50_ms": pct(0.5), "p99_ms": pct(0.99),
+        "qps": n / elapsed, "p50_ms": pct(0.5), "p90_ms": pct(0.9), "p99_ms": pct(0.99),
         "recall": overlap as f64 / (rows * k) as f64, "rows_sha256": digest.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "client_cpu_cores": client_cpu / elapsed, "client_cpu_us_per_query": client_cpu / n * 1e6,
         "server_cpu_cores": server_cpu.map(|c| c / elapsed), "server_cpu_us_per_query": server_cpu.map(|c| c / n * 1e6),
