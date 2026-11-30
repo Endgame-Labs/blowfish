@@ -699,9 +699,12 @@ mod tests {
             )
             .await;
         }
-        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/rv1");
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
         std::fs::create_dir_all(&parent).unwrap();
-        let scratch = tempfile::tempdir_in(parent).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("slab-repack-")
+            .tempdir_in(parent)
+            .unwrap();
         e.recluster(
             "t",
             &ReclusterOptions {
@@ -1065,10 +1068,12 @@ mod tests {
                 )
                 .await;
             }
-            let parent =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/rv2b");
+            let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
             std::fs::create_dir_all(&parent).unwrap();
-            let scratch = tempfile::tempdir_in(parent).unwrap();
+            let scratch = tempfile::Builder::new()
+                .prefix("slab-repack-")
+                .tempdir_in(parent)
+                .unwrap();
             e.recluster(
                 "t",
                 &ReclusterOptions {

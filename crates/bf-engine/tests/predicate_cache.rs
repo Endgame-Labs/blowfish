@@ -46,9 +46,12 @@ async fn manifest(store: &Storage) -> Manifest {
         .1
 }
 fn scratch() -> tempfile::TempDir {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/d4-tests");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
     std::fs::create_dir_all(&path).unwrap();
-    tempfile::tempdir_in(path).unwrap()
+    tempfile::Builder::new()
+        .prefix("predicate-cache-")
+        .tempdir_in(path)
+        .unwrap()
 }
 async fn setup(store: &Storage, path: &Path) -> (Engine, Vec<bf_wal::Segment>) {
     let e = engine(store);

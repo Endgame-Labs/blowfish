@@ -1824,3 +1824,149 @@ fn a_segment_with_no_punctuated_terms_has_an_empty_subword_index() {
     assert!(check_boolean(&reader, &docs, params.tokenizer) > 20);
     let _ = bytes;
 }
+
+fn phrase(reader: &SegmentReader, text: &str, p: &FtsParams) -> Vec<u32> {
+    let q = Query::new(tokenize(text, p), false);
+    block_on(reader.contains_token_sequence(&q))
+        .unwrap()
+        .iter()
+        .collect()
+}
+
+#[test]
+fn phrases_match_within_one_array_element_and_never_across_the_gap() {
+    let p = FtsParams::default();
+    let docs = vec![
+        tokenize_array(&["red fox", "jumps high"], &p), // "fox jumps" spans the element gap
+        tokenize_array(&["a", "fox jumps", "x"], &p),
+        tokenize_array(&["fox", "fox jumps"], &p),
+        tokenize_array(&["fox jumps", "fox jumps"], &p),
+        tokenize("red fox jumps high", &p),
+    ];
+    let reader = open(build(&docs, true, p.tokenizer));
+    assert_eq!(phrase(&reader, "fox jumps", &p), vec![1, 2, 3, 4]);
+    assert_eq!(phrase(&reader, "red fox", &p), vec![0, 4]);
+    assert_eq!(phrase(&reader, "jumps high", &p), vec![0, 4]);
+    assert_eq!(phrase(&reader, "fox jumps high", &p), vec![4]);
+    for q in ["fox jumps", "red fox", "jumps high", "fox jumps high"] {
+        let query = Query::new(tokenize(q, &p), false);
+        let brute: Vec<u32> = docs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| matches_token_sequence(d, &query))
+            .map(|(i, _)| i as u32)
+            .collect();
+        assert_eq!(phrase(&reader, q, &p), brute, "{q}");
+    }
+}
+
+#[test]
+fn repeated_term_and_three_term_phrases_match_brute_force() {
+    let p = FtsParams::default();
+    let texts = [
+        "the the",
+        "the cat the",
+        "the the the",
+        "a the the b",
+        "the b the the",
+        "of the people of the world",
+        "of the of the",
+        "of of the",
+        "people of the",
+    ];
+    let docs: Vec<_> = texts.iter().map(|t| tokenize(t, &p)).collect();
+    let reader = open(build(&docs, true, p.tokenizer));
+    for q in [
+        "the the",
+        "the the the",
+        "the cat the",
+        "of the",
+        "of the of the",
+        "of the people",
+        "people of the",
+        "the of the",
+        "of the world",
+        "world of the",
+    ] {
+        let query = Query::new(tokenize(q, &p), false);
+        let brute: Vec<u32> = docs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| matches_token_sequence(d, &query))
+            .map(|(i, _)| i as u32)
+            .collect();
+        assert_eq!(phrase(&reader, q, &p), brute, "{q}");
+    }
+    assert_eq!(phrase(&reader, "the the", &p), vec![0, 2, 3, 4]);
+    assert_eq!(phrase(&reader, "the the the", &p), vec![2]);
+}
+
+#[test]
+fn phrases_over_many_blocks_with_sparse_candidates_match_brute_force() {
+    // Terms of several hundred rows span many 128-row blocks: candidates skip whole blocks, start mid-block, and end
+    // before the last block.
+    let p = FtsParams::default();
+    let docs: Vec<_> = (0..2000u32)
+        .map(|row| {
+            let mut words = vec!["of".to_owned(), "the".to_owned()];
+            if row % 97 == 5 {
+                words = vec!["the".into(), "of".into()];
+            }
+            if row % 7 == 3 {
+                words.push("moon".into());
+            }
+            if row % 211 == 100 {
+                words.extend(["of".into(), "the".into(), "moon".into()]);
+            }
+            if row % 3 == 0 {
+                words.insert(1, "and".into());
+            }
+            if row % 5 == 0 {
+                words = vec![
+                    tokenize_array(&["of", "the moon"], &p).len().to_string(),
+                    "of".into(),
+                    "the".into(),
+                ];
+            }
+            tokenize(&words.join(" "), &p)
+        })
+        .collect();
+    let reader = open(build(&docs, true, p.tokenizer));
+    for q in [
+        "of the",
+        "the of",
+        "of the moon",
+        "the moon",
+        "and the",
+        "of and the",
+        "moon of the moon",
+    ] {
+        let query = Query::new(tokenize(q, &p), false);
+        let brute: Vec<u32> = docs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| matches_token_sequence(d, &query))
+            .map(|(i, _)| i as u32)
+            .collect();
+        assert_eq!(phrase(&reader, q, &p), brute, "{q}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    #[test]
+    fn array_phrases_equal_brute_force(
+        raw in prop::collection::vec(prop::collection::vec(prop::collection::vec(0u8..4, 0..6), 1..4), 0..400),
+        query in prop::collection::vec(0u8..4, 1..5),
+    ) {
+        let p = FtsParams::default();
+        let docs: Vec<_> = raw.iter().map(|elements| {
+            let elements: Vec<String> = elements.iter().map(|e| e.iter().map(|t| format!("t{t}")).collect::<Vec<_>>().join(" ")).collect();
+            tokenize_array(&elements.iter().map(String::as_str).collect::<Vec<_>>(), &p)
+        }).collect();
+        let query = Query::new(tokenize(&query.iter().map(|t| format!("t{t}")).collect::<Vec<_>>().join(" "), &p), false);
+        let reader = open(build(&docs, true, p.tokenizer));
+        let brute: RoaringBitmap = docs.iter().enumerate().filter(|(_, d)| matches_token_sequence(d, &query)).map(|(i, _)| i as u32).collect();
+        prop_assert_eq!(block_on(reader.contains_token_sequence(&query)).unwrap(), brute);
+    }
+}
