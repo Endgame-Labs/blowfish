@@ -131,6 +131,28 @@ async fn main() {
             let docs: Vec<Value> = (0..BASE_ROWS)
                 .map(|id| json!({"id": id, "text": format!("base {id}"), "n": id % 10}))
                 .collect();
+            // Round C49b: `WS1_HISTORY=<n>` first writes n one-row commits (an old namespace: GC
+            // never deletes commit records, so `wal/` keeps every slot of the namespace's life).
+            let history: u64 = std::env::var("WS1_HISTORY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            for chunk in (0..history).collect::<Vec<_>>().chunks(16) {
+                let writes = chunk.iter().map(|h| {
+                    let id = 3_000_000 + h;
+                    base.write(
+                        ns,
+                        serde_json::from_value(json!({
+                            "upsert_rows": [{"id": id, "text": "history", "n": 1}],
+                            "schema": {"text": {"type": "string"}}
+                        }))
+                        .unwrap(),
+                    )
+                });
+                for r in futures::future::join_all(writes).await {
+                    r.unwrap();
+                }
+            }
             base.write(
                 ns,
                 serde_json::from_value(
@@ -161,10 +183,13 @@ async fn main() {
             );
             let place = placements();
             for e in 0..entries {
-                let mut docs: Vec<Value> = (0..ROWS_PER_ENTRY)
+                // `WS1_MIXED=1`: odd entries are small (inline in the commit record).
+                let small = std::env::var("WS1_MIXED").is_ok() && e % 2 == 1;
+                let mut docs: Vec<Value> = (0..if small { 2 } else { ROWS_PER_ENTRY })
                     .map(|j| {
                         let id = 1_000_000 + e * 1000 + j;
-                        json!({"id": id, "text": filler(&mut seed, 4000), "n": id % 10})
+                        let len = if small { 20 } else { 4000 };
+                        json!({"id": id, "text": filler(&mut seed, len), "n": id % 10})
                     })
                     .collect();
                 for (id, entries) in &place {
@@ -304,6 +329,13 @@ async fn main() {
                 "clients={clients} rows={total} secs={el:.1} rows_per_s={:.0}",
                 total as f64 / el
             );
+        }
+        "waldata" => {
+            // Keys left in `wal-data/` and `wal/` (round C49b: is the payload listing bounded?).
+            let store = open().await;
+            let data = store.list(&format!("ns/{ns}/wal-data/")).await.unwrap().len();
+            let wal = store.list(&format!("ns/{ns}/wal/")).await.unwrap().len();
+            println!("wal_keys={wal} wal_data_keys={data}");
         }
         "recsize" => {
             // Sizes of the namespace's commit records (the objects under wal/).
