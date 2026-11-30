@@ -377,6 +377,11 @@ const PRELIST_GRACE: std::time::Duration = std::time::Duration::from_millis(60);
 /// stray payload key naming a far-away slot must not turn into millions of reads. Past it the
 /// continuation waves take over.
 const PRELIST_MAX_RUN: u64 = 4096;
+/// Slots read past the highest staged payload slot in the same wave as the run: small writes
+/// (inline entries) that followed the last large one leave no key in `wal-data/`, and a fence of
+/// one would need a further round trip to find even one of them. The reads only decide the end of
+/// the tail, in slot order, exactly like every other slot read.
+const PRELIST_FENCE: u64 = 8;
 /// The slot to read up to, from a t=0 listing of `wal-data/`: the highest staged payload slot past
 /// `after`, or `None` when no payload is staged past it (a tail of only inline entries, or no
 /// tail). Every payload of an unreclaimed commit sits in that prefix, and GC deletes the reclaimed
@@ -1139,7 +1144,7 @@ impl Wal {
                                 // `seq + 2` is where the first wave ends: the run begins there.
                                 let (found, run) = futures::future::join(
                                     first,
-                                    self.read_run(seq + 2, run_end),
+                                    self.read_run(seq + 2, run_end, PRELIST_FENCE),
                                 )
                                 .await;
                                 early_run = Some(run);
@@ -1187,10 +1192,10 @@ impl Wal {
                         // Keys sort by zero-padded sequence, so the contiguous run is a walk from
                         // `seq`. A `wal-data/` hint is the highest staged payload slot: every
                         // slot up to it is read, then the fence.
-                        let run_end = match (hint, listed.take()) {
-                            (Some(end), _) => end.max(seq.saturating_sub(1)),
+                        let (run_end, fence) = match (hint, listed.take()) {
+                            (Some(end), _) => (end.max(seq.saturating_sub(1)), PRELIST_FENCE),
                             (None, Some(listing)) => {
-                                listed_run_end(&listing, seq.saturating_sub(1))
+                                (listed_run_end(&listing, seq.saturating_sub(1)), 1)
                             }
                             (None, None) => unreachable!(),
                         };
@@ -1206,7 +1211,7 @@ impl Wal {
                         );
                         // The run's slots, then one more: it confirms where the tail ends or, when
                         // the listing was stale, finds a slot the listing missed.
-                        self.read_run(seq, run_end).await
+                        self.read_run(seq, run_end, fence).await
                     }
                 };
                 for record in found {
@@ -1225,11 +1230,17 @@ impl Wal {
         }
         Ok((records, speculation))
     }
-    /// The commit records of slots `from..=run_end + 1`: the listed run, then one more, which
-    /// confirms where the tail ends or, when the listing was stale, finds a slot it missed.
-    async fn read_run(&self, from: u64, run_end: u64) -> Vec<Result<Option<CommitRecord>, Error>> {
+    /// The commit records of slots `from..=run_end + fence`: the listed run, then `fence` more, which
+    /// confirm where the tail ends or, when the listing was stale or showed only payloads, find the
+    /// slots it missed.
+    async fn read_run(
+        &self,
+        from: u64,
+        run_end: u64,
+        fence: u64,
+    ) -> Vec<Result<Option<CommitRecord>, Error>> {
         use futures::StreamExt;
-        futures::stream::iter(from..=run_end.saturating_add(1))
+        futures::stream::iter(from..=run_end.saturating_add(fence))
             .map(|s| self.record(s))
             .buffered(64)
             .collect::<Vec<_>>()

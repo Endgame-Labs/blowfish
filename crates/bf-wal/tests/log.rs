@@ -1278,6 +1278,23 @@ mod listing {
     }
 
     #[tokio::test]
+    async fn a_few_inline_entries_after_the_last_payload_ride_the_same_wave() {
+        // The fence reads several slots past the highest staged payload, so a short run of small
+        // writes after the last large one needs no further wave; any count of them is found.
+        for trailing in [0u64, 1, 3, 7, 8, 9, 20] {
+            let f = old_fixture(1_100).await;
+            append_payloads(&f.wal, 1_101..=1_110).await;
+            for seq in 1_111..1_111 + trailing {
+                f.wal
+                    .append(seq, &document_entry(format!("{seq}-small")))
+                    .await
+                    .unwrap();
+            }
+            assert_contiguous(&listed_tail(&f.wal, 1_100).await, 1_101, 1_110 + trailing);
+        }
+    }
+
+    #[tokio::test]
     async fn inline_entries_among_payloads_and_a_tail_of_only_inline_entries() {
         let f = old_fixture(1_200).await;
         // Alternating inline and payload entries, then an all-inline stretch.

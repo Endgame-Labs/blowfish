@@ -121,57 +121,67 @@ async fn main() {
         "build" => {
             let entries: u64 = a[3].parse().unwrap();
             let mut seed = 7u64;
-            let base = Engine::with_config(
-                open().await,
-                EngineConfig {
-                    recall_sample_rate: 0.0,
-                    ..Default::default()
-                },
-            );
-            let docs: Vec<Value> = (0..BASE_ROWS)
-                .map(|id| json!({"id": id, "text": format!("base {id}"), "n": id % 10}))
-                .collect();
-            // Round C49b: `WS1_HISTORY=<n>` first writes n one-row commits (an old namespace: GC
-            // never deletes commit records, so `wal/` keeps every slot of the namespace's life).
-            let history: u64 = std::env::var("WS1_HISTORY")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            for chunk in (0..history).collect::<Vec<_>>().chunks(16) {
-                let writes = chunk.iter().map(|h| {
-                    let id = 3_000_000 + h;
-                    base.write(
-                        ns,
-                        serde_json::from_value(json!({
-                            "upsert_rows": [{"id": id, "text": "history", "n": 1}],
-                            "schema": {"text": {"type": "string"}}
-                        }))
-                        .unwrap(),
+            // `WS1_PHASE=base` builds only the indexed rows (and history) and exits; `WS1_PHASE=tail`
+            // writes only the tail. Two processes, so no background job of the first (a checkpoint
+            // finishing late) can index the second's entries.
+            let phase = std::env::var("WS1_PHASE").unwrap_or_default();
+            if phase != "tail" {
+                let base = Engine::with_config(
+                    open().await,
+                    EngineConfig {
+                        recall_sample_rate: 0.0,
+                        ..Default::default()
+                    },
+                );
+                let docs: Vec<Value> = (0..BASE_ROWS)
+                    .map(|id| json!({"id": id, "text": format!("base {id}"), "n": id % 10}))
+                    .collect();
+                // Round C49b: `WS1_HISTORY=<n>` first writes n one-row commits (an old namespace: GC
+                // never deletes commit records, so `wal/` keeps every slot of the namespace's life).
+                let history: u64 = std::env::var("WS1_HISTORY")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                for chunk in (0..history).collect::<Vec<_>>().chunks(1) {
+                    let writes = chunk.iter().map(|h| {
+                        let id = 3_000_000 + h;
+                        base.write(
+                            ns,
+                            serde_json::from_value(json!({
+                                "upsert_rows": [{"id": id, "text": "history", "n": 1}],
+                                "schema": {"text": {"type": "string"}}
+                            }))
+                            .unwrap(),
+                        )
+                    });
+                    for r in futures::future::join_all(writes).await {
+                        r.unwrap();
+                    }
+                }
+                base.write(
+                    ns,
+                    serde_json::from_value(
+                        json!({"upsert_rows": docs, "schema": {"text": {"type": "string"}}}),
                     )
-                });
-                for r in futures::future::join_all(writes).await {
-                    r.unwrap();
-                }
-            }
-            base.write(
-                ns,
-                serde_json::from_value(
-                    json!({"upsert_rows": docs, "schema": {"text": {"type": "string"}}}),
+                    .unwrap(),
                 )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-            let t = Instant::now();
-            loop {
-                let m = base.metadata(ns).await.unwrap();
-                if m["index"]["status"] == "up-to-date" {
-                    break;
+                .await
+                .unwrap();
+                let t = Instant::now();
+                loop {
+                    let m = base.metadata(ns).await.unwrap();
+                    if m["index"]["status"] == "up-to-date" {
+                        break;
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(300), "never indexed");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                assert!(t.elapsed() < Duration::from_secs(300), "never indexed");
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                base.shutdown(Duration::from_secs(30)).await;
             }
-            base.shutdown(Duration::from_secs(30)).await;
+            if phase == "base" {
+                eprintln!("built {ns}: base only");
+                return;
+            }
             let tail = Engine::with_config(
                 open().await,
                 EngineConfig {
