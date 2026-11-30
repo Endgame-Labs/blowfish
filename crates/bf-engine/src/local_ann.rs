@@ -401,7 +401,12 @@ pub(crate) struct Manager {
     candidates: Mutex<Vec<PathBuf>>,
     recovered: tokio::sync::OnceCell<()>,
     stop: Arc<crate::stop::Stop>,
+    /// The engine's query permits and their total, so a stage build can let queries finish first.
+    foreground: Mutex<Option<(Arc<tokio::sync::Semaphore>, usize)>>,
 }
+/// The longest a stage build waits for running queries to finish before it starts anyway, so a
+/// steady query load cannot keep a namespace from ever being staged.
+const QUIET_CAP: Duration = Duration::from_secs(2);
 impl Drop for Manager {
     fn drop(&mut self) {
         // Eviction and validation failures delete stages explicitly. Clean shutdown keeps
@@ -489,6 +494,28 @@ fn sweep_format(parent: &Path, name: &str, owner_prefix: bool) -> io::Result<()>
     Ok(())
 }
 impl Manager {
+    /// Tell the manager which permits running queries hold (`capacity` is how many there are in all).
+    pub(crate) fn set_foreground(&self, permits: Arc<tokio::sync::Semaphore>, capacity: usize) {
+        *self.foreground.lock().expect("ANN staging foreground") = Some((permits, capacity));
+    }
+    /// Wait until no query holds a permit, for at most `cap`. A stage build downloads and encodes
+    /// the whole tier (about 1.9 GB at 10M rows) with every core and connection it can get, and a
+    /// namespace's first query is what starts it: measured on a fresh process, the build running
+    /// beside that query cost it about 30 ms. Staging only ever serves later queries, so it can wait.
+    async fn quiet(&self, cap: Duration) {
+        let foreground = self
+            .foreground
+            .lock()
+            .expect("ANN staging foreground")
+            .clone();
+        let Some((permits, capacity)) = foreground else {
+            return;
+        };
+        let deadline = Instant::now() + cap;
+        while permits.available_permits() < capacity && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
     pub fn for_store(store: &Storage, stop: Arc<crate::stop::Stop>) -> Option<Arc<Self>> {
         let (memory, disk) = store.cache_limits();
         // Local mapped objects already provide this locality without another copy.
@@ -610,6 +637,7 @@ impl Manager {
             _lock: lock,
             candidates: Mutex::new(candidates.into_iter().map(|(p, _)| p).collect()),
             recovered: tokio::sync::OnceCell::new(),
+            foreground: Mutex::new(None),
             stop,
         }))
     }
@@ -1181,7 +1209,12 @@ impl Manager {
             // Phase one: routing, codes, and any exact vectors. Queries use it at once.
             let result = manager
                 .stop
-                .run(manager.build(&store, &scope, &set, lease, extras, pre))
+                .run(async {
+                    manager.quiet(QUIET_CAP).await;
+                    manager
+                        .build(&store, &scope, &set, lease, extras, pre)
+                        .await
+                })
                 .await;
             let job = {
                 let mut state = manager.state.lock().expect("ANN staging lock");
@@ -2951,6 +2984,38 @@ mod tests {
                 ..checkpoint
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_stage_build_waits_for_running_queries_but_never_longer_than_its_cap() {
+        let work = scratch();
+        let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+        // No engine attached: nothing to wait for.
+        let started = Instant::now();
+        manager.quiet(Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_millis(100));
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        manager.set_foreground(permits.clone(), 2);
+        // Idle engine: no wait.
+        let started = Instant::now();
+        manager.quiet(Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_millis(100));
+        // A running query holds the build back until it finishes.
+        let running = permits.clone().acquire_owned().await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(running);
+        });
+        let started = Instant::now();
+        manager.quiet(Duration::from_secs(5)).await;
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // A query that never ends cannot hold the build back past the cap.
+        let _forever = permits.clone().acquire_owned().await.unwrap();
+        let started = Instant::now();
+        manager.quiet(Duration::from_millis(200)).await;
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

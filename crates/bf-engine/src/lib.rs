@@ -663,6 +663,12 @@ impl Engine {
             jobs: Default::default(),
             stop,
         }));
+        if let Some(staging) = &engine.0.read_cache.staging {
+            staging.set_foreground(
+                engine.0.queries.clone(),
+                engine.0.config.query_concurrency.max(1),
+            );
+        }
         bf_alloc::adaptive_decay();
         auto_recluster::sweep_spills(&engine);
         warm_graph::start(&engine);
