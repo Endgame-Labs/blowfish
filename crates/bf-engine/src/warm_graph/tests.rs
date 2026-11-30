@@ -2842,6 +2842,17 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
     // Not accepted: no swap.
     finished.calibration.lock().unwrap().quality = effort::Effort::new();
     assert!(!swap_in(&e, &key, &finished, &entry));
+    // Round G41c: a verification that earns nothing (no bank to replay here) swaps nothing, leaves
+    // the serving graph in place, and schedules a rebuild after RETRY.
+    {
+        let cancel = HotCancellation::default();
+        assert!(!verify_finished(&e, "nobank", &key, &state, &finished, &entry, &cancel).await);
+        let entries = e.0.hot_graph.entries.lock().unwrap();
+        let h = &entries[&key];
+        assert!(h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, &entry)));
+        assert!(h.rebuild, "a failed verification schedules a rebuild");
+        assert!(h.retry > Instant::now() + RETRY - Duration::from_secs(60));
+    }
     // Accepted at the inherited effort: it takes the serving graph's place and calibration.
     {
         let mut c = finished.calibration.lock().unwrap();
@@ -2851,7 +2862,10 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
         }
         assert_eq!(c.quality.serving, Some(100));
     }
-    assert!(swap_in(&e, &key, &finished, &entry));
+    // The serving graph is freed once the verification that swapped it out lets go of it.
+    let freed = Arc::downgrade(&entry);
+    let cancel = HotCancellation::default();
+    assert!(verify_finished(&e, "hot", &key, &state, &finished, &entry, &cancel).await);
     assert!(
         e.0.hot_graph.entries.lock().unwrap()[&key]
             .ready
@@ -2861,6 +2875,8 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
     assert!(finished.calibration.lock().unwrap().usable);
     // The graph that was serving is no longer the tier's: nothing swaps it back in.
     assert!(!swap_in(&e, &key, &finished, &entry));
+    drop(entry);
+    assert!(freed.upgrade().is_none(), "the first pass's graph is freed");
     e.0.hot_graph.delete("hot");
     assert!(
         e.0.hot_graph
@@ -3224,4 +3240,35 @@ async fn a_sample_taken_on_a_replaced_graph_is_not_credited_to_its_replacement()
     sample(&held);
     assert_eq!(held.calibration.lock().unwrap().quality.len(), 1);
     e.0.hot_graph.entries.lock().unwrap().remove(&key);
+}
+
+#[test]
+fn a_bank_holds_at_most_a_byte_budget_of_queries() {
+    // 1,024 dimensions: the count bound is the tighter one, as before.
+    assert_eq!(
+        bank_capacity((1024 * 4 + std::mem::size_of::<BankedQuery>()) as u64),
+        BANK
+    );
+    // Wide vectors keep fewer queries, and a full bank stays within its budget.
+    let each = (10_000 * 4 + std::mem::size_of::<BankedQuery>()) as u64;
+    assert!(bank_capacity(each) < BANK && bank_capacity(each) as u64 * each <= BANK_BYTES);
+    assert_eq!(bank_capacity(u64::MAX), 1);
+    let cache = Cache::new(0);
+    let generation = chrono::Utc::now();
+    heat_for(&cache, "wide", generation, Instant::now());
+    let v = vec![0.5f32; 10_000];
+    for _ in 0..(bank_capacity(each) + 500) {
+        cache.offer(
+            "wide",
+            "vector",
+            generation,
+            &vector_query(&v),
+            Instant::now(),
+        );
+    }
+    let bank = cache.banked("wide", "vector", generation);
+    assert_eq!(bank.len(), bank_capacity(each));
+    let bytes: u64 = bank.iter().map(|q| q.bytes()).sum();
+    assert!(bytes <= BANK_BYTES, "{bytes} bytes");
+    assert!(bank.len() >= 32, "enough queries left for a replay");
 }

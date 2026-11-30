@@ -68,17 +68,6 @@ impl Effort {
     pub fn restart_window(&mut self) {
         self.samples.clear();
     }
-    /// Forget the efforts that failed (Round G41): they failed on another graph. The finished graph
-    /// that replaces the first pass's has better recall at every effort, so the floor the controller
-    /// found for the old one says nothing about it, and the walk below the serving effort starts over.
-    pub fn forget_failures(&mut self) {
-        self.bad = 0;
-        if let Some(serving) = self.serving {
-            // The serving effort keeps serving (the finished graph is at least as good at it), and
-            // the next trial is the step below it that any acceptance would take.
-            self.trial = (serving * 4 / 5).max(MIN);
-        }
-    }
     pub fn len(&self) -> usize {
         self.samples.len()
     }
@@ -212,25 +201,6 @@ impl Effort {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn a_replacement_graph_walks_below_the_floor_its_predecessor_failed_at() {
-        let mut e = Effort::new();
-        e.serving = Some(157);
-        e.trial = 157;
-        e.bad = 125;
-        e.validated = true;
-        assert!(
-            e.lower() > 125 && e.lower() < 157,
-            "bounded by the old failure"
-        );
-        e.forget_failures();
-        assert_eq!((e.serving, e.bad), (Some(157), 0));
-        assert_eq!(
-            e.trial,
-            157 * 4 / 5,
-            "the next trial is a step below the serving effort"
-        );
-    }
     fn uniform(seed: &mut u64) -> f64 {
         *seed ^= *seed << 13;
         *seed ^= *seed >> 7;

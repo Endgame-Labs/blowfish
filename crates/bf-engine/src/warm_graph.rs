@@ -428,6 +428,9 @@ struct Heat {
     /// new graph for the same vectors tries (Round G40).
     effort: Option<usize>,
     retry: Instant,
+    /// A verification failed (Round G41c): the first pass's graph keeps serving, and once `retry`
+    /// has passed the tier builds again although a graph is ready.
+    rebuild: bool,
     building: Option<HotCancellation>,
     ready: Option<Arc<Entry>>,
 }
@@ -440,6 +443,7 @@ impl Heat {
             ivf_seconds: 0.,
             effort: None,
             retry: now,
+            rebuild: false,
             building: None,
             ready: None,
         }
@@ -488,6 +492,17 @@ pub(crate) struct Cache {
 /// 1,024 dimensions), so a full bank is about 16 MB there and 12 MB at 768, and it is charged
 /// against the warm memory budget.
 const BANK: usize = 4096;
+/// The most bytes one bank holds (Round G41c). The count bound alone let a bank of very wide
+/// vectors (10,000 dimensions) hold 160 MB, and 16 banks 2.8 GB, all charged with `force`. A bank
+/// stops at whichever comes first: 4,096 queries (about 17 MiB at 1,024 dimensions, so nothing
+/// changes there) or this many bytes. Wide vectors keep fewer queries, and a bank that holds fewer
+/// than the replay's minimum leaves the calibration to the live sampler.
+const BANK_BYTES: u64 = 18 << 20;
+/// How many queries of `each` bytes a bank keeps: at most [`BANK`], and at most what fits in
+/// [`BANK_BYTES`] (never fewer than one).
+fn bank_capacity(each: u64) -> usize {
+    BANK.min((BANK_BYTES / each.max(1)) as usize).max(1)
+}
 /// Namespaces and attributes whose queries are banked at once. When all are held, the one offered
 /// to least recently gives way to a newcomer.
 const BANKS: usize = 16;
@@ -517,6 +532,13 @@ impl BankedQuery {
     }
     fn bytes(&self) -> u64 {
         (std::mem::size_of::<Self>() + self.vector.len() * 4) as u64
+    }
+    /// What banking `query` would cost, before it is copied; `None` when it is not a vector query.
+    fn size_of(query: &QueryRequest) -> Option<u64> {
+        let Some(RankBy::Vector { vector, .. }) = &query.rank_by else {
+            return None;
+        };
+        Some((std::mem::size_of::<Self>() + vector.len() * 4) as u64)
     }
     /// The request the replay runs, for the attribute this bank belongs to.
     fn request(&self, attribute: &str) -> QueryRequest {
@@ -561,17 +583,19 @@ impl Bank {
         }
     }
     /// Count one more offered query, and say which slot it takes if the reservoir keeps it.
-    fn slot(&mut self, now: Instant) -> Option<usize> {
+    /// `each` is the size of the offered query in bytes, which sets how many the bank keeps.
+    fn slot(&mut self, now: Instant, each: u64) -> Option<usize> {
         self.seen += 1;
         self.touched = now;
-        if self.queries.len() < BANK {
+        let capacity = bank_capacity(each);
+        if self.queries.len() < capacity {
             return Some(self.queries.len());
         }
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         let slot = (self.rng % self.seen) as usize;
-        (slot < BANK).then_some(slot)
+        (slot < self.queries.len().min(capacity)).then_some(slot)
     }
     fn place(&mut self, slot: usize, item: Arc<BankedQuery>) {
         let added = item.bytes();
@@ -1079,6 +1103,9 @@ impl Cache {
         query: &QueryRequest,
         now: Instant,
     ) {
+        let Some(each) = BankedQuery::size_of(query) else {
+            return;
+        };
         let held = self
             .banks
             .lock()
@@ -1128,7 +1155,7 @@ impl Cache {
                 // A recreated namespace shares nothing with the old one's queries.
                 *bank = Bank::new(generation, bank.rng, now);
             }
-            bank.slot(now)
+            bank.slot(now, each)
         };
         drop(entries);
         let Some(slot) = slot else {
@@ -1269,7 +1296,7 @@ impl Cache {
                     h.ivf_seconds
                 };
                 h.observe(now, baseline);
-                if h.ready.is_some()
+                if (h.ready.is_some() && !h.rebuild)
                     || h.building.is_some()
                     || now < h.retry
                     || now.duration_since(h.first) < DWELL
@@ -1283,7 +1310,8 @@ impl Cache {
                 if forecast >= 2. * estimate {
                     let c = HotCancellation::default();
                     h.building = Some(c.clone());
-                    launches.push((key.owned(), set, c));
+                    h.rebuild = false;
+                    launches.push((key.owned(), set, c, h.ready.clone()));
                 }
             }
             // After the replacement tier's heat is in: its bank survives the swap.
@@ -1294,7 +1322,7 @@ impl Cache {
         if banking && let Some((attribute, _)) = eligible {
             cache.offer(ns, attribute, state.created_at, q, now);
         }
-        for (key, set, cancel) in launches {
+        for (key, set, cancel, prior) in launches {
             let attribute = key.attribute.clone();
             let engine = engine.clone();
             let set = set.clone();
@@ -1378,16 +1406,19 @@ impl Cache {
                     if let Some(h) = entries.get_mut(&key) {
                         h.building = None;
                         h.retry = Instant::now() + RETRY;
-                        let serving_first = first
+                        // The graph answering for the tier while this build ran: its first pass's,
+                        // or (a rebuild after a failed verification) the one serving before it.
+                        let serving = first.clone().or_else(|| prior.clone());
+                        let serving_first = serving
                             .as_ref()
                             .is_some_and(|f| h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, f)));
                         // The first pass's graph was retired while the last pass ran: the finished
                         // graph is better than the one that failed, so it goes on to its own
                         // verdict like any new graph (Round G41b) instead of being discarded.
-                        let retired = first.is_some() && h.ready.is_none();
-                        match (result, &first) {
+                        let retired = serving.is_some() && h.ready.is_none();
+                        match (result, &serving) {
                             (Ok(Some(entry)), None) | (Ok(Some(entry)), Some(_))
-                                if !cancel.cancelled() && (first.is_none() || retired) =>
+                                if !cancel.cancelled() && (serving.is_none() || retired) =>
                             {
                                 // A graph over the same vectors starts at the effort the last
                                 // one served at; the controller still needs its own evidence
@@ -1425,7 +1456,7 @@ impl Cache {
                                 installed = Some(Installed::Verify(Arc::new(entry), first.clone()));
                             }
                             (Ok(_), None) => {}
-                            (result, Some(first)) => {
+                            (result, Some(serving)) => {
                                 // The last pass did not finish (cancelled, or the tier changed), or
                                 // the first pass's graph was retired while it ran: the graph that is
                                 // serving holds only its own charge, and the shared codes are the
@@ -1433,7 +1464,9 @@ impl Cache {
                                 if let Err(error) = &result {
                                     tracing::debug!(%error, "warm graph build deferred");
                                 }
-                                if h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, first)) {
+                                if first.is_some()
+                                    && h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, serving))
+                                {
                                     h.ready = None;
                                 }
                             }
@@ -1452,22 +1485,9 @@ impl Cache {
                         let _ = replay(&engine, &ns, &key, &entry, &state, Replay::Fresh).await;
                     }
                     Some(Installed::Verify(finished, old)) => {
-                        // The overlap window: the first pass's graph keeps serving while the
-                        // finished graph is replayed at the inherited effort, which is seconds at
-                        // replay speed (a window of 512 samples, climbing when it falls short).
-                        let _ = replay(
-                            &engine,
-                            &ns,
-                            &key,
-                            &finished,
-                            &state,
-                            Replay::Verify {
-                                serving: old.clone(),
-                            },
-                        )
-                        .await;
                         let swapped =
-                            !cancel.cancelled() && swap_in(&engine, &key, &finished, &old);
+                            verify_finished(&engine, &ns, &key, &state, &finished, &old, &cancel)
+                                .await;
                         // The first pass's graph (its links and its charge) goes as soon as the
                         // swap is done, not after the recalibration that follows.
                         drop(old);
@@ -1481,7 +1501,7 @@ impl Cache {
                         } else {
                             // Not earned (or the tier changed meanwhile): the first pass's graph
                             // keeps serving and the live sampler keeps calibrating it. The
-                            // finished graph is dropped; the next build waits for RETRY.
+                            // finished graph is dropped, and a rebuild waits for RETRY.
                             tracing::info!(
                                 "warm graph: the finished graph did not earn its effort; the first pass's graph keeps serving"
                             );
@@ -1493,12 +1513,60 @@ impl Cache {
         }
     }
 }
+/// Verify the finished graph while `old`, the first pass's graph, keeps serving (Round G41b): replay
+/// it as a candidate at the effort `old` serves at, then swap it in if it earned an effort. `true`
+/// when it was swapped in. When it was not (it fell short, and the tier still serves `old`), the tier
+/// is marked for a rebuild after [`RETRY`], so a failed verification does not leave the first pass's
+/// graph serving forever (Round G41c).
+async fn verify_finished(
+    engine: &Engine,
+    ns: &str,
+    key: &Key,
+    state: &NamespaceState,
+    finished: &Arc<Entry>,
+    old: &Arc<Entry>,
+    cancel: &HotCancellation,
+) -> bool {
+    // The overlap window: the first pass's graph keeps serving while the finished graph is
+    // replayed at the inherited effort, which is seconds at replay speed (a window of 512
+    // samples, climbing when it falls short).
+    let _ = replay(
+        engine,
+        ns,
+        key,
+        finished,
+        state,
+        Replay::Verify {
+            serving: old.clone(),
+        },
+    )
+    .await;
+    if cancel.cancelled() {
+        return false;
+    }
+    if swap_in(engine, key, finished, old) {
+        return true;
+    }
+    if !engine.0.stop.stopping()
+        && let Some(h) = engine
+            .0
+            .hot_graph
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        && h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, old))
+    {
+        h.rebuild = true;
+        h.retry = Instant::now() + RETRY;
+    }
+    false
+}
 /// Put the verified `finished` graph in place of `old`, the first pass's graph that has been
 /// serving (Round G41b). `false` when the finished graph has not been accepted at an effort, or the
 /// tier no longer serves `old` (retired, replaced, or gone). The finished graph takes the
 /// calibration of `old` (usable, cost ratio, sampled) and its own accepted effort. Every graph of
-/// the namespace's plan shares one controller, so the restarted window and the forgotten failed
-/// efforts apply to each tier under the same lock, or the next sample would write a sibling's old
+/// the namespace's plan shares one controller, so the restarted window applies to each tier under the same lock, or the next sample would write a sibling's old
 /// controller back over the finished graph's.
 fn swap_in(engine: &Engine, key: &Key, finished: &Arc<Entry>, old: &Arc<Entry>) -> bool {
     let mut entries = engine
@@ -1523,8 +1591,9 @@ fn swap_in(engine: &Engine, key: &Key, finished: &Arc<Entry>, old: &Arc<Entry>) 
         if c.quality.serving.is_none() {
             return false;
         }
+        // The window restarts, but the failed efforts stay: the finished graph earned its effort
+        // with its own controller (Round G41b), so any failure it holds was measured on this graph.
         c.quality.restart_window();
-        c.quality.forget_failures();
         c.usable = before.usable;
         c.graph_ratio = before.graph_ratio;
         c.sampled = before.sampled;
@@ -1567,7 +1636,9 @@ fn install_first_pass(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let h = entries.get_mut(key)?;
-        if cancel.cancelled() {
+        // A rebuild after a failed verification has a graph serving already: its first pass is
+        // no better than that, and the finished graph is verified against it instead.
+        if cancel.cancelled() || h.ready.is_some() {
             return None;
         }
         if let Some(effort) = h.effort {
