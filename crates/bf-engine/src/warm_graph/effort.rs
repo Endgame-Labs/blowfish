@@ -57,6 +57,12 @@ impl Effort {
     pub fn is_fresh(&self) -> bool {
         self.serving.is_none() && self.trial == MIN && self.bad == 0 && self.samples.is_empty()
     }
+    /// True once the controller has measured or accepted something: it holds samples, a serving
+    /// effort, or a failed lower bound. A controller that only `start_at` an inherited effort has
+    /// none of these.
+    pub fn has_evidence(&self) -> bool {
+        self.serving.is_some() || self.bad > 0 || !self.samples.is_empty()
+    }
     /// Forget the window (keeping the serving effort, the trial, and the failed lower bound), so
     /// the next samples measure the plan as it is now.
     pub fn restart_window(&mut self) {

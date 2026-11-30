@@ -69,11 +69,14 @@ pub(crate) async fn measure(
     config: &crate::EngineConfig,
     context: read_cache::ReadContext,
 ) {
-    let Some(mut keys) = scope.used.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+    if scope.candidate.is_some() {
+        return; // A verification measures recall only; the cost block is the serving graph's.
+    }
+    let Some(mut used) = scope.used.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;
     };
-    keys.sort();
-    keys.dedup();
+    used.sort_by(|a, b| a.0.cmp(&b.0));
+    used.dedup_by(|a, b| a.0 == b.0);
     // A query over a base and a delta can answer from the graphs of both tiers. The block's cost is
     // the whole plan's (every tier's graph against every tier's IVF), and each answering graph is
     // calibrated against it, so a store with a delta feeds the model like one without.
@@ -83,8 +86,14 @@ pub(crate) async fn measure(
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        keys.iter()
-            .map(|key| entries.get(key).and_then(|h| h.ready.clone()))
+        // Only the graphs that answered: one replaced since has no cost to record.
+        used.iter()
+            .map(|(key, entry)| {
+                entries
+                    .get(key)
+                    .and_then(|h| h.ready.clone())
+                    .filter(|ready| Arc::ptr_eq(ready, entry))
+            })
             .collect::<Option<Vec<_>>>()
     };
     let Some(entries) = entries.filter(|e| !e.is_empty()) else {

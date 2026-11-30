@@ -337,7 +337,7 @@ async fn source_identity_masks_wal_fallback_and_reservation_lifetimes() {
     /* a full effort window: Round G26 */
     {
         let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
-        *scope.used.lock().unwrap() = Some(vec![key.clone()]);
+        *scope.used.lock().unwrap() = Some(vec![(key.clone(), held.clone())]);
         held.calibration.lock().unwrap().trial_ratio = 0.1;
         scope.record_ivf_cpu(0.01);
         scope.feedback(1., 1.);
@@ -532,7 +532,7 @@ async fn source_identity_masks_wal_fallback_and_reservation_lifetimes() {
     // Check the abandonment contract independently of optional global admission pressure.
     let before_samples = delta.calibration.lock().unwrap().quality.len();
     let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
-    *scope.used.lock().unwrap() = Some(vec![delta_key.clone()]);
+    *scope.used.lock().unwrap() = Some(vec![(delta_key.clone(), delta.clone())]);
     scope.abandon();
     scope.record_ivf_cpu(1.);
     scope.feedback(0., 1.);
@@ -1314,7 +1314,7 @@ async fn shadowed_rows_stay_traversable_but_are_never_returned() {
     /* a full effort window: Round G26 */
     {
         let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
-        *scope.used.lock().unwrap() = Some(vec![key.clone()]);
+        *scope.used.lock().unwrap() = Some(vec![(key.clone(), held.clone())]);
         held.calibration.lock().unwrap().trial_ratio = 0.1;
         scope.record_ivf_cpu(0.01);
         scope.feedback(1., 1.);
@@ -2482,7 +2482,10 @@ async fn the_tiers_of_a_plan_share_one_effort_and_a_new_tier_adopts_it() {
     }
     let both = |ratio: f64| {
         let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
-        *scope.used.lock().unwrap() = Some(vec![key.clone(), other.clone()]);
+        *scope.used.lock().unwrap() = Some(vec![
+            (key.clone(), held.clone()),
+            (other.clone(), second.clone()),
+        ]);
         for entry in [&held, &second] {
             entry.calibration.lock().unwrap().trial_ratio = ratio;
         }
@@ -2492,7 +2495,7 @@ async fn the_tiers_of_a_plan_share_one_effort_and_a_new_tier_adopts_it() {
     // The base alone reaches an accepted effort: the plan is at parity over a full window.
     for _ in 0..512 {
         let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
-        *scope.used.lock().unwrap() = Some(vec![key.clone()]);
+        *scope.used.lock().unwrap() = Some(vec![(key.clone(), held.clone())]);
         held.calibration.lock().unwrap().trial_ratio = 0.1;
         scope.record_ivf_cpu(0.01);
         scope.feedback(1., 1.);
@@ -2734,14 +2737,18 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
         .unwrap()
         .insert(key.clone(), heat);
     // Nothing banked yet: the replay is a no-op and leaves the graph for the live sampler.
-    assert_eq!(replay(&e, "hot", &key, &entry, &state, false).await, 0);
+    assert_eq!(
+        replay(&e, "hot", &key, &entry, &state, Replay::Fresh).await,
+        0
+    );
     assert!(!entry.calibration.lock().unwrap().usable);
     for v in vectors.iter().take(300) {
         let q: QueryRequest = serde_json::from_value(
             json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
         )
         .unwrap();
-        e.0.hot_graph.offer("hot", "vector", state.created_at, &q);
+        e.0.hot_graph
+            .offer("hot", "vector", state.created_at, &q, Instant::now());
     }
     // A reservoir never grows past its bound, however many queries it is offered.
     for v in vectors.iter().cycle().take(BANK + 1000) {
@@ -2749,7 +2756,8 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
         )
         .unwrap();
-        e.0.hot_graph.offer("hot", "vector", state.created_at, &q);
+        e.0.hot_graph
+            .offer("hot", "vector", state.created_at, &q, Instant::now());
     }
     let bank = e.0.hot_graph.banked("hot", "vector", state.created_at);
     assert_eq!(bank.len(), BANK);
@@ -2763,7 +2771,16 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             .is_empty(),
         "a recreated namespace shares no queries with the old one"
     );
-    let replayed = replay(&e, "hot", &key, &entry, &state, false).await;
+    // Round G40d: a tier a recluster has replaced is no longer in the state, so its replay
+    // stops instead of feeding the controller from a sibling tier's graph.
+    let mut gone = key.clone();
+    gone.tier = "replaced-tier".into();
+    assert_eq!(
+        replay(&e, "hot", &gone, &entry, &state, Replay::Fresh).await,
+        0
+    );
+    assert_eq!(entry.calibration.lock().unwrap().quality.len(), 0);
+    let replayed = replay(&e, "hot", &key, &entry, &state, Replay::Fresh).await;
     {
         // Tiny exact-ish fixtures sit at parity, where the controller needs evidence; what the
         // replay owes is the samples, at the pace of the queries rather than of the sampler.
@@ -2777,11 +2794,434 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
     }
     // A graph that is usable already needs no replay.
     entry.calibration.lock().unwrap().usable = true;
-    assert_eq!(replay(&e, "hot", &key, &entry, &state, false).await, 0);
+    assert_eq!(
+        replay(&e, "hot", &key, &entry, &state, Replay::Fresh).await,
+        0
+    );
+    // Round G41b: a finished graph is verified while the serving graph keeps answering. Its samples
+    // feed its own controller and never the serving graph's, and it does not replace that graph
+    // until it has been accepted at an effort.
+    let finished = Arc::new(admitted_entry(&e, set).await);
+    finished.calibration.lock().unwrap().quality.start_at(100);
+    let serving_samples = entry.calibration.lock().unwrap().quality.len();
+    let verify_started = Instant::now();
+    let verifying = replay(
+        &e,
+        "hot",
+        &key,
+        &finished,
+        &state,
+        Replay::Verify {
+            serving: entry.clone(),
+        },
+    )
+    .await;
+    assert!(verifying > 0, "the candidate is replayed");
+    println!(
+        "candidate verification: {verifying} samples in {:.1} s (debug build), serving {:?}",
+        verify_started.elapsed().as_secs_f64(),
+        finished.calibration.lock().unwrap().quality.serving
+    );
+    {
+        // Accepting an effort (or moving to another) clears the window, so evidence is either.
+        let c = finished.calibration.lock().unwrap();
+        assert!(c.quality.len() > 0 || c.quality.serving.is_some() || c.quality.trial != 100);
+    }
+    assert_eq!(
+        entry.calibration.lock().unwrap().quality.len(),
+        serving_samples,
+        "a candidate's samples are not the serving graph's"
+    );
+    assert!(
+        e.0.hot_graph.entries.lock().unwrap()[&key]
+            .ready
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &entry)),
+        "the serving graph stays in place while the candidate is verified"
+    );
+    // Not accepted: no swap.
+    finished.calibration.lock().unwrap().quality = effort::Effort::new();
+    assert!(!swap_in(&e, &key, &finished, &entry));
+    // Accepted at the inherited effort: it takes the serving graph's place and calibration.
+    {
+        let mut c = finished.calibration.lock().unwrap();
+        c.quality.start_at(100);
+        for _ in 0..effort::WINDOW {
+            c.quality.observe(1., 1.);
+        }
+        assert_eq!(c.quality.serving, Some(100));
+    }
+    assert!(swap_in(&e, &key, &finished, &entry));
+    assert!(
+        e.0.hot_graph.entries.lock().unwrap()[&key]
+            .ready
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &finished))
+    );
+    assert!(finished.calibration.lock().unwrap().usable);
+    // The graph that was serving is no longer the tier's: nothing swaps it back in.
+    assert!(!swap_in(&e, &key, &finished, &entry));
     e.0.hot_graph.delete("hot");
     assert!(
         e.0.hot_graph
             .banked("hot", "vector", state.created_at)
             .is_empty()
     );
+}
+
+fn vector_query(v: &[f32]) -> QueryRequest {
+    serde_json::from_value(
+        json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
+    )
+    .unwrap()
+}
+/// Give a namespace's attribute one heat entry, as `observe` does before it offers a query.
+fn heat_for(cache: &Cache, ns: &str, generation: chrono::DateTime<chrono::Utc>, now: Instant) {
+    cache.entries.lock().unwrap().insert(
+        Key {
+            namespace: ns.into(),
+            generation,
+            attribute: "vector".into(),
+            tier: "t".into(),
+        },
+        Heat::new(now),
+    );
+}
+/// Round G40d: the idle sweeper frees the banks of the heat it drops, and an offer for a key whose
+/// heat is already gone (a prune ran between `observe` and `offer`) creates no bank.
+#[test]
+fn sweeper_frees_banks_and_offer_without_heat_creates_none() {
+    let cache = Cache::default();
+    let now = Instant::now();
+    let q = vector_query(&[0.5; 8]);
+    let generation = NamespaceState::default().created_at;
+    cache.offer("cold", "vector", generation, &q, now);
+    assert!(
+        cache.banks.lock().unwrap().is_empty(),
+        "no heat, no bank (a racing prune must not be undone by a late offer)"
+    );
+    heat_for(&cache, "cold", generation, now);
+    heat_for(&cache, "warm", generation, now + IDLE);
+    cache.offer("cold", "vector", generation, &q, now);
+    cache.offer("warm", "vector", generation, &q, now + IDLE);
+    assert_eq!(cache.banks.lock().unwrap().len(), 2);
+    cache.sweep_idle(now + IDLE + Duration::from_secs(1));
+    assert!(cache.banked("cold", "vector", generation).is_empty());
+    assert_eq!(cache.banked("warm", "vector", generation).len(), 1);
+    assert_eq!(cache.banks.lock().unwrap().len(), 1);
+    // The heat is gone, so a late offer does not bring the bank back.
+    cache.offer("cold", "vector", generation, &q, now + IDLE);
+    assert!(cache.banked("cold", "vector", generation).is_empty());
+}
+
+/// Round G40c: when all banks are held, the one offered to least recently gives way, so the 17th
+/// hot namespace gets a bank, and a bank is freed with its namespace's heat.
+#[test]
+fn banks_go_to_hot_namespaces_and_are_freed_when_the_heat_is() {
+    let cache = Cache::default();
+    let now = Instant::now();
+    let q = vector_query(&[0.5; 8]);
+    let generation = NamespaceState::default().created_at;
+    for n in 0..BANKS {
+        heat_for(&cache, &format!("n{n}"), generation, now);
+        cache.offer(
+            &format!("n{n}"),
+            "vector",
+            generation,
+            &q,
+            now + Duration::from_secs(n as u64),
+        );
+    }
+    // n0 stays hot: it is offered to again, so n1 is the one that has gone quiet.
+    cache.offer(
+        "n0",
+        "vector",
+        generation,
+        &q,
+        now + Duration::from_secs(100),
+    );
+    heat_for(&cache, "new", generation, now);
+    cache.offer(
+        "new",
+        "vector",
+        generation,
+        &q,
+        now + Duration::from_secs(101),
+    );
+    assert_eq!(cache.banked("new", "vector", generation).len(), 1);
+    assert_eq!(cache.banked("n0", "vector", generation).len(), 2);
+    assert!(
+        cache.banked("n1", "vector", generation).is_empty(),
+        "the stalest bank gave way"
+    );
+    assert_eq!(
+        cache
+            .banks
+            .lock()
+            .unwrap()
+            .values()
+            .map(BTreeMap::len)
+            .sum::<usize>(),
+        BANKS
+    );
+    // Pruned heat frees its bank at once.
+    let mut state = NamespaceState::default();
+    Arc::make_mut(&mut state.ann_tiers).insert("vector".into(), vec![tier_set("t")]);
+    let key = Key {
+        namespace: "n2".into(),
+        generation: state.created_at,
+        attribute: "vector".into(),
+        tier: "t".into(),
+    };
+    cache.entries.lock().unwrap().insert(key, Heat::new(now));
+    assert_eq!(cache.banked("n2", "vector", generation).len(), 1);
+    state.created_at += chrono::Duration::seconds(1);
+    cache.prune("n2", &state, now);
+    assert!(cache.banked("n2", "vector", generation).is_empty());
+    assert_eq!(
+        cache
+            .banks
+            .lock()
+            .unwrap()
+            .values()
+            .map(BTreeMap::len)
+            .sum::<usize>(),
+        BANKS - 1
+    );
+    // A bank's bytes are charged, and returned with it.
+    let held: u64 = cache
+        .banks
+        .lock()
+        .unwrap()
+        .values()
+        .flat_map(BTreeMap::values)
+        .map(|b| b.reservation.0)
+        .sum();
+    assert!(held >= 16 * BankedQuery::new(&q).unwrap().bytes());
+    cache.delete("n0");
+    cache.clear();
+    assert!(cache.banks.lock().unwrap().is_empty());
+}
+#[test]
+fn a_banked_query_costs_its_vector_and_little_else() {
+    for dims in [768usize, 1024] {
+        let q = vector_query(&vec![0.25; dims]);
+        let each = BankedQuery::new(&q).unwrap().bytes();
+        let bank = each * BANK as u64;
+        println!("bank at {dims} dims: {each} bytes a query, {bank} bytes a bank");
+        assert!(each < (dims * 4 + 256) as u64);
+    }
+}
+/// Round G40c: the replay's cursor moves past failed plans, so a small bank must stop after one
+/// pass of the cursor, not after that many counted samples.
+#[test]
+fn a_pass_of_a_small_bank_never_repeats_a_query_within_a_trial() {
+    let len = 40;
+    let offset = 7;
+    let mut pass = Pass::default();
+    let mut seen = BTreeSet::new();
+    let mut ran = 0;
+    for i in 0..len * REPLAY_ROUNDS {
+        if pass.spent(64, i, len) {
+            break;
+        }
+        ran += 1;
+        // Every other plan fails after the cursor moved: it is not a sample.
+        if i % 2 == 1 {
+            continue;
+        }
+        assert!(seen.insert((i + offset) % len), "query counted twice");
+    }
+    assert_eq!(ran, len);
+    // A new trial starts a new pass wherever the cursor is.
+    assert!(!pass.spent(80, len + 3, len));
+    assert!(pass.spent(80, len + 3 + len, len));
+}
+/// Round G40c: a tier that starts at an inherited effort (no samples, nothing accepted) sorts
+/// before its sibling, and must not replace the sibling's serving effort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_that_starts_at_an_inherited_effort_does_not_wipe_a_serving_sibling() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, _vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let newer = Key::new("hot", &state, "vector", set);
+    let sibling = Key {
+        tier: format!("{}-delta", newer.tier),
+        ..newer.clone()
+    };
+    assert!(newer < sibling);
+    let second = Arc::new(admitted_entry(&e, set).await);
+    for (k, entry) in [(&newer, &held), (&sibling, &second)] {
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 100.;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(entry.clone());
+        e.0.hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .insert(k.clone(), heat);
+        let mut c = entry.calibration.lock().unwrap();
+        c.quality = effort::Effort::new();
+        c.build_seconds = 1.;
+    }
+    let sample = |keys: Vec<Key>| {
+        let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+        *scope.used.lock().unwrap() = Some(
+            keys.into_iter()
+                .map(|k| {
+                    let entry = if k == newer { &held } else { &second };
+                    (k, entry.clone())
+                })
+                .collect(),
+        );
+        for entry in [&held, &second] {
+            entry.calibration.lock().unwrap().trial_ratio = 0.1;
+        }
+        scope.record_ivf_cpu(0.01);
+        scope.feedback(1., 1.);
+    };
+    for _ in 0..512 {
+        sample(vec![sibling.clone()]);
+    }
+    let serving = second.calibration.lock().unwrap().quality.serving;
+    assert!(serving.is_some());
+    // The first-sorting tier is a replacement that began at an inherited effort.
+    held.calibration.lock().unwrap().quality = {
+        let mut q = effort::Effort::new();
+        q.start_at(serving.unwrap().max(65) + 1);
+        q
+    };
+    assert!(!held.calibration.lock().unwrap().quality.is_fresh());
+    sample(vec![newer.clone(), sibling.clone()]);
+    for entry in [&held, &second] {
+        assert_eq!(
+            entry.calibration.lock().unwrap().quality.serving,
+            serving,
+            "the serving effort survives the new tier"
+        );
+    }
+    let mut entries = e.0.hot_graph.entries.lock().unwrap();
+    entries.remove(&newer);
+    entries.remove(&sibling);
+}
+/// Round G41b: the swap restarts the window and forgets the failed efforts of every tier of the
+/// plan, under one lock. The tiers share one controller (`feedback` writes the first one with
+/// evidence into all of them), so a sibling left as it was would be copied back over the finished
+/// graph's by the next sample.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_forgets_failed_efforts_for_every_tier_of_the_plan() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, _vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let sibling = Key {
+        tier: format!("{}-delta", key.tier),
+        ..key.clone()
+    };
+    let second = Arc::new(admitted_entry(&e, set).await);
+    let finished = Arc::new(admitted_entry(&e, set).await);
+    for (k, entry) in [(&key, &held), (&sibling, &second)] {
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 100.;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(entry.clone());
+        e.0.hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .insert(k.clone(), heat);
+    }
+    // The plan's controller: accepted at 100, then a lower trial that failed.
+    let mut shared = effort::Effort::new();
+    shared.start_at(100);
+    for _ in 0..effort::WINDOW {
+        shared.observe(1., 1.);
+    }
+    assert_eq!(shared.serving, Some(100));
+    for _ in 0..200 {
+        shared.observe(0.5, 1.);
+    }
+    assert_ne!(
+        shared.trial, 80,
+        "a failed trial moved the walk off the step below"
+    );
+    for entry in [&held, &second] {
+        entry.calibration.lock().unwrap().quality = shared.clone();
+    }
+    {
+        let mut c = finished.calibration.lock().unwrap();
+        c.quality.start_at(100);
+        for _ in 0..effort::WINDOW {
+            c.quality.observe(1., 1.);
+        }
+    }
+    assert!(swap_in(&e, &key, &finished, &held));
+    for entry in [&finished, &second] {
+        let c = entry.calibration.lock().unwrap();
+        assert_eq!(c.quality.serving, Some(100));
+        assert_eq!(
+            c.quality.trial, 80,
+            "the walk below the serving effort starts over"
+        );
+        assert_eq!(c.quality.len(), 0, "the window restarted");
+    }
+    // The next sample of the plan keeps it that way: no tier writes the old controller back.
+    let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+    *scope.used.lock().unwrap() = Some(vec![
+        (key.clone(), finished.clone()),
+        (sibling.clone(), second.clone()),
+    ]);
+    scope.feedback(1., 1.);
+    for entry in [&finished, &second] {
+        let c = entry.calibration.lock().unwrap();
+        assert_eq!(c.quality.trial, 80);
+        assert_eq!(c.quality.serving, Some(100));
+        assert_eq!(c.quality.len(), 1);
+    }
+    let mut entries = e.0.hot_graph.entries.lock().unwrap();
+    entries.remove(&key);
+    entries.remove(&sibling);
+}
+/// Round G41b: feedback is keyed by tier, so a sample taken on a graph that has been replaced since
+/// (in flight at a swap) must not count for its replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sample_taken_on_a_replaced_graph_is_not_credited_to_its_replacement() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, _vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let replaced = Arc::new(admitted_entry(&e, set).await);
+    let mut heat = Heat::new(Instant::now());
+    heat.rate = 100.;
+    heat.ivf_seconds = 1.;
+    heat.ready = Some(held.clone());
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .insert(key.clone(), heat);
+    let sample = |on: &Arc<Entry>| {
+        let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+        *scope.used.lock().unwrap() = Some(vec![(key.clone(), on.clone())]);
+        scope.feedback(1., 1.);
+    };
+    sample(&replaced);
+    assert_eq!(held.calibration.lock().unwrap().quality.len(), 0);
+    assert_eq!(replaced.calibration.lock().unwrap().quality.len(), 0);
+    sample(&held);
+    assert_eq!(held.calibration.lock().unwrap().quality.len(), 1);
+    e.0.hot_graph.entries.lock().unwrap().remove(&key);
 }

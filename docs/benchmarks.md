@@ -23354,6 +23354,47 @@ Cost of the round: about 2.3 hours of a c6in.2xlarge (about 1 US dollar). Instan
 
 Not tested: Graviton, and a fresh arm with the warmer off (to measure what the existing warmer saves).
 
+## Round C53: the local fresh-process cold penalty (root cause first; the disk-lock fix ships, but the fresh gap is not closed)
+
+**Answer: the disk index lock is real contention but not the cause. Taking file creation, writes, and renames out from under it makes cache-cold 10M ANN 1.07 times faster (234 to 218 ms p50) and leaves fresh and warm unchanged (264.5 against 264.2 ms and 23.1 against 23.0 ms). The brief's bar, fresh p50 at least 1.2 times faster, was not met, so I stopped at the cause and the lock fix. I do not have the cause of the rest of the gap.**
+
+Setup: one on-demand c6in.2xlarge (x86, Ubuntu 24.04) in us-west-2, S3, `blowfish-scale-server` release builds of v0.1.103 (baseline) and this branch, the retained C5 10M layout (read only, 48 probes, strong consistency, a distinct query per run). Harness: `bench/c50/measure.py`, which this round extended with `--proc` (CPU ticks, page faults, context switches, and threads per query), `--metrics` (object-store requests and their mean latency per query), `--keep-logs`, and two arms: `warm` (each query is run once, then measured again) and `restart` (a new process over a disk cache and ANN stage kept from a seed run). Baseline and candidate ran alternately on the same box.
+
+### The final paired A/B (3 rounds, 20 runs each, 60 runs per cell, 10M ANN)
+
+| Arm | v0.1.103 p50 / p90 ms | This branch p50 / p90 ms | p50 per round, base then branch |
+| --- | ---: | ---: | --- |
+| Fresh process (1.5 s settle) | 264.5 / 301.8 | 264.2 / 317.3 | 289, 255, 251 then 278, 260, 254 |
+| Cache-cold, warm process | 234.0 / 276.5 | 217.7 / 269.7 | 244, 224, 227 then 221, 216, 221 |
+| Warm | 23.1 / 34.1 | 23.0 / 30.3 | 24, 22, 23 then 23, 23, 23 |
+
+Answers (IDs and distances) were identical for all 20 queries across all 18 cells. The fresh-to-cache-cold gap on this box was 30 to 65 ms (C50 measured 146 ms on a different day), and the baseline's fresh p50 moved between 240 and 332 ms from one run of 20 to the next, so single comparisons under about 40 ms are noise: every claim below comes from alternating runs.
+
+### What the stage trace and the request trace say
+
+With `BF_TRACE_STAGES` and `BF_TRACE_READS`, the same query in the two arms reads the same objects: 423 against 360, 770 against 789, and 418 against 409 GETs, and about the same bytes. The mean S3 request latency is the same too (28 to 31 ms in both arms, from the `blowfish_object_store_request_seconds` histogram). What differs is the shape: the fresh query's read waves take 1.5 to 2 times longer. Measured from the manifest's arrival, the first leaf wave ends at 90 against 35 ms, the scans at 134 against 89 ms, and the rerank vectors at 325 against 228 ms. The per-request p90 is 56 to 70 ms fresh against 34 to 57 ms cache-cold, and the last request is issued 25 to 35 ms later. The process uses the same CPU (utime plus stime 80 to 100 ticks against 70 to 110), so it is waiting, not computing. It takes more minor page faults (48 thousand against 26 thousand) and creates 8 to 108 threads during the query (cache-cold: 0 to 25).
+
+### The hypotheses, each tested
+
+| Hypothesis | Test | Result |
+| --- | --- | --- |
+| The disk cache's index lock queues reads behind fills (Sol) | An instrumented build timed every lock acquisition in one fresh query | Real: 402 lookup acquisitions waited 1.86 s in total (mean 4.6 ms, max 28 ms) and 343 fill batches waited 1.33 s (max 38 ms), while the fills held the lock only 124 ms in total |
+| ... and that wait is the fresh penalty | A temporary switch that skipped every disk fill, fresh arm, 3 paired rounds of 20 | **No.** p50 254, 274, and 264 ms with fills against 252, 274, and 258 without |
+| Lazy initialization (thread pools, arenas) that a startup warm-up would hide (Neon) | Pre-spawn 400 blocking threads at startup, fresh arm, 2 paired rounds of 20 | No: 305 and 281 ms against 298 and 278 |
+| New S3 connections | C50 | No (7 percent of the gap) |
+| TCP receive window autotuning on fresh connections | `tcp_rmem` default raised from 128 KB to 4 MB, 2 paired rounds | No: 262 and 279 ms against 288 and 271 |
+| Pool connections warmed with HEADs carry no data (slow start) | The warmer issued a 256 KB ranged GET of a real object per connection instead of a HEAD, 3 paired rounds | About 1.05 times (288 to 260, 278 to 271, 281 to 269 ms). It moves 64 MB per refresh, so I did not keep it |
+| The first query's ANN stage build (HEAD of 55 slabs, then a 1.85 GB download and encode) competes with it | The build delayed by 3 s, fresh arm, 3 paired rounds | 1.05 to 1.13 times (332 to 294, 310 to 275, 299 to 284 ms). `perf` shows `local_ann_codec::encode` alone at about 29 CPU-ms per fresh query. A bounded version (the build waits up to 2 s for query permits) gave 289 to 278, 255 to 260, and 251 to 254 ms in the final A/B, nothing measurable, and I dropped it |
+| The disk cache or ANN stage contents differ | A `restart` arm: a new process over a disk cache and stage kept from a seed run, 8 runs | p50 about 277 ms, the same as fresh, so what is on disk is not the difference |
+
+What is left: the stage build is the one fresh-only background activity I found, and it is worth about 30 ms in isolation. The rest looks like per-request tail latency in the first waves of a new process, which I could not tie to connections, TCP windows, threads, page faults, or CPU. A packet capture comparing a fresh and a cache-cold wave would be the next step.
+
+### What shipped
+
+`crates/bf-storage/src/disk.rs` and `cache.rs`: a disk fill no longer holds the index lock while it creates, writes, and renames its files. `Disk::reserve` (under the lock) evicts, claims the name, and counts the bytes against the budget; `Reservation::write` creates, fills, and renames the file with no lock held; `Disk::commit` (under the lock) publishes the entry, or gives the bytes back after a failed write. Lookups only ever see completed files (the rename is atomic and the entry appears after it), and a name that is cached or in flight is never reserved twice. No setting (SPEC 25). Tests (`disk::tests`): `concurrent_fills_and_reads_never_see_a_partial_file` (4 writers and 4 readers over 400 blocks: every located block reads back complete and correct, every filled block is found afterwards, the byte count is exact, and no `.tmp` file is left), `a_reserved_block_is_invisible_until_commit_and_not_reserved_twice`, `a_failed_write_returns_its_bytes_and_leaves_no_file`, and `reservations_count_against_the_budget_and_evict_old_blocks`.
+
+Cost: about 1.4 hours of a c6in.2xlarge (roughly 0.65 US dollars). Instance, key pair, and security group deleted; nothing was written to the bucket.
+
 ## Round BW39: a streaming positional join for `ContainsTokenSequence` (0.30 to 0.37 times the matcher CPU, 1.4 to 1.7 times q/s on common phrases, identical answers)
 
 ### What shipped
@@ -23783,3 +23824,24 @@ It misses the same bar of 5 percent on foreground p90 (cutovers 1 and 2: 57.8 an
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean. Debug `cargo test --workspace`: see the report. macOS: `cargo check --workspace --all-targets` on the M4.
 
 **What is not proven:** one run per arm (three cutovers each); the control is G40b, not a release (v0.1.104 has neither G40 nor G40b); the settled efforts above; recluster after growth is not measured (the harness only repacks); the borrowing arm's cause is a hypothesis; the pass-two beam was tuned on the full tier in process, not on repacked tiers.
+
+## Round G40c: fixes before G40 and G40b merge
+
+An independent review of the replay bank found six things; all are fixed in `warm_graph.rs`.
+
+- **Banks:** only a namespace with a heat entry is banked, a bank is freed when its attribute's heat is pruned (after a replacement tier's heat is inserted, so a recluster keeps its bank), and when all 16 are held the one offered to least recently gives way.
+- **Cost:** a banked query is its f32 vector and four small parameters, copied with no lock held and looked up by borrowed key. Bytes are charged to the warm memory budget: 4,096 queries are 4,096 × (vector + about 100 bytes), so about 16.8 MB per full bank at 1,024 dimensions and 12.6 MB at 768.
+- **Replay:** it stops after one pass of the cursor within a trial (failed plans move the cursor too), reads the namespace's current state first, and waits half of each sample's time (at most 20 ms) with the query slot released. I did not measure foreground p90 under replay.
+- **Effort adoption:** a tier started at an inherited effort holds no evidence; the controller with samples or a serving effort now leads, so a first-sorting new tier cannot wipe its sibling's serving effort (the test fails on the old selection).
+
+### Round G41b: the finished graph earns its effort before it replaces the first pass's
+
+A review of G41's staged swap found that no query ever sees mixed links, and asked for five fixes (in `warm_graph.rs`, local, no M4 run; G42 has the M4):
+
+1. **Verify before the swap.** The finished graph no longer takes `serving`, `usable`, and `graph_ratio` from the pass-one graph on trust. It starts as a candidate at the effort the pass-one graph serves at (`start_at`: its first acceptance must clear the lower confidence bound), and is replayed from the bank while the pass-one graph keeps serving. Candidate queries walk the candidate in place of the tier's ready graph and feed only the candidate's own controller. It is swapped in when it is accepted, and when it falls short it climbs from there. The overlap window is one replay: a 512-sample window at replay speed, a few seconds on the M4, longer if it has to climb. A candidate that never earns an effort is dropped (the bank bounds the replay), the pass-one graph keeps serving under the live sampler, and the next build waits for RETRY. After the swap the existing walk-down replay runs as before.
+2. **The pass-one graph is dropped as soon as the swap is done.** Its links (about 400 MB at 2.68M rows) and its charge no longer outlive the swap by the length of the walk-down replay.
+3. **One reset for every tier.** `restart_window` and `forget_failures` apply to every tier of the plan under the swap's one lock. Before, only the finished entry was reset, and the next sample wrote the first sibling's old controller (with its failed efforts) over it.
+4. **A sample belongs to the graph that took it.** `Scope.used` records the entry with its key, and feedback and cost blocks drop a sample whose entry is no longer the tier's ready graph (one in flight at a swap).
+5. **A retired pass-one graph no longer discards the finished one.** When the usefulness test retires the pass-one graph while the last pass runs, the finished graph is installed as a new graph (starting at no inherited effort) and goes on to its own verdict.
+
+**Check:** the install path of the pass-one graph is unchanged (the verification starts after the build finishes), so install-to-serving is G41's, and install-to-finished-serving gains the one replay window. In process on the 2,500-row test fixture (debug build, 16-d, which is far harder on a graph than NQ: the candidate climbed from 100 to 387), the candidate replay took 3,642 samples in 56.8 s; the tests are `a_swap_forgets_failed_efforts_for_every_tier_of_the_plan`, `a_sample_taken_on_a_replaced_graph_is_not_credited_to_its_replacement`, and the verification section of `replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded`. M4 numbers for the overlap window come with G42.

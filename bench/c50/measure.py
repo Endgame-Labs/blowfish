@@ -3,6 +3,7 @@
 Arms (one cold query per run, a distinct query each run):
   fresh      a new server process and an empty disk cache for every query (settle seconds after readiness)
   cachecold  one server; POST /_bench/drop_caches before each query (process and connections stay warm)
+  warm       one server; each query is run once, then measured again with its caches warm
   idle       one server; drop caches, then sit idle for --idle seconds, then query
 
 With --strace the server runs under `strace -f -e trace=connect --seccomp-bpf`, and each run records how
@@ -42,9 +43,10 @@ def estab_s3():
 
 class Server:
     def __init__(self, a, work, tag):
-        self.a, self.work = a, work
-        shutil.rmtree(work, ignore_errors=True)
-        (work / "cache").mkdir(parents=True)
+        self.a, self.work, self.tag = a, work, tag
+        if not (a.arm == "restart" and work.exists()):  # a restart keeps its disk cache and ANN stage
+            shutil.rmtree(work, ignore_errors=True)
+        (work / "cache").mkdir(parents=True, exist_ok=True)
         cfg = {"url": a.url, "region": a.region, "read_only": True,
                "cache": {"memory_bytes": int(a.memory_gib * 2**30), "disk_bytes": 48 * 2**30,
                          "disk_dir": str(work / "cache"), "block_size": 4000, "max_coalesce_blocks": 512,
@@ -95,17 +97,58 @@ class Server:
             except subprocess.TimeoutExpired:
                 continue
         self.log.close()
+        if self.a.keep_logs:
+            shutil.copy(self.work / "server.log", self.a.keep_logs / f"server-{self.tag}.log")
+
+
+def proc_stats(pid):
+    """CPU ticks, page faults, and context switches of a process (all threads) from /proc."""
+    f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    out = {"utime": int(f[11]), "stime": int(f[12]), "minflt": int(f[7]), "majflt": int(f[9])}
+    vol = invol = 0
+    for t in Path(f"/proc/{pid}/task").iterdir():
+        for line in (t / "status").read_text().splitlines():
+            if line.startswith("voluntary_ctxt_switches"):
+                vol += int(line.split()[1])
+            elif line.startswith("nonvoluntary_ctxt_switches"):
+                invol += int(line.split()[1])
+    threads = int(next(l for l in Path(f"/proc/{pid}/status").read_text().splitlines() if l.startswith("Threads:")).split()[1])
+    out.update(vol=vol, invol=invol, threads=threads)
+    return out
+
+
+def scrape_requests():
+    """Per-op (count, summed seconds) of object-store requests from the server's /metrics."""
+    out = {}
+    for line in http("GET", "/metrics").decode().splitlines():
+        m = re.match(r'blowfish_object_store_request_seconds_(sum|count)\{.*op="(\w+)".*\}\s+([0-9.e+-]+)', line)
+        if m:
+            out.setdefault(m[2], {})[m[1]] = float(m[3])
+    return out
 
 
 def one(a, srv, item):
     estab = estab_s3()
+    mbefore = scrape_requests() if a.metrics else None
+    before = proc_stats(srv.proc.pid) if a.proc else None
     t0 = time.time()
     t = time.monotonic()
     body = http("POST", f"/v2/namespaces/{a.namespace}/query", item["request"])
     ms = (time.monotonic() - t) * 1000
     t1 = time.time()
     rows = json.loads(body).get("rows", [])
-    return {"query_id": item["query_id"], "ms": ms, "t0": t0, "t1": t1, "estab_before": estab,
+    reqs = None
+    if mbefore is not None:
+        mafter = scrape_requests()
+        reqs = {op: {"n": v["count"] - mbefore.get(op, {}).get("count", 0),
+                     "mean_ms": 1000 * (v["sum"] - mbefore.get(op, {}).get("sum", 0))
+                                / max(1, v["count"] - mbefore.get(op, {}).get("count", 0))}
+                for op, v in mafter.items() if v["count"] > mbefore.get(op, {}).get("count", 0)}
+    proc = None
+    if before:
+        after = proc_stats(srv.proc.pid)
+        proc = {k: after[k] - before[k] for k in after}
+    return {"proc": proc, "reqs": reqs, "query_id": item["query_id"], "ms": ms, "t0": t0, "t1": t1, "estab_before": estab,
             "ids": [r.get("id") for r in rows], "dists": [r.get("$dist") for r in rows]}
 
 
@@ -114,13 +157,19 @@ def main():
     p.add_argument("--binary", required=True); p.add_argument("--url", required=True)
     p.add_argument("--region", required=True); p.add_argument("--namespace", required=True)
     p.add_argument("--workload", type=Path, required=True)
-    p.add_argument("--arm", choices=["fresh", "cachecold", "idle"], required=True)
+    p.add_argument("--arm", choices=["fresh", "cachecold", "idle", "warm", "restart"], required=True)
     p.add_argument("--runs", type=int, default=20); p.add_argument("--settle", type=float, default=1.5)
     p.add_argument("--idle", type=float, default=90); p.add_argument("--probes", type=int, default=48)
     p.add_argument("--memory-gib", type=float, default=4); p.add_argument("--strace", action="store_true")
     p.add_argument("--env", action="append", default=[]); p.add_argument("--work", type=Path, default=Path("work"))
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--stage-wait", type=float, default=30, help="restart arm: seconds the seed run waits for staging")
+    p.add_argument("--metrics", action="store_true", help="record object-store request counts and mean latency per query")
+    p.add_argument("--proc", action="store_true", help="record CPU ticks, page faults, and context switches per query")
+    p.add_argument("--keep-logs", type=Path, help="copy each server's log here (for BF_TRACE_STAGES runs)")
     a = p.parse_args()
+    if a.keep_logs:
+        a.keep_logs.mkdir(parents=True, exist_ok=True)
     items = json.loads(a.workload.read_text())[: a.runs]
     rows, srv = [], None
     try:
@@ -132,7 +181,21 @@ def main():
                 r["connects"] = srv.connects(r["t0"], r["t1"])
                 r["connects_startup"] = srv.connects(0, r["t0"])
                 rows.append(r); srv.stop(); srv = None
-                print(json.dumps({k: r[k] for k in ("ms", "connects", "estab_before")}), flush=True)
+                print(json.dumps({k: r[k] for k in ("ms", "connects", "estab_before", "proc", "reqs")}), flush=True)
+        elif a.arm == "restart":
+            # Seed a disk cache and ANN stage, then restart the process over it before every query.
+            shutil.rmtree(a.work, ignore_errors=True)
+            srv = Server(a, a.work, "seed")
+            one(a, srv, items[-1])
+            time.sleep(a.stage_wait)
+            srv.stop()
+            for i, item in enumerate(items):
+                srv = Server(a, a.work, f"{i}")
+                time.sleep(a.settle)
+                r = one(a, srv, item)
+                r["connects"] = srv.connects(r["t0"], r["t1"])
+                rows.append(r); srv.stop(); srv = None
+                print(json.dumps({k: r[k] for k in ("ms", "connects", "estab_before", "proc", "reqs")}), flush=True)
         else:
             srv = Server(a, a.work, "all")
             time.sleep(a.settle)
@@ -142,10 +205,14 @@ def main():
                 http("POST", "/_bench/drop_caches")
                 if a.arm == "idle":
                     time.sleep(a.idle)
+                if a.arm == "warm":  # run the query once to warm every cache, then measure it again
+                    http("POST", "/_bench/drop_caches")
+                    one(a, srv, item)
+                    time.sleep(a.settle)
                 r = one(a, srv, item)
                 r["connects"] = srv.connects(r["t0"], r["t1"])
                 rows.append(r)
-                print(json.dumps({k: r[k] for k in ("ms", "connects", "estab_before")}), flush=True)
+                print(json.dumps({k: r[k] for k in ("ms", "connects", "estab_before", "proc", "reqs")}), flush=True)
     finally:
         if srv:
             srv.stop()
