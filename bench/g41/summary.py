@@ -17,6 +17,7 @@ for path in sys.argv[1:]:
     finals = sorted(set(r["t"] for r in rows if r["kind"] == "final"))
     print(path)
     first_built = next((t for t in built), None)
+    pooled = []
     for n, t0 in enumerate(installs[:3], 1):
         served = next((t for t in serving if t > t0), None)
         last = next((t for t in built if t > t0), None)
@@ -29,5 +30,9 @@ for path in sys.argv[1:]:
         print(f"  cutover {n}: install to serving {served - t0:.0f}s, install to final graph {last - t0:.0f}s")
         print(f"    p90 ms: install to final {mean([d['p90'] for d in build]):.1f}, after serving {mean([d['p90'] for d in after_serv]):.1f}, "
               f"after final {mean([d['p90'] for d in after_final]):.1f}")
+        print(f"    after final: {mean([d['qps'] for d in after_final]):.0f} q/s, {mean([d['cpu_us_per_query'] for d in after_final]):.0f} cpu us/query, "
+              f"p50 {mean([d['p50'] for d in after_final]):.1f} ms; windows in install-to-final: {len(build)}")
+        pooled.extend(d['p90'] for d in build)
         print(f"    recall@10: after serving {mean([d['recall'] for d in after_serv]):.4f}, after final {mean([d['recall'] for d in after_final]):.4f}; "
               f"peak RSS {max(d['rss_mib'] for d in both)} MiB; q/s window {mean([d['qps'] for d in both]):.0f}")
+    print(f"  pooled p90 over every 10 s window from install to the final graph, three cutovers: {mean(pooled):.1f} ms ({len(pooled)} windows)")
