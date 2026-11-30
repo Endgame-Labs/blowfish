@@ -46,6 +46,10 @@ fn row(id: u64, tag: &str) -> Value {
     json!({"id":id,"vector":vector(id),"n":id % 7,
            "text":format!("{tag} common word{} alpha{}", id % 50, id % 9)})
 }
+/// The tests of this file run one at a time: speculation is limited to one run per process (a
+/// speculation that finds the slot taken is skipped), so tests running side by side would starve
+/// each other's speculations and the read counts they assert.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn write(e: &Engine, body: Value) {
     e.write("s", serde_json::from_value::<WriteRequest>(body).unwrap())
         .await
@@ -201,6 +205,7 @@ async fn fresh_tail(e: &Engine) {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_query_after_a_held_tail_reads_nothing_new() {
+    let _serial = SERIAL.lock().await;
     for kind in ["ann", "annf", "bm1", "bm3"] {
         for tail in [false, true] {
             let (probe, e) = probed().await;
@@ -255,6 +260,7 @@ async fn all_kinds(probe: &Arc<Probe>) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_tail_and_untouched_tail_return_the_checkpoint_rows() {
+    let _serial = SERIAL.lock().await;
     let (probe, e) = probed().await;
     let answers = all_kinds(&probe).await;
     assert_eq!(ids(&answers[0])[0], json!(77));
@@ -264,6 +270,7 @@ async fn no_tail_and_untouched_tail_return_the_checkpoint_rows() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tail_overwrites_deletes_and_patches_shadow_the_speculated_rows() {
+    let _serial = SERIAL.lock().await;
     let (probe, e) = probed().await;
     // 77 is the query vector itself (the nearest row), and 7, 57, and 107 match "word7".
     write(
@@ -294,6 +301,7 @@ async fn tail_overwrites_deletes_and_patches_shadow_the_speculated_rows() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conditional_writes_and_delete_by_filter_in_the_tail() {
+    let _serial = SERIAL.lock().await;
     let (probe, e) = probed().await;
     // 77 % 7 = 0, so the condition holds and the row is overwritten (its vector moves away).
     write(
@@ -322,6 +330,7 @@ async fn conditional_writes_and_delete_by_filter_in_the_tail() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tail_that_changes_the_schema_matches_the_reference() {
+    let _serial = SERIAL.lock().await;
     let (probe, e) = probed().await;
     write(
         &e,
@@ -353,6 +362,7 @@ async fn tail_that_changes_the_schema_matches_the_reference() {
 /// extra winners): the answer must still be the warm answer, with none of the deleted rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tail_that_deletes_more_winners_than_the_pool_slack_gives_the_same_answer() {
+    let _serial = SERIAL.lock().await;
     let (probe, e) = probed().await;
     let query = vector(77);
     let dist = |id: u64| -> f32 {
