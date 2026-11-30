@@ -263,6 +263,17 @@ impl Drop for Waiting {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
+            // A wake the inner future got while this waiter held the poll lock may have been
+            // consumed by a waiter that then failed `try_lock` and went to sleep, with this
+            // waiter's own re-poll request as the only thing left to run it. If this waiter is
+            // cancelled before that re-poll, hand the wake on: every registered waiter wakes and
+            // one takes over the polling. A spurious wake costs only a re-poll. Handing off from
+            // `Drop` covers both the flag-set return and the yield return with one rule, and
+            // needs no extra state: `notified` is only cleared by a poller right before it polls.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.group.out.get().is_none() && self.group.wakers.notified.load(Ordering::SeqCst) {
+                self.group.wakers.wake_all();
+            }
         }
     }
 }
@@ -307,6 +318,9 @@ impl std::future::Future for Waiting {
                 Ok(slot) => slot,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
+                    // Order the failed lock attempt before the re-check (store buffering with
+                    // the poller's unlock and its final `notified` load).
+                    std::sync::atomic::fence(Ordering::SeqCst);
                     // Another waiter is polling. The result is stored under the lock, before
                     // the wake, so look once more now that this waiter is registered.
                     return match group.out.get() {
@@ -349,6 +363,7 @@ impl std::future::Future for Waiting {
                                 continue;
                             }
                             drop(slot);
+                            std::sync::atomic::fence(Ordering::SeqCst);
                             cx.waker().wake_by_ref();
                             return Poll::Pending;
                         }
@@ -370,6 +385,9 @@ impl std::future::Future for Waiting {
                 }
             }
             drop(slot);
+            // Pairs with the fence after a failed `try_lock`: either that waiter sees the
+            // result (or the unlocked mutex), or this load sees the wake.
+            std::sync::atomic::fence(Ordering::SeqCst);
             // A wake that landed after the check above, while the lock was still held, may have
             // reached a waiter that failed `try_lock`: take over the polling for it.
             if group.wakers.notified.load(Ordering::SeqCst) {
@@ -1633,6 +1651,99 @@ mod group_tests {
         let mut other = second.lock().unwrap().take().unwrap();
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(other.as_mut().poll(&mut cx).is_ready());
+    }
+
+    /// Polls `other` once with `waker` and keeps it in `keep`.
+    fn poll_once(
+        group: &Arc<Group>,
+        waker: &std::task::Waker,
+        keep: &Mutex<Option<std::pin::Pin<Box<Waiting>>>>,
+    ) {
+        let mut slot = keep.lock().unwrap();
+        let other = slot.get_or_insert_with(|| {
+            Box::pin(Waiting {
+                group: group.clone(),
+                key: None,
+            })
+        });
+        assert!(
+            other
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(waker))
+                .is_pending()
+        );
+    }
+
+    /// Lost-wakeup regression: the poller's wake is consumed by a waiter that fails `try_lock`,
+    /// and the poller is cancelled before its re-poll. Dropping it must wake the other waiter.
+    #[test]
+    fn a_dropped_poller_hands_its_wake_to_the_waiter() {
+        let stored = Arc::new(Mutex::new(None));
+        let polls = Arc::new(AtomicU64::new(0));
+        let group = Group::new(scripted(1, stored.clone(), polls));
+        let counted = Arc::new(Counting(AtomicU64::new(0)));
+        let waker = std::task::Waker::from(counted.clone());
+        let late: Arc<Mutex<Option<std::pin::Pin<Box<Waiting>>>>> = Arc::default();
+        let (inner_group, inner_late, inner_waker) = (group.clone(), late.clone(), waker.clone());
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *group.hook.lock().unwrap() = Some(Arc::new(move |point: &str| {
+            if point == "before_unlock" && !fired.swap(true, Ordering::SeqCst) {
+                // L registers and fails try_lock, W wakes the inner future (draining L),
+                // L is polled again, registers, fails try_lock, and sleeps.
+                poll_once(&inner_group, &inner_waker, &inner_late);
+                stored.lock().unwrap().clone().unwrap().wake_by_ref();
+                poll_once(&inner_group, &inner_waker, &inner_late);
+            }
+        }));
+        let mut first = Box::pin(Waiting {
+            group: group.clone(),
+            key: None,
+        });
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let before = counted.0.load(Ordering::SeqCst);
+        assert_eq!(before, 1, "only W's wake so far");
+        drop(first); // cancelled before its re-poll
+        assert!(
+            counted.0.load(Ordering::SeqCst) > before,
+            "the waiter was never woken: lost wakeup"
+        );
+        let mut late = late.lock().unwrap().take().unwrap();
+        assert!(late.as_mut().poll(&mut cx).is_ready());
+    }
+
+    /// The same hole on the yield-after-8-re-polls return.
+    #[test]
+    fn a_dropped_yielding_poller_hands_its_wake_to_the_waiter() {
+        let inner: Fetch = std::future::poll_fn(|cx| {
+            cx.waker().wake_by_ref();
+            Poll::<Result<Pieces, Arc<Error>>>::Pending
+        })
+        .boxed();
+        let group = Group::new(inner);
+        let counted = Arc::new(Counting(AtomicU64::new(0)));
+        let waker = std::task::Waker::from(counted.clone());
+        let late: Arc<Mutex<Option<std::pin::Pin<Box<Waiting>>>>> = Arc::default();
+        let (inner_group, inner_late, inner_waker) = (group.clone(), late.clone(), waker.clone());
+        let calls = Arc::new(AtomicU64::new(0));
+        *group.hook.lock().unwrap() = Some(Arc::new(move |point: &str| {
+            // On the last re-poll's return, after the self-wake drained the waiters.
+            if point == "after_poll" && calls.fetch_add(1, Ordering::SeqCst) == 7 {
+                poll_once(&inner_group, &inner_waker, &inner_late);
+            }
+        }));
+        let mut first = Box::pin(Waiting {
+            group: group.clone(),
+            key: None,
+        });
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let before = counted.0.load(Ordering::SeqCst);
+        drop(first);
+        assert!(
+            counted.0.load(Ordering::SeqCst) > before,
+            "the waiter was never woken: lost wakeup"
+        );
     }
 
     /// A panic inside the inner future fails every waiter (the pending one is woken), never
