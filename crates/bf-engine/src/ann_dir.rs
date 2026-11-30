@@ -2220,6 +2220,8 @@ pub(crate) async fn search(
         );
         early.spawn(async move {
             let work = async move {
+                #[cfg(test)]
+                straggler::checkpoint(&segment);
                 let _ = segment::hydrated_rows(&store, &segment, &rows, &columns).await;
             };
             match context {
@@ -2884,6 +2886,60 @@ mod key_tests {
                     a.total_cmp(&b),
                     "{a} {b}"
                 );
+            }
+        }
+    }
+}
+
+/// Test hook: a speculative advisory document task that stops, mid-poll, at the start of its work.
+/// A spawned task that is aborted still finishes the poll it is in, so this is a task that
+/// outlives the speculative run that spawned it, on demand.
+#[cfg(test)]
+pub(crate) mod straggler {
+    use std::sync::{Arc, Condvar, Mutex};
+    /// Armed for the segments whose docs key contains `needle`.
+    pub(crate) struct Gate {
+        needle: String,
+        state: Mutex<(bool, bool)>,
+        changed: Condvar,
+    }
+    static ARMED: Mutex<Vec<Arc<Gate>>> = Mutex::new(Vec::new());
+    impl Gate {
+        pub(crate) fn arm(needle: &str) -> Arc<Gate> {
+            let gate = Arc::new(Gate {
+                needle: needle.to_owned(),
+                state: Mutex::new((false, false)),
+                changed: Condvar::new(),
+            });
+            ARMED.lock().unwrap().push(gate.clone());
+            gate
+        }
+        pub(crate) fn reached(&self) -> bool {
+            self.state.lock().unwrap().0
+        }
+        pub(crate) fn release(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.changed.notify_all();
+            ARMED.lock().unwrap().retain(|g| !std::ptr::eq(&**g, self));
+        }
+    }
+    pub(crate) fn checkpoint(segment: &bf_wal::Segment) {
+        if !crate::read_cache::context().is_some_and(|c| c.speculative) {
+            return;
+        }
+        let key = segment.files.get("docs").map_or("", |f| f.key.as_str());
+        let gates: Vec<_> = ARMED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| key.contains(&g.needle))
+            .cloned()
+            .collect();
+        for gate in gates {
+            let mut state = gate.state.lock().unwrap();
+            state.0 = true;
+            while !state.1 {
+                state = gate.changed.wait(state).unwrap();
             }
         }
     }
