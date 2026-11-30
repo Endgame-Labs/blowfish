@@ -513,19 +513,12 @@ struct HttpRange {
     len: u64,
     gets: Arc<std::sync::atomic::AtomicU64>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
-    blocks: Mutex<
-        HashMap<
-            u64,
-            futures::future::Shared<futures::channel::oneshot::Receiver<Result<Bytes, String>>>,
-        >,
-    >,
+    blocks: Mutex<HashMap<u64, Fetch>>,
 }
 const HTTP_BLOCK: u64 = 256 << 10;
+type Fetch = futures::future::Shared<futures::channel::oneshot::Receiver<Result<Bytes, String>>>;
 impl HttpRange {
-    fn block(
-        &self,
-        index: u64,
-    ) -> futures::future::Shared<futures::channel::oneshot::Receiver<Result<Bytes, String>>> {
+    fn block(&self, index: u64) -> Fetch {
         use futures::FutureExt;
         use std::sync::atomic::Ordering::Relaxed;
         let mut blocks = self.blocks.lock().unwrap();
