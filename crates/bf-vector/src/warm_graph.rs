@@ -31,8 +31,22 @@ fn check(cancelled: &(impl Fn() -> bool + Sync)) -> Result<()> {
         Ok(())
     }
 }
+/// Wall seconds of each construction phase (the encode is the sum over every `append`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildPhases {
+    /// Normalizing, rotating, and SQ8-encoding the source rows.
+    pub encode: f64,
+    /// One-bit codes.
+    pub bits: f64,
+    /// The first Vamana pass (alpha 1.0), then the second (alpha 1.2).
+    pub pass1: f64,
+    pub pass2: f64,
+    /// Flattening the adjacency into the serving layout.
+    pub layout: f64,
+}
 /// Immutable graph, rotated SQ8 codes, and original tier-row coordinates.
 pub struct HotGraph {
+    phases: BuildPhases,
     dims: usize,
     rows: Vec<u32>,
     links: Vec<[u32; 34]>,
@@ -49,6 +63,10 @@ pub struct HotGraph {
 /// Reusable per-query exact visitation and bounded beam.
 pub struct HotScratch(navigation::Scratch);
 impl HotGraph {
+    /// How long each construction phase took.
+    pub fn phases(&self) -> BuildPhases {
+        self.phases
+    }
     /// Number of graph nodes.
     pub fn len(&self) -> usize {
         self.rows.len()

@@ -969,6 +969,8 @@ struct Built {
     locations: Locations,
     source_cpu: f64,
     build_cpu: f64,
+    source_wall: f64,
+    finish_wall: f64,
     reservation: Reservation,
     _slot: BuildSlot,
     _running: crate::stop::Running,
@@ -1207,6 +1209,7 @@ impl Engine {
             pool().install(|| {
                 let _busy = bf_alloc::busy();
                 let source_started = thread_cpu();
+                let source_wall_started = Instant::now();
                 let source = read_source(&engine, &source_set, &source_attribute, dims, count, &c);
                 let Source { builder, sources, locations } = runtime.block_on(async {
                     tokio::select! {
@@ -1216,13 +1219,15 @@ impl Engine {
                     }
                 })?;
                 let source_cpu = (thread_cpu() - source_started).max(0.);
+                let source_wall = source_wall_started.elapsed().as_secs_f64();
+                let finish_started = Instant::now();
                 let before: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
                 let checks = AtomicU64::new(0);
                 let graph = builder.finish(&|| c.cancelled() || stop.stopping() || overcommitted()
                     || (checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(16384) && !memory_available(build_floor(limit) / 2))).map_err(segment::index_error)?;
                 let locations = Locations::new(locations);
                 let after: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
-                Ok::<_, ApiError>(Built { graph, sources, locations, source_cpu, build_cpu: (after-before).max(0.), reservation, _slot, _running: worker_running })
+                Ok::<_, ApiError>(Built { graph, sources, locations, source_cpu, build_cpu: (after-before).max(0.), source_wall, finish_wall: finish_started.elapsed().as_secs_f64(), reservation, _slot, _running: worker_running })
             })
         }).await.map_err(segment::index_error)??;
         let current = wal.latest_manifest().await.map_err(segment::index_error)?;
@@ -1258,6 +1263,15 @@ impl Engine {
             seconds = start.elapsed().as_secs_f64(),
             resident_bytes = resident,
             reserved_bytes = retained,
+            source_wall = built.source_wall,
+            source_cpu = built.source_cpu,
+            encode_wall = built.graph.phases().encode,
+            finish_wall = built.finish_wall,
+            finish_cpu = built.build_cpu,
+            bits_wall = built.graph.phases().bits,
+            pass1_wall = built.graph.phases().pass1,
+            pass2_wall = built.graph.phases().pass2,
+            layout_wall = built.graph.phases().layout,
             "warm graph constructed; calibrating recall"
         );
         Ok(Some(Entry {

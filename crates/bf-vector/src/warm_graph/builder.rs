@@ -14,6 +14,7 @@ pub struct HotGraphBuilder {
     sum: Vec<f64>,
     first: Vec<f32>,
     norms: Vec<crate::CosineNorm>,
+    encode_seconds: f64,
 }
 impl HotGraphBuilder {
     /// Reserve final SQ8 arrays without creating temporary files. At most `count` rows may
@@ -36,6 +37,7 @@ impl HotGraphBuilder {
             sum: vec![0.; dims],
             first: Vec::new(),
             norms: Vec::with_capacity(count),
+            encode_seconds: 0.,
         })
     }
     /// Append little-endian f16 rows. Immutable tier coordinates are preserved explicitly;
@@ -52,6 +54,7 @@ impl HotGraphBuilder {
         {
             return Err(Error::InvalidInput("invalid graph source rows".into()));
         }
+        let started = std::time::Instant::now();
         // Validate the entire append before changing its logical state.
         for row in packed.chunks_exact(self.dims * 2) {
             check(cancelled)?;
@@ -106,6 +109,7 @@ impl HotGraphBuilder {
             self.codes.values.extend(values);
         }
         self.rows.extend_from_slice(rows);
+        self.encode_seconds += started.elapsed().as_secs_f64();
         Ok(())
     }
     /// Build one monolithic R32/L64 SQ8 Vamana graph, with two passes and bounded adjacency.
@@ -141,8 +145,11 @@ impl HotGraphBuilder {
                 best = (id, distance);
             }
         }
+        let started = std::time::Instant::now();
         let bits = super::binary::Bits::new(&codes, cancelled)?;
-        let nodes = vamana::build(&codes, &bits, best.0, cancelled)?;
+        let bits_seconds = started.elapsed().as_secs_f64();
+        let (nodes, passes) = vamana::build(&codes, &bits, best.0, cancelled)?;
+        let layout_started = std::time::Instant::now();
         let mut links = Vec::with_capacity(self.count);
         let mut degrees = Vec::with_capacity(self.count);
         for (id, neighbors) in nodes.into_iter().enumerate() {
@@ -170,7 +177,15 @@ impl HotGraphBuilder {
                 nodes[*row as usize] = node as u32;
             }
         }
+        let phases = super::BuildPhases {
+            encode: self.encode_seconds,
+            bits: bits_seconds,
+            pass1: passes[0],
+            pass2: passes[1],
+            layout: layout_started.elapsed().as_secs_f64(),
+        };
         Ok(HotGraph {
+            phases,
             dims: self.dims,
             rows,
             nodes,

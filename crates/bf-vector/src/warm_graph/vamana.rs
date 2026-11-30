@@ -141,8 +141,9 @@ pub fn build(
     bits: &super::binary::Bits,
     entry: u32,
     cancelled: &(impl Fn() -> bool + Sync),
-) -> crate::Result<Vec<RwLock<Neighbors>>> {
+) -> crate::Result<(Vec<RwLock<Neighbors>>, [f64; 2])> {
     let n = v.scales.len();
+    let mut pass_seconds = [0.; 2];
     let degree = DEGREE.min(n.saturating_sub(1));
     let mut links = Vec::with_capacity(n);
     for i in 0..n {
@@ -171,7 +172,8 @@ pub fn build(
         seed ^= seed << 17;
         ids.swap(i, seed as usize % (i + 1));
     }
-    for alpha in [1., 1.2] {
+    for (pass, alpha) in [1., 1.2].into_iter().enumerate() {
+        let pass_started = std::time::Instant::now();
         ids.par_iter().for_each_init(
             || Work::new(n),
             |w, &point| {
@@ -265,8 +267,9 @@ pub fn build(
             },
         );
         super::check(cancelled)?;
+        pass_seconds[pass] = pass_started.elapsed().as_secs_f64();
     }
-    Ok(links)
+    Ok((links, pass_seconds))
 }
 
 #[cfg(test)]
@@ -347,7 +350,7 @@ mod tests {
             matches!(result, Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
         );
         assert!(checks.load(Ordering::Relaxed) >= 2000);
-        let nodes = pool.install(|| build(&codes, &bits, 0, &|| false)).unwrap();
+        let (nodes, _) = pool.install(|| build(&codes, &bits, 0, &|| false)).unwrap();
         assert_eq!(nodes.len(), n);
         assert!(std::mem::size_of::<RwLock<Neighbors>>() <= 280);
         for (id, row) in nodes.into_iter().enumerate() {
