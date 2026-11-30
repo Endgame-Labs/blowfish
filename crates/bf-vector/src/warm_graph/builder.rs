@@ -179,16 +179,27 @@ impl HotGraphBuilder {
         plan: &vamana::Plan,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Result<(HotGraph, Vec<vamana::PassProfile>)> {
-        self.finish_staged(plan, |_| Ok(()), cancelled)
+        self.finish_inner(plan, None, cancelled)
     }
     /// Build as [`HotGraphBuilder::finish`] does, but hand `first` a complete, servable graph the
     /// moment the first pass has finished (Round G41), then run the remaining passes and return the
     /// final graph. The two graphs share their codes and one-bit codes, and nothing the later
     /// passes do changes the first graph. Returns after the last pass.
     pub fn finish_staged(
-        mut self,
+        self,
         plan: &vamana::Plan,
         mut first: impl FnMut(HotGraph) -> Result<()>,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<(HotGraph, Vec<vamana::PassProfile>)> {
+        self.finish_inner(plan, Some(&mut first), cancelled)
+    }
+    /// The build behind [`HotGraphBuilder::finish`] and [`HotGraphBuilder::finish_staged`]: without a
+    /// `first`, no graph is made after the first pass, so a build nobody serves early does not pay
+    /// for one (its flat links, and the copies of the row tables).
+    fn finish_inner(
+        mut self,
+        plan: &vamana::Plan,
+        mut first: Option<&mut dyn FnMut(HotGraph) -> Result<()>>,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Result<(HotGraph, Vec<vamana::PassProfile>)> {
         check(cancelled)?;
@@ -280,6 +291,9 @@ impl HotGraphBuilder {
             entry,
             plan,
             &mut |lists, pass| {
+                let Some(first) = first.as_deref_mut() else {
+                    return Ok(());
+                };
                 let layout = std::time::Instant::now();
                 let phases = super::BuildPhases {
                     encode,
