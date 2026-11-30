@@ -22877,3 +22877,20 @@ today's path otherwise.
 Only a sidecar that carries each matching row's (slab, leaf, position) for the common values, which is the inverse of the row maps and the filter column together: 10M rows at 8 bytes is 80 MB per attribute,
 over the 50 MB bar and about the size of what it replaces. A cheaper lever is the plan's own dependency: a per-slab, per-leaf count cache keyed by filter and invalidated by the manifest, which helps repeats and not the
 first cold query.
+
+## Round RZ1: a recluster row left unassigned (fixed: huge f32 vectors, not NQ data)
+
+Round AS1 saw one row end recluster's first pass as `u32::MAX` on the first 500K NQ rows, and the refine step panic on it. Measured
+2026-11-30 on this VM: the real engine path (write, index, recluster with 32 cells) on those 499,999 rows plus the 500,000th checked
+separately completes without a panic, and every row is finite with norm 0.9999 to 1.0001 and none zero. So AS1's stray row came
+from its hook, not from the data or the production path.
+
+The real cause reproduces on a **euclidean f32 namespace with a huge finite vector** (components of 3e19 or more): `norm2` overflows to
+infinity, so `|a|^2 + |b|^2 - 2ab` is infinity or NaN for every candidate and `d < best.0` never fires, which left `u32::MAX` and panicked
+`refine_centers` (`index out of bounds: the len is 50 but the index is 4294967295`). Cosine normalises in f64 and a zero vector has finite
+distances, so neither reached it. The write path rejects NaN, infinity, and f16 overflow but admits zero and huge finite f32 vectors.
+
+Fix: `exact_nearest` (direct squared distance, totally ordered, ties to the lowest leaf) places any row whose expansion distances were all
+non-finite, at all three sites (`reassign_nearby`, the non-batched assignment, and the batched `Scorer`). A row with a finite distance goes
+through the old code unchanged, so assignment is the same as before wherever none was `u32::MAX` (every NQ row). Tests cover zero,
+`1e30`, `-3e19`, mixed, and `f32::MAX` rows through recluster and queries on both metrics, and the scorer's extremes test now requires a valid leaf.

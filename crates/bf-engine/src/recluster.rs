@@ -821,6 +821,29 @@ type LeafGroups = (Vec<Vec<f32>>, Vec<Vec<u32>>);
 /// Rows compared with their candidate centers together (see `assign_leaves`).
 const ASSIGN_BLOCK: usize = 4;
 
+/// The leaf for a row whose norm-expansion distances to every candidate were non-finite (the
+/// expansion `|a|^2 + |b|^2 - 2ab` overflows to infinity or NaN once a squared norm passes
+/// `f32::MAX`, which a finite f32 vector with components near 1e19 does). Compares the row with
+/// each candidate (every leaf if there are none) by direct squared distance, totally ordered, and
+/// breaks ties toward the lower leaf, so that when even those are all infinite the row goes
+/// deterministically to the lowest candidate. Always returns a valid leaf for a non-empty `leaves`.
+pub(crate) fn exact_nearest(
+    row: &[f32],
+    leaves: &[Vec<f32>],
+    candidates: impl IntoIterator<Item = u32>,
+) -> u32 {
+    let mut candidates = candidates.into_iter().peekable();
+    let distance = |l: u32| bf_vector::squared_distance(row, &leaves[l as usize]);
+    let pick = |l: u32| (distance(l), l);
+    let order = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    if candidates.peek().is_some() {
+        candidates.map(pick).min_by(order)
+    } else {
+        (0..leaves.len() as u32).map(pick).min_by(order)
+    }
+    .map_or(0, |(_, l)| l)
+}
+
 /// Squared norm of `v`.
 fn norm2(v: &[f32]) -> f32 {
     bf_vector::dots_x4([v, v, v, v], v)[0]
@@ -953,12 +976,17 @@ fn reassign_nearby(
                 (leaves[j].as_slice(), norms[j])
             });
             let mut out = Vec::new();
-            for (row, ds) in rows.iter().zip(d) {
+            for ((row, ds), vector) in rows.iter().zip(d).zip(&vectors) {
                 let mut best = (f32::INFINITY, u32::MAX);
                 for (x, j) in ds.iter().zip(near) {
                     if *x < best.0 || (*x == best.0 && *j < best.1) {
                         best = (*x, *j);
                     }
+                }
+                if best.1 == u32::MAX {
+                    // Every distance was non-finite: keep the row's leaf unless an exact
+                    // distance finds a finite, nearer one.
+                    best.1 = exact_nearest(vector, leaves, near.iter().copied());
                 }
                 if best.1 != leaf as u32 {
                     out.push((*row, best.1));
@@ -1354,12 +1382,15 @@ fn assign_leaves(
                         let l = candidates[n] as usize;
                         (leaves[l].as_slice(), leaf_norms[l])
                     });
-                    for row in ds {
+                    for (row, vector) in ds.into_iter().zip(&refs) {
                         let mut best = (f32::INFINITY, u32::MAX);
                         for (d, &l) in row.iter().zip(&candidates) {
                             if *d < best.0 || (*d == best.0 && l < best.1) {
                                 best = (*d, l);
                             }
+                        }
+                        if best.1 == u32::MAX {
+                            best.1 = exact_nearest(vector, leaves, candidates.iter().copied());
                         }
                         out.push(best.1);
                     }
@@ -1660,6 +1691,125 @@ mod dead_row_tests {
             "spill holds no dead rows"
         );
         assert_eq!(digest, run(&deleted).await.1);
+    }
+}
+
+/// Rows whose norm-expansion distances are not finite (a zero vector, vectors with huge
+/// components whose squared norm overflows `f32`) must still get a leaf, and be findable.
+#[cfg(test)]
+mod degenerate_row_tests {
+    use super::*;
+    use bf_storage::{Storage, StorageConfig};
+    use bf_types::{QueryRequest, WriteRequest};
+    use serde_json::json;
+
+    const DIMS: usize = 16;
+
+    fn vector(id: usize) -> Vec<f32> {
+        (0..DIMS)
+            .map(|d| ((id * 7919 + d * 104729) as f64).sin() as f32)
+            .collect()
+    }
+
+    /// (id, vector) of the awkward rows added to 2,000 ordinary ones.
+    fn awkward() -> Vec<(usize, Vec<f32>)> {
+        vec![
+            (90_001, vec![0.; DIMS]),
+            (90_002, vec![1e30; DIMS]),
+            (90_003, vec![-3e19; DIMS]),
+            (90_004, (0..DIMS).map(|d| 1e30 * d as f32).collect()),
+            (90_005, vec![f32::MAX; DIMS]),
+        ]
+    }
+
+    async fn run(metric: &str) {
+        let store = Storage::open(&StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let e = Engine::with_config(
+            store,
+            crate::EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                ..Default::default()
+            },
+        );
+        let mut docs: Vec<_> = (0..2000)
+            .map(|id| json!({"id": id, "vector": vector(id)}))
+            .collect();
+        docs.extend(
+            awkward()
+                .into_iter()
+                .map(|(id, v)| json!({"id": id, "vector": v})),
+        );
+        let body = json!({"distance_metric": metric,
+            "schema": {"vector": {"type": format!("[{DIMS}]f32"), "ann": true}},
+            "upsert_rows": docs});
+        e.write("t", serde_json::from_value::<WriteRequest>(body).unwrap())
+            .await
+            .unwrap();
+        // The write path admits zero and huge finite vectors but rejects non-finite ones (a
+        // component beyond f32 range decodes to infinity).
+        let over = json!({"upsert_rows": [{"id": 95_000, "vector": vec![1e39f64; DIMS]}]});
+        assert!(
+            e.write("t", serde_json::from_value::<WriteRequest>(over).unwrap())
+                .await
+                .is_err()
+        );
+        e.index_namespace("t", true).await.unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        e.recluster(
+            "t",
+            &ReclusterOptions {
+                attribute: "vector".into(),
+                cells: 4,
+                cluster_rows: 40,
+                max_slab_rows: 1000,
+                scratch: scratch.path().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        for (id, _) in awkward() {
+            let q: QueryRequest = serde_json::from_value(
+                json!({"rank_by": ["id", "asc"], "filters": ["id", "Eq", id], "top_k": 1, "include_attributes": ["id"]}),
+            )
+            .unwrap();
+            let rows = e.query("t", q).await.unwrap().result.rows.unwrap();
+            assert_eq!(rows.len(), 1, "{metric}: row {id} is findable by id");
+            assert_eq!(rows[0]["id"], id);
+        }
+        for q in [vector(7), vec![0.; DIMS], vec![1e30; DIMS]] {
+            let q: QueryRequest =
+                serde_json::from_value(json!({"rank_by": ["vector", "ANN", q], "top_k": 5}))
+                    .unwrap();
+            // Distances to the awkward rows may be non-finite; the query must not panic.
+            let _ = e.query("t", q).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_and_huge_rows_survive_recluster_euclidean() {
+        run("euclidean_squared").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_and_huge_rows_survive_recluster_cosine() {
+        run("cosine_distance").await;
+    }
+
+    #[test]
+    fn exact_nearest_is_total() {
+        let leaves = vec![vec![1e30f32; 4], vec![-1e30; 4], vec![0.; 4]];
+        let row = vec![f32::MAX; 4];
+        // Every distance overflows: the lowest candidate wins, deterministically.
+        assert_eq!(exact_nearest(&row, &leaves, [2u32, 1]), 1);
+        assert_eq!(exact_nearest(&row, &leaves, std::iter::empty()), 0);
+        // A finite distance beats the overflowing ones.
+        assert_eq!(exact_nearest(&[0.9; 4], &leaves, std::iter::empty()), 2);
     }
 }
 
