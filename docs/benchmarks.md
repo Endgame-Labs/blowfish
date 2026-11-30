@@ -21950,6 +21950,58 @@ The response SHA-256 over all 1,000 quality-pass queries is identical in every a
 
 Cleanup: the M4 run directory (fixture, store, binaries, samples) is deleted and nothing of mine runs there; the fixture was fetched to the Mac with presigned URLs for 25 GB of S3 transfer (about $2.3); no EC2; no bucket writes; `.scratch/g36` removed.
 
+## Round G42: expanding several graph nodes per step (M4): killed, wider expansion scores 10 to 66 percent more nodes per query for almost no recall, and at matched recall it runs 0.84 to 0.98 times as fast
+
+**Question (Sol, `briefs/ideas/1925-sol.md` #1):** the warm walk pops one best pending node per step, scores its neighbors, and merges them into the beam. Pop the best W pending nodes instead, deduplicate their combined neighbor lists, score the batch at once, and merge once. Model: 1.34 times warm q/s if walk-plus-scoring work falls 40 percent. Pass: 1.15 times q/s at matched recall (about 0.97 recall@10) with p90 no worse.
+
+**Setup:** the Apple M4 (shared Mac mini, 10 cores), full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries, `truth.npy`), the frozen v0.1.19 fixture's `data/`, release build of v0.1.105. `g16_nav` builds the production graph in process (92 s) and runs the production walk (one-bit screen, SQ8 beam, shortlist 30, exact f16 rerank to the top 10), 10 threads, 5 seconds per point, two rounds in opposite order. The width was a process-wide switch, so every arm of a table shares one graph (G35: builds are nondeterministic, so only compare arms of one run). The code is the commit before the revert on this branch, and is not in the tree. In process q/s is about 2.2 times the server's (G34).
+
+### 1. Measure: where the walk's time goes (W 1, `ef` 100, 10 threads, macOS `sample`, 8 s at 1 ms, parked threads removed)
+
+| Frame | Samples | Share of busy |
+|---|---:|---:|
+| `search_prefetched` (inlined: adjacency read, visited set, one-bit Hamming screen, beam search and insert, and every stall on a cache miss in them) | 20,827 | 50 |
+| `dot_neon` (SQ8 scoring) | 9,650 | 23 |
+| `memmove` (the beam's sorted insert) | 3,507 | 8 |
+| Exact rerank of the shortlist (in the example) | 3,147 | 8 |
+| Query rotation (`RaBitQ::transform_in_place`) and sign bits | 3,712 | 9 |
+
+The walk is 81 percent of busy time in process. `sample` has no line numbers for the inlined frame, so the split of its 50 percent between visited-set checks, the screen, beam search, and miss stalls is **not measured**, and I have no cache-miss counter (no Instruments run). Per query at `ef` 100 the walk scores **774 nodes** (902 at `ef` 125, 585 at `ef` 64, 499 at `ef` 48), 356 ns of one thread's time per scored node end to end.
+
+### 2. Wider expansion, recall and q/s (one graph, `top_k` 10, shortlist 30)
+
+| `ef` | W | Recall@10 | Scored per query | q/s | q/s of W 1 at this recall (interpolated) | Ratio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 48 | 1 | 0.9409 | 499 | 54,390 | | |
+| 48 | 2 | 0.9438 | 566 | 51,935 | 52,970 | 0.98 |
+| 48 | 4 | 0.9486 | 677 | 47,413 | 51,385 | 0.92 |
+| 48 | 8 | 0.9543 | 830 | 41,119 | 48,600 | 0.85 |
+| 64 | 1 | 0.9561 | 590 | 46,877 | | |
+| 64 | 4 | 0.9606 | 796 | 41,241 | 43,530 | 0.95 |
+| 64 | 8 | 0.9622 | 982 | 35,708 | 42,340 | 0.84 |
+| 100 | 1 | 0.9708 | 780 | 36,003 | | |
+| 100 | 2 | 0.9709 | 862 | 35,040 | 35,950 | 0.97 |
+| 100 | 4 | 0.9715 | 1,025 | 32,181 | 35,600 | 0.90 |
+| 100 | 8 | 0.9725 | 1,271 | 27,818 | 35,000 | 0.79 |
+| 125 | 1 | 0.9751 | 908 | 31,106 | | |
+| 125 | 8 | 0.9767 | 1,445 | 24,121 | 30,300 | 0.80 |
+
+(`ef` 80 is not shown and follows the same pattern: W 8 gives 0.9673 at 31,623 q/s against W 1's 0.9637 at 41,201.) The two arms of the same binary repeat to within 1.5 percent.
+
+**Batching does what the brief hoped, and it is not enough.** The cost of one scored node falls with width: at `ef` 100 it is 356 ns at W 1 and 283 ns at W 8 (20 percent less), so prefetching across the batch and one beam merge per step are real. But W 8 scores 63 percent more nodes (1,271 against 780) for 0.002 more recall: best-first order spends each expansion on the node a newly found neighbor would have displaced, and a batch of 8 does not. Matched on recall, wider expansion loses at every point: 0.97 to 0.98 times at W 2, 0.90 to 0.95 at W 4, 0.79 to 0.85 at W 8. The effort controller would simply recalibrate to a lower `ef`, and the table above is what that gives.
+
+### 3. Score-ahead (same walk, exact semantics)
+
+While scoring a step's batch, prefetch the adjacency row of the best unexpanded node (the likely next expansion) and the one-bit rows of its unvisited neighbors. Results are identical (same recall and scored count in every arm). q/s on one graph, two repeats each, ahead off against on: `ef` 64 47,418 and 47,205 against 46,504 and 46,770; `ef` 100 36,404 and 36,097 against 36,003 and 35,971; `ef` 125 31,064 and 31,028 against 31,012 and 31,103. **No gain** (0 to 2 percent lower at `ef` 64, level above it): the one-bit rows are not what the walk waits on, or the guess is too late to matter. I did not try speculative SQ8 code prefetch (most speculated neighbors are screened out or never scored).
+
+### Result
+
+**Not passed, nothing ships.** The pass line was 1.15 times at matched recall, and W-node expansion gives 0.79 to 0.98 times. The server A/B (three runs per arm at 16 and 64 clients against v0.1.105), CPU per query, and the Qdrant row were **not run**: an in-process walk that is slower at matched recall cannot be faster behind HTTP, where the walk is 56 percent of server CPU (G36), and there was no promoted-server arm worth 22 minutes of promotion. Branch-diverse expansion was not built (it is another way of expanding nodes the best-first order would not).
+
+**For a later round:** the 8 percent in `memmove` is the beam's sorted insert (a `Vec::insert` into up to `ef` entries); a bounded heap or a batched merge of one step's survivors could take most of it without changing which nodes are expanded. The 50 percent in the inlined walk frame needs line-level counters before anyone guesses at it.
+
+Cleanup: the M4 run directory (data, binaries, logs) is deleted and nothing of mine runs there; the fixture's `data/` (5.5 GB) was fetched with presigned URLs (no bucket writes, no EC2); `.scratch/g42` removed.
+
 ## Round W12c: pacing that only waits when the indexer is draining: killed (16 clients write p90 3.2 s against 4.2 s, but rows per second 8 percent lower)
 
 Not merged: neither W12c's rule nor W12d's beat v0.1.92's pacing at 16 clients, so v0.1.92's pacing stays.
