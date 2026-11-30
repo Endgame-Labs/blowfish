@@ -642,6 +642,7 @@ impl Engine {
                         text_header: None,
                     },
                     live_generation: 0,
+                    consecutive_ids_from: None,
                 });
                 Ok(())
             }));
