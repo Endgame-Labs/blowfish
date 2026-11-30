@@ -20202,6 +20202,44 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW38: leader-first BM25 segment ordering and whole-segment pruning (stopped at the kill test: 0.97 to 1.07 times the CPU, and a perfect threshold could skip only 0.6 to 5.4 percent of segments)
+
+No engine code changed. Neon's idea (0325 #4): score the one or two segments with the highest `sum_t w_t * seg_max_t` first, then skip every segment whose bound cannot reach that floor, and pass the floor into the surviving segments before their small-term setup pass. **Result: identical ordered IDs and score bits on all 500 queries on both fixtures, but CPU per query is 0.97 to 1.07 times today's on 5 segments and 1.02 times on 32 (bar: at most 0.72), because the segment bounds almost never fall below a floor, and the leaders' floor reaches only 70 to 89 percent of the final k-th score.**
+
+### Setup (`bw38-measure`)
+
+The first 1M MS MARCO passages (the BW35 corpus, `tmp/msmarco-1m-v021/corpus.jsonl`) rebuilt locally as 5 segments of 200,000 rows (`prepare_msmarco`'s split, standing in for BW35's fixture) and 32 segments of 31,250 rows (standing in for 10M). The 500 odd-indexed queries of `bench/scale/data/bm25-msmarco.json`, top-10, global statistics, one thread, warm (a truth pass and a warm-up pass first), `search_internal` per segment with a shared threshold, as the engine does. Time is thread CPU (`/proc/thread-self/schedstat`); the VM ran at a load of 11 to 13, so each arm is the median of four interleaved passes. The test (`leader_msmarco`, with `prepare_split_msmarco` building the segments) is on the round's branch (`wt/bw38`, not merged).
+
+No format change was needed to test it: the segment's per-term maximum is the exact maximum of `factor(tf, length)` over the term's postings, computed once in memory (the stored `BlockMeta` already has `max_tf` and `min_length`, which would give a looser bound than this one). Each segment's bound is the sum over query terms of `weight.score_saturation(max)` with the search's rounding margin, so the test gives the idea the tightest bound it could have. Arms: **Unshared** (every segment from threshold 0, the worst a racing fan-out can do), **Sequential** (segments in order with a shared floor, the best a racing fan-out can do and today's in-process model since BW33), **Leaders(1)** and **Leaders(2)** (segments in descending bound order, the first 1 or 2 always searched, the rest skipped once the floor is above their bound), and **Ideal** (the final k-th score as the floor from the start, a ceiling no ordering can beat).
+
+### Numbers
+
+| Arm | 5 segments: CPU per query | 32 segments: CPU per query |
+| --- | ---: | ---: |
+| Unshared | 2,634 µs | 3,494 µs |
+| **Sequential (today, best case)** | **2,009 µs** | **3,204 µs** |
+| Leaders(1) | 2,144 µs (1.07 times) | 3,276 µs (1.02 times) |
+| Leaders(2) | 1,943 µs (0.97 times) | 3,270 µs (1.02 times) |
+| Ideal floor (ceiling) | 1,639 µs (0.82 times) | 2,784 µs (0.87 times) |
+| Segments searched per query (Leaders) | 4.99 of 5 | 31.7 of 32 |
+| Rows scored per query: Sequential / Leaders(2) / Ideal | 5,260 / 5,200 / 3,302 | 15,926 / 15,805 / 15,484 |
+| 1-client p50 wall, serial arms: Sequential / Leaders(1) / Leaders(2) | 1,349 / 1,430 / 1,349 µs | 2,823 / 2,968 / 2,724 µs |
+| Floor after the leaders over the final k-th score (median, p10) | 1 leader 0.86 (0.74), 2 leaders 0.88 (0.79) | 1 leader 0.70 (0.56), 2 leaders 0.73 (0.59) |
+| Segments whose bound is below the final k-th score (what a perfect floor could skip) | **0.6 percent** | **5.4 percent** |
+
+Leaders(2) looks like 0.74 times against Unshared on 5 segments, but Unshared is not today: the fan-out already shares the k-th score, so that saving is BW33's, not this idea's.
+
+### Why it fails
+
+- **The bound is the sum of independent term maxima.** In MS MARCO's long queries each term's best posting sits in a different row, so the sum overshoots every real score. Even with the exact final k-th score as the floor, only 0.6 percent (5 segments) and 5.4 percent (32 segments) of segments have a bound below it. Whole-segment pruning has almost nothing to skip, and a tighter per-term maximum cannot fix a bound that adds unrelated maxima.
+- **The leaders do not seed a near-final floor.** The idea expected 92 to 98 percent of the final k-th score. One leader of 31,250 rows reaches a median 0.70 of it, and two reach 0.73; with 200,000 rows, 0.86 and 0.88. A segment holds only its own share of the top ten.
+- **Even a perfect floor is not enough.** The Ideal arm (the final k-th score as the floor from row 0 of every segment, which no leader order can reach) is 0.82 times on 5 segments and 0.87 times on 32, still above the 0.72 bar, and it does not remove the small-term setup pass (the part of the idea that would need a loosened bound, and so more opened windows). Setup is 18.6 percent of CPU (BW35), so removing all of it, for free, from the Ideal arm would still stop near 0.7 on 5 segments and well above it on 32.
+- **Serializing the leaders costs latency** where nothing is pruned: Leaders(1) is 6 and 5 percent slower at one client in this serial model (Leaders(2) was 0 and 4 percent faster, within noise). The brief's bound is 5 percent.
+
+### Verdict
+
+Fails the CPU bar on both fixtures (at most 0.72 times; measured 0.97 to 1.07 and 1.02), and Leaders(1) is at or past the 1-client limit. I did not implement it, add a format field, or run the HTTP A/B. Not tried: a tighter bound that keeps joint information across terms (a per-pair maximum is a quadratic number of entries), and a floor seeded from a sample of rows instead of whole segments; both are new ideas. Cases that might look different: far more segments than 32 with queries of one or two terms, where a single posting dominates the bound. Gates: see the done message.
+
 ## Round BW37: reuse exact BM25 term scores across queries (stopped at the kill test: 0.78 times the CPU only with every term already cached, and 0.95 to 1.0 times inside the 8 MiB budget)
 
 No setting and no engine change merged. Sol's idea (0125 #4): cache each hot small term's exact per-posting scores and window maxima, and reuse them in the setup pass of other queries that contain the term. **Result: identical ordered IDs and score bits on all 500 queries, but the in-process CPU bar (at most 0.8 times, inside the existing cache budget) is missed: 0.78 times needs 112 MB of entries for the five segments (22 MB each, 2.7 times the 8 MiB-per-pool budget), and with that cache sized to 8 MiB per segment the hit rate is 22.6 percent and the CPU is 0.95 to 1.0 times today's.**
@@ -22143,6 +22181,146 @@ An independent review found no wrong-answer path. Four fixes:
 
 Not re-measured: the cold path is the same reads in the same wave (the speculation moved from a warm task to a sibling future in the same join), and the only changes are a drop on full shadow and no speculation on a warm open, which WS2's warm repeat showed was already within 2 percent.
 
+## Round WS3: a cold strong ANN or BM25 query runs on the checkpoint while the WAL tail is confirmed (shipped: 1.32 to 1.43 times faster cold ANN, 1.12 to 1.20 times BM25, with a 32-entry tail)
+
+Hypothesis (Neon, `briefs/ideas/1725-neon.md` #3): WS2 showed that a 32-entry tail takes 160 to 245 ms to confirm while the manifest arrives at 30 ms, and
+that warming the caches the unchanged path reads is correct by construction. A cold ANN query's scan, exact-vector rerank, and hydration, and a BM25
+query's first posting wave, need only the manifest. Pass line: at least 1.2 times cold p50 on at least one query kind with a tail, nothing more than
+3 percent slower (warm included), identical answers.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64, about 0.6 hours, roughly $0.35), S3 in the same region. Two namespaces: `mix` (300,000 rows
+in 3 segments: a 256-dimension f16 cosine vector, `category` = id % 8 as a filterable attribute, and 40 words of BM25 text from a heavy-tailed 20,000-word
+vocabulary), and a private copy of the 1M MS MARCO fixture (BM25 text only). Each tail size is its own store prefix (`mix` and `ms` have no tail; `mix32`
+and `ms32` hold 32 unindexed entries of 40 rows each, plus 3 overwrites and 2 deletes of base rows in entry 8). Harness: `crates/bf-engine/examples/ws3_query.rs`
+(`build`, `tail`, and `read`, one fresh process per cold sample) and `bench/ws3/pairs.py`. Baseline is v0.1.94 plus the example, candidate adds this
+round's change; both binaries run the same namespace, alternating order, 20 pairs per case. Queries: ANN top 10, ANN top 10 with `category = 3`,
+BM25 with 1 and 3 terms (`w300`, and `w300 w1200 w60`; MS MARCO: `weather`, and `average temperature weather`).
+
+### Where the time went (measure step, v0.1.94, 32-entry tail, ms from query start)
+
+| Query | Manifest | Checkpoint warm done | Tail confirmed | Checkpoint work that waited for the tail |
+| --- | ---: | ---: | ---: | --- |
+| ANN top 10 (371 to 416 total) | 29 | 98 | about 190 | scan 1.5 (already prefetched), exact-vector rerank 118 (900 range reads), hydrate 36: about 160 |
+| ANN with filter (484 total) | 34 | 150 | 208 | scan 105 (only the bitmaps were warmed), rerank 150 to 255, hydrate 16 |
+| BM25 3 terms, MS MARCO (330 total) | 38 | 127 | 166 | shadow stats 62, global stats 68, first posting wave 60 to 94 |
+
+A lone unfiltered ANN query already prefetched its leaf reads beside the tail (`prefetch_scan`), and BM25 already looked up its dictionary chunks and corpus
+statistics there. What waited for the tail was everything after them: the rerank, the hydration, the filtered scan, and the posting windows.
+
+### What changed
+
+The simplest way to warm exactly the caches the query reads is to run the query. A cold strong single ANN or BM25 request now carries a `SearchSpec` in its
+`OpenHint` (`snapshot.rs`): when the manifest arrives, the snapshot wave runs `indexed::execute` on a checkpoint-only copy of the state, beside the tail read,
+and throws the answer away. The copy has one sentinel ID in its shadowed set so the planners take the tail-present plan: an ANN query asks for the extra
+winners (`max(2k, 20)`) it needs to drop shadowed rows, which is the pool the real run reads. Every read goes through the same single-flighted, immutable-keyed
+caches the real run uses, so the answer is identical by construction; a tail that shadows rows or shifts the ranking statistics wastes only the bytes of reads
+it no longer needs. Bounds: it runs only on a cold open (the same condition as the ID speculation), takes one query permit with `try_acquire` (skipped when none is
+free), lives inside the request's future (no detached task), is dropped when the tail comes back empty (the real run then reads the smaller pool), and its error is
+ignored. Tests (`tests/search_speculation.rs`): with the WAL held, the speculation must read the checkpoint on its own and the query after the tail must make zero
+new segment reads for each of ANN, filtered ANN, BM25 with 1 term, and BM25 with 3 terms (with the speculation disabled the ANN case reads 5 segment files before the tail
+and 7 after it, and the test fails); plus overwrite, delete, patch, conditional write, delete by filter, and schema change cases, each
+checked against the exhaustive reference (BM25) or the warm answer on the same snapshot and the reference's nearest row (ANN).
+
+### Results (cold p50 / p90 in ms, 20 alternating pairs; every reply digest, cold and warm, matched across arms)
+
+| Tail | Case | Base p50 / p90 | Cand p50 / p90 | Speedup | GETs (median) | Warm p50 (base to cand) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 32 | ANN top 10 | 349.8 / 452.2 | 244.9 / 266.6 | 1.43x | 343 to 344 | 10.1 to 9.8 |
+| 32 | ANN with filter | 455.5 / 508.4 | 345.9 / 385.1 | 1.32x | 738 to 739 | 10.0 to 9.3 |
+| 32 | BM25 1 term (synthetic) | 284.0 / 321.9 | 252.4 / 270.8 | 1.13x | 80 to 80 | 10.2 to 9.6 |
+| 32 | BM25 3 terms (synthetic) | 287.0 / 316.5 | 256.0 / 311.4 | 1.12x | 86 to 86 | 9.4 to 9.8 |
+| 32 | BM25 1 term (MS MARCO) | 227.0 / 336.9 | 194.1 / 255.4 | 1.17x | 68 to 68 | 10.1 to 9.7 |
+| 32 | BM25 3 terms (MS MARCO) | 254.3 / 308.0 | 211.9 / 234.7 | 1.20x | 87 to 87 | 9.9 to 9.2 |
+| 0 | ANN top 10 | 224.4 / 272.5 | 227.3 / 245.8 | 0.99x | 278 to 278 | 9.7 to 9.3 |
+| 0 | ANN with filter | 293.6 / 372.4 | 282.2 / 300.3 | 1.04x | 312 to 312 | 9.0 to 9.4 |
+| 0 | BM25 1 term (synthetic) | 75.7 / 87.4 | 74.1 / 81.6 | 1.02x | 13 to 13 | 8.8 to 8.8 |
+| 0 | BM25 3 terms (synthetic) | 80.1 / 100.7 | 78.4 / 91.1 | 1.02x | 19 to 19 | 8.8 to 8.9 |
+| 0 | BM25 1 term (MS MARCO) | 95.4 / 116.4 | 93.1 / 109.6 | 1.02x | 28 to 28 | 9.4 to 9.3 |
+| 0 | BM25 3 terms (MS MARCO) | 148.2 / 210.1 | 144.4 / 155.7 | 1.03x | 47 to 47 | 9.5 to 10.0 |
+
+Pass: ANN clears 1.2 times with a tail (1.43 and 1.32), BM25 clears it on MS MARCO with 3 terms (1.20) and is just under it elsewhere, nothing is slower than
+1 percent (cold or warm), the answers are identical, and the GET count rises by at most 1. The no-tail cold cases are neutral (the speculation is cancelled when the
+miss comes back).
+
+What is left after the tail: a BM25 query still spends 30 to 42 ms after the tail on its shadow statistics (looking the tail's real IDs up in each segment's ID
+index), which cannot start before the tail's IDs are known, so BM25 gains less than ANN. An ANN query on a recluster tier (slabs) goes through the same `execute`
+and is covered by the existing cold-path suites, but was not measured here: the namespaces are plain 3-segment directory layouts. The synthetic `mix` vectors are
+random Gaussians, so the ANN scan is not cluster-skewed; MS MARCO has no vectors.
+The instance, key pair, security group, and `tmp/ws3-20261129/` prefix are deleted.
+
+### Addendum (Round WS3b): review fixes, and what cancelling at tail-done cost
+
+An independent review found no cache poisoning and four behaviour problems; all four are fixed (`snapshot.rs`, `read_cache.rs`, `ann.rs`, `warm_ann.rs`):
+
+1. **Warm-tier admission.** The speculation counted as a tier's first sighting, so every cold ANN query built a compiled tier on its critical path. `ReadContext::speculative` makes the run skip `WarmTier::for_tier` (it may still use a tier that exists). The WS3 ANN gain did not come from this: v0.1.95 against WS3 as shipped was 1.35 to 1.36 times, and against this round 1.28 to 1.38 times.
+2. **Shared counters.** The speculation now has fresh `cpu_nanos`, `stats`, `backend`, `ann_rows`, `document_scan_rows`, and `local_ann_bytes` Arcs and no hot-graph scope, so the real request's CPU, cache ratios, diagnostics, and hot-graph feedback no longer include the discarded run. The response's GET count is now the real run's alone (343 to 124 on ANN, which is why that column is not comparable with the WS3 table).
+3. **The snapshot no longer waits for the speculation.** Measured both ways on the same instance (c7gn.2xlarge, 20 alternating pairs, 32-entry tail, base v0.1.95):
+
+| Case | Wait for the run (WS3) | Cancel at tail-done | Keep it running, do not wait (shipped) |
+| --- | ---: | ---: | ---: |
+| ANN top 10 | 1.36x | 1.35 to 1.38x | 1.28 to 1.36x |
+| ANN with filter | 1.32x | 0.96 to 1.06x | 1.31 to 1.33x |
+| BM25 1 term | 1.13x | 1.09 to 1.11x | 1.08 to 1.11x |
+| BM25 3 terms | 1.11 to 1.16x | 1.10 to 1.17x | 1.08 to 1.09x |
+
+   Dropping the future cancels its in-flight GETs (`run_io` aborts at the next await), and the filtered query's rerank was still in flight when the tail came back, so cancelling it lost the gain and cost up to 4 percent. The shipped form spawns the run as a task owned by the request's `ReadContext` (`spec_guard`, aborted when the request ends) and does not await it, so the real query starts the moment the tail is read and shares what the speculation has read or has in flight (the caches are single-flighted). A tail error no longer waits for it either.
+4. **Shadow-mask memo.** A speculative state (it carries the sentinel ID) resolves its tier mask but writes neither `SHADOW_LATEST` nor `SHADOW_MASKS`, so it cannot replace the next real snapshot's incremental base or block the real state's own entry.
+
+**Gate on a cold open with warm blocks: none needed.** `WS3_STALE=1` gives the harness a 2 ms retention, so every open is a cold snapshot while the block caches stay warm. The speculation costs nothing there (warm p50, base to final: ANN 30.2 to 30.4 ms, filtered ANN 31.1 to 31.7 ms; BM25 26.6 to 27.0 ms with the cancel variant), and the cold-open results hold (1.30 to 1.32 times).
+
+**A concurrency problem, and the cap that avoids it.** With 16 cold clients at once (`load`: 16 fresh engines in one process, one query each, six rounds), the cancel variant ran 4 to 7 percent slower on ANN p50 and the filtered ANN query had stalls: one round with p90 6.5 s, and one run that never finished (0 percent CPU, 16 idle connections; killed). Letting four speculations run (half the cores) still gave p90 of 2.3 and 6.3 s on filtered ANN in two rounds. I did not find the cause. Both variants stall only while speculations overlap, so the shipped form allows one speculation at a time per process (a cold open that finds another running goes without). With that cap, 16 cold clients: filtered ANN qps 8.00 to 8.98, 8.02 to 8.66, and 5.66 to 8.61 (base to final; p90 1,831 to 1,560, 1,818 to 1,613, and 1,748 to 1,701 ms), ANN qps 20.81 to 20.99, 18.49 to 20.26, and 20.49 to 20.29 (p90 762 to 748, 778 to 745, and 775 to 769 ms). No stall or hang in 12 runs. The unexplained stall under overlapping speculations is open: if a later round raises the cap, hunt it first (a dropped future mid-flight in the shared range cache is the first suspect).
+
+### Final results (v0.1.95 against this round, 20 alternating pairs, identical digests cold and warm)
+
+| Case | Base p50 / p90 | Final p50 / p90 | Speedup |
+| --- | ---: | ---: | ---: |
+| 32-entry tail, ANN top 10 | 326.0 / 353.5 | 254.6 / 316.2 | 1.28x |
+| 32-entry tail, ANN with filter | 433.8 / 465.9 | 331.7 / 364.3 | 1.31x |
+| 32-entry tail, BM25 1 term | 278.4 / 309.6 | 251.5 / 269.6 | 1.11x |
+| 32-entry tail, BM25 3 terms | 275.7 / 301.8 | 254.4 / 268.2 | 1.08x |
+| No tail, ANN top 10 | 217.7 / 227.3 | 183.5 / 199.7 | 1.19x |
+| Snapshot cold, blocks warm: ANN (12 pairs) | cold 329.8, warm 30.2 | cold 249.8, warm 30.4 | 1.32x |
+| Snapshot cold, blocks warm: filtered ANN (12 pairs) | cold 428.0, warm 31.1 | cold 328.8, warm 31.7 | 1.30x |
+
+Warm repeats are within 2 percent in every case. Across the runs the no-tail BM25 cases were 0.96 to 1.08 times (noise: 72 to 80 ms queries, 20 pairs). The no-tail ANN result (1.19 times here, 1.01 to 1.08 times in the other runs) is not explained: the speculation is no longer cancelled when the tail comes back empty, so it may be a head start on the rerank. Pass: ANN with a tail 1.28 and 1.31 times (at least 1.2), nothing slower, 16-client throughput not lower, identical answers.
+
+Tests added: `ReadContext::speculative` shares the caches but not the counters, `WarmTier::for_query` leaves no admission marker for a speculative run (in the compiled-tier fixture), and a tail that deletes the 60 nearest rows (beyond the `max(2k, 20)` slack) gives the warm answer with none of the deleted rows (`tests/search_speculation.rs`). `EngineConfig::search_speculation` (default on) switches the speculation off for the one test that pins exact read rounds (`cold_ann_over_twenty_segments_uses_the_directory` counts every backend read, and a speculation issues its own). Harness additions: `ws3_query load` (16 fresh engines per round), `WS3_STALE`, and `bench/ws3/ws3b_run.sh`.
+Cost: one on-demand c7gn.2xlarge for about 2.1 hours (roughly $1). The instance, key pair, security group, and `tmp/ws3b-20261129/` prefix are deleted.
+
+### Addendum (Round WS3c): the stall was a lost wakeup in the range cache, not the speculation
+
+WS3b's hang (16 cold clients, speculation cancelled at tail-done, 0 percent CPU) had two causes in `bf-storage/src/cache.rs`, and both could hit ordinary requests, not only speculation.
+
+1. **A parked fetch holding a permit.** A coalesced fetch is a shared future that takes a `fetches` permit when first polled and runs only while some waiter polls one of its flights. If its first reader was dropped (client disconnect, request timeout, `select!`, a speculation abort) while the GET was in flight, a second reader that held a flight of the same fetch but had not polled it (the waiters sat in a `buffer_unordered` queue, and the exact-range path also awaited its resident-block read first) could never wake it, while the waiters it did poll waited for the permit the parked fetch held. Test: `a_dropped_reader_does_not_leave_its_fetch_holding_a_permit_nobody_polls` (hung before the fix; fetch concurrency 1). Fix: every reader polls all of its waiters, and the exact path awaits its resident reads and flights together.
+2. **`futures::future::Shared` loses a wakeup.** A second waiter registers while the first is polling the inner future; the inner future's one wake goes to the first waiter; the first waiter is dropped before it polls again; nobody polls the inner future again, and the second waiter waits forever. This is what hung on EC2 after fix 1 (the cancel-at-tail-done stress, 2 of 5 filtered-ANN load runs; a stage trace showed one query past its scan and never reaching the rerank, with 0 percent CPU and no GET in flight). The cache's fetches are now a `Group` with `Waiting` waiters: each poll registers the waiter's waker and then polls the inner future itself under a mutex, so a wake always leads to a poll by a live waiter, and a late waiter takes over from a dropped one. Tests: `a_waiter_that_registers_during_a_poll_survives_the_poller_being_dropped` (the same interleaving against `Shared` times out, checked with a temporary probe), and `a_dropped_reader_never_strands_the_readers_sharing_its_flights` (a victim dropped after each of 0 to 13 polls, block and exact reads, five range shapes, a survivor and a later read must finish).
+
+Ordinary request paths that could hit it: any read through the range cache whose first reader is dropped while another reader shares its flight, that is client disconnects, request timeouts, and `select!` or abort at the engine (the WS3 speculation, `ann_dir` prefetch tasks in a `JoinSet`, and detached prefetches).
+
+**16 cold clients, EC2 c7gn.2xlarge, 16 fresh engines in one process, six rounds per run, 4 runs per case and arm, identical digests in every run.** `base` is v0.1.96 (one speculation at a time, old cache), `uncapped` is this round without the bound, `cancel` is `uncapped` plus cancelling the speculation at tail-done (the stress). Medians of the four runs (p50 / p90 ms, qps):
+
+| Case | base | uncapped | cancel at tail-done |
+| --- | ---: | ---: | ---: |
+| ANN | 687 / 749, 20.5 | 728 / 780, 20.1 | 733 / 786, 20.3 |
+| Filtered ANN | 1,210 / 1,731, 6.8 | 1,402 / 4,005, 4.4 | 1,239 / 1,680, 7.8 |
+| BM25 3 terms | 314 / 346, 40.7 | 296 / 328, 43.5 | 298 / 324, 44.8 |
+
+No hang in any of the 36 runs (the stress hung in 2 of its 5 earlier runs before fix 2, and 0 of 8 in a separate loop after it). But uncapped, filtered ANN p90 was 6.2 to 6.3 s in 3 of 8 runs (the base never above 1.96 s) and its p50 was 16 percent higher: 16 speculations compete with the real queries for bandwidth (a stall of seconds, not a hang). So **the bound stays**: one speculation at a time per process, no setting (`SPECULATIONS` in `snapshot.rs`, comment updated). The final build (bound plus both fixes) against base, 4 runs per case: ANN 683 / 751 ms and 19.5 qps against 698 / 753 and 20.7; filtered ANN 1,224 / 1,624 and 8.9 qps against 1,227 / 1,600 and 7.8; BM25 3 terms 310 / 340 and 44.2 qps against 312 / 342 and 42.2. The qps of one run swings by 2 times either way on S3 latency, so read the p50 and p90. No hang, p90 and p50 equal within noise, identical answers.
+
+`EngineConfig::search_speculation` stays only as a `#[doc(hidden)]` internal test hook (SPEC 25): it is not in the server config, the CLI, or the environment.
+Cost: one on-demand c7gn.2xlarge for about 2.6 hours (roughly $1.3). The instance, key pair, security group, and `tmp/ws3c-20261129/` prefix are deleted.
+
+### Addendum (Round WS3d): review fixes for the flight primitive, and a snapshot permit hang
+
+An independent review of WS3c confirmed that `futures-util` 0.3.34's `Shared` loses a wakeup (`src/future/future/shared.rs`): the inner future is polled with the `Notifier` waker, not a clone's. A wake that arrives while clone A is inside `poll` finds no clone waker to forward to, the POLLING to IDLE transition has no "notified during poll" flag, and `Drop` never forwards a wake, so if A is then dropped, clone B (which saw POLLING) sleeps forever. It needs clones polled from different tasks. The `Group`, `Waiting`, and `Flight` primitive has no such window. The review also found these, fixed here:
+
+1. **The poll mutex blocked executor threads.** `Waiting::poll` took a std mutex around the inner poll, so a second waiter's Tokio worker blocked for the whole first poll (copying up to `max_coalesce_blocks` of bytes, `insert_memory`, moka's `run_pending_tasks`). Now a waiter registers its waker and `try_lock`s: if another waiter is polling it returns `Pending` at once (after one more look at the result, which is stored under the lock before the wake). The poller clears an atomic `notified` flag (set by every wake of the inner future) before each poll, re-registers its own waker (a wake drains them all), re-polls while the flag was set during the poll, and checks it once more after unlocking; a wake landing after that check asks the executor for one more poll through the poller's own waker. A future that wakes itself on every poll (an exhausted Tokio budget does) is capped at eight re-polls and then yields, so it cannot spin a worker (the first version of this fix did; the cache-hot test run showed one core pinned). Tests: `a_wake_between_the_poll_and_the_flag_check_is_not_lost` (a test hook lands the wake at "after the poll returns" and at "after the flag check, before unlock"), `a_second_waiter_does_not_block_behind_a_poll`, and the WS3c interleaving test, rewritten so the inner wake comes from the `Notifier` waker after the poller is gone.
+2. **A panic in the inner future.** The poisoned guard was recovered but the dead future stayed in the slot: the next waiter re-polled a panicked async block, pending waiters were never woken, and the fetch permit stayed held until every flight dropped. The poll now runs under `catch_unwind`: on a panic it stores an error as the group's result, drops the future (releasing its permit), wakes every waiter, and resumes the unwind. Test: `a_panicking_fetch_fails_every_waiter`.
+3. **`warm` could hang on unpolled `predicates`** (`snapshot.rs`). With filters, usable tiers that do not cover everything, and no directory, the only pollers of the shared `predicates` future were the tier tasks' `select! { all = predicates, first = present.wait_for(..) }`. When `present` fired first, each dropped its clone and the original sat unpolled, with its segment filter reads in flight and holding `fetches` permits that `slab_memberships` in the same `join_all` needed. `warm` now also polls one clone of `predicates` to completion whenever tier tasks use it (and in the directory case as before). Test: `warm_predicates.rs` runs the case (three covered segments, three loose ones, two fetch permits, the loose segments' reads held and then released). **It passes without the fix too**, because the query's own plan polls the same single-flight filter reads while `warm` runs, so it guards the path rather than proving the hang; I could not build a reproduction that stalls the query itself, and the fix is by construction (the future is always polled or dropped).
+4. **Checked, no change:** both `ann_dir` callers of the notifying batch read (the speculative leaf reads and `prefetch_scan`) spawn a task that awaits the future to completion, so the "keep this future alive" contract holds, and a dropped `JoinSet` drops the flights. `hedge.rs` races two legs inline with `select!` and `select_ok`; it spawns nothing, so no hedge leg outlives its flight.
+5. **Not done (optional):** one `Waiting` per group per reader. A reader holding k flights of one group still polls the inner future k times per wake; the polls are serialized and cheap once the group is done.
+
 ## Round W13: the serial steps in a bulk segment build (1.26 times the rows per second at 16 clients, 1.15 times at 4, with a lower p90 and less memory at both)
 
 W12b left the indexer as the limit of a saturated bulk load: segment builds took 66 to 76 s of the NQ load, and doubling the Rayon pool from 4 to 8
@@ -22641,6 +22819,44 @@ query path reads identical data through identical code. Leaf k-means (14.5 s of 
 
 Cost: two on-demand 2xlarge hosts for about 1.1 hours each (about $1 plus EBS). Terminated; the key pair, security group, and `tmp/xb1-*` S3 prefixes are deleted.
 
+## Round AS1: certifying a batch of recluster assignments with one distance check (killed at the measure-first gate)
+
+Sol's 01:25 idea #3: group nearby rows into batches with a center `c` and radius `r`, and skip per-row scoring when
+`d(c, best) + r < d(c, rival) - r` for every rival in the candidate set. Measured 2026-11-30 on this VM, in process, on the first
+**500,000 NQ vectors** (1,024-d f16, cosine-prepared; the largest sample that kept the run small), with the real recluster first
+pass (`assign_leaves` replay: 32 coarse cells, 2,486 leaves of about 200 rows, 12 group probes per row). The hook is
+`experiment::as1_measure` (a test-only hook on the round's branch, `wt/as1`, not merged). It checks every 8th leaf (60,906 rows). Each batch is checked against the union of its rows'
+candidate leaves, and the bound is the plain triangle inequality with **no float-error slack**, which can only make certification
+look easier than the real certificate would.
+
+Two batchings: **oracle** (the best case: rows already known to share a final leaf, greedily grouped by exact pairwise distance,
+which no real pass has for free) and **consecutive** (rows in first-pass order, which costs nothing to build).
+
+| Batching | Batch rows | Rows certified | Modeled first-pass cost vs today (1.0) |
+| --- | ---: | ---: | ---: |
+| Oracle | 8 | 0.304% | 2.18 |
+| Oracle | 16 | 0.189% | 2.08 |
+| Oracle | 32 | 0.064% | 2.01 |
+| Oracle | 64 | 0.003% | 1.97 |
+| Consecutive | 8 | 0.054% | 1.32 |
+| Consecutive | 16 | 0.031% | 1.21 |
+| Consecutive | 32 | 0.012% | 1.14 |
+| Consecutive | 64 | 0.003% | 1.09 |
+
+The model counts distance evaluations: today every row scores its own candidate set; the new path adds the batch build
+(oracle: pairwise distances within a leaf), the center and radius, one center check per batch candidate, and scores every
+uncertified row as today. It excludes today's group routing, which is optimistic for the idea.
+
+**Why it fails.** In 1,024 dimensions a batch's radius is about as large as a row's distance to its own leaf center, while the
+nearest and second-nearest leaf centers are close in ratio (distance concentration). The bound needs the gap between them to
+exceed `2r`, which almost never holds, even for the tightest possible batches, and larger batches only widen `r`. (Three of the
+certified rows disagreed with the first pass because the batch's candidate union was larger than the row's own block union,
+another reason the exact version would have needed more care.) Pass bar: modeled time at most 0.6 times today's; the best arm is
+1.09 times (worse than today), so the round **stops at the kill test**. No production code changed, and no EC2 was used.
+
+Side finding: with this 500K prefix, one row comes out of the first pass unassigned (`u32::MAX`, probably a zero or non-finite
+vector), and the refine step then indexes with it and panics in the replay. Not touched here (outside this round's scope).
+
 ## Round CW1: the compiled warm path was not slower per query; it paid twice while its cache filled, and its table build ran scalar (EC2)
 
 Question (from RV2): why is the compiled warm ANN tier 16 to 29 percent slower than the plain path on NQ, and should it be fixed or deleted?
@@ -22778,3 +22994,64 @@ Alternating A/B, order O N N O O N N O (O is v0.1.96's path, N the guard), 10 se
 The bulk-ingest and recluster paths were not touched (no code ships), so no ingest run was made. Side observation for a later round: `query_ids` not counting itself in `QUERIES_IN_FLIGHT` is still true on v0.1.96; it makes the sampler's trial plans fan out under load, which costs nothing measurable at 16 connections but would matter on a host with fewer idle cores.
 
 Cleanup: the M4 run directory (fixture, binaries, samples) is deleted and nothing of mine runs there; the fixture was fetched with presigned URLs from the bucket (about 27 GB of S3 egress); no EC2; no bucket writes; `.scratch/g37` is removed.
+
+## Round C48: a tier-level leaf-occupancy sidecar is killed offline (modeled 1.14 to 1.23 times at best on broad filters, 1.0 times on `id < 1000`), no engine change
+
+**Killed at the offline gate.** The sidecar is small, but it cannot remove what the cold filtered chain waits on, and a leaf-occupancy bitmap skips almost no leaves at 10M. Nothing was built or run on EC2 (cost $0). The
+model is on the round's branch (`wt/c48`, not merged), fed by the recorded C38 and C40 stage timelines of the same 10M fixture (55 slabs, 15,611 leaves, about 640 rows per leaf). It is a model, not a measurement:
+no sidecar was built from the fixture's data.
+
+### Size (computed from the fixture's geometry)
+
+| Sidecar part | Size on 10M |
+| --- | ---: |
+| Exact `u16` match count per (value, leaf), 40 values of a categorical attribute such as `title_initial` | 1.25 MB |
+| One occupancy bitmap per range bucket, 1,024 buckets of a numeric attribute (a superset only, no exact counts) | 2.00 MB |
+
+Both are far under the 50 MB bar, so size is not the problem.
+
+### Occupied leaves (independent thinning, which is a lower bound on occupancy)
+
+| Shape | Match share | Leaves with no match | Leaves occupied |
+| --- | ---: | ---: | ---: |
+| `title_initial = s` | 7.9% | 0.0% | 15,611 |
+| `title_initial = z` | 0.64% | 1.6% | about 15,356 |
+| `id < 1000` | 0.01% | 93.8% | at most 1,000 |
+
+With about 640 rows per leaf, a leaf is empty for a filter only below roughly 0.2 percent selectivity. A filter that selective has `matching <= exact_fetch_rows` (8,192), and takes the exact-row path, which
+reads no leaf at all. So the occupancy bits skip nothing that the plan would have read, on every shape that scans leaves.
+
+### Why the chain does not shorten much
+
+1. **The plan needs exact counts, not occupancy.** `pick_clusters` takes `in_cluster(n)` (the allowed rows of each leaf) and `matching`; the stop rule and the coverage goal change with them (C38). Exact counts
+   exist in a sidecar only for equality and `In` on a categorical attribute, and only while no delete, update, or patch has touched the tier's rows. Range buckets (`id`, `text_length`) give a superset, so a plan
+   built from them differs from today's, and the answers are not identical.
+2. **The scan still needs the row maps and the filter results.** A probed leaf's rows are scored under the segment masks, which come from `filter.bfx` (61 segments) and the 55 row maps. At 7.9 and 0.64 percent
+   every slab holds probed leaves, so every row map and filter result is needed anyway. The sidecar can only let the leaf reads start earlier, while masks load beside them.
+3. **The exact-row path needs row locations** (`member.locations(&live, ..)` in `ann_dir::search`) and the exact `matching` count, which a bucketed sidecar cannot give. `id < 1000` keeps its full chain.
+
+### Model (p50 ms; the sidecar changes only when the first leaf GET starts)
+
+Today the plan (first leaf GET) is at about 197 ms for the 7.9 percent filter (C38). A sidecar plan needs the directory (about 95 ms) beside the sidecar GET, then about 15 ms of ranking and planning.
+
+| Case | Today (C40) | Plan at 85 ms (generous) | Plan at 110 ms (realistic) | Bar |
+| --- | ---: | ---: | ---: | ---: |
+| 7.9% filter | 590.4 | 478.4 (1.23 times) | 503.4 (1.17 times) | 1.3 |
+| 0.64% filter (`z`) | 718.2 | 606.2 (1.18 times) | 631.2 (1.14 times) | 1.5 |
+| `id < 1000` | 287.9 | 287.9 (1.00 times) | 287.9 (1.00 times) | 1.5 |
+
+The model assumes scoring keeps pace once masks land at about 190 ms, and that the 800 MB to 1.3 GB of early leaf bytes can be held (the engine caps exact vectors per query, and a speculative read that the plan would
+not make adds bytes). Both assumptions favor the sidecar. The kill rule (under 1.25 times on selective filters) is met by every shape.
+
+### Exactness argument (for the record, had it passed)
+
+A sidecar built at recluster or repack time is a superset of every later live match set for the covered rows: a delete only removes rows, an update that moves a row's value shadows the old row (the query path masks
+shadowed rows through the tail IDs and lineage) and writes the new value to the WAL tail or a delta segment, which the query reads as today, and a patch does the same. Skipping an unoccupied leaf therefore never
+drops a match. The argument covers occupancy only. Exact counts, which the plan needs, are exact only while the tier has no deletes or shadowed rows, so a sidecar plan would be gated on that and fall back to
+today's path otherwise.
+
+### What would change the verdict
+
+Only a sidecar that carries each matching row's (slab, leaf, position) for the common values, which is the inverse of the row maps and the filter column together: 10M rows at 8 bytes is 80 MB per attribute,
+over the 50 MB bar and about the size of what it replaces. A cheaper lever is the plan's own dependency: a per-slab, per-leaf count cache keyed by filter and invalidated by the manifest, which helps repeats and not the
+first cold query.

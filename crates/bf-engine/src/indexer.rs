@@ -16,6 +16,12 @@ pub struct EngineConfig {
     pub search_concurrency: usize,
     /// Maximum admitted query drivers, including plans waiting on I/O or a CPU worker.
     pub query_concurrency: usize,
+    /// Run a cold strong ANN or BM25 query on the checkpoint while the WAL tail is read (see
+    /// `snapshot::SearchSpec`). An internal test hook (SPEC 25): off only for tests that pin the
+    /// exact read rounds of a query. It is not a server setting, a CLI flag, or an environment
+    /// variable, and there is no reason to turn it off in production.
+    #[doc(hidden)]
+    pub search_speculation: bool,
     /// Disable indexing to keep a WAL-only differential reference node.
     pub indexing: bool,
     /// Minimum distinct tail mutations before a background flush.
@@ -122,6 +128,7 @@ impl Default for EngineConfig {
             // Keep the existing minimum: one permit per core reduced four-core throughput.
             query_concurrency: std::thread::available_parallelism()
                 .map_or(8, |n| n.get().saturating_mul(2).max(8)),
+            search_speculation: true,
             indexing: true,
             index_rows: 1000,
             index_bytes: 8 * 1024 * 1024,
