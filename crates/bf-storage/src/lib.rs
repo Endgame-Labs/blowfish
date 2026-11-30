@@ -12,7 +12,7 @@ mod observed;
 use bytes::Bytes;
 pub use cache::{CacheConfig, CacheStats, CacheStatsSnapshot, RangeReader};
 use chrono::{DateTime, Utc};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, path::Path};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -808,7 +808,28 @@ impl Storage {
     pub async fn list_after(&self, prefix: &str, after: &str) -> Result<Vec<ObjectInfo>, Error> {
         self.list_from(prefix, Some(after)).await
     }
+    /// The first `limit` objects under a relative prefix, sorted by key, and whether more exist.
+    /// On S3 this reads one page (up to 1,000 keys) when `limit` is at most 1,000, however many
+    /// keys follow: a caller that only wants a short listing never pays for a long one.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<(Vec<ObjectInfo>, bool), Error> {
+        let mut objects = self.list_bounded(prefix, None, Some(limit + 1)).await?;
+        let more = objects.len() > limit;
+        objects.truncate(limit);
+        Ok((objects, more))
+    }
     async fn list_from(&self, prefix: &str, after: Option<&str>) -> Result<Vec<ObjectInfo>, Error> {
+        self.list_bounded(prefix, after, None).await
+    }
+    async fn list_bounded(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<ObjectInfo>, Error> {
         let base = if self.1.is_empty() {
             self.0.prefix.to_string()
         } else if self.0.prefix.as_ref().is_empty() {
@@ -825,9 +846,11 @@ impl Storage {
                 .list_with_offset(Some(&path), &self.path(after)),
             None => self.0.backend.list(Some(&path)),
         };
-        let mut objects = stream
-            .try_collect::<Vec<_>>()
-            .await?
+        let metas = match limit {
+            Some(limit) => stream.take(limit).try_collect::<Vec<_>>().await?,
+            None => stream.try_collect::<Vec<_>>().await?,
+        };
+        let mut objects = metas
             .into_iter()
             .map(|m| ObjectInfo {
                 key: if base.is_empty() {
