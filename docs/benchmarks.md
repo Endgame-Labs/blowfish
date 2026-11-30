@@ -23095,6 +23095,188 @@ through the old code unchanged, so assignment is the same as before wherever non
 
 The `title_initial` filter C38 used needs the NQ titles, which the fixture's `data/` does not carry, so the correlated cases here are `slab3` and `leaf-10`. Nothing ships; SPEC is unchanged. The harness (`g39_leaf`, an example) is on the round's branch (`wt/g39`, not merged).
 
+## Round C49: list the WAL at t=0 beside the manifest GET on a cold strong open (shipped: 1.5 to 1.7 times faster cold ID lookup, 1.3 to 1.4 times BM25, ANN 1.1 times, with a 32-entry tail)
+
+Hypothesis (Neon, `briefs/ideas/0625-neon.md` #2): a cold strong open on pure S3 started its `wal/` and `wal-data/` listings only in the second tail wave, after the manifest GET
+and a serial 2-slot probe, so the commit records and payloads of a long tail began about 93 ms in. The reader knows the namespace at t=0, so list then. Pass line: 32-entry cold
+strong ID lookup at least 1.3 times faster or ANN at least 1.2 times, 0-entry p50 no more than 5 percent slower and p90 no more than 10 percent, identical answers.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64, about 1.6 hours, roughly $1), S3 in the same region. Namespaces: WS1's (`ws1_tail`: 2,000 indexed rows plus a 0, 8, or 32-entry tail of
+40 rows with 4 KB of text, so every body is out of line) and WS3's `mix` (`ws3_query`: 300,000 rows in 3 segments with a 256-dimension vector and BM25 text, tails of 0, 8, and 32). Every tail
+size is its own prefix. Baseline is v0.1.99, candidate is this round's commit (on v0.1.100); same instance, one fresh process per sample, alternating order, 20 pairs per case (40 for the
+0-entry repeats). Every reply digest, cold and warm, matched across the arms in every sample. Harness: `bench/ws1/pairs.py`, `bench/ws3/pairs.py`, and this round's `bench/c49/probe.sh`
+(S3 latencies) and `bench/c49/waves.py` (wave summary of a `BF_TRACE_READS` run).
+
+### Where the time went (measure step, v0.1.99, 32-entry tail, ms from query start)
+
+Manifest GET 0 to 25. The 2-slot probe 33 to 65. The 4-slot probe, with the two listings beside it, 66 to 93. Only then the other 28 commit records, the stop slot's 404, and the
+payload GETs (93 on). So 93 ms of a 234 to 328 ms query passed before the commit-record wave, well over the 40 ms stop line. S3 on a cold process (40 samples): manifest GET p50 23.3 / p90 43.6
+ms, `wal/` listing page 26.3 / 41.1, `wal-data/` listing page 27.3 / 33.6, a 404 slot GET 23.1 / 28.9. A listing started at t=0 returns about when the manifest does.
+
+### What changed
+
+1. **`Wal::list_tail`** starts one listing page (at most 1,000 keys, `Storage::list_page`) of `wal/` and of `wal-data/` in a spawned task. `catch_up_hinted_inner` starts it only on a fully cold open (nothing resident,
+   no staged checkpoint, first attempt), at the top, beside the manifest GET; the `TailListing` it returns goes to the tail read once the manifest has told it `after`. It is dropped (aborted) if unused.
+2. **`scan_slots` with a listing.** The first wave (slots `after+1` and `after+2`) starts exactly as before. If the listing is back first, the rest of its contiguous run past `after+2` and the slot after it
+   are read in that same wave (and the listed payload bodies start). If the first wave returns first with both slots present, the listing is awaited for at most 60 ms (it normally is there), and its run is read next in place of the
+   4-slot probe wave and the second listing. If either slot is missing the tail is over and the listing is dropped. So an empty or 1-slot tail does the same reads as before. A truncated or failed listing is ignored and the
+   old waves run. The run walk, the body starts, and the run read are now shared helpers with the old listing path.
+3. **`TAIL_FETCH_CONCURRENCY` 16 to 32.** With the commit records an earlier wave, the payload bodies became the critical path: 16 at a time made two rounds (the second began about 100 ms in). 32 reads a 32-entry tail's bodies in one
+   round. Measured as its own arm (listing only against listing plus 32, 20 pairs, 32-entry tail): ID lookup 174 to 139 ms (1.25 times), BM25 3 terms 209 to 174 ms (1.20 times), ANN 1.06 times. The byte budget (64 MiB) is unchanged, so memory is bounded as before.
+4. `bf-storage` gained `list_page` (outside this round's crate list, a few lines: the listing must not page through a long WAL).
+
+### Why strong consistency is unchanged
+
+The listing is advisory, exactly like the listing `scan_slots` already made: no slot is decided by it. A slot is in the tail only if its commit record was read by a GET, and the tail ends only at a slot whose conditional GET returned
+404. Every one of those GETs is issued after the manifest returned (the tail read begins after `state.seq` is known), so the fence that proves the tail's end is as late as today's. A write acknowledged before the query began is a committed
+slot that no later GET can miss.
+
+- **A commit after the LIST.** The listing was taken at t=0; slots committed after it are missing from it. The run it shows ends at slot N, and the read wave includes slot N+1: if that is a hit, the old continuation (growing waves of 32 slots from there) takes over. Test `a_commit_landing_between_the_listing_and_the_fence_is_read` lands slots 41 and 42 after a 40-slot listing and reads all 42.
+- **The listing is older than the manifest.** An indexer that advanced between the two requests leaves the listing short of `after`: the run walk from `after` finds nothing contiguous, so only the first wave and the fence are read, then the continuation (`a_listing_older_than_the_checkpoint_loses_nothing`).
+- **GC racing the LIST.** GC never deletes a commit record (it redacts inline ones and deletes payloads, leaving every slot fence), so a listed slot cannot turn into a false 404 end. Listed slots at or below `after` are skipped. A listed payload deleted before its speculative GET makes that GET fail and the record's own fetch decides, as today: the same `Pruned` and rescan (the rescan does not reuse the listing). Tests: `payloads_reclaimed_after_the_listing_do_not_change_the_tail`, `a_listed_payload_reclaimed_before_its_read_acts_as_without_a_listing`.
+- **A truncated listing.** More than 1,000 slots (GC keeps every commit record, so any namespace with that many writes), or more than 1,000 payload keys: `list_page` reports it and the listing is ignored; the old waves run (`a_truncated_listing_is_ignored`, 1,010 slots). The cost is one wasted listing pair, never latency. A `start_after` variant is not possible at t=0 because the checkpoint is unknown until the manifest returns. This is the main limit of the round: a long-lived namespace gets no speedup from the t=0 listing (see below).
+- **Empty tail.** The fence is the first wave's slot read, started when the manifest returns; the listing is never awaited unless both first-wave slots are present (`an_empty_tail_does_not_wait_for_the_listing`, with the listing stalled forever). A stalled listing costs at most the 60 ms grace and then the old waves (`a_stalled_listing_costs_a_grace_period_and_nothing_else`). A failed one falls back to probing.
+
+### Results (cold p50 / p90 in ms, 20 alternating pairs; digests identical in every case)
+
+| Tail | Case | Base p50 / p90 | Cand p50 / p90 | Speedup | Warm p50 (base to cand) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 | ID `eq0` | 243.3 / 308.9 | 145.2 / 168.1 | 1.68x | 10.7 to 11.0 |
+| 32 | ID `eq4` | 223.8 / 392.6 | 135.2 / 171.4 | 1.66x | 10.5 to 11.2 |
+| 32 | ID `in0` | 237.6 / 317.4 | 142.9 / 175.1 | 1.66x | 10.2 to 11.6 |
+| 32 | ID `in4` | 228.9 / 318.1 | 152.8 / 183.5 | 1.50x | 11.6 to 9.8 |
+| 32 | ANN top 10 | 256.4 / 303.9 | 233.3 / 253.6 | 1.10x | 9.4 to 10.2 |
+| 32 | ANN with filter | 363.2 / 494.9 | 336.9 / 388.0 | 1.08x | 11.3 to 9.3 |
+| 32 | BM25 1 term | 261.5 / 342.7 | 191.4 / 217.6 | 1.37x | 10.3 to 15.3 |
+| 32 | BM25 3 terms | 249.9 / 282.3 | 173.4 / 192.0 | 1.44x | 10.1 to 9.9 |
+| 8 | ID `eq0` | 158.2 / 172.2 | 116.8 / 159.4 | 1.35x | 9.6 to 10.3 |
+| 8 | ID `eq4` | 158.9 / 185.4 | 121.2 / 141.6 | 1.31x | 10.4 to 10.3 |
+| 8 | ID `in0` | 155.9 / 179.7 | 111.6 / 126.4 | 1.40x | 10.7 to 10.0 |
+| 8 | ID `in4` | 162.0 / 200.3 | 113.8 / 127.8 | 1.42x | 9.6 to 9.2 |
+| 8 | ANN top 10 | 237.3 / 363.0 | 221.7 / 236.3 | 1.07x | 9.7 to 9.6 |
+| 8 | BM25 3 terms | 200.4 / 215.3 | 159.4 / 208.9 | 1.26x | 9.7 to 9.7 |
+| 0 | ID `eq0` | 90.9 / 97.6 | 96.9 / 109.1 | 0.94x | 10.0 to 10.2 |
+| 0 | ID `eq4` | 94.5 / 107.8 | 96.1 / 112.8 | 0.98x | 9.3 to 10.4 |
+| 0 | ID `in0` | 99.6 / 131.6 | 96.1 / 107.4 | 1.04x | 10.4 to 10.3 |
+| 0 | ID `in4` | 98.0 / 107.5 | 96.2 / 117.6 | 1.02x | 10.3 to 10.0 |
+| 0 | ANN top 10 | 187.1 / 207.8 | 185.3 / 209.5 | 1.01x | 9.3 to 10.0 |
+| 0 | ANN with filter | 288.5 / 323.2 | 286.6 / 377.4 | 1.01x | 9.8 to 9.6 |
+| 0 | BM25 1 term | 74.0 / 83.5 | 81.6 / 91.2 | 0.91x | 9.7 to 9.9 |
+| 0 | BM25 3 terms | 81.0 / 93.4 | 93.9 / 117.0 | 0.86x | 10.4 to 9.9 |
+
+The 0-entry rows are the one place this table is inside noise and still alarming, so they were repeated with 40 pairs, twice (base p50 to candidate p50): ID `eq0` 93.9 to 92.5 and 90.8 to 93.8; ID `in4` 93.7 to 94.8 and 94.9 to 94.2;
+BM25 1 term 77.6 to 76.1 and 75.9 to 76.5; BM25 3 terms 78.4 to 83.1 and 81.1 to 81.9. Pooled, the 0-entry p50 is within 2 percent (the two worst single readings, 0.91 and 0.86, did not repeat; the repeats' p90 moved between
+-8 and +12 percent in both directions). An earlier run of the same cases before the concurrency change gave 0.99 to 1.07. The reply counts are unchanged except ANN, where the response's GET count rose (for example 125 to 206): the checkpoint speculation
+(WS3) has less time before the tail returns, so the real run reads some blocks itself rather than finding them cached; the digests are identical and the cold time is lower.
+
+Pass: 32-entry cold strong ID lookup is 1.50 to 1.68 times faster (the line was 1.3), BM25 1.37 to 1.44, nothing at 8 entries is slower, answers are identical. ANN is 1.08 to 1.10 times, below its 1.2 line: its critical path is the
+checkpoint work (195 to 235 ms, WS3), not the tail. The first listing-only arm (before the concurrency change) was 1.19 to 1.36 times for ID lookups, so about half of the final ID gain (in log terms) is the t=0 listing and half the wider payload window.
+
+Limits: the t=0 listing helps a namespace with at most 1,000 commit slots in its life (GC keeps every commit record, so `wal/` only grows); a longer one falls back to today's waves. A follow-up could keep a per-namespace "last
+indexed_through" hint in the process (or ask the manifest object for the head slot) to list with `start_after` at t=0. A cold opened-from-stage namespace already started its tail early (C20) and is unchanged. The instance, key pair, security group, and `tmp/c49/` prefix are deleted.
+
+## Round C49b: the t=0 listing works on old namespaces too (list `wal-data/`, not `wal/`): 1.4 to 1.6 times faster cold ID lookup at a 32-entry tail on a namespace with 2,500 commit slots, BM25 1.37 times
+
+C49 listed `wal/` and `wal-data/` at t=0, but GC keeps every commit record, so on a namespace with more than 1,000 commit slots in its life the `wal/` page was truncated: the reader fell back to today's waves and paid for two wasted listings (the wave trace below shows C49 slower than v0.1.101 on such a namespace). GC does delete reclaimed payloads, so a one-page listing of `wal-data/` stays short and shows the newest staged payload slots. Advisors (08:25 Neon #2, Sol #2) proposed it, no format change.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64, about 2.3 hours, roughly $1.2), S3 in the same region. Baseline v0.1.101, candidate this round's commit (on v0.1.102), same instance, one fresh process per sample, alternating order, 20 pairs per case, identical reply digests (cold and warm) in every case. Namespaces: WS1's ID-lookup namespace (2,000 indexed rows plus a 0, 8, or 32-entry tail of 40 rows with 4 KB of text, so every body is out of line) and WS3's `mix` (300,000 rows, 3 segments, 256-dimension vectors, BM25 text), each "young" (no history) and "old" (2,500 one-row commits written one at a time before indexing, so `wal/` holds 2,501 to 2,533 records, and group commit cannot fold them). A "mixed" WS1 tail alternates a 40-row payload entry with a 2-row inline one. Each WS1 namespace has its own store prefix: a build engine's indexer sweeps every namespace under its prefix, and tails built next to other namespaces were indexed within about 30 seconds (found by a wave trace showing 2 slot reads on a 32-entry tail). Harness: `ws1_tail` (`WS1_HISTORY`, `WS1_MIXED`, `WS1_PHASE`, `waldata`), `ws3_query` (`WS3_HISTORY`), `bench/ws1/pairs.py`, `bench/ws3/pairs.py`, `bench/c49/waves.py`.
+
+### Measure first: how many keys sit in `wal-data/` after GC
+
+| Namespace | Tail | `wal/` keys | `wal-data/` keys |
+| --- | --- | ---: | ---: |
+| old | 0 | 2,501 | 1 |
+| old | 8 payloads | 2,509 | 9 |
+| old | 32 payloads | 2,533 | 33 |
+| old, mixed | 8 (4 payloads) | 2,509 | 5 |
+| old, mixed | 32 (16 payloads) | 2,533 | 17 |
+| young | 0 / 8 / 32 | 1 / 9 / 33 | 1 / 9 / 33 |
+
+The extra key is the base rows' own payload, which GC has not yet reclaimed. So `wal-data/` is bounded, but by the payloads written since the checkpoint that is one retention old: GC reclaims a checkpoint's payloads only once the checkpoint is older than `retention` (`indexer.rs`, default 3,600 s). A namespace taking more than about 1,000 payload writes an hour truncates the page and falls back (never wrong, one wasted listing page). Only a commit larger than 64 KiB (`INLINE_PAYLOAD_BYTES`, after compression) stages a payload: **smaller writes are inline in the commit record and leave no key in `wal-data/`**, so a tail of only inline entries gets no hint from this design and runs today's probe waves. That is its main limit.
+
+Wave trace, old namespace, 32 payload entries, cold ID lookup (ms from query start, 3 samples each; `bench/c49/waves.py`):
+
+| Arm | Manifest GET | Commit-record wave | Payload wave | Query |
+| --- | --- | --- | --- | --- |
+| v0.1.101 | 0 to 35 | 31 to 169 (after two probe rounds) | 98 to 337 | 213 to 340 |
+| C49 (`wal/` and `wal-data/` at t=0) | 0 to 30 | 31 to 835 | 180 to 897 | 259 to 901 |
+| C49b | 0 to 36 | 27 to 104 (40 slot reads: the 32 records and the 8 fence slots) | 30 to 148 (starts as the manifest returns) | 132 to 151 |
+
+C49's rows are from the first measure run (a truncated `wal/` page, so the commit-record wave waits for the probes as before, plus the wasted listings); the 901 ms sample was one outlier on the 90th percentile of its own arm (259, 305, 901). Young and mixed traces: young 32, v0.1.101 231 to 409 against C49b 117 to 144; mixed 32, v0.1.101 156 to 185 against C49b 117 to 145.
+
+### What changed
+
+1. **`Wal::list_tail` lists `wal-data/` only** (one page of at most 999 keys, so one S3 request; a longer prefix is ignored and the probe waves run). The `wal/` listing is dropped: on a young namespace the `wal-data/` listing alone gives the same speedup (C49b young 32 against v0.1.101: 1.49 times, against C49's 1.50 to 1.68), because the commit records are read in one wave either way once the highest payload slot is known; the one thing the `wal/` page added was a tail of only inline entries, which a young namespace could find in one wave and now probes for (the same as v0.1.101). One path for young and old, no setting.
+2. **The run.** When the manifest returns with `indexed_through = S0`, `scan_slots` takes the highest listed payload slot `H` above `S0` (capped at `S0 + 4,096` so a stray key cannot cause a flood of reads), and reads in one wave the commit records `S0 + 1` through `H + 8` and the listed payload bodies. The first two slots still start as the first wave; if the listing is back first the run joins that wave, if the first wave returns first the listing is awaited for at most 60 ms. A listing with no payload above `S0` is not used (the probes run). If the last slot read is present the continuation loop reads on in waves of 32 as before.
+3. **The 8-slot fence.** The first version read one slot past `H`. A mixed tail whose last writes are small and inline (very common: a large write followed by a few small ones) then needed one further wave to find them: mixed 32 was 1.15 times v0.1.101. Reading 8 slots past `H` in the same wave takes it to 1.37 times, at the cost of 6 to 7 extra 404 GETs per cold open (`gets 91 to 97`). Fewer than 8 trailing inline slots are found in the same wave, more than 8 by the continuation.
+4. The 32-wide payload window (C49) is unchanged.
+
+### Why strong consistency is unchanged (against the code)
+
+The listing is advisory, as C49's was. No slot is decided by it: a slot is in the tail only if its commit record was read by a GET issued after the manifest returned, and the tail ends only at the first slot, in slot order, whose conditional GET found no object (`scan_slots` breaks at the first `None` of the ordered results, whatever order the reads returned in, and `read_run` returns them in slot order). So the fence that proves the end of the tail still starts after the manifest.
+
+- **A commit landing after the LIST.** The listing was taken at t=0; later payloads are missing from it. Slots `H + 1` through `H + 8` are read in the same wave: a hit there means the run continues, and the continuation (waves of 32 from `seq`) reads on to the real end. Test `a_payload_commit_landing_after_the_listing_is_read`: a listing showing payloads to slot 1,230, then slots 1,231 (payload) and 1,232 (inline) commit after it, all 32 are read.
+- **GC racing the LIST.** GC never deletes a commit record, so a listed payload cannot turn into a false end: slots at or below `S0` are skipped (`start_bodies`), and a listed payload deleted before its speculative GET makes that GET fail and the record's own fetch decides, the same `Pruned` and rescan as without a listing (C49's two tests, kept). A payload GC deleted *before* the LIST is simply not listed: its slot is at or below the checkpoint the manifest names, or the slot is read by the run and its body fetched by the record. A listing older than the manifest (the indexer advanced between the two requests) shows payloads at or below `S0` only; those are skipped, and with none above `S0` the probes run.
+- **Inline entries mixed with payload entries.** The run covers every slot up to `H`: inline entries among the payloads are read as records. An inline entry beyond `H` is found by the 8-slot fence or, further out, the continuation loop. Tests: `an_inline_entry_beyond_the_highest_payload_is_found_by_the_fence` (36 inline slots after `H`), `a_few_inline_entries_after_the_last_payload_ride_the_same_wave` (0, 1, 3, 7, 8, 9, and 20 trailing), `inline_entries_among_payloads_and_a_tail_of_only_inline_entries` (alternating, then a checkpoint past the last payload so only inline slots remain: the probes find them).
+- **More than 1,000 unreclaimed payloads.** The listing page is truncated, and ignored (`a_truncated_listing_is_ignored`, 1,010 payload entries, three checkpoints); the probe waves run. It costs one wasted listing request.
+- **Abandoned payloads.** A staged payload whose slot lost its race stays in `wal-data/` until reclaimed and can sit above the real end. The run then reads some 404 slots in its wave: the first `None` ends the tail where it always did, and the unused speculative bodies are dropped. A stray key naming a far slot (`a_stray_payload_naming_a_far_slot_does_not_flood_the_reads`, slot 9,000,000,000) is capped at 4,096 slots.
+- **Empty tail, stalled or failed listing.** Unchanged from C49: the first wave's two slot reads decide an empty or one-slot tail without waiting for the listing (`an_empty_tail_does_not_wait_for_the_listing`), a stalled listing costs the 60 ms grace and then the old waves, and a failed one is ignored.
+
+Tests (`crates/bf-wal/tests/log.rs`, module `listing`): the C49 tests above plus `an_old_namespace_finds_its_payload_tail_from_wal_data_alone` (1,200 slots in the log's life, `wal/` never listed), and the cases named. The old-namespace fixture seeds 1,100 to 1,200 history slots, then prunes with `prune_payloads`, as GC does.
+
+### Results (cold p50 / p90 in ms, 20 alternating pairs, v0.1.101 against C49b, same instance; digests identical in every case)
+
+ID lookup (`eq0` and `in4`; `eq4` and `in0` of the first pass, with the 1-slot fence, were within 0.05 of these):
+
+| Namespace | Tail | Case | Base p50 / p90 | Cand p50 / p90 | Speedup |
+| --- | --- | --- | ---: | ---: | ---: |
+| old | 32 | `eq0` | 251.8 / 306.0 | 155.8 / 196.2 | 1.62x |
+| old | 32 | `in4` | 233.3 / 265.2 | 145.2 / 166.1 | 1.61x |
+| old mixed | 32 | `eq0` | 179.2 / 190.5 | 130.8 / 166.2 | 1.37x |
+| old mixed | 32 | `in4` | 179.5 / 201.9 | 130.9 / 165.5 | 1.37x |
+| young | 32 | `eq0` | 225.4 / 252.8 | 150.9 / 191.2 | 1.49x |
+| young | 32 | `in4` | 225.1 / 292.9 | 151.3 / 262.3 | 1.49x |
+| old | 8 | `eq0` | 171.1 / 187.4 | 116.2 / 141.4 | 1.47x |
+| old | 8 | `in4` | 165.5 / 182.3 | 119.2 / 193.6 | 1.39x |
+| old mixed | 8 | `eq0` | 164.0 / 240.1 | 121.5 / 148.1 | 1.35x |
+| old mixed | 8 | `in4` | 159.0 / 178.4 | 117.3 / 131.7 | 1.36x |
+| young | 8 | `eq0` | 159.2 / 166.8 | 117.7 / 153.3 | 1.35x |
+| young | 8 | `in4` | 155.9 / 182.1 | 122.2 / 170.4 | 1.28x |
+| old | 0 | `eq0` | 108.6 / 115.5 | 98.2 / 114.6 | 1.11x |
+| old | 0 | `in4` | 111.6 / 140.8 | 109.9 / 131.7 | 1.02x |
+| young | 0 | `eq0` | 91.8 / 102.3 | 87.4 / 97.4 | 1.05x |
+| young | 0 | `in4` | 99.9 / 128.0 | 98.0 / 114.3 | 1.02x |
+
+ANN (top 10) and BM25 (3 terms) on WS3's `mix`:
+
+| Namespace | Tail | Case | Base p50 / p90 | Cand p50 / p90 | Speedup |
+| --- | --- | --- | ---: | ---: | ---: |
+| old | 32 | BM25 | 253.8 / 288.4 | 185.5 / 213.5 | 1.37x |
+| old | 32 | ANN | 261.1 / 365.2 | 258.0 / 310.4 | 1.01x |
+| old | 8 | BM25 | 204.9 / 215.2 | 166.6 / 185.3 | 1.23x |
+| old | 8 | ANN | 259.6 / 288.5 | 263.6 / 308.7 | 0.98x |
+| old | 0 | BM25 | 113.8 / 122.4 | 110.6 / 126.3 | 1.03x |
+| old | 0 | ANN | 237.9 / 285.7 | 236.6 / 267.2 | 1.01x |
+| young | 32 | BM25 | 294.6 / 362.6 | 190.2 / 215.5 | 1.55x |
+| young | 32 | ANN | 273.9 / 446.9 | 262.6 / 461.3 | 1.04x |
+| young | 8 | BM25 | 199.9 / 345.0 | 163.5 / 281.6 | 1.22x |
+| young | 8 | ANN | 250.8 / 465.4 | 242.6 / 379.1 | 1.03x |
+| young | 0 | BM25 | 80.5 / 117.9 | 82.0 / 105.1 | 0.98x |
+| young | 0 | ANN | 211.1 / 281.6 | 206.2 / 229.1 | 1.02x |
+
+Pass: on the old namespace the 32-entry ID lookup is 1.61 to 1.62 times (the line was 1.3) and BM25 1.37 times (1.25); on both namespaces the 0-entry p50 is within 2 percent of v0.1.101 in every case (0.98 to 1.11; no outlier to repeat), the digests are identical, and a reply never missed a write. Beyond the pass line: 8-entry ID 1.28 to 1.47 times, and the mixed tails 1.35 to 1.37 times. ANN stays at 1.0 to 1.04 times, as in C49 (its critical path is the checkpoint work, WS3). The GET count of an ANN query rises (for example 158 to 258) because the checkpoint speculation overlaps less; BM25 and ID gets rise by 6 to 7 (the fence). Tails of only inline entries are unchanged against v0.1.101 (the probe waves run); this round did not measure them.
+
+### The reverse-order key idea (07:25, Neon #1 and Sol #1)
+
+Encode every slot key as `u64::MAX - slot` so a first-page LIST shows the newest slots in descending order at any age. What depends on key order: the zero-padded ascending slot keys are what `list_after` (the 4-slot wave and the checkpoint tail), `listed_run_end`, `head()` (a full listing and a max), the GC sweeps (`prune_payloads`, `collect_orphan_payloads`), and the `-` before `.` trick that skips every key of one slot in `wal-data/` all assume; S3 only lists ascending, so there is no reverse call to use instead. The real cost is the fence: the create-only PUT of a slot key is what makes two writers agree who owns the slot, so the old and the new key names for the same slot would name different objects. A mixed-version fleet could commit the same slot twice. That needs a bucket format bump that older binaries refuse to open (as `check_bucket_format` does), a one-way migration of every namespace's `wal/` (copy and rename every record), and every reader and GC path rewritten. Gain: it shows the newest commit records, including inline ones, which this round's `wal-data/` hint cannot. It would still need the manifest's `indexed_through` to prove the newest page connects to the checkpoint (a gap needs a second page), and a freshness fence for the slot after the head. Not worth the format change while the `wal-data/` listing gives 1.4 to 1.6 times on payload tails; revisit if inline-only tails turn out to dominate real cold opens, since those get nothing from this round.
+
+The instance, key pair, security group, and `tmp/c49b/` prefix are deleted.
+
+
 ## Round G38: a reclustered tier's warm graph is ready 2.4 times sooner (M4): the replacement inherits the old tier's heat, and the delete-time reset of that heat is gone
 
 **Question:** after a repack installs a new tier, how long until its warm graph serves, which phase dominates, and can the old tier's measured demand shorten it with no new setting?
