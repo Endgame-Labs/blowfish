@@ -631,13 +631,28 @@ impl RangeCache {
             .pending
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::task::spawn_blocking(move || {
-            {
+            // Hold the index lock only to reserve and to publish: file creation, writes, and
+            // renames run outside it, so the next read wave's lookups never queue behind a fill.
+            // A full or damaged cache never makes source-of-truth reads fail.
+            let reserved: Vec<_> = {
                 let mut disk = disk.lock().unwrap();
-                for (name, value) in spill {
-                    // A full or damaged cache never makes source-of-truth reads fail.
-                    let _ = disk.insert(&name, &value);
-                }
+                spill
+                    .into_iter()
+                    .filter_map(|(name, value)| Some((disk.reserve(&name, value.len())?, value)))
+                    .collect()
+            };
+            let written: Vec<_> = reserved
+                .into_iter()
+                .map(|(r, value)| {
+                    let ok = r.write(&value).is_ok();
+                    (r, ok)
+                })
+                .collect();
+            let mut disk = disk.lock().unwrap();
+            for (r, ok) in written {
+                disk.commit(r, ok);
             }
+            drop(disk);
             spills
                 .pending
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

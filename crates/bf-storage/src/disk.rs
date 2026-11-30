@@ -2,7 +2,7 @@
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -46,7 +46,39 @@ pub(crate) struct Disk {
     clock: u64,
     entries: HashMap<String, (u64, u64)>,
     order: BTreeSet<(u64, String)>,
+    /// Names whose files are being written outside the lock. Their bytes are already in `bytes`,
+    /// and lookups cannot see them until `commit`.
+    inflight: HashSet<String>,
     _lock: File,
+}
+
+/// A block's place in the cache, reserved under the index lock. The file is written with
+/// [`Reservation::write`] and no lock held, then published with [`Disk::commit`].
+pub(crate) struct Reservation {
+    name: String,
+    size: u64,
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl Reservation {
+    /// Create, fill, and rename the file. A reader can only find the block after `commit`, and the
+    /// rename is atomic, so nobody sees a partial file.
+    pub(crate) fn write(&self, value: &Bytes) -> io::Result<()> {
+        let result = (|| {
+            let mut file = File::create(&self.tmp)?;
+            file.write_all(MAGIC)?;
+            file.write_all(&crc32fast::hash(value).to_le_bytes())?;
+            file.write_all(&[0u8; 4])?;
+            file.write_all(value)?;
+            file.flush()?;
+            fs::rename(&self.tmp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+        result
+    }
 }
 
 impl Disk {
@@ -67,6 +99,7 @@ impl Disk {
             clock: 0,
             entries: HashMap::new(),
             order: BTreeSet::new(),
+            inflight: HashSet::new(),
             _lock: lock,
         };
         let mut files = Vec::new();
@@ -157,34 +190,202 @@ impl Disk {
         }
     }
 
-    pub(crate) fn insert(&mut self, name: &str, value: &Bytes) -> io::Result<()> {
-        let size = (HEADER + value.len()) as u64;
-        if size > self.budget || self.entries.contains_key(name) {
-            return Ok(());
+    /// Make room for a block and claim its name, or `None` if it is too big, already cached, or
+    /// already being written. Evicts under the lock (an unlink is cheap), but writes nothing.
+    pub(crate) fn reserve(&mut self, name: &str, len: usize) -> Option<Reservation> {
+        let size = (HEADER + len) as u64;
+        if size > self.budget || self.entries.contains_key(name) || self.inflight.contains(name) {
+            return None;
         }
-        let tmp = self.dir.join(format!("{name}.tmp"));
-        // Publish accounting even if an eviction or write fails partway through.
-        let result = (|| {
-            self.evict(size)?;
-            let mut file = File::create(&tmp)?;
-            file.write_all(MAGIC)?;
-            file.write_all(&crc32fast::hash(value).to_le_bytes())?;
-            file.write_all(&[0u8; 4])?;
-            file.write_all(value)?;
-            file.flush()?;
-            fs::rename(&tmp, self.dir.join(name))?;
-            self.track(name.to_owned(), size);
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
+        // A failed eviction only means the cache may run over budget for a moment: skip the write.
+        let evicted = self.evict(size);
+        self.publish_bytes();
+        if evicted.is_err() {
+            return None;
+        }
+        self.bytes += size;
+        self.inflight.insert(name.to_owned());
+        self.publish_bytes();
+        Some(Reservation {
+            name: name.to_owned(),
+            size,
+            tmp: self.dir.join(format!("{name}.tmp")),
+            path: self.dir.join(name),
+        })
+    }
+
+    /// Publish a written block (`ok`) or give its bytes back.
+    pub(crate) fn commit(&mut self, r: Reservation, ok: bool) {
+        self.inflight.remove(&r.name);
+        if ok {
+            self.clock += 1;
+            self.entries.insert(r.name.clone(), (r.size, self.clock));
+            self.order.insert((self.clock, r.name));
+        } else {
+            self.bytes -= r.size;
         }
         self.publish_bytes();
+    }
+
+    /// Reserve, write, and commit one block while holding the lock (tests and simple callers).
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, name: &str, value: &Bytes) -> io::Result<()> {
+        let Some(r) = self.reserve(name, value.len()) else {
+            return Ok(());
+        };
+        let result = r.write(value);
+        self.commit(r, result.is_ok());
         result
     }
 }
 impl Drop for Disk {
     fn drop(&mut self) {
         metrics::gauge!("blowfish_cache_bytes", "tier" => "disk").decrement(self.reported as f64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn block(i: usize) -> Bytes {
+        Bytes::from(vec![(i % 251) as u8; 4000])
+    }
+
+    fn open(dir: &Path, budget: u64) -> Disk {
+        Disk::open(dir, "ns", budget).unwrap()
+    }
+
+    /// Writers fill blocks outside the lock while readers look them up and read them: a located
+    /// block is always complete and correct, and every filled block is found afterwards.
+    #[test]
+    fn concurrent_fills_and_reads_never_see_a_partial_file() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let disk = Arc::new(Mutex::new(open(dir.path(), 1 << 30)));
+        let done = Arc::new(AtomicBool::new(false));
+        let total = 400;
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (disk, done) = (disk.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut seen = 0usize;
+                    while !done.load(Ordering::SeqCst) {
+                        for i in 0..total {
+                            let name = digest(i.to_string());
+                            let path = disk.lock().unwrap().locate(&name);
+                            if let Some(path) = path {
+                                let got = read_block(&path, 4000)
+                                    .unwrap_or_else(|| panic!("partial or corrupt block {i}"));
+                                assert_eq!(got, block(i));
+                                seen += 1;
+                            }
+                        }
+                    }
+                    seen
+                })
+            })
+            .collect();
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let disk = disk.clone();
+                std::thread::spawn(move || {
+                    for i in (w..total).step_by(4) {
+                        let name = digest(i.to_string());
+                        let r = disk.lock().unwrap().reserve(&name, 4000);
+                        let r = r.expect("fresh block reserves");
+                        let ok = r.write(&block(i)).is_ok();
+                        disk.lock().unwrap().commit(r, ok);
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        for r in readers {
+            r.join().unwrap();
+        }
+        let disk = disk.lock().unwrap();
+        for i in 0..total {
+            let path = disk
+                .locate(&digest(i.to_string()))
+                .expect("filled block is tracked");
+            assert_eq!(read_block(&path, 4000).unwrap(), block(i));
+        }
+        assert_eq!(disk.bytes, total as u64 * (HEADER as u64 + 4000));
+        assert!(
+            fs::read_dir(&disk.dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp"))
+        );
+    }
+
+    #[test]
+    fn a_reserved_block_is_invisible_until_commit_and_not_reserved_twice() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let mut disk = open(dir.path(), 1 << 20);
+        let name = digest("a");
+        let r = disk.reserve(&name, 100).unwrap();
+        assert!(disk.locate(&name).is_none());
+        assert!(
+            disk.reserve(&name, 100).is_none(),
+            "an in-flight name is not reserved again"
+        );
+        r.write(&Bytes::from(vec![7u8; 100])).unwrap();
+        assert!(
+            disk.locate(&name).is_none(),
+            "written but not yet published"
+        );
+        disk.commit(r, true);
+        assert!(disk.locate(&name).is_some());
+        assert!(
+            disk.reserve(&name, 100).is_none(),
+            "a cached name is not reserved again"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_returns_its_bytes_and_leaves_no_file() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let mut disk = open(dir.path(), 1 << 20);
+        let name = digest("b");
+        let r = disk.reserve(&name, 100).unwrap();
+        assert_eq!(disk.bytes, HEADER as u64 + 100);
+        fs::remove_dir_all(&disk.dir).unwrap(); // the write fails: its directory is gone
+        let ok = r.write(&Bytes::from(vec![1u8; 100])).is_ok();
+        assert!(!ok);
+        disk.commit(r, ok);
+        assert_eq!(disk.bytes, 0);
+        assert!(disk.locate(&name).is_none());
+    }
+
+    #[test]
+    fn reservations_count_against_the_budget_and_evict_old_blocks() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let size = HEADER as u64 + 1000;
+        let mut disk = open(dir.path(), 2 * size);
+        let value = Bytes::from(vec![3u8; 1000]);
+        for n in ["x", "y", "z"] {
+            disk.insert(&digest(n), &value).unwrap();
+        }
+        assert!(disk.locate(&digest("x")).is_none(), "oldest block evicted");
+        assert!(disk.locate(&digest("y")).is_some() && disk.locate(&digest("z")).is_some());
+        // Two reservations in flight fill the budget; a third evicts the committed blocks first.
+        let a = disk.reserve(&digest("p"), 1000).unwrap();
+        let b = disk.reserve(&digest("q"), 1000).unwrap();
+        assert!(disk.bytes <= 2 * size);
+        a.write(&value).unwrap();
+        b.write(&value).unwrap();
+        disk.commit(a, true);
+        disk.commit(b, true);
+        assert_eq!(disk.bytes, 2 * size);
+        assert!(disk.locate(&digest("y")).is_none());
     }
 }
