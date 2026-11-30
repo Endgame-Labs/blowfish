@@ -20202,6 +20202,35 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW36: rank common BM25 term combinations by document length (stopped at the kill test: 6 times the CPU, and 30 percent of queries qualify)
+
+No engine code changed. Sol's idea: for a query of 2 to 4 terms, every row in which each present term occurs exactly once scores by *which* terms are present and the row's length alone, so group rows by that set (bitmap intersections over a length-ordered row ranking), take the shortest `k` of each group, and score rows with a repeated term the normal way. **Result: identical ordered IDs and score bits on every applicable query, but 6.1 times today's CPU on those queries, and only 30 percent of the 500 queries qualify, so even a free prototype caps the whole-workload gain near 1.05 times (bar 1.30).**
+
+### Setup (`bw36-measure`)
+
+The BW35 fixture's corpus (the first 1M MS MARCO passages, rebuilt locally as five 200,000-row segments with the existing `prepare_msmarco` experiment), the 500 odd-indexed held-out queries of `bench/scale/data/bm25-msmarco.json`, top-10, global statistics, one thread, warm (two warm-up passes, then a timed pass of `search_internal` with a shared threshold across the five segments, as the engine runs it). Times are thread CPU (`/proc/thread-self/schedstat`), because this VM ran at a load of 17 to 21. The prototype (an ignored opt-in test on the round's branch, not merged) keeps, per segment, a rank order by (length, row) and per query term a rank-space bitmap of rows with tf 1 and one of rows with any tf, plus the rows with tf above 1. It walks ranks in length order, forms each group's mask as `AND(one of the group's terms) AND NOT(any of the other terms)` a 64-rank word at a time, stops a group once its score at the current length is below the running floor (shared across segments), and scores every row with a repeated term exactly in dictionary order. Index-time structure building, term lookup, and posting decode are not timed (the baseline pays lookup and decode too).
+
+### Numbers
+
+| Measure | Value |
+| --- | ---: |
+| Queries with 1 to 4 distinct terms (the idea's range) | **148 of 500** (2 terms 15, 3 terms 47, 4 terms 86, 5 terms 104, 6 or more 248) |
+| Candidate rows per query (any term present, 1M rows) | 579,274 |
+| Candidate rows where every present term has tf 1 | **36.8 percent** (63.2 percent have a repeated term: common words such as "the" and "of" repeat in a 60-token passage) |
+| Non-empty term-set groups per query and segment | 36.3 (all queries) |
+| Ordered IDs and score bits against today's scorer | **identical, 148 of 148** |
+| Rows scored by today's scorer, per applicable query | 5,530 (block-max pruning) |
+| Rows with a repeated term that the prototype must score, per applicable query | **178,259** (32 times as many) |
+| Group walk: words scanned (of all rank words) | 22.9 percent |
+| CPU per applicable query: today / prototype | **597 µs / 3,627 µs = 6.1 times** |
+| of which group walk / repeated-term rows | 736 µs / 2,617 µs |
+
+The group walk alone (736 µs, with an unoptimized word loop) is already above today's whole search for these queries, and the repeated-term part cannot be bounded cheaply: a row's best possible score needs every other term's tf at that row (the saturation ceiling does not depend on length, so length order gives no stop for rows with tf above 1), which is exact scoring. The applicable queries are also the cheap ones: 148 queries at 597 µs are about 9.7 percent of the 500 queries' in-process search CPU (1,819 µs average), and search is about 46 percent of server CPU (BW35), so **a prototype that cost nothing would give at most 1 / (1 - 0.097 x 0.46) = 1.05 times q/s**, against the 1.30 bar.
+
+### Verdict and notes
+
+Fails both kill criteria (CPU at most 0.75 times, and in the end the 1.30 times q/s). I did not implement it, add a format field, or run the HTTP A/B. Cases that might look different and were not tried: a corpus whose terms rarely repeat (short titles or product names), where the all-tf-1 share would be much higher and the idea deserves another look; there, the rank-space bitmaps would be additive per-term sections of the text segment (old segments keep the existing path). Gates: workspace clippy is clean, and the full debug workspace tests pass (809 passed, 0 failed; an earlier run failed one timing-sensitive `wal_probe` test while the VM was at load 17 to 21, and it passed on the rerun). Not run: the HTTP A/B.
+
 ## Round BW35: batched BM25 window scoring (stopped at the profile: the window loop is about 19 percent of the query-thread samples, and the biggest cost is elsewhere)
 
 No code changed. Sol's idea was a scorer that walks the posting spans for a batch of windows at once and fuses candidate selection with scoring. The brief's gate was: stop unless candidate generation plus scoring across windows is at least 20 percent of warm 16-client CPU. **It is about 19 percent of the samples perf attributes to the server's user code (and under 12 percent of every sample, kernel included), and a fused scorer could only remove part of that, so I stopped.** The profile points at a different part of `search_internal`: the setup pass that scores every posting of the small terms.
