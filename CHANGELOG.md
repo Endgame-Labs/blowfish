@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.105] - 2026-11-30
+
+### Changed
+
+- **Disk-cache fills no longer block reads.** A fill used to create, write, and rename its file while holding the disk cache's index lock, which every cached read also takes, so a cold query's later read waves queued behind its own fills (one fresh 10M query waited 1.86 s in total on that lock). A fill now reserves its block under the lock, writes and renames the file outside it, and publishes the block under the lock; readers only ever see complete files. Cold 10M ANN queries with an empty in-memory cache are 1.07 times faster (p50 234 to 218 ms on S3). Fills reserve and commit block by block, so disk use never passes the cache budget, and a fill that is abandoned partway gives back its bytes and removes its files.
+
 ## [0.1.104] - 2026-11-30
 
 ### Changed
@@ -765,7 +771,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.104...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.105...HEAD
+[0.1.105]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.105
 [0.1.104]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.104
 [0.1.103]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.103
 [0.1.102]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.102
