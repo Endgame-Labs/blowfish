@@ -709,6 +709,13 @@ async fn catch_up_hinted_inner(
                     manager.checkpoint(&h.context.cache.key(""), wal.namespace())
                 })
             });
+        // A fully cold open (nothing resident, no staged checkpoint to start the tail early) lists
+        // the WAL now, beside the manifest GET: the tail's first slot is not known until the
+        // manifest returns, but the listing is advisory, and the slot reads that decide the
+        // tail's end all begin after it.
+        let mut prelisted =
+            (attempt == 0 && state.seq == 0 && state.manifest_seq == 0 && checkpoint.is_none())
+                .then(|| wal.list_tail());
         let mut speculative_tail = checkpoint.map(|c| {
             wal.tail_sized_bounded(c.indexed_through, u64::MAX)
                 .boxed()
@@ -1006,17 +1013,18 @@ async fn catch_up_hinted_inner(
             let budget = cap.unwrap_or(u64::MAX).saturating_sub(state.tail_bytes);
             if prefix {
                 // An empty tail takes its first entry whatever the budget.
-                wal.tail_sized_prefix(
+                wal.tail_sized_prefix_listed(
                     state.seq,
                     if state.tail_bytes == 0 {
                         budget.max(1)
                     } else {
                         budget
                     },
+                    prelisted.take(),
                 )
                 .await
             } else {
-                wal.tail_sized_bounded(state.seq, budget)
+                wal.tail_sized_bounded_listed(state.seq, budget, prelisted.take())
                     .await
                     .map(|e| (e, false))
             }
