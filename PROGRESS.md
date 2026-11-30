@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-11-30
+
+- **v0.1.101: G38 merged.** After a tier replacement, the warm graph took 1,197 s to serve again on NQ: a 601 s heat gate, a 270 s build, and 326 s of calibration, with warm queries on IVF throughout. The replacement now inherits the replaced tier's measured demand, and retiring a graph for masked rows no longer resets it: 490 s (2.44 times). The build and calibration are next (Round G40).
+
 ## 2026-11-29
 
 - **v0.1.100: RZ1 merged; G39 measured and killed.** AS1's notes reported a row left unassigned by recluster. RZ1 found that the NQ data was fine (the row came from AS1's measurement hook), and that the real trigger is a euclidean f32 vector with huge finite components: its squared norm overflows, every expansion distance is infinite or NaN, and refine panicked on the unassigned row. Such rows are now placed by exact distance at all three assignment sites. G39 (scan only the closest leaves' node ranges for warm filtered ANN): the exact filtered top 10 sits in the top 400 of 13,392 leaves only 92 to 95 percent of the time, so 0.995 recall needs over 15 percent of the leaves.

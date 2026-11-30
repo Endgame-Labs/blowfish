@@ -23176,3 +23176,53 @@ checkpoint work (195 to 235 ms, WS3), not the tail. The first listing-only arm (
 
 Limits: the t=0 listing helps a namespace with at most 1,000 commit slots in its life (GC keeps every commit record, so `wal/` only grows); a longer one falls back to today's waves. A follow-up could keep a per-namespace "last
 indexed_through" hint in the process (or ask the manifest object for the head slot) to list with `start_after` at t=0. A cold opened-from-stage namespace already started its tail early (C20) and is unchanged. The instance, key pair, security group, and `tmp/c49/` prefix are deleted.
+
+## Round G38: a reclustered tier's warm graph is ready 2.4 times sooner (M4): the replacement inherits the old tier's heat, and the delete-time reset of that heat is gone
+
+**Question:** after a repack installs a new tier, how long until its warm graph serves, which phase dominates, and can the old tier's measured demand shorten it with no new setting?
+
+**Setup:** the Apple M4 (10 cores), the frozen v0.1.19 NQ fixture (2,681,468 rows, 1,024-d f16 cosine, settled once by the server before any timing), release binaries, indexing on, `RAYON_NUM_THREADS=8`, 4 GiB cache, the store cloned per arm (APFS copy-on-write). Traffic is **paced**: 16 workers share 800 q/s (IDs only, `top_k` 10, as G37's promotion heat), with one line every 10 seconds (achieved q/s, p50, p90, p99, recall@10 against the live exact truth, and server CPU per query) plus a poll of the graph status every 2 seconds. The graph is promoted the ordinary way first (21.5 and 22.9 minutes), then 670,367 rows (`id % 4 == 0`) are deleted over about 16 seconds in 20,000-id requests, which starts a repack. Harness: `bench/g38/` (`cutover.py`, `phases.py`). Baseline v0.1.98; candidate the same tree plus the two edits below.
+
+**What did not work first:** the brief's "steady 16-client traffic" run flat out starved the build. The graph build runs at background priority, and with 16 unpaced connections taking 9 of the 10 cores a first attempt was still building after 40 minutes (the promotion normally takes 20). The numbers below use paced traffic; at saturation a promotion or a cutover does not finish at all, which is a finding in itself.
+
+### 1. Measurement (v0.1.98, cutover 1)
+
+| Phase after "tier installed" | Seconds | Share |
+|---|---:|---:|
+| Heat gate (`DWELL`, 10 minutes the new tier must re-earn) | 601 | 50% |
+| Graph build | 270 | 23% |
+| Calibration (effort controller, shadow samples) | 326 | 27% |
+| **Install to serving** | **1,197** | |
+
+Clients saw IVF throughout: p50 8.6 ms and p90 13.4 ms with the graph, then **p90 40 to 52 ms and 5,300 to 9,200 microseconds of server CPU per query** in the window (against 1,033 before), and achieved q/s 567 to 711 of the 800 offered. Peak RSS 8,443 MiB. The repack itself took 12 seconds.
+
+Two causes of the wait, not one:
+
+1. The tier's key changes at install, so its heat is created at zero and the dwell gate starts over.
+2. The old graph was already gone before the install: `mask_eligible_in` retires a graph once more than 10 percent of its rows are masked, which happens during the deletes, and it **reset the heat's `first`** (and took the 30-minute retry). A heat that only inherited from the replaced tier still began 20 seconds before the install, and the first candidate (inheritance alone) built nothing until 10 minutes after the deletes, the same as v0.1.98 (killed at +512 seconds, still gated).
+
+### 2. Change (no new setting)
+
+- `warm_graph.rs`: when a tier appears and a tier of the same namespace, generation, and attribute that is no longer installed has measured demand (idle less than 30 minutes), the new tier inherits its `first`, `last`, rate, and IVF cost (`Cache::heirs`, read before the prune that drops the replaced tier). One unit test.
+- `mask_eligible_in`: retiring a graph for too many masked rows no longer resets `first`. Demand is unchanged by deletes, and the 30-minute retry still holds that tier back exactly as the reset did (the retry is the longer of the two), so a masked tier that is never replaced behaves as before.
+
+Not done: keeping the old graph serving through the install (it is retired at 10 percent masked, before the repack, and its slabs are retired in the install), and seeding the calibration from the old tier (the controller still needs its own samples; calibration is now 43 percent of the wait). Neither needs a setting; both are next steps.
+
+### 3. Result (cutover 1, same traffic)
+
+| | v0.1.98 | G38 | |
+|---|---:|---:|---|
+| Heat gate | 601 s | 0 s | |
+| Graph build | 270 s | 281 s | |
+| Calibration | 326 s | 209 s | not explained: one run each, and the controller's samples are random |
+| **Install to serving** | **1,197 s** | **490 s** | **2.44 times shorter** (pass: 1.3) |
+| Foreground p90 during the build | 51.8 ms | 51.0 ms | 1.5 percent lower (pass: at most 5 percent higher) |
+| Peak RSS in the window | 8,443 MiB | 8,031 MiB | inside the warm budget |
+| Recall@10 in the window and after serving | 0.96 / 0.96 | 0.96 / 0.96 | matched |
+| Client p90 after serving | 23.8 ms | 23.0 ms | |
+
+Client q/s and latency while waiting: the window shortens from 1,197 to 490 seconds, so the time with p90 above 40 ms falls by the same 2.4 times; the per-second severity of the dip is unchanged (it is IVF plus the build).
+
+**What is not proven:** the brief asked for **two cutovers per arm**; this has **one per arm**. The baseline's second cutover was invalid: its repack fired while my chunked deletes were still arriving, so the new tier still held 17 percent masked rows, and its freshly built graph was retired for the mask (and held for the 30-minute retry), which is the same path as cause 2 and is fixed by the same edit but was not re-measured. The candidate's second cutover was not run: the first candidate attempt (inheritance alone) cost one 23-minute promotion, and the time box ended. Both arms' first cutovers have the same partial-delete trigger (a repack of 2,141,468 rows with about 6 percent still masked at baseline; 2,101,468 for the candidate), so they are comparable to each other. A second cutover, and a single-request delete that makes the trigger exact, are the next measurement.
+
+Cleanup: the M4 run directory (fixture, clones, binaries, logs) is deleted and nothing of mine runs there; the fixture was fetched with presigned URLs (about 21 GB of S3 egress, repeated for 19 stalled objects); no EC2; no bucket writes.

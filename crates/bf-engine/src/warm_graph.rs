@@ -388,6 +388,13 @@ impl Heat {
         self.last = now;
     }
 }
+/// The demand a replaced tier measured, handed to the tier that replaces it.
+struct Inherited {
+    first: Instant,
+    last: Instant,
+    rate: f64,
+    ivf_seconds: f64,
+}
 /// Engine/backend ownership is implicit in this private cache. Scoped engines get separate caches.
 pub(crate) struct Cache {
     entries: Mutex<BTreeMap<Key, Heat>>,
@@ -698,6 +705,42 @@ impl Cache {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_locked(&mut entries, ns, state, now);
     }
+    /// The measured demand of this namespace's replaced tiers, by attribute: the busiest one of each
+    /// attribute, for a tier that has just replaced it to inherit. Read before [`Self::prune_locked`]
+    /// drops them.
+    fn heirs(
+        entries: &BTreeMap<Key, Heat>,
+        ns: &str,
+        state: &NamespaceState,
+        now: Instant,
+    ) -> BTreeMap<String, Inherited> {
+        let mut heirs: BTreeMap<String, (f64, Inherited)> = BTreeMap::new();
+        for (k, h) in entries {
+            let replaced = k.namespace == ns
+                && k.generation == state.created_at
+                && now.duration_since(h.last) <= IDLE
+                && state
+                    .ann_tiers
+                    .get(&k.attribute)
+                    .is_some_and(|sets| !sets.iter().any(|s| s.dir.key == k.tier));
+            let rate = h.rate_at(now);
+            if replaced && heirs.get(&k.attribute).is_none_or(|(best, _)| rate > *best) {
+                heirs.insert(
+                    k.attribute.clone(),
+                    (
+                        rate,
+                        Inherited {
+                            first: h.first,
+                            last: h.last,
+                            rate: h.rate,
+                            ivf_seconds: h.ivf_seconds,
+                        },
+                    ),
+                );
+            }
+        }
+        heirs.into_iter().map(|(k, (_, v))| (k, v)).collect()
+    }
     /// Drop the heat of idle tiers and of this namespace's replaced ones.
     fn prune_locked(
         entries: &mut BTreeMap<Key, Heat>,
@@ -793,6 +836,7 @@ impl Cache {
         let mut launches = Vec::new();
         {
             let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let heirs = Self::heirs(&entries, ns, state, now);
             Self::prune_locked(&mut entries, ns, state, now);
             let Some((attribute, sets)) = eligible else {
                 return;
@@ -805,7 +849,17 @@ impl Cache {
                     continue;
                 }
                 if !present {
-                    entries.insert(key.owned(), Heat::new(now));
+                    let mut heat = Heat::new(now);
+                    // A tier that replaces another (a recluster or a repack) serves the same
+                    // namespace and query stream: it inherits the demand already measured instead
+                    // of earning the dwell gate again (Round G38).
+                    if let Some(old) = heirs.get(attribute.as_str()) {
+                        heat.first = old.first;
+                        heat.last = old.last;
+                        heat.rate = old.rate;
+                        heat.ivf_seconds = old.ivf_seconds;
+                    }
+                    entries.insert(key.owned(), heat);
                 }
                 let h = entries
                     .get_mut(&key as &dyn KeyView)
@@ -1324,8 +1378,10 @@ fn mask_eligible_in(
     let key = KeyRef::new(namespace, state, attribute, set);
     let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(h) = entries.get_mut(&key as &dyn KeyView) {
+        // The demand is unchanged by the deletes, so `first` stays: the tier that replaces this one
+        // (a repack) inherits it and does not earn the dwell gate again (Round G38). The retry
+        // window alone holds this tier back, as the reset of `first` did.
         h.ready = None;
-        h.first = Instant::now();
         h.retry = Instant::now() + RETRY;
     }
     false

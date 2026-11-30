@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.101] - 2026-11-30
+
+### Changed
+
+- **After a recluster or repack, warm vector queries return to the graph 2.44 times sooner** (490 s instead of 1,197 s on NQ). The replacement tier used to earn the 10-minute demand gate again before its graph was built, and a graph retired for masked rows reset that clock as well; until then warm queries ran on IVF (p90 40 to 52 ms instead of 13). The replacement now inherits the demand the replaced tier measured. Recall, peak memory, and foreground p90 during the build are unchanged or slightly lower.
+
 ## [0.1.100] - 2026-11-29
 
 ### Fixed
@@ -737,7 +743,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.100...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.101...HEAD
+[0.1.101]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.101
 [0.1.100]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.100
 [0.1.99]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.99
 [0.1.98]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.98

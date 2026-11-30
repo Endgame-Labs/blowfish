@@ -522,6 +522,59 @@ fn sustained_heat_resets_after_a_gap_and_decays() {
         "late lock acquisition must not move the heat clock backwards"
     );
 }
+fn tier_set(dir: &str) -> SlabSet {
+    serde_json::from_value(serde_json::json!({
+        "covered": [], "slabs": [],
+        "dir": {"key": dir, "size": 0, "metadata_len": 0},
+    }))
+    .unwrap()
+}
+/// Round G38: the tier that replaces a warm one (a repack or a recluster) starts with the demand the old
+/// one measured, so it does not wait out the dwell gate again; a tier that is not a replacement starts cold.
+#[test]
+fn a_replacement_tier_inherits_the_replaced_tiers_heat() {
+    let now = Instant::now();
+    let mut state = NamespaceState::default();
+    Arc::make_mut(&mut state.ann_tiers).insert("vector".into(), vec![tier_set("new")]);
+    let key = |tier: &str, attribute: &str| Key {
+        namespace: "a".into(),
+        generation: state.created_at,
+        attribute: attribute.into(),
+        tier: tier.into(),
+    };
+    let mut hot = Heat::new(now);
+    for second in 1..=700 {
+        hot.observe(now + Duration::from_secs(second), 0.002);
+    }
+    let mut cool = Heat::new(now);
+    cool.observe(now + Duration::from_secs(700), 0.002);
+    let mut elsewhere = Heat::new(now);
+    elsewhere.rate = 9.;
+    elsewhere.last = now + Duration::from_secs(700);
+    let current = Heat::new(now);
+    let mut entries = BTreeMap::new();
+    entries.insert(key("old", "vector"), hot);
+    entries.insert(key("older", "vector"), cool);
+    entries.insert(key("old", "other"), elsewhere);
+    entries.insert(key("new", "vector"), current);
+    let later = now + Duration::from_secs(701);
+    let heirs = Cache::heirs(&entries, "a", &state, later);
+    assert_eq!(heirs.len(), 1, "only a replaced tier of a live attribute");
+    let heir = &heirs["vector"];
+    assert!(
+        heir.last.duration_since(heir.first) >= DWELL,
+        "the busiest replaced tier's dwell carries over"
+    );
+    assert!(heir.rate > 0.4 && heir.ivf_seconds > 0.);
+    assert!(
+        Cache::heirs(&entries, "b", &state, later).is_empty(),
+        "another namespace's tiers are not heirs"
+    );
+    assert!(
+        Cache::heirs(&entries, "a", &state, later + IDLE * 2).is_empty(),
+        "an idle tier's demand is not carried"
+    );
+}
 #[test]
 fn cancelled_entries_are_dropped_on_namespace_generation_replacement() {
     let cache = Cache::default();
