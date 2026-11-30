@@ -22165,6 +22165,28 @@ Warm repeats are within 2 percent in every case. Across the runs the no-tail BM2
 Tests added: `ReadContext::speculative` shares the caches but not the counters, `WarmTier::for_query` leaves no admission marker for a speculative run (in the compiled-tier fixture), and a tail that deletes the 60 nearest rows (beyond the `max(2k, 20)` slack) gives the warm answer with none of the deleted rows (`tests/search_speculation.rs`). `EngineConfig::search_speculation` (default on) switches the speculation off for the one test that pins exact read rounds (`cold_ann_over_twenty_segments_uses_the_directory` counts every backend read, and a speculation issues its own). Harness additions: `ws3_query load` (16 fresh engines per round), `WS3_STALE`, and `bench/ws3/ws3b_run.sh`.
 Cost: one on-demand c7gn.2xlarge for about 2.1 hours (roughly $1). The instance, key pair, security group, and `tmp/ws3b-20261129/` prefix are deleted.
 
+### Addendum (Round WS3c): the stall was a lost wakeup in the range cache, not the speculation
+
+WS3b's hang (16 cold clients, speculation cancelled at tail-done, 0 percent CPU) had two causes in `bf-storage/src/cache.rs`, and both could hit ordinary requests, not only speculation.
+
+1. **A parked fetch holding a permit.** A coalesced fetch is a shared future that takes a `fetches` permit when first polled and runs only while some waiter polls one of its flights. If its first reader was dropped (client disconnect, request timeout, `select!`, a speculation abort) while the GET was in flight, a second reader that held a flight of the same fetch but had not polled it (the waiters sat in a `buffer_unordered` queue, and the exact-range path also awaited its resident-block read first) could never wake it, while the waiters it did poll waited for the permit the parked fetch held. Test: `a_dropped_reader_does_not_leave_its_fetch_holding_a_permit_nobody_polls` (hung before the fix; fetch concurrency 1). Fix: every reader polls all of its waiters, and the exact path awaits its resident reads and flights together.
+2. **`futures::future::Shared` loses a wakeup.** A second waiter registers while the first is polling the inner future; the inner future's one wake goes to the first waiter; the first waiter is dropped before it polls again; nobody polls the inner future again, and the second waiter waits forever. This is what hung on EC2 after fix 1 (the cancel-at-tail-done stress, 2 of 5 filtered-ANN load runs; a stage trace showed one query past its scan and never reaching the rerank, with 0 percent CPU and no GET in flight). The cache's fetches are now a `Group` with `Waiting` waiters: each poll registers the waiter's waker and then polls the inner future itself under a mutex, so a wake always leads to a poll by a live waiter, and a late waiter takes over from a dropped one. Tests: `a_waiter_that_registers_during_a_poll_survives_the_poller_being_dropped` (the same interleaving against `Shared` times out, checked with a temporary probe), and `a_dropped_reader_never_strands_the_readers_sharing_its_flights` (a victim dropped after each of 0 to 13 polls, block and exact reads, five range shapes, a survivor and a later read must finish).
+
+Ordinary request paths that could hit it: any read through the range cache whose first reader is dropped while another reader shares its flight, that is client disconnects, request timeouts, and `select!` or abort at the engine (the WS3 speculation, `ann_dir` prefetch tasks in a `JoinSet`, and detached prefetches).
+
+**16 cold clients, EC2 c7gn.2xlarge, 16 fresh engines in one process, six rounds per run, 4 runs per case and arm, identical digests in every run.** `base` is v0.1.96 (one speculation at a time, old cache), `uncapped` is this round without the bound, `cancel` is `uncapped` plus cancelling the speculation at tail-done (the stress). Medians of the four runs (p50 / p90 ms, qps):
+
+| Case | base | uncapped | cancel at tail-done |
+| --- | ---: | ---: | ---: |
+| ANN | 687 / 749, 20.5 | 728 / 780, 20.1 | 733 / 786, 20.3 |
+| Filtered ANN | 1,210 / 1,731, 6.8 | 1,402 / 4,005, 4.4 | 1,239 / 1,680, 7.8 |
+| BM25 3 terms | 314 / 346, 40.7 | 296 / 328, 43.5 | 298 / 324, 44.8 |
+
+No hang in any of the 36 runs (the stress hung in 2 of its 5 earlier runs before fix 2, and 0 of 8 in a separate loop after it). But uncapped, filtered ANN p90 was 6.2 to 6.3 s in 3 of 8 runs (the base never above 1.96 s) and its p50 was 16 percent higher: 16 speculations compete with the real queries for bandwidth (a stall of seconds, not a hang). So **the bound stays**: one speculation at a time per process, no setting (`SPECULATIONS` in `snapshot.rs`, comment updated). The final build (bound plus both fixes) against base, 4 runs per case: ANN 683 / 751 ms and 19.5 qps against 698 / 753 and 20.7; filtered ANN 1,224 / 1,624 and 8.9 qps against 1,227 / 1,600 and 7.8; BM25 3 terms 310 / 340 and 44.2 qps against 312 / 342 and 42.2. The qps of one run swings by 2 times either way on S3 latency, so read the p50 and p90. No hang, p90 and p50 equal within noise, identical answers.
+
+`EngineConfig::search_speculation` stays only as a `#[doc(hidden)]` internal test hook (SPEC 25): it is not in the server config, the CLI, or the environment.
+Cost: one on-demand c7gn.2xlarge for about 2.6 hours (roughly $1.3). The instance, key pair, security group, and `tmp/ws3c-20261129/` prefix are deleted.
+
 ## Round W13: the serial steps in a bulk segment build (1.26 times the rows per second at 16 clients, 1.15 times at 4, with a lower p90 and less memory at both)
 
 W12b left the indexer as the limit of a saturated bulk load: segment builds took 66 to 76 s of the NQ load, and doubling the Rayon pool from 4 to 8
