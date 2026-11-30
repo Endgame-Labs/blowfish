@@ -22606,3 +22606,103 @@ and the write p90 improves with it. Query throughput was not remeasured: `bf16_m
 query path reads identical data through identical code. Leaf k-means (14.5 s of 126 s) and the rest of installation are where more recluster time would have to come from.
 
 Cost: two on-demand 2xlarge hosts for about 1.1 hours each (about $1 plus EBS). Terminated; the key pair, security group, and `tmp/xb1-*` S3 prefixes are deleted.
+
+## Round CW1: the compiled warm path was not slower per query; it paid twice while its cache filled, and its table build ran scalar (EC2)
+
+Question (from RV2): why is the compiled warm ANN tier 16 to 29 percent slower than the plain path on NQ, and should it be fixed or deleted?
+Answer: **it was not slower per query, so it stays.** Two separate costs hid its gain: (1) a compiled attempt that found a leaf or an exact
+row missing had already done the plan, the scan, and the prune, then ran the plain path from the start, so every query of a tier's first
+pass cost about two plain queries; (2) the fast-scan query tables were rebuilt by the scalar baseline build on every query after a
+worker's first, while the plain path takes the AVX-512 build. Both are fixed, with no setting.
+
+### Setup
+
+One on-demand m7i.2xlarge (8 vCPUs, 32 GiB, gp3) in us-west-2, Ubuntu 24.04, release builds. NQ (2,681,468 rows, 1,024-d f16 cosine,
+vectors only, 32 slabs) from the retained v0.1.19 fixture, settled by this build's upgrade passes (`rv1_maint settle`). Server on CPUs 0 to 5,
+3 GiB cache, no disk cache, indexing off, default probes (64); clients on CPUs 6 and 7. The base is v0.1.96 plus a diagnostic switch that
+forces the plain path (never committed); the candidate is this branch. Arms alternate base, candidate, candidate, base on the same host, each
+on a fresh server. Harness: `bench/cw1/paired.sh` and `bench/cw1/passes.py` (with `bench/nq/measure.py` and the RV2 `snap.py`).
+"Fresh" is RV2's measurement: `measure.py --parts latency,throughput --clients 16`, whose throughput is one pass of 2,000 queries after
+1,000 warm-up queries, so a tier that is still filling is timed. "Steady" is `passes.py`: six passes of all 3,452 queries at `top_k` 10 and 16
+clients (the median of passes 2 to 6), then 1-client latency over 1,000 queries. Recall: the sha256 of all 3,452 ordered `top_k` 100 results
+(`snap.py`) is equal between arms, so recall is equal (recall@10 0.9611 and @100 0.9523 on the settled tier, 0.9599 and 0.9523 on the masked one; both checked for the final candidate).
+A first run after the cold arms drops the page cache reads the store from disk (83 to 136 q/s); those runs are discarded and listed below.
+
+### Step 1: reproduction (v0.1.96, the same tier forced onto each path)
+
+| Tier | Path | Pass 1 (a fresh server) | Steady, passes 2 to 6 (q/s) | 1-client p50 / p90, ms |
+| --- | --- | ---: | --- | --- |
+| Settled (mask-free) | compiled | 639, 639 | 1,336 to 1,426 | 3.2 / 3.5 |
+| | plain (forced) | 1,286, 1,242 | 1,276 to 1,291 | 3.8 / 4.4 |
+| 10 percent deleted, repacked (RV2's arm, RV2 build) | compiled | 691, 681 | 1,218 to 1,363 | 3.8 / 4.4 to 6.7 |
+| | plain (forced) | 1,296, 1,337 | 1,209 to 1,345 | 3.7 / 4.2 |
+| 10 percent deleted, masked | plain | 1,227 | 1,187 to 1,282 | 3.8 / 4.4 |
+
+The answers of the two paths are byte-identical on every tier (equal sha256). In steady state the compiled path is **8 to 11 percent faster
+on the settled tier** and level with plain on the repacked one. The "16 to 29 percent slower" in RV2 is the first row of the first column: RV2
+compared a repacked compiled tier against the masked tier with a harness that times one pass, and a fresh compiled tier's pass 1 runs at half
+the plain speed. It would also have shown for any freshly rebuilt tier, which is why it looked like a property of the tier.
+
+### Cause 1: a declined attempt costs two queries
+
+`blowfish_warm_declined_total` on the settled run: of about 9,500 queries, 5,450 fell back (`exact_row_missing` 4,672, `leaf_missing` 775), while
+the exact-vector cache served 265,265 lookups and missed 4,672. Each decline comes after the compiled plan, scan, and prune (most of a query), then the plain path runs in full, so a query costs about two plain ones: the first
+pass ran at 639 to 691 q/s against the plain path's 1,242 to 1,337. A fresh tier declines almost every query
+until its cache holds the rows its queries reach. The sparse exact-vector cache is sized to the code bytes (about 15 percent of NQ's vectors), so
+a query set larger than that also keeps declining (the repacked tier's p99 of 8 ms).
+
+### Cause 2: the table build was scalar on every query but a worker's first
+
+A `perf` profile of the steady compiled path (settled tier, 16 clients, 12 s, 66,000 samples, this host):
+
+| Function | v0.1.96 | Candidate |
+| --- | ---: | ---: |
+| `Tables::block_sums_avx512` (the scan) | 41.1% | 44.6% |
+| `PlaneQuery::dots_avx512` (center ranking) | 8.9% | 9.1% |
+| `FastQuery::scan_avx512` | 8.1% | 8.5% |
+| `l2_squared_avx512` (cluster centers, and the exact rerank) | 6.3% | 6.8% |
+| `FastQuery::reset` (scalar build) / `reset_avx512` | **10.0%** | 3.4% |
+| moka `get`, `try_search`, `resident_plan`, and the rest | about 5% | about 5% |
+
+`FastQuery::new` dispatches to an AVX-512 build, but a worker's scratch keeps its `FastQuery`, so every later query calls `reset`, which had no
+dispatch and compiled to scalar code (one `vcvttss2si` and one byte store per table entry, 4,096 entries per slab, 32 slabs per query). The fine
+tables did the same. The plain path builds a fresh scratch per scan, so it always took the AVX-512 build: that is why the compiled path's gain was
+smaller than its saved planning and I/O work. `reset` and the fine tables now dispatch like `new`, and the table levels use `max`, `min`, and an
+unchecked conversion in place of `clamp` and `as`, whose NaN and saturation branches kept the loop scalar (the values are identical: the sha256 did not
+change, and the `bf-vector` tests pass).
+
+### Fix
+
+1. A decline gate in `WarmTier` (`warm_ann.rs`): compiled attempts stop while 8 of the last 32 attempts declined (a decline costs about two plain queries and
+   a completed attempt saves a fifth of one, so three in four completing is the break-even), one query in eight still attempts, and four completions in
+   a row reopen it. The plain path records the rows it reranks, so the cache fills at the plain path's pace and the gate reopens when it is full.
+   A new reason, `gated`, joins `blowfish_warm_declined_total`.
+2. `FastQuery::reset` and the fine tables dispatch to AVX-512 (`fastscan.rs`).
+
+### Results (base v0.1.96, candidate this branch, same host, base-candidate-candidate-base)
+
+| Case | Base | Candidate | Candidate / base |
+| --- | --- | --- | ---: |
+| Settled tier, fresh, 16 clients, q/s | 903.7, 946.0, 941.2, 957.7 (mean 937.2) | 1,237.4, 1,245.8 (mean 1,241.6) | **1.325** |
+| Settled tier, steady, 16 clients, q/s | 1,432.5, 1,435.9 | 1,545.6, 1,509.0 | **1.065** |
+| Settled tier, steady, 1-client p50 / p90, ms | 3.22 / 3.47 and 3.16 / 3.43 | 2.98 / 3.23 and 2.85 / 3.08 | 0.92 to 0.93 |
+| Settled tier, fresh, 1-client p50 / p90, ms | 3.1 / 3.4 to 3.2 / 3.5 | 2.9 / 3.1 and 3.1 / 3.4 | 0.94 to 1.00 |
+| Settled tier, cold, first 1,000 queries, p50 / p90, ms | 59.4 / 158.7 and 59.3 / 154.6 | 59.4 / 155.6 and 58.5 / 159.4 | 1.00 |
+| Masked tier (10 percent deleted), fresh, q/s | 1,228.3, 1,253.7, 1,258.3 | 1,269.7, 1,262.7 | 1.01 |
+| Masked tier, steady, q/s | 1,270.1, 1,268.7 | 1,287.3, 1,284.4 | 1.01 |
+| Masked tier, 1-client p50 / p90, ms | 3.72 / 4.32 and 3.80 / 4.40 | 3.75 / 4.35 and 3.75 / 4.36 | 1.00 |
+
+Discarded (first run after a cache drop, read from disk): base fresh 87.3, 99.3, and 83.0 q/s, and base steady pass 1 of 128 and 136 q/s. Pass 1
+of a steady run on a fresh server (base, then candidate, q/s): 678 to 703 and 1,004 to 1,021 on the settled tier.
+
+**The mask-free tier's fresh-tier q/s is 1.325 times v0.1.96 at equal recall, which meets the 1.15 bar; its steady-state q/s is 1.065 times, which does not.**
+Nothing is slower: the masked tier and cold p90 are level (inside run spread, under 3 percent), and the compiled path's 1-client latency is 3 to 8 percent
+better. After the fix the table build is 3.4 percent of CPU and the scan is 44.6 percent; what remains of the steady gap to 1.15 is the scan kernel, center
+ranking (9 percent), and the exact distances to cluster centers (7 percent), none of which this round changed. Raising the sparse exact-vector budget above the
+code bytes (the other cause of misses on a tier whose working rows do not fit) was not measured and is left alone.
+
+Tests: the new `the_gate_closes_while_a_quarter_of_attempts_decline_and_reopens_on_recovery`; the compiled residency test now runs two repeat passes before it
+asserts that every query of a resident working set is compiled (the gate closes while the 32 first-seen queries fill the cache, and reopens on the repeats).
+
+Cost: one on-demand m7i.2xlarge for about 2.2 hours (about 1 US dollar with EBS). Terminated; the key pair and security group are deleted. No S3 writes (the
+fixture was only read).

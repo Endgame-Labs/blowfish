@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Warm vector queries on a freshly built or reclustered tier are 1.33 times faster while the tier's exact-vector cache fills: the compiled warm path no longer plans and scans a query it then has to rerun on the plain path. Its fast-scan tables are also built with AVX-512 on x86 for every query (1.07 times in steady state). Answers are unchanged.
+
 ## [0.1.97] - 2026-11-29
 
 ### Changed
