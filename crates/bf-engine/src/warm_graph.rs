@@ -192,6 +192,15 @@ impl Reservation {
         RESERVED.fetch_add(bytes, Ordering::AcqRel);
         Self(bytes)
     }
+    /// Charge exactly `bytes` (already allocated, so even past the cap), up or down.
+    fn set(&mut self, bytes: u64) {
+        if bytes >= self.0 {
+            RESERVED.fetch_add(bytes - self.0, Ordering::AcqRel);
+            self.0 = bytes;
+        } else {
+            self.shrink(bytes);
+        }
+    }
     fn shrink(&mut self, bytes: u64) {
         if bytes < self.0 {
             RESERVED.fetch_sub(self.0 - bytes, Ordering::AcqRel);
@@ -407,18 +416,63 @@ pub(crate) struct Cache {
     foreground: Arc<Foreground>,
     /// Past graph-eligible queries per namespace and attribute (Round G40), kept across tier
     /// replacements so that a new graph is calibrated at once by replaying them.
-    banks: Mutex<BTreeMap<(String, String), Bank>>,
+    banks: Mutex<BTreeMap<String, BTreeMap<String, Bank>>>,
 }
 /// The most queries a bank keeps: eight full windows of the effort controller (Round G40b). A
 /// window reads independent queries, and the same graph answers a repeated query the same way,
 /// so each effort the walk tries needs 512 queries of its own: a bank of one window settled
 /// the first look and left every climb after it to the live sampler (about 100 seconds an
-/// effort). A query is a few kilobytes, so a bank is about 16 MB at 1,024 dimensions.
+/// effort). A banked query is its f32 vector and a few parameters (4,096 bytes of vector at
+/// 1,024 dimensions), so a full bank is about 16 MB there and 12 MB at 768, and it is charged
+/// against the warm memory budget.
 const BANK: usize = 4096;
-/// Namespaces and attributes whose queries are banked at once.
+/// Namespaces and attributes whose queries are banked at once. When all are held, the one offered
+/// to least recently gives way to a newcomer.
 const BANKS: usize = 16;
 /// How many times the replay may go around its bank before it leaves the rest to live samples.
 const REPLAY_ROUNDS: usize = 2;
+/// What a replay needs of a graph-eligible query: its vector and parameters, not the request
+/// (its filters and extra fields, or the vector's wire string).
+struct BankedQuery {
+    vector: Vec<f32>,
+    k: usize,
+    offset: usize,
+    include_attributes: Option<bf_types::IncludeAttributes>,
+    consistency: bf_types::Consistency,
+}
+impl BankedQuery {
+    fn new(query: &QueryRequest) -> Option<Self> {
+        let Some(RankBy::Vector { vector, .. }) = &query.rank_by else {
+            return None;
+        };
+        Some(Self {
+            vector: vector.clone(),
+            k: query.total().unwrap_or(10),
+            offset: query.offset,
+            include_attributes: query.include_attributes.clone(),
+            consistency: query.consistency.clone(),
+        })
+    }
+    fn bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() + self.vector.len() * 4) as u64
+    }
+    /// The request the replay runs, for the attribute this bank belongs to.
+    fn request(&self, attribute: &str) -> QueryRequest {
+        QueryRequest {
+            rank_by: Some(RankBy::Vector {
+                attribute: attribute.to_owned(),
+                exact: false,
+                vector: self.vector.clone(),
+                wire_vector: serde_json::Value::Null,
+            }),
+            top_k: Some(self.k),
+            offset: self.offset,
+            include_attributes: self.include_attributes.clone(),
+            consistency: self.consistency.clone(),
+            ..Default::default()
+        }
+    }
+}
 /// A uniform reservoir of the queries a namespace's attribute has served. It is not tied to a tier,
 /// so a replacement tier (a repack or a recluster keeps every vector) replays the queries the
 /// replaced one answered.
@@ -426,22 +480,47 @@ struct Bank {
     generation: chrono::DateTime<chrono::Utc>,
     seen: u64,
     rng: u64,
-    queries: Vec<Arc<QueryRequest>>,
+    touched: Instant,
+    queries: Vec<Arc<BankedQuery>>,
+    bytes: u64,
+    /// The bank's bytes, charged against the warm memory budget.
+    reservation: Reservation,
 }
 impl Bank {
-    fn offer(&mut self, query: &QueryRequest) {
+    fn new(generation: chrono::DateTime<chrono::Utc>, rng: u64, now: Instant) -> Self {
+        Self {
+            generation,
+            seen: 0,
+            rng,
+            touched: now,
+            queries: Vec::new(),
+            bytes: 0,
+            reservation: Reservation::force(0),
+        }
+    }
+    /// Count one more offered query, and say which slot it takes if the reservoir keeps it.
+    fn slot(&mut self, now: Instant) -> Option<usize> {
         self.seen += 1;
+        self.touched = now;
         if self.queries.len() < BANK {
-            self.queries.push(Arc::new(query.clone()));
-            return;
+            return Some(self.queries.len());
         }
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
-        let slot = self.rng % self.seen;
-        if (slot as usize) < BANK {
-            self.queries[slot as usize] = Arc::new(query.clone());
+        let slot = (self.rng % self.seen) as usize;
+        (slot < BANK).then_some(slot)
+    }
+    fn place(&mut self, slot: usize, item: Arc<BankedQuery>) {
+        let added = item.bytes();
+        if slot < self.queries.len() {
+            self.bytes -= self.queries[slot].bytes();
+            self.queries[slot] = item;
+        } else {
+            self.queries.push(item);
         }
+        self.bytes += added;
+        self.reservation.set(self.bytes);
     }
 }
 impl Default for Cache {
@@ -597,12 +676,20 @@ impl Scope {
                         .sampled
                 })
         });
-        let Some(mut shared) = used
+        // The controller with evidence leads (Round G40c): a tier that started at an inherited
+        // effort (`start_at`) is not fresh either, but it holds no samples and no accepted effort,
+        // and adopting it by key order would wipe the sibling tier's serving effort.
+        let candidates: Vec<_> = used
             .iter()
             .chain(group.iter())
             .filter_map(|k| state(&entries, k))
-            .find(|q| !q.is_fresh())
-            .or_else(|| group.iter().find_map(|k| state(&entries, k)))
+            .collect();
+        let Some(mut shared) = candidates
+            .iter()
+            .find(|q| q.has_evidence())
+            .or_else(|| candidates.iter().find(|q| !q.is_fresh()))
+            .or_else(|| candidates.first())
+            .cloned()
         else {
             return;
         };
@@ -739,7 +826,7 @@ impl Cache {
         self.banks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, _| k.0 != ns);
+            .remove(ns);
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -757,7 +844,10 @@ impl Cache {
     #[cfg(test)]
     fn prune(&self, ns: &str, state: &NamespaceState, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        Self::prune_locked(&mut entries, ns, state, now);
+        let pruned = Self::prune_locked(&mut entries, ns, state, now);
+        let gone = Self::unheated(&entries, pruned);
+        drop(entries);
+        self.release_banks(gone);
     }
     /// The measured demand of this namespace's replaced tiers, by attribute: the busiest one of each
     /// attribute, for a tier that has just replaced it to inherit. Read before [`Self::prune_locked`]
@@ -802,7 +892,8 @@ impl Cache {
         ns: &str,
         state: &NamespaceState,
         now: Instant,
-    ) {
+    ) -> Vec<(String, String)> {
+        let mut pruned = Vec::new();
         entries.retain(|k, h| {
             let stale = now.duration_since(h.last) > IDLE
                 || (k.namespace == ns
@@ -814,8 +905,12 @@ impl Cache {
             if stale && let Some(c) = &h.building {
                 c.cancel();
             }
+            if stale {
+                pruned.push((k.namespace.clone(), k.attribute.clone()));
+            }
             !stale
         });
+        pruned
     }
     /// Whether a ready, usable graph would answer this plain vector query. Used to let a query
     /// larger than the usual inline limit stay on the HTTP reactor.
@@ -851,48 +946,107 @@ impl Cache {
             })
         })
     }
-    /// Keep a uniform sample of the graph-eligible queries a namespace's attribute serves.
+    /// Keep a uniform sample of the graph-eligible queries a namespace's attribute serves. The
+    /// locks are short and nothing is copied under them: the reservoir picks its slot, the query
+    /// is copied with no lock held, and then it is placed.
     fn offer(
         &self,
         ns: &str,
         attribute: &str,
         generation: chrono::DateTime<chrono::Utc>,
         query: &QueryRequest,
+        now: Instant,
     ) {
-        let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (ns.to_owned(), attribute.to_owned());
-        if !banks.contains_key(&key) && banks.len() >= BANKS {
+        let slot = {
+            let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+            let held = banks.get(ns).is_some_and(|m| m.contains_key(attribute));
+            if !held {
+                if banks.values().map(BTreeMap::len).sum::<usize>() >= BANKS {
+                    let oldest = banks
+                        .iter()
+                        .flat_map(|(n, m)| m.iter().map(move |(a, b)| (b.touched, n, a)))
+                        .min()
+                        .map(|(_, n, a)| (n.clone(), a.clone()));
+                    if let Some((n, a)) = oldest
+                        && let Some(m) = banks.get_mut(&n)
+                    {
+                        m.remove(&a);
+                        if m.is_empty() {
+                            banks.remove(&n);
+                        }
+                    }
+                }
+                banks.entry(ns.to_owned()).or_default().insert(
+                    attribute.to_owned(),
+                    Bank::new(generation, 0x9E37_79B9_7F4A_7C15, now),
+                );
+            }
+            let bank = banks
+                .get_mut(ns)
+                .and_then(|m| m.get_mut(attribute))
+                .expect("bank present");
+            if bank.generation != generation {
+                // A recreated namespace shares nothing with the old one's queries.
+                *bank = Bank::new(generation, bank.rng, now);
+            }
+            bank.slot(now)
+        };
+        let Some(slot) = slot else {
             return;
+        };
+        let Some(item) = BankedQuery::new(query).map(Arc::new) else {
+            return;
+        };
+        let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bank) = banks.get_mut(ns).and_then(|m| m.get_mut(attribute))
+            && bank.generation == generation
+        {
+            bank.place(slot, item);
         }
-        let bank = banks.entry(key).or_insert_with(|| Bank {
-            generation,
-            seen: 0,
-            rng: 0x9E37_79B9_7F4A_7C15,
-            queries: Vec::new(),
-        });
-        if bank.generation != generation {
-            // A recreated namespace shares nothing with the old one's queries.
-            *bank = Bank {
-                generation,
-                seen: 0,
-                rng: bank.rng,
-                queries: Vec::new(),
-            };
-        }
-        bank.offer(query);
     }
     fn banked(
         &self,
         ns: &str,
         attribute: &str,
         generation: chrono::DateTime<chrono::Utc>,
-    ) -> Vec<Arc<QueryRequest>> {
+    ) -> Vec<Arc<BankedQuery>> {
         self.banks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(ns.to_owned(), attribute.to_owned()))
+            .get(ns)
+            .and_then(|m| m.get(attribute))
             .filter(|b| b.generation == generation)
             .map_or_else(Vec::new, |b| b.queries.clone())
+    }
+    /// Of the attributes whose heat was just pruned, those with none left: their banks go. Read
+    /// under the `entries` lock (a replacement tier's heat is inserted before it is read).
+    fn unheated(
+        entries: &BTreeMap<Key, Heat>,
+        pruned: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        pruned
+            .into_iter()
+            .filter(|(ns, attribute)| {
+                !entries
+                    .keys()
+                    .any(|k| k.namespace == *ns && k.attribute == *attribute)
+            })
+            .collect()
+    }
+    /// Free these banks, so a namespace that has gone cold gives its bank to one that is hot.
+    fn release_banks(&self, gone: Vec<(String, String)>) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+        for (ns, attribute) in gone {
+            if let Some(m) = banks.get_mut(&ns) {
+                m.remove(&attribute);
+                if m.is_empty() {
+                    banks.remove(&ns);
+                }
+            }
+        }
     }
     pub(crate) fn observe(
         engine: &Engine,
@@ -932,14 +1086,18 @@ impl Cache {
         // One lock for the whole query: prune, then record the heat of each tier. The keys are
         // borrowed, so nothing allocates under the lock unless a tier is new.
         let mut launches = Vec::new();
+        let gone;
+        let mut banking = false;
         {
             let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
             let heirs = Self::heirs(&entries, ns, state, now);
-            Self::prune_locked(&mut entries, ns, state, now);
+            let pruned = Self::prune_locked(&mut entries, ns, state, now);
             let Some((attribute, sets)) = eligible else {
+                let gone = Self::unheated(&entries, pruned);
+                drop(entries);
+                cache.release_banks(gone);
                 return;
             };
-            cache.offer(ns, attribute, state.created_at, q);
             for set in sets {
                 let key = KeyRef::new(ns, state, attribute, set);
                 let present = entries.contains_key(&key as &dyn KeyView);
@@ -964,6 +1122,7 @@ impl Cache {
                 let h = entries
                     .get_mut(&key as &dyn KeyView)
                     .expect("heat entry present");
+                banking = true;
                 let baseline = if h.ready.is_none() {
                     seconds
                 } else {
@@ -987,6 +1146,13 @@ impl Cache {
                     launches.push((key.owned(), set, c));
                 }
             }
+            // After the replacement tier's heat is in: its bank survives the swap.
+            gone = Self::unheated(&entries, pruned);
+        }
+        cache.release_banks(gone);
+        // Only a namespace with heat (a tier on its way to a graph) is banked, and with no lock held.
+        if banking && let Some((attribute, _)) = eligible {
+            cache.offer(ns, attribute, state.created_at, q, now);
         }
         for (key, set, cancel) in launches {
             let attribute = key.attribute.clone();
@@ -1108,11 +1274,22 @@ async fn replay(
         return 0;
     }
     let started = Instant::now();
+    // The namespace as it is now, as a live sample reads it: deletes and writes that landed
+    // while the graph was built are in the truth (a failed read keeps the build's state).
+    let current_state = engine
+        .snapshot(ns, &bf_types::Consistency::Strong)
+        .await
+        .ok()
+        .map(|(state, _)| state);
+    let state = current_state.as_ref().unwrap_or(state);
+    if state.created_at != key.generation {
+        return 0;
+    }
     let mut replayed = 0usize;
     let mut wide = config.clone();
     wide.ann_nprobe = config.ann_nprobe.saturating_mul(2);
     let offset = (started.elapsed().subsec_nanos() as usize) % bank.len();
-    let (mut trial, mut at_trial) = (0usize, 0usize);
+    let mut pass = Pass::default();
     for i in 0..bank.len() * REPLAY_ROUNDS {
         if engine.0.stop.stopping() {
             break;
@@ -1129,18 +1306,15 @@ async fn replay(
         {
             let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
             // Round G40b: the controller reads independent queries, and the same graph answers a
-            // repeated query the same way. The cursor moves through the bank, so the samples one
-            // trial reads are distinct until the cursor has gone all the way round: stop then
-            // (the live sampler supplies fresh queries), and count afresh at each new trial.
-            if c.quality.trial != trial {
-                trial = c.quality.trial;
-                at_trial = 0;
-            }
-            if c.usable || at_trial >= bank.len() {
+            // repeated query the same way, so stop after one pass of the bank within a trial (the
+            // live sampler supplies fresh queries).
+            if c.usable || pass.spent(c.quality.trial, i, bank.len()) {
                 break;
             }
         }
-        let query = &bank[(i + offset) % bank.len()];
+        let request = bank[(i + offset) % bank.len()].request(&key.attribute);
+        let query = &request;
+        let sample_started = Instant::now();
         let Ok(permit) = engine.0.queries.clone().acquire_owned().await else {
             break;
         };
@@ -1179,8 +1353,11 @@ async fn replay(
         metrics::counter!("blowfish_ann_calibration_samples_total", "truth" => "replay")
             .increment(1);
         replayed += 1;
-        at_trial += 1;
         drop(permit);
+        // Pace like the live sampler: the slot is free for foreground queries, and the next
+        // sample waits half as long as this one took (never over 20 ms), so replay holds a slot
+        // about two thirds of the time at most while it runs.
+        tokio::time::sleep((sample_started.elapsed() / 2).min(Duration::from_millis(20))).await;
     }
     tracing::info!(
         replayed,
@@ -1189,6 +1366,23 @@ async fn replay(
         "warm graph calibration replayed"
     );
     replayed
+}
+/// Where the replay stands in its bank: a pass starts with each trial of the controller.
+#[derive(Default)]
+struct Pass {
+    trial: usize,
+    from: usize,
+}
+impl Pass {
+    /// Whether the replay, at cursor `at`, has gone once around a bank of `len` queries since
+    /// `trial` began. The cursor moves past a plan that failed too, so counting samples instead
+    /// would let a small bank wrap and count a query twice in one window.
+    fn spent(&mut self, trial: usize, at: usize, len: usize) -> bool {
+        if self.trial != trial {
+            *self = Self { trial, from: at };
+        }
+        at - self.from >= len
+    }
 }
 struct Source {
     builder: HotGraphBuilder,

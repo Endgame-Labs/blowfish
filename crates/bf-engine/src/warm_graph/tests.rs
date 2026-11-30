@@ -2633,7 +2633,8 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
         )
         .unwrap();
-        e.0.hot_graph.offer("hot", "vector", state.created_at, &q);
+        e.0.hot_graph
+            .offer("hot", "vector", state.created_at, &q, Instant::now());
     }
     // A reservoir never grows past its bound, however many queries it is offered.
     for v in vectors.iter().cycle().take(BANK + 1000) {
@@ -2641,7 +2642,8 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
         )
         .unwrap();
-        e.0.hot_graph.offer("hot", "vector", state.created_at, &q);
+        e.0.hot_graph
+            .offer("hot", "vector", state.created_at, &q, Instant::now());
     }
     let bank = e.0.hot_graph.banked("hot", "vector", state.created_at);
     assert_eq!(bank.len(), BANK);
@@ -2676,4 +2678,197 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             .banked("hot", "vector", state.created_at)
             .is_empty()
     );
+}
+
+fn vector_query(v: &[f32]) -> QueryRequest {
+    serde_json::from_value(
+        json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
+    )
+    .unwrap()
+}
+/// Round G40c: when all banks are held, the one offered to least recently gives way, so the 17th
+/// hot namespace gets a bank, and a bank is freed with its namespace's heat.
+#[test]
+fn banks_go_to_hot_namespaces_and_are_freed_when_the_heat_is() {
+    let cache = Cache::default();
+    let now = Instant::now();
+    let q = vector_query(&[0.5; 8]);
+    let generation = NamespaceState::default().created_at;
+    for n in 0..BANKS {
+        cache.offer(
+            &format!("n{n}"),
+            "vector",
+            generation,
+            &q,
+            now + Duration::from_secs(n as u64),
+        );
+    }
+    // n0 stays hot: it is offered to again, so n1 is the one that has gone quiet.
+    cache.offer(
+        "n0",
+        "vector",
+        generation,
+        &q,
+        now + Duration::from_secs(100),
+    );
+    cache.offer(
+        "new",
+        "vector",
+        generation,
+        &q,
+        now + Duration::from_secs(101),
+    );
+    assert_eq!(cache.banked("new", "vector", generation).len(), 1);
+    assert_eq!(cache.banked("n0", "vector", generation).len(), 2);
+    assert!(
+        cache.banked("n1", "vector", generation).is_empty(),
+        "the stalest bank gave way"
+    );
+    assert_eq!(
+        cache
+            .banks
+            .lock()
+            .unwrap()
+            .values()
+            .map(BTreeMap::len)
+            .sum::<usize>(),
+        BANKS
+    );
+    // Pruned heat frees its bank at once.
+    let mut state = NamespaceState::default();
+    Arc::make_mut(&mut state.ann_tiers).insert("vector".into(), vec![tier_set("t")]);
+    let key = Key {
+        namespace: "n2".into(),
+        generation: state.created_at,
+        attribute: "vector".into(),
+        tier: "t".into(),
+    };
+    cache.entries.lock().unwrap().insert(key, Heat::new(now));
+    assert_eq!(cache.banked("n2", "vector", generation).len(), 1);
+    state.created_at += chrono::Duration::seconds(1);
+    cache.prune("n2", &state, now);
+    assert!(cache.banked("n2", "vector", generation).is_empty());
+    assert_eq!(
+        cache
+            .banks
+            .lock()
+            .unwrap()
+            .values()
+            .map(BTreeMap::len)
+            .sum::<usize>(),
+        BANKS - 1
+    );
+    // A bank's bytes are charged, and returned with it.
+    let held: u64 = cache
+        .banks
+        .lock()
+        .unwrap()
+        .values()
+        .flat_map(BTreeMap::values)
+        .map(|b| b.reservation.0)
+        .sum();
+    assert!(held >= 16 * BankedQuery::new(&q).unwrap().bytes());
+    cache.delete("n0");
+    cache.clear();
+    assert!(cache.banks.lock().unwrap().is_empty());
+}
+#[test]
+fn a_banked_query_costs_its_vector_and_little_else() {
+    for dims in [768usize, 1024] {
+        let q = vector_query(&vec![0.25; dims]);
+        let each = BankedQuery::new(&q).unwrap().bytes();
+        let bank = each * BANK as u64;
+        println!("bank at {dims} dims: {each} bytes a query, {bank} bytes a bank");
+        assert!(each < (dims * 4 + 256) as u64);
+    }
+}
+/// Round G40c: the replay's cursor moves past failed plans, so a small bank must stop after one
+/// pass of the cursor, not after that many counted samples.
+#[test]
+fn a_pass_of_a_small_bank_never_repeats_a_query_within_a_trial() {
+    let len = 40;
+    let offset = 7;
+    let mut pass = Pass::default();
+    let mut seen = BTreeSet::new();
+    let mut ran = 0;
+    for i in 0..len * REPLAY_ROUNDS {
+        if pass.spent(64, i, len) {
+            break;
+        }
+        ran += 1;
+        // Every other plan fails after the cursor moved: it is not a sample.
+        if i % 2 == 1 {
+            continue;
+        }
+        assert!(seen.insert((i + offset) % len), "query counted twice");
+    }
+    assert_eq!(ran, len);
+    // A new trial starts a new pass wherever the cursor is.
+    assert!(!pass.spent(80, len + 3, len));
+    assert!(pass.spent(80, len + 3 + len, len));
+}
+/// Round G40c: a tier that starts at an inherited effort (no samples, nothing accepted) sorts
+/// before its sibling, and must not replace the sibling's serving effort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_that_starts_at_an_inherited_effort_does_not_wipe_a_serving_sibling() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, _vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let newer = Key::new("hot", &state, "vector", set);
+    let sibling = Key {
+        tier: format!("{}-delta", newer.tier),
+        ..newer.clone()
+    };
+    assert!(newer < sibling);
+    let second = Arc::new(admitted_entry(&e, set).await);
+    for (k, entry) in [(&newer, &held), (&sibling, &second)] {
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 100.;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(entry.clone());
+        e.0.hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .insert(k.clone(), heat);
+        let mut c = entry.calibration.lock().unwrap();
+        c.quality = effort::Effort::new();
+        c.build_seconds = 1.;
+    }
+    let sample = |keys: Vec<Key>| {
+        let scope = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+        *scope.used.lock().unwrap() = Some(keys);
+        for entry in [&held, &second] {
+            entry.calibration.lock().unwrap().trial_ratio = 0.1;
+        }
+        scope.record_ivf_cpu(0.01);
+        scope.feedback(1., 1.);
+    };
+    for _ in 0..512 {
+        sample(vec![sibling.clone()]);
+    }
+    let serving = second.calibration.lock().unwrap().quality.serving;
+    assert!(serving.is_some());
+    // The first-sorting tier is a replacement that began at an inherited effort.
+    held.calibration.lock().unwrap().quality = {
+        let mut q = effort::Effort::new();
+        q.start_at(serving.unwrap().max(65) + 1);
+        q
+    };
+    assert!(!held.calibration.lock().unwrap().quality.is_fresh());
+    sample(vec![newer.clone(), sibling.clone()]);
+    for entry in [&held, &second] {
+        assert_eq!(
+            entry.calibration.lock().unwrap().quality.serving,
+            serving,
+            "the serving effort survives the new tier"
+        );
+    }
+    let mut entries = e.0.hot_graph.entries.lock().unwrap();
+    entries.remove(&newer);
+    entries.remove(&sibling);
 }
