@@ -50,7 +50,7 @@ const BULK_SHARE_DENOMINATOR: u64 = 512;
 /// Rows reranked per requested result, as a planning estimate for the share rule.
 const SHORTLIST_FACTOR: u64 = 8;
 /// A compiled attempt that finds a leaf or an exact row missing has already done the plan, the
-/// scan, and the prune (about two thirds of a query) and then runs the ordinary path from the
+/// scan, and the prune (most of a query) and then runs the ordinary path from the
 /// start, so it costs about two plain queries; one that completes saves a fifth of one. The
 /// break-even is three attempts in four completing, so attempts stop while this many of the
 /// last [`GATE_WINDOW`] attempts declined.
