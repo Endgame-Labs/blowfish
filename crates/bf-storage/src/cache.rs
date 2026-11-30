@@ -1369,7 +1369,7 @@ impl Storage {
 #[cfg(test)]
 mod group_tests {
     use super::*;
-    use std::{future::Future, pin::Pin, sync::atomic::AtomicUsize, task::Poll, time::Duration};
+    use std::{future::Future, sync::atomic::AtomicUsize, task::Poll, time::Duration};
 
     /// The race that `futures::future::Shared` loses: a waiter registers while another waiter
     /// is polling the inner future, the inner future's only wake goes to the poller, and the
