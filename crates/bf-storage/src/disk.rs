@@ -69,10 +69,13 @@ pub(crate) struct Reservation {
 
 impl Drop for Reservation {
     /// An uncommitted reservation gives its bytes and name back (at the next index call) and
-    /// removes its temp file.
+    /// removes its temp file, and its renamed file if `write` finished: the name is reserved, so
+    /// no published entry can own that path, and an untracked file would hold disk the budget no
+    /// longer counts.
     fn drop(&mut self) {
         if !self.done {
             let _ = fs::remove_file(&self.tmp);
+            let _ = fs::remove_file(&self.path);
             self.abandoned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
