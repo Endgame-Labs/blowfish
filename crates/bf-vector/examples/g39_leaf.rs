@@ -139,7 +139,9 @@ pub fn filters(tier: &Tier) -> Vec<Filter> {
     add("slab3", &|i| {
         slab3.contains(&tier.leaves[tier.leaf_of[i] as usize].0)
     });
-    add("leaf-10", &|i| mix(tier.leaf_of[i] as u64 + 7) % 10 == 0);
+    add("leaf-10", &|i| {
+        mix(tier.leaf_of[i] as u64 + 7).is_multiple_of(10)
+    });
     out
 }
 pub fn load_queries(path: &Path, nq: usize) -> Vec<Vec<f32>> {
@@ -219,10 +221,11 @@ pub fn truth(
     }
     let mut out = Vec::new();
     let mut flat = Vec::new();
+    #[allow(clippy::needless_range_loop)]
     for f in 0..filters.len() {
         let mut per = Vec::new();
-        for q in 0..nq {
-            let ids: Vec<u32> = best[q][f].iter().map(|x| x.1).collect();
+        for per_query in best.iter().take(nq) {
+            let ids: Vec<u32> = per_query[f].iter().map(|x| x.1).collect();
             flat.extend(ids.iter().flat_map(|i| i.to_le_bytes()));
             per.push(ids);
         }
