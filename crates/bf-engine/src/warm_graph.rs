@@ -1112,6 +1112,7 @@ async fn replay(
     let mut wide = config.clone();
     wide.ann_nprobe = config.ann_nprobe.saturating_mul(2);
     let offset = (started.elapsed().subsec_nanos() as usize) % bank.len();
+    let (mut trial, mut at_trial) = (0usize, 0usize);
     for i in 0..bank.len() * REPLAY_ROUNDS {
         if engine.0.stop.stopping() {
             break;
@@ -1127,12 +1128,15 @@ async fn replay(
         }
         {
             let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
-            // Round G40b: the controller reads independent queries. Once its window at this
-            // trial holds a full window (or as many samples as the bank has queries), the next
-            // replayed query would repeat one already in it, and a repeat counted as new evidence
-            // narrows the interval it is judged by. The live sampler supplies fresh queries from
-            // here. The cursor keeps moving, so the next trial reads the next queries.
-            if c.usable || c.quality.len() >= bank.len().min(effort::WINDOW) {
+            // Round G40b: the controller reads independent queries, and the same graph answers a
+            // repeated query the same way. The cursor moves through the bank, so the samples one
+            // trial reads are distinct until the cursor has gone all the way round: stop then
+            // (the live sampler supplies fresh queries), and count afresh at each new trial.
+            if c.quality.trial != trial {
+                trial = c.quality.trial;
+                at_trial = 0;
+            }
+            if c.usable || at_trial >= bank.len() {
                 break;
             }
         }
@@ -1175,6 +1179,7 @@ async fn replay(
         metrics::counter!("blowfish_ann_calibration_samples_total", "truth" => "replay")
             .increment(1);
         replayed += 1;
+        at_trial += 1;
         drop(permit);
     }
     tracing::info!(
