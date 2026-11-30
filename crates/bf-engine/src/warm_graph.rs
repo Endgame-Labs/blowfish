@@ -626,6 +626,8 @@ impl Drop for Job {
         }
     }
 }
+/// The graphs a plan answered from (`None` once the plan is abandoned).
+type Used = Arc<Mutex<Option<Vec<(Key, Arc<Entry>)>>>>;
 #[derive(Clone)]
 pub(crate) struct Scope {
     cache: Arc<Cache>,
@@ -633,7 +635,7 @@ pub(crate) struct Scope {
     trial: bool,
     /// The graph of each tier that answered, with the entry itself: feedback is keyed by tier, and
     /// a sample taken on one graph must not be credited to its replacement (Round G41b).
-    used: Arc<Mutex<Option<Vec<(Key, Arc<Entry>)>>>>,
+    used: Used,
     /// A finished graph that is being verified while the graph it will replace keeps serving
     /// (Round G41b): this scope's queries walk it in place of the tier's ready graph, and its
     /// samples feed its own controller only.
