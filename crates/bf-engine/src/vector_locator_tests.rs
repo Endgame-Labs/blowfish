@@ -87,10 +87,12 @@ async fn fixture_rows_parts_kind(
             .unwrap();
     }
     engine.drop_caches().await;
-    let parent =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/d4b-tests");
+    let parent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
     std::fs::create_dir_all(&parent).unwrap();
-    let scratch = tempfile::tempdir_in(&parent).unwrap();
+    let scratch = tempfile::Builder::new()
+        .prefix("locator-")
+        .tempdir_in(&parent)
+        .unwrap();
     engine
         .recluster(
             "locator",
@@ -546,9 +548,11 @@ async fn recluster_reads_its_predecessor_after_segment_ann_objects_are_deleted()
         .rows;
     retire_test_sources(&store).await;
     let rebuilt = maintenance_engine(&store);
-    let parent =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/d4b-tests");
-    let scratch = tempfile::tempdir_in(parent).unwrap();
+    let parent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
+    let scratch = tempfile::Builder::new()
+        .prefix("locator-")
+        .tempdir_in(parent)
+        .unwrap();
     rebuilt
         .recluster(
             "locator",
@@ -1137,10 +1141,12 @@ async fn retirement_preserves_f16_f32_and_i8_projection_and_exact_ranking() {
             .unwrap()
             .result
             .rows;
-        let parent =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/d4b-tests");
+        let parent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
         std::fs::create_dir_all(&parent).unwrap();
-        let scratch = tempfile::tempdir_in(parent).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("locator-")
+            .tempdir_in(parent)
+            .unwrap();
         engine
             .recluster(
                 "precision",
@@ -1332,9 +1338,12 @@ async fn d4c_branch_during_backfill_survives_source_recluster_and_gc() {
             }
         }
     }
-    let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/d4c");
+    let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
     std::fs::create_dir_all(&parent).unwrap();
-    let scratch = tempfile::tempdir_in(parent).unwrap();
+    let scratch = tempfile::Builder::new()
+        .prefix("locator-")
+        .tempdir_in(parent)
+        .unwrap();
     engine
         .recluster(
             "locator",
