@@ -546,6 +546,7 @@ fn a_replacement_tier_inherits_the_replaced_tiers_heat() {
     for second in 1..=700 {
         hot.observe(now + Duration::from_secs(second), 0.002);
     }
+    hot.effort = Some(125);
     let mut cool = Heat::new(now);
     cool.observe(now + Duration::from_secs(700), 0.002);
     let mut elsewhere = Heat::new(now);
@@ -566,6 +567,11 @@ fn a_replacement_tier_inherits_the_replaced_tiers_heat() {
         "the busiest replaced tier's dwell carries over"
     );
     assert!(heir.rate > 0.4 && heir.ivf_seconds > 0.);
+    assert_eq!(
+        heir.effort,
+        Some(125),
+        "Round G40: the replaced graph's serving effort is the new graph's first trial"
+    );
     assert!(
         Cache::heirs(&entries, "b", &state, later).is_empty(),
         "another namespace's tiers are not heirs"

@@ -353,6 +353,9 @@ struct Heat {
     last: Instant,
     rate: f64,
     ivf_seconds: f64,
+    /// The effort this tier's graph last served at, or its replaced tier's: the first effort a
+    /// new graph for the same vectors tries (Round G40).
+    effort: Option<usize>,
     retry: Instant,
     building: Option<HotCancellation>,
     ready: Option<Arc<Entry>>,
@@ -364,6 +367,7 @@ impl Heat {
             last: now,
             rate: 0.,
             ivf_seconds: 0.,
+            effort: None,
             retry: now,
             building: None,
             ready: None,
@@ -394,6 +398,7 @@ struct Inherited {
     last: Instant,
     rate: f64,
     ivf_seconds: f64,
+    effort: Option<usize>,
 }
 /// Engine/backend ownership is implicit in this private cache. Scoped engines get separate caches.
 pub(crate) struct Cache {
@@ -409,7 +414,7 @@ const BANK: usize = 512;
 /// Namespaces and attributes whose queries are banked at once.
 const BANKS: usize = 64;
 /// How many times the replay may go around its bank before it leaves the rest to live samples.
-const REPLAY_ROUNDS: usize = 4;
+const REPLAY_ROUNDS: usize = 8;
 /// A uniform reservoir of the queries a namespace's attribute has served. It is not tied to a tier,
 /// so a replacement tier (a repack or a recluster keeps every vector) replays the queries the
 /// replaced one answered.
@@ -650,6 +655,9 @@ impl Scope {
                 );
                 let rate_now = h.rate_at(Instant::now());
                 drop(c);
+                if c_serving.is_some() {
+                    h.effort = c_serving;
+                }
                 if reject {
                     tracing::info!(
                         exhausted = update.exhausted,
@@ -667,6 +675,7 @@ impl Scope {
                         "warm graph retired"
                     );
                     retired.push(h.ready.take());
+                    h.effort = None;
                     h.first = Instant::now();
                     h.retry = Instant::now() + RETRY;
                 }
@@ -775,6 +784,7 @@ impl Cache {
                             last: h.last,
                             rate: h.rate,
                             ivf_seconds: h.ivf_seconds,
+                            effort: h.effort,
                         },
                     ),
                 );
@@ -943,6 +953,7 @@ impl Cache {
                         heat.last = old.last;
                         heat.rate = old.rate;
                         heat.ivf_seconds = old.ivf_seconds;
+                        heat.effort = old.effort;
                     }
                     entries.insert(key.owned(), heat);
                 }
@@ -1036,6 +1047,17 @@ impl Cache {
                         h.retry = Instant::now() + RETRY;
                         match result {
                             Ok(Some(entry)) if !cancel.cancelled() => {
+                                // A graph over the same vectors starts at the effort the last
+                                // one served at; the controller still needs its own evidence
+                                // to accept it, and walks up from there when it is not enough.
+                                if let Some(effort) = h.effort {
+                                    entry
+                                        .calibration
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .quality
+                                        .start_at(effort);
+                                }
                                 let entry = Arc::new(entry);
                                 h.ready = Some(entry.clone());
                                 installed = Some(entry);

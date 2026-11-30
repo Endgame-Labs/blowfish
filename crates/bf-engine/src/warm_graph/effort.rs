@@ -41,6 +41,14 @@ impl Effort {
             samples: VecDeque::new(),
         }
     }
+    /// Start the walk at `effort`, an effort the replaced graph served at, instead of at the
+    /// floor. Nothing is accepted by it: the first acceptance still needs evidence, and an effort
+    /// that falls short climbs from here.
+    pub fn start_at(&mut self, effort: usize) {
+        if self.is_fresh() {
+            self.trial = effort.clamp(MIN, MAX);
+        }
+    }
     /// True before any observation has moved or accepted anything: a controller just created.
     pub fn is_fresh(&self) -> bool {
         self.serving.is_none() && self.trial == MIN && self.bad == 0 && self.samples.is_empty()
@@ -261,6 +269,34 @@ mod tests {
             worst > -0.0035,
             "a settled effort sat {worst:.4} below IVF (lowest serving {lowest})"
         );
+    }
+    /// Round G40: a graph that replaces a served one starts its walk at the old effort, accepts
+    /// nothing without evidence, and still climbs when that effort is not enough.
+    #[test]
+    fn a_walk_that_starts_at_an_inherited_effort_still_needs_evidence_and_can_climb() {
+        let mut e = Effort::new();
+        e.start_at(100);
+        assert_eq!((e.trial, e.serving), (100, None));
+        assert!(!e.is_fresh());
+        e.start_at(500);
+        assert_eq!(e.trial, 100, "a walk that has begun is not restarted");
+        for _ in 0..20 {
+            e.observe(1., 1.);
+        }
+        assert_eq!(
+            e.serving, None,
+            "no acceptance before the first look at 32 samples"
+        );
+        // An effort that falls short is withdrawn from the trial and climbs, as from the floor.
+        for _ in 0..200 {
+            e.observe(0.5, 1.);
+        }
+        assert!(e.trial > 100 && e.serving.is_none());
+        let mut f = Effort::new();
+        f.start_at(1);
+        assert_eq!(f.trial, MIN);
+        f.start_at(MAX * 2);
+        assert_eq!(f.trial, MAX, "bounded");
     }
     #[test]
     fn a_small_tier_walks_a_narrower_beam_and_a_large_one_the_shared_effort() {
