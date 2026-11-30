@@ -149,6 +149,28 @@ async fn main() {
                     .unwrap();
                 next += n;
             }
+            // Round C49b: `WS3_HISTORY=<n>` adds n one-row text-only commits first (an old
+            // namespace: `wal/` keeps every commit record of its life). One write at a time, so group
+            // commit cannot fold them into fewer slots.
+            let history: u64 = std::env::var("WS3_HISTORY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            for chunk in (0..history).collect::<Vec<_>>().chunks(1) {
+                let writes = chunk.iter().map(|h| {
+                    engine.write(
+                        ns,
+                        serde_json::from_value(
+                            json!({"upsert_rows": [{"id": 9_000_000 + h, "text": "history",
+                                    "vector": vec![0.5f32; d], "category": 1}]}),
+                        )
+                        .unwrap(),
+                    )
+                });
+                for r in futures::future::join_all(writes).await {
+                    r.unwrap();
+                }
+            }
             let t = Instant::now();
             loop {
                 let m = engine.metadata(ns).await.unwrap();

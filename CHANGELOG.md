@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.103] - 2026-11-30
+
+### Changed
+
+- **Cold strong queries with an unindexed WAL tail find it in one round.** A cold strong open used to probe the tail's slots in two serial waves after the manifest read (about 70 ms) before it read the commit records and their payloads. It now lists the namespace's `wal-data/` beside the manifest read and, when the manifest lands, reads the whole tail (its commit records, the slot that proves where it ends, and up to 32 payload bodies) in one wave. With a 32-entry tail on S3, a cold ID lookup is 1.5 to 1.6 times faster and BM25 1.4 to 1.55 times, on namespaces with a long history as well as new ones. Tails made only of small writes (under 64 KiB each, stored inline) keep today's path, as does an empty tail, at the same latency. The end of the tail is still proven by a slot read issued after the manifest, so strong consistency is unchanged.
+
 ## [0.1.102] - 2026-11-30
 
 ### Changed
@@ -749,7 +755,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.102...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.103...HEAD
+[0.1.103]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.103
 [0.1.102]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.102
 [0.1.101]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.101
 [0.1.100]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.100

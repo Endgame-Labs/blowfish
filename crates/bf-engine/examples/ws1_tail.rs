@@ -68,43 +68,120 @@ fn query_for(case: &str) -> Value {
     json!({"rank_by": ["id", "asc"], "filters": filter, "limit": {"total": 20}, "include_attributes": true,
            "consistency": {"level": "strong"}})
 }
+/// Round C49: S3 request latencies of one cold process, for the t=0 listing decision. `ws1_tail probe <ns>
+/// seq <manifest key>` times the manifest GET (the first request, so it pays the connection), then a missing-slot GET and a
+/// `wal/` listing page on the warm connection. `ws1_tail probe <ns> par` times the manifest GET and both
+/// listing pages started together at t=0. One line of milliseconds; the sampler is `bench/c49/probe.sh`.
+async fn probe(ns: &str, mode: &str, manifest: &str) {
+    let store = open().await;
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    if mode == "seq" {
+        store.get(manifest).await.unwrap();
+        let get = ms(t);
+        let t = Instant::now();
+        let _ = store.get(&format!("ns/{ns}/wal/{:020}.wal", 999_999)).await;
+        let miss = ms(t);
+        let t = Instant::now();
+        store
+            .list_page(&format!("ns/{ns}/wal/"), 1000)
+            .await
+            .unwrap();
+        println!("get={get:.1} miss={miss:.1} list_warm={:.1}", ms(t));
+    } else {
+        let (g, w, d) = tokio::join!(
+            async {
+                store.get(manifest).await.unwrap();
+                ms(t)
+            },
+            async {
+                store
+                    .list_page(&format!("ns/{ns}/wal/"), 1000)
+                    .await
+                    .unwrap();
+                ms(t)
+            },
+            async {
+                store
+                    .list_page(&format!("ns/{ns}/wal-data/"), 1000)
+                    .await
+                    .unwrap();
+                ms(t)
+            },
+        );
+        println!("get={g:.1} list_wal={w:.1} list_data={d:.1}");
+    }
+}
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect();
     let ns = a[2].as_str();
     match a[1].as_str() {
+        "probe" => probe(ns, &a[3], &a[4]).await,
         "build" => {
             let entries: u64 = a[3].parse().unwrap();
             let mut seed = 7u64;
-            let base = Engine::with_config(
-                open().await,
-                EngineConfig {
-                    recall_sample_rate: 0.0,
-                    ..Default::default()
-                },
-            );
-            let docs: Vec<Value> = (0..BASE_ROWS)
-                .map(|id| json!({"id": id, "text": format!("base {id}"), "n": id % 10}))
-                .collect();
-            base.write(
-                ns,
-                serde_json::from_value(
-                    json!({"upsert_rows": docs, "schema": {"text": {"type": "string"}}}),
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-            let t = Instant::now();
-            loop {
-                let m = base.metadata(ns).await.unwrap();
-                if m["index"]["status"] == "up-to-date" {
-                    break;
+            // `WS1_PHASE=base` builds only the indexed rows (and history) and exits; `WS1_PHASE=tail`
+            // writes only the tail. Two processes, so no background job of the first (a checkpoint
+            // finishing late) can index the second's entries.
+            let phase = std::env::var("WS1_PHASE").unwrap_or_default();
+            if phase != "tail" {
+                let base = Engine::with_config(
+                    open().await,
+                    EngineConfig {
+                        recall_sample_rate: 0.0,
+                        ..Default::default()
+                    },
+                );
+                let docs: Vec<Value> = (0..BASE_ROWS)
+                    .map(|id| json!({"id": id, "text": format!("base {id}"), "n": id % 10}))
+                    .collect();
+                // Round C49b: `WS1_HISTORY=<n>` first writes n one-row commits (an old namespace: GC
+                // never deletes commit records, so `wal/` keeps every slot of the namespace's life).
+                let history: u64 = std::env::var("WS1_HISTORY")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                for chunk in (0..history).collect::<Vec<_>>().chunks(1) {
+                    let writes = chunk.iter().map(|h| {
+                        let id = 3_000_000 + h;
+                        base.write(
+                            ns,
+                            serde_json::from_value(json!({
+                                "upsert_rows": [{"id": id, "text": "history", "n": 1}],
+                                "schema": {"text": {"type": "string"}}
+                            }))
+                            .unwrap(),
+                        )
+                    });
+                    for r in futures::future::join_all(writes).await {
+                        r.unwrap();
+                    }
                 }
-                assert!(t.elapsed() < Duration::from_secs(300), "never indexed");
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                base.write(
+                    ns,
+                    serde_json::from_value(
+                        json!({"upsert_rows": docs, "schema": {"text": {"type": "string"}}}),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+                let t = Instant::now();
+                loop {
+                    let m = base.metadata(ns).await.unwrap();
+                    if m["index"]["status"] == "up-to-date" {
+                        break;
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(300), "never indexed");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                base.shutdown(Duration::from_secs(30)).await;
             }
-            base.shutdown(Duration::from_secs(30)).await;
+            if phase == "base" {
+                eprintln!("built {ns}: base only");
+                return;
+            }
             let tail = Engine::with_config(
                 open().await,
                 EngineConfig {
@@ -116,10 +193,13 @@ async fn main() {
             );
             let place = placements();
             for e in 0..entries {
-                let mut docs: Vec<Value> = (0..ROWS_PER_ENTRY)
+                // `WS1_MIXED=1`: odd entries are small (inline in the commit record).
+                let small = std::env::var("WS1_MIXED").is_ok() && e % 2 == 1;
+                let mut docs: Vec<Value> = (0..if small { 2 } else { ROWS_PER_ENTRY })
                     .map(|j| {
                         let id = 1_000_000 + e * 1000 + j;
-                        json!({"id": id, "text": filler(&mut seed, 4000), "n": id % 10})
+                        let len = if small { 20 } else { 4000 };
+                        json!({"id": id, "text": filler(&mut seed, len), "n": id % 10})
                     })
                     .collect();
                 for (id, entries) in &place {
@@ -259,6 +339,17 @@ async fn main() {
                 "clients={clients} rows={total} secs={el:.1} rows_per_s={:.0}",
                 total as f64 / el
             );
+        }
+        "waldata" => {
+            // Keys left in `wal-data/` and `wal/` (round C49b: is the payload listing bounded?).
+            let store = open().await;
+            let data = store
+                .list(&format!("ns/{ns}/wal-data/"))
+                .await
+                .unwrap()
+                .len();
+            let wal = store.list(&format!("ns/{ns}/wal/")).await.unwrap().len();
+            println!("wal_keys={wal} wal_data_keys={data}");
         }
         "recsize" => {
             // Sizes of the namespace's commit records (the objects under wal/).
