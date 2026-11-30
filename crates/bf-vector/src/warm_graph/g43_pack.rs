@@ -11,10 +11,10 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 
 /// A query rotated, quantized, and sign-coded once, so walks can be timed alone.
 pub struct Prep {
-    code: Vec<i8>,
-    scale: f32,
-    signs: Vec<u64>,
-    entry: u32,
+    pub(super) code: Vec<i8>,
+    pub(super) scale: f32,
+    pub(super) signs: Vec<u64>,
+    pub(super) entry: u32,
 }
 
 /// One packed record per node, `stride` bytes apart, from a page-aligned allocation:
@@ -290,20 +290,20 @@ impl Lay for Packed {
 }
 
 #[derive(Clone, Copy)]
-struct BeamHit {
-    hit: Hit,
-    h: u16,
-    expanded: bool,
+pub(super) struct BeamHit {
+    pub(super) hit: Hit,
+    pub(super) h: u16,
+    pub(super) expanded: bool,
 }
 /// Visited set and beam of an experiment walk.
 pub struct Scr {
-    words: Vec<u64>,
-    stamp: u64,
-    beam: Vec<BeamHit>,
+    pub(super) words: Vec<u64>,
+    pub(super) stamp: u64,
+    pub(super) beam: Vec<BeamHit>,
 }
 impl Scr {
     const GENERATION: u64 = 1 << 32;
-    fn begin(&mut self) {
+    pub(super) fn begin(&mut self) {
         self.stamp = self.stamp.wrapping_add(Self::GENERATION);
         if self.stamp == 0 {
             self.words.fill(0);
@@ -311,7 +311,7 @@ impl Scr {
         }
     }
     #[inline(always)]
-    fn insert(&mut self, id: u32) -> bool {
+    pub(super) fn insert(&mut self, id: u32) -> bool {
         let word = &mut self.words[id as usize / 32];
         let bit = 1u64 << (id % 32);
         if *word & !(u32::MAX as u64) != self.stamp {
@@ -323,7 +323,7 @@ impl Scr {
             previous & bit == 0
         }
     }
-    fn tail_hamming(&self) -> u16 {
+    pub(super) fn tail_hamming(&self) -> u16 {
         let n = 8.min(self.beam.len()).max(1);
         let sum: u32 = self.beam[self.beam.len() - n..]
             .iter()

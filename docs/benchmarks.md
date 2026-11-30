@@ -23902,6 +23902,63 @@ A second run (`ef` 100, walk only, a different graph build, so ratios only) asks
 
 Costs: nothing ships, there is no production change, and no bucket writes or EC2 were used. The experiment module stays behind the `g43-experiment` feature so the numbers can be reproduced (`cargo run --release -p bf-vector --features g43-experiment --example g43_pack DATA`). The corpus was fetched to the Mac with presigned URLs (5.5 GB); the Mac's run directory is deleted and nothing of mine runs there.
 
+## Round G44: variance-ordered dimensions with chunked early abort (M4): killed, the best variant is 0.79 times the production walk, because the skew is mild and the abort rarely fires
+
+**Question (Neon, `briefs/ideas/2225-neon.md` #3):** G42 and G43 put the warm walk's time in compute (the SQ8 dot, the one-bit Hamming screen, and beam inserts). Sort the coordinates by energy (the unrotated vectors, instead of the evenly spread rotation), score each neighbor in chunks, and stop as soon as it cannot enter the beam, possibly dropping the one-bit screen. Kill line: no variant reaches 1.20 times the in-process q/s at identical (exact bound) or matched (within 0.001 recall@10) recall.
+
+### 1. Energy (`g44_energy`, all 2,681,468 NQ rows, normalized)
+
+Share of the total squared norm in the largest coordinates, with the coordinates sorted by mean squared value:
+
+| Order | Top 64 | Top 128 | Top 256 | Top 512 | Top 768 | Largest / mean | Smallest / mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| unrotated, sorted by energy | 14.7% | 25.2% | 42.6% | 69.3% | 88.6% | 4.12 | 0.15 |
+| rotated, as served (every 8th row) | 10.5% | 18.5% | 32.5% | 57.2% | 79.7% | 2.39 | 0.67 |
+
+The step-1 gate (kill under 35 percent in the unrotated top 256) passes at 42.6 percent. But the skew is mild: a flat vector would hold 25 percent, so the top 256 are 1.7 times their share, and the tail after 256 dims still holds 57 percent of the norm. A Cauchy-Schwarz bound on the tail (`||q_tail|| * ||x_tail||`, about 0.76 times 0.76 of the full scale after one chunk) is therefore far too loose to prune anything.
+
+### 2. Kill test (`g44_abort`, Apple M4 mini, release build of v0.1.107, same graph and links)
+
+Setup as in G43: the production graph built in process, 10 threads, 4 seconds per point, three runs per point in alternating order (median shown, all runs in the raw logs), the exact rerank over 30 candidates. The new codes are SQ8 of the unrotated, energy-sorted, normalized vectors (2.83 GB with per-node tail norms; they sit beside the production arrays). A chunked score sums the same integer dot a chunk at a time, so with no abort it equals the full dot exactly. The walk is a copy of G43's, with the production prefetching (the one-bit batch first, the SQ8 chunk three kept neighbors ahead, the next chunk one step ahead). Recall and work are measured on the 1,726 odd queries; calibrated factors come from 800 even queries at `ef` 100. Names: `v` is the chunked walk with no abort; `x` the exact Cauchy-Schwarz abort; `qEPS` an abort at `partial + f * bound`, with `f` the 1-EPS quantile (per chunk boundary) of the measured (tail dot) / bound, capped at 1; `ns` drops the one-bit screen; `cN` is the chunk size (default 256). "Started" is nodes that got a first chunk, "full" nodes scored in all chunks, "chunks" the chunk dots (production is 4 chunks a node).
+
+`ef` 100 (production recall@10 0.9696; 0.9709 on a second build):
+
+| Variant | recall@10 | Started | Full | Chunk dots | Walk q/s | vs prod | Full q/s | vs prod |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| prod | 0.9696 | 780 | 780 | 3,119 | 44,752 | 1.000 | 37,773 | 1.000 |
+| `v` (no abort) | 0.9696 | 780 | 780 | 3,120 | 34,383 | 0.768 | 29,153 | 0.772 |
+| `v:x` (exact, identical to `v`) | 0.9696 | 780 | 756 | 3,096 | 31,919 | 0.713 | 27,409 | 0.726 |
+| `v:q0.01` | 0.9696 | 780 | 597 | 2,892 | 31,838 | 0.711 | 27,284 | 0.722 |
+| `v:q0.001` | 0.9696 | 780 | 643 | 2,976 | 31,618 | 0.707 | 27,345 | 0.724 |
+| `v:ns` (no screen) | 0.9705 | 2,175 | 2,175 | 8,701 | 18,044 | 0.403 | 16,559 | 0.438 |
+| `v:ns:q0.001` | 0.9705 | 2,175 | 682 | 6,133 | 19,899 | 0.445 | 18,058 | 0.478 |
+
+`ef` 125 (production 0.9730): `v` 0.773, `v:x` 0.722, `v:q0.01` 0.723, `v:q0.001` 0.717, `v:ns` 0.404, `v:ns:q0.001` 0.446 times the production walk q/s (full path 0.788, 0.744, 0.740, 0.738, 0.438, 0.474); recall within 0.0005 of production in every row.
+
+More aggressive and finer or coarser chunks (`ef` 100, walk only, a second build, production recall 0.9709, 44,526 q/s):
+
+| Variant | recall@10 | Full | Chunk dots | Walk q/s | vs prod |
+|---|---:|---:|---:|---:|---:|
+| `v` | 0.9702 | 780 | 3,118 | 34,040 | 0.765 |
+| `v:c128:q0.01` | 0.9702 | 530 | 5,641 | 28,392 | 0.638 |
+| `v:c512:q0.01` | 0.9702 | 737 | 1,516 (of 2-chunk nodes) | 31,637 | 0.711 |
+| `v:q0.1` | 0.9703 | 534 | 2,634 | 32,381 | 0.727 |
+| `v:q0.3` | 0.9648 | 475 | 2,378 | 35,015 | 0.786 |
+| `v:c128:q0.1` | 0.9687 | 498 | 5,077 | 29,946 | 0.673 |
+| `v:c128:q0.3` | 0.9469 | 450 | 4,413 | 32,806 | 0.737 |
+
+### Result
+
+**Killed: the best variant is 0.79 times the production walk q/s (`v:q0.3`, which also loses 0.006 recall); the best one at matched recall is 0.73 to 0.77 times. The pass line was 1.20 times.** Three things explain it:
+
+- **The abort almost never fires.** The exact bound prunes 3 percent of the scored nodes (780 to 756 full) and removes under 1 percent of the chunk dots; a calibrated abort that gives up 0.001 of recall removes 17 percent of full scores and 5 percent of chunk dots. Even at a 10 percent false-abort rate, chunk dots fall only 16 percent. The top 256 coordinates carry 43 percent of the norm, and the 57 percent left is too uncertain to tell a neighbor that will enter the beam (14 to 20 percent of them) from one that will not.
+- **Chunked scoring costs more than it saves.** With no abort at all, the same 3,120 chunk dots run 23 percent slower than the production's single 1,024-dim dot (0.768 times): four function-pointer dot calls instead of one, the per-node tail-norm loads, and prefetches for the next chunk. So the abort would have to remove over 40 percent of the work just to break even.
+- **The one-bit screen is cheap and good.** Dropping it makes the walk score 2.8 times as many nodes (2,175 against 780) for a recall gain of 0.0008, and even with a calibrated abort it runs 0.40 to 0.48 times as fast. A 256-dim SQ8 chunk (256 bytes, 16 SDOTs) is a worse screen per byte than the 128-byte, 16-popcount one-bit row.
+
+Unrotated codes did not hurt recall (`v` is within 0.0007 of production at both `ef`), so the per-vector scale and the outlier coordinates are not a problem; the lever is just too weak on this data. A whitened or more skewed embedding could differ, and this was not tested. Nothing ships; the cold path's RaBitQ codes and filtered `scan` were not touched, so there is no `g44-plan`.
+
+Costs: nothing in production changes, no bucket writes or EC2. The experiment stays behind the `g43-experiment` feature (`crates/bf-vector/src/warm_graph/g44_abort.rs`; `cargo run --release -p bf-vector --features g43-experiment --example g44_energy DATA` and `--example g44_abort DATA`). The 5.5 GB corpus was fetched to the Mac with presigned URLs; the Mac's run directory is deleted and nothing of mine runs there.
+
 ## Round C55: does reading a leaf's codes warm its exact vectors on S3? (yes, within about 2 MiB, both directions, for about a second; a layout with each leaf's vectors next to its codes models at about 34 ms, 11 percent, off a cold 10M ANN query)
 
 **Answer: the kill test passes.** On S3, reading a range makes the bytes within 2 MiB of it, before or after, fast (time to first byte p50 23 to 33 ms against 65 to 95 ms for a far range) from 20 ms to at least 1 s later, whatever the first read's size (8 KiB to 256 KiB). The warmth is gone by 3 s, and it does not reach 16 MiB. In the retained C5 10M layout the exact vectors sit 25 to 500 MiB after the codes, so today's rerank wave gets none of it. Modeled on 13 real cold queries, laying out each leaf's vectors right after its codes (one leaf a unit) saves a median 34 ms of about 282 (11 percent), at about 3 times as many code GETs. No format change was made; Kyle decides that.

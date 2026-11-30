@@ -7,6 +7,8 @@ mod binary;
 mod builder;
 #[cfg(feature = "g43-experiment")]
 mod g43_pack;
+#[cfg(feature = "g43-experiment")]
+mod g44_abort;
 mod navigation;
 mod quant;
 mod vamana;
@@ -15,6 +17,10 @@ use crate::{Error, Result, RoaringBitmap, rabitq};
 pub use builder::HotGraphBuilder;
 #[cfg(feature = "g43-experiment")]
 pub use g43_pack::{Cfg, Packed, Prep, Scr};
+#[cfg(feature = "g43-experiment")]
+pub use g44_abort::{
+    AbortMode, G44Codes, G44Query, G44Variant, Work, energy, energy_rotated, factors,
+};
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};

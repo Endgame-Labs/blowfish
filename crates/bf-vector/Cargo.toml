@@ -15,6 +15,14 @@ g43-experiment = []
 name = "g43_pack"
 required-features = ["g43-experiment"]
 
+[[example]]
+name = "g44_energy"
+required-features = ["g43-experiment"]
+
+[[example]]
+name = "g44_abort"
+required-features = ["g43-experiment"]
+
 [dependencies]
 parking_lot = "=0.12.5"
 libc = "=0.2.191"
