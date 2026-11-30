@@ -185,6 +185,34 @@ for G in (1, 2, 3, 4):
     a = sorted(saved_all); f = sorted(share)
     print(f"G{G}: saved p10 {a[1]:.0f} p50 {a[len(a)//2]:.0f} p90 {a[-2]:.0f} mean {sum(a)/len(a):.0f} ms; share p50 {f[len(f)//2]:.1%}")
 
+# ---- Part 6 (coordinator's question): instead of a layout, fetch whole leaves' vectors speculatively with the
+# codes. Leaves are ordered by when their code read started (the scan reads the nearest centers first). For
+# the first N leaves in that order: what share of the reranked reads they cover, and the bytes of their vectors.
+print()
+print("speculative whole-leaf vector fetch of the first N probed leaves (code-read order): N | share of rerank reads covered p50 (p10) | vector MB fetched p50 | rerank-read bytes today MB p50")
+for N in (25, 50, 100, 150, 200, 300):
+    cov, mb, today = [], [], []
+    for codes, vecs in out:
+        order = []  # (start, key, idx)
+        for (st_, dur, ln, a, b, key) in codes:
+            starts, _, v = front[key]
+            i = max(0, bisect.bisect_right(starts, a) - 1)
+            while i < len(starts) and starts[i] < b:
+                order.append((st_, key, i)); i += 1
+        order = sorted(set(order))[:N]
+        first = {(k, i) for _, k, i in order}
+        hit = tot = 0
+        for (st_, dur, ln, a, b, key) in vecs:
+            vs, vstarts = vec_ix[key]
+            i = bisect.bisect_right(vstarts, a) - 1
+            if 0 <= i < len(vs) and a < vs[i][1]:
+                tot += 1; hit += (key, vs[i][2]) in first
+        cov.append(hit / max(1, tot))
+        mb.append(sum(front[k][2][i][2] - front[k][2][i][1] for k, i in first) / 1e6)
+        today.append(sum(v[2] for v in vecs) / 1e6)
+    c = sorted(cov); m = sorted(mb)
+    print(f"N={N:>3} | {c[len(c)//2]:.0%} ({c[1]:.0%}) | {m[len(m)//2]:.0f} MB | {sorted(today)[len(today)//2]:.1f}")
+
 if len(sys.argv) > 3:  # debug: timeline of the vector reads of query N
     codes, vecs = out[int(sys.argv[3])]
     for r in sorted(vecs, key=lambda r: r[0] + r[1])[-12:]:
