@@ -177,6 +177,9 @@ pub(crate) struct Layout {
 type Pieces = Arc<Vec<Bytes>>;
 type Fetch = BoxFuture<'static, Result<Pieces, Arc<Error>>>;
 
+#[cfg(test)]
+type Hook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// One coalesced fetch, shared by every reader that waits on one of its pieces.
 ///
 /// This replaces `futures::future::Shared`, which loses a wakeup when a waiter registers while
@@ -192,7 +195,7 @@ struct Group {
     wakers: Arc<Wakers>,
     /// Test hook run at named points of the poll, to land a wake exactly there.
     #[cfg(test)]
-    hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    hook: Mutex<Option<Hook>>,
 }
 #[derive(Default)]
 struct Wakers {
@@ -299,7 +302,7 @@ impl std::future::Future for Waiting {
             return Poll::Ready(out.clone());
         }
         let waker = std::task::Waker::from(group.wakers.clone());
-        loop {
+        {
             let mut slot = match group.fut.try_lock() {
                 Ok(slot) => slot,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -373,7 +376,7 @@ impl std::future::Future for Waiting {
                 // Poll again on the executor's next turn, as this task or another takes over.
                 cx.waker().wake_by_ref();
             }
-            return Poll::Pending;
+            Poll::Pending
         }
     }
 }
