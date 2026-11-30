@@ -5,12 +5,16 @@
 //! defines a bucket format. Construction runs on the caller's rayon pool.
 mod binary;
 mod builder;
+#[cfg(feature = "g43-experiment")]
+mod g43_pack;
 mod navigation;
 mod quant;
 mod vamana;
 mod vectors;
 use crate::{Error, Result, RoaringBitmap, rabitq};
 pub use builder::HotGraphBuilder;
+#[cfg(feature = "g43-experiment")]
+pub use g43_pack::{Cfg, Packed, Prep, Scr};
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
