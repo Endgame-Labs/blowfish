@@ -6,6 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 /// Magic (8 bytes) followed by a CRC-32 of the payload and four reserved bytes.
@@ -49,6 +50,9 @@ pub(crate) struct Disk {
     /// Names whose files are being written outside the lock. Their bytes are already in `bytes`,
     /// and lookups cannot see them until `commit`.
     inflight: HashSet<String>,
+    /// Reservations dropped without `commit` (a panic between reserve and commit). Their `Drop`
+    /// cannot take the index lock, so it parks them here and the next call settles them.
+    abandoned: Arc<Mutex<Vec<(String, u64)>>>,
     _lock: File,
 }
 
@@ -59,6 +63,22 @@ pub(crate) struct Reservation {
     size: u64,
     tmp: PathBuf,
     path: PathBuf,
+    done: bool,
+    abandoned: Arc<Mutex<Vec<(String, u64)>>>,
+}
+
+impl Drop for Reservation {
+    /// An uncommitted reservation gives its bytes and name back (at the next index call) and
+    /// removes its temp file.
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = fs::remove_file(&self.tmp);
+            self.abandoned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((self.name.clone(), self.size));
+        }
+    }
 }
 
 impl Reservation {
@@ -100,6 +120,7 @@ impl Disk {
             entries: HashMap::new(),
             order: BTreeSet::new(),
             inflight: HashSet::new(),
+            abandoned: Arc::default(),
             _lock: lock,
         };
         let mut files = Vec::new();
@@ -135,6 +156,20 @@ impl Disk {
         self.entries.insert(name.clone(), (size, self.clock));
         self.order.insert((self.clock, name));
         self.bytes += size;
+    }
+
+    /// Settle reservations that were dropped without `commit`.
+    fn settle_abandoned(&mut self) {
+        let dropped =
+            std::mem::take(&mut *self.abandoned.lock().unwrap_or_else(|e| e.into_inner()));
+        for (name, size) in dropped {
+            if self.inflight.remove(&name) {
+                self.bytes -= size;
+            }
+        }
+        if self.bytes != self.reported {
+            self.publish_bytes();
+        }
     }
 
     fn remove(&mut self, name: &str) -> io::Result<()> {
@@ -184,7 +219,9 @@ impl Disk {
                 self.order.insert((self.clock, name.to_owned()));
                 self.entries.insert(name.to_owned(), (size, self.clock));
             }
-        } else {
+        } else if !self.inflight.contains(name) {
+            // A name in flight was evicted and is being re-filled: the failed read saw the old
+            // file, and the new one must not be unlinked.
             let _ = self.remove(name);
             self.publish_bytes();
         }
@@ -193,6 +230,7 @@ impl Disk {
     /// Make room for a block and claim its name, or `None` if it is too big, already cached, or
     /// already being written. Evicts under the lock (an unlink is cheap), but writes nothing.
     pub(crate) fn reserve(&mut self, name: &str, len: usize) -> Option<Reservation> {
+        self.settle_abandoned();
         let size = (HEADER + len) as u64;
         if size > self.budget || self.entries.contains_key(name) || self.inflight.contains(name) {
             return None;
@@ -200,7 +238,9 @@ impl Disk {
         // A failed eviction only means the cache may run over budget for a moment: skip the write.
         let evicted = self.evict(size);
         self.publish_bytes();
-        if evicted.is_err() {
+        // Reserved bytes cannot be evicted, so once committed blocks run out the block does not
+        // fit: peak use never passes the budget.
+        if evicted.is_err() || self.bytes + size > self.budget {
             return None;
         }
         self.bytes += size;
@@ -211,19 +251,20 @@ impl Disk {
             size,
             tmp: self.dir.join(format!("{name}.tmp")),
             path: self.dir.join(name),
+            done: false,
+            abandoned: self.abandoned.clone(),
         })
     }
 
     /// Publish a written block (`ok`) or give its bytes back.
-    pub(crate) fn commit(&mut self, r: Reservation, ok: bool) {
+    pub(crate) fn commit(&mut self, mut r: Reservation, ok: bool) {
+        self.settle_abandoned();
+        r.done = true;
         self.inflight.remove(&r.name);
         if ok {
             self.clock += 1;
             self.entries.insert(r.name.clone(), (r.size, self.clock));
-            self.order.insert((self.clock, r.name));
-            // Blocks reserved together cannot evict each other while in flight, so a batch can
-            // overshoot the budget: settle it now that they can be evicted.
-            let _ = self.evict(0);
+            self.order.insert((self.clock, r.name.clone()));
         } else {
             self.bytes -= r.size;
         }
@@ -259,6 +300,12 @@ mod tests {
         Bytes::from(vec![(i % 251) as u8; 4000])
     }
 
+    fn tmp() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/c53b-tests");
+        fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
     fn open(dir: &Path, budget: u64) -> Disk {
         Disk::open(dir, "ns", budget).unwrap()
     }
@@ -267,7 +314,7 @@ mod tests {
     /// block is always complete and correct, and every filled block is found afterwards.
     #[test]
     fn concurrent_fills_and_reads_never_see_a_partial_file() {
-        let dir = tempfile::tempdir_in(".").unwrap();
+        let dir = tmp();
         let disk = Arc::new(Mutex::new(open(dir.path(), 1 << 30)));
         let done = Arc::new(AtomicBool::new(false));
         let total = 400;
@@ -332,7 +379,7 @@ mod tests {
 
     #[test]
     fn a_reserved_block_is_invisible_until_commit_and_not_reserved_twice() {
-        let dir = tempfile::tempdir_in(".").unwrap();
+        let dir = tmp();
         let mut disk = open(dir.path(), 1 << 20);
         let name = digest("a");
         let r = disk.reserve(&name, 100).unwrap();
@@ -356,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_returns_its_bytes_and_leaves_no_file() {
-        let dir = tempfile::tempdir_in(".").unwrap();
+        let dir = tmp();
         let mut disk = open(dir.path(), 1 << 20);
         let name = digest("b");
         let r = disk.reserve(&name, 100).unwrap();
@@ -371,7 +418,7 @@ mod tests {
 
     #[test]
     fn reservations_count_against_the_budget_and_evict_old_blocks() {
-        let dir = tempfile::tempdir_in(".").unwrap();
+        let dir = tmp();
         let size = HEADER as u64 + 1000;
         let mut disk = open(dir.path(), 2 * size);
         let value = Bytes::from(vec![3u8; 1000]);
@@ -393,21 +440,123 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_of_reservations_settles_back_within_the_budget() {
-        let dir = tempfile::tempdir_in(".").unwrap();
+    fn reservations_never_push_peak_use_past_the_budget() {
+        let dir = tmp();
         let size = HEADER as u64 + 1000;
         let mut disk = open(dir.path(), 2 * size);
         let value = Bytes::from(vec![5u8; 1000]);
-        let batch: Vec<_> = (0..5)
-            .map(|i| disk.reserve(&digest(format!("b{i}")), 1000).unwrap())
-            .collect();
+        let mut batch = Vec::new();
+        for i in 0..5 {
+            if let Some(r) = disk.reserve(&digest(format!("b{i}")), 1000) {
+                batch.push(r);
+            }
+            assert!(disk.bytes <= 2 * size, "{} over the budget", disk.bytes);
+        }
+        assert_eq!(
+            batch.len(),
+            2,
+            "the rest do not fit while those are in flight"
+        );
         for r in &batch {
             r.write(&value).unwrap();
         }
         for r in batch {
             disk.commit(r, true);
         }
-        assert!(disk.bytes <= 2 * size, "{} over the budget", disk.bytes);
         assert_eq!(disk.entries.len(), 2);
+        assert!(disk.bytes <= 2 * size);
+    }
+
+    #[test]
+    fn a_dropped_reservation_gives_back_its_bytes_name_and_temp_file() {
+        let dir = tmp();
+        let mut disk = open(dir.path(), 1 << 20);
+        let name = digest("d");
+        let r = disk.reserve(&name, 100).unwrap();
+        let tmp_path = r.tmp.clone();
+        fs::write(&tmp_path, b"partial").unwrap();
+        drop(r);
+        assert!(!tmp_path.exists());
+        let again = disk.reserve(&name, 100).expect("name is free again");
+        assert_eq!(
+            disk.bytes,
+            HEADER as u64 + 100,
+            "bytes returned, then re-reserved"
+        );
+        disk.commit(again, false);
+        assert_eq!(disk.bytes, 0);
+        assert!(disk.inflight.is_empty());
+    }
+
+    #[test]
+    fn open_removes_stray_tmp_and_tracks_renamed_but_uncommitted_files() {
+        let dir = tmp();
+        let (a, b) = (digest("a"), digest("b"));
+        {
+            let mut disk = open(dir.path(), 1 << 20);
+            let ra = disk.reserve(&a, 100).unwrap();
+            ra.write(&Bytes::from(vec![1u8; 100])).unwrap(); // renamed, never committed
+            let rb = disk.reserve(&b, 100).unwrap();
+            let stray = rb.tmp.clone();
+            fs::write(&stray, b"half").unwrap();
+            std::mem::forget(rb);
+            std::mem::forget(ra);
+        }
+        let disk = open(dir.path(), 1 << 20);
+        let path = disk.locate(&a).expect("a complete renamed file is adopted");
+        assert_eq!(read_block(&path, 100).unwrap(), Bytes::from(vec![1u8; 100]));
+        assert!(disk.locate(&b).is_none());
+        assert_eq!(disk.bytes, HEADER as u64 + 100);
+        assert!(!disk.dir.join(format!("{b}.tmp")).exists());
+    }
+
+    #[test]
+    fn two_threads_filling_one_name_write_it_once() {
+        let dir = tmp();
+        let disk = Arc::new(Mutex::new(open(dir.path(), 1 << 20)));
+        let name = digest("same");
+        let wins: usize = (0..2)
+            .map(|_| {
+                let (disk, name) = (disk.clone(), name.clone());
+                std::thread::spawn(move || {
+                    let r = disk.lock().unwrap().reserve(&name, 100);
+                    r.map(|r| {
+                        let ok = r.write(&Bytes::from(vec![9u8; 100])).is_ok();
+                        disk.lock().unwrap().commit(r, ok);
+                    })
+                    .is_some() as usize
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+        assert!(wins >= 1);
+        let disk = disk.lock().unwrap();
+        assert_eq!(disk.bytes, HEADER as u64 + 100);
+        assert!(read_block(&disk.locate(&name).unwrap(), 100).is_some());
+    }
+
+    #[test]
+    fn a_reader_of_a_file_being_evicted_fails_cleanly_and_a_refill_survives() {
+        let dir = tmp();
+        let size = HEADER as u64 + 1000;
+        let mut disk = open(dir.path(), size);
+        let value = Bytes::from(vec![4u8; 1000]);
+        let name = digest("old");
+        disk.insert(&name, &value).unwrap();
+        let path = disk.locate(&name).unwrap();
+        disk.insert(&digest("new"), &value).unwrap(); // evicts "old"
+        assert!(
+            read_block(&path, 1000).is_none(),
+            "the reader finds it gone"
+        );
+        // The name is re-filled and in flight when the stale reader reports its failure.
+        let r = disk.reserve(&name, 1000).unwrap();
+        r.write(&value).unwrap();
+        disk.finish_read(&name, false);
+        assert!(r.path.exists(), "the fresh file is not unlinked");
+        disk.commit(r, true);
+        assert!(read_block(&disk.locate(&name).unwrap(), 1000).is_some());
     }
 }

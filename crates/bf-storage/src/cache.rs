@@ -630,33 +630,30 @@ impl RangeCache {
         spills
             .pending
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tokio::task::spawn_blocking(move || {
-            // Hold the index lock only to reserve and to publish: file creation, writes, and
-            // renames run outside it, so the next read wave's lookups never queue behind a fill.
-            // A full or damaged cache never makes source-of-truth reads fail.
-            let reserved: Vec<_> = {
-                let mut disk = disk.lock().unwrap();
-                spill
-                    .into_iter()
-                    .filter_map(|(name, value)| Some((disk.reserve(&name, value.len())?, value)))
-                    .collect()
-            };
-            let written: Vec<_> = reserved
-                .into_iter()
-                .map(|(r, value)| {
-                    let ok = r.write(&value).is_ok();
-                    (r, ok)
-                })
-                .collect();
-            let mut disk = disk.lock().unwrap();
-            for (r, ok) in written {
-                disk.commit(r, ok);
+        // Counts the spill as finished however the task ends, a panic included.
+        struct Pending(Arc<Spills>);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                self.0
+                    .pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.idle.notify_waiters();
             }
-            drop(disk);
-            spills
-                .pending
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            spills.idle.notify_waiters();
+        }
+        let _pending = Pending(spills);
+        tokio::task::spawn_blocking(move || {
+            let _pending = _pending;
+            // Hold the index lock only to reserve and to publish, one block at a time: file
+            // creation, writes, and renames run outside it, so the next read wave's lookups never
+            // queue behind a fill, and in-flight bytes never pass the budget. A full or damaged
+            // cache never makes source-of-truth reads fail.
+            for (name, value) in spill {
+                let Some(r) = disk.lock().unwrap().reserve(&name, value.len()) else {
+                    continue;
+                };
+                let ok = r.write(&value).is_ok();
+                disk.lock().unwrap().commit(r, ok);
+            }
         });
     }
     fn insert_memory(&self, key: BlockKey, value: Bytes) {

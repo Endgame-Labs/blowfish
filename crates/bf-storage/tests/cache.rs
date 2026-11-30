@@ -867,3 +867,43 @@ async fn concurrent_exact_reads_of_one_range_share_one_request() {
     assert_eq!(fetched, vec![300..420, 500..520]);
     assert!(reader.is_memory_resident(300..420));
 }
+#[tokio::test]
+async fn an_async_spill_larger_than_the_disk_budget_stays_within_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/c53b-tests");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let cfg = CacheConfig {
+        disk_dir: Some(dir.path().to_owned()),
+        disk_bytes: 208,
+        memory_bytes: 0,
+        namespace: Some("spill-budget".into()),
+        ..config()
+    };
+    let (store, _backend, data) = setup(cfg).await;
+    let reader = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    reader.read(0..192).await.unwrap(); // Three 104-byte blocks spill into a two-block budget.
+    store.flush_cache().await; // Returns only once every spill has finished.
+    let mut used = 0;
+    for entry in walk(dir.path()) {
+        assert!(!entry.0.ends_with(".tmp"), "no temp file is left");
+        if entry.0.len() == 64 {
+            used += entry.1;
+        }
+    }
+    assert!(used <= 208, "{used} bytes on disk");
+}
+fn walk(dir: &std::path::Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let meta = e.metadata().unwrap();
+        if meta.is_dir() {
+            out.extend(walk(&e.path()));
+        } else {
+            out.push((e.file_name().to_string_lossy().into_owned(), meta.len()));
+        }
+    }
+    out
+}
