@@ -4,6 +4,16 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.104] - 2026-11-30
+
+### Changed
+
+- **ID lookups on consecutive integer IDs skip the ID index.** When a segment's IDs are exactly a run of consecutive integers (for example rows upserted with IDs 0, 1, 2, ...), its manifest entry records the first ID, and `id` Eq, In, and range filters, IDs-only results, and the check for rows overwritten by unindexed writes compute each row from its ID with no reads. On a 2M-row namespace on S3, a cold `id Eq` query is 1.7 to 1.8 times faster and a 16-ID `In` 1.9 to 2.2 times; with a 32-entry unindexed tail, 1.2 to 1.3 times. Segments with string IDs or gaps keep today's path at the same speed.
+
+### Upgrade notes
+
+- Segments written by v0.1.104 can carry the new manifest field, and v0.1.103 and older refuse a manifest with a field they do not know. To roll back after v0.1.104 has indexed a namespace, restore a backup of its prefix taken before the upgrade.
+
 ## [0.1.103] - 2026-11-30
 
 ### Changed
@@ -755,7 +765,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.103...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.104...HEAD
+[0.1.104]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.104
 [0.1.103]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.103
 [0.1.102]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.102
 [0.1.101]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.101

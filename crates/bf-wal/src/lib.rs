@@ -674,6 +674,13 @@ pub struct Segment {
     pub files: std::collections::BTreeMap<String, SegmentFile>,
     pub live: SegmentFile,
     pub live_generation: u64,
+    /// Set when the segment's IDs are exactly the consecutive unsigned integers
+    /// `first, first + 1, ..., first + row_count - 1` in row order (so row `r` holds ID
+    /// `first + r`). Recorded when the segment is built; a lookup then computes a row from its ID
+    /// with no read. Absent for string or UUID IDs, a run with a gap, and segments built before
+    /// this field existed, which keep seeking the ID column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_ids_from: Option<u64>,
 }
 /// Field-level corpus statistics, excluding missing/null fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -512,11 +512,12 @@ may need to wait. This is best-effort detection, not a distributed lock: without
 concurrent startup is not guaranteed safe. Do not run multiple writers on such a backend.
 
 On S3, a background warmer keeps idle connections open so a cold wave of parallel reads does not pay a TLS
-handshake per request. S3 closes an idle connection after 20 to 40 seconds (and any connection after 100
-requests), so the warmer touches its idle connections every 15 seconds. Earlier releases refreshed every 45
-seconds, which found most of them already closed. There is no setting for the interval; `BF_WARM_CONNECTIONS`
-and `BF_WARM_FLOOR` still size the pool (see [configuration](configuration.md)). An idle server pays
-`BF_WARM_FLOOR` small HEAD requests every 15 seconds.
+handshake per request. S3 closes a connection that has been idle for about five seconds (and any connection
+after 100 requests), and the warmer touches its idle connections every 15 seconds. So the pool is full for
+about five seconds of every fifteen, and a query after a quiet spell finds a few dozen sockets and opens the
+rest. Refreshing every 3 seconds keeps the whole pool, but it did not make that query faster (Round C52), so the
+interval stays. There is no setting for it; `BF_WARM_CONNECTIONS` and `BF_WARM_FLOOR` still size the pool (see
+[configuration](configuration.md)). An idle server pays `BF_WARM_FLOOR` small HEAD requests every 15 seconds.
 
 Start replicas with `--read-only`. They do not run a mutating probe or acquire a heartbeat, and they
 reject storage mutations, including key creation/revocation. They can serve strong queries against
