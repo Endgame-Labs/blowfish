@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.98] - 2026-11-29
+
 ### Changed
 
 - Warm vector queries on a freshly built or reclustered tier are 1.33 times faster while the tier's exact-vector cache fills: the compiled warm path no longer plans and scans a query it then has to rerun on the plain path. Its fast-scan tables are also built with AVX-512 on x86 for every query (1.07 times in steady state). Answers are unchanged.
@@ -719,7 +721,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.97...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.98...HEAD
+[0.1.98]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.98
 [0.1.97]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.97
 [0.1.96]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.96
 [0.1.95]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.95
