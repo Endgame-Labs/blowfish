@@ -50,7 +50,7 @@ pub(crate) struct OpenHint {
 /// sentinel in its shadowed set so the planners take the tail-present plan (an ANN query then asks
 /// for the extra winners it needs to drop shadowed rows, which is the pool the real run reads).
 /// The run is bounded as one query is: it holds a query permit (and is skipped when none is
-/// free), it is a task the
+/// free) and a process-wide speculation slot (one at a time), it is a task the
 /// request's context owns (aborted when the request ends), and its error is ignored. It is not
 /// awaited: the snapshot ends when the tail read does, and the real run starts at once and shares
 /// whatever the speculation has already read or has in flight (the caches are single-flighted).
@@ -60,6 +60,15 @@ struct SearchSpec {
     request: Box<QueryRequest>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
+/// Speculative searches that may run at once in this process: one. Not a correctness bound: WS3c
+/// fixed the hang that overlapping speculations used to cause (a lost wakeup in the range
+/// cache's shared fetches), and 36 paired runs with 16 cold clients (c7gn.2xlarge) showed no
+/// stall in any arm. What the bound buys is tail latency: with it uncapped, filtered ANN p90 was
+/// 6.2 to 6.3 s in 3 of 8 runs (1.6 to 1.9 s with the bound), because 16 speculations compete
+/// with the real queries for the same bandwidth. A cold open that finds the slot taken goes
+/// without. There is no setting for it.
+static SPECULATIONS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
 /// The ID the speculative state shadows: no real row is named so.
 pub(crate) const SENTINEL: &str = "\u{0}blowfish-speculative-tail";
 /// Whether a cold open of `request` runs [`SearchSpec`]: one strong ANN or BM25 query.
@@ -1074,12 +1083,17 @@ async fn catch_up_hinted_inner(
                 let Ok(permit) = plan.permits.clone().try_acquire_owned() else {
                     return;
                 };
+                // Speculation is spare work: a server full of cold opens keeps its CPU and
+                // bandwidth for the queries themselves.
+                let Ok(slot) = SPECULATIONS.clone().try_acquire_owned() else {
+                    return;
+                };
                 let (store, config, request) =
                     (store.clone(), hint.config.clone(), plan.request.clone());
                 let context = hint.context.speculative();
                 let run =
                     crate::query_worker::run_io(tokio::runtime::Handle::current(), async move {
-                        let _held = permit;
+                        let _held = (permit, slot);
                         crate::read_cache::scope(
                             context,
                             crate::indexed::execute(&store, &copy, &request, &config, false),
