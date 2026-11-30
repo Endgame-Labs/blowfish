@@ -23492,3 +23492,35 @@ The Vamana passes are now nearly all that is left (build 281 and 186 s of 288 an
 
 
 **What is not proven:** each arm has one run of each cutover. Calibration is the controller's decision on random windows, so the effort it settles on differs between runs (v0.1.101 accepted 125 in cutover 1 where the candidate accepted its inherited 100, which is where the lower recall after serving in cutover 1 comes from; the live sampler, audit included, keeps refining after the replay). The replay's truth is the union of the three plans, as in the live cheap path; it has no exhaustive audit of its own.
+
+### Addendum, Round G40b: the inherited effort has to earn its recall (M4)
+
+**Why:** G40's cutover 1 recall after serving was 0.0049 under v0.1.101's, because the new graph inherited effort 100 and accepted it on a lucky first window (0.975 against 0.971). The brief: make the first look at the inherited effort clear the lower confidence bound, check that replay samples are judged like live ones, and check that the replay's truth is computed on the new tier.
+
+**Checks (no change needed):** replay samples go through `scope.feedback` into the one shared controller, exactly the live sampler's path, so acceptance and confidence are the same; the replay's truth is `union_truth` of the graph, IVF, and IVF at twice the probes, all run against the new tier's own state at install, so deleted IDs and any change in leaves cannot appear in it.
+
+**Changes (`warm_graph.rs`, `warm_graph/effort.rs`):**
+- `Effort::start_at` now marks the controller validated, so the first acceptance of an inherited start is held to the bar of a step below a serving effort: a full window needs a point estimate at or above IVF **and** a lower bound above -0.002 (a fresh walk still takes the bare point estimate). A positive lower bound at the early z still accepts at once. Test: `an_inherited_effort_must_clear_the_lower_bound_on_its_first_full_window` (a window of +0.001 whose lower bound is near -0.008 is accepted by a fresh walk and not by an inherited one).
+- **The bar slowed calibration to 350 to 404 s, and the cause was the bank, not the bar.** With the bank at one window (512 queries) every climb after the first look (100, 125, 157, 197) had to wait for the live sampler at about 100 seconds an effort: first run 622 s in cutover 1 (build 272, calibration 350; recall after serving 0.9716), and with a 4,096-query bank but a replay that stopped after one window per trial 403 s (calibration 163). A window reads independent queries and the same graph answers a repeated query the same way, so one bank pass has one window of evidence per effort. The bank is now 4,096 queries (eight windows; about 16 MB at 1,024 dimensions; at most 16 banks), and the replay keeps a cursor through it, counting distinct queries per trial and stopping only after a full pass at one trial (at most two passes in all). Replayed repeats are never counted as evidence. The replay now takes 10 to 27 s and climbs 100, 125, 157, 177 or 197 in the replay itself.
+
+**Measurement:** G40's harness and setup (M4, the frozen NQ fixture re-fetched, one delete request per slice, paced 800 q/s, recall against the live exact truth every 10 seconds, release binaries, `RAYON_NUM_THREADS=8`, 4 GiB cache, one run at a time). Arms: v0.1.101 plus phase timers (`e1bcc4a`, runs `base2` from G40 and `b1` now), and this branch (`n1`, `n2`; built from this branch's tip after the merge of origin/main). Both cutovers of every run are delete-triggered repacks; the harness has no path for a recluster after growth, so **recluster was not measured**. Each run is a promotion followed by two cutovers; per arm that is four cutovers, from two runs.
+
+| Cutover | v0.1.101 `base2` | v0.1.101 `b1` | G40b `n1` | G40b `n2` |
+|---|---:|---:|---:|---:|
+| 1: install to serving (s) | 696 | 1,000 | **259** | **273** |
+| 1: build + calibration (s) | 325 + 371 | 394 + 607 | 246 + 13 | 262 + 12 |
+| 2: install to serving (s) | 586 | 868 | **179** | **165** |
+| 2: build + calibration (s) | 218 + 368 | 193 + 675 | 169 + 10 | 155 + 10 |
+| Recall@10 after serving, 1 and 2 | 0.9638, 0.9670 | 0.9720, 0.9765 | 0.9679, 0.9708 | 0.9715, 0.9728 |
+| Foreground p90 in the build, 1 and 2 (ms) | 54.5, 56.4 | 58.4, 68.9 | 56.0, 57.0 | 58.7, 58.7 |
+| Peak RSS in the window, 1 and 2 (MiB) | 10,892, 10,274 | 9,755, 12,369 | 9,704, 10,984 | 12,562, 13,545 |
+| Initial promotion (s) | 1,265 | 1,289 | 906 | 920 |
+
+(G40, one run: 288 and 205 s; recall 0.9589 and 0.9713.)
+
+- **Install to serving:** the mean is 788 s for v0.1.101 (586 to 1,000) and 219 s for G40b (165 to 273), 3.6 times shorter; the worst G40b cutover against the best v0.1.101 one is 2.1 times. Pass (bar 2).
+- **Recall after serving:** v0.1.101 differs from itself between runs by 0.0082 (cutover 1) and 0.0095 (cutover 2): its settled effort is a draw (`b1` settled on efforts 197 and 247, `base2` accepted 125 in cutover 1), and recall follows it. G40b's values (0.9679, 0.9708, 0.9715, 0.9728) lie inside v0.1.101's four (0.9638 to 0.9765); per cutover the mean of its two runs against the mean of v0.1.101's two is +0.0018 (cutover 1) and 0.0000 (cutover 2). Nothing is lower than v0.1.101 beyond that spread. Pass. The lowest single G40b value is 0.0041 under `b1` cutover 1 and 0.0057 under `b1` cutover 2, both inside the spread and in the direction of v0.1.101's own highest settled efforts.
+- **Foreground p90 in the build:** pooled mean 57.6 ms (G40b) against 59.6 (v0.1.101), -3 percent; with `b1`'s 68.9 ms cutover 2 left out, 57.6 against 56.4, +2.1 percent. The same binary's spread: 54.5 to 58.4 (7 percent) and 56.4 to 68.9 (22 percent) for v0.1.101, 56.0 to 58.7 (5 percent) and 57.0 to 58.7 (3 percent) for G40b. Pass (bar 5).
+- **Peak RSS:** mean 10,822 MiB (v0.1.101) against 11,699 (G40b), 1.08 times; highest against highest 1.10 (13,545 against 12,369 MiB). It is the same allocator state and repack write G40 described (the peak is 0 to 50 s after install); `n2` was the run that hit 12.5 and 13.5 GB, and `n1` 9.7 and 11.0. Borderline: inside 1.1 on the mean, at 1.10 on the maximum.
+
+**Not proven:** two runs per arm; the p90 and RSS spreads are as wide as the bars, so a 5 percent or 10 percent regression would not show. Recluster after growth is not measured. The merge gate's macOS and debug results are in the report. The G40 arm was not re-run (G40's numbers above are its own round's single run).
