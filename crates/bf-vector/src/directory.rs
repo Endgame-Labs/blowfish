@@ -166,6 +166,21 @@ pub struct Directory {
     totals: Option<Vec<(usize, usize)>>,
 }
 
+/// A slab rewritten by [`Fragment::repack_ann`].
+#[derive(Debug)]
+pub struct Repacked {
+    /// The new ANN object.
+    pub object: Vec<u8>,
+    /// Its resident metadata length.
+    pub metadata_len: u64,
+    /// Rows it holds.
+    pub rows: u32,
+    /// Rows of the old object it left out.
+    pub dropped_rows: u64,
+    /// Leaf clusters of the old object it left out because none of their rows are live.
+    pub dropped_clusters: usize,
+}
+
 /// A parsed segment fragment, ready to be placed in a directory.
 pub struct Fragment(Arc<Section>);
 
@@ -532,6 +547,262 @@ impl Fragment {
         footer[60..].copy_from_slice(&crc.to_le_bytes());
         out.extend(footer);
         Ok((out, resident_len as u64))
+    }
+
+    /// Rewrite one version-2 ANN object (a slab) so it keeps only the rows `map` renames, with
+    /// every leaf center, one-bit code, and exact vector of those rows copied unchanged.
+    /// `map(row)` is the row's new number, or `None` when the row is dropped (dead). A leaf keeps
+    /// its rows in ascending order of their new numbers, so with an order-preserving `map` (the
+    /// identity, for one) a scan sees the live rows in the same relative order and scores them
+    /// from the same codes: a query with the live rows as its filter gets the same ordered rows
+    /// and distances from the old object and from the new one. A leaf left with no rows is
+    /// dropped. The section's centroid, which every code's `<b, c - g>` factor is relative to,
+    /// is carried over as it was.
+    ///
+    /// `object` is the whole old object and `metadata_len` its resident length. Returns the new
+    /// object and its resident length, or `None` when the layout is not the blocked fast-scan
+    /// one (nothing is rewritten) or `map` keeps none of the object's rows.
+    pub fn repack_ann(
+        object: &[u8],
+        metadata_len: u64,
+        map: &(dyn Fn(u32) -> Option<u32> + Sync),
+    ) -> Result<Option<Repacked>> {
+        let resident = usize::try_from(metadata_len).map_err(|_| bad("invalid metadata range"))?;
+        let payload_end = object
+            .len()
+            .checked_sub(crate::format::FOOTER_SIZE as usize)
+            .filter(|end| *end >= resident)
+            .ok_or_else(|| bad("invalid metadata range"))?;
+        let (footer_len, footer_crc) =
+            crate::format::decode_footer(&object[payload_end..], object.len() as u64)?;
+        if footer_len != metadata_len {
+            return Err(bad("manifest metadata length disagrees with footer"));
+        }
+        check_crc(&object[..resident], footer_crc)?;
+        let old = Self::decode(&object[..resident])?;
+        old.validate(metadata_len, payload_end as u64)?;
+        let section = &old.0;
+        let padded = section.shape.dims.next_power_of_two();
+        if section.shape.flat
+            || !padded.is_multiple_of(8)
+            || !section.membership.is_empty()
+            || section.entries.is_empty()
+        {
+            return Ok(None);
+        }
+        let width = section.shape.dims * section.shape.dtype.width();
+        let bit_len = bit_bytes(padded);
+        struct Kept {
+            old: usize,
+            blob: Vec<u8>,
+            codes: Vec<u8>,
+            vectors: Vec<u8>,
+            rows: u32,
+        }
+        let slice = |range: &Range<u64>| {
+            object
+                .get(range.start as usize..range.end as usize)
+                .ok_or_else(|| bad("cluster payload outside ANN object"))
+        };
+        let mut kept: Vec<Kept> = Vec::new();
+        let mut dropped_clusters = 0usize;
+        // Clusters in file order, so the new object keeps the tour order of the old one.
+        let mut order: Vec<usize> = (0..section.entries.len()).collect();
+        order.sort_by_key(|i| section.entries[*i].blob.start);
+        let results: Vec<Result<Option<Kept>>> = order
+            .par_iter()
+            .map(|&i| {
+                let e = &section.entries[i];
+                let blob = slice(&e.blob)?;
+                let (body, tail) = blob
+                    .split_last_chunk::<4>()
+                    .ok_or_else(|| bad("truncated cluster blob"))?;
+                if crc32fast::hash(body) != u32::from_le_bytes(*tail) {
+                    return Err(bad("checksum mismatch"));
+                }
+                let mut p = Parser::new(body);
+                let center = p.take(padded * 4)?;
+                let n = p.u32()? as usize;
+                let len = p.u32()? as usize;
+                let rows = RoaringBitmap::deserialize_from(std::io::Cursor::new(p.take(len)?))
+                    .map_err(|_| bad("invalid membership bitmap"))?;
+                if rows.len() != n as u64 || n != e.rows as usize || n > p.remaining() / 4 {
+                    return Err(bad("invalid cluster blob"));
+                }
+                let crcs = (0..n).map(|_| p.u32()).collect::<Result<Vec<_>>>()?;
+                if p.remaining() != 0 {
+                    return Err(bad("unexpected cluster blob bytes"));
+                }
+                let codes = slice(&e.codes)?;
+                crate::fastscan::check_factors(codes, n, padded)?;
+                check_crc(codes, e.codes_crc)?;
+                let vectors = slice(&e.vectors)?;
+                check_crc(vectors, e.vectors_crc)?;
+                // The rows that stay: `(new number, old ordinal)`, in ascending new number.
+                let mut stay: Vec<(u32, usize)> = rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ordinal, row)| map(row).map(|new| (new, ordinal)))
+                    .collect();
+                if stay.is_empty() {
+                    return Ok(None);
+                }
+                stay.sort_unstable();
+                let keep: Vec<usize> = stay.iter().map(|(_, ordinal)| *ordinal).collect();
+                let m = keep.len();
+                let new_rows: RoaringBitmap = stay.iter().map(|(new, _)| *new).collect();
+                if new_rows.len() != m as u64 {
+                    return Err(bad("two rows renumbered to one"));
+                }
+                let mut new_blob =
+                    Vec::with_capacity(center.len() + 8 + new_rows.serialized_size() + 4 * m + 4);
+                new_blob.extend_from_slice(center);
+                put_u32(&mut new_blob, m as u32);
+                put_u32(&mut new_blob, new_rows.serialized_size() as u32);
+                new_rows.serialize_into(&mut new_blob)?;
+                for &o in &keep {
+                    put_u32(&mut new_blob, crcs[o]);
+                }
+                let crc = crc32fast::hash(&new_blob);
+                put_u32(&mut new_blob, crc);
+                // Four factor arrays of `n` values, then blocks of 32 rows with byte `t` of
+                // row `j` at `t * 32 + j`.
+                let block = crate::fastscan::BLOCK;
+                let mut new_codes = Vec::with_capacity(crate::fastscan::block_len(m, padded));
+                for array in 0..4 {
+                    for &o in &keep {
+                        let at = (array * n + o) * 4;
+                        new_codes.extend_from_slice(&codes[at..at + 4]);
+                    }
+                }
+                let blocks = &codes[16 * n..];
+                for chunk in keep.chunks(block) {
+                    let start = new_codes.len();
+                    new_codes.resize(start + bit_len * block, 0);
+                    for (j, &o) in chunk.iter().enumerate() {
+                        let (b, lane) = (o / block, o % block);
+                        for t in 0..bit_len {
+                            new_codes[start + t * block + j] =
+                                blocks[b * bit_len * block + t * block + lane];
+                        }
+                    }
+                }
+                let mut new_vectors = Vec::with_capacity(m * width);
+                for &o in &keep {
+                    new_vectors.extend_from_slice(&vectors[o * width..(o + 1) * width]);
+                }
+                Ok(Some(Kept {
+                    old: i,
+                    blob: new_blob,
+                    codes: new_codes,
+                    vectors: new_vectors,
+                    rows: m as u32,
+                }))
+            })
+            .collect();
+        for result in results {
+            match result? {
+                Some(k) => kept.push(k),
+                None => dropped_clusters += 1,
+            }
+        }
+        if kept.is_empty() {
+            return Ok(None);
+        }
+        let total: u32 = kept.iter().map(|k| k.rows).sum();
+        // Entries in cluster order; ranges are placed below, once the resident length is known.
+        let mut by_cluster: Vec<usize> = (0..kept.len()).collect();
+        by_cluster.sort_by_key(|k| section.entries[kept[*k].old].cluster);
+        let mut new = Section {
+            shape: section.shape,
+            clusters: section.clusters,
+            centroid: section.centroid.clone(),
+            entries: Vec::with_capacity(kept.len()),
+            bits: Vec::with_capacity(kept.len() * bit_len),
+            rows: total,
+            membership: 0..0,
+            codes_in_fragment: true,
+            stubs: Default::default(),
+        };
+        let mut placed: Vec<(u64, u64)> = vec![(0, 0); kept.len()];
+        let mut offset = 0u64;
+        for (k, c) in kept.iter().enumerate() {
+            let blob_start = offset;
+            offset += c.blob.len() as u64;
+            placed[k] = (blob_start, offset);
+            offset += c.codes.len() as u64;
+        }
+        let blobs_len = offset;
+        let mut vector_offset = blobs_len;
+        let mut vector_starts = vec![0u64; kept.len()];
+        for (k, c) in kept.iter().enumerate() {
+            vector_starts[k] = vector_offset;
+            vector_offset += c.vectors.len() as u64;
+        }
+        for &k in &by_cluster {
+            let c = &kept[k];
+            let e = &section.entries[c.old];
+            let (blob_start, blob_end) = placed[k];
+            new.entries.push(DirEntry {
+                segment: 0,
+                cluster: e.cluster,
+                rows: c.rows,
+                codes: blob_end..blob_end + c.codes.len() as u64,
+                vectors: vector_starts[k]..vector_starts[k] + c.vectors.len() as u64,
+                codes_crc: crc32fast::hash(&c.codes),
+                vectors_crc: crc32fast::hash(&c.vectors),
+                blob: blob_start..blob_end,
+                norm: e.norm,
+                alpha: e.alpha,
+            });
+            new.bits
+                .extend_from_slice(&section.bits[c.old * bit_len..(c.old + 1) * bit_len]);
+        }
+        // The resident part's length does not depend on the ranges' values.
+        let mut sized = Vec::new();
+        sized.extend_from_slice(ANN_MAGIC);
+        new.put(&mut sized);
+        let resident_len = sized.len() + 4;
+        let shift = resident_len as u64;
+        for e in &mut new.entries {
+            e.blob = e.blob.start + shift..e.blob.end + shift;
+            e.codes = e.codes.start + shift..e.codes.end + shift;
+            e.vectors = e.vectors.start + shift..e.vectors.end + shift;
+        }
+        new.membership = (resident_len - 4) as u64..(resident_len - 4) as u64;
+        let mut out = Vec::with_capacity(
+            resident_len + vector_offset as usize + crate::format::FOOTER_SIZE as usize,
+        );
+        out.extend_from_slice(ANN_MAGIC);
+        new.put(&mut out);
+        let crc = crc32fast::hash(&out);
+        put_u32(&mut out, crc);
+        debug_assert_eq!(out.len(), resident_len);
+        for c in &kept {
+            out.extend_from_slice(&c.blob);
+            out.extend_from_slice(&c.codes);
+        }
+        for c in &kept {
+            out.extend_from_slice(&c.vectors);
+        }
+        let mut footer = vec![0u8; crate::format::FOOTER_SIZE as usize];
+        footer[..8].copy_from_slice(crate::format::ANN_FOOTER_MAGIC);
+        footer[8..12].copy_from_slice(&crate::format::ANN_FORMAT_VERSION.to_le_bytes());
+        footer[16..24].copy_from_slice(&(resident_len as u64).to_le_bytes());
+        footer[24..32]
+            .copy_from_slice(&(out.len() as u64 + crate::format::FOOTER_SIZE).to_le_bytes());
+        footer[32..36].copy_from_slice(&crc32fast::hash(&out[..resident_len]).to_le_bytes());
+        let crc = crc32fast::hash(&footer[..60]);
+        footer[60..].copy_from_slice(&crc.to_le_bytes());
+        out.extend(footer);
+        let old_rows: u64 = section.entries.iter().map(|e| u64::from(e.rows)).sum();
+        Ok(Some(Repacked {
+            object: out,
+            metadata_len: resident_len as u64,
+            rows: total,
+            dropped_rows: old_rows - u64::from(total),
+            dropped_clusters,
+        }))
     }
 
     pub(crate) fn validate(&self, resident: u64, payload_end: u64) -> Result<()> {
