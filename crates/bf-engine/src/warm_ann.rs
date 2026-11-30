@@ -19,6 +19,7 @@ struct Stats {
     decline_not_ready: metrics::Counter,
     decline_leaf: metrics::Counter,
     decline_exact_row: metrics::Counter,
+    decline_gated: metrics::Counter,
     entries: metrics::Gauge,
     bytes: metrics::Gauge,
 }
@@ -33,6 +34,7 @@ impl Stats {
             decline_not_ready: metrics::counter!("blowfish_warm_declined_total", "reason" => "not_ready"),
             decline_leaf: metrics::counter!("blowfish_warm_declined_total", "reason" => "leaf_missing"),
             decline_exact_row: metrics::counter!("blowfish_warm_declined_total", "reason" => "exact_row_missing"),
+            decline_gated: metrics::counter!("blowfish_warm_declined_total", "reason" => "gated"),
             entries: metrics::gauge!("blowfish_warm_exact_entries"),
             bytes: metrics::gauge!("blowfish_warm_exact_bytes"),
         }
@@ -47,6 +49,19 @@ const BULK_MEDIAN_MULTIPLE: usize = 4;
 const BULK_SHARE_DENOMINATOR: u64 = 512;
 /// Rows reranked per requested result, as a planning estimate for the share rule.
 const SHORTLIST_FACTOR: u64 = 8;
+/// A compiled attempt that finds a leaf or an exact row missing has already done the plan, the
+/// scan, and the prune (most of a query) and then runs the ordinary path from the
+/// start, so it costs about two plain queries; one that completes saves a fifth of one. The
+/// break-even is three attempts in four completing, so attempts stop while this many of the
+/// last [`GATE_WINDOW`] attempts declined.
+const GATE_DECLINES: u32 = 8;
+/// Attempts remembered by the decline gate (one bit each, in a `u32`).
+const GATE_WINDOW: u32 = 32;
+/// While the gate is closed, every this-many-th query still attempts, to notice recovery.
+const GATE_PROBE_EVERY: u32 = 8;
+/// This many attempts in a row that complete reopen the gate at once: the cache holds what the
+/// queries reach, so the declines in the window are history.
+const GATE_REOPEN_STREAK: u32 = 4;
 /// Recent `k` values kept per tier for the running median.
 const RECENT_K: usize = 64;
 
@@ -65,6 +80,7 @@ pub(crate) struct WarmTier {
     bulk: Option<Bulk>,
     stats: Arc<Stats>,
     ready: AtomicBool,
+    gate: Gate,
     pub rows: usize,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
@@ -245,6 +261,7 @@ impl WarmTier {
                 bulk,
                 stats,
                 ready: AtomicBool::new(false),
+                gate: Gate::default(),
                 rows: total,
                 #[cfg(test)]
                 hits: std::sync::atomic::AtomicUsize::new(0),
@@ -263,6 +280,10 @@ impl WarmTier {
     ) -> bf_vector::Result<Option<Found>> {
         if !self.ready.load(Ordering::Acquire) {
             self.stats.decline_not_ready.increment(1);
+            return Ok(None);
+        }
+        if !self.gate.attempt() {
+            self.stats.decline_gated.increment(1);
             return Ok(None);
         }
         SCRATCH.with(|scratch| {
@@ -295,6 +316,7 @@ impl WarmTier {
                 });
             self.stats.entries.set(entries as f64);
             self.stats.bytes.set(bytes as f64);
+            self.gate.note(found.is_some());
             Ok(match found {
                 Some(found) => {
                     #[cfg(test)]
@@ -318,6 +340,49 @@ impl WarmTier {
         })
     }
 }
+/// Decides which queries try the compiled path (see [`GATE_DECLINES`]).
+#[derive(Default)]
+struct Gate {
+    /// One bit per recent attempt, newest lowest: set when the attempt declined.
+    declined: std::sync::atomic::AtomicU32,
+    /// Queries seen while the gate was closed.
+    closed: AtomicU32,
+    /// Attempts in a row that completed.
+    streak: AtomicU32,
+}
+impl Gate {
+    /// Whether this query should try the compiled path: yes unless a quarter of the recent
+    /// attempts declined (the cache is still filling, or the queries keep reaching rows it
+    /// does not hold), with every [`GATE_PROBE_EVERY`]th query still trying.
+    fn attempt(&self) -> bool {
+        self.declined.load(Ordering::Relaxed).count_ones() < GATE_DECLINES
+            || self
+                .closed
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(GATE_PROBE_EVERY)
+    }
+    /// Records whether an attempt completed.
+    fn note(&self, completed: bool) {
+        if completed && self.streak.fetch_add(1, Ordering::Relaxed) + 1 >= GATE_REOPEN_STREAK {
+            self.streak.store(0, Ordering::Relaxed);
+            self.declined.store(0, Ordering::Relaxed);
+            return;
+        }
+        if !completed {
+            self.streak.store(0, Ordering::Relaxed);
+        }
+        let mut bits = self.declined.load(Ordering::Relaxed);
+        while let Err(now) = self.declined.compare_exchange_weak(
+            bits,
+            bits << 1 | u32::from(!completed),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            bits = now;
+        }
+    }
+}
+const _: () = assert!(GATE_WINDOW == u32::BITS);
 fn weight(v: &ValidatedVector) -> u32 {
     v.resident_bytes().min(u64::from(u32::MAX)) as u32
 }
@@ -425,6 +490,41 @@ impl VectorRecorder for Recorder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_gate_closes_while_a_quarter_of_attempts_decline_and_reopens_on_recovery() {
+        let gate = Gate::default();
+        // A fresh tier attempts until enough attempts have declined.
+        for _ in 0..GATE_DECLINES {
+            assert!(gate.attempt());
+            gate.note(false);
+        }
+        // Closed: only every GATE_PROBE_EVERY-th query attempts.
+        let tried = (0..64).filter(|_| gate.attempt()).count();
+        assert_eq!(tried, 64 / GATE_PROBE_EVERY as usize);
+        // A few probes in a row that complete reopen the gate at once.
+        for _ in 0..GATE_REOPEN_STREAK {
+            gate.note(true);
+        }
+        assert!((0..100).all(|_| gate.attempt()));
+        // An interrupted streak does not.
+        let gate = Gate::default();
+        for _ in 0..GATE_DECLINES {
+            gate.note(false);
+        }
+        for _ in 0..GATE_REOPEN_STREAK - 1 {
+            gate.note(true);
+        }
+        gate.note(false);
+        gate.note(true);
+        assert!(!(0..8).all(|_| gate.attempt()));
+        // A completing stream with one decline in four stays open at the break-even.
+        let gate = Gate::default();
+        for i in 0..400 {
+            assert!(gate.attempt(), "attempt {i}");
+            gate.note(i % 5 != 0);
+        }
+    }
+
     fn bulk_state(budget: i64, entry_bytes: u64) -> Bulk {
         let cache = || moka::sync::Cache::builder().build();
         Bulk {
@@ -720,6 +820,13 @@ mod tests {
                 query(&warm, body.clone()).await,
                 query(&normal, body.clone()).await
             );
+        }
+        // The decline gate closed while those first-seen queries filled the cache. Repeats
+        // reopen it: one query in eight probes, and four completed probes in a row reopen it.
+        for _ in 0..2 {
+            for body in &requests {
+                query(&warm, body.clone()).await;
+            }
         }
         compiled.vectors.run_pending_tasks();
         let before = compiled.hits.load(Ordering::Relaxed);
