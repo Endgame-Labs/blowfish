@@ -192,6 +192,12 @@ impl Reservation {
         RESERVED.fetch_add(bytes, Ordering::AcqRel);
         Self(bytes)
     }
+    /// Move `bytes` of this charge into a charge of their own: the total held does not change.
+    fn split(&mut self, bytes: u64) -> Self {
+        let bytes = bytes.min(self.0);
+        self.0 -= bytes;
+        Self(bytes)
+    }
     fn shrink(&mut self, bytes: u64) {
         if bytes < self.0 {
             RESERVED.fetch_sub(self.0 - bytes, Ordering::AcqRel);
@@ -326,8 +332,10 @@ impl IdTable {
 }
 struct Entry {
     graph: HotGraph,
-    sources: Vec<Index<segment::ObjectReader>>,
-    locations: Locations,
+    /// Shared with the graph that replaces this one (Round G41): the source indexes and row
+    /// locations are the same objects.
+    sources: Arc<Vec<Index<segment::ObjectReader>>>,
+    locations: Arc<Locations>,
     scratch: Mutex<Vec<HotScratch>>,
     mask_live: Mutex<Option<(std::sync::Weak<RoaringBitmap>, usize)>>,
     slots: tokio::sync::Semaphore,
@@ -343,10 +351,64 @@ struct Entry {
     /// The unsigned ID of every tier row (`u64::MAX` where a row has none now), built once in the
     /// background by the first ID-only query. Absent when any ID is a string, and until built,
     /// queries hydrate IDs from the documents.
-    ids: std::sync::OnceLock<IdTable>,
-    ids_started: std::sync::atomic::AtomicBool,
+    ids: Arc<std::sync::OnceLock<IdTable>>,
+    ids_started: Arc<std::sync::atomic::AtomicBool>,
     /// The bytes of a string ID table beyond the 16 a row the graph's reservation already holds.
-    ids_extra: std::sync::OnceLock<Reservation>,
+    ids_extra: Arc<std::sync::OnceLock<Reservation>>,
+}
+/// The row-to-ID table of a tier, its build flag, and its extra charge: the same for every graph
+/// built over one tier, so the finished graph that replaces a first-pass graph keeps them (Round G41).
+type IdShare = (
+    Arc<std::sync::OnceLock<IdTable>>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::OnceLock<Reservation>>,
+);
+impl Entry {
+    /// An entry over `graph`, uncalibrated. `build_cpu` and `source_cpu` are the CPU seconds spent so
+    /// far, which the usefulness test weighs a graph's savings against.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        graph: HotGraph,
+        sources: Arc<Vec<Index<segment::ObjectReader>>>,
+        locations: Arc<Locations>,
+        reservation: Reservation,
+        workers: usize,
+        build_cpu: f64,
+        source_cpu: f64,
+        build_wall_seconds: f64,
+        build_reservation_bytes: u64,
+        (ids, ids_started, ids_extra): IdShare,
+    ) -> Self {
+        Self {
+            graph,
+            sources,
+            locations,
+            scratch: Mutex::new(Vec::new()),
+            mask_live: Mutex::new(None),
+            slots: tokio::sync::Semaphore::new(workers),
+            calibration: Mutex::new(Calibration {
+                quality: effort::Effort::new(),
+                trial_seconds: 0.,
+                trial_ratio: 0.,
+                usable: false,
+                graph_ratio: 0.,
+                // Include a conservative allowance for source metadata and CRC decoding.
+                build_seconds: (build_cpu + source_cpu) * 1.1,
+                sampled: false,
+            }),
+            _reservation: reservation,
+            installed_at: Instant::now(),
+            build_wall_seconds,
+            measured_cpu_seconds: build_cpu + source_cpu,
+            build_reservation_bytes,
+            phase_cpu: Default::default(),
+            searches: AtomicU64::new(0),
+            ids,
+            ids_started,
+            ids_extra,
+            pending_cost: Mutex::default(),
+        }
+    }
 }
 struct Heat {
     first: Instant,
@@ -1023,12 +1085,25 @@ impl Cache {
                     }
                     return;
                 };
-                let build = engine.construct_hot_graph(&ns, &attribute, &set, &cancel, slot);
+                let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<Entry>>();
+                let build = engine.construct_hot_graph(
+                    &ns,
+                    &attribute,
+                    &set,
+                    &cancel,
+                    slot,
+                    Some(first_tx),
+                );
                 tokio::pin!(build);
                 let mut check_source = tokio::time::interval(Duration::from_secs(30));
+                // The graph built by the first Vamana pass, once it serves (Round G41).
+                let mut first: Option<Arc<Entry>> = None;
                 let result = loop {
                     tokio::select! {
                         result = &mut build => break result,
+                        Some(entry) = first_rx.recv() => {
+                            first = install_first_pass(&engine, &ns, &key, &cancel, &state, entry).or(first);
+                        }
                         _ = check_source.tick() => {
                             if engine.0.stop.stopping() { cancel.cancel(); }
                             if let Ok(wal) = Wal::new(engine.0.store.clone(), &ns)
@@ -1038,6 +1113,10 @@ impl Cache {
                         }
                     }
                 };
+                while let Ok(entry) = first_rx.try_recv() {
+                    first =
+                        install_first_pass(&engine, &ns, &key, &cancel, &state, entry).or(first);
+                }
                 let installed = {
                     let mut entries = engine
                         .0
@@ -1049,8 +1128,8 @@ impl Cache {
                     if let Some(h) = entries.get_mut(&key) {
                         h.building = None;
                         h.retry = Instant::now() + RETRY;
-                        match result {
-                            Ok(Some(entry)) if !cancel.cancelled() => {
+                        match (result, &first) {
+                            (Ok(Some(entry)), None) if !cancel.cancelled() => {
                                 // A graph over the same vectors starts at the effort the last
                                 // one served at; the controller still needs its own evidence
                                 // to accept it, and walks up from there when it is not enough.
@@ -1064,20 +1143,105 @@ impl Cache {
                                 }
                                 let entry = Arc::new(entry);
                                 h.ready = Some(entry.clone());
-                                installed = Some(entry);
+                                installed = Some((entry, false));
                             }
-                            Ok(_) => {}
-                            Err(error) => tracing::debug!(%error,"warm graph build deferred"),
+                            (Ok(Some(entry)), Some(first))
+                                if !cancel.cancelled()
+                                    && h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, first)) =>
+                            {
+                                // The finished graph replaces the first pass's, which has been
+                                // serving: the same vectors, so the calibration carries over (its
+                                // window restarts) and the replay walks the effort down from there.
+                                {
+                                    let old =
+                                        first.calibration.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut new =
+                                        entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
+                                    new.quality = old.quality.clone();
+                                    new.quality.restart_window();
+                                    new.usable = old.usable;
+                                    new.graph_ratio = old.graph_ratio;
+                                    new.sampled = old.sampled;
+                                }
+                                let entry = Arc::new(entry);
+                                h.ready = Some(entry.clone());
+                                installed = Some((entry, true));
+                            }
+                            (Ok(_), None) => {}
+                            (result, Some(first)) => {
+                                // The last pass did not finish (cancelled, or the tier changed), or
+                                // the first pass's graph was retired while it ran: the graph that is
+                                // serving holds only its own charge, and the shared codes are the
+                                // build's, so it goes with the build.
+                                if let Err(error) = &result {
+                                    tracing::debug!(%error, "warm graph build deferred");
+                                }
+                                if h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, first)) {
+                                    h.ready = None;
+                                }
+                            }
+                            (Err(error), None) => {
+                                tracing::debug!(%error,"warm graph build deferred")
+                            }
                         }
                     }
                     installed
                 };
-                if let Some(entry) = installed {
-                    let _ = replay(&engine, &ns, &key, &entry, &state).await;
+                if let Some((entry, swapped)) = installed {
+                    if swapped {
+                        tracing::info!("warm graph swapped for the finished graph; recalibrating");
+                    }
+                    let _ = replay(&engine, &ns, &key, &entry, &state, swapped).await;
                 }
             });
         }
     }
+}
+/// Install the graph the first Vamana pass built as the tier's graph and calibrate it by replay in
+/// a task of its own, while the second pass keeps building (Round G41). `None` when the tier's heat
+/// is gone or the build was cancelled.
+fn install_first_pass(
+    engine: &Engine,
+    ns: &str,
+    key: &Key,
+    cancel: &HotCancellation,
+    state: &NamespaceState,
+    entry: Arc<Entry>,
+) -> Option<Arc<Entry>> {
+    {
+        let mut entries = engine
+            .0
+            .hot_graph
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = entries.get_mut(key)?;
+        if cancel.cancelled() {
+            return None;
+        }
+        if let Some(effort) = h.effort {
+            entry
+                .calibration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quality
+                .start_at(effort);
+        }
+        h.ready = Some(entry.clone());
+    }
+    let (engine, ns, key, state, running, replayed) = (
+        engine.clone(),
+        ns.to_owned(),
+        key.clone(),
+        state.clone(),
+        engine.0.stop.track(),
+        entry.clone(),
+    );
+    tokio::spawn(async move {
+        let _running = running;
+        let _ = replay(&engine, &ns, &key, &replayed, &state, false).await;
+    });
+    Some(entry)
 }
 /// Calibrate a graph that has just been installed from the queries its tier's namespace served
 /// before (Round G40), at full speed instead of at the live sampler's pace (one sample at a time,
@@ -1097,6 +1261,7 @@ async fn replay(
     key: &Key,
     entry: &Arc<Entry>,
     state: &NamespaceState,
+    walk: bool,
 ) -> usize {
     let config = &engine.0.config;
     if config.recall_sample_rate <= 0.0 {
@@ -1136,7 +1301,11 @@ async fn replay(
                 trial = c.quality.trial;
                 at_trial = 0;
             }
-            if c.usable || at_trial >= bank.len() {
+            // A graph that serves already (`walk`: the finished graph replacing the first pass's)
+            // is replayed until its effort has settled, because the walk down from the effort the
+            // first pass's graph needed is what the replay is for.
+            let done = if walk { c.quality.settled() } else { c.usable };
+            if done || at_trial >= bank.len() {
                 break;
             }
         }
@@ -1197,13 +1366,14 @@ struct Source {
 }
 struct Built {
     graph: HotGraph,
-    sources: Vec<Index<segment::ObjectReader>>,
-    locations: Locations,
+    sources: Arc<Vec<Index<segment::ObjectReader>>>,
+    locations: Arc<Locations>,
     source_cpu: f64,
     build_cpu: f64,
     source_wall: f64,
     finish_wall: f64,
     reservation: Reservation,
+    ids: IdShare,
     _slot: BuildSlot,
     _running: crate::stop::Running,
 }
@@ -1352,6 +1522,7 @@ impl Engine {
         set: &SlabSet,
         cancel: &HotCancellation,
         _slot: BuildSlot,
+        first: Option<tokio::sync::mpsc::UnboundedSender<Arc<Entry>>>,
     ) -> Result<Option<Entry>, ApiError> {
         let start = Instant::now();
         let wal = Wal::new(self.0.store.clone(), ns).map_err(segment::index_error)?;
@@ -1391,6 +1562,8 @@ impl Engine {
         let Some(estimate) = HotGraph::reservation(count, dims, workers)
             .and_then(|n| n.checked_add(metadata.saturating_mul(3)))
             .and_then(|n| n.checked_add(count as u64 * 20))
+            // The first pass's graph (flat links, row tables) is built while the adjacency lives on.
+            .and_then(|n| n.checked_add(count as u64 * HotGraph::OWN_BYTES_PER_ROW))
             .and_then(|n| n.checked_add(1 << 20))
         else {
             return Ok(None);
@@ -1455,11 +1628,54 @@ impl Engine {
                 let finish_started = Instant::now();
                 let before: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
                 let checks = AtomicU64::new(0);
-                let graph = builder.finish(&|| c.cancelled() || stop.stopping() || overcommitted()
-                    || (checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(16384) && !memory_available(build_floor(limit) / 2))).map_err(segment::index_error)?;
-                let locations = Locations::new(locations);
+                let cancelled = || c.cancelled() || stop.stopping() || overcommitted()
+                    || (checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(16384) && !memory_available(build_floor(limit) / 2));
+                let sources = Arc::new(sources);
+                let locations = Arc::new(Locations::new(locations));
+                let mut reservation = reservation;
+                let ids = IdShare::default();
+                let graph = match &first {
+                    // Round G41: the graph is servable after its first pass. Hand it over as an entry
+                    // of its own (the codes and the source handles are shared) and carry on with the
+                    // second pass; the caller swaps the finished graph in.
+                    Some(tx) => builder
+                        .finish_staged(
+                            &bf_vector::warm_graph::Plan::production(),
+                            |graph| {
+                                let cpu: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
+                                let phases = graph.phases();
+                                tracing::info!(
+                                    rows = count,
+                                    seconds = start.elapsed().as_secs_f64(),
+                                    bits_wall = phases.bits,
+                                    pass1_wall = phases.pass1,
+                                    layout_wall = phases.layout,
+                                    "warm graph first pass built; calibrating recall while the second pass builds"
+                                );
+                                let charge = reservation.split(graph.own_bytes());
+                                let entry = Entry::new(
+                                    graph,
+                                    sources.clone(),
+                                    locations.clone(),
+                                    charge,
+                                    workers,
+                                    (cpu - before).max(0.),
+                                    source_cpu,
+                                    start.elapsed().as_secs_f64(),
+                                    estimate,
+                                    ids.clone(),
+                                );
+                                let _ = tx.send(Arc::new(entry));
+                                Ok(())
+                            },
+                            &cancelled,
+                        )
+                        .map(|(graph, _)| graph),
+                    None => builder.finish(&cancelled),
+                }
+                .map_err(segment::index_error)?;
                 let after: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
-                Ok::<_, ApiError>(Built { graph, sources, locations, source_cpu, build_cpu: (after-before).max(0.), source_wall, finish_wall: finish_started.elapsed().as_secs_f64(), reservation, _slot, _running: worker_running })
+                Ok::<_, ApiError>(Built { graph, sources, locations, source_cpu, build_cpu: (after-before).max(0.), source_wall, finish_wall: finish_started.elapsed().as_secs_f64(), reservation, ids, _slot, _running: worker_running })
             })
         }).await.map_err(segment::index_error)??;
         let current = wal.latest_manifest().await.map_err(segment::index_error)?;
@@ -1506,35 +1722,18 @@ impl Engine {
             layout_wall = built.graph.phases().layout,
             "warm graph constructed; calibrating recall"
         );
-        Ok(Some(Entry {
-            graph: built.graph,
-            sources: built.sources,
-            locations: built.locations,
-            scratch: Mutex::new(Vec::new()),
-            mask_live: Mutex::new(None),
-            slots: tokio::sync::Semaphore::new(workers),
-            calibration: Mutex::new(Calibration {
-                quality: effort::Effort::new(),
-                trial_seconds: 0.,
-                trial_ratio: 0.,
-                usable: false,
-                graph_ratio: 0.,
-                // Include a conservative allowance for source metadata and CRC decoding.
-                build_seconds: (built.build_cpu + built.source_cpu) * 1.1,
-                sampled: false,
-            }),
-            _reservation: built.reservation,
-            installed_at: Instant::now(),
-            build_wall_seconds: start.elapsed().as_secs_f64(),
-            measured_cpu_seconds: built.build_cpu + built.source_cpu,
-            build_reservation_bytes: estimate,
-            phase_cpu: Default::default(),
-            searches: AtomicU64::new(0),
-            ids: std::sync::OnceLock::new(),
-            ids_started: std::sync::atomic::AtomicBool::new(false),
-            ids_extra: std::sync::OnceLock::new(),
-            pending_cost: Mutex::default(),
-        }))
+        Ok(Some(Entry::new(
+            built.graph,
+            built.sources,
+            built.locations,
+            built.reservation,
+            workers,
+            built.build_cpu,
+            built.source_cpu,
+            start.elapsed().as_secs_f64(),
+            estimate,
+            built.ids,
+        )))
     }
 }
 pub(crate) fn available(

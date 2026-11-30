@@ -96,6 +96,19 @@ impl HotGraph {
             + self.nodes.capacity() * 4
             + self.bits.bytes()) as u64
     }
+    /// Bytes a row adds that a graph does not share with the graph built from the same codes after
+    /// another pass: its flat links, degree, row, node-table slot, and norm.
+    pub const OWN_BYTES_PER_ROW: u64 = 4 + 136 + 1 + 4 + 4;
+    /// Capacities this graph holds beyond the codes and one-bit codes it shares with the graph that
+    /// a staged build goes on to return (see [`HotGraphBuilder::finish_staged`]).
+    pub fn own_bytes(&self) -> u64 {
+        (self.rows.capacity() * 4
+            + self.links.capacity() * 136
+            + self.degrees.capacity()
+            + self.entries.capacity() * 4
+            + self.norms.capacity() * 4
+            + self.nodes.capacity() * 4) as u64
+    }
     /// Conservative construction/load reservation, excluding source-index metadata.
     /// `workers` is the maximum number of simultaneous query scratch arrays.
     pub fn reservation(rows: usize, dims: usize, workers: usize) -> Option<u64> {

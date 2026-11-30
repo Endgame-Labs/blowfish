@@ -90,7 +90,14 @@ async fn admitted_entry(e: &Engine, set: &SlabSet) -> Entry {
             continue;
         };
         let result = e
-            .construct_hot_graph("hot", "vector", set, &HotCancellation::default(), slot)
+            .construct_hot_graph(
+                "hot",
+                "vector",
+                set,
+                &HotCancellation::default(),
+                slot,
+                None,
+            )
             .await;
         match result {
             Ok(Some(entry)) => return entry,
@@ -106,6 +113,106 @@ async fn admitted_entry(e: &Engine, set: &SlabSet) -> Entry {
             }
         }
     }
+}
+/// Round G41: a staged build hands over the first pass's graph as an entry of its own, before the
+/// finished graph returns, and the two entries share their source handles, their row locations,
+/// and their row-to-ID table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_staged_build_yields_a_first_pass_entry_that_shares_its_sources_with_the_finished_one() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.scratch")
+        .join(format!("g41-staged-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let config = StorageConfig {
+        url: "memory://".into(),
+        cache: CacheConfig {
+            disk_dir: Some(root.join("cache")),
+            memory_bytes: 32 << 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = Storage::open(&config).await.unwrap();
+    let e = Engine::with_config(
+        store,
+        EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.,
+            decoded_cache_bytes: 64 << 20,
+            ..Default::default()
+        },
+    );
+    let mut seed = 11u64;
+    let rows = (0..1200)
+        .map(|id| {
+            let v = (0..16)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 40) as f32 / 16777216. * 2. - 1.
+                })
+                .collect::<Vec<_>>();
+            json!({"id":id,"vector":v})
+        })
+        .collect::<Vec<_>>();
+    e.write("hot",serde_json::from_value::<WriteRequest>(json!({"distance_metric":"cosine_distance","schema":{"vector":{"type":"[16]f16","ann":true}},"upsert_rows":rows})).unwrap()).await.unwrap();
+    e.index_namespace("hot", true).await.unwrap();
+    let opts = ReclusterOptions {
+        attribute: "vector".into(),
+        cells: 2,
+        cluster_rows: 32,
+        max_slab_rows: 5000,
+        scratch: root.clone(),
+    };
+    e.run_recluster_job("hot", &opts).await.unwrap();
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let started = Instant::now();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let finished = loop {
+        let Some(slot) = BuildSlot::take() else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        match e
+            .construct_hot_graph(
+                "hot",
+                "vector",
+                set,
+                &HotCancellation::default(),
+                slot,
+                Some(tx.clone()),
+            )
+            .await
+            .unwrap()
+        {
+            Some(entry) => break entry,
+            None => assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "never admitted"
+            ),
+        }
+    };
+    drop(tx);
+    let first = rx
+        .try_recv()
+        .expect("the first pass's entry arrives before the build returns");
+    assert!(rx.try_recv().is_err(), "one hand-over only");
+    assert_eq!((first.graph.len(), finished.graph.len()), (1200, 1200));
+    assert!(Arc::ptr_eq(&first.sources, &finished.sources));
+    assert!(Arc::ptr_eq(&first.locations, &finished.locations));
+    assert!(Arc::ptr_eq(&first.ids, &finished.ids));
+    assert!(Arc::ptr_eq(&first.ids_started, &finished.ids_started));
+    // The first graph's charge is its own flat links and row tables, split off the build's.
+    assert!(first._reservation.0 >= 1200 * HotGraph::OWN_BYTES_PER_ROW / 2);
+    assert!(first._reservation.0 < finished._reservation.0);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_identity_masks_wal_fallback_and_reservation_lifetimes() {
@@ -886,6 +993,7 @@ async fn unsupported_metric_and_precision_keep_identical_ivf_answers() {
                     set,
                     &HotCancellation::default(),
                     BuildSlot::take().expect("slot free"),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -2626,7 +2734,7 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
         .unwrap()
         .insert(key.clone(), heat);
     // Nothing banked yet: the replay is a no-op and leaves the graph for the live sampler.
-    assert_eq!(replay(&e, "hot", &key, &entry, &state).await, 0);
+    assert_eq!(replay(&e, "hot", &key, &entry, &state, false).await, 0);
     assert!(!entry.calibration.lock().unwrap().usable);
     for v in vectors.iter().take(300) {
         let q: QueryRequest = serde_json::from_value(
@@ -2655,7 +2763,7 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             .is_empty(),
         "a recreated namespace shares no queries with the old one"
     );
-    let replayed = replay(&e, "hot", &key, &entry, &state).await;
+    let replayed = replay(&e, "hot", &key, &entry, &state, false).await;
     {
         // Tiny exact-ish fixtures sit at parity, where the controller needs evidence; what the
         // replay owes is the samples, at the pace of the queries rather than of the sampler.
@@ -2669,7 +2777,7 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
     }
     // A graph that is usable already needs no replay.
     entry.calibration.lock().unwrap().usable = true;
-    assert_eq!(replay(&e, "hot", &key, &entry, &state).await, 0);
+    assert_eq!(replay(&e, "hot", &key, &entry, &state, false).await, 0);
     e.0.hot_graph.delete("hot");
     assert!(
         e.0.hot_graph

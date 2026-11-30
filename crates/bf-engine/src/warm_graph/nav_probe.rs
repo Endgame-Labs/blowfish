@@ -206,7 +206,7 @@ async fn same_graph_navigation_cpu() {
         .build()
         .unwrap();
     let graph = pool.install(|| builder.finish(&|| false)).unwrap();
-    let locations = Locations::new(locations);
+    let locations = Arc::new(Locations::new(locations));
     println!(
         "NAV_DIAG_BUILD seconds={} rows={}",
         start.elapsed().as_secs_f64(),
@@ -216,7 +216,7 @@ async fn same_graph_navigation_cpu() {
     quality.trial = 90;
     let entry = Arc::new(Entry {
         graph,
-        sources,
+        sources: Arc::new(sources),
         locations,
         scratch: Mutex::new(Vec::new()),
         mask_live: Mutex::new(None),
@@ -238,9 +238,9 @@ async fn same_graph_navigation_cpu() {
         phase_cpu: Default::default(),
         searches: AtomicU64::new(0),
         pending_cost: Mutex::default(),
-        ids: std::sync::OnceLock::new(),
-        ids_started: std::sync::atomic::AtomicBool::new(false),
-        ids_extra: std::sync::OnceLock::new(),
+        ids: Default::default(),
+        ids_started: Default::default(),
+        ids_extra: Default::default(),
     });
     let key = Key::new("nq", &state, "vector", set);
     let mut heat = Heat::new(Instant::now());
