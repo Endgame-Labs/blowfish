@@ -3516,11 +3516,28 @@ impl SegmentReader {
     }
     async fn bitmap(&self, ids: &[u64]) -> io::Result<RoaringBitmap> {
         let metas = self.load(ids.iter().copied()).await?;
+        self.bitmap_within(ids, &metas, None).await
+    }
+    /// The rows of the terms `ids` (their metadata already loaded). With `within`, only the posting blocks whose row
+    /// span `first..=last` holds a row of `within` are fetched and decoded, so the result is the union restricted to
+    /// `within`'s blocks: a superset of the union's intersection with `within`, and equal to it after `&= within`.
+    /// One wave reads every kept block of every term.
+    async fn bitmap_within(
+        &self,
+        ids: &[u64],
+        metas: &BTreeMap<u64, Arc<TermMeta>>,
+        within: Option<&RoaringBitmap>,
+    ) -> io::Result<RoaringBitmap> {
         let mut out = RoaringBitmap::new();
         for id in ids {
             let meta = &metas[id];
-            let postings =
-                try_join_all(meta.blocks.iter().map(|b| self.postings(b, meta.df))).await?;
+            let postings = try_join_all(
+                meta.blocks
+                    .iter()
+                    .filter(|b| within.is_none_or(|w| w.range(b.first..=b.last).next().is_some()))
+                    .map(|b| self.postings(b, meta.df)),
+            )
+            .await?;
             // One term's blocks ascend, so its rows arrive sorted: build them without per-row inserts.
             let rows = RoaringBitmap::from_sorted_iter(
                 postings.iter().flat_map(|p| p.iter().map(|(row, _)| *row)),
@@ -3533,6 +3550,41 @@ impl SegmentReader {
             }
         }
         Ok(out)
+    }
+    /// The rows matching every group, where a group is one query token's term handles (a row matches a group when it
+    /// is in any of them). The groups run rarest first (by total document frequency, ties in query order), so the
+    /// running set shrinks fastest, and each later group reads only the posting blocks that overlap it. An empty
+    /// group, or an empty running set, ends the walk with no rows. `groups` must not be empty.
+    async fn intersect_groups(&self, groups: &[Vec<u64>]) -> io::Result<RoaringBitmap> {
+        if groups.iter().any(Vec::is_empty) {
+            return Ok(RoaringBitmap::new());
+        }
+        let metas = self.load(groups.iter().flatten().copied()).await?;
+        let mut order: Vec<(u64, usize)> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.iter().map(|id| u64::from(metas[id].df)).sum(), i))
+            .collect();
+        order.sort_unstable();
+        let mut result: Option<RoaringBitmap> = None;
+        for (_, i) in order {
+            let rows = self
+                .bitmap_within(&groups[i], &metas, result.as_ref())
+                .await?;
+            let rows = match result.take() {
+                Some(mut so_far) => {
+                    so_far &= rows;
+                    so_far
+                }
+                None => rows,
+            };
+            let empty = rows.is_empty();
+            result = Some(rows);
+            if empty {
+                break;
+            }
+        }
+        Ok(result.expect("groups is not empty"))
     }
     /// Handles of the terms a boolean token matches: the term itself (or its prefix matches), and the
     /// punctuated terms having it as a subword. The two lookups run in one wave.
@@ -3705,23 +3757,10 @@ impl SegmentReader {
         // Every token's dictionary and subword chunks are read in one wave, then the postings of the
         // first token start the intersection: building every row of the segment first costs about 5 ns a row.
         let handles = self.token_handles(query).await?;
-        let mut result: Option<RoaringBitmap> = None;
-        for ids in handles {
-            let rows = self.bitmap(&ids).await?;
-            let rows = match result.take() {
-                Some(mut so_far) => {
-                    so_far &= rows;
-                    so_far
-                }
-                None => rows,
-            };
-            let empty = rows.is_empty();
-            result = Some(rows);
-            if empty {
-                break;
-            }
+        if handles.is_empty() {
+            return Ok((0..self.num_docs()).collect());
         }
-        Ok(result.unwrap_or_else(|| (0..self.num_docs()).collect()))
+        self.intersect_groups(&handles).await
     }
     /// Rows containing at least one query token; empty queries match no rows.
     pub async fn contains_any_token(&self, query: &Query) -> io::Result<RoaringBitmap> {
@@ -3761,24 +3800,22 @@ impl SegmentReader {
         if query.tokens.is_empty() {
             return Ok((0..self.num_docs()).collect());
         }
-        let mut candidates: Option<RoaringBitmap> = None;
-        for token in &query.tokens {
-            let Some(id) = self.term(&token.text).await? else {
-                return Ok(RoaringBitmap::new());
-            };
-            let rows = self.bitmap(&[id]).await?;
-            candidates = Some(match candidates.take() {
-                Some(mut so_far) => {
-                    so_far &= rows;
-                    so_far
-                }
-                None => rows,
-            });
-            if candidates.as_ref().is_some_and(RoaringBitmap::is_empty) {
-                return Ok(RoaringBitmap::new());
-            }
+        // The distinct terms resolve in one wave, then the candidates are the rows of every term, rarest first.
+        let mut texts: Vec<&str> = query.tokens.iter().map(|t| t.text.as_str()).collect();
+        texts.sort_unstable();
+        texts.dedup();
+        let ids = try_join_all(texts.iter().map(|t| self.term(t))).await?;
+        let Some(groups) = ids
+            .into_iter()
+            .map(|id| id.map(|id| vec![id]))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(RoaringBitmap::new());
+        };
+        let candidates = self.intersect_groups(&groups).await?;
+        if candidates.is_empty() {
+            return Ok(RoaringBitmap::new());
         }
-        let candidates = candidates.expect("a non-empty query has a first token");
         // Each distinct term streams its position lists in row order. The join walks the candidate rows once,
         // moves every stream to the row, and matches the shifted positions in reusable buffers.
         let mut fetched: Vec<Vec<(Postings, Bytes)>> = Vec::new();
@@ -4388,6 +4425,9 @@ mod posting_cache_tests {
 #[cfg(test)]
 #[path = "bw39_experiment.rs"]
 mod bw39_experiment;
+#[cfg(test)]
+#[path = "bw40_experiment.rs"]
+mod bw40_experiment;
 #[cfg(test)]
 #[path = "experiments.rs"]
 mod experiments;

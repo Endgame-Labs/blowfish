@@ -1970,3 +1970,109 @@ proptest! {
         prop_assert_eq!(block_on(reader.contains_token_sequence(&query)).unwrap(), brute);
     }
 }
+
+/// Round BW40: a multi-token filter runs the rarest token first and reads only the posting blocks that can still match,
+/// whatever the query order, a last-token prefix, or a repeated token.
+fn bw40_docs(rows: u32) -> Vec<Vec<Token>> {
+    let p = FtsParams::default();
+    (0..rows)
+        .map(|row| {
+            let mut words = vec![format!("w{}", row % 13)];
+            if row % 2 == 0 {
+                words.push("dense".into());
+            }
+            if row % 7 == 3 {
+                words.push("middle".into());
+            }
+            if row % 997 == 500 {
+                words.push("rare".into());
+            }
+            if row % 1500 == 1 {
+                words.push("moonlight".into());
+            }
+            if row % 5 == 0 {
+                words.push("moon".into());
+            }
+            tokenize(&words.join(" "), &p)
+        })
+        .collect()
+}
+
+#[test]
+fn multi_token_filters_prune_blocks_and_match_brute_force_in_any_order() {
+    let p = FtsParams::default();
+    let docs = bw40_docs(6000);
+    let reader = open(build(&docs, true, p.tokenizer));
+    let queries = [
+        "dense rare",
+        "rare dense",
+        "dense middle rare",
+        "middle dense rare w3",
+        "dense dense rare",
+        "dense middle",
+        "dense absent",
+        "dense moon",
+        "dense mo",
+        "rare mo",
+        "w3 w4",
+    ];
+    for text in queries {
+        for prefix in [false, true] {
+            let q = Query::new(tokenize(text, &p), prefix);
+            let brute: RoaringBitmap = (0..docs.len() as u32)
+                .filter(|&i| matches_all_tokens(&docs[i as usize], &q, p.tokenizer))
+                .collect();
+            assert_eq!(
+                block_on(reader.contains_all_tokens(&q)).unwrap(),
+                brute,
+                "{text} prefix={prefix}"
+            );
+            if !prefix {
+                assert_eq!(phrase(&reader, text, &p), brute_phrase(&docs, &q), "{text}");
+            }
+        }
+    }
+}
+
+fn brute_phrase(docs: &[Vec<Token>], q: &Query) -> Vec<u32> {
+    docs.iter()
+        .enumerate()
+        .filter(|(_, d)| matches_token_sequence(d, q))
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+#[test]
+fn a_rare_token_keeps_a_multi_token_filter_from_reading_the_dense_tokens_blocks() {
+    let p = FtsParams::default();
+    let docs = bw40_docs(6000);
+    let bytes = build(&docs, true, p.tokenizer);
+    let header = bf_text::text_header(&bytes).unwrap().unwrap();
+    let cold = |text: &str| {
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let reader = SegmentReader::open_with_header(
+            Arc::new(Recording {
+                bytes: bytes.clone().into(),
+                reads: reads.clone(),
+            }),
+            &header,
+        )
+        .unwrap();
+        let rows =
+            block_on(reader.contains_all_tokens(&Query::new(tokenize(text, &p), false))).unwrap();
+        let bytes_read: u64 = reads.lock().unwrap().iter().map(|r| r.end - r.start).sum();
+        (rows, bytes_read)
+    };
+    let (_, dense) = cold("dense");
+    let (rows, with_rare) = cold("dense rare");
+    let (rows_reversed, reversed) = cold("rare dense");
+    assert!(!rows.is_empty());
+    assert_eq!(rows, rows_reversed);
+    assert_eq!(with_rare, reversed, "query order must not change the reads");
+    let (_, rare) = cold("rare");
+    // The dense token's blocks are mostly skipped: far fewer bytes than reading them all.
+    assert!(
+        with_rare < dense / 2 + rare,
+        "dense {dense} rare {rare} both {with_rare}"
+    );
+}
