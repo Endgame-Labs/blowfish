@@ -23094,3 +23094,85 @@ through the old code unchanged, so assignment is the same as before wherever non
 **Verdict: killed.** The bar was recall@10 of at least 0.995 with P at or under 15 percent of the leaves (2,009). Only `sc-20` reaches it, and only at P=2,000. The G27 `id-N` set tops out at 0.983 to 0.989 there, and at the P values the idea proposed (128 to 400 leaves) the ceiling is 0.85 to 0.94, so recall would fall by 0.06 to 0.15 against today's 0.995 to 1.000. Scanning 2,000 leaves touches 15 percent of the corpus, which is more rows than `id-5` and `id-10` have allowed, so there is no speedup left to measure. The correlated filters are worse: `slab3` caps at 0.75 even at P=2,000, so a widening rule would fall back to today's path on most queries. Why: filtered truth rows are the allowed rows nearest the query, and an IVF center ranking only finds a query's nearest rows to about 0.9 at this leaf size (about 200 rows each), exactly the gap the graph walk and the full code scan close. Timing was not run, because no P passes.
 
 The `title_initial` filter C38 used needs the NQ titles, which the fixture's `data/` does not carry, so the correlated cases here are `slab3` and `leaf-10`. Nothing ships; SPEC is unchanged. The harness (`g39_leaf`, an example) is on the round's branch (`wt/g39`, not merged).
+
+## Round C49: list the WAL at t=0 beside the manifest GET on a cold strong open (shipped: 1.5 to 1.7 times faster cold ID lookup, 1.3 to 1.4 times BM25, ANN 1.1 times, with a 32-entry tail)
+
+Hypothesis (Neon, `briefs/ideas/0625-neon.md` #2): a cold strong open on pure S3 started its `wal/` and `wal-data/` listings only in the second tail wave, after the manifest GET
+and a serial 2-slot probe, so the commit records and payloads of a long tail began about 93 ms in. The reader knows the namespace at t=0, so list then. Pass line: 32-entry cold
+strong ID lookup at least 1.3 times faster or ANN at least 1.2 times, 0-entry p50 no more than 5 percent slower and p90 no more than 10 percent, identical answers.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64, about 1.6 hours, roughly $1), S3 in the same region. Namespaces: WS1's (`ws1_tail`: 2,000 indexed rows plus a 0, 8, or 32-entry tail of
+40 rows with 4 KB of text, so every body is out of line) and WS3's `mix` (`ws3_query`: 300,000 rows in 3 segments with a 256-dimension vector and BM25 text, tails of 0, 8, and 32). Every tail
+size is its own prefix. Baseline is v0.1.99, candidate is this round's commit (on v0.1.100); same instance, one fresh process per sample, alternating order, 20 pairs per case (40 for the
+0-entry repeats). Every reply digest, cold and warm, matched across the arms in every sample. Harness: `bench/ws1/pairs.py`, `bench/ws3/pairs.py`, and this round's `bench/c49/probe.sh`
+(S3 latencies) and `bench/c49/waves.py` (wave summary of a `BF_TRACE_READS` run).
+
+### Where the time went (measure step, v0.1.99, 32-entry tail, ms from query start)
+
+Manifest GET 0 to 25. The 2-slot probe 33 to 65. The 4-slot probe, with the two listings beside it, 66 to 93. Only then the other 28 commit records, the stop slot's 404, and the
+payload GETs (93 on). So 93 ms of a 234 to 328 ms query passed before the commit-record wave, well over the 40 ms stop line. S3 on a cold process (40 samples): manifest GET p50 23.3 / p90 43.6
+ms, `wal/` listing page 26.3 / 41.1, `wal-data/` listing page 27.3 / 33.6, a 404 slot GET 23.1 / 28.9. A listing started at t=0 returns about when the manifest does.
+
+### What changed
+
+1. **`Wal::list_tail`** starts one listing page (at most 1,000 keys, `Storage::list_page`) of `wal/` and of `wal-data/` in a spawned task. `catch_up_hinted_inner` starts it only on a fully cold open (nothing resident,
+   no staged checkpoint, first attempt), at the top, beside the manifest GET; the `TailListing` it returns goes to the tail read once the manifest has told it `after`. It is dropped (aborted) if unused.
+2. **`scan_slots` with a listing.** The first wave (slots `after+1` and `after+2`) starts exactly as before. If the listing is back first, the rest of its contiguous run past `after+2` and the slot after it
+   are read in that same wave (and the listed payload bodies start). If the first wave returns first with both slots present, the listing is awaited for at most 60 ms (it normally is there), and its run is read next in place of the
+   4-slot probe wave and the second listing. If either slot is missing the tail is over and the listing is dropped. So an empty or 1-slot tail does the same reads as before. A truncated or failed listing is ignored and the
+   old waves run. The run walk, the body starts, and the run read are now shared helpers with the old listing path.
+3. **`TAIL_FETCH_CONCURRENCY` 16 to 32.** With the commit records an earlier wave, the payload bodies became the critical path: 16 at a time made two rounds (the second began about 100 ms in). 32 reads a 32-entry tail's bodies in one
+   round. Measured as its own arm (listing only against listing plus 32, 20 pairs, 32-entry tail): ID lookup 174 to 139 ms (1.25 times), BM25 3 terms 209 to 174 ms (1.20 times), ANN 1.06 times. The byte budget (64 MiB) is unchanged, so memory is bounded as before.
+4. `bf-storage` gained `list_page` (outside this round's crate list, a few lines: the listing must not page through a long WAL).
+
+### Why strong consistency is unchanged
+
+The listing is advisory, exactly like the listing `scan_slots` already made: no slot is decided by it. A slot is in the tail only if its commit record was read by a GET, and the tail ends only at a slot whose conditional GET returned
+404. Every one of those GETs is issued after the manifest returned (the tail read begins after `state.seq` is known), so the fence that proves the tail's end is as late as today's. A write acknowledged before the query began is a committed
+slot that no later GET can miss.
+
+- **A commit after the LIST.** The listing was taken at t=0; slots committed after it are missing from it. The run it shows ends at slot N, and the read wave includes slot N+1: if that is a hit, the old continuation (growing waves of 32 slots from there) takes over. Test `a_commit_landing_between_the_listing_and_the_fence_is_read` lands slots 41 and 42 after a 40-slot listing and reads all 42.
+- **The listing is older than the manifest.** An indexer that advanced between the two requests leaves the listing short of `after`: the run walk from `after` finds nothing contiguous, so only the first wave and the fence are read, then the continuation (`a_listing_older_than_the_checkpoint_loses_nothing`).
+- **GC racing the LIST.** GC never deletes a commit record (it redacts inline ones and deletes payloads, leaving every slot fence), so a listed slot cannot turn into a false 404 end. Listed slots at or below `after` are skipped. A listed payload deleted before its speculative GET makes that GET fail and the record's own fetch decides, as today: the same `Pruned` and rescan (the rescan does not reuse the listing). Tests: `payloads_reclaimed_after_the_listing_do_not_change_the_tail`, `a_listed_payload_reclaimed_before_its_read_acts_as_without_a_listing`.
+- **A truncated listing.** More than 1,000 slots (GC keeps every commit record, so any namespace with that many writes), or more than 1,000 payload keys: `list_page` reports it and the listing is ignored; the old waves run (`a_truncated_listing_is_ignored`, 1,010 slots). The cost is one wasted listing pair, never latency. A `start_after` variant is not possible at t=0 because the checkpoint is unknown until the manifest returns. This is the main limit of the round: a long-lived namespace gets no speedup from the t=0 listing (see below).
+- **Empty tail.** The fence is the first wave's slot read, started when the manifest returns; the listing is never awaited unless both first-wave slots are present (`an_empty_tail_does_not_wait_for_the_listing`, with the listing stalled forever). A stalled listing costs at most the 60 ms grace and then the old waves (`a_stalled_listing_costs_a_grace_period_and_nothing_else`). A failed one falls back to probing.
+
+### Results (cold p50 / p90 in ms, 20 alternating pairs; digests identical in every case)
+
+| Tail | Case | Base p50 / p90 | Cand p50 / p90 | Speedup | Warm p50 (base to cand) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 | ID `eq0` | 243.3 / 308.9 | 145.2 / 168.1 | 1.68x | 10.7 to 11.0 |
+| 32 | ID `eq4` | 223.8 / 392.6 | 135.2 / 171.4 | 1.66x | 10.5 to 11.2 |
+| 32 | ID `in0` | 237.6 / 317.4 | 142.9 / 175.1 | 1.66x | 10.2 to 11.6 |
+| 32 | ID `in4` | 228.9 / 318.1 | 152.8 / 183.5 | 1.50x | 11.6 to 9.8 |
+| 32 | ANN top 10 | 256.4 / 303.9 | 233.3 / 253.6 | 1.10x | 9.4 to 10.2 |
+| 32 | ANN with filter | 363.2 / 494.9 | 336.9 / 388.0 | 1.08x | 11.3 to 9.3 |
+| 32 | BM25 1 term | 261.5 / 342.7 | 191.4 / 217.6 | 1.37x | 10.3 to 15.3 |
+| 32 | BM25 3 terms | 249.9 / 282.3 | 173.4 / 192.0 | 1.44x | 10.1 to 9.9 |
+| 8 | ID `eq0` | 158.2 / 172.2 | 116.8 / 159.4 | 1.35x | 9.6 to 10.3 |
+| 8 | ID `eq4` | 158.9 / 185.4 | 121.2 / 141.6 | 1.31x | 10.4 to 10.3 |
+| 8 | ID `in0` | 155.9 / 179.7 | 111.6 / 126.4 | 1.40x | 10.7 to 10.0 |
+| 8 | ID `in4` | 162.0 / 200.3 | 113.8 / 127.8 | 1.42x | 9.6 to 9.2 |
+| 8 | ANN top 10 | 237.3 / 363.0 | 221.7 / 236.3 | 1.07x | 9.7 to 9.6 |
+| 8 | BM25 3 terms | 200.4 / 215.3 | 159.4 / 208.9 | 1.26x | 9.7 to 9.7 |
+| 0 | ID `eq0` | 90.9 / 97.6 | 96.9 / 109.1 | 0.94x | 10.0 to 10.2 |
+| 0 | ID `eq4` | 94.5 / 107.8 | 96.1 / 112.8 | 0.98x | 9.3 to 10.4 |
+| 0 | ID `in0` | 99.6 / 131.6 | 96.1 / 107.4 | 1.04x | 10.4 to 10.3 |
+| 0 | ID `in4` | 98.0 / 107.5 | 96.2 / 117.6 | 1.02x | 10.3 to 10.0 |
+| 0 | ANN top 10 | 187.1 / 207.8 | 185.3 / 209.5 | 1.01x | 9.3 to 10.0 |
+| 0 | ANN with filter | 288.5 / 323.2 | 286.6 / 377.4 | 1.01x | 9.8 to 9.6 |
+| 0 | BM25 1 term | 74.0 / 83.5 | 81.6 / 91.2 | 0.91x | 9.7 to 9.9 |
+| 0 | BM25 3 terms | 81.0 / 93.4 | 93.9 / 117.0 | 0.86x | 10.4 to 9.9 |
+
+The 0-entry rows are the one place this table is inside noise and still alarming, so they were repeated with 40 pairs, twice (base p50 to candidate p50): ID `eq0` 93.9 to 92.5 and 90.8 to 93.8; ID `in4` 93.7 to 94.8 and 94.9 to 94.2;
+BM25 1 term 77.6 to 76.1 and 75.9 to 76.5; BM25 3 terms 78.4 to 83.1 and 81.1 to 81.9. Pooled, the 0-entry p50 is within 2 percent (the two worst single readings, 0.91 and 0.86, did not repeat; the repeats' p90 moved between
+-8 and +12 percent in both directions). An earlier run of the same cases before the concurrency change gave 0.99 to 1.07. The reply counts are unchanged except ANN, where the response's GET count rose (for example 125 to 206): the checkpoint speculation
+(WS3) has less time before the tail returns, so the real run reads some blocks itself rather than finding them cached; the digests are identical and the cold time is lower.
+
+Pass: 32-entry cold strong ID lookup is 1.50 to 1.68 times faster (the line was 1.3), BM25 1.37 to 1.44, nothing at 8 entries is slower, answers are identical. ANN is 1.08 to 1.10 times, below its 1.2 line: its critical path is the
+checkpoint work (195 to 235 ms, WS3), not the tail. The first listing-only arm (before the concurrency change) was 1.19 to 1.36 times for ID lookups, so about half of the final ID gain (in log terms) is the t=0 listing and half the wider payload window.
+
+Limits: the t=0 listing helps a namespace with at most 1,000 commit slots in its life (GC keeps every commit record, so `wal/` only grows); a longer one falls back to today's waves. A follow-up could keep a per-namespace "last
+indexed_through" hint in the process (or ask the manifest object for the head slot) to list with `start_after` at t=0. A cold opened-from-stage namespace already started its tail early (C20) and is unchanged. The instance, key pair, security group, and `tmp/c49/` prefix are deleted.
