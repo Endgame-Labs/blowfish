@@ -821,6 +821,13 @@ mod tests {
                 query(&normal, body.clone()).await
             );
         }
+        // The decline gate closed while those first-seen queries filled the cache. Repeats
+        // reopen it: one query in eight probes, and four completed probes in a row reopen it.
+        for _ in 0..2 {
+            for body in &requests {
+                query(&warm, body.clone()).await;
+            }
+        }
         compiled.vectors.run_pending_tasks();
         let before = compiled.hits.load(Ordering::Relaxed);
         for body in requests {
