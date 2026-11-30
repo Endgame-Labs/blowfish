@@ -25,12 +25,13 @@ struct Delayed {
     canceled: AtomicUsize,
     active: AtomicUsize,
     delay_docs: AtomicBool,
-    /// Round T2: when set to a docs file's footer offset, ranged reads of that file before the
-    /// footer (column blocks, winners' and speculation's alike) wait until `gate_open`. Speculation
-    /// is best-effort: a query that finishes its winners before the speculative task is first
-    /// polled aborts it without issuing the read, so a test that needs a speculative read to start
-    /// holds the winners back with this gate until that read has started.
-    gate: Mutex<Option<(Path, u64)>>,
+    /// Round T2: ranged reads of a file that overlap one of these byte ranges (the winning rows'
+    /// blocks) wait until `gate_open`. Speculation is best-effort: a query that finishes its
+    /// winners before the speculative task is first polled aborts it without issuing the read, so
+    /// a test that needs a speculative read to start holds the winners back with this gate until
+    /// that read has started. Only the winners' blocks are held (round FL1): holding every block
+    /// also held speculation's own reads, and one queued behind a held read never started.
+    gate: Mutex<Option<(Path, Vec<Range<u64>>)>>,
     gate_open: AtomicBool,
     gate_wake: tokio::sync::Notify,
 }
@@ -39,9 +40,9 @@ impl Delayed {
         self.gate_open.store(true, Ordering::SeqCst);
         self.gate_wake.notify_waiters();
     }
-    fn close_gate(&self, path: Path, footer: u64) {
+    fn close_gate(&self, path: Path, held: Vec<Range<u64>>) {
         self.gate_open.store(false, Ordering::SeqCst);
-        *self.gate.lock().unwrap() = Some((path, footer));
+        *self.gate.lock().unwrap() = Some((path, held));
     }
     /// Waits at the gate (at most `GATE_LIMIT`, so a missing opener fails the test, not hangs it).
     async fn pass_gate(&self, p: &Path, range: &Range<u64>) {
@@ -50,7 +51,12 @@ impl Delayed {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|(path, footer)| path == p && range.end <= *footer);
+            .is_some_and(|(path, held)| {
+                path == p
+                    && held
+                        .iter()
+                        .any(|h| h.start < range.end && range.start < h.end)
+            });
         if !held {
             return;
         }
@@ -621,18 +627,12 @@ async fn stalled_nonwinning_projection_is_canceled_after_winner_hydration() {
     let path = Path::from(docs.key.as_str());
 
     let mut chosen = None;
-    // Winners' block reads wait at the gate while speculation issues its own (opened below after a
-    // head start), so the log shows what the planner speculates even on a loaded machine.
-    let footer = docs.size.saturating_sub(65536);
+    // Each query runs twice. The first, ungated, gives the expected rows and so the winners. The
+    // second holds the winners' block reads at the gate while speculation issues its own, and
+    // waits for the event it means: speculation's read of a nonwinning block (bounded, so a
+    // missing read fails the test instead of hanging it). Only then does it open the gate.
     for q in [0, 1007, 2049, 3011] {
         engine.drop_caches().await;
-        backend.reads.lock().unwrap().clear();
-        backend.close_gate(path.clone(), footer);
-        let opener = backend.clone();
-        let head_start = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            opener.open_gate();
-        });
         let request: bf_types::QueryRequest = serde_json::from_value(serde_json::json!({
             "rank_by":["vector","ANN",vector(q)],"top_k":10,"include_attributes":["title"]
         }))
@@ -644,44 +644,72 @@ async fn stalled_nonwinning_projection_is_canceled_after_winner_hydration() {
             .result
             .rows
             .unwrap();
-        head_start.abort();
-        backend.open_gate();
         let winners: std::collections::BTreeSet<_> = expected
             .iter()
             .map(|r| r["id"].as_u64().unwrap() as usize / BLOCK_ROWS)
             .collect();
-        // Choose a block the real planner fetched for speculation, but none of the final
-        // winning rows uses. Exclude the footer read's 64 KiB lookbehind.
-        for (n, b) in directory.columns["title"].blocks.iter().enumerate() {
-            if winners.contains(&n) || b.offset + b.length >= docs.size.saturating_sub(65536) {
-                continue;
+        let held: Vec<Range<u64>> = directory
+            .columns
+            .values()
+            .flat_map(|c| winners.iter().filter_map(|n| c.blocks.get(*n)))
+            .map(|b| b.offset..b.offset + b.length)
+            .collect();
+        // A block the planner may fetch for speculation but no winning row uses: an interior
+        // 512-byte cache block of a title block, excluding the footer read's 64 KiB lookbehind
+        // and far enough from the winners that coalescing cannot make its GET necessary for one.
+        let candidates: Vec<_> = directory.columns["title"]
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(n, b)| {
+                !winners.contains(n) && b.offset + b.length < docs.size.saturating_sub(65536)
+            })
+            .map(|(_, b)| {
+                assert!(b.length > 8192);
+                let middle = (b.offset + b.length / 2) / 512 * 512;
+                middle + 24..middle + 512 + 24
+            })
+            .collect();
+        speculation_slot_free(&engine).await;
+        engine.drop_caches().await;
+        backend.reads.lock().unwrap().clear();
+        backend.close_gate(path.clone(), held.clone());
+        let reader = engine.clone();
+        let second = request.clone();
+        let query = tokio::spawn(async move { reader.query("t", second).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let read = loop {
+            let found = {
+                let reads = backend.reads.lock().unwrap();
+                candidates.iter().find(|range| {
+                    reads
+                        .iter()
+                        .any(|(p, r)| *p == path && r.start < range.end && range.start < r.end)
+                })
+            };
+            if let Some(range) = found {
+                break Some(range.clone());
             }
-            // Block one interior cache block, far enough from neighboring document blocks
-            // that coalescing cannot make its GET necessary for a winning row.
-            assert!(b.length > 8192);
-            let middle = (b.offset + b.length / 2) / 512 * 512;
-            let range = middle + 24..middle + 512 + 24;
-            let read = backend
-                .reads
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(p, r)| *p == path && r.start < range.end && range.start < r.end);
-            if read {
-                chosen = Some((request, expected, range));
-                break;
+            if tokio::time::Instant::now() >= deadline || query.is_finished() {
+                break None;
             }
-        }
-        if chosen.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        backend.open_gate();
+        query.await.unwrap().unwrap();
+        if let Some(range) = read {
+            chosen = Some((request, expected, range, held));
             break;
         }
     }
-    let (request, expected, range) = chosen.expect("fixture must exercise nonwinning speculation");
+    let (request, expected, range, held) =
+        chosen.expect("fixture must exercise nonwinning speculation");
+    speculation_slot_free(&engine).await;
     engine.drop_caches().await;
     // The winners' reads wait until the blocked speculative read has started, so the query cannot
     // finish and abort speculation before it gets there; the test still asserts that, once the
     // winners are hydrated, the response does not wait for the stalled read.
-    backend.close_gate(path.clone(), footer);
+    backend.close_gate(path.clone(), held);
     *backend.blocked.lock().unwrap() = Some((path, range));
     let _release = Release(backend.clone());
     let reader = engine.clone();
@@ -703,6 +731,20 @@ async fn stalled_nonwinning_projection_is_canceled_after_winner_hydration() {
     .await
     .unwrap();
     assert!(engine.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Waits until the engine's one speculation slot is free. A query that ends aborts its
+/// speculation, but the aborted run releases the slot only at its next poll, which a loaded
+/// machine can delay; a query that opens while the slot is held goes without speculation, by
+/// design, and a test that needs one would wait for a read that never comes.
+async fn speculation_slot_free(engine: &crate::Engine) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while engine.0.speculation.available_permits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the previous speculation released its slot");
 }
 
 #[tokio::test]

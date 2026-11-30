@@ -423,6 +423,8 @@ struct Inner {
     store: Storage,
     read_cache: Arc<read_cache::DecodedCache>,
     queries: Arc<tokio::sync::Semaphore>,
+    /// The one speculative search this engine (and its scoped copies) runs at a time.
+    speculation: Arc<tokio::sync::Semaphore>,
     recall_sampler: Arc<RecallSampler>,
     hot_graph: Arc<warm_graph::Cache>,
     config: EngineConfig,
@@ -650,6 +652,7 @@ impl Engine {
                 .with_store(&store, stop.clone()),
             ),
             queries: Arc::new(tokio::sync::Semaphore::new(config.query_concurrency.max(1))),
+            speculation: Arc::new(tokio::sync::Semaphore::new(1)),
             recall_sampler: Arc::new(RecallSampler::new(config.recall_sample_interval)),
             hot_graph: Arc::new(warm_graph::Cache::new(
                 config
@@ -689,6 +692,7 @@ impl Engine {
             store: self.0.store.scoped(sub),
             read_cache: Arc::new(self.0.read_cache.scoped(sub)),
             queries: self.0.queries.clone(),
+            speculation: self.0.speculation.clone(),
             recall_sampler: self.0.recall_sampler.clone(),
             hot_graph: Arc::new(self.0.hot_graph.scoped()),
             config: self.0.config.clone(),
@@ -1164,7 +1168,7 @@ impl Engine {
         );
         hint.searching = staged.is_some();
         if cached.is_none() && staged.is_none() && self.0.config.search_speculation {
-            hint.speculate_search(&request, self.0.queries.clone());
+            hint.speculate_search(&request, self.0.queries.clone(), self.0.speculation.clone());
         }
         let snapshot = async {
             let result = backend
