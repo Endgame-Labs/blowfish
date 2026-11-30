@@ -137,9 +137,9 @@ def main():
     p.add_argument("--idle", type=float, default=90); p.add_argument("--probes", type=int, default=48)
     p.add_argument("--memory-gib", type=float, default=4); p.add_argument("--strace", action="store_true")
     p.add_argument("--env", action="append", default=[]); p.add_argument("--work", type=Path, default=Path("work"))
-    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True); p.add_argument("--skip", type=int, default=0)
     a = p.parse_args()
-    items = json.loads(a.workload.read_text())[: a.runs]
+    items = json.loads(a.workload.read_text())[a.skip: a.skip + a.runs]
     rows, srv = [], None
     try:
         if a.arm == "fresh":
