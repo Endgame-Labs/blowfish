@@ -11,6 +11,16 @@ mod vamana;
 mod vectors;
 use crate::{Error, Result, RoaringBitmap, rabitq};
 pub use builder::HotGraphBuilder;
+/// EXPERIMENT (G42): set the serving walk's expansion width.
+#[doc(hidden)]
+pub fn set_expand_ahead(w: usize) {
+    navigation::EXPAND_AHEAD.store(w, std::sync::atomic::Ordering::Relaxed);
+}
+/// EXPERIMENT (G42).
+#[doc(hidden)]
+pub fn set_expand_width(w: usize) {
+    navigation::EXPAND_WIDTH.store(w, std::sync::atomic::Ordering::Relaxed);
+}
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
