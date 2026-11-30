@@ -2814,6 +2814,7 @@ mod tests {
                 files: BTreeMap::from([("annv2:vector".into(), ann_file.clone())]),
                 live: ann_file,
                 live_generation: 0,
+                consecutive_ids_from: None,
             }],
             dir: dir_file,
             pages: None,

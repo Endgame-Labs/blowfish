@@ -51,6 +51,16 @@ async fn row_range(
     if no_live_rows {
         return Ok(Some(0..0));
     }
+    if let Some((low, high)) = operand.as_u64().and_then(|n| run_bounds(segment, n)) {
+        return Ok(Some(match op {
+            Eq | NotEq => low..high,
+            Lt => 0..low,
+            Lte => 0..high,
+            Gt => high..segment.row_count,
+            Gte => low..segment.row_count,
+            _ => unreachable!(),
+        }));
+    }
     let bounds = bounds(store, segment).await?;
     let seeker = tokio::sync::OnceCell::new();
     // Only the boundary that the operator needs is sought. Min/max checks eliminate whole
@@ -81,6 +91,21 @@ async fn row_range(
         Gte => low..segment.row_count,
         _ => unreachable!(),
     }))
+}
+
+/// For a segment recorded as a consecutive run (`first, first + 1, ...`), the first row holding an
+/// ID of at least `n` and the first row holding an ID above `n`: row `r` holds `first + r`, so
+/// both follow from arithmetic, and nothing is read. `None` for any other segment.
+fn run_bounds(segment: &Segment, n: u64) -> Option<(u32, u32)> {
+    let first = segment.consecutive_ids_from?;
+    let rows = u64::from(segment.row_count);
+    let low = n.saturating_sub(first).min(rows);
+    let high = if n < first {
+        0
+    } else {
+        (n - first).saturating_add(1).min(rows)
+    };
+    Some((low as u32, high as u32))
 }
 
 /// Read just the existing Bloom object's range header; the Bloom bits are irrelevant to ranges.
@@ -356,6 +381,22 @@ async fn lookup_in(
     }
     operands.sort_by(filter::compare);
     operands.dedup_by(|a, b| filter::compare(a, b).is_eq());
+    // A consecutive run holds ID `n` at row `n - first` when it is in range.
+    if segment.consecutive_ids_from.is_some()
+        && let Some(numbers) = operands
+            .iter()
+            .map(Value::as_u64)
+            .collect::<Option<Vec<u64>>>()
+    {
+        return Ok(Some(
+            numbers
+                .into_iter()
+                .filter_map(|n| run_bounds(segment, n))
+                .filter(|(low, high)| high > low)
+                .map(|(low, _)| low)
+                .collect(),
+        ));
+    }
     // Segments whose ID range excludes every listed ID read nothing beyond the range header.
     if let Some((min, max)) = bounds(store, segment).await? {
         operands.retain(|v| filter::compare(v, &min).is_ge() && filter::compare(v, &max).is_le());
@@ -615,6 +656,191 @@ mod tests {
                     assert_eq!(got, expected, "{kind} In {} legacy={legacy}", list.len());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_consecutive_run_is_recorded_only_without_gaps_and_for_unsigned_ids() {
+        let uint = |ns: &[u64]| ns.iter().map(|n| Id::Uint(*n)).collect::<Vec<_>>();
+        assert_eq!(consecutive_run(&[]), None);
+        assert_eq!(consecutive_run(&uint(&[7])), Some(7));
+        assert_eq!(consecutive_run(&uint(&[0, 1, 2, 3])), Some(0));
+        assert_eq!(consecutive_run(&uint(&[5, 6, 8])), None);
+        assert_eq!(consecutive_run(&uint(&[5, 7])), None);
+        assert_eq!(consecutive_run(&uint(&[1, 3, 4])), None);
+        assert_eq!(
+            consecutive_run(&uint(&[u64::MAX - 1, u64::MAX])),
+            Some(u64::MAX - 1)
+        );
+        assert_eq!(consecutive_run(&uint(&[u64::MAX])), Some(u64::MAX));
+        assert_eq!(
+            consecutive_run(&[Id::String("1".into()), Id::String("2".into())]),
+            None
+        );
+    }
+
+    /// A consecutive run answers every ID predicate by arithmetic: with every object removed
+    /// the answers still match the document evaluation, so nothing is read.
+    #[tokio::test]
+    async fn a_consecutive_run_seeks_without_reading_and_matches_document_evaluation() {
+        for base in [0u64, 5, 1000, u64::MAX - 1500] {
+            let store = Storage::open(&bf_storage::StorageConfig {
+                url: "memory://".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let schema: Schema = serde_json::from_value(json!({"id": {"type":"uint"}})).unwrap();
+            let values: Vec<Value> = (0..1100u64).map(|i| json!(base + i)).collect();
+            let docs: BTreeMap<Id, Document> = values
+                .iter()
+                .map(|v| {
+                    (
+                        serde_json::from_value(v.clone()).unwrap(),
+                        Document::from_iter([("id".into(), v.clone())]),
+                    )
+                })
+                .collect();
+            let mut segment = build_with(
+                &store,
+                "run",
+                &schema,
+                bf_types::DistanceMetric::CosineDistance,
+                &docs,
+                BTreeMap::new(),
+                1,
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(segment.consecutive_ids_from, Some(base));
+            segment.files.clear();
+            let live: RoaringBitmap = (0..1100).filter(|i| i % 7 != 0).collect();
+            let mut operands = vec![
+                values[0].clone(),
+                values[255].clone(),
+                values[256].clone(),
+                values[1099].clone(),
+                json!(base.saturating_add(1100)),
+                json!(base.saturating_add(5000)),
+            ];
+            if base > 0 {
+                operands.push(json!(base - 1));
+                operands.push(json!(0));
+            }
+            for operand in &operands {
+                for op in ["Eq", "NotEq", "Lt", "Lte", "Gt", "Gte"] {
+                    let f: Filter = serde_json::from_value(json!(["id", op, operand])).unwrap();
+                    let got = filter_rows(&store, &segment, &f, &schema, &live)
+                        .await
+                        .unwrap();
+                    let expected: RoaringBitmap = docs
+                        .values()
+                        .enumerate()
+                        .filter_map(|(i, doc)| {
+                            (live.contains(i as u32)
+                                && filter::matches(&f, Some(doc), None, &schema).unwrap())
+                            .then_some(i as u32)
+                        })
+                        .collect();
+                    assert_eq!(got, expected, "base {base} {op} {operand}");
+                }
+            }
+            let lists = [
+                vec![],
+                vec![values[0].clone()],
+                vec![
+                    values[1099].clone(),
+                    values[1099].clone(),
+                    values[7].clone(),
+                ],
+                vec![json!(base + 1100), json!(base + 1300)],
+                vec![
+                    values[255].clone(),
+                    values[256].clone(),
+                    values[600].clone(),
+                    json!(base + 1100),
+                ],
+                values.clone(),
+            ];
+            for list in lists {
+                let f: Filter = serde_json::from_value(json!(["id", "In", list])).unwrap();
+                let got = filter_rows(&store, &segment, &f, &schema, &live)
+                    .await
+                    .unwrap();
+                let expected: RoaringBitmap = docs
+                    .values()
+                    .enumerate()
+                    .filter_map(|(i, doc)| {
+                        (live.contains(i as u32)
+                            && filter::matches(&f, Some(doc), None, &schema).unwrap())
+                        .then_some(i as u32)
+                    })
+                    .collect();
+                assert_eq!(got, expected, "base {base} In {}", list.len());
+            }
+            // The tail's shadow check and an IDs-only hydration read nothing either.
+            let wanted: std::collections::BTreeSet<Id> = [
+                Id::Uint(base),
+                Id::Uint(base + 1099),
+                Id::Uint(base + 1100),
+                Id::String("x".into()),
+            ]
+            .into();
+            let rows = lookup_many(&store, &segment, &wanted).await.unwrap();
+            assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0, 1099]);
+            let only_id = std::collections::BTreeSet::from(["id".to_string()]);
+            let docs = projected_documents(
+                &store,
+                &segment,
+                &RoaringBitmap::from_iter([0, 300, 1099]),
+                Some(&only_id),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                docs.keys().cloned().collect::<Vec<_>>(),
+                vec![Id::Uint(base), Id::Uint(base + 300), Id::Uint(base + 1099)]
+            );
+        }
+    }
+
+    /// A gap, or string IDs, leave the segment without a run, and it seeks as before.
+    #[tokio::test]
+    async fn a_gap_or_string_ids_record_no_run() {
+        let store = Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for (kind, ids) in [
+            ("uint", vec![json!(1), json!(2), json!(4)]),
+            ("string", vec![json!("1"), json!("2")]),
+        ] {
+            let schema: Schema = serde_json::from_value(json!({"id": {"type":kind}})).unwrap();
+            let docs: BTreeMap<Id, Document> = ids
+                .iter()
+                .map(|v| {
+                    (
+                        serde_json::from_value(v.clone()).unwrap(),
+                        Document::from_iter([("id".into(), v.clone())]),
+                    )
+                })
+                .collect();
+            let segment = build_with(
+                &store,
+                "gap",
+                &schema,
+                bf_types::DistanceMetric::CosineDistance,
+                &docs,
+                BTreeMap::new(),
+                1,
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(segment.consecutive_ids_from, None, "{kind}");
         }
     }
 

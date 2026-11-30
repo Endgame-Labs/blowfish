@@ -260,6 +260,7 @@ async fn scattered_column_blocks_use_small_reads_and_keep_decoded_cache_and_crc_
             files: BTreeMap::from([("docs".into(), file.clone())]),
             live: file,
             live_generation: 0,
+            consecutive_ids_from: None,
         };
         let context =
             read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(8 << 20, 1)));
@@ -729,7 +730,7 @@ async fn disjoint_id_ranges_read_only_the_bounds_header() {
             )
         })
         .collect();
-    let segment = build_with(
+    let mut segment = build_with(
         &store,
         "id-bounds",
         &schema,
@@ -741,9 +742,22 @@ async fn disjoint_id_ranges_read_only_the_bounds_header() {
     )
     .await
     .unwrap();
+    // IDs 100000..200000 are a consecutive run, so the build records it, and a lookup reads nothing.
+    let run = segment.consecutive_ids_from.take();
+    assert_eq!(run, Some(100_000));
     backend.reads.lock().unwrap().clear();
     let live = (0..segment.row_count).collect();
     let filter: Filter = serde_json::from_value(serde_json::json!(["id", "Lt", 1000])).unwrap();
+    segment.consecutive_ids_from = run;
+    assert!(
+        filter_rows(&store, &segment, &filter, &schema, &live)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(backend.reads.lock().unwrap().is_empty());
+    // A segment built before the field existed reads just the bounds header.
+    segment.consecutive_ids_from = None;
     assert!(
         filter_rows(&store, &segment, &filter, &schema, &live)
             .await
