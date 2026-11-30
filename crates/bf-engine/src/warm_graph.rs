@@ -1501,19 +1501,11 @@ fn build_threads() -> usize {
         .map_or(2, |n| n.get() / 3)
         .clamp(2, 6)
 }
-/// The most workers the pool can run (Round G41): three fifths of the cores, between the base
-/// count and six. Only the base ones always run; the rest borrow the cores the foreground is not
-/// using (see [`pace`]).
-fn pool_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(2, |n| n.get() * 3 / 5)
-        .clamp(build_threads(), 6)
-}
 fn pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(pool_threads())
+            .num_threads(build_threads())
             .thread_name(|n| format!("warm-graph-{n}"))
             .start_handler(|_| {
                 #[cfg(not(all(test, target_os = "linux")))]
@@ -1522,63 +1514,6 @@ fn pool() -> &'static rayon::ThreadPool {
             .build()
             .expect("warm graph CPU pool")
     })
-}
-/// CPU seconds each pool worker had used when it last asked [`pace`], in nanoseconds.
-static POOL_CPU: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// The foreground's CPU use, in cores, from the last two samples (process CPU less the pool's).
-static FOREGROUND_CORES: Mutex<Option<(Instant, f64, f64, f64)>> = Mutex::new(None);
-fn process_cpu() -> f64 {
-    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: the writable rusage is valid and getrusage only fills it.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } != 0 {
-        return 0.;
-    }
-    // SAFETY: getrusage returned success, so the structure is initialized.
-    let ru = unsafe { ru.assume_init() };
-    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
-    seconds(ru.ru_utime) + seconds(ru.ru_stime)
-}
-/// Whether pool worker `worker` may take its next block of points (Round G41). The first
-/// [`build_threads`] always may. The others may while the foreground leaves cores idle: the cores
-/// (four fifths of them) less what the foreground used over the last half second or so, less the
-/// base workers, must cover this worker too. The foreground's use is the process's CPU time less
-/// the pool's, sampled twice a second, so the build takes more cores while the graph's queries are
-/// cheap (about 0.5 ms each) and falls back to its base workers while IVF queries (5 ms) need them.
-fn pace(worker: usize) -> bool {
-    if let Some(slot) = POOL_CPU.get(worker) {
-        slot.store((thread_cpu() * 1e9) as u64, Ordering::Relaxed);
-    }
-    let base = build_threads();
-    if worker < base {
-        return true;
-    }
-    let now = Instant::now();
-    let mut sample = FOREGROUND_CORES.lock().unwrap_or_else(|e| e.into_inner());
-    let foreground = match *sample {
-        Some((at, _, _, cores)) if now.duration_since(at) < Duration::from_millis(500) => cores,
-        previous => {
-            let proc = process_cpu();
-            let pool = POOL_CPU
-                .iter()
-                .map(|c| c.load(Ordering::Relaxed))
-                .sum::<u64>() as f64
-                / 1e9;
-            let cores = previous.map_or(f64::MAX, |(at, p, q, _)| {
-                let wall = now.duration_since(at).as_secs_f64().max(1e-3);
-                (((proc - p) - (pool - q)) / wall).max(0.)
-            });
-            *sample = Some((now, proc, pool, cores));
-            cores
-        }
-    };
-    drop(sample);
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    borrow_allowed(cores, foreground, base, worker)
-}
-/// Whether worker `worker` (at or beyond the `base` always-on ones) fits in the cores the foreground
-/// leaves: four fifths of `cores`, less `foreground` cores in use and the `base` workers.
-fn borrow_allowed(cores: usize, foreground: f64, base: usize, worker: usize) -> bool {
-    cores as f64 * 0.8 - foreground - base as f64 >= (worker - base + 1) as f64
 }
 impl Engine {
     async fn construct_hot_graph(
@@ -1734,7 +1669,6 @@ impl Engine {
                                 let _ = tx.send(Arc::new(entry));
                                 Ok(())
                             },
-                            &pace,
                             &cancelled,
                         )
                         .map(|(graph, _)| graph),

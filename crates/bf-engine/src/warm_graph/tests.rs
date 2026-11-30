@@ -2785,21 +2785,3 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             .is_empty()
     );
 }
-
-/// Round G41: construction workers beyond the base ones run only on the cores the foreground leaves.
-#[test]
-fn extra_construction_workers_borrow_only_the_cores_the_foreground_leaves() {
-    let allowed = |foreground: f64| {
-        (3..6)
-            .filter(|&w| borrow_allowed(10, foreground, 3, w))
-            .count()
-    };
-    // Graph queries (about 1.4 cores of foreground on ten cores): all three extra workers.
-    assert_eq!(allowed(1.4), 3);
-    // IVF queries (about 3.8 cores): one.
-    assert_eq!(allowed(3.8), 1);
-    // A busy foreground: none, and the base workers (`pace` lets them run regardless) carry on.
-    assert_eq!(allowed(5.5), 0);
-    assert_eq!(allowed(10.), 0);
-    assert!(pool_threads() >= build_threads() && pool_threads() <= 6);
-}

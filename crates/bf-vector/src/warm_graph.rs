@@ -482,7 +482,6 @@ mod tests {
                         staged.push(graph);
                         Ok(())
                     },
-                    &|_| true,
                     &|| false,
                 )
             })

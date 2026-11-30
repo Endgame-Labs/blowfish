@@ -179,19 +179,16 @@ impl HotGraphBuilder {
         plan: &vamana::Plan,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Result<(HotGraph, Vec<vamana::PassProfile>)> {
-        self.finish_staged(plan, |_| Ok(()), &|_| true, cancelled)
+        self.finish_staged(plan, |_| Ok(()), cancelled)
     }
     /// Build as [`HotGraphBuilder::finish`] does, but hand `first` a complete, servable graph the
     /// moment the first pass has finished (Round G41), then run the remaining passes and return the
     /// final graph. The two graphs share their codes and one-bit codes, and nothing the later
-    /// passes do changes the first graph. `pace(worker)` says whether the pool's worker of that index
-    /// may take its next block of points now: a worker that is told no sleeps and asks again. Returns
-    /// after the last pass.
+    /// passes do changes the first graph. Returns after the last pass.
     pub fn finish_staged(
         mut self,
         plan: &vamana::Plan,
         mut first: impl FnMut(HotGraph) -> Result<()>,
-        pace: &(dyn Fn(usize) -> bool + Sync),
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Result<(HotGraph, Vec<vamana::PassProfile>)> {
         check(cancelled)?;
@@ -301,7 +298,6 @@ impl HotGraphBuilder {
                 graph.phases.layout = layout.elapsed().as_secs_f64();
                 first(graph)
             },
-            pace,
             cancelled,
         )?;
         let layout_started = std::time::Instant::now();
