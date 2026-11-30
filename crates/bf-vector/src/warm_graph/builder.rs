@@ -2,6 +2,73 @@ use super::{HotGraph, check, quant, vamana};
 use crate::{Error, Result, rabitq::RaBitQ};
 use half::f16;
 use numkong::Dot;
+use rayon::prelude::*;
+/// Rows one pool task encodes at a time.
+const BLOCK_ROWS: usize = 64;
+/// The encoded form of a block of consecutive source rows.
+struct Block {
+    values: Vec<i8>,
+    scales: Vec<f32>,
+    norms: Vec<crate::CosineNorm>,
+    /// The sum of the block's normalized rows, added in row order.
+    sum: Vec<f64>,
+    /// The first normalized row of the block.
+    first: Vec<f32>,
+}
+fn encode_block(
+    transform: &RaBitQ,
+    dims: usize,
+    packed: &[u8],
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> Result<Block> {
+    let rows = packed.len() / (dims * 2);
+    let mut block = Block {
+        values: Vec::with_capacity(rows * dims.next_power_of_two()),
+        scales: Vec::with_capacity(rows),
+        norms: Vec::with_capacity(rows),
+        sum: vec![0.; dims],
+        first: Vec::new(),
+    };
+    for row in packed.chunks_exact(dims * 2) {
+        check(cancelled)?;
+        let values = row
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f16::from_le_bytes(*b))
+            .collect::<Vec<_>>();
+        // SAFETY: both transparent half wrappers have identical layout and alignment.
+        let half = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<numkong::f16>(), values.len())
+        };
+        let original = values.iter().map(|x| x.to_f32()).collect::<Vec<_>>();
+        block.norms.push(crate::CosineNorm::new(&original)?);
+        let inv = 1. / numkong::f16::dot(half, half).unwrap().sqrt();
+        let normalized = if inv.is_finite() && inv > 0. {
+            values.iter().map(|x| x.to_f32() * inv).collect::<Vec<_>>()
+        } else {
+            let norm = values
+                .iter()
+                .map(|x| x.to_f64().powi(2))
+                .sum::<f64>()
+                .sqrt();
+            values
+                .iter()
+                .map(|x| (x.to_f64() / norm) as f32)
+                .collect::<Vec<_>>()
+        };
+        if block.first.is_empty() {
+            block.first.clone_from(&normalized);
+        }
+        for (sum, value) in block.sum.iter_mut().zip(&normalized) {
+            *sum += f64::from(*value);
+        }
+        let (values, scale) = quant::encode(&transform.rotate(&normalized));
+        block.scales.push(scale);
+        block.values.extend(values);
+    }
+    Ok(block)
+}
 /// Streaming SQ8 collector for a disposable, whole-tier row graph.
 /// Final code arrays are filled directly under the caller's memory reservation. Run collection
 /// and `finish` on a bounded CPU pool. Original f16 rows are never retained or reread.
@@ -70,43 +137,25 @@ impl HotGraphBuilder {
                 ));
             }
         }
-        for row in packed.chunks_exact(self.dims * 2) {
-            check(cancelled)?;
-            let values = row
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| f16::from_le_bytes(*b))
-                .collect::<Vec<_>>();
-            // SAFETY: both transparent half wrappers have identical layout and alignment.
-            let half = unsafe {
-                std::slice::from_raw_parts(values.as_ptr().cast::<numkong::f16>(), values.len())
-            };
-            let original = values.iter().map(|x| x.to_f32()).collect::<Vec<_>>();
-            self.norms.push(crate::CosineNorm::new(&original)?);
-            let inv = 1. / numkong::f16::dot(half, half).unwrap().sqrt();
-            let normalized = if inv.is_finite() && inv > 0. {
-                values.iter().map(|x| x.to_f32() * inv).collect::<Vec<_>>()
-            } else {
-                let norm = values
-                    .iter()
-                    .map(|x| x.to_f64().powi(2))
-                    .sum::<f64>()
-                    .sqrt();
-                values
-                    .iter()
-                    .map(|x| (x.to_f64() / norm) as f32)
-                    .collect::<Vec<_>>()
-            };
+        // Rows are independent until the running sum, so blocks of rows are encoded across the
+        // pool (the caller runs inside it) and joined in order: the codes, scales, and norms land
+        // exactly where a serial pass put them, and the sum adds the block sums in block order.
+        // Round G40 measured this pass as the largest single-threaded stretch of a rebuild.
+        let (dims, transform) = (self.dims, &self.transform);
+        let blocks = packed
+            .par_chunks(BLOCK_ROWS * dims * 2)
+            .map(|block| encode_block(transform, dims, block, cancelled))
+            .collect::<Result<Vec<_>>>()?;
+        for block in blocks {
             if self.first.is_empty() {
-                self.first.clone_from(&normalized);
+                self.first = block.first;
             }
-            for (sum, value) in self.sum.iter_mut().zip(&normalized) {
-                *sum += f64::from(*value);
+            for (sum, add) in self.sum.iter_mut().zip(&block.sum) {
+                *sum += *add;
             }
-            let (values, scale) = quant::encode(&self.transform.rotate(&normalized));
-            self.codes.scales.push(scale);
-            self.codes.values.extend(values);
+            self.norms.extend(block.norms);
+            self.codes.scales.extend(block.scales);
+            self.codes.values.extend(block.values);
         }
         self.rows.extend_from_slice(rows);
         self.encode_seconds += started.elapsed().as_secs_f64();
@@ -196,5 +245,46 @@ impl HotGraphBuilder {
             bits,
             norms: std::mem::take(&mut self.norms),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Round G40: rows are encoded across the pool in blocks, but the codes, scales, and norms are
+    /// those of the rows one at a time, however the source splits its appends.
+    #[test]
+    fn parallel_encoding_matches_per_row_encoding_for_any_split() {
+        let (dims, n) = (24, 700);
+        let packed = (0..n)
+            .flat_map(|id| {
+                (0..dims)
+                    .map(move |d| ((id * 31 + d * 17) as f32 * 0.071).sin() + 0.01 * d as f32)
+                    .flat_map(|x| f16::from_f32(x).to_le_bytes())
+            })
+            .collect::<Vec<_>>();
+        let rows = (0..n as u32).collect::<Vec<_>>();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let build = |split: usize| {
+            let mut b = HotGraphBuilder::new(dims, n).unwrap();
+            pool.install(|| {
+                for (part, ids) in rows.chunks(split).enumerate() {
+                    let at = part * split * dims * 2;
+                    b.append(ids, &packed[at..at + ids.len() * dims * 2], &|| false)
+                        .unwrap();
+                }
+            });
+            b
+        };
+        let (whole, pieces, singles) = (build(n), build(37), build(1));
+        for other in [&pieces, &singles] {
+            assert_eq!(whole.codes.values, other.codes.values);
+            assert_eq!(whole.codes.scales, other.codes.scales);
+            assert_eq!(format!("{:?}", whole.norms), format!("{:?}", other.norms));
+        }
+        assert_eq!(whole.codes.scales.len(), n);
     }
 }
