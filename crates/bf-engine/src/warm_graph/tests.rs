@@ -2657,6 +2657,12 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             .is_empty(),
         "a recreated namespace shares no queries with the old one"
     );
+    // Round G40d: a tier a recluster has replaced is no longer in the state, so its replay
+    // stops instead of feeding the controller from a sibling tier's graph.
+    let mut gone = key.clone();
+    gone.tier = "replaced-tier".into();
+    assert_eq!(replay(&e, "hot", &gone, &entry, &state).await, 0);
+    assert_eq!(entry.calibration.lock().unwrap().quality.len(), 0);
     let replayed = replay(&e, "hot", &key, &entry, &state).await;
     {
         // Tiny exact-ish fixtures sit at parity, where the controller needs evidence; what the
@@ -2686,6 +2692,45 @@ fn vector_query(v: &[f32]) -> QueryRequest {
     )
     .unwrap()
 }
+/// Give a namespace's attribute one heat entry, as `observe` does before it offers a query.
+fn heat_for(cache: &Cache, ns: &str, generation: chrono::DateTime<chrono::Utc>, now: Instant) {
+    cache.entries.lock().unwrap().insert(
+        Key {
+            namespace: ns.into(),
+            generation,
+            attribute: "vector".into(),
+            tier: "t".into(),
+        },
+        Heat::new(now),
+    );
+}
+/// Round G40d: the idle sweeper frees the banks of the heat it drops, and an offer for a key whose
+/// heat is already gone (a prune ran between `observe` and `offer`) creates no bank.
+#[test]
+fn sweeper_frees_banks_and_offer_without_heat_creates_none() {
+    let cache = Cache::default();
+    let now = Instant::now();
+    let q = vector_query(&[0.5; 8]);
+    let generation = NamespaceState::default().created_at;
+    cache.offer("cold", "vector", generation, &q, now);
+    assert!(
+        cache.banks.lock().unwrap().is_empty(),
+        "no heat, no bank (a racing prune must not be undone by a late offer)"
+    );
+    heat_for(&cache, "cold", generation, now);
+    heat_for(&cache, "warm", generation, now + IDLE);
+    cache.offer("cold", "vector", generation, &q, now);
+    cache.offer("warm", "vector", generation, &q, now + IDLE);
+    assert_eq!(cache.banks.lock().unwrap().len(), 2);
+    cache.sweep_idle(now + IDLE + Duration::from_secs(1));
+    assert!(cache.banked("cold", "vector", generation).is_empty());
+    assert_eq!(cache.banked("warm", "vector", generation).len(), 1);
+    assert_eq!(cache.banks.lock().unwrap().len(), 1);
+    // The heat is gone, so a late offer does not bring the bank back.
+    cache.offer("cold", "vector", generation, &q, now + IDLE);
+    assert!(cache.banked("cold", "vector", generation).is_empty());
+}
+
 /// Round G40c: when all banks are held, the one offered to least recently gives way, so the 17th
 /// hot namespace gets a bank, and a bank is freed with its namespace's heat.
 #[test]
@@ -2695,6 +2740,7 @@ fn banks_go_to_hot_namespaces_and_are_freed_when_the_heat_is() {
     let q = vector_query(&[0.5; 8]);
     let generation = NamespaceState::default().created_at;
     for n in 0..BANKS {
+        heat_for(&cache, &format!("n{n}"), generation, now);
         cache.offer(
             &format!("n{n}"),
             "vector",
@@ -2711,6 +2757,7 @@ fn banks_go_to_hot_namespaces_and_are_freed_when_the_heat_is() {
         &q,
         now + Duration::from_secs(100),
     );
+    heat_for(&cache, "new", generation, now);
     cache.offer(
         "new",
         "vector",

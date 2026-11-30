@@ -841,6 +841,25 @@ impl Cache {
                 }
             });
     }
+    /// Drop the heat of idle tiers, and free the banks of attributes left with none: the same
+    /// release path as [`Self::observe`], so a quiet server does not keep a cold bank charged.
+    fn sweep_idle(&self, now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pruned = Vec::new();
+        entries.retain(|k, h| {
+            let idle = now.duration_since(h.last) > IDLE;
+            if idle {
+                if let Some(c) = &h.building {
+                    c.cancel();
+                }
+                pruned.push((k.namespace.clone(), k.attribute.clone()));
+            }
+            !idle
+        });
+        let gone = Self::unheated(&entries, pruned);
+        drop(entries);
+        self.release_banks(gone);
+    }
     #[cfg(test)]
     fn prune(&self, ns: &str, state: &NamespaceState, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -957,10 +976,27 @@ impl Cache {
         query: &QueryRequest,
         now: Instant,
     ) {
+        let held = self
+            .banks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ns)
+            .is_some_and(|m| m.contains_key(attribute));
+        // Creating a bank needs heat behind it, checked under the `entries` lock (taken before
+        // `banks`, as in `clear`) so a prune that just dropped the heat cannot be followed by a
+        // bank nothing will ever release.
+        let entries = (!held).then(|| self.entries.lock().unwrap_or_else(|e| e.into_inner()));
         let slot = {
             let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
             let held = banks.get(ns).is_some_and(|m| m.contains_key(attribute));
             if !held {
+                let heated = entries.as_ref().is_some_and(|e| {
+                    e.keys()
+                        .any(|k| k.namespace == ns && k.attribute == attribute)
+                });
+                if !heated {
+                    return;
+                }
                 if banks.values().map(BTreeMap::len).sum::<usize>() >= BANKS {
                     let oldest = banks
                         .iter()
@@ -991,6 +1027,7 @@ impl Cache {
             }
             bank.slot(now)
         };
+        drop(entries);
         let Some(slot) = slot else {
             return;
         };
@@ -1282,7 +1319,13 @@ async fn replay(
         .ok()
         .map(|(state, _)| state);
     let state = current_state.as_ref().unwrap_or(state);
-    if state.created_at != key.generation {
+    if state.created_at != key.generation
+        || !state
+            .ann_tiers
+            .get(&key.attribute)
+            .is_some_and(|sets| sets.iter().any(|s| s.dir.key == key.tier))
+    {
+        // Replaced by a recluster or a repack: another tier's controller is not ours to feed.
         return 0;
     }
     let mut replayed = 0usize;
@@ -2632,21 +2675,7 @@ pub(crate) fn start(engine: &Engine) {
             let Some(cache) = cache.upgrade() else {
                 break;
             };
-            let now = Instant::now();
-            cache
-                .entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, h| {
-                    if now.duration_since(h.last) <= IDLE {
-                        true
-                    } else {
-                        if let Some(c) = &h.building {
-                            c.cancel();
-                        }
-                        false
-                    }
-                });
+            cache.sweep_idle(Instant::now());
         }
     });
 }
