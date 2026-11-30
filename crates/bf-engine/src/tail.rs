@@ -250,12 +250,14 @@ fn weigh(value: &Vector) -> u64 {
 impl VectorCache {
     const LATEST: usize = 16;
 
-    pub(crate) fn new(bytes: u64) -> Self {
+    pub(crate) fn new(bytes: u64, fence: crate::read_cache::Fence) -> Self {
         Self {
-            cache: Arc::new(crate::read_cache::ClockCache::new(
-                bytes - bytes / 2,
-                |value: &Arc<Vector>| weigh(value),
-            )),
+            cache: Arc::new(
+                crate::read_cache::ClockCache::new(bytes - bytes / 2, |value: &Arc<Vector>| {
+                    weigh(value)
+                })
+                .fenced(fence),
+            ),
             bytes,
             blocks: Default::default(),
         }
@@ -399,7 +401,7 @@ mod tests {
 
     #[test]
     fn reuses_immutable_vectors_and_tracks_replacements_and_copy_on_write() {
-        let cache = VectorCache::new(1 << 20);
+        let cache = VectorCache::new(1 << 20, crate::read_cache::Fence::default());
         let attribute: Arc<str> = "vector".into();
         let mut doc = Arc::new(
             serde_json::from_value(json!({"id":1,"vector":[1.0,2.0],"other":[3.0,4.0]})).unwrap(),
@@ -442,7 +444,7 @@ mod tests {
     /// zero, denormal, huge, and mismatched-length vectors, for both metrics.
     #[test]
     fn prepared_scorer_is_bit_identical_to_the_reference_distance() {
-        let cache = VectorCache::new(8 << 20);
+        let cache = VectorCache::new(8 << 20, crate::read_cache::Fence::default());
         let attribute: Arc<str> = "vector".into();
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
@@ -499,7 +501,7 @@ mod tests {
     #[test]
     fn screen_lower_bound_never_exceeds_the_exact_distance() {
         let attribute: Arc<str> = "vector".into();
-        let cache = VectorCache::new(64 << 20);
+        let cache = VectorCache::new(64 << 20, crate::read_cache::Fence::default());
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
             state ^= state << 13;
@@ -569,7 +571,7 @@ mod tests {
     fn screened_tail_scan_returns_the_same_top_k_as_the_exact_scan() {
         use crate::indexed::{HitKey, offer, score_tail};
         let attribute = "vector";
-        let cache = VectorCache::new(256 << 20);
+        let cache = VectorCache::new(256 << 20, crate::read_cache::Fence::default());
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -652,7 +654,7 @@ mod tests {
     #[test]
     fn byte_budget_zero_budget_and_nonadmitting_reads() {
         let attribute: Arc<str> = "vector".into();
-        let cache = VectorCache::new(64 * 1024);
+        let cache = VectorCache::new(64 * 1024, crate::read_cache::Fence::default());
         assert!(cache.fits(6, 1024, 6));
         assert!(!cache.fits(100, 1024, 6));
         let docs: Vec<Arc<Document>> = (0..1000)
@@ -668,7 +670,7 @@ mod tests {
         assert_eq!(cache.cache.resident_bytes(), 0);
         cache.get(&docs[0], &attribute, false).unwrap();
         assert_eq!(cache.cache.resident_bytes(), 0);
-        let disabled = VectorCache::new(0);
+        let disabled = VectorCache::new(0, crate::read_cache::Fence::default());
         disabled.get(&docs[0], &attribute, true).unwrap();
         assert_eq!(disabled.cache.resident_bytes(), 0);
     }
@@ -677,7 +679,7 @@ mod tests {
     fn blocks_and_cached_vectors_stay_within_one_budget() {
         let attribute: Arc<str> = "vector".into();
         let budget = 256 * 1024u64;
-        let cache = VectorCache::new(budget);
+        let cache = VectorCache::new(budget, crate::read_cache::Fence::default());
         let make = |n: usize, salt: usize| -> Vec<Arc<Document>> {
             (0..n)
                 .map(|id| {

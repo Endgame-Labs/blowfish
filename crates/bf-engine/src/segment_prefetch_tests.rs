@@ -794,7 +794,7 @@ async fn the_speculation_slot_waits_for_its_advisory_tasks() {
     engine.drop_caches().await;
     // The query's own document reads wait at the gate until the straggler exists, so the query
     // cannot end (and abort speculation) before speculation has spawned its advisory task.
-    backend.close_gate(path, vec![0..u64::MAX]);
+    backend.close_gate(path, std::iter::once(0..u64::MAX).collect());
     let straggler = crate::ann_dir::straggler::Gate::arm("straggler/");
     // A failed assertion must not leave the stopped task holding a runtime worker.
     struct Unstick(Arc<crate::ann_dir::straggler::Gate>);
@@ -826,8 +826,22 @@ async fn the_speculation_slot_waits_for_its_advisory_tasks() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    // A cache drop while the straggler is stopped: it began before the drop, so what it decodes
+    // afterwards must not refill the cache (a fence, not just a wait).
+    engine.drop_caches().await;
     straggler.release();
     speculation_slot_free(&engine).await;
+    let docs = manifest.segments[0].files["docs"].key.as_str();
+    for block in 0..16 {
+        assert!(
+            engine
+                .0
+                .read_cache
+                .column(&format!("{docs}#title#{block}"))
+                .is_none(),
+            "a task that began before drop_caches refilled the decoded cache"
+        );
+    }
     assert!(engine.shutdown(Duration::from_secs(5)).await);
 }
 

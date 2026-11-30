@@ -20,8 +20,31 @@ struct Entries {
     bytes: u64,
     clock: u64,
 }
+/// Makes `clear` a fence. Every clear advances the generation, a request's context records the
+/// generation it was created under, and an insert from a context of an older generation is
+/// dropped (checked under the cache's own lock, so it is ordered against the clear). A task that
+/// decoded a block before the clear and finishes after it cannot fill the cleared cache again,
+/// whether it is speculative or not.
+#[derive(Clone, Default)]
+pub(crate) struct Fence(Arc<std::sync::atomic::AtomicU64>);
+impl Fence {
+    fn current(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn advance(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Whether the current request began before the latest clear. Work outside any request is
+    /// never stale.
+    fn stale(&self) -> bool {
+        CURRENT
+            .try_with(|c| c.generation != self.current())
+            .unwrap_or(false)
+    }
+}
 /// Immutable keys include the object generation. In-flight users retain their own Arc.
 pub(crate) struct DecodedCache {
+    fence: Fence,
     budget: u64,
     entries: Arc<Mutex<Entries>>,
     /// Keys are relative to a storage view, so each view prefixes its own scope.
@@ -52,6 +75,7 @@ pub(crate) type ClusterCache = Arc<ClockCache<bf_vector::DecodedCluster>>;
 pub(crate) struct ClockCache<V, K = ClusterKey> {
     shards: Vec<Mutex<ClockShard<V, K>>>,
     weigh: fn(&V) -> u64,
+    fence: Option<Fence>,
 }
 struct ClockShard<V, K> {
     map: HashMap<K, (V, u64, bool), FastHash>,
@@ -75,7 +99,13 @@ impl<V: Clone, K: Clone + std::hash::Hash + Eq> ClockCache<V, K> {
                 })
                 .collect(),
             weigh,
+            fence: None,
         }
+    }
+    /// Drop inserts from requests that began before the latest clear (see [`Fence`]).
+    pub(crate) fn fenced(mut self, fence: Fence) -> Self {
+        self.fence = Some(fence);
+        self
     }
     fn shard(&self, key: &K) -> &Mutex<ClockShard<V, K>> {
         use std::hash::BuildHasher;
@@ -118,7 +148,7 @@ impl<V: Clone, K: Clone + std::hash::Hash + Eq> ClockCache<V, K> {
     fn insert_locked(&self, shard: &mut ClockShard<V, K>, key: K, value: V) -> Vec<V> {
         let bytes = (self.weigh)(&value);
         let mut retired = Vec::new();
-        if bytes > shard.cap {
+        if bytes > shard.cap || self.fence.as_ref().is_some_and(Fence::stale) {
             retired.push(value);
             return retired;
         }
@@ -171,6 +201,7 @@ type Predicate = Arc<bf_vector::RoaringBitmap>;
 /// One bounded pool, with protected predicate admission and columns borrowing every unused byte.
 /// Only column/predicate lookups take this lock; the hot cluster cache stays independently sharded.
 struct PredicateColumns {
+    fence: Fence,
     budget: u64,
     protected: u64,
     entries: Mutex<PredicateColumnEntries>,
@@ -233,8 +264,9 @@ impl<V: Clone> ClockShard<V, String> {
     }
 }
 impl PredicateColumns {
-    fn new(budget: u64, protected: u64) -> Self {
+    fn new(budget: u64, protected: u64, fence: Fence) -> Self {
         Self {
+            fence,
             budget,
             protected,
             entries: Mutex::new(PredicateColumnEntries {
@@ -257,6 +289,9 @@ impl PredicateColumns {
             .saturating_add(64)
             .saturating_add((value.len() as u64).saturating_mul(48));
         let mut entries = self.entries.lock().expect("column cache lock");
+        if self.fence.stale() {
+            return;
+        }
         // Predicate insertion/eviction updates this ceiling while holding the same lock.
         let retired = entries.columns.put(key, value, bytes);
         drop(entries);
@@ -275,6 +310,9 @@ impl PredicateColumns {
             .saturating_add(128)
             .saturating_add((value.serialized_size() as u64).saturating_mul(2));
         let mut entries = self.entries.lock().expect("column cache lock");
+        if self.fence.stale() {
+            return;
+        }
         let predicates = entries.predicates.put(key, value, bytes);
         let capacity = self.budget - entries.predicates.bytes;
         let columns = entries.columns.trim(capacity);
@@ -301,21 +339,25 @@ impl DecodedCache {
     /// Predicates protect up to a quarter of that pool; columns borrow unused bytes.
     pub fn new(budget: u64, workers: usize) -> Self {
         let (clusters, columns, vectors, text) = (budget / 4, budget / 12, budget / 6, budget / 8);
+        let fence = Fence::default();
         Self {
+            fence: fence.clone(),
             budget: budget - clusters - columns - vectors - text,
             entries: Arc::new(Mutex::new(Entries::default())),
             scope: String::new(),
             workers: Arc::new(Semaphore::new(workers.max(1))),
-            clusters: Arc::new(ClockCache::new(
-                clusters,
-                |v: &bf_vector::DecodedCluster| v.resident_bytes(),
-            )),
-            columns: Arc::new(PredicateColumns::new(columns, budget / 48)),
-            tail_vectors: crate::tail::VectorCache::new(vectors),
-            text_terms: Arc::new(ClockCache::new(
-                text,
-                |value: &Arc<crate::text_tail::Analysis>| value.bytes(),
-            )),
+            clusters: Arc::new(
+                ClockCache::new(clusters, |v: &bf_vector::DecodedCluster| v.resident_bytes())
+                    .fenced(fence.clone()),
+            ),
+            columns: Arc::new(PredicateColumns::new(columns, budget / 48, fence.clone())),
+            tail_vectors: crate::tail::VectorCache::new(vectors, fence.clone()),
+            text_terms: Arc::new(
+                ClockCache::new(text, |value: &Arc<crate::text_tail::Analysis>| {
+                    value.bytes()
+                })
+                .fenced(fence),
+            ),
             staging: None,
         }
     }
@@ -348,6 +390,7 @@ impl DecodedCache {
     /// A view sharing this cache's byte budget and workers, with keys kept separate.
     pub fn scoped(&self, scope: &str) -> Self {
         Self {
+            fence: self.fence.clone(),
             budget: self.budget,
             entries: self.entries.clone(),
             scope: scope.to_owned(),
@@ -362,6 +405,9 @@ impl DecodedCache {
     }
     /// Forget every decoded entry (bench cold-cache runs).
     pub fn clear(&self) {
+        // First, so an insert that took its cache's lock before the clear did is cleared with
+        // the rest, and one that takes it after sees the new generation.
+        self.fence.advance();
         let mut e = self.entries.lock().expect("decoded cache lock");
         e.values.clear();
         e.bytes = 0;
@@ -442,6 +488,9 @@ impl DecodedCache {
         let mut retired = Vec::new();
         let key = self.key(key);
         let mut entries = self.entries.lock().expect("decoded cache lock");
+        if self.fence.stale() {
+            return value;
+        }
         let key = (TypeId::of::<T>(), key);
         if once && entries.values.contains_key(&key) {
             entries.clock += 1;
@@ -516,6 +565,8 @@ pub(crate) struct ReadContext {
     pub(crate) spec_guard: Arc<Mutex<Option<AbortOnDrop>>>,
     /// Released when the last clone of this context drops (see [`ReadContext::holding`]).
     pub(crate) hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The cache generation this request began under (see [`Fence`]).
+    pub(crate) generation: u64,
     /// Snapshot-local BM25 shadow masks, shared with segment search workers.
     /// Never retained in the decoded cache or reused by a later query.
     pub text_shadowed: Option<Arc<std::collections::BTreeMap<String, roaring::RoaringBitmap>>>,
@@ -576,6 +627,7 @@ impl ReadContext {
     /// A context with fresh statistics that admits its reads.
     pub fn new(cache: Arc<DecodedCache>) -> Self {
         Self {
+            generation: cache.fence.current(),
             cache,
             hot_graph: None,
             vectors: None,
@@ -700,6 +752,54 @@ pub(crate) fn insert_predicate(
 
 #[cfg(test)]
 mod tests {
+    /// FL2 forced interleaving: a request that began before `clear` finishes its decode after it.
+    /// Its inserts must not land, in any cache the clear emptied, and a request that began after
+    /// the clear must still fill them.
+    #[test]
+    fn a_clear_fences_inserts_from_requests_that_began_before_it() {
+        let cache = Arc::new(DecodedCache::new(1 << 20, 2));
+        let scoped = Arc::new(cache.scoped("view"));
+        let clock = ClockCache::<u32, u32>::new(1 << 20, |_| 8).fenced(cache.fence.clone());
+        let old = ReadContext::new(cache.clone());
+        let old_scoped = ReadContext::new(scoped.clone());
+        cache.clear();
+        let fresh = ReadContext::new(cache.clone());
+        let column: Column = Arc::new(vec![Some(serde_json::json!(1))]);
+        let fill = |context: ReadContext| {
+            CURRENT.sync_scope(context, || {
+                cache.insert_column("c", column.clone());
+                cache.insert_predicate("p", Arc::new(bf_vector::RoaringBitmap::new()));
+                insert("v", 8, 7u32);
+                clock.insert(1, 1);
+            });
+        };
+        let filled = || {
+            (
+                cache.column("c").is_some(),
+                cache.predicate("p").is_some(),
+                cache.get::<u32>("v").is_some(),
+                clock.get(&1).is_some(),
+            )
+        };
+        fill(old);
+        assert_eq!(
+            filled(),
+            (false, false, false, false),
+            "stale inserts landed"
+        );
+        // A scoped view shares the fence.
+        CURRENT.sync_scope(old_scoped, || scoped.insert_column("c", column.clone()));
+        assert!(scoped.column("c").is_none());
+        // Outside any request nothing is stale.
+        cache.insert_column("outside", column.clone());
+        assert!(cache.column("outside").is_some());
+        fill(fresh);
+        assert_eq!(
+            filled(),
+            (true, true, true, true),
+            "fresh inserts were dropped"
+        );
+    }
     #[test]
     fn a_speculative_context_shares_caches_but_not_counters_or_graph_scope() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -939,7 +1039,7 @@ mod predicate_tests {
     use super::*;
     #[test]
     fn columns_borrow_unused_predicate_bytes_and_return_them_under_pressure() {
-        let pool = PredicateColumns::new(16_384, 4096);
+        let pool = PredicateColumns::new(16_384, 4096, Fence::default());
         let column = Arc::new(vec![None; 100]);
         for i in 0..3 {
             pool.insert_column(format!("column-{i}"), column.clone());
@@ -972,7 +1072,7 @@ mod predicate_tests {
 
     #[test]
     fn both_clock_and_hash_map_key_copies_are_charged_before_admission() {
-        let pool = PredicateColumns::new(4096, 1024);
+        let pool = PredicateColumns::new(4096, 1024, Fence::default());
         let key = "key".repeat(200);
         pool.insert_predicate(key.clone(), Arc::new((0..1).collect()));
         assert!(pool.predicate(&key).is_none());
@@ -982,7 +1082,7 @@ mod predicate_tests {
 
     #[test]
     fn concurrent_predicate_and_column_admission_obeys_the_shared_byte_limit() {
-        let pool = Arc::new(PredicateColumns::new(65_536, 16_384));
+        let pool = Arc::new(PredicateColumns::new(65_536, 16_384, Fence::default()));
         std::thread::scope(|scope| {
             for thread in 0..8 {
                 let pool = pool.clone();
