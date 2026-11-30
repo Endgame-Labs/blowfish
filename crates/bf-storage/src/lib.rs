@@ -28,10 +28,17 @@ use uuid::Uuid;
 
 const MAGIC: &[u8; 8] = b"BFPUT001";
 const HEADER: usize = 24;
-/// How often the connection warmer re-touches its idle connections. S3 closes an idle connection
-/// somewhere between 20 and 40 seconds (and any connection after 100 requests), so the refresh has
-/// to come well inside 20 seconds; a longer interval finds closed connections and the next wave
-/// pays a TLS handshake per request.
+/// How often the connection warmer re-touches its idle connections. Round C52 measured S3 closing
+/// a connection that has been idle for about five seconds (a boto3 connection was reused after 5
+/// seconds and replaced after 6; tcpdump shows S3 sending a TLS close_notify and a FIN to most of
+/// an idle pool at once), and any connection after 100 requests. So at 15 seconds the pool is
+/// full for about five seconds of every fifteen and sits at 0 to 80 sockets between touches, and
+/// the first query after a quiet spell opens a few dozen connections. A 3 second refresh (and a
+/// one-byte read of a marker object in place of the HEAD) kept 256 sockets and cut those new
+/// connections from 21 to 9 a query, but did not make a 1M BM25 query after a 90 second gap any
+/// faster (p50 203 ms against 187 for this interval, same instance), so the interval stays: it
+/// would cost about 0.8 US cents an hour at the pool floor and 12 cents at 256 connections for no
+/// measured latency.
 const WARM_REFRESH: Duration = Duration::from_secs(15);
 /// Safe storage errors. Backend messages are retained as sources, not displayed to HTTP clients.
 #[derive(Debug, thiserror::Error)]
