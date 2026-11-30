@@ -23856,3 +23856,84 @@ New S3 connections per idle query: A 31.9 (0 in 6 of 20 runs), B 89.9 (the refil
 ### Harness and files
 
 `crates/bf-storage/examples/c54_probe.rs` (`matrix`, `touch`, `region`, `warmth` modes), `bench/c54/analyze_matrix.py`, `h3.sh`, `warmth.sh`, `decay.sh`, `ab.sh`, `ann.sh`, `rest.sh`, `compare.py`, and `measure.py`. The candidate is in the history (commit "C54 WIP: rebuild the connection pool when a read ends a quiet spell") and reverted in the final tree.
+
+## Round C55: does reading a leaf's codes warm its exact vectors on S3? (yes, within about 2 MiB, both directions, for about a second; a layout with each leaf's vectors next to its codes models at about 34 ms, 11 percent, off a cold 10M ANN query)
+
+**Answer: the kill test passes.** On S3, reading a range makes the bytes within 2 MiB of it, before or after, fast (time to first byte p50 23 to 33 ms against 65 to 95 ms for a far range) from 20 ms to at least 1 s later, whatever the first read's size (8 KiB to 256 KiB). The warmth is gone by 3 s, and it does not reach 16 MiB. In the retained C5 10M layout the exact vectors sit 25 to 500 MiB after the codes, so today's rerank wave gets none of it. Modeled on 13 real cold queries, laying out each leaf's vectors right after its codes (one leaf a unit) saves a median 34 ms of about 282 (11 percent), at about 3 times as many code GETs. No format change was made; Kyle decides that.
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04) in us-west-2, about 55 minutes (about 0.40 US dollars), terminated, key pair and security group deleted, nothing written to the bucket. The probe is `crates/bf-storage/examples/c54_probe.rs` (`layout` mode; `LONG=1` and `GAPS=` variants), reads only, over the 55 slab objects of `tmp/c5/10m` (540 MB each). Analysis: `bench/c55/analyze.py` (probe) and `bench/c55/trace_layout.py` (traces and model); raw probe lines in `bench/c55/data/`.
+
+### 1. The probe (`c55-probe`)
+
+A cell is 32 samples. Each sample is a cold 5 MiB cell of a slab, used by one sample only. A wave of 32 first reads (a new client, so 32 new connections), a sleep of GAP ms after the last one ends, then a wave of 32 second reads on the same live sockets. Time to the response headers of the second read, p50 / p90 in ms. The far control is a second read of a different cold cell, in the same wave. The cold first reads themselves were p50 90 to 106, p90 123 to 145 (2,368 reads).
+
+| Gap, first read | Second read | Offset | p50 / p90 ms | Far control p50 |
+|---|---|---|---:|---:|
+| 50 ms, 64 KiB | 64 KiB | far | 65 / 91 | |
+| 50 ms, 64 KiB | 64 KiB | +64 KiB | 26 / 47 | |
+| | | +256 KiB | 27 / 39 | |
+| | | +1 MiB | 29 / 80 | |
+| | | +2 MiB | 26 / 79 | |
+| | | -64 KiB | 26 / 38 | |
+| | | -256 KiB | 25 / 47 | |
+| | | -1 MiB | 38 / 69 | |
+| | | -2 MiB | 32 / 54 | |
+| | | same range | 27 / 56 | |
+| 20 ms, 64 KiB | 64 KiB | +64 KiB to +2 MiB, -64 KiB to -2 MiB | 23 to 33 / 41 to 72 | 72 |
+| 100 ms, 64 KiB | 64 KiB | +64 KiB to +2 MiB, -64 KiB to -2 MiB | 26 to 41 / 40 to 73 | 55 |
+| 50 ms, 8 KiB | 64 KiB | +64 KiB to +2 MiB, -64 KiB to -2 MiB | 25 to 42 / 37 to 79 | 66 |
+| 50 ms, 256 KiB | 64 KiB | +256 KiB to +2 MiB, -64 KiB to -2 MiB | 24 to 38 / 35 to 63 | 47 |
+| 50 ms, 64 KiB | 1 MiB | +64 KiB to +2 MiB | 27 to 38 / 46 to 65 | 65 |
+
+- **Offset and direction:** every offset up to 2 MiB is fast, forward and back; the savings against the far control are 33 to 43 ms at 50 ms (every row), 39 to 49 at 20 ms, and 14 to 29 at 100 ms (whose far control was 55, lower than the others). Note that the 256 KiB first read's smaller savings (9 to 22) come from its lower far control (47), not from slower neighbors (24 to 38).
+- **First read size:** 8 KiB warms as well as 64 KiB. A 4 KiB touch is enough, so the warmth is not about bytes the first read returned.
+- **Second read size:** 1 MiB first-byte time is as fast as 64 KiB.
+- **Where it ends (`LONG=1`, 64 KiB, 50 ms):** +4 MiB 45 ms, +8 MiB 62, +16 MiB 84, +32 MiB 71, +64 MiB 76, +128 MiB 70 (far 80). Full warmth to 2 MiB, partial to about 4 MiB, nothing from 16 MiB.
+- **How long (`GAPS=`, 64 KiB, offsets +-64 KiB, 256 KiB, 1 MiB):** gaps 150, 250, 500, and 1,000 ms all fast (second read p50 26 to 38 ms against a far 83 to 95; 46 to 67 ms saved), including the same range; at 3 s every cell is cold again (66 to 79 ms against far 87), the same range too. C54 saw a same range still fast at 10 s; the lifetime is not clean, and I did not chase it.
+
+### 2. What a real 10M slab looks like (`c55-model`)
+
+From `c16_layout` over the tier (55 slabs, 15,611 leaves, 1,024-d f16, 2,048 bytes a row):
+
+- **Leaf size:** 605 rows p50 (199 p10, 1,111 p90, 3,631 max). Vectors 1.2 MiB p50 (2.2 MiB p90). The blob is 8.5 KiB p50, and the codes about 16 + 128 bytes a row (about 85 KiB p50 in all).
+- **Slab layout today:** the blobs and codes of every leaf come first (about 25 to 40 MiB), in an order unrelated to the leaf's cluster number; every leaf's vectors come later, anywhere in the next 500 MiB. So a rerank read sits 25 to 500 MiB from its leaf's codes.
+
+Thirteen cold queries (`BF_TRACE_READS=1`, one server, caches dropped before each, p50 283 ms, 4 GiB cache), from `bench/c55/trace_layout.py`:
+
+| | p50 (range) |
+|---|---:|
+| Leaves probed | 387 (357 to 444) |
+| Code GETs (today; the merged ranges of adjacent leaves) | 124 (91 to 181) |
+| Rerank reads, 4 KiB cache blocks (a row is 2 blocks) | 156 (104 to 449), from 35 to 120 leaves |
+| Gap from a leaf's code read ending to its vector read starting | p50 64, p90 113 ms; 85 percent within 100 ms, all within 210 ms |
+| Rerank read time to first byte plus body, in place | p50 72 to 90 ms in cold queries, wave ends 110 to 160 ms after it starts |
+
+The gap puts every rerank read inside the probe's warm window (20 ms to 1 s). Code GETs for the same probed leaves if a unit held G consecutive leaves of today's order (a unit is the codes of its G leaves, then their vectors in order): G=1 387 (357 to 444), G=2 243 (212 to 317), G=3 191 (166 to 257), G=4 167 (142 to 242), against 124 today. The share of rerank reads within 1, 2, and 4 MiB of their unit's codes: G=1 63, 94, and 100 percent; G=2 35, 68, and 97; G=3 23, 48, and 85; G=4 19, 37, and 69.
+
+**Model.** A rerank read that took 55 ms or more (S3 cold) saves 40 ms within 2 MiB of its unit's codes and 25 ms between 2 and 4 MiB (the probe's medians, rounded down), floored at 25 ms, and none after a gap over 1 s; the reads that start after the first wave depend on it, so they move earlier by what the first wave gains. Saved ms per query, over the 13 queries:
+
+| Layout | Saved p50 | p10 / p90 | Mean | Share of the query, p50 | Code GETs vs today (124) |
+|---|---:|---:|---:|---:|---:|
+| G=1 (each leaf: codes, then its vectors) | 34 | 7 / 40 | 27 | 11.1% | 387 (3.1 times) |
+| G=2 | 25 | 3 / 34 | 20 | 8.0% | 243 (2.0 times) |
+| G=3 | 8 | 1 / 27 | 14 | 3.1% | 191 |
+| G=4 | 4 | 0 / 21 | 7 | 1.5% | 167 |
+
+Queries where S3 had already served the vector ranges (4 of the 13) save 0 to 11 ms.
+
+### 2b. The coordinator's three questions
+
+1. **How many reranked leaves' vectors would sit within 2 MiB of a code range read in the same query?** Every reranked leaf had its codes read in the query (0 of 2,560 rerank reads unmapped). With the layout of one leaf a unit, 94 percent of the 2,560 rerank reads (63 percent within 1 MiB) start within 2 MiB of that leaf's codes, and 100 percent within 4 MiB; for G=2 it is 68 and 97 percent. The scan reads about 387 leaves and reranks 35 to 120 of them (9 to 31 percent), so most code reads warm vectors nobody reads: the warmth is free only in the sense that no extra request is made.
+2. **Does interleaving make the code scan read more?** The bytes are the same (each leaf's blob and codes are the same bytes), and the requests rise, because leaves that are adjacent today merge into one read and would no longer be adjacent: 124 code GETs per query today, 387 at G=1 (3.1 times), 243 at G=2 (2.0), 191 at G=3, 167 at G=4. They go out in one wave, so the added wave time is small (the code reads' own time to first byte is unchanged), and the added request cost is about 0.01 US cents a query.
+3. **Does fetching vectors earlier, speculatively, beat a layout?** Not in this trace. The reranked rows are known only when the scan ends, so a speculative read has to fetch a whole leaf's vectors (1.2 MiB p50, 2.2 MiB p90). Ordering the leaves by when their code read started (a poor proxy for the scan's own center order, which these traces do not log), the first 50 leaves cover 7 percent of the rerank reads and cost 70 MB, the first 100 cover 18 percent for 138 MB, and 300 leaves cover 69 percent for 409 MB, against 3.5 MB of rerank reads today (the bytes of 2,560 reads over 13 queries). Even with a perfect ranking, covering the 35 to 120 reranked leaves would pull about 40 to 150 MB a query, 10 to 40 times today's bytes (at the 2.7 MB/ms NIC rate C38 measured, 15 to 55 ms of pure transfer, plus the S3 cost of the bytes). Speculation can save the whole wave (about 100 ms) where a layout saves about 35, but only for leaves it guessed, so a layout wins on bytes and the touch (section 3, no-format alternative) is the cheap speculative version.
+
+### 3. Caveats
+
+- **The model is not a measurement.** It subtracts the probe's median saving from the reads that were cold in a real trace and takes the new wave end. It does not model the extra code GETs' own cost (about 260 more at G=1, in one wave with 512-way concurrency; 0.01 US cents a query), a changed cache-block shape for the code reads, or the cost of building and repacking slabs in the new order. A real A/B needs the layout built.
+- **Large leaves:** a leaf over 4 MiB of vectors (about 2,000 rows, about 1 percent of leaves) has rows beyond the warm zone. Codes placed in the middle of the leaf's vectors would reach both sides (the probe shows the warmth is two-sided), at the price of a code read no longer adjacent to the next leaf's.
+- **No-format alternative, not tested end to end:** the 8 KiB first read warms as well as 64 KiB, so a 4 KiB touch in the middle of each probed leaf's vector range, issued with the code read, should do the same without changing the file. That is about 387 extra tiny GETs a query (about 0.015 US cents) and warms vectors of leaves that are never reranked (70 to 90 percent of them: only 35 to 120 of 387 are reranked). It needs an engine change and a real A/B; the probe does not test a touch issued at the same time as the code read (gap 0).
+- The probe reads with a new client's connections, one wave at a time, from an EC2 instance in the bucket's region; the traces ran against an engine that reads codes in 4 KiB cache blocks. Another region or instance type may differ.
+
+### Files
+
+`crates/bf-storage/examples/c54_probe.rs` (`layout` mode), `bench/c55/analyze.py`, `bench/c55/trace_layout.py`, `bench/c55/data/{layout,long,gaps}.jsonl`. The trace needs `c16_layout` output (`crates/bf-engine/examples/c16_layout.rs`) and a `BF_TRACE_READS=1` server log.
