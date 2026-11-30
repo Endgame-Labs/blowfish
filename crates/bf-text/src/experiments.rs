@@ -692,3 +692,308 @@ fn compact_msmarco() {
         serde_json::json!({"format":7,"before":before,"after":after,"blocks":blocks,"occurrences":occurrences,"transcode_and_validate_seconds":start.elapsed().as_secs_f64()})
     );
 }
+
+// ---- Round BW38: leader-first segment ordering and whole-segment pruning ----
+
+fn thread_cpu_ns() -> u64 {
+    let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    s.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+#[ignore = "requires corpus.jsonl in BF_TEXT_EXPERIMENT; BW38_ROWS rows per segment"]
+fn prepare_split_msmarco() {
+    let root = root();
+    let rows_per: usize = std::env::var("BW38_ROWS").unwrap().parse().unwrap();
+    let out = root.join(format!("split-{rows_per}"));
+    std::fs::create_dir_all(&out).unwrap();
+    let input = std::io::BufReader::new(std::fs::File::open(root.join("corpus.jsonl")).unwrap());
+    let p = FtsParams::default();
+    let mut builder = SegmentBuilder::new(true);
+    let (mut rows, mut part) = (0, 0);
+    let mut stats = CorpusStats::default();
+    let flush = |builder: SegmentBuilder, part: usize, stats: &mut CorpusStats| {
+        let bytes = builder.finish().unwrap();
+        stats.merge(&futures::executor::block_on(reader(bytes.clone()).stats()).unwrap());
+        std::fs::write(out.join(format!("segment-{part}.bft")), bytes).unwrap();
+    };
+    for line in input.lines() {
+        let d: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        builder
+            .add_document(&crate::tokenize(d["text"].as_str().unwrap(), &p))
+            .unwrap();
+        rows += 1;
+        if rows % rows_per == 0 {
+            flush(
+                std::mem::replace(&mut builder, SegmentBuilder::new(true)),
+                part,
+                &mut stats,
+            );
+            part += 1;
+        }
+    }
+    assert_eq!(rows, 1_000_000);
+    std::fs::write(out.join("stats.json"), serde_json::to_vec(&stats).unwrap()).unwrap();
+    eprintln!("segments={part}");
+}
+
+/// Exact, IDF-independent per-segment maximum of `factor(tf, length)` for every query term.
+fn term_maxima(
+    readers: &[SegmentReader],
+    stats: &CorpusStats,
+    params: &FtsParams,
+    words: &std::collections::BTreeSet<String>,
+) -> Vec<std::collections::HashMap<String, f64>> {
+    readers
+        .iter()
+        .map(|r| {
+            let sat = r.saturation(stats, params);
+            let mut out = std::collections::HashMap::new();
+            for word in words {
+                let Some(handle) = futures::executor::block_on(r.term(word)).unwrap() else {
+                    continue;
+                };
+                let meta = futures::executor::block_on(r.load([handle]))
+                    .unwrap()
+                    .remove(&handle)
+                    .unwrap();
+                let mut max = 0.0f64;
+                for b in &meta.blocks {
+                    let p = futures::executor::block_on(r.postings(b, meta.df)).unwrap();
+                    for &(row, tf) in p.iter() {
+                        max = max.max(sat.factor(tf, r.lens()[row as usize]));
+                    }
+                }
+                out.insert(word.clone(), max);
+            }
+            out
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires split segments from prepare_split_msmarco; BW38_ROWS selects the split"]
+fn leader_msmarco() {
+    let root = root();
+    let rows_per: usize = std::env::var("BW38_ROWS").unwrap().parse().unwrap();
+    let dir = root.join(format!("split-{rows_per}"));
+    let n = 1_000_000 / rows_per;
+    let readers: Vec<_> = (0..n)
+        .map(|i| reader(std::fs::read(dir.join(format!("segment-{i}.bft"))).unwrap()))
+        .collect();
+    let stats: CorpusStats =
+        serde_json::from_slice(&std::fs::read(dir.join("stats.json")).unwrap()).unwrap();
+    let workload: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(root.join("workload.json")).unwrap()).unwrap();
+    let params = FtsParams::default();
+    let queries: Vec<Query> = workload
+        .iter()
+        .map(|w| {
+            Query::new(
+                crate::tokenize(w["request"]["rank_by"][2].as_str().unwrap(), &params),
+                false,
+            )
+        })
+        .collect();
+    let held: Vec<usize> = (0..queries.len()).filter(|q| q % 2 == 1).collect();
+    let words: std::collections::BTreeSet<String> = queries
+        .iter()
+        .flat_map(|q| {
+            q.exact_terms()
+                .keys()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let maxima = term_maxima(&readers, &stats, &params, &words);
+    // The IDF-independent segment bound for a query: the sum of each present term's best score.
+    let bounds = |q: usize| -> Vec<f64> {
+        let query = &queries[q];
+        let exact = query.exact_terms();
+        let roundoff = (exact.len() as f64 + 8.0) * f64::from(f32::EPSILON);
+        let margin = 1.0 / (1.0 - roundoff);
+        readers
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let mut sum = 0.0f64;
+                for (term, qf) in &exact {
+                    if let Some(&m) = maxima[i].get(*term) {
+                        let df = *stats.document_frequencies.get(*term).unwrap_or(&0);
+                        let w = TermWeight::new(*qf, df, &stats, &params);
+                        sum += f64::from(w.score_saturation(m) * (1.0 + 8.0 * f32::EPSILON));
+                    }
+                }
+                sum * margin
+            })
+            .collect()
+    };
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Arm {
+        Unshared,
+        Sequential,
+        Leaders(usize),
+        Ideal,
+    }
+    // Returns (hits, segments searched, rows_scored, windows_pruned).
+    let run = |q: usize, arm: Arm, truth: Option<&Vec<SearchHit>>| {
+        let query = &queries[q];
+        let threshold = SearchThreshold::new(10);
+        if arm == Arm::Ideal
+            && let Some(t) = truth
+            && t.len() == 10
+        {
+            threshold.raise(t[9].score);
+        }
+        let order: Vec<usize> = match arm {
+            Arm::Leaders(_) => {
+                let b = bounds(q);
+                let mut o: Vec<usize> = (0..n).collect();
+                o.sort_by(|&a, &c| b[c].total_cmp(&b[a]));
+                o
+            }
+            _ => (0..n).collect(),
+        };
+        let b = if matches!(arm, Arm::Leaders(_)) {
+            bounds(q)
+        } else {
+            Vec::new()
+        };
+        let mut hits = Vec::new();
+        let (mut searched, mut scored, mut pruned) = (0, 0, 0);
+        for &i in &order {
+            if let Arm::Leaders(l) = arm
+                && searched >= l
+                && f64::from(threshold.floor()) > b[i]
+            {
+                break;
+            }
+            let own = SearchThreshold::new(10);
+            let t = if arm == Arm::Unshared {
+                &own
+            } else {
+                &threshold
+            };
+            let (found, metrics) = futures::executor::block_on(readers[i].search_internal(
+                query,
+                &stats,
+                &params,
+                10,
+                None,
+                SearchMode::Shared(t),
+            ))
+            .unwrap();
+            searched += 1;
+            scored += metrics.rows_scored;
+            pruned += metrics.windows_pruned;
+            hits.extend(found.into_iter().map(|mut h| {
+                h.row += (i * rows_per) as u32;
+                h
+            }));
+        }
+        hits.sort_unstable_by(|a, b| b.cmp(a));
+        hits.truncate(10);
+        (hits, searched, scored, pruned)
+    };
+    // Truth and warm-up (also warms the decoded memo).
+    let truth: Vec<Vec<SearchHit>> = (0..queries.len())
+        .map(|q| run(q, Arm::Sequential, None).0)
+        .collect();
+    for q in 0..queries.len() {
+        run(q, Arm::Sequential, None);
+    }
+    let arms = [
+        Arm::Unshared,
+        Arm::Sequential,
+        Arm::Leaders(1),
+        Arm::Leaders(2),
+        Arm::Ideal,
+    ];
+    let mut cpu: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+    let mut lat: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+    let mut counts = vec![(0usize, 0usize, 0usize); arms.len()];
+    for round in 0..4 {
+        for (a, &arm) in arms.iter().enumerate() {
+            let (mut total, mut wall) = (0u64, Vec::new());
+            let mut c = (0, 0, 0);
+            for &q in &held {
+                let (t0, w0) = (thread_cpu_ns(), Instant::now());
+                let (hits, s, sc, pr) = run(q, arm, Some(&truth[q]));
+                total += thread_cpu_ns() - t0;
+                wall.push(w0.elapsed().as_secs_f64() * 1e6);
+                assert_eq!(hits.len(), truth[q].len(), "{arm:?} query {q}");
+                for (x, y) in hits.iter().zip(&truth[q]) {
+                    assert_eq!(x.row, y.row, "{arm:?} query {q}");
+                    assert_eq!(x.score.to_bits(), y.score.to_bits(), "{arm:?} query {q}");
+                }
+                c.0 += s;
+                c.1 += sc;
+                c.2 += pr;
+            }
+            let _ = round;
+            cpu[a].push(total as f64 / held.len() as f64 / 1000.0);
+            wall.sort_unstable_by(f64::total_cmp);
+            lat[a].push(wall[wall.len() / 2]);
+            counts[a] = c;
+        }
+    }
+    // Why: how high do the leaders' floors get, and how many segments could a perfect floor skip?
+    {
+        let (mut ratio_1, mut ratio_2, mut skippable, mut total) =
+            (Vec::new(), Vec::new(), 0usize, 0usize);
+        for &q in &held {
+            if truth[q].len() < 10 {
+                continue;
+            }
+            let kth = f64::from(truth[q][9].score);
+            let b = bounds(q);
+            let mut o: Vec<usize> = (0..n).collect();
+            o.sort_by(|&a, &c| b[c].total_cmp(&b[a]));
+            skippable += b.iter().filter(|&&x| x < kth).count();
+            total += n;
+            for (l, out) in [(1, &mut ratio_1), (2, &mut ratio_2)] {
+                let t = SearchThreshold::new(10);
+                for &i in &o[..l] {
+                    futures::executor::block_on(readers[i].search_internal(
+                        &queries[q],
+                        &stats,
+                        &params,
+                        10,
+                        None,
+                        SearchMode::Shared(&t),
+                    ))
+                    .unwrap();
+                }
+                out.push(f64::from(t.floor()) / kth);
+            }
+        }
+        let med = |mut v: Vec<f64>| {
+            v.sort_unstable_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let p10 = |mut v: Vec<f64>| {
+            v.sort_unstable_by(f64::total_cmp);
+            v[v.len() / 10]
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({"segments":n,"floor_over_final_kth_after_1_leader_median":med(ratio_1.clone()),"p10_1":p10(ratio_1),
+              "after_2_leaders_median":med(ratio_2.clone()),"p10_2":p10(ratio_2),
+              "segments_with_bound_below_final_kth_share":skippable as f64/total as f64})
+        );
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_unstable_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for (a, arm) in arms.iter().enumerate() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"segments":n,"arm":format!("{arm:?}"),
+              "cpu_us_per_query":median(&mut cpu[a]),"p50_wall_us":median(&mut lat[a]),
+              "segments_searched_per_query":counts[a].0 as f64/held.len() as f64,
+              "rows_scored_per_query":counts[a].1 as f64/held.len() as f64,
+              "windows_pruned_per_query":counts[a].2 as f64/held.len() as f64})
+        );
+    }
+}
