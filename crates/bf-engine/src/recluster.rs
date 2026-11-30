@@ -1420,6 +1420,14 @@ fn assign_leaves(
         }
         #[cfg(test)]
         experiment::record_assignments(&leaf_of);
+        #[cfg(test)]
+        experiment::as1_measure(present, read_row, leaves, &leaf_of, &|v: &[f32]| {
+            let (found, _) = near_groups(v, None);
+            found
+                .into_iter()
+                .flat_map(|(_, key)| groups[key >> 32].1[key & 0xFFFF_FFFF].iter().copied())
+                .collect()
+        });
         Some(leaf_of)
     };
     let mut leaf_of = assign(&leaves)?;

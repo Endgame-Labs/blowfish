@@ -22606,3 +22606,41 @@ and the write p90 improves with it. Query throughput was not remeasured: `bf16_m
 query path reads identical data through identical code. Leaf k-means (14.5 s of 126 s) and the rest of installation are where more recluster time would have to come from.
 
 Cost: two on-demand 2xlarge hosts for about 1.1 hours each (about $1 plus EBS). Terminated; the key pair, security group, and `tmp/xb1-*` S3 prefixes are deleted.
+
+## Round AS1: certifying a batch of recluster assignments with one distance check (killed at the measure-first gate)
+
+Sol's 01:25 idea #3: group nearby rows into batches with a center `c` and radius `r`, and skip per-row scoring when
+`d(c, best) + r < d(c, rival) - r` for every rival in the candidate set. Measured 2026-11-30 on this VM, in process, on the first
+**500,000 NQ vectors** (1,024-d f16, cosine-prepared; the largest sample that kept the run small), with the real recluster first
+pass (`assign_leaves` replay: 32 coarse cells, 2,486 leaves of about 200 rows, 12 group probes per row). The hook is
+`experiment::as1_measure` (test-only, off unless `AS1_MEASURE` is set). It checks every 8th leaf (60,906 rows). Each batch is checked against the union of its rows'
+candidate leaves, and the bound is the plain triangle inequality with **no float-error slack**, which can only make certification
+look easier than the real certificate would.
+
+Two batchings: **oracle** (the best case: rows already known to share a final leaf, greedily grouped by exact pairwise distance,
+which no real pass has for free) and **consecutive** (rows in first-pass order, which costs nothing to build).
+
+| Batching | Batch rows | Rows certified | Modeled first-pass cost vs today (1.0) |
+| --- | ---: | ---: | ---: |
+| Oracle | 8 | 0.304% | 2.18 |
+| Oracle | 16 | 0.189% | 2.08 |
+| Oracle | 32 | 0.064% | 2.01 |
+| Oracle | 64 | 0.003% | 1.97 |
+| Consecutive | 8 | 0.054% | 1.32 |
+| Consecutive | 16 | 0.031% | 1.21 |
+| Consecutive | 32 | 0.012% | 1.14 |
+| Consecutive | 64 | 0.003% | 1.09 |
+
+The model counts distance evaluations: today every row scores its own candidate set; the new path adds the batch build
+(oracle: pairwise distances within a leaf), the center and radius, one center check per batch candidate, and scores every
+uncertified row as today. It excludes today's group routing, which is optimistic for the idea.
+
+**Why it fails.** In 1,024 dimensions a batch's radius is about as large as a row's distance to its own leaf center, while the
+nearest and second-nearest leaf centers are close in ratio (distance concentration). The bound needs the gap between them to
+exceed `2r`, which almost never holds, even for the tightest possible batches, and larger batches only widen `r`. (Three of the
+certified rows disagreed with the first pass because the batch's candidate union was larger than the row's own block union,
+another reason the exact version would have needed more care.) Pass bar: modeled time at most 0.6 times today's; the best arm is
+1.09 times (worse than today), so the round **stops at the kill test**. No production code changed, and no EC2 was used.
+
+Side finding: with this 500K prefix, one row comes out of the first pass unassigned (`u32::MAX`, probably a zero or non-finite
+vector), and the refine step then indexes with it and panics in the replay. Not touched here (outside this round's scope).

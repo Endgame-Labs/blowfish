@@ -125,6 +125,160 @@ fn replay_leaf_assignment() {
     println!("RR4 leaf seconds={elapsed:.6} threads={threads}");
 }
 
+/// Round AS1 kill test: how many rows would a batch (center, radius) certificate settle?
+/// Measured on the real first-pass output, with an optimistic oracle batching and a plain
+/// consecutive one. Squared-distance slack for float error is ignored (it only helps the bound).
+pub(super) fn as1_measure(
+    present: &[u32],
+    read_row: &(dyn Fn(u32, &mut Vec<u8>) -> Vec<f32> + Sync),
+    leaves: &[Vec<f32>],
+    leaf_of: &[u32],
+    row_leaves: &(dyn Fn(&[f32]) -> Vec<u32> + Sync),
+) {
+    if std::env::var_os("AS1_MEASURE").is_none() {
+        return;
+    }
+    let stride: usize = std::env::var("AS1_STRIDE")
+        .ok()
+        .map_or(8, |s| s.parse().unwrap());
+    let sizes = [8usize, 16, 32, 64];
+    let mut by_leaf: Vec<Vec<usize>> = vec![Vec::new(); leaves.len()];
+    for (p, l) in leaf_of.iter().enumerate() {
+        if *l != u32::MAX {
+            by_leaf[*l as usize].push(p);
+        }
+    }
+    let d2 = |a: &[f32], b: &[f32]| -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+            .sum()
+    };
+    // [strategy][size] = (rows, certified, wrong, batches, sets_total, row_sets, build_evals, ratio_sum)
+    type Acc = [[[f64; 8]; 4]; 2];
+    let acc: Acc = by_leaf
+        .par_iter()
+        .enumerate()
+        .filter(|(l, rows)| l % stride == 0 && rows.len() >= 8)
+        .map_init(Vec::new, |buf, (leaf, rows)| {
+            let vecs: Vec<Vec<f32>> = rows.iter().map(|p| read_row(present[*p], buf)).collect();
+            let sets: Vec<Vec<u32>> = vecs.iter().map(|v| row_leaves(v)).collect();
+            let n = vecs.len();
+            let mut pair = vec![vec![0f64; n]; n];
+            for i in 0..n {
+                for j in i + 1..n {
+                    pair[i][j] = d2(&vecs[i], &vecs[j]);
+                    pair[j][i] = pair[i][j];
+                }
+            }
+            let mut acc: Acc = [[[0.; 8]; 4]; 2];
+            for (si, &b) in sizes.iter().enumerate() {
+                for strat in 0..2 {
+                    let mut batches: Vec<Vec<usize>> = Vec::new();
+                    if strat == 0 {
+                        let mut left: Vec<usize> = (0..n).collect();
+                        while !left.is_empty() {
+                            let seed = left[0];
+                            left.sort_by(|x, y| pair[seed][*x].total_cmp(&pair[seed][*y]));
+                            let take = b.min(left.len());
+                            batches.push(left.drain(..take).collect());
+                        }
+                    } else {
+                        batches = (0..n)
+                            .collect::<Vec<_>>()
+                            .chunks(b)
+                            .map(<[usize]>::to_vec)
+                            .collect();
+                    }
+                    let a = &mut acc[strat][si];
+                    if strat == 0 {
+                        a[6] += (n * (n - 1) / 2) as f64;
+                    }
+                    for batch in batches {
+                        let dims = vecs[0].len();
+                        let mut c = vec![0f64; dims];
+                        for &i in &batch {
+                            for (s, x) in c.iter_mut().zip(&vecs[i]) {
+                                *s += f64::from(*x);
+                            }
+                        }
+                        let c: Vec<f32> =
+                            c.iter().map(|s| (*s / batch.len() as f64) as f32).collect();
+                        let r = batch
+                            .iter()
+                            .map(|i| d2(&vecs[*i], &c))
+                            .fold(0f64, f64::max)
+                            .sqrt();
+                        let mut union: Vec<u32> = batch
+                            .iter()
+                            .flat_map(|i| sets[*i].iter().copied())
+                            .collect();
+                        union.sort_unstable();
+                        union.dedup();
+                        let mut best = (f64::INFINITY, u32::MAX);
+                        let mut second = f64::INFINITY;
+                        for l in &union {
+                            let d = d2(&c, &leaves[*l as usize]).sqrt();
+                            if d < best.0 {
+                                second = best.0;
+                                best = (d, *l);
+                            } else if d < second {
+                                second = d;
+                            }
+                        }
+                        a[0] += batch.len() as f64;
+                        a[3] += 1.;
+                        a[4] += union.len() as f64;
+                        a[5] += batch.iter().map(|i| sets[*i].len() as f64).sum::<f64>();
+                        a[7] += (second - best.0) / (2. * r).max(1e-12) * batch.len() as f64;
+                        if second - r > best.0 + r {
+                            a[1] += batch.len() as f64;
+                            a[2] += batch
+                                .iter()
+                                .filter(|i| leaf_of[rows[**i]] != best.1)
+                                .count() as f64;
+                        }
+                    }
+                }
+            }
+            let _ = leaf;
+            acc
+        })
+        .reduce(
+            || [[[0.; 8]; 4]; 2],
+            |mut x, y| {
+                for s in 0..2 {
+                    for z in 0..4 {
+                        for k in 0..8 {
+                            x[s][z][k] += y[s][z][k];
+                        }
+                    }
+                }
+                x
+            },
+        );
+    for (strat, name) in ["oracle", "consecutive"].iter().enumerate() {
+        for (si, b) in sizes.iter().enumerate() {
+            let a = acc[strat][si];
+            // Cost in distance evaluations: today every row scores its own candidate set.
+            // New: build (pairwise), batch center and radius (rows evals), one center check per
+            // batch candidate, and the uncertified rows scored as today.
+            let today = a[5];
+            let uncertified_share = 1. - a[1] / a[0];
+            let new = a[6] + a[0] + a[4] + today * uncertified_share;
+            println!(
+                "AS1 strategy={name} batch={b} rows={} certified={:.4}% wrong_when_certified={} mean_gap_over_2r={:.3} build_evals_per_row={:.1} modeled_pass_ratio={:.3}",
+                a[0],
+                100. * a[1] / a[0],
+                a[2],
+                a[7] / a[0],
+                a[6] / a[0],
+                new / today
+            );
+        }
+    }
+}
+
 pub(super) fn perf_control(enable: bool) {
     static PASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let Some(path) = std::env::var_os("RR4_PERF_CONTROL") else {
