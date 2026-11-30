@@ -326,6 +326,9 @@ async fn idfilter_rejects_absent_ids_without_opening_the_id_list() {
     )
     .await
     .unwrap();
+    // These IDs are a consecutive run, which needs no filter at all; the filter is for a segment
+    // built before the run was recorded (or with a gap), so this test drops the record.
+    segment.consecutive_ids_from = None;
     let wanted = BTreeSet::from([Id::Uint(2000)]);
     segment.files.get_mut("ids").unwrap().key = "deliberately-unreadable-ids".into();
     assert!(
