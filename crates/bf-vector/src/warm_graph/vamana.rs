@@ -271,6 +271,7 @@ pub(super) fn build(
     bits: &super::binary::Bits,
     entry: u32,
     plan: &Plan,
+    between_passes: &mut dyn FnMut(&[RwLock<Neighbors>], &PassProfile) -> crate::Result<()>,
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> crate::Result<(Vec<RwLock<Neighbors>>, Vec<PassProfile>)> {
     let n = v.scales.len();
@@ -303,7 +304,7 @@ pub(super) fn build(
         seed ^= seed << 17;
         ids.swap(i, seed as usize % (i + 1));
     }
-    for pass in &plan.passes {
+    for (index, pass) in plan.passes.iter().enumerate() {
         let pass_started = Instant::now();
         let totals = Totals::default();
         let from = ((n as f64 * pass.from) as usize).min(n);
@@ -457,6 +458,10 @@ pub(super) fn build(
             pushes: get(&totals.pushes),
             scores: get(&totals.scores),
         });
+        if index + 1 < plan.passes.len() {
+            // Every list is at the degree bound and no worker holds a lock: a consistent graph.
+            between_passes(&links, &profiles[index])?;
+        }
     }
     Ok((links, profiles))
 }
@@ -531,16 +536,30 @@ mod tests {
         let checks = AtomicUsize::new(0);
         let bits = super::super::binary::Bits::new(&codes, &|| false).unwrap();
         let result = pool.install(|| {
-            build(&codes, &bits, 0, &Plan::production(), &|| {
-                checks.fetch_add(1, Ordering::Relaxed) >= 2000
-            })
+            build(
+                &codes,
+                &bits,
+                0,
+                &Plan::production(),
+                &mut |_, _| Ok(()),
+                &|| checks.fetch_add(1, Ordering::Relaxed) >= 2000,
+            )
         });
         assert!(
             matches!(result, Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
         );
         assert!(checks.load(Ordering::Relaxed) >= 2000);
         let (nodes, _) = pool
-            .install(|| build(&codes, &bits, 0, &Plan::production(), &|| false))
+            .install(|| {
+                build(
+                    &codes,
+                    &bits,
+                    0,
+                    &Plan::production(),
+                    &mut |_, _| Ok(()),
+                    &|| false,
+                )
+            })
             .unwrap();
         assert_eq!(nodes.len(), n);
         assert!(std::mem::size_of::<RwLock<Neighbors>>() <= 280);

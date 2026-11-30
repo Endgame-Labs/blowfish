@@ -1,8 +1,13 @@
-use super::{HotGraph, check, quant, vamana};
+use super::{
+    HotGraph, check, quant,
+    vamana::{self, Neighbors},
+};
 use crate::{Error, Result, rabitq::RaBitQ};
 use half::f16;
 use numkong::Dot;
+use parking_lot::RwLock;
 use rayon::prelude::*;
+use std::sync::Arc;
 /// Rows one pool task encodes at a time.
 const BLOCK_ROWS: usize = 64;
 /// The encoded form of a block of consecutive source rows.
@@ -170,8 +175,20 @@ impl HotGraphBuilder {
     /// rounds use it to build a graph after fewer passes or at another beam.
     #[doc(hidden)]
     pub fn finish_with(
+        self,
+        plan: &vamana::Plan,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<(HotGraph, Vec<vamana::PassProfile>)> {
+        self.finish_staged(plan, |_| Ok(()), cancelled)
+    }
+    /// Build as [`HotGraphBuilder::finish`] does, but hand `first` a complete, servable graph the
+    /// moment the first pass has finished (Round G41), then run the remaining passes and return the
+    /// final graph. The two graphs share their codes and one-bit codes, and nothing the later
+    /// passes do changes the first graph. Returns after the last pass.
+    pub fn finish_staged(
         mut self,
         plan: &vamana::Plan,
+        mut first: impl FnMut(HotGraph) -> Result<()>,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Result<(HotGraph, Vec<vamana::PassProfile>)> {
         check(cancelled)?;
@@ -188,7 +205,8 @@ impl HotGraphBuilder {
             return Err(Error::InvalidInput("duplicate tier row".into()));
         }
         drop(sorted);
-        let codes = self.codes;
+        let count = self.count;
+        let codes = Arc::new(self.codes);
         let norm = self.sum.iter().map(|x| x * x).sum::<f64>().sqrt();
         let center = if norm > 0. {
             self.sum.iter().map(|x| (x / norm) as f32).collect()
@@ -197,7 +215,7 @@ impl HotGraphBuilder {
         };
         let (query, scale) = codes.prepare(&center);
         let mut best = (0, f32::INFINITY);
-        for id in 0..self.count as u32 {
+        for id in 0..count as u32 {
             check(cancelled)?;
             let distance = codes.score(&query, scale, id);
             if distance < best.1 {
@@ -205,56 +223,99 @@ impl HotGraphBuilder {
             }
         }
         let started = std::time::Instant::now();
-        let bits = super::binary::Bits::new(&codes, cancelled)?;
+        let bits = Arc::new(super::binary::Bits::new(&codes, cancelled)?);
         let bits_seconds = started.elapsed().as_secs_f64();
-        let (nodes, passes) = vamana::build(&codes, &bits, best.0, plan, cancelled)?;
-        let layout_started = std::time::Instant::now();
-        let mut links = Vec::with_capacity(self.count);
-        let mut degrees = Vec::with_capacity(self.count);
-        for (id, neighbors) in nodes.into_iter().enumerate() {
-            check(cancelled)?;
-            let neighbors = neighbors.into_inner();
-            let mut row = [0; 34];
-            let mut count = neighbors.as_slice().len();
-            row[..count].copy_from_slice(neighbors.as_slice());
-            for other in [(id + 1) % self.count, (id + self.count - 1) % self.count] {
-                if other != id && !row[..count].contains(&(other as u32)) {
-                    row[count] = other as u32;
-                    count += 1;
-                }
-            }
-            links.push(row);
-            degrees.push(count as u8);
-        }
         let rows = std::mem::take(&mut self.rows);
         // A dense row-to-node table when tier row numbers are within 4x the node count.
         let top = rows.iter().max().map_or(0, |m| *m as usize + 1);
-        let mut nodes = Vec::new();
-        if top <= self.count.saturating_mul(4) {
-            nodes = vec![u32::MAX; top];
+        let mut table = Vec::new();
+        if top <= count.saturating_mul(4) {
+            table = vec![u32::MAX; top];
             for (node, row) in rows.iter().enumerate() {
-                nodes[*row as usize] = node as u32;
+                table[*row as usize] = node as u32;
             }
         }
+        let norms = std::mem::take(&mut self.norms);
+        let encode = self.encode_seconds;
+        let dims = self.dims;
+        let entry = best.0;
+        let graph_of = |lists: &mut dyn Iterator<Item = Neighbors>,
+                        phases: super::BuildPhases,
+                        rows: Vec<u32>,
+                        nodes: Vec<u32>,
+                        norms: Vec<crate::CosineNorm>|
+         -> Result<HotGraph> {
+            let mut links = Vec::with_capacity(count);
+            let mut degrees = Vec::with_capacity(count);
+            for (id, neighbors) in lists.enumerate() {
+                check(cancelled)?;
+                let mut row = [0; 34];
+                let mut used = neighbors.as_slice().len();
+                row[..used].copy_from_slice(neighbors.as_slice());
+                for other in [(id + 1) % count, (id + count - 1) % count] {
+                    if other != id && !row[..used].contains(&(other as u32)) {
+                        row[used] = other as u32;
+                        used += 1;
+                    }
+                }
+                links.push(row);
+                degrees.push(used as u8);
+            }
+            Ok(HotGraph {
+                phases,
+                dims,
+                rows,
+                nodes,
+                links,
+                degrees,
+                entries: vec![entry],
+                codes: codes.clone(),
+                bits: bits.clone(),
+                norms,
+            })
+        };
+        let (lists, passes) = vamana::build(
+            &codes,
+            &bits,
+            entry,
+            plan,
+            &mut |lists, pass| {
+                let layout = std::time::Instant::now();
+                let phases = super::BuildPhases {
+                    encode,
+                    bits: bits_seconds,
+                    pass1: pass.wall,
+                    pass2: 0.,
+                    layout: 0.,
+                };
+                let mut graph = graph_of(
+                    &mut lists.iter().map(|row| *row.read()),
+                    phases,
+                    rows.clone(),
+                    table.clone(),
+                    norms.clone(),
+                )?;
+                graph.phases.layout = layout.elapsed().as_secs_f64();
+                first(graph)
+            },
+            cancelled,
+        )?;
+        let layout_started = std::time::Instant::now();
         let phases = super::BuildPhases {
-            encode: self.encode_seconds,
+            encode,
             bits: bits_seconds,
             pass1: passes.first().map_or(0., |p| p.wall),
             pass2: passes.get(1).map_or(0., |p| p.wall),
-            layout: layout_started.elapsed().as_secs_f64(),
+            layout: 0.,
         };
-        let graph = HotGraph {
+        let mut graph = graph_of(
+            &mut lists.into_iter().map(RwLock::into_inner),
             phases,
-            dims: self.dims,
             rows,
-            nodes,
-            links,
-            degrees,
-            entries: vec![best.0],
-            codes,
-            bits,
-            norms: std::mem::take(&mut self.norms),
-        };
+            table,
+            norms,
+        )?;
+        graph.phases.layout = layout_started.elapsed().as_secs_f64();
         Ok((graph, passes))
     }
 }

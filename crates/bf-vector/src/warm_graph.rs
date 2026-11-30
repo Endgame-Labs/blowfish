@@ -13,7 +13,10 @@ use crate::{Error, Result, RoaringBitmap, rabitq};
 pub use builder::HotGraphBuilder;
 pub use quant::dot_i8;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 pub use vamana::{Pass, PassProfile, Plan};
 
 /// Rows of one scan chunk: the allowed rows split over two chunks per pool thread, but never
@@ -54,13 +57,13 @@ pub struct HotGraph {
     links: Vec<[u32; 34]>,
     degrees: Vec<u8>,
     entries: Vec<u32>,
-    codes: quant::Codes,
+    codes: Arc<quant::Codes>,
     norms: Vec<crate::CosineNorm>,
     /// Graph node of each tier row (`u32::MAX` where the tier row is not a node), or empty when
     /// the tier's row numbers are too sparse for a dense table. Serves [`HotGraph::scan`].
     nodes: Vec<u32>,
     /// One-bit codes, which screen the rows of a filtered scan.
-    bits: binary::Bits,
+    bits: Arc<binary::Bits>,
 }
 /// Reusable per-query exact visitation and bounded beam.
 pub struct HotScratch(navigation::Scratch);
@@ -433,6 +436,69 @@ mod tests {
         }
 
         assert!(graph.resident_bytes() < HotGraph::reservation(n, dims, 2).unwrap());
+    }
+    /// Round G41: a staged build hands over a servable graph after the first pass, and the graph it
+    /// returns after the last pass is a separate one (the first is unchanged by the later passes).
+    #[test]
+    fn a_staged_build_hands_over_a_servable_graph_after_the_first_pass() {
+        let (dims, n) = (16, 300);
+        let source = (0..n)
+            .map(|id| {
+                (0..dims)
+                    .map(|d| ((id * 23 + d * 41) as f32 * 0.113).sin())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut b = HotGraphBuilder::new(dims, n).unwrap();
+        let ids = (0..n as u32).collect::<Vec<_>>();
+        let packed = source
+            .iter()
+            .flatten()
+            .flat_map(|x| f16::from_f32(*x).to_le_bytes())
+            .collect::<Vec<_>>();
+        b.append(&ids, &packed, &|| false).unwrap();
+        let mut staged = Vec::new();
+        let (last, passes) = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| {
+                b.finish_staged(
+                    &Plan::production(),
+                    |graph| {
+                        staged.push(graph);
+                        Ok(())
+                    },
+                    &|| false,
+                )
+            })
+            .unwrap();
+        assert_eq!(passes.len(), 2);
+        assert_eq!(
+            staged.len(),
+            1,
+            "one hand-over, after the first of two passes"
+        );
+        let first = &staged[0];
+        assert_eq!((first.len(), last.len()), (n, n));
+        assert!(first.phases().pass1 > 0. && first.phases().pass2 == 0.);
+        assert!(last.phases().pass2 > 0.);
+        for graph in [first, &last] {
+            let mut scratch = graph.scratch();
+            let found = (0..n)
+                .step_by(7)
+                .filter(|&i| {
+                    let (hits, _) = graph
+                        .candidates(&source[i], 64, 10, None, &mut scratch)
+                        .unwrap();
+                    hits.contains(&(i as u32))
+                })
+                .count();
+            assert_eq!(found, (0..n).step_by(7).count());
+        }
+        // The two graphs share their codes rather than copying them.
+        assert!(Arc::ptr_eq(&first.codes, &last.codes));
+        assert!(Arc::ptr_eq(&first.bits, &last.bits));
     }
     #[test]
     fn scan_scores_only_allowed_rows_and_matches_a_brute_force_order() {
