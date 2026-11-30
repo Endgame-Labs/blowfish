@@ -154,8 +154,11 @@ def proc_cpu(pid):
 def delete_slice(mod, rem):
     ids = [i for i in range(2_681_468) if i % mod == rem and i not in dead]
     dead.update(ids)
-    for lo in range(0, len(ids), 20000):
-        post("/v2/namespaces/nq", {"deletes": ids[lo:lo + 20000]})
+    # Bigger chunks keep the repack trigger (20 percent of the tier masked) from firing in the middle of
+    # the deletes and installing a tier that is still 15 to 20 percent masked, which no graph serves.
+    chunk = int(os.environ.get("G40_CHUNK", "20000"))
+    for lo in range(0, len(ids), chunk):
+        post("/v2/namespaces/nq", {"deletes": ids[lo:lo + chunk]})
     return len(ids)
 
 
