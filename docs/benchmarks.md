@@ -23857,6 +23857,51 @@ New S3 connections per idle query: A 31.9 (0 in 6 of 20 runs), B 89.9 (the refil
 
 `crates/bf-storage/examples/c54_probe.rs` (`matrix`, `touch`, `region`, `warmth` modes), `bench/c54/analyze_matrix.py`, `h3.sh`, `warmth.sh`, `decay.sh`, `ab.sh`, `ann.sh`, `rest.sh`, `compare.py`, and `measure.py`. The candidate is in the history (commit "C54 WIP: rebuild the connection pool when a read ends a quiet spell") and reverted in the final tree.
 
+## Round G43: packing each graph node's data into one record (M4): killed, every packed or prefetching variant is 0.80 to 0.98 times as fast as the production walk, at identical results
+
+**Question (Neon, `briefs/ideas/2125-neon.md` #3):** `HotGraph` keeps one-bit codes, links, degrees, scales, and SQ8 codes in separate arrays, so each scored neighbor touches several distant memory regions. Lay each node out as one record (`[bits | scale, degree | links | SQ8 codes]`) and prefetch a few neighbors ahead. Kill line: no variant reaches 1.20 times in-process q/s at identical recall.
+
+**Setup:** the Apple M4 mini (16 GB, 10 cores), full BEIR NQ (2,681,468 rows, 1,024-d, 3,452 queries, `truth.npy`), release build of v0.1.106. `g43_pack` builds the production graph in process, copies it into packed records, and runs a copy of the serving walk over either layout with a configurable prefetch (an experiment module that was not merged; it is kept on the round's branch). Every variant takes the same steps as production: the harness asserts that each one returns the same hits and the same scored count as the production walk for all 3,452 queries, and the same top 10 after the exact rerank, so recall is identical by construction (0.9689 at `ef` 100, 0.9742 at `ef` 125; 776 and 904 nodes scored per query). 10 threads, 4 seconds per point, three runs per point in alternating order, median shown. "Walk" times the walk alone on prepared queries; "full" adds query rotation and the exact rerank (the rerank rows are gathered ahead of time, because 16 GB cannot also hold the 5.5 GB corpus).
+
+The packed record is 1,408 bytes (3.78 GB against the arrays' 3.43 GB): the links are 34 slots (32 plus the two ring links), so bits (128 B), scale and degree (8 B), and links (136 B) take 272 bytes, padded to 3 lines of 128 B, and the codes take 8 more. A tight variant (1,296 B, 3.48 GB, records not line-aligned) is also tried. Variant names: `soa` is the array layout in my copy of the walk (control), `aos` the packed record, `bN` a rolling one-bit prefetch N neighbors ahead (production issues the whole batch's one-bit prefetches first), `cN` the SQ8 prefetch lookahead (production: 3), `i` prefetches the links of nodes entering the beam, `aost` the tight record.
+
+| Variant | `ef` 100 walk q/s | vs production | `ef` 100 full q/s | vs production | `ef` 125 walk q/s | vs production | `ef` 125 full vs production |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| production | 44,710 | 1.000 | 36,997 | 1.000 | 37,132 | 1.000 | 1.000 |
+| `soa` (control copy) | 43,733 | 0.978 | 36,036 | 0.974 | 36,258 | 0.976 | 0.982 |
+| `soa:b4` | 41,662 | 0.932 | 34,440 | 0.931 | 34,386 | 0.926 | 0.942 |
+| `soa:b4:i` | 41,479 | 0.928 | 34,448 | 0.931 | 32,619 | 0.878 | 0.949 |
+| `aos` | 41,909 | 0.937 | 35,559 | 0.961 | 35,393 | 0.953 | 0.963 |
+| `aos:b2` | 39,188 | 0.876 | 33,269 | 0.899 | 32,834 | 0.884 | 0.908 |
+| `aos:b4` | 40,247 | 0.900 | 33,950 | 0.918 | 33,349 | 0.898 | 0.934 |
+| `aos:b6` | 40,855 | 0.914 | 34,479 | 0.932 | 34,140 | 0.919 | 0.946 |
+| `aos:b8` | 41,312 | 0.924 | 34,994 | 0.946 | 34,549 | 0.930 | 0.955 |
+| `aos:b4:i` | 39,216 | 0.877 | 34,042 | 0.920 | 33,422 | 0.900 | 0.929 |
+| `aost:b4` (tight) | 35,782 | 0.800 | 31,202 | 0.843 | 30,457 | 0.820 | 0.850 |
+
+(In both runs, one of the three full-path runs of some arms was 20 to 40 percent low while something else was using the Mac; the medians above ignore it. The three walk runs of one arm agree to within 1.5 percent where the machine was quiet.) Walk-only is 82 to 87 percent of the full path's time, matching G42's 81 percent.
+
+A second run (`ef` 100, walk only, a different graph build, so ratios only) asks whether memory latency matters at all:
+
+| Variant | Walk q/s | vs production |
+|---|---:|---:|
+| production | 45,115 | 1.000 |
+| `soa:c0` (no SQ8 prefetch) | 34,389 | 0.762 |
+| `soa:c6` (SQ8 lookahead 6) | 44,500 | 0.986 |
+| `aos:c0` | 36,129 | 0.801 |
+| `aos:c6` | 42,520 | 0.942 |
+
+### Result
+
+**Killed: the best variant is 0.98 times the production walk (the control copy of it), and the packed record is 0.94 to 0.96 times.** The pass line was 1.20 times, and the brief's model was 1.35 to 1.55 times.
+
+- The existing SQ8 prefetch (three nodes ahead, issued only for neighbors the one-bit screen keeps) already captures the latency win: removing it costs 24 percent in the array layout, but looking twice as far ahead gains nothing (0.986). So the walk is not waiting on the SQ8 rows' memory any longer, and putting those rows next to the bits and links cannot save a stall that is not there.
+- The packed record is slower, not faster, even with the same prefetch. The record's stride puts the one-bit rows 1,408 bytes apart instead of 128. I did not measure why this costs 2 to 6 percent (no cache counters); the likely causes are that the dense one-bit array caches better and suits the hardware prefetcher, and that 10 percent more bytes are resident. The tight record, with unaligned lines, is worse still (0.80 to 0.85).
+- A rolling one-bit prefetch is worse than prefetching the whole batch first (0.90 to 0.93 against 0.98 for the same walk): the batch is at most about 30 neighbors, the whole batch fits in flight, and issuing the prefetches one at a time delays the first Hamming distance. Prefetching the links of nodes that enter the beam also does not help.
+- Together with G42 (score-ahead and wider expansion both killed), this puts the walk's remaining time in compute, not stalls: the SDOT scoring (23 percent), the one-bit Hamming screen, the beam's sorted insert (8 percent), and the loop's branches. A different lever is needed: for example a bounded heap or batched merge for the beam insert (G42's note), or a cheaper screen.
+
+Costs: nothing ships, there is no production change, and no bucket writes or EC2 were used. The experiment module was not merged: it lives on the round's branch, where G44 builds on it. The corpus was fetched to the Mac with presigned URLs (5.5 GB); the Mac's run directory is deleted and nothing of mine runs there.
+
 ## Round C55: does reading a leaf's codes warm its exact vectors on S3? (yes, within about 2 MiB, both directions, for about a second; a layout with each leaf's vectors next to its codes models at about 34 ms, 11 percent, off a cold 10M ANN query)
 
 **Answer: the kill test passes.** On S3, reading a range makes the bytes within 2 MiB of it, before or after, fast (time to first byte p50 23 to 33 ms against 65 to 95 ms for a far range) from 20 ms to at least 1 s later, whatever the first read's size (8 KiB to 256 KiB). The warmth is gone by 3 s, and it does not reach 16 MiB. In the retained C5 10M layout the exact vectors sit 25 to 500 MiB after the codes, so today's rerank wave gets none of it. Modeled on 13 real cold queries, laying out each leaf's vectors right after its codes (one leaf a unit) saves a median 34 ms of about 282 (11 percent), at about 3 times as many code GETs. No format change was made; Kyle decides that.
