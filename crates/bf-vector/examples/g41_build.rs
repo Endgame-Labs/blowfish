@@ -3,7 +3,7 @@
 //! a query makes, and in-process queries a second on the same graph.
 //! Usage: g41_build DATA_DIR  (corpus.f16, queries.npy, truth.npy)
 //! Env: ROWS (all), BUILD_THREADS (3), SERVE_THREADS (8), SECONDS (4), EFS ("64,80,100,125,157,197,247"),
-//! PLAN ("1.0:64,1.2:64"; each pass `alpha:beam[:from:to[:retry_below:retry_beam]]`).
+//! PLAN ("1.0:64,1.2:64"; each pass `alpha:beam[:from:to]`).
 #[allow(dead_code)]
 #[path = "g3/data.rs"]
 mod data;
@@ -25,10 +25,6 @@ fn parse_plan(spec: &str) -> Plan {
             if f.len() >= 4 {
                 pass.from = f[2].parse().unwrap();
                 pass.to = f[3].parse().unwrap();
-            }
-            if f.len() >= 6 {
-                pass.retry_below = f[4].parse().unwrap();
-                pass.retry_beam = f[5].parse().unwrap();
             }
             pass
         })
@@ -91,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cpu = (p.search_ns + p.dist_ns + p.own_ns + p.reverse_ns) as f64 / 1e9;
         let s = |x: u64| x as f64 / 1e9;
         println!(
-            "PASS {i} wall={:.1}s cpu(sum of parts)={cpu:.1}s search={:.1} dist={:.1} own(lock+prune)={:.1} reverse={:.1} (lock_wait={:.1} overflow_prune={:.1}) cleanup={:.1} | points={} retries={} overflows={} pushes={} scores/pt={:.0}",
+            "PASS {i} wall={:.1}s cpu(sum of parts)={cpu:.1}s search={:.1} dist={:.1} own(lock+prune)={:.1} reverse={:.1} (lock_wait={:.1} overflow_prune={:.1}) cleanup={:.1} | points={} overflows={} pushes={} scores/pt={:.0}",
             p.wall,
             s(p.search_ns),
             s(p.dist_ns),
@@ -101,10 +97,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s(p.overflow_ns),
             s(p.cleanup_ns),
             p.points,
-            p.retries,
             p.overflows,
             p.pushes,
-            p.scores as f64 / (p.points + p.retries).max(1) as f64
+            p.scores as f64 / p.points.max(1) as f64
         );
     }
     let ph = graph.phases();

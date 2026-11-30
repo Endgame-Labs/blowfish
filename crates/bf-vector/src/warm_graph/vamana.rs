@@ -57,6 +57,8 @@ pub(super) const DEGREE: usize = 32;
 /// Construction beam width, steered by one-bit Hamming distance. Round GB1 measured this
 /// matching or beating exact SQ8 steering at the same width on recall, with far fewer row reads.
 pub(super) const BEAM: usize = 64;
+/// Construction beam of the second pass; see [`Plan::production`].
+const SECOND_BEAM: usize = 24;
 #[derive(Clone, Copy)]
 pub(super) struct Neighbors {
     ids: [u32; DEGREE * 2],
@@ -151,11 +153,6 @@ pub struct Pass {
     pub from: f64,
     /// The end of that slice.
     pub to: f64,
-    /// A point whose pruned list is shorter than `retry_below` searches again at `retry_beam`
-    /// (0 disables the retry).
-    pub retry_below: usize,
-    /// The wider beam of the retry.
-    pub retry_beam: usize,
 }
 impl Pass {
     /// A pass over every row.
@@ -165,8 +162,6 @@ impl Pass {
             beam,
             from: 0.,
             to: 1.,
-            retry_below: 0,
-            retry_beam: 0,
         }
     }
 }
@@ -177,10 +172,19 @@ pub struct Plan {
     pub passes: Vec<Pass>,
 }
 impl Plan {
-    /// Two full passes at beam 64: alpha 1.0, then 1.2.
+    /// Alpha 1.0 at beam 64, then alpha 1.2 at beam 24.
+    ///
+    /// Round G41 measured on the 2.68M-row NQ fixture (three workers, recall@10 at effort 100 from
+    /// a 3,452-query exact truth): the first pass needs the wide beam (at beam 32 the graph reads
+    /// 0.927 and at 24 it reads 0.909, against 0.960), but the second pass starts from a graph that
+    /// already navigates, and a beam of 24 finishes it in 45 s instead of 97 with the same recall
+    /// (0.9698 against 0.9694 to 0.9709 for two builds at beam 64). Retrying the rows whose pruning
+    /// leaves fewer than 12 or 16 links at beam 64 changed nothing measurable (0.9691 to 0.9727,
+    /// inside the spread between builds), and a point keeps its current neighbors in the pool it
+    /// prunes, so no row loses the links the first pass gave it.
     pub fn production() -> Self {
         Self {
-            passes: vec![Pass::full(1., BEAM), Pass::full(1.2, BEAM)],
+            passes: vec![Pass::full(1., BEAM), Pass::full(1.2, SECOND_BEAM)],
         }
     }
 }
@@ -205,8 +209,6 @@ pub struct PassProfile {
     pub cleanup_ns: u64,
     /// Points inserted.
     pub points: u64,
-    /// Searches repeated at the retry beam.
-    pub retries: u64,
     /// Reverse edges that found the target's list full and pruned it.
     pub overflows: u64,
     /// Reverse edges appended to a list with room.
@@ -224,7 +226,6 @@ struct Totals {
     lock_wait: AtomicU64,
     overflow: AtomicU64,
     points: AtomicU64,
-    retries: AtomicU64,
     overflows: AtomicU64,
     pushes: AtomicU64,
     scores: AtomicU64,
@@ -238,7 +239,6 @@ struct Local {
     lock_wait: u64,
     overflow: u64,
     points: u64,
-    retries: u64,
     overflows: u64,
     pushes: u64,
     scores: u64,
@@ -257,7 +257,6 @@ impl Drop for Meter<'_> {
         t.lock_wait.fetch_add(l.lock_wait, Ordering::Relaxed);
         t.overflow.fetch_add(l.overflow, Ordering::Relaxed);
         t.points.fetch_add(l.points, Ordering::Relaxed);
-        t.retries.fetch_add(l.retries, Ordering::Relaxed);
         t.overflows.fetch_add(l.overflows, Ordering::Relaxed);
         t.pushes.fetch_add(l.pushes, Ordering::Relaxed);
         t.scores.fetch_add(l.scores, Ordering::Relaxed);
@@ -266,12 +265,15 @@ impl Drop for Meter<'_> {
 fn ns(since: Instant) -> u64 {
     since.elapsed().as_nanos() as u64
 }
+/// Called after every pass but the last, with the adjacency and what the pass spent.
+pub(super) type BetweenPasses<'a> =
+    dyn FnMut(&[RwLock<Neighbors>], &PassProfile) -> crate::Result<()> + 'a;
 pub(super) fn build(
     v: &Codes,
     bits: &super::binary::Bits,
     entry: u32,
     plan: &Plan,
-    between_passes: &mut dyn FnMut(&[RwLock<Neighbors>], &PassProfile) -> crate::Result<()>,
+    between_passes: &mut BetweenPasses<'_>,
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> crate::Result<(Vec<RwLock<Neighbors>>, Vec<PassProfile>)> {
     let n = v.scales.len();
@@ -324,8 +326,8 @@ pub(super) fn build(
                     return;
                 }
                 let own = bits.row(point);
-                let mut beam = pass.beam;
-                loop {
+                {
+                    let beam = pass.beam;
                     let t = Instant::now();
                     w.expanded.clear();
                     let Work {
@@ -373,19 +375,9 @@ pub(super) fn build(
                         }
                     }
                     w.prune(v, point, degree, pass.alpha);
-                    if pass.retry_beam > beam && w.picked.len() < pass.retry_below {
-                        // Too few links survived the short search: keep the old list and search
-                        // again, wider.
-                        drop(current);
-                        m.local.own += ns(t);
-                        m.local.retries += 1;
-                        beam = pass.retry_beam;
-                        continue;
-                    }
                     current.replace(&w.picked);
                     drop(current);
                     m.local.own += ns(t);
-                    break;
                 }
                 let t = Instant::now();
                 w.targets.clear();
@@ -453,7 +445,6 @@ pub(super) fn build(
             overflow_ns: get(&totals.overflow),
             cleanup_ns: get(&cleanup_ns),
             points: get(&totals.points),
-            retries: get(&totals.retries),
             overflows: get(&totals.overflows),
             pushes: get(&totals.pushes),
             scores: get(&totals.scores),
