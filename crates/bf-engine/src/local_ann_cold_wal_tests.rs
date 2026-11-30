@@ -156,6 +156,7 @@ impl Fixture {
             format: bf_wal::TIER_FORMAT_VERSION,
             coarse: None,
             coarse_rows: 0,
+            leaf_rows: 0,
         };
         let manifest = Manifest {
             format_version: bf_wal::MANIFEST_FORMAT_VERSION,

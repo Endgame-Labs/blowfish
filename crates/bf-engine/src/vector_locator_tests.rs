@@ -722,7 +722,7 @@ async fn statistics_and_filtered_warmup_use_covering_vectors_after_restart() {
     );
     assert_eq!(
         decision,
-        crate::auto_recluster::Decision::Build("vector".into(), "masked")
+        crate::auto_recluster::Decision::Build("vector".into(), "shrunk")
     );
 }
 

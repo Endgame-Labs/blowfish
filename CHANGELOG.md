@@ -4,6 +4,13 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.97] - 2026-11-29
+
+### Changed
+
+- Deleted vectors are reclaimed by repacking: once a fifth of an IVF tier is masked, the auto-recluster rewrites its slabs without the dead rows and keeps the trained centroids, instead of rebuilding the tier. On 10M rows with 40 percent deleted that takes 68 s instead of 1,555 s (22.9 times faster) and writes half the bytes, with recall@10 0.974 (the masked tier: 0.970). When a base holds under half the rows its leaves were trained on, it is rebuilt over the live rows instead. The masked rebuild is gone.
+- A base build now records the rows its leaves were trained on (`leaf_rows` in the manifest). Once a base build has written it, v0.1.96 and older cannot read that manifest, so do not roll back past this release after it has run a base build.
+
 ## [0.1.96] - 2026-11-29
 
 ### Changed
@@ -708,7 +715,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.96...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.97...HEAD
+[0.1.97]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.97
 [0.1.96]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.96
 [0.1.95]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.95
 [0.1.94]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.94
