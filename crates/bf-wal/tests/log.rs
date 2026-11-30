@@ -807,6 +807,8 @@ mod listing {
     struct Listing {
         inner: Arc<InMemory>,
         lists: AtomicUsize,
+        /// `wal-data/` listings.
+        data_lists: AtomicUsize,
         hide: Mutex<Option<Hide>>,
         fail: bool,
         after: Mutex<Option<After>>,
@@ -851,15 +853,24 @@ mod listing {
         }
         fn list(&self, p: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             let is_wal = p.is_some_and(|p| p.as_ref().ends_with("/wal"));
+            // The cold listing reads `wal-data/`: failing, stalling, and the side effect apply to it too.
+            let is_data = p.is_some_and(|p| p.as_ref().ends_with("/wal-data"));
             let (inner, prefix) = (self.inner.clone(), p.cloned());
-            let (fail, hide) = (self.fail && is_wal, self.hide.lock().unwrap().clone());
-            let after = if is_wal {
+            let (fail, hide) = (
+                self.fail && (is_wal || is_data),
+                self.hide.lock().unwrap().clone(),
+            );
+            if is_wal {
                 self.lists.fetch_add(1, Ordering::SeqCst);
+            } else if is_data {
+                self.data_lists.fetch_add(1, Ordering::SeqCst);
+            }
+            let after = if is_wal || is_data {
                 self.after.lock().unwrap().take()
             } else {
                 None
             };
-            let stall = is_wal
+            let stall = (is_wal || is_data)
                 && self
                     .stall
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -906,6 +917,7 @@ mod listing {
         let backend = Arc::new(Listing {
             inner: inner.clone(),
             lists: AtomicUsize::new(0),
+            data_lists: AtomicUsize::new(0),
             hide: Mutex::new(hide),
             fail,
             after: Mutex::new(None),
@@ -1042,6 +1054,7 @@ mod listing {
                 Arc::new(Listing {
                     inner: inner.clone(),
                     lists: AtomicUsize::new(0),
+                    data_lists: AtomicUsize::new(0),
                     hide: Mutex::new(None),
                     fail: false,
                     after: Mutex::new(None),
@@ -1194,20 +1207,145 @@ mod listing {
         assert_eq!(listed.is_err(), plain.is_err());
     }
 
-    #[tokio::test]
-    async fn a_truncated_listing_is_ignored() {
-        let f = fixture(false, None).await;
-        // More slots than one listing page: the page ends before the tail.
-        for seq in 1..=1_010 {
-            let entry = document_entry(format!("{seq}-small"));
+    /// Append external payload entries `range` (each tagged with its slot).
+    async fn append_payloads(wal: &Wal, range: std::ops::RangeInclusive<u64>) {
+        for seq in range {
             assert_eq!(
-                f.wal.append(seq, &entry).await.unwrap(),
+                wal.append(seq, &external_entry(seq as usize))
+                    .await
+                    .unwrap(),
                 CreateResult::Created
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_truncated_listing_is_ignored() {
+        let f = fixture(false, None).await;
+        // More unreclaimed payloads than one listing page: the page ends before the tail.
+        append_payloads(&f.wal, 1..=1_010).await;
         assert_contiguous(&listed_tail(&f.wal, 1_000).await, 1_001, 1_010);
         assert_contiguous(&listed_tail(&f.wal, 5).await, 6, 1_010);
         assert!(listed_tail(&f.wal, 1_010).await.is_empty());
+    }
+
+    /// A namespace with a long history: `history` commit slots, all checkpointed and reclaimed by
+    /// GC, so `wal/` holds every slot while `wal-data/` is empty again.
+    async fn old_fixture(history: u64) -> Fixture {
+        let f = fixture(false, None).await;
+        append_payloads(&f.wal, 1..=history).await;
+        f.wal.prune_payloads(history).await.unwrap();
+        assert!(f.inner.list(None).count().await > history as usize);
+        f
+    }
+
+    #[tokio::test]
+    async fn an_old_namespace_finds_its_payload_tail_from_wal_data_alone() {
+        // 1,200 slots in the log's life: a `wal/` listing page would be truncated, `wal-data/`
+        // holds only the tail.
+        let f = old_fixture(1_200).await;
+        append_payloads(&f.wal, 1_201..=1_240).await;
+        for after in [1_200u64, 1_201, 1_202, 1_210, 1_232, 1_239, 1_240] {
+            let tail = listed_tail(&f.wal, after).await;
+            if after == 1_240 {
+                assert!(tail.is_empty());
+            } else {
+                assert_contiguous(&tail, after + 1, 1_240);
+            }
+        }
+        // `wal/` is never listed by the cold open.
+        assert_eq!(f.backend.lists.load(Ordering::SeqCst), 0);
+        assert!(f.backend.data_lists.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn an_inline_entry_beyond_the_highest_payload_is_found_by_the_fence() {
+        let f = old_fixture(1_200).await;
+        // Slots 1,201 to 1,204 stage payloads; 1,205 to 1,240 are inline (the highest listed
+        // payload slot is 1,204, so everything after it is found by the fence and the continuation).
+        append_payloads(&f.wal, 1_201..=1_204).await;
+        for seq in 1_205..=1_240u64 {
+            assert_eq!(
+                f.wal
+                    .append(seq, &document_entry(format!("{seq}-small")))
+                    .await
+                    .unwrap(),
+                CreateResult::Created
+            );
+        }
+        assert_contiguous(&listed_tail(&f.wal, 1_200).await, 1_201, 1_240);
+        assert_contiguous(&listed_tail(&f.wal, 1_203).await, 1_204, 1_240);
+    }
+
+    #[tokio::test]
+    async fn inline_entries_among_payloads_and_a_tail_of_only_inline_entries() {
+        let f = old_fixture(1_200).await;
+        // Alternating inline and payload entries, then an all-inline stretch.
+        for seq in 1_201..=1_220u64 {
+            let entry = if seq % 2 == 0 {
+                external_entry(seq as usize)
+            } else {
+                document_entry(format!("{seq}-small"))
+            };
+            f.wal.append(seq, &entry).await.unwrap();
+        }
+        assert_contiguous(&listed_tail(&f.wal, 1_200).await, 1_201, 1_220);
+        // A checkpoint past the last payload: nothing listed is used, the probes find the rest.
+        for seq in 1_221..=1_260u64 {
+            f.wal
+                .append(seq, &document_entry(format!("{seq}-small")))
+                .await
+                .unwrap();
+        }
+        assert_contiguous(&listed_tail(&f.wal, 1_220).await, 1_221, 1_260);
+    }
+
+    #[tokio::test]
+    async fn a_payload_commit_landing_after_the_listing_is_read() {
+        let f = old_fixture(1_200).await;
+        append_payloads(&f.wal, 1_201..=1_230).await;
+        let late = {
+            let store = Storage::from_backend(f.backend.clone(), Path::from(""), false, false)
+                .await
+                .unwrap();
+            Wal::new(store, "ns").unwrap()
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        *f.backend.after.lock().unwrap() = Some(Box::new(move || tx.send(()).unwrap()));
+        let listing = f.wal.list_tail();
+        tokio::task::spawn_blocking(move || rx.recv().unwrap())
+            .await
+            .unwrap();
+        // The listing shows payloads up to slot 1,230; slots 1,231 (payload) and 1,232 (inline)
+        // commit after it, and the fence on 1,231 finds the first.
+        append_payloads(&late, 1_231..=1_231).await;
+        late.append(1_232, &document_entry("1232-small".into()))
+            .await
+            .unwrap();
+        let tail = f
+            .wal
+            .tail_sized_bounded_listed(1_200, u64::MAX, Some(listing))
+            .await
+            .unwrap();
+        let tail: Vec<_> = tail.into_iter().map(|e| (e.seq, e.entry)).collect();
+        assert_contiguous(&tail, 1_201, 1_232);
+    }
+
+    #[tokio::test]
+    async fn a_stray_payload_naming_a_far_slot_does_not_flood_the_reads() {
+        let f = old_fixture(100).await;
+        append_payloads(&f.wal, 101..=110).await;
+        // An abandoned attempt that staged a payload for a slot far past the log's end.
+        let stray = format!(
+            "ns/ns/wal-data/{:020}-{}.wal",
+            9_000_000_000u64,
+            uuid::Uuid::nil()
+        );
+        f.inner
+            .put(&Path::from(stray.as_str()), vec![1u8; 8].into())
+            .await
+            .unwrap();
+        assert_contiguous(&listed_tail(&f.wal, 100).await, 101, 110);
     }
 
     #[tokio::test]

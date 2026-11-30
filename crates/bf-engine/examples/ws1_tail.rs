@@ -333,7 +333,11 @@ async fn main() {
         "waldata" => {
             // Keys left in `wal-data/` and `wal/` (round C49b: is the payload listing bounded?).
             let store = open().await;
-            let data = store.list(&format!("ns/{ns}/wal-data/")).await.unwrap().len();
+            let data = store
+                .list(&format!("ns/{ns}/wal-data/"))
+                .await
+                .unwrap()
+                .len();
             let wal = store.list(&format!("ns/{ns}/wal/")).await.unwrap().len();
             println!("wal_keys={wal} wal_data_keys={data}");
         }

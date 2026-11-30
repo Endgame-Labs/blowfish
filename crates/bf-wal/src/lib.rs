@@ -367,24 +367,34 @@ impl Drop for Speculative {
 type Speculation = std::collections::BTreeMap<String, Speculative>;
 /// Listed payloads started at most, so a huge listed run does not spawn a task per slot.
 const SPECULATIVE_BODIES: usize = 256;
-/// Keys read by one t=0 listing page of a namespace's `wal/` or `wal-data/` prefix. A longer
-/// prefix is truncated, and its listing is not used.
-const PRELIST_KEYS: usize = 1000;
+/// Keys kept from the t=0 listing of a namespace's `wal-data/` prefix (one S3 page, so a longer
+/// prefix costs no second request). A longer prefix is truncated, and its listing is not used.
+const PRELIST_KEYS: usize = 999;
 /// How long a reader that has already confirmed two slots waits for a `TailListing` that has not
 /// returned, before it probes in growing waves without it.
 const PRELIST_GRACE: std::time::Duration = std::time::Duration::from_millis(60);
-/// What a `TailListing` found: the whole `wal/` prefix (a complete listing only) and, when it too
-/// was complete, the staged payloads.
-struct Listed {
-    wal: Vec<bf_storage::ObjectInfo>,
-    payloads: Option<Vec<bf_storage::ObjectInfo>>,
+/// The most slots past the checkpoint a t=0 listing may make a reader read in its first run: a
+/// stray payload key naming a far-away slot must not turn into millions of reads. Past it the
+/// continuation waves take over.
+const PRELIST_MAX_RUN: u64 = 4096;
+/// The slot to read up to, from a t=0 listing of `wal-data/`: the highest staged payload slot past
+/// `after`, or `None` when no payload is staged past it (a tail of only inline entries, or no
+/// tail). Every payload of an unreclaimed commit sits in that prefix, and GC deletes the reclaimed
+/// ones, so the listing stays short on an old namespace while `wal/` never does.
+fn payload_run_end(listing: &[bf_storage::ObjectInfo], after: u64) -> Option<u64> {
+    listing
+        .iter()
+        .filter_map(|o| payload_slot(&o.key))
+        .filter(|slot| *slot > after)
+        .max()
+        .map(|slot| slot.min(after.saturating_add(PRELIST_MAX_RUN)))
 }
-/// A listing of a namespace's WAL started at t=0 of a cold open, beside the manifest GET, before
-/// the checkpoint (so the first slot of the tail) is known. It is advisory only, exactly like the
-/// listing `scan_slots` makes itself: slots are decided by conditional reads issued after the
-/// manifest returned. Dropping it aborts the listing.
+/// A listing of a namespace's `wal-data/` prefix started at t=0 of a cold open, beside the manifest
+/// GET, before the checkpoint (so the first slot of the tail) is known. It is advisory only,
+/// exactly like the listing `scan_slots` makes itself: slots are decided by conditional reads
+/// issued after the manifest returned. Dropping it aborts the listing.
 pub struct TailListing {
-    task: tokio::task::JoinHandle<Option<Listed>>,
+    task: tokio::task::JoinHandle<Option<Vec<bf_storage::ObjectInfo>>>,
 }
 impl Drop for TailListing {
     fn drop(&mut self) {
@@ -392,7 +402,7 @@ impl Drop for TailListing {
     }
 }
 impl TailListing {
-    async fn wait(&mut self) -> Option<Listed> {
+    async fn wait(&mut self) -> Option<Vec<bf_storage::ObjectInfo>> {
         (&mut self.task).await.ok().flatten()
     }
 }
@@ -1023,27 +1033,22 @@ impl Wal {
             None => Ok(None),
         }
     }
-    /// Start listing this namespace's `wal/` and `wal-data/` prefixes now, for a tail read that
-    /// begins once the manifest has told the reader where the tail starts. Only a listing of
-    /// at most one page per prefix is kept (a namespace with more slots than that falls back to
-    /// the probe waves), and a failed listing is ignored. Must be called inside a tokio runtime.
+    /// Start listing this namespace's `wal-data/` prefix now, for a tail read that begins once
+    /// the manifest has told the reader where the tail starts. The staged payloads name their
+    /// slots, and GC deletes every reclaimed one, so one page (at most 1,000 keys) holds all the
+    /// payloads of an old namespace's tail even when its `wal/` prefix, which keeps every commit
+    /// record, has grown far past a page. A longer listing, or a failed one, is ignored (the probe
+    /// waves run). Must be called inside a tokio runtime.
     pub fn list_tail(&self) -> TailListing {
         let wal = self.clone();
         TailListing {
             task: tokio::spawn(async move {
-                let (slot_prefix, payload_prefix) = (
-                    format!("ns/{}/wal/", wal.namespace),
-                    format!("ns/{}/wal-data/", wal.namespace),
-                );
-                let (slots, payloads) = tokio::join!(
-                    wal.store.list_page(&slot_prefix, PRELIST_KEYS),
-                    wal.store.list_page(&payload_prefix, PRELIST_KEYS),
-                );
-                match slots {
-                    Ok((wal, false)) => Some(Listed {
-                        wal,
-                        payloads: payloads.ok().filter(|(_, more)| !more).map(|(p, _)| p),
-                    }),
+                match wal
+                    .store
+                    .list_page(&format!("ns/{}/wal-data/", wal.namespace), PRELIST_KEYS)
+                    .await
+                {
+                    Ok((payloads, false)) => Some(payloads),
                     _ => None,
                 }
             }),
@@ -1084,18 +1089,22 @@ impl Wal {
         let mut listed_payloads = None;
         // The listed run's records, when the listing arrived while the first wave was in flight.
         let mut early_run = None;
+        // The run end a t=0 `wal-data/` listing shows (the highest staged payload slot).
+        let mut hinted: Option<u64> = None;
         let mut prelisted = prelisted;
         'scan: loop {
             let slots = seq..seq + window;
             let found = if let Some(mut pre) = prelisted.take().filter(|_| records.is_empty()) {
-                // A cold open's listing began before the manifest. The first wave (the two slots
-                // after the checkpoint) starts now exactly as without it, and the listing is used
-                // as soon as both are in hand: when it arrives first, the rest of its run and the
-                // slot after it are read in this same wave; when the first wave returns first,
-                // the listing is awaited (it is nearly done) and its run is read next, in place
+                // A cold open's `wal-data/` listing began before the manifest. The first wave (the
+                // two slots after the checkpoint) starts now exactly as without it, and the
+                // listing is used as soon as both are in hand: when it arrives first, the commit
+                // records up to its highest staged payload slot, the fence after it, and the
+                // payload bodies are read in this same wave; when the first wave returns first,
+                // the listing is awaited (it is nearly done) and that run is read next, in place
                 // of the 4-slot probe wave and the second listing. A first wave that finds a
                 // missing slot ends the tail and the listing is dropped, so a short tail pays
-                // nothing for it.
+                // nothing for it. A listing with no payload past the checkpoint (only inline
+                // entries, or none) is not used: the probes run.
                 let first = futures::future::try_join_all(slots.map(|s| self.record(s)));
                 tokio::pin!(first);
                 let lists = pre.wait();
@@ -1108,33 +1117,37 @@ impl Wal {
                                 .await
                                 .ok()
                                 .flatten();
-                            if let Some(lists) = lists {
-                                listed = Some(lists.wal);
-                                listed_payloads = lists.payloads;
+                            hinted = lists.as_deref().and_then(|l| payload_run_end(l, after));
+                            if hinted.is_some() {
+                                listed_payloads = lists;
                             }
                         }
                         found
                     }
                     lists = &mut lists => match lists {
                         Some(lists) => {
-                            // `seq + 2` is where the first wave ends: the run begins there.
-                            let run_end = listed_run_end(&lists.wal, after);
-                            self.start_bodies(
-                                lists.payloads.unwrap_or_default(),
-                                after,
-                                run_end,
-                                budget,
-                                &mut speculation,
-                                &mut previous,
-                            );
-                            let (found, run) = futures::future::join(
-                                first,
-                                self.read_run(seq + 2, run_end),
-                            )
-                            .await;
-                            early_run = Some(run);
-                            listed = Some(lists.wal);
-                            found?
+                            let run_end = payload_run_end(&lists, after);
+                            if let Some(run_end) = run_end {
+                                self.start_bodies(
+                                    lists,
+                                    after,
+                                    run_end,
+                                    budget,
+                                    &mut speculation,
+                                    &mut previous,
+                                );
+                                // `seq + 2` is where the first wave ends: the run begins there.
+                                let (found, run) = futures::future::join(
+                                    first,
+                                    self.read_run(seq + 2, run_end),
+                                )
+                                .await;
+                                early_run = Some(run);
+                                hinted = Some(run_end);
+                                found?
+                            } else {
+                                first.await?
+                            }
                         }
                         None => first.await?,
                     },
@@ -1166,13 +1179,21 @@ impl Wal {
                     None => break 'scan,
                 }
             }
-            if let Some(listing) = listed.take() {
+            let hint = hinted.take();
+            if listed.is_some() || hint.is_some() {
                 let found = match early_run.take() {
                     Some(found) => found,
                     None => {
                         // Keys sort by zero-padded sequence, so the contiguous run is a walk from
-                        // `seq`.
-                        let run_end = listed_run_end(&listing, seq.saturating_sub(1));
+                        // `seq`. A `wal-data/` hint is the highest staged payload slot: every
+                        // slot up to it is read, then the fence.
+                        let run_end = match (hint, listed.take()) {
+                            (Some(end), _) => end.max(seq.saturating_sub(1)),
+                            (None, Some(listing)) => {
+                                listed_run_end(&listing, seq.saturating_sub(1))
+                            }
+                            (None, None) => unreachable!(),
+                        };
                         // Start the bodies of the listed payloads in the run now, before the
                         // reads below confirm their slots.
                         self.start_bodies(
