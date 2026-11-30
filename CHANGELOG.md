@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.106] - 2026-11-30
+
+### Changed
+
+- **Multi-token text filters read only the posting blocks that can still match.** `ContainsAllTokens` and phrase filters used to fetch and decode every posting block of every token, one token at a time in query order, even after the intersection had shrunk to a few rows. They now start with the rarest token and, for each later token, read only the posting blocks whose rows overlap the rows still matching, with no format change and identical results. Warm CPU on a three-token filter with a rare token falls to about a third (0.31 to 0.37 times); phrase filters resolve all their terms in one wave, which makes cold phrase filters 1.2 to 1.5 times faster on S3. Filters made only of common tokens are unchanged.
+
 ## [0.1.105] - 2026-11-30
 
 ### Changed
@@ -771,7 +777,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.105...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.106...HEAD
+[0.1.106]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.106
 [0.1.105]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.105
 [0.1.104]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.104
 [0.1.103]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.103

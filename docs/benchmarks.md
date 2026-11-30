@@ -23650,6 +23650,96 @@ plus `lookup_many` and the IDs-only hydration; a gap and string IDs record no ru
 eventual, with and without attributes, asc and desc: runs with an overwrite that moves a row to a later segment, deletes, an unindexed tail, a neighbor
 segment with a gap, IDs at both ends and just outside, compaction of adjoining runs, and string IDs).
 
+## Round BW40: multi-token text filters read only the posting blocks that can still match (warm CPU 0.31 to 0.48 times with a rare token, identical bitmaps; cold S3 1M reads the same bytes)
+
+Hypothesis (`briefs/ideas/1525-neon.md` #2): `contains_all_tokens` fetched and decoded every posting block of each token in query order, one wave per token, even when the running intersection had shrunk to a few rows, and it did not start with the rarest token. `contains_token_sequence` built its candidate rows the same way, one serial dictionary lookup and one full posting read per token.
+
+### What changed
+
+`crates/bf-text/src/segment.rs`, no format change and no setting. A new `SegmentReader::intersect_groups` (a group is one query token's term handles) serves both filters:
+
+1. One wave loads the term metadata of every token (and `contains_token_sequence` now resolves its distinct terms in one wave instead of one lookup per token).
+2. Tokens run **rarest first**, by the sum of their handles' document frequencies (ties in query order).
+3. Each later token reads only the posting blocks whose row span (`BlockMeta.first..=last`, already in the term metadata) holds a row of the running set; a block with no overlap is neither fetched nor decoded. The walk stops when the set is empty.
+4. A running set over a sixteenth of the segment's rows skips the per-block check, since nearly every 128-row block overlaps it.
+
+The result is `bitmap(t1) & bitmap(t2) & ...` exactly: a skipped block holds no row of the running set, so the intersection is unchanged. The block metadata has `first`, `last`, `count`, `max_tf`, and `min_length`, so nothing new was needed.
+
+### 1. Measurement (`bw40-measure`)
+
+Fixture: the first 1M MS MARCO passages as 5 segments of 200,000 rows (`prepare_msmarco`, current text format, from `tmp/msmarco-1m-v021/corpus.jsonl`). **The 10M text fixture was not used**: the engine-level layout needs a server build and hours of load, and per-segment behavior is the same at 200,000 rows a segment. Queries (`bw40_experiment.rs`, deterministic): `all2-natural` and `all3-natural` (the first two and three content words of the 1,000 MS MARCO workload queries), `all2-dense+rare` (one of the 40 most frequent tokens and one with a document frequency of 30 to 300 per 100,000 passages), `all3-rare+2dense`, `all3-mid+2dense` (a token at 300 to 3,000 per 100,000), `all3-dense` (three of the 40 most frequent), `phr2-corpus` and `phr3-corpus` (random 2 and 3 token windows of real passages), `phr2-common` and `phr3-common` (the most frequent bigrams and trigrams). 100 queries each (50 for the common phrases). Counts are per query, summed over the 5 segments (`bw40_measure`):
+
+| Shape | rows/query | v0.1.104 blocks | pruned blocks | blocks overlapping the result | v0.1.104 MB | pruned MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| all2-natural | 5,631 | 1,683 | 1,068 | 965 | 0.14 | 0.12 |
+| all3-natural | 418 | 2,959 | 705 | 494 | 0.23 | 0.08 |
+| all2-dense+rare | 203 | 3,986 | 737 | 477 | 0.29 | 0.06 |
+| all3-rare+2dense | 61 | 8,869 | 1,395 | 858 | 0.57 | 0.09 |
+| all3-mid+2dense | 566 | 8,451 | 2,884 | 1,775 | 0.55 | 0.28 |
+| all3-dense | 22,327 | 12,995 | 9,550 | 8,169 | 0.86 | 0.85 |
+| phr2-corpus | 16,560 | 2,884 | 1,644 | 1,505 | 0.34 | 0.20 |
+| phr3-corpus | 1,825 | 3,840 | 1,080 | 915 | 0.46 | 0.14 |
+| phr2-common | 198,782 | 6,817 | 6,810 | 6,809 | 0.81 | 0.81 |
+| phr3-common | 34,943 | 9,602 | 8,961 | 8,864 | 1.13 | 1.05 |
+
+A posting block is about 65 bytes (128 rows, compressed), so the saving is in block count, not bytes. With a rare token the pruned walk reads 1.3 to 1.5 times the blocks that overlap the result, against 6 to 10 times for the old walk.
+
+### 2. Warm CPU, in process
+
+`bw40_ab`: today's walk (kept verbatim in the experiment file) against the pruned one, the same 5 segments, thread CPU per query (all 5 segments), the arms alternated over 5 rounds, bitmaps asserted identical between arms. "Fresh" opens new readers per arm (each pays first-use decode); "warm" reruns on those readers. The VM carried a load of 12 to 17 from other workers, so ratios are steadier than the absolute microseconds. Ratios are pruned over old (the second run's numbers; the first run of 3 rounds agreed within 0.07):
+
+| Shape | fresh old us | fresh new us | fresh ratio | warm old us | warm new us | warm ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| all2-natural | 2,861 | 2,585 | 0.90 | 2,192 | 1,721 | 0.79 |
+| all3-natural | 4,917 | 2,434 | 0.50 | 3,993 | 1,519 | 0.38 |
+| all2-dense+rare | 10,103 | 4,500 | 0.45 | 9,828 | 3,638 | 0.37 |
+| **all3-rare+2dense** | 24,906 | 9,304 | **0.37** | 25,420 | 7,916 | **0.31** |
+| all3-mid+2dense | 21,869 | 12,872 | 0.59 | 23,459 | 11,173 | 0.48 |
+| all3-dense | 32,120 | 30,134 | 0.94 | 35,149 | 31,129 | 0.89 |
+| phr2-corpus (candidates) | 5,269 | 3,879 | 0.74 | 5,320 | 3,706 | 0.70 |
+| phr3-corpus (candidates) | 6,719 | 2,880 | 0.43 | 6,608 | 2,520 | 0.38 |
+| phr2-common (candidates) | 11,666 | 11,509 | 0.99 | 11,266 | 10,520 | 0.93 |
+| phr3-common (candidates) | 14,097 | 15,570 | 1.10 | 13,303 | 15,408 | 1.16 |
+
+The phrase rows time the candidate stage only (the position join after it is unchanged, so the whole-phrase gain is smaller). Three-token filters with a rare token use 2.1 to 3.2 times less CPU. The all-dense common phrases are the case with nothing to prune; a 9-round rerun of those two shapes, alone, gave 1.04 and 1.05 fresh and 1.02 and 1.01 warm, against 0.93 to 1.16 across the earlier runs: that is the noise of this loaded VM plus a few percent of overhead from the extra bookkeeping, not a measured regression, but I could not rule a 1 to 4 percent cost out.
+
+q/s at 16 clients was not measured: the round measures the filter in process, and the HTTP path adds hydration and ranking that this change does not touch.
+
+### 3. Cold, S3, EC2
+
+One c7g.xlarge (Graviton, on demand, us-west-2, same region as the bucket) built the test binary and read the five segments with HTTP range requests on presigned URLs, through a 256 KiB aligned block cache with one shared in-flight fetch per block (the engine's range-cache shape), at most 32 requests in flight, fresh readers for every timed call, old and new arms alternated per query (`bw40_cold`; bitmaps asserted identical). 30 queries per shape (20 in the first run); p50 of the wall time of one query over all five segments, in milliseconds, and the median of the per-query paired ratio:
+
+| Shape | old p50 | new p50 | p50 ratio | paired ratio | GETs old / new | MB old / new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| all2-natural | 234 | 211 | 0.90 | 0.95 | 115 / 114 | 30.0 / 30.0 |
+| all3-natural | 248 | 222 | 0.89 | 0.87 | 142 / 125 | 37.3 / 32.7 |
+| all2-dense+rare | 361 | 397 | 1.10 | 1.00 | 183 / 183 | 47.9 / 47.9 |
+| all3-rare+2dense | 540 | 573 | 1.06 | 1.08 | 256 / 257 | 67.2 / 67.4 |
+| all3-mid+2dense | 470 | 459 | 0.98 | 0.87 | 271 / 271 | 71.1 / 71.1 |
+| all3-dense | 653 | 651 | 1.00 | 1.09 | 306 / 306 | 80.2 / 80.2 |
+| phr2-corpus (candidates) | 97 | 76 | 0.79 | 0.84 | 16 / 16 | 4.1 / 4.1 |
+| phr3-corpus (candidates) | 180 | 124 | 0.69 | 0.65 | 24 / 24 | 6.2 / 6.3 |
+| phr2-common (candidates) | 169 | 144 | 0.85 | 0.93 | 25 / 25 | 6.5 / 6.5 |
+| phr3-common (candidates) | 213 | 164 | 0.77 | 0.81 | 31 / 31 | 8.2 / 8.2 |
+
+(Phrase rows come from the 20-query run; the first six rows from the 30-query rerun.) **The three-token cold case with a rare token did not speed up**: 1.06 times (a slowdown within the S3 noise: single queries on the same shape ranged from 115 ms to 1.7 s). The reason is in the GET and megabyte columns: the pruned walk skips posting blocks, but a posting block is about 65 bytes and the cache fetches 256 KiB aligned, so the blocks of a dense token sit in nearly every cache block of its region and skipping blocks leaves the same cache blocks to fetch. Only the natural queries, whose longer tokens span fewer cache blocks, drop a few GETs (142 to 125 on `all3-natural`). The phrase candidates are faster cold (0.65 to 0.85) for a different reason: the old code resolved each token's dictionary entry in its own serial wave, and the new code resolves the distinct terms in one.
+
+A cold gain in bytes needs posting blocks read as exact ranges (the exact-batch reader leaf scans use) instead of through 256 KiB cache blocks, which is a `bf-engine` and `bf-storage` change outside this round; `bitmap_within` is then the place that decides which ranges to ask for.
+
+### Against the pass criteria
+
+- **Warm CPU at least 1.3 times lower** on a three-token filter with a rare token: yes, 2.6 to 3.2 times lower (0.31 to 0.37 times), and 2.1 to 2.7 times on the other rare shapes.
+- **Cold p50 at least 1.3 times faster** on a three-token `ContainsAllTokens` with a rare token: **no** (1.0 to 0.9 times), for the byte-granularity reason above. The brief's pass is "either", so it passes on warm CPU.
+- **No query shape slower beyond noise, identical results:** identical bitmaps in every in-process and cold comparison; the only shapes within noise of slower are the all-dense ones above (up to 4 percent warm in the nine-round rerun).
+
+### Tests (`crates/bf-text/tests/segments.rs`)
+
+`multi_token_filters_prune_blocks_and_match_brute_force_in_any_order` (6,000 rows; a rare, a middling, and a dense token, query orders, a repeated token, a missing token, last-token prefixes, and phrases, against the per-document matcher) and `a_rare_token_keeps_a_multi_token_filter_from_reading_the_dense_tokens_blocks` (a cold reader: the same bytes read in either query order, and fewer than the dense token alone plus the rare one). Every existing boolean and phrase test passes unchanged.
+
+### Cost
+
+One c7g.xlarge on demand, about 1.5 hours, about 0.3 US dollars. The instance, key pair, security group, and `tmp/bw40/` are deleted. Scripts: `crates/bf-text/src/bw40_experiment.rs` (`bw40_measure`, `bw40_ab`, `bw40_dump_queries`, `bw40_cold`, all ignored tests).
+
 ## Round C52: why is cold BM25 slower after a 90 second idle gap? (S3 itself; connections are only part of it, and a 3 second keepalive did not fix the latency)
 
 **Answer: the extra time is spent waiting on S3 reads, which are about a quarter slower (and have a longer tail) after a quiet spell, even on live connections. A plain boto3 client with no blowfish code reproduces it (a 64 KB read takes 77 to 515 ms after a 90 second gap against 28 ms when hot). The connection warmer is also broken in a way Round C50 missed, but fixing that did not make the query faster, so no code behavior changed.** One comment and one operations paragraph were wrong (S3 does not close idle connections after 20 to 40 seconds) and are corrected.
@@ -23845,3 +23935,91 @@ A review of G41's staged swap found that no query ever sees mixed links, and ask
 5. **A retired pass-one graph no longer discards the finished one.** When the usefulness test retires the pass-one graph while the last pass runs, the finished graph is installed as a new graph (starting at no inherited effort) and goes on to its own verdict.
 
 **Check:** the install path of the pass-one graph is unchanged (the verification starts after the build finishes), so install-to-serving is G41's, and install-to-finished-serving gains the one replay window. In process on the 2,500-row test fixture (debug build, 16-d, which is far harder on a graph than NQ: the candidate climbed from 100 to 387), the candidate replay took 3,642 samples in 56.8 s; the tests are `a_swap_forgets_failed_efforts_for_every_tier_of_the_plan`, `a_sample_taken_on_a_replaced_graph_is_not_credited_to_its_replacement`, and the verification section of `replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded`. M4 numbers for the overlap window come with G42.
+
+## Round C54: transport after a quiet spell (not dead sockets, not slow start: a new connection costs 10 to 13 ms and S3 is slow on a range it has not served lately; a pool rebuild did not pass, so nothing ships)
+
+**Answer: H1 (the pool hands out dead sockets) is false, and H2 (slow start) costs at most 1.7 ms a read. What a quiet spell costs the transport is connection setup, 10 to 13 ms on the first wave. The rest of the idle-gap penalty is S3 itself: the first read of a range it has not served lately takes about 85 ms to the first byte instead of about 25, and a keepalive of the same object does not prevent it. I built the one fix the numbers allowed (rebuild the pool when a read ends a quiet spell; no extra cost when idle). It did not help: 90 s idle 1M BM25 p50 was 253 ms against 246 for v0.1.104, short of the 1.2 times bar, so it is not shipped.** Only a comment, `docs/operations.md`, the probe, and the harness change.
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04) in us-west-2, S3, a release `blowfish-scale-server` of v0.1.104 (A) and of A plus the candidate (B), the retained C5 10M layout (read only) and the 1M MS MARCO fixture (read only). The transport probe is `crates/bf-storage/examples/c54_probe.rs` (reads only): ranged GETs straight through `object_store` with the same client options as `Storage::open`, each timed to the response headers and to the last byte. Harness: `bench/c54/` (`measure.py` is C53's extended copy of C50's). Cost: about 2.5 hours of the instance (about 1.1 US dollars); instance, key pair, and security group deleted; nothing written to the bucket.
+
+### 1. H1 and H2: waves of 32 parallel GETs on one pool, by connection state
+
+Each cell is 5 waves of 32 reads at random offsets of one 540 MB object, no strace. "new" is a brand-new client (empty pool), "hot" a pool that has just served an equal wave, and "g1" to "g15" the same pool after 1, 3, 7, or 15 idle seconds. Each entry is time to the response headers p50, plus the body time (headers to last byte) p50, with the p90 of the whole read in parentheses, in ms.
+
+| Read size | new | hot | g1 | g3 | g7 | g15 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 40 + 0.0 (110) | 24 + 0.0 (34) | 24 + 0.0 (31) | 24 + 0.0 (32) | 34 + 0.0 (55) | 34 + 0.0 (54) |
+| 64 KiB | 37 + 2.2 (52) | 24 + 1.5 (33) | 24 + 1.6 (34) | 23 + 1.6 (33) | 33 + 2.2 (43) | 34 + 2.3 (58) |
+| 256 KiB | 38 + 4.1 (67) | 24 + 2.4 (38) | 25 + 2.6 (42) | 26 + 2.6 (46) | 35 + 4.0 (49) | 35 + 3.7 (54) |
+| 512 KiB | 37 + 5.2 (55) | 24 + 3.9 (37) | 25 + 4.0 (38) | 24 + 3.9 (40) | 34 + 5.0 (60) | 35 + 5.2 (63) |
+
+A second pass of 3 rounds ran under `strace -f -e trace=connect,sendto,write,writev,sendmsg -e status=failed --seccomp-bpf` (72 waves, 2,304 GETs; strace adds a few ms to every connect, so only its counts are used):
+
+| State | new connect() calls to S3 per wave of 32 | writes failed with EPIPE or ECONNRESET |
+| --- | ---: | ---: |
+| new client | 32 | 0 |
+| hot, g1, g3 | 0 | 0 |
+| g7, g15 | 32 | 0 |
+
+- **H1, dead sockets: false.** A socket S3 has closed is dropped from the pool by hyper before the next checkout, so no read is ever written to a closed socket: no EPIPE, no ECONNRESET, and so no retry and no failed write, anywhere in the 72 waves. After 7 s or more every one of the 32 sockets had been closed (S3's limit is about 5 s), after 1 or 3 s none had. So lowering `pool_idle_timeout` below 5 s would change nothing, because hyper already learns of the close the moment it happens.
+- **H2, slow start: real but 1 to 2 ms.** A read's body time on a brand-new connection against a live one is 0.0 against 0.0 ms (4 KiB), 2.2 against 1.5 (64 KiB), 4.1 against 2.4 (256 KiB), and 5.2 against 3.9 (512 KiB). That is at most 1.7 ms a read, and the extra is the same after a 1 s or 3 s gap on a live socket as when hot (2.6 and 2.6 against 2.4 ms), so S3's window does not restart from a small one inside 3 s either. It fits C53's finding that warming the pool with 256 KiB GETs gained about 1.05 times, and means size-aware splitting of ranges on new connections has nothing to save.
+- **What a new connection costs:** 10 to 13 ms before the headers, for every size (headers p50 24 ms on a live connection and 33 to 35 ms after 7 s or more, 37 to 40 on a new client). That is the whole difference between hot and a pool that S3 has closed, and a wave pays it once however wide it is.
+
+### 2. H3: S3 is slow on a range it has not served lately
+
+Three experiments, all reads of existing slab objects from a brand-new client (so the connection state is the same), 32 reads at a time, time to the headers p50 / p90 in ms.
+
+**Touched neighbors (`bench/c54/h3.sh`).** One process touched 4 KiB at the start of each MiB of a 128 MiB region 30, 5, and 1 minutes before; a new process read 64 KiB at +512 KiB in each MiB (other bytes of the same MiB). A control region nobody touched was read first, and again at the end.
+
+| Region | Headers p50 / p90 ms |
+| --- | ---: |
+| untouched control, first read | 86.9 / 121.3 |
+| touched 30 min earlier | 82.5 / 101.4 |
+| touched 5 min earlier | 95.3 / 109.2 |
+| touched 1 min earlier | 81.7 / 106.1 |
+| the control's same ranges, read again about 2 minutes after | 25.5 / 40.1 |
+
+**A keepalive of the same key (`bench/c54/warmth.sh`).** 90 s idle, touching a key every 3 s, then 32 random 64 KiB reads of a slab nobody had read: no touch 116 / 141 (and 105 / 123 for a second slab), HEAD of the object 118 / 134, a 1-byte GET of the object 106 / 128, a 1-byte GET of another object of the same prefix 108 / 124, a 1-byte GET of a small object 102 / 142. None keeps S3 fast for other ranges, which matches C52's marker-GET result. C52's boto3 control, where a GET keepalive did help, is not comparable: it re-read the same ranges from a Python connection pool, and I did not repeat it.
+
+**How long a range stays fast (`bench/c54/decay.sh`).** 64 ranges of 64 KiB read, then read again from another new client after a gap, or at +64 KiB or +256 KiB:
+
+| Gap and offset | First read p50 / p90 | Second read p50 / p90 |
+| --- | ---: | ---: |
+| same range, 10 s | 36 / 75 | 31 / 39 |
+| +64 KiB, 10 s | 87 / 123 | 29 / 42 |
+| +256 KiB, 10 s | 84 / 92 | 32 / 46 |
+| same range, 60 s | 92 / 118 | 82 / 113 |
+| same range, 300 s | 34 / 93 | 64 / 91 |
+| same range, 900 s | 72 / 81 | 94 / 97 |
+
+So a first read of a range that S3 has not served lately takes 70 to 120 ms to the first byte, against 25 to 35 once it has; reading a range also makes its neighbors at least 256 KiB away fast; and it is cold again after about a minute (82 ms at 60 s). The lifetime is not clean: some first reads were already warm (36 and 34 ms, most likely from the ANN arms that ran in the same minutes), and the earlier control read about 2 minutes after the first was still fast. I did not find a rule that predicts it. What matters for the idle-gap question is that it is not a connection or client property: it is the same for a brand-new process, a pool kept alive by a 3 s touch, and boto3.
+
+**Where that leaves priming (Sol's idea, and the brief's "background priming only if H3 is large and cheap").** H3 is large: about 60 ms a dependent wave. Touching one range per MiB does nothing, and the object-level keepalives above do nothing, so priming would have to re-read the very ranges (or neighbors within 256 KiB) of the next query every minute. The ranges every query shares (manifest, snapshot header, dictionary roots, 10 to 30 reads) would cost about 1,200 to 3,600 GETs an hour, 0.05 to 0.15 US cents, in-region and free of transfer charges. But a server whose local cache is intact does not read them from S3 at all after an idle gap, so the benefit is only for a process with an empty cache and no history of what to prime (a restart, a new replica), and the query-specific ranges (an ANN query's own leaves, a BM25 query's own term blocks) cannot be primed. I did not build it.
+
+### 3. The candidate: rebuild the pool when a read ends a quiet spell
+
+`Activity` (the in-flight read counter the warmer already used) recorded the time of the last read start or end, and a read that started after 4 s of none woke the warmer, which refilled the pool to its current target at once, unless it had refilled within the last 4 s. The 15 s periodic refresh stayed, the refill did not change its schedule, and a server with no queries paid exactly what it pays today (the refill needs a read to trigger it). Worst case it adds one pool fill (the target, 16 to 256 HEADs, at most 0.01 US cents) per burst of queries that follows 4 s of silence.
+
+A/B on the same instance: A and B side by side for the idle arm (two servers, queries 45 s apart, 20 runs each, answers identical), and alternating one after the other for the ANN arms (3 rounds of 20 runs; round 3 ran B first, since the second variant to run reads ranges the first just warmed in S3: BM25 cache-cold ran A then B and shows it, 157 against 139 ms, for code that should not differ there).
+
+| Arm | A (v0.1.104) p50 / p90 ms | B (candidate) p50 / p90 ms | p50 ratio |
+| --- | ---: | ---: | ---: |
+| 90 s idle, 1M BM25 (20 runs) | 246 / 355 | 253 / 294 | 0.97 |
+| fresh process, 10M ANN (60 runs) | 289.7 / 401.3 | 262.9 / 333.0 | 1.10 |
+| cache-cold, 10M ANN (60 runs) | 223.2 / 261.3 | 217.1 / 266.8 | 1.03 |
+| warm, 10M ANN (60 runs) | 23.5 / 36.9 | 25.0 / 36.9 | 0.94 |
+
+New S3 connections per idle query: A 31.9 (0 in 6 of 20 runs), B 89.9 (the refill itself, 80 to 190). Per-run latency for A with at most 10 new connections was 209 ms (9 runs) and 249 ms with more (11 runs): at most about 40 ms of A's 246 is connections, and with none at all it still took 209 ms against 157 ms cache-cold, which is H3.
+
+**Against the pass bar:** fresh 10M ANN p50 or 90 s idle BM25 p50 at least 1.2 times faster: no (1.10 and 0.97). The fresh ANN gain was in the candidate's favor in all 3 rounds (1.18, 1.13, 1.11) and I cannot say whether it is real: C53 saw the baseline's fresh p50 move between 240 and 332 ms from one run of 20 to the next, and I did not find why a path that should not fire in a fresh process would help it. Warm 0.94 is outside the 2 percent band too (noise on a 23 ms query). So the candidate is not shipped.
+
+### Against the brief
+
+- **H1 (dead sockets and retries):** false; zero failed writes and zero retries in 72 waves.
+- **H2 (slow start):** at most 1.7 ms a read on a new connection; nothing for size-aware splitting to save.
+- **H3 (S3 slower after a quiet spell):** true and about 60 ms a dependent wave, but per range, not per object or connection. A keepalive of the same key does not prevent it, so a keepalive is the wrong tool; why it seemed to help boto3 in C52 stays open (that control re-read the same ranges from a Python pool). Priming is cheap for the ranges every query shares but only helps a process with an empty cache.
+- **A fix:** none ships. Rebuilding the pool after a quiet spell and shortening the pool idle timeout were the only transport changes the numbers supported, and the first did not reach the bar (the second changes nothing, see H1).
+
+### Harness and files
+
+`crates/bf-storage/examples/c54_probe.rs` (`matrix`, `touch`, `region`, `warmth` modes), `bench/c54/analyze_matrix.py`, `h3.sh`, `warmth.sh`, `decay.sh`, `ab.sh`, `ann.sh`, `rest.sh`, `compare.py`, and `measure.py`. The candidate is in the history (commit "C54 WIP: rebuild the connection pool when a read ends a quiet spell") and reverted in the final tree.

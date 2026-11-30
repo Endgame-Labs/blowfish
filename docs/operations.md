@@ -516,7 +516,7 @@ handshake per request. S3 closes a connection that has been idle for about five 
 after 100 requests), and the warmer touches its idle connections every 15 seconds. So the pool is full for
 about five seconds of every fifteen, and a query after a quiet spell finds a few dozen sockets and opens the
 rest. Refreshing every 3 seconds keeps the whole pool, but it did not make that query faster (Round C52), so the
-interval stays. There is no setting for it; `BF_WARM_CONNECTIONS` and `BF_WARM_FLOOR` still size the pool (see
+interval stays. Rebuilding the pool when a read ends a quiet spell did not help either (Round C54): a connection that has to be opened costs 10 to 13 ms, and what remains of the idle-gap penalty is S3 answering a range it has not served for a few minutes about 60 ms slower, which no connection setting changes. There is no setting for it; `BF_WARM_CONNECTIONS` and `BF_WARM_FLOOR` still size the pool (see
 [configuration](configuration.md)). An idle server pays `BF_WARM_FLOOR` small HEAD requests every 15 seconds.
 
 Start replicas with `--read-only`. They do not run a mutating probe or acquire a heartbeat, and they
