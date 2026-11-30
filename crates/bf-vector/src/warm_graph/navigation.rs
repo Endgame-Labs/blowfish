@@ -44,10 +44,6 @@ impl Visited {
             self.stamp = Self::GENERATION;
         }
     }
-    fn seen(&self, id: u32) -> bool {
-        let word = self.words[id as usize / 32];
-        word & !(u32::MAX as u64) == self.stamp && word & (1u64 << (id % 32)) != 0
-    }
     fn insert(&mut self, id: u32) -> bool {
         let word = &mut self.words[id as usize / 32];
         let bit = 1u64 << (id % 32);
@@ -61,10 +57,6 @@ impl Visited {
         }
     }
 }
-/// EXPERIMENT (G42): expansion width of the serving walk.
-pub static EXPAND_WIDTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-pub static EXPAND_AHEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const MAX_WIDTH: usize = 8;
 /// Largest adjacency list a search can read: construction keeps up to twice the final degree.
 pub const MAX_LINKS: usize = 64;
 #[derive(Clone, Copy)]
@@ -151,138 +143,20 @@ impl Scratch {
         prefetch: impl FnMut(u32),
         screen: Option<Screen>,
     ) -> (Vec<Hit>, usize) {
-        let width = EXPAND_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
-        let ahead_mode = EXPAND_AHEAD.load(std::sync::atomic::Ordering::Relaxed);
-        let evaluations = self.search_wide(
-            links, degrees, entry, ef, width, ahead_mode, score, prefetch, screen,
+        let evaluations = self.search_with(
+            |id, out| {
+                let degree = degrees[id as usize] as usize;
+                out[..degree].copy_from_slice(&links[id as usize][..degree]);
+                degree
+            },
+            entry,
+            ef,
+            score,
+            prefetch,
+            |_| {},
+            screen,
         );
         (self.beam.iter().map(|b| b.hit).collect(), evaluations)
-    }
-    /// Serving walk: each step expands the best `width` pending nodes, deduplicates their
-    /// combined neighbors, and scores the batch before the beam is read again. `width` 1 is
-    /// the best-first walk of [`Self::search_with`].
-    #[allow(clippy::too_many_arguments)]
-    fn search_wide(
-        &mut self,
-        links: &[[u32; 34]],
-        degrees: &[u8],
-        entry: u32,
-        ef: usize,
-        width: usize,
-        ahead_mode: usize,
-        mut score: impl FnMut(u32) -> f32,
-        mut prefetch: impl FnMut(u32),
-        screen: Option<Screen>,
-    ) -> usize {
-        let width = width.clamp(1, MAX_WIDTH);
-        self.visited.begin();
-        self.beam.clear();
-        self.visited.insert(entry);
-        self.beam.push(BeamHit {
-            hit: Hit {
-                id: entry,
-                distance: score(entry),
-            },
-            h: screen.map_or(0, |sc| sc.bits.hamming(sc.query, entry)),
-            expanded: false,
-        });
-        let mut evaluations = 1;
-        let mut next = 0;
-        let mut pending = [0u32; MAX_WIDTH * 34];
-        let mut hamming = [0u16; MAX_WIDTH * 34];
-        loop {
-            let mut count = 0;
-            let mut taken = 0;
-            while taken < width && next < self.beam.len() {
-                if !self.beam[next].expanded {
-                    self.beam[next].expanded = true;
-                    taken += 1;
-                    let id = self.beam[next].hit.id;
-                    for &n in &links[id as usize][..degrees[id as usize] as usize] {
-                        if self.visited.insert(n) {
-                            pending[count] = n;
-                            count += 1;
-                        }
-                    }
-                }
-                next += 1;
-            }
-            if taken == 0 {
-                break;
-            }
-            let pending = &pending[..count];
-            // Speculation: the best unexpanded node now is usually the next one expanded.
-            let guess = if ahead_mode > 0 {
-                self.beam[next.min(self.beam.len())..]
-                    .iter()
-                    .find(|b| !b.expanded)
-                    .map(|b| b.hit.id)
-            } else {
-                None
-            };
-            if let Some(g) = guess {
-                super::quant::prefetch_lines(links[g as usize].as_ptr().cast(), 136);
-            }
-            // The one-bit codes of the whole batch are read first, then the full code rows of
-            // the survivors arrive while earlier ones are scored.
-            if let Some(screen) = &screen {
-                for &id in pending {
-                    screen.bits.prefetch(id);
-                }
-                for (h, &id) in hamming.iter_mut().zip(pending) {
-                    *h = screen.bits.hamming(screen.query, id);
-                }
-            }
-            if let (Some(g), Some(screen)) = (guess, &screen) {
-                for &n in &links[g as usize][..degrees[g as usize] as usize] {
-                    if !self.visited.seen(n) {
-                        screen.bits.prefetch(n);
-                    }
-                }
-            }
-            let mut tail = self.tail_hamming();
-            let rejected = |beam_full: bool, tail: u16, h: u16| {
-                beam_full && screen.is_some_and(|screen| screen.skips(tail, h))
-            };
-            let (mut ahead, mut issued) = (0, 0);
-            for position in 0..pending.len() {
-                while issued < position + 3 && ahead < pending.len() {
-                    if !rejected(self.beam.len() >= ef, tail, hamming[ahead]) {
-                        prefetch(pending[ahead]);
-                        issued += 1;
-                    }
-                    ahead += 1;
-                }
-                let (id, h) = (pending[position], hamming[position]);
-                if rejected(self.beam.len() >= ef, tail, h) {
-                    continue;
-                }
-                let hit = Hit {
-                    id,
-                    distance: score(id),
-                };
-                evaluations += 1;
-                if self.beam.len() < ef || hit < self.beam.last().unwrap().hit {
-                    let pos = self.beam.partition_point(|b| b.hit < hit);
-                    self.beam.insert(
-                        pos,
-                        BeamHit {
-                            hit,
-                            h,
-                            expanded: false,
-                        },
-                    );
-                    if self.beam.len() > ef {
-                        self.beam.pop();
-                    }
-                    next = next.min(pos);
-                    if screen.is_some() {
-                        tail = self.tail_hamming();
-                    }
-                }
-            }
-        }
-        evaluations
     }
     /// The shared beam search, for serving and for graph construction. `adjacent` copies one
     /// node's neighbors into the buffer and returns their count (at most [`MAX_LINKS`]).

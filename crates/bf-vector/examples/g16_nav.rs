@@ -82,8 +82,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut evals = vec![0f64; configs.len()];
     for (ci, c) in configs.iter().enumerate() {
         let (ef, k, count): (usize, usize, usize) = (c[0].parse()?, c[1].parse()?, c[2].parse()?);
-        warm_graph::set_expand_width(c.get(3).map_or(1, |w| w.parse().unwrap()));
-            warm_graph::set_expand_ahead(c.get(4).map_or(0, |w| w.parse().unwrap()));
         let mut scratch = graph.scratch();
         let mut found = 0;
         for (i, truth) in truth.iter().enumerate() {
@@ -113,8 +111,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let c = &configs[ci];
             let (ef, k, count): (usize, usize, usize) =
                 (c[0].parse()?, c[1].parse()?, c[2].parse()?);
-            warm_graph::set_expand_width(c.get(3).map_or(1, |w| w.parse().unwrap()));
-            warm_graph::set_expand_ahead(c.get(4).map_or(0, |w| w.parse().unwrap()));
             let t0 = Instant::now();
             let total: usize = std::thread::scope(|s| {
                 (0..threads)
@@ -143,13 +139,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut v = qps[ci].clone();
         v.sort_by(|a, b| a.total_cmp(b));
         println!(
-            "ef={} k={} count={} width={} ahead={}: recall@{} {:.5} evals/q {:.0} q/s median {:.0} (all {:?})",
+            "margin={} ef={} k={} count={}: recall@{} {:.5} evals/q {:.0} q/s median {:.0} (all {:?})",
             c[0],
             c[1],
             c[2],
-            c.get(3).map_or("1", |w| w),
-            c.get(4).map_or("0", |w| w),
-            c[1],
+            c[3],
+            c[2],
             recall[ci],
             evals[ci],
             v.get(v.len() / 2).copied().unwrap_or(0.),
