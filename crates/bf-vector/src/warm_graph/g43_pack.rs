@@ -90,9 +90,8 @@ impl HotGraph {
             }
             let c = &self.codes.values[id * dims..(id + 1) * dims];
             // SAFETY: i8 and u8 have the same layout.
-            r[codes_at..codes_at + dims].copy_from_slice(unsafe {
-                std::slice::from_raw_parts(c.as_ptr().cast(), dims)
-            });
+            r[codes_at..codes_at + dims]
+                .copy_from_slice(unsafe { std::slice::from_raw_parts(c.as_ptr().cast(), dims) });
         });
         Packed {
             base,
@@ -164,7 +163,14 @@ impl HotGraph {
         cfg: Cfg,
         st: &mut Scr,
     ) -> (Vec<Hit>, usize) {
-        walk(&Soa(self), prep, ef.max(count).min(self.len()), cfg, st, count)
+        walk(
+            &Soa(self),
+            prep,
+            ef.max(count).min(self.len()),
+            cfg,
+            st,
+            count,
+        )
     }
 
     /// The experiment walk over packed records.

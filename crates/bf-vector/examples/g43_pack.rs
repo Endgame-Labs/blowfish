@@ -104,7 +104,10 @@ impl Ctx<'_> {
         v: &Variant,
         ef: usize,
         i: usize,
-        s: &mut (bf_vector::warm_graph::HotScratch, bf_vector::warm_graph::Scr),
+        s: &mut (
+            bf_vector::warm_graph::HotScratch,
+            bf_vector::warm_graph::Scr,
+        ),
     ) -> (Vec<u32>, usize) {
         let (hits, e) = match v.kind {
             Kind::Prod => self
@@ -130,7 +133,10 @@ impl Ctx<'_> {
         v: &Variant,
         ef: usize,
         i: usize,
-        s: &mut (bf_vector::warm_graph::HotScratch, bf_vector::warm_graph::Scr),
+        s: &mut (
+            bf_vector::warm_graph::HotScratch,
+            bf_vector::warm_graph::Scr,
+        ),
     ) -> Vec<u32> {
         let nodes: Vec<u32> = if v.kind == Kind::Prod {
             // The unmodified production entry point.
@@ -178,7 +184,15 @@ fn throughput(
     seconds: f64,
     nq: usize,
     graph: &HotGraph,
-    f: &(impl Fn(usize, &mut (bf_vector::warm_graph::HotScratch, bf_vector::warm_graph::Scr)) + Sync),
+    f: &(
+         impl Fn(
+        usize,
+        &mut (
+            bf_vector::warm_graph::HotScratch,
+            bf_vector::warm_graph::Scr,
+        ),
+    ) + Sync
+     ),
 ) -> f64 {
     let t0 = Instant::now();
     let total: usize = std::thread::scope(|s| {
@@ -265,10 +279,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 index.entry(row).or_insert_with(|| {
                     let r = &matrix.bytes[row as usize * dims * 2..(row as usize + 1) * dims * 2];
                     let v: Vec<f16> = r
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
                         .collect();
-                    let n = v.iter().map(|x| x.to_f32() * x.to_f32()).sum::<f32>().sqrt();
+                    let n = v
+                        .iter()
+                        .map(|x| x.to_f32() * x.to_f32())
+                        .sum::<f32>()
+                        .sqrt();
                     inv_norms.push(1. / n);
                     values.extend(v);
                     inv_norms.len() - 1
@@ -295,7 +315,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(|| graph.g43_pack(false));
     for (n, p) in [("aligned", &packed), ("tight", &tight)] {
         if let Some(p) = p {
-            eprintln!("{n}: stride {} B, {:.2} GB", p.stride(), p.bytes() as f64 / 1e9);
+            eprintln!(
+                "{n}: stride {} B, {:.2} GB",
+                p.stride(),
+                p.bytes() as f64 / 1e9
+            );
         }
     }
     let ctx = Ctx {
@@ -323,6 +347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 links: false,
             },
         };
+        #[allow(clippy::needless_range_loop)]
         for i in 0..nq {
             let (want, we) = ctx.walk(&prod, ef, i, &mut st);
             evals += we;
@@ -358,7 +383,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             std::hint::black_box(ctx.full(v, ef, i, s));
                         })
                     };
-                    qps.entry((v.name.clone(), mode.clone())).or_default().push(r);
+                    qps.entry((v.name.clone(), mode.clone()))
+                        .or_default()
+                        .push(r);
                 }
             }
         }
@@ -367,12 +394,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             x.sort_by(|a, b| a.total_cmp(b));
             x[x.len() / 2]
         };
-        println!("| variant | walk q/s | vs prod | full q/s | vs prod | walk share of full | all runs (walk; full) |");
+        println!(
+            "| variant | walk q/s | vs prod | full q/s | vs prod | walk share of full | all runs (walk; full) |"
+        );
         println!("|---|---:|---:|---:|---:|---:|---|");
         for v in &variants {
             let (w, f) = (
-                modes.contains(&"walk".to_string()).then(|| med(&v.name, "walk")),
-                modes.contains(&"full".to_string()).then(|| med(&v.name, "full")),
+                modes
+                    .contains(&"walk".to_string())
+                    .then(|| med(&v.name, "walk")),
+                modes
+                    .contains(&"full".to_string())
+                    .then(|| med(&v.name, "full")),
             );
             let base = |m: &str| {
                 variants
