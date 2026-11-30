@@ -26,6 +26,10 @@ pub(crate) struct OpenHint {
     /// beside the WAL tail read, and are dropped if the tail shadows every requested ID (see
     /// [`crate::streaming::speculate`]).
     id_lookup: Option<Box<QueryRequest>>,
+    /// A cold strong ANN or BM25 query: it runs once on the checkpoint alone in the snapshot wave,
+    /// beside the WAL tail read, and the query's own run later finds its reads in the caches (see
+    /// [`SearchSpec`]).
+    search: Option<SearchSpec>,
     /// Every sub-query can return text hits using only compact row-to-ID maps.
     only_text_ids: bool,
     /// Filters of ANN sub-queries: their per-segment bitmaps are opened in the snapshot wave.
@@ -34,6 +38,54 @@ pub(crate) struct OpenHint {
     /// wave too, overlapping the WAL tail read.
     scan: Option<(String, std::sync::Arc<[f32]>, usize)>,
     config: crate::EngineConfig,
+}
+/// A cold strong ANN or BM25 query that runs on the checkpoint before the WAL tail is confirmed.
+///
+/// The checkpoint's files do not depend on the tail, and neither do most of the reads the search
+/// makes: the leaf scan, the exact-vector rerank, the winners' documents, the posting windows. So
+/// the snapshot wave runs the query itself on a checkpoint-only copy of the state and throws the
+/// answer away. Every read goes through the same single-flighted, immutable-keyed caches the real
+/// run reads, so the answer is identical by construction; a tail that shadows rows, or changes the
+/// ranking statistics, wastes only the bytes of reads it no longer needs. The copy carries one
+/// sentinel in its shadowed set so the planners take the tail-present plan (an ANN query then asks
+/// for the extra winners it needs to drop shadowed rows, which is the pool the real run reads).
+/// The run is bounded as one query is: it holds a query permit (and is skipped when none is
+/// free) and a process-wide speculation slot (one at a time), it is a task the
+/// request's context owns (aborted when the request ends), and its error is ignored. It is not
+/// awaited: the snapshot ends when the tail read does, and the real run starts at once and shares
+/// whatever the speculation has already read or has in flight (the caches are single-flighted).
+/// Its context has fresh counters, no hot-graph scope, and no warm-tier admission.
+#[derive(Clone)]
+struct SearchSpec {
+    request: Box<QueryRequest>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+/// Speculative searches that may run at once in this process: one. Not a correctness bound: WS3c
+/// fixed the hang that overlapping speculations used to cause (a lost wakeup in the range
+/// cache's shared fetches), and 36 paired runs with 16 cold clients (c7gn.2xlarge) showed no
+/// stall in any arm. What the bound buys is tail latency: with it uncapped, filtered ANN p90 was
+/// 6.2 to 6.3 s in 3 of 8 runs (1.6 to 1.9 s with the bound), because 16 speculations compete
+/// with the real queries for the same bandwidth. A cold open that finds the slot taken goes
+/// without. There is no setting for it.
+static SPECULATIONS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+/// The ID the speculative state shadows: no real row is named so.
+pub(crate) const SENTINEL: &str = "\u{0}blowfish-speculative-tail";
+/// Whether a cold open of `request` runs [`SearchSpec`]: one strong ANN or BM25 query.
+pub(crate) fn speculates_search(request: &QueryRequest) -> bool {
+    matches!(request.consistency, Consistency::Strong)
+        && request.queries.is_none()
+        && request.aggregate_by.is_none()
+        && request.limit.as_ref().and_then(Limit::per).is_none()
+        && match &request.rank_by {
+            Some(RankBy::Vector { exact: false, .. }) => true,
+            Some(rank) => {
+                let mut clauses = vec![];
+                crate::indexed::text_clauses(rank, &mut clauses);
+                !clauses.is_empty()
+            }
+            None => false,
+        }
 }
 /// Which part of the warm-up to run.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +151,7 @@ impl OpenHint {
             // concurrently with the snapshot, and a second hydration would duplicate its work.
             id_lookup: (prefetch_scan && crate::streaming::speculates(request))
                 .then(|| Box::new(request.clone())),
+            search: None,
             only_text_ids: true,
             filters: Vec::new(),
         };
@@ -164,6 +217,19 @@ impl OpenHint {
         }
         hint
     }
+    /// Run `request` on the checkpoint during a cold open (see [`SearchSpec`]), holding `permits`.
+    pub(crate) fn speculate_search(
+        &mut self,
+        request: &QueryRequest,
+        permits: std::sync::Arc<tokio::sync::Semaphore>,
+    ) {
+        if speculates_search(request) {
+            self.search = Some(SearchSpec {
+                request: Box::new(request.clone()),
+                permits,
+            });
+        }
+    }
     /// Open (and cache) segment metadata. Failures are ignored: the query reports them.
     #[allow(clippy::too_many_arguments)]
     async fn warm(
@@ -200,6 +266,7 @@ impl OpenHint {
             }
             let queries = &queries;
             let mut tasks = vec![];
+            let mut tiered_predicates = false;
             // A fully covering, usable tier also replaces the segment directories. Legacy
             // source segments may have no namespace directory after tier installation.
             // A directory replaces opening every segment's ANN metadata, IDs, and docs footer.
@@ -240,9 +307,6 @@ impl OpenHint {
             }
             .boxed()
             .shared();
-            if by_dir && with_rest && !self.filters.is_empty() {
-                tasks.push(predicates.clone().map_ok(drop).boxed());
-            }
             for attribute in self.ann.iter().filter(|_| with_rest) {
                 // A lone unfiltered ANN query reads the block-layout directory when there is one.
                 // A recluster's tiers take the scan of the rows they cover; the block-layout
@@ -258,6 +322,7 @@ impl OpenHint {
                     let name = crate::ann_dir::Layout::Slabs.dir_key(attribute);
                     let predicates = predicates.clone();
                     let mut present = present.clone();
+                    tiered_predicates |= filtered;
                     tasks.push(
                         async move {
                             if filtered || scan.is_none() {
@@ -400,6 +465,13 @@ impl OpenHint {
                         .boxed(),
                     );
                 }
+            }
+            // The tier tasks only race `predicates` against `present`: when `present` wins, they
+            // drop their clones and the original would sit unpolled with its segment reads
+            // half done, holding fetch permits the memberships in this same `join_all` need.
+            // Poll one clone to completion so the reads finish (or are all dropped) either way.
+            if with_rest && !self.filters.is_empty() && (by_dir || tiered_predicates) {
+                tasks.push(predicates.clone().map_ok(drop).boxed());
             }
             for seg in segments {
                 for attribute in self.ann.iter().filter(|_| !by_dir && with_rest) {
@@ -1005,6 +1077,49 @@ async fn catch_up_hinted_inner(
                     () = shadowed.notified() => {}
                 }
             };
+            let spec_state = hint.search.as_ref().map(|_| {
+                let mut copy = state.without_docs();
+                copy.shadowed.insert(Id::String(SENTINEL.into()));
+                std::sync::Arc::new(copy)
+            });
+            let search = async {
+                let (Some(plan), Some(copy)) = (hint.search.as_ref(), spec_state) else {
+                    return;
+                };
+                let Ok(permit) = plan.permits.clone().try_acquire_owned() else {
+                    return;
+                };
+                // Speculation is spare work: a server full of cold opens keeps its CPU and
+                // bandwidth for the queries themselves.
+                let Ok(slot) = SPECULATIONS.clone().try_acquire_owned() else {
+                    return;
+                };
+                let (store, config, request) =
+                    (store.clone(), hint.config.clone(), plan.request.clone());
+                let context = hint.context.speculative();
+                let run =
+                    crate::query_worker::run_io(tokio::runtime::Handle::current(), async move {
+                        let _held = (permit, slot);
+                        crate::read_cache::scope(
+                            context,
+                            crate::indexed::execute(&store, &copy, &request, &config, false),
+                        )
+                        .await
+                        .map(drop)
+                    });
+                // The run is not awaited: the snapshot (and so the real query) starts the moment
+                // the tail is read, while the speculation keeps filling the single-flighted
+                // caches the real run reads. The request's context owns it, so it ends with the
+                // request (a speculation that finished earlier just drops its handle).
+                let (handle, registration) = futures::future::AbortHandle::new_pair();
+                tokio::spawn(futures::future::Abortable::new(run, registration));
+                *hint
+                    .context
+                    .spec_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(crate::read_cache::AbortOnDrop(handle));
+            };
             let tail = async {
                 let result = tail.await;
                 if let (Some(q), Ok((entries, _))) = (hint.id_lookup.as_deref(), &result)
@@ -1017,6 +1132,7 @@ async fn catch_up_hinted_inner(
             tokio::join!(
                 tail,
                 spec,
+                search,
                 hint.warm(
                     part,
                     store,
