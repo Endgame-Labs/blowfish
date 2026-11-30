@@ -4,11 +4,7 @@ use crate::{
     disk::{Disk, digest, read_block},
 };
 use bytes::{Bytes, BytesMut};
-use futures::{
-    FutureExt, StreamExt, TryStreamExt,
-    future::{BoxFuture, Shared},
-    stream,
-};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
 use moka::sync::Cache;
 use object_store::ObjectStoreExt;
 use serde::Deserialize;
@@ -178,8 +174,136 @@ pub(crate) struct Layout {
     len: u64,
     offset: u64,
 }
-type Fetch = Shared<BoxFuture<'static, Result<Bytes, Arc<Error>>>>;
-struct Flight(Fetch);
+type Pieces = Arc<Vec<Bytes>>;
+type Fetch = BoxFuture<'static, Result<Pieces, Arc<Error>>>;
+
+/// One coalesced fetch, shared by every reader that waits on one of its pieces.
+///
+/// This replaces `futures::future::Shared`, which loses a wakeup when a waiter registers while
+/// another clone is polling and that clone is then dropped before it polls again (a cancelled
+/// or timed-out reader): the inner future's one wake went to the dropped clone, and the waiter
+/// that registered during the poll is never woken. Here every waiter, each time it is polled,
+/// registers its waker and then polls the inner future itself (polls are serialized by a
+/// mutex), so a wake always leads to a poll by some live waiter, and a waiter that arrives after
+/// a dropped one simply takes over the polling.
+struct Group {
+    fut: Mutex<Option<Fetch>>,
+    out: std::sync::OnceLock<Result<Pieces, Arc<Error>>>,
+    wakers: Arc<Wakers>,
+}
+#[derive(Default)]
+struct Wakers {
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, std::task::Waker>>,
+}
+impl Wakers {
+    fn wake_all(&self) {
+        let woken: Vec<_> = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, waker)| waker)
+            .collect();
+        for waker in woken {
+            waker.wake();
+        }
+    }
+}
+impl std::task::Wake for Wakers {
+    fn wake(self: Arc<Self>) {
+        self.wake_all();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_all();
+    }
+}
+impl Group {
+    fn new(fut: Fetch) -> Arc<Self> {
+        Arc::new(Self {
+            fut: Mutex::new(Some(fut)),
+            out: std::sync::OnceLock::new(),
+            wakers: Arc::default(),
+        })
+    }
+}
+/// A waiter on a [`Group`]: ready with the group's pieces.
+struct Waiting {
+    group: Arc<Group>,
+    key: Option<u64>,
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(key) = self.key {
+            self.group
+                .wakers
+                .waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
+}
+impl std::future::Future for Waiting {
+    type Output = Result<Pieces, Arc<Error>>;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = &mut *self;
+        let group = &this.group;
+        if let Some(out) = group.out.get() {
+            return std::task::Poll::Ready(out.clone());
+        }
+        let key = *this
+            .key
+            .get_or_insert_with(|| group.wakers.next.fetch_add(1, Ordering::Relaxed));
+        group
+            .wakers
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, cx.waker().clone());
+        let mut slot = group.fut.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(out) = group.out.get() {
+            return std::task::Poll::Ready(out.clone());
+        }
+        let Some(fut) = slot.as_mut() else {
+            // Only a panicked poll leaves the future gone without an output.
+            return std::task::Poll::Ready(Err(Arc::new(Error::Config("shared fetch panicked"))));
+        };
+        let waker = std::task::Waker::from(group.wakers.clone());
+        match fut
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+        {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(out) => {
+                let _ = group.out.set(out.clone());
+                *slot = None;
+                drop(slot);
+                group.wakers.wake_all();
+                std::task::Poll::Ready(out)
+            }
+        }
+    }
+}
+/// One piece (a block or an exact range) of a [`Group`].
+struct Flight {
+    group: Arc<Group>,
+    position: usize,
+}
+impl Flight {
+    async fn wait(&self) -> Result<Bytes, Error> {
+        let pieces = Waiting {
+            group: self.group.clone(),
+            key: None,
+        }
+        .await
+        .map_err(Error::from_shared)?;
+        Ok(pieces[self.position].clone())
+    }
+}
 #[derive(Default)]
 struct Planning {
     flights: HashMap<BlockKey, Weak<Flight>>,
@@ -713,16 +837,13 @@ impl RangeReader {
                 let reader = self.clone();
                 let group_spans: Vec<Range<u64>> =
                     group.iter().map(|&i| spans[i].clone()).collect();
-                let fetch = async move { reader.fetch_exact_group(group_spans).await }
-                    .boxed()
-                    .shared();
+                let fetch =
+                    Group::new(async move { reader.fetch_exact_group(group_spans).await }.boxed());
                 for (position, &i) in group.iter().enumerate() {
-                    let fetch = fetch.clone();
-                    let flight = Arc::new(Flight(
-                        async move { Ok(fetch.await?[position].clone()) }
-                            .boxed()
-                            .shared(),
-                    ));
+                    let flight = Arc::new(Flight {
+                        group: fetch.clone(),
+                        position,
+                    });
                     planning
                         .flights
                         .insert(self.exact_key(&spans[i]), Arc::downgrade(&flight));
@@ -747,7 +868,7 @@ impl RangeReader {
                 }
             },
             futures::future::try_join_all(pending.into_iter().map(|(i, flight)| async move {
-                let bytes = flight.0.clone().await.map_err(Error::from_shared)?;
+                let bytes = flight.wait().await?;
                 Ok::<_, Error>((i, bytes))
             })),
         )
@@ -1026,15 +1147,13 @@ impl RangeReader {
                     cache.memory.run_pending_tasks();
                     Ok::<_, Arc<Error>>(Arc::new(values))
                 }
-                .boxed()
-                .shared();
+                .boxed();
+                let group = Group::new(group);
                 for (position, index) in missing[start..end].iter().copied().enumerate() {
-                    let fetch = group.clone();
-                    let flight = Arc::new(Flight(
-                        async move { Ok(fetch.await?[position].clone()) }
-                            .boxed()
-                            .shared(),
-                    ));
+                    let flight = Arc::new(Flight {
+                        group: group.clone(),
+                        position,
+                    });
                     planning
                         .flights
                         .insert(self.block_key(index), Arc::downgrade(&flight));
@@ -1057,7 +1176,7 @@ impl RangeReader {
             let waiters = pending.len().max(1);
             let fetched: Vec<_> = stream::iter(pending)
                 .map(|(index, flight)| async move {
-                    let bytes = flight.0.clone().await.map_err(Error::from_shared)?;
+                    let bytes = flight.wait().await?;
                     Ok::<_, Error>((index, bytes))
                 })
                 .buffer_unordered(waiters)
@@ -1244,5 +1363,69 @@ impl Storage {
             }
             Ok(())
         }))
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    use std::{future::Future, pin::Pin, sync::atomic::AtomicUsize, task::Poll, time::Duration};
+
+    /// The race that `futures::future::Shared` loses: a waiter registers while another waiter
+    /// is polling the inner future, the inner future's only wake goes to the poller, and the
+    /// poller is dropped before it polls again. The registered waiter must still finish.
+    #[test]
+    fn a_waiter_that_registers_during_a_poll_survives_the_poller_being_dropped() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (started, registered) = std::sync::mpsc::channel::<()>();
+        let (go, proceed) = std::sync::mpsc::channel::<()>();
+        let seen = polls.clone();
+        let proceed = Mutex::new(proceed);
+        let started = Mutex::new(Some(started));
+        let inner: Fetch = std::future::poll_fn(move |cx| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                // The inner future wakes itself during the poll (the poller is woken), and
+                // the second waiter arrives and registers while this poll is still running.
+                cx.waker().wake_by_ref();
+                started.lock().unwrap().take().unwrap().send(()).unwrap();
+                proceed
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(Arc::new(vec![Bytes::from_static(b"done")])))
+            }
+        })
+        .boxed();
+        let group = Group::new(inner);
+        let poller = std::thread::spawn({
+            let group = group.clone();
+            move || {
+                let mut first = Box::pin(Waiting { group, key: None });
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                // Dropped here without a second poll: the cancelled reader.
+            }
+        });
+        registered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let waiter = std::thread::spawn({
+            let group = group.clone();
+            move || futures::executor::block_on(Waiting { group, key: None })
+        });
+        // Let the second waiter register and block behind the poll in progress.
+        std::thread::sleep(Duration::from_millis(100));
+        go.send(()).unwrap();
+        poller.join().unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(waiter.join().unwrap());
+        });
+        let pieces = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the surviving waiter hung")
+            .unwrap();
+        assert_eq!(pieces[0], Bytes::from_static(b"done"));
     }
 }
