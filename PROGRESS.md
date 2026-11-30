@@ -4,6 +4,7 @@ Newest first. Each entry says what works now and how it was checked.
 
 ## 2026-11-30
 
+- **v0.1.102: BW39 merged.** A common-phrase filter cost 148 ms of CPU per query on 1M MS MARCO with a cold phrase cache: 51 percent building per-term trees of rows and positions, 23 percent decoding positions, and 14 percent probing. The matcher now merges the position streams in row order (0.30 to 0.37 times the CPU in process; 1.74 times the q/s on bigrams and 1.41 times on trigrams over HTTP, identical answers, reviewed independently). Tests that left empty directories in `.scratch/` now remove them.
 - **v0.1.101: G38 merged.** After a tier replacement, the warm graph took 1,197 s to serve again on NQ: a 601 s heat gate, a 270 s build, and 326 s of calibration, with warm queries on IVF throughout. The replacement now inherits the replaced tier's measured demand, and retiring a graph for masked rows no longer resets it: 490 s (2.44 times). The build and calibration are next (Round G40).
 
 ## 2026-11-29
