@@ -190,8 +190,9 @@ fn encode_payload(json: &[u8], version: u8) -> Result<Vec<u8>, Error> {
 const SLOT_VERSION: u8 = 3;
 /// Maximum uncompressed entry size stored directly in a commit slot (64 KiB).
 pub const INLINE_PAYLOAD_BYTES: usize = 64 * 1024;
-/// Out-of-line payloads `tail_bounded` fetches at once, at most.
-const TAIL_FETCH_CONCURRENCY: usize = 16;
+/// Out-of-line payloads `tail_bounded` fetches at once, at most. 32 reads a 32-entry cold tail's
+/// bodies in one round; 16 took two, which cost a cold strong lookup about 35 ms (Round C49).
+const TAIL_FETCH_CONCURRENCY: usize = 32;
 /// Stored (compressed) payload bytes `tail_bounded` keeps in flight. A single payload larger than
 /// this still proceeds, alone.
 const TAIL_FETCH_BYTES: u64 = 64 * 1024 * 1024;
