@@ -3507,6 +3507,8 @@ mod tests {
         }
         pack.bad.store(true, Ordering::Release);
         cache.clear();
+        // A request that began before the clear cannot refill the cache (see `Fence`).
+        let context = read_cache::ReadContext::new(cache.clone());
         let fallback = read_cache::scope(
             context,
             crate::segment::hydrated_rows(&store, &segment, &rows, &columns),

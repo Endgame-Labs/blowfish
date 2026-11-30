@@ -59,16 +59,16 @@ pub(crate) struct OpenHint {
 struct SearchSpec {
     request: Box<QueryRequest>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The engine's speculation slot (see below).
+    slot: std::sync::Arc<tokio::sync::Semaphore>,
 }
-/// Speculative searches that may run at once in this process: one. Not a correctness bound: WS3c
+/// Speculative searches that may run at once in an engine (so in a server process): one. Not a correctness bound: WS3c
 /// fixed the hang that overlapping speculations used to cause (a lost wakeup in the range
 /// cache's shared fetches), and 36 paired runs with 16 cold clients (c7gn.2xlarge) showed no
 /// stall in any arm. What the bound buys is tail latency: with it uncapped, filtered ANN p90 was
 /// 6.2 to 6.3 s in 3 of 8 runs (1.6 to 1.9 s with the bound), because 16 speculations compete
 /// with the real queries for the same bandwidth. A cold open that finds the slot taken goes
 /// without. There is no setting for it.
-static SPECULATIONS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
 /// The ID the speculative state shadows: no real row is named so.
 pub(crate) const SENTINEL: &str = "\u{0}blowfish-speculative-tail";
 /// Whether a cold open of `request` runs [`SearchSpec`]: one strong ANN or BM25 query.
@@ -222,11 +222,13 @@ impl OpenHint {
         &mut self,
         request: &QueryRequest,
         permits: std::sync::Arc<tokio::sync::Semaphore>,
+        slot: std::sync::Arc<tokio::sync::Semaphore>,
     ) {
         if speculates_search(request) {
             self.search = Some(SearchSpec {
                 request: Box::new(request.clone()),
                 permits,
+                slot,
             });
         }
     }
@@ -1099,15 +1101,16 @@ async fn catch_up_hinted_inner(
                 };
                 // Speculation is spare work: a server full of cold opens keeps its CPU and
                 // bandwidth for the queries themselves.
-                let Ok(slot) = SPECULATIONS.clone().try_acquire_owned() else {
+                let Ok(slot) = plan.slot.clone().try_acquire_owned() else {
                     return;
                 };
                 let (store, config, request) =
                     (store.clone(), hint.config.clone(), plan.request.clone());
-                let context = hint.context.speculative();
+                // The permit and the slot travel with the context, not with this run: they are
+                // released when the last advisory task that carries the context has finished.
+                let context = hint.context.speculative().holding((permit, slot));
                 let run =
                     crate::query_worker::run_io(tokio::runtime::Handle::current(), async move {
-                        let _held = (permit, slot);
                         crate::read_cache::scope(
                             context,
                             crate::indexed::execute(&store, &copy, &request, &config, false),

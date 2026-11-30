@@ -21950,6 +21950,58 @@ The response SHA-256 over all 1,000 quality-pass queries is identical in every a
 
 Cleanup: the M4 run directory (fixture, store, binaries, samples) is deleted and nothing of mine runs there; the fixture was fetched to the Mac with presigned URLs for 25 GB of S3 transfer (about $2.3); no EC2; no bucket writes; `.scratch/g36` removed.
 
+## Round G42: expanding several graph nodes per step (M4): killed, wider expansion scores 10 to 66 percent more nodes per query for almost no recall, and at matched recall it runs 0.84 to 0.98 times as fast
+
+**Question (Sol, `briefs/ideas/1925-sol.md` #1):** the warm walk pops one best pending node per step, scores its neighbors, and merges them into the beam. Pop the best W pending nodes instead, deduplicate their combined neighbor lists, score the batch at once, and merge once. Model: 1.34 times warm q/s if walk-plus-scoring work falls 40 percent. Pass: 1.15 times q/s at matched recall (about 0.97 recall@10) with p90 no worse.
+
+**Setup:** the Apple M4 (shared Mac mini, 10 cores), full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries, `truth.npy`), the frozen v0.1.19 fixture's `data/`, release build of v0.1.105. `g16_nav` builds the production graph in process (92 s) and runs the production walk (one-bit screen, SQ8 beam, shortlist 30, exact f16 rerank to the top 10), 10 threads, 5 seconds per point, two rounds in opposite order. The width was a process-wide switch, so every arm of a table shares one graph (G35: builds are nondeterministic, so only compare arms of one run). The code is the commit before the revert on this branch, and is not in the tree. In process q/s is about 2.2 times the server's (G34).
+
+### 1. Measure: where the walk's time goes (W 1, `ef` 100, 10 threads, macOS `sample`, 8 s at 1 ms, parked threads removed)
+
+| Frame | Samples | Share of busy |
+|---|---:|---:|
+| `search_prefetched` (inlined: adjacency read, visited set, one-bit Hamming screen, beam search and insert, and every stall on a cache miss in them) | 20,827 | 50 |
+| `dot_neon` (SQ8 scoring) | 9,650 | 23 |
+| `memmove` (the beam's sorted insert) | 3,507 | 8 |
+| Exact rerank of the shortlist (in the example) | 3,147 | 8 |
+| Query rotation (`RaBitQ::transform_in_place`) and sign bits | 3,712 | 9 |
+
+The walk is 81 percent of busy time in process. `sample` has no line numbers for the inlined frame, so the split of its 50 percent between visited-set checks, the screen, beam search, and miss stalls is **not measured**, and I have no cache-miss counter (no Instruments run). Per query at `ef` 100 the walk scores **774 nodes** (902 at `ef` 125, 585 at `ef` 64, 499 at `ef` 48), 356 ns of one thread's time per scored node end to end.
+
+### 2. Wider expansion, recall and q/s (one graph, `top_k` 10, shortlist 30)
+
+| `ef` | W | Recall@10 | Scored per query | q/s | q/s of W 1 at this recall (interpolated) | Ratio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 48 | 1 | 0.9409 | 499 | 54,390 | | |
+| 48 | 2 | 0.9438 | 566 | 51,935 | 52,970 | 0.98 |
+| 48 | 4 | 0.9486 | 677 | 47,413 | 51,385 | 0.92 |
+| 48 | 8 | 0.9543 | 830 | 41,119 | 48,600 | 0.85 |
+| 64 | 1 | 0.9561 | 590 | 46,877 | | |
+| 64 | 4 | 0.9606 | 796 | 41,241 | 43,530 | 0.95 |
+| 64 | 8 | 0.9622 | 982 | 35,708 | 42,340 | 0.84 |
+| 100 | 1 | 0.9708 | 780 | 36,003 | | |
+| 100 | 2 | 0.9709 | 862 | 35,040 | 35,950 | 0.97 |
+| 100 | 4 | 0.9715 | 1,025 | 32,181 | 35,600 | 0.90 |
+| 100 | 8 | 0.9725 | 1,271 | 27,818 | 35,000 | 0.79 |
+| 125 | 1 | 0.9751 | 908 | 31,106 | | |
+| 125 | 8 | 0.9767 | 1,445 | 24,121 | 30,300 | 0.80 |
+
+(`ef` 80 is not shown and follows the same pattern: W 8 gives 0.9673 at 31,623 q/s against W 1's 0.9637 at 41,201.) The two arms of the same binary repeat to within 1.5 percent.
+
+**Batching does what the brief hoped, and it is not enough.** The cost of one scored node falls with width: at `ef` 100 it is 356 ns at W 1 and 283 ns at W 8 (20 percent less), so prefetching across the batch and one beam merge per step are real. But W 8 scores 63 percent more nodes (1,271 against 780) for 0.002 more recall: best-first order spends each expansion on the node a newly found neighbor would have displaced, and a batch of 8 does not. Matched on recall, wider expansion loses at every point: 0.97 to 0.98 times at W 2, 0.90 to 0.95 at W 4, 0.79 to 0.85 at W 8. The effort controller would simply recalibrate to a lower `ef`, and the table above is what that gives.
+
+### 3. Score-ahead (same walk, exact semantics)
+
+While scoring a step's batch, prefetch the adjacency row of the best unexpanded node (the likely next expansion) and the one-bit rows of its unvisited neighbors. Results are identical (same recall and scored count in every arm). q/s on one graph, two repeats each, ahead off against on: `ef` 64 47,418 and 47,205 against 46,504 and 46,770; `ef` 100 36,404 and 36,097 against 36,003 and 35,971; `ef` 125 31,064 and 31,028 against 31,012 and 31,103. **No gain** (0 to 2 percent lower at `ef` 64, level above it): the one-bit rows are not what the walk waits on, or the guess is too late to matter. I did not try speculative SQ8 code prefetch (most speculated neighbors are screened out or never scored).
+
+### Result
+
+**Not passed, nothing ships.** The pass line was 1.15 times at matched recall, and W-node expansion gives 0.79 to 0.98 times. The server A/B (three runs per arm at 16 and 64 clients against v0.1.105), CPU per query, and the Qdrant row were **not run**: an in-process walk that is slower at matched recall cannot be faster behind HTTP, where the walk is 56 percent of server CPU (G36), and there was no promoted-server arm worth 22 minutes of promotion. Branch-diverse expansion was not built (it is another way of expanding nodes the best-first order would not).
+
+**For a later round:** the 8 percent in `memmove` is the beam's sorted insert (a `Vec::insert` into up to `ef` entries); a bounded heap or a batched merge of one step's survivors could take most of it without changing which nodes are expanded. The 50 percent in the inlined walk frame needs line-level counters before anyone guesses at it.
+
+Cleanup: the M4 run directory (data, binaries, logs) is deleted and nothing of mine runs there; the fixture's `data/` (5.5 GB) was fetched with presigned URLs (no bucket writes, no EC2); `.scratch/g42` removed.
+
 ## Round W12c: pacing that only waits when the indexer is draining: killed (16 clients write p90 3.2 s against 4.2 s, but rows per second 8 percent lower)
 
 Not merged: neither W12c's rule nor W12d's beat v0.1.92's pacing at 16 clients, so v0.1.92's pacing stays.
@@ -24023,3 +24075,84 @@ New S3 connections per idle query: A 31.9 (0 in 6 of 20 runs), B 89.9 (the refil
 ### Harness and files
 
 `crates/bf-storage/examples/c54_probe.rs` (`matrix`, `touch`, `region`, `warmth` modes), `bench/c54/analyze_matrix.py`, `h3.sh`, `warmth.sh`, `decay.sh`, `ab.sh`, `ann.sh`, `rest.sh`, `compare.py`, and `measure.py`. The candidate is in the history (commit "C54 WIP: rebuild the connection pool when a read ends a quiet spell") and reverted in the final tree.
+
+## Round C55: does reading a leaf's codes warm its exact vectors on S3? (yes, within about 2 MiB, both directions, for about a second; a layout with each leaf's vectors next to its codes models at about 34 ms, 11 percent, off a cold 10M ANN query)
+
+**Answer: the kill test passes.** On S3, reading a range makes the bytes within 2 MiB of it, before or after, fast (time to first byte p50 23 to 33 ms against 65 to 95 ms for a far range) from 20 ms to at least 1 s later, whatever the first read's size (8 KiB to 256 KiB). The warmth is gone by 3 s, and it does not reach 16 MiB. In the retained C5 10M layout the exact vectors sit 25 to 500 MiB after the codes, so today's rerank wave gets none of it. Modeled on 13 real cold queries, laying out each leaf's vectors right after its codes (one leaf a unit) saves a median 34 ms of about 282 (11 percent), at about 3 times as many code GETs. No format change was made; Kyle decides that.
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04) in us-west-2, about 55 minutes (about 0.40 US dollars), terminated, key pair and security group deleted, nothing written to the bucket. The probe is `crates/bf-storage/examples/c54_probe.rs` (`layout` mode; `LONG=1` and `GAPS=` variants), reads only, over the 55 slab objects of `tmp/c5/10m` (540 MB each). Analysis: `bench/c55/analyze.py` (probe) and `bench/c55/trace_layout.py` (traces and model); raw probe lines in `bench/c55/data/`.
+
+### 1. The probe (`c55-probe`)
+
+A cell is 32 samples. Each sample is a cold 5 MiB cell of a slab, used by one sample only. A wave of 32 first reads (a new client, so 32 new connections), a sleep of GAP ms after the last one ends, then a wave of 32 second reads on the same live sockets. Time to the response headers of the second read, p50 / p90 in ms. The far control is a second read of a different cold cell, in the same wave. The cold first reads themselves were p50 90 to 106, p90 123 to 145 (2,368 reads).
+
+| Gap, first read | Second read | Offset | p50 / p90 ms | Far control p50 |
+|---|---|---|---:|---:|
+| 50 ms, 64 KiB | 64 KiB | far | 65 / 91 | |
+| 50 ms, 64 KiB | 64 KiB | +64 KiB | 26 / 47 | |
+| | | +256 KiB | 27 / 39 | |
+| | | +1 MiB | 29 / 80 | |
+| | | +2 MiB | 26 / 79 | |
+| | | -64 KiB | 26 / 38 | |
+| | | -256 KiB | 25 / 47 | |
+| | | -1 MiB | 38 / 69 | |
+| | | -2 MiB | 32 / 54 | |
+| | | same range | 27 / 56 | |
+| 20 ms, 64 KiB | 64 KiB | +64 KiB to +2 MiB, -64 KiB to -2 MiB | 23 to 33 / 41 to 72 | 72 |
+| 100 ms, 64 KiB | 64 KiB | +64 KiB to +2 MiB, -64 KiB to -2 MiB | 26 to 41 / 40 to 73 | 55 |
+| 50 ms, 8 KiB | 64 KiB | +64 KiB to +2 MiB, -64 KiB to -2 MiB | 25 to 42 / 37 to 79 | 66 |
+| 50 ms, 256 KiB | 64 KiB | +256 KiB to +2 MiB, -64 KiB to -2 MiB | 24 to 38 / 35 to 63 | 47 |
+| 50 ms, 64 KiB | 1 MiB | +64 KiB to +2 MiB | 27 to 38 / 46 to 65 | 65 |
+
+- **Offset and direction:** every offset up to 2 MiB is fast, forward and back; the savings against the far control are 33 to 43 ms at 50 ms (every row), 39 to 49 at 20 ms, and 14 to 29 at 100 ms (whose far control was 55, lower than the others). Note that the 256 KiB first read's smaller savings (9 to 22) come from its lower far control (47), not from slower neighbors (24 to 38).
+- **First read size:** 8 KiB warms as well as 64 KiB. A 4 KiB touch is enough, so the warmth is not about bytes the first read returned.
+- **Second read size:** 1 MiB first-byte time is as fast as 64 KiB.
+- **Where it ends (`LONG=1`, 64 KiB, 50 ms):** +4 MiB 45 ms, +8 MiB 62, +16 MiB 84, +32 MiB 71, +64 MiB 76, +128 MiB 70 (far 80). Full warmth to 2 MiB, partial to about 4 MiB, nothing from 16 MiB.
+- **How long (`GAPS=`, 64 KiB, offsets +-64 KiB, 256 KiB, 1 MiB):** gaps 150, 250, 500, and 1,000 ms all fast (second read p50 26 to 38 ms against a far 83 to 95; 46 to 67 ms saved), including the same range; at 3 s every cell is cold again (66 to 79 ms against far 87), the same range too. C54 saw a same range still fast at 10 s; the lifetime is not clean, and I did not chase it.
+
+### 2. What a real 10M slab looks like (`c55-model`)
+
+From `c16_layout` over the tier (55 slabs, 15,611 leaves, 1,024-d f16, 2,048 bytes a row):
+
+- **Leaf size:** 605 rows p50 (199 p10, 1,111 p90, 3,631 max). Vectors 1.2 MiB p50 (2.2 MiB p90). The blob is 8.5 KiB p50, and the codes about 16 + 128 bytes a row (about 85 KiB p50 in all).
+- **Slab layout today:** the blobs and codes of every leaf come first (about 25 to 40 MiB), in an order unrelated to the leaf's cluster number; every leaf's vectors come later, anywhere in the next 500 MiB. So a rerank read sits 25 to 500 MiB from its leaf's codes.
+
+Thirteen cold queries (`BF_TRACE_READS=1`, one server, caches dropped before each, p50 283 ms, 4 GiB cache), from `bench/c55/trace_layout.py`:
+
+| | p50 (range) |
+|---|---:|
+| Leaves probed | 387 (357 to 444) |
+| Code GETs (today; the merged ranges of adjacent leaves) | 124 (91 to 181) |
+| Rerank reads, 4 KiB cache blocks (a row is 2 blocks) | 156 (104 to 449), from 35 to 120 leaves |
+| Gap from a leaf's code read ending to its vector read starting | p50 64, p90 113 ms; 85 percent within 100 ms, all within 210 ms |
+| Rerank read time to first byte plus body, in place | p50 72 to 90 ms in cold queries, wave ends 110 to 160 ms after it starts |
+
+The gap puts every rerank read inside the probe's warm window (20 ms to 1 s). Code GETs for the same probed leaves if a unit held G consecutive leaves of today's order (a unit is the codes of its G leaves, then their vectors in order): G=1 387 (357 to 444), G=2 243 (212 to 317), G=3 191 (166 to 257), G=4 167 (142 to 242), against 124 today. The share of rerank reads within 1, 2, and 4 MiB of their unit's codes: G=1 63, 94, and 100 percent; G=2 35, 68, and 97; G=3 23, 48, and 85; G=4 19, 37, and 69.
+
+**Model.** A rerank read that took 55 ms or more (S3 cold) saves 40 ms within 2 MiB of its unit's codes and 25 ms between 2 and 4 MiB (the probe's medians, rounded down), floored at 25 ms, and none after a gap over 1 s; the reads that start after the first wave depend on it, so they move earlier by what the first wave gains. Saved ms per query, over the 13 queries:
+
+| Layout | Saved p50 | p10 / p90 | Mean | Share of the query, p50 | Code GETs vs today (124) |
+|---|---:|---:|---:|---:|---:|
+| G=1 (each leaf: codes, then its vectors) | 34 | 7 / 40 | 27 | 11.1% | 387 (3.1 times) |
+| G=2 | 25 | 3 / 34 | 20 | 8.0% | 243 (2.0 times) |
+| G=3 | 8 | 1 / 27 | 14 | 3.1% | 191 |
+| G=4 | 4 | 0 / 21 | 7 | 1.5% | 167 |
+
+Queries where S3 had already served the vector ranges (4 of the 13) save 0 to 11 ms.
+
+### 2b. The coordinator's three questions
+
+1. **How many reranked leaves' vectors would sit within 2 MiB of a code range read in the same query?** Every reranked leaf had its codes read in the query (0 of 2,560 rerank reads unmapped). With the layout of one leaf a unit, 94 percent of the 2,560 rerank reads (63 percent within 1 MiB) start within 2 MiB of that leaf's codes, and 100 percent within 4 MiB; for G=2 it is 68 and 97 percent. The scan reads about 387 leaves and reranks 35 to 120 of them (9 to 31 percent), so most code reads warm vectors nobody reads: the warmth is free only in the sense that no extra request is made.
+2. **Does interleaving make the code scan read more?** The bytes are the same (each leaf's blob and codes are the same bytes), and the requests rise, because leaves that are adjacent today merge into one read and would no longer be adjacent: 124 code GETs per query today, 387 at G=1 (3.1 times), 243 at G=2 (2.0), 191 at G=3, 167 at G=4. They go out in one wave, so the added wave time is small (the code reads' own time to first byte is unchanged), and the added request cost is about 0.01 US cents a query.
+3. **Does fetching vectors earlier, speculatively, beat a layout?** Not in this trace. The reranked rows are known only when the scan ends, so a speculative read has to fetch a whole leaf's vectors (1.2 MiB p50, 2.2 MiB p90). Ordering the leaves by when their code read started (a poor proxy for the scan's own center order, which these traces do not log), the first 50 leaves cover 7 percent of the rerank reads and cost 70 MB, the first 100 cover 18 percent for 138 MB, and 300 leaves cover 69 percent for 409 MB, against 3.5 MB of rerank reads today (the bytes of 2,560 reads over 13 queries). Even with a perfect ranking, covering the 35 to 120 reranked leaves would pull about 40 to 150 MB a query, 10 to 40 times today's bytes (at the 2.7 MB/ms NIC rate C38 measured, 15 to 55 ms of pure transfer, plus the S3 cost of the bytes). Speculation can save the whole wave (about 100 ms) where a layout saves about 35, but only for leaves it guessed, so a layout wins on bytes and the touch (section 3, no-format alternative) is the cheap speculative version.
+
+### 3. Caveats
+
+- **The model is not a measurement.** It subtracts the probe's median saving from the reads that were cold in a real trace and takes the new wave end. It does not model the extra code GETs' own cost (about 260 more at G=1, in one wave with 512-way concurrency; 0.01 US cents a query), a changed cache-block shape for the code reads, or the cost of building and repacking slabs in the new order. A real A/B needs the layout built.
+- **Large leaves:** a leaf over 4 MiB of vectors (about 2,000 rows, about 1 percent of leaves) has rows beyond the warm zone. Codes placed in the middle of the leaf's vectors would reach both sides (the probe shows the warmth is two-sided), at the price of a code read no longer adjacent to the next leaf's.
+- **No-format alternative, not tested end to end:** the 8 KiB first read warms as well as 64 KiB, so a 4 KiB touch in the middle of each probed leaf's vector range, issued with the code read, should do the same without changing the file. That is about 387 extra tiny GETs a query (about 0.015 US cents) and warms vectors of leaves that are never reranked (70 to 90 percent of them: only 35 to 120 of 387 are reranked). It needs an engine change and a real A/B; the probe does not test a touch issued at the same time as the code read (gap 0).
+- The probe reads with a new client's connections, one wave at a time, from an EC2 instance in the bucket's region; the traces ran against an engine that reads codes in 4 KiB cache blocks. Another region or instance type may differ.
+
+### Files
+
+`crates/bf-storage/examples/c54_probe.rs` (`layout` mode), `bench/c55/analyze.py`, `bench/c55/trace_layout.py`, `bench/c55/data/{layout,long,gaps}.jsonl`. The trace needs `c16_layout` output (`crates/bf-engine/examples/c16_layout.rs`) and a `BF_TRACE_READS=1` server log.
