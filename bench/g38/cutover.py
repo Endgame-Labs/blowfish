@@ -1,5 +1,5 @@
 # /// script
-# dependencies = ["numpy==2.5.4"]
+# dependencies = ["numpy==2.5.4", "httpx==0.28.1"]
 # ///
 """Round G38: time a tier replacement under steady 16-client warm traffic.
 
@@ -87,17 +87,68 @@ truth = {"file": "truth.npy"}
 
 
 def driver(stop, server_pid):
-    env = dict(os.environ, NATIVE_DRIVE_ROWS="400")
-    while not stop.is_set():
-        env["NATIVE_DRIVE_TRUTH"] = truth["file"]
-        r = subprocess.run([str(run / "drive"), str(data), str(PORT), "bf", "10", "10", "0", "", str(server_pid)],
-                           env=env, capture_output=True, text=True)
-        try:
-            j = json.loads(r.stdout.strip().splitlines()[-1])
-            emit("drive", qps=round(j["qps"]), p50=round(j["p50_ms"], 2), p90=round(j["p90_ms"], 2),
-                 recall=round(j["recall"], 4), truth=truth["file"], rss_mib=rss(server_pid))
-        except Exception:  # noqa: BLE001
-            emit("drive", error=(r.stdout + r.stderr)[-200:])
+    """Paced steady traffic: 16 workers share RATE queries a second (IDs only, top_k 10); every WINDOW seconds one
+    line with the achieved q/s, latency percentiles, and recall@10 against the live truth."""
+    import asyncio
+    import httpx
+    rate = int(os.environ.get("G38_RATE", "800"))
+    queries = np.load(data / "queries.npy")
+    bodies = [json.dumps({"rank_by": ["vector", "ANN", q.tolist()], "top_k": 10, "include_attributes": False},
+                         separators=(",", ":")).encode() for q in queries]
+    truths = {}
+
+    def truth_rows():
+        f = truth["file"]
+        if f not in truths:
+            truths[f] = np.load(data / f)[:, :10]
+        return truths[f]
+
+    lat, hits = [], [0, 0]
+
+    async def work(client, w):
+        i, deadline = w, time.monotonic()
+        while not stop.is_set():
+            t = time.monotonic()
+            r = await client.post("/v2/namespaces/nq/query", content=bodies[i % len(bodies)],
+                                  headers={"content-type": "application/json"})
+            lat.append(time.monotonic() - t)
+            ids = [int(x["id"]) for x in r.json()["rows"]]
+            want = set(int(x) for x in truth_rows()[i % len(bodies)] if x >= 0)
+            hits[0] += len(want & set(ids))
+            hits[1] += len(want)
+            i += 16
+            deadline += 16 / rate
+            await asyncio.sleep(max(0, deadline - time.monotonic()))
+
+    async def report():
+        cpu0 = proc_cpu(server_pid)
+        while not stop.is_set():
+            await asyncio.sleep(10)
+            l = np.array(lat) * 1e3
+            n = len(l)
+            lat.clear()
+            c = proc_cpu(server_pid)
+            emit("drive", qps=round(n / 10), p50=round(float(np.percentile(l, 50)), 2),
+                 p90=round(float(np.percentile(l, 90)), 2), p99=round(float(np.percentile(l, 99)), 2),
+                 recall=round(hits[0] / max(hits[1], 1), 4), truth=truth["file"],
+                 cpu_us_per_query=round((c - cpu0) / max(n, 1) * 1e6), rss_mib=rss(server_pid))
+            cpu0, hits[0], hits[1] = c, 0, 0
+
+    async def main():
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{PORT}", timeout=300,
+                                     limits=httpx.Limits(max_connections=20)) as client:
+            await asyncio.gather(report(), *(work(client, w) for w in range(16)))
+
+    asyncio.run(main())
+
+
+def proc_cpu(pid):
+    out = subprocess.run(["ps", "-o", "cputime=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    parts = out.replace("-", ":").split(":")
+    secs = 0.0
+    for p in parts:
+        secs = secs * 60 + float(p)
+    return secs
 
 
 def delete_slice(mod, rem):
