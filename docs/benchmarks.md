@@ -23550,6 +23550,96 @@ plus `lookup_many` and the IDs-only hydration; a gap and string IDs record no ru
 eventual, with and without attributes, asc and desc: runs with an overwrite that moves a row to a later segment, deletes, an unindexed tail, a neighbor
 segment with a gap, IDs at both ends and just outside, compaction of adjoining runs, and string IDs).
 
+## Round BW40: multi-token text filters read only the posting blocks that can still match (warm CPU 0.31 to 0.48 times with a rare token, identical bitmaps; cold S3 1M reads the same bytes)
+
+Hypothesis (`briefs/ideas/1525-neon.md` #2): `contains_all_tokens` fetched and decoded every posting block of each token in query order, one wave per token, even when the running intersection had shrunk to a few rows, and it did not start with the rarest token. `contains_token_sequence` built its candidate rows the same way, one serial dictionary lookup and one full posting read per token.
+
+### What changed
+
+`crates/bf-text/src/segment.rs`, no format change and no setting. A new `SegmentReader::intersect_groups` (a group is one query token's term handles) serves both filters:
+
+1. One wave loads the term metadata of every token (and `contains_token_sequence` now resolves its distinct terms in one wave instead of one lookup per token).
+2. Tokens run **rarest first**, by the sum of their handles' document frequencies (ties in query order).
+3. Each later token reads only the posting blocks whose row span (`BlockMeta.first..=last`, already in the term metadata) holds a row of the running set; a block with no overlap is neither fetched nor decoded. The walk stops when the set is empty.
+4. A running set over a sixteenth of the segment's rows skips the per-block check, since nearly every 128-row block overlaps it.
+
+The result is `bitmap(t1) & bitmap(t2) & ...` exactly: a skipped block holds no row of the running set, so the intersection is unchanged. The block metadata has `first`, `last`, `count`, `max_tf`, and `min_length`, so nothing new was needed.
+
+### 1. Measurement (`bw40-measure`)
+
+Fixture: the first 1M MS MARCO passages as 5 segments of 200,000 rows (`prepare_msmarco`, current text format, from `tmp/msmarco-1m-v021/corpus.jsonl`). **The 10M text fixture was not used**: the engine-level layout needs a server build and hours of load, and per-segment behavior is the same at 200,000 rows a segment. Queries (`bw40_experiment.rs`, deterministic): `all2-natural` and `all3-natural` (the first two and three content words of the 1,000 MS MARCO workload queries), `all2-dense+rare` (one of the 40 most frequent tokens and one with a document frequency of 30 to 300 per 100,000 passages), `all3-rare+2dense`, `all3-mid+2dense` (a token at 300 to 3,000 per 100,000), `all3-dense` (three of the 40 most frequent), `phr2-corpus` and `phr3-corpus` (random 2 and 3 token windows of real passages), `phr2-common` and `phr3-common` (the most frequent bigrams and trigrams). 100 queries each (50 for the common phrases). Counts are per query, summed over the 5 segments (`bw40_measure`):
+
+| Shape | rows/query | v0.1.104 blocks | pruned blocks | blocks overlapping the result | v0.1.104 MB | pruned MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| all2-natural | 5,631 | 1,683 | 1,068 | 965 | 0.14 | 0.12 |
+| all3-natural | 418 | 2,959 | 705 | 494 | 0.23 | 0.08 |
+| all2-dense+rare | 203 | 3,986 | 737 | 477 | 0.29 | 0.06 |
+| all3-rare+2dense | 61 | 8,869 | 1,395 | 858 | 0.57 | 0.09 |
+| all3-mid+2dense | 566 | 8,451 | 2,884 | 1,775 | 0.55 | 0.28 |
+| all3-dense | 22,327 | 12,995 | 9,550 | 8,169 | 0.86 | 0.85 |
+| phr2-corpus | 16,560 | 2,884 | 1,644 | 1,505 | 0.34 | 0.20 |
+| phr3-corpus | 1,825 | 3,840 | 1,080 | 915 | 0.46 | 0.14 |
+| phr2-common | 198,782 | 6,817 | 6,810 | 6,809 | 0.81 | 0.81 |
+| phr3-common | 34,943 | 9,602 | 8,961 | 8,864 | 1.13 | 1.05 |
+
+A posting block is about 65 bytes (128 rows, compressed), so the saving is in block count, not bytes. With a rare token the pruned walk reads 1.3 to 1.5 times the blocks that overlap the result, against 6 to 10 times for the old walk.
+
+### 2. Warm CPU, in process
+
+`bw40_ab`: today's walk (kept verbatim in the experiment file) against the pruned one, the same 5 segments, thread CPU per query (all 5 segments), the arms alternated over 5 rounds, bitmaps asserted identical between arms. "Fresh" opens new readers per arm (each pays first-use decode); "warm" reruns on those readers. The VM carried a load of 12 to 17 from other workers, so ratios are steadier than the absolute microseconds. Ratios are pruned over old (the second run's numbers; the first run of 3 rounds agreed within 0.07):
+
+| Shape | fresh old us | fresh new us | fresh ratio | warm old us | warm new us | warm ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| all2-natural | 2,861 | 2,585 | 0.90 | 2,192 | 1,721 | 0.79 |
+| all3-natural | 4,917 | 2,434 | 0.50 | 3,993 | 1,519 | 0.38 |
+| all2-dense+rare | 10,103 | 4,500 | 0.45 | 9,828 | 3,638 | 0.37 |
+| **all3-rare+2dense** | 24,906 | 9,304 | **0.37** | 25,420 | 7,916 | **0.31** |
+| all3-mid+2dense | 21,869 | 12,872 | 0.59 | 23,459 | 11,173 | 0.48 |
+| all3-dense | 32,120 | 30,134 | 0.94 | 35,149 | 31,129 | 0.89 |
+| phr2-corpus (candidates) | 5,269 | 3,879 | 0.74 | 5,320 | 3,706 | 0.70 |
+| phr3-corpus (candidates) | 6,719 | 2,880 | 0.43 | 6,608 | 2,520 | 0.38 |
+| phr2-common (candidates) | 11,666 | 11,509 | 0.99 | 11,266 | 10,520 | 0.93 |
+| phr3-common (candidates) | 14,097 | 15,570 | 1.10 | 13,303 | 15,408 | 1.16 |
+
+The phrase rows time the candidate stage only (the position join after it is unchanged, so the whole-phrase gain is smaller). Three-token filters with a rare token use 2.1 to 3.2 times less CPU. The all-dense common phrases are the case with nothing to prune; a 9-round rerun of those two shapes, alone, gave 1.04 and 1.05 fresh and 1.02 and 1.01 warm, against 0.93 to 1.16 across the earlier runs: that is the noise of this loaded VM plus a few percent of overhead from the extra bookkeeping, not a measured regression, but I could not rule a 1 to 4 percent cost out.
+
+q/s at 16 clients was not measured: the round measures the filter in process, and the HTTP path adds hydration and ranking that this change does not touch.
+
+### 3. Cold, S3, EC2
+
+One c7g.xlarge (Graviton, on demand, us-west-2, same region as the bucket) built the test binary and read the five segments with HTTP range requests on presigned URLs, through a 256 KiB aligned block cache with one shared in-flight fetch per block (the engine's range-cache shape), at most 32 requests in flight, fresh readers for every timed call, old and new arms alternated per query (`bw40_cold`; bitmaps asserted identical). 30 queries per shape (20 in the first run); p50 of the wall time of one query over all five segments, in milliseconds, and the median of the per-query paired ratio:
+
+| Shape | old p50 | new p50 | p50 ratio | paired ratio | GETs old / new | MB old / new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| all2-natural | 234 | 211 | 0.90 | 0.95 | 115 / 114 | 30.0 / 30.0 |
+| all3-natural | 248 | 222 | 0.89 | 0.87 | 142 / 125 | 37.3 / 32.7 |
+| all2-dense+rare | 361 | 397 | 1.10 | 1.00 | 183 / 183 | 47.9 / 47.9 |
+| all3-rare+2dense | 540 | 573 | 1.06 | 1.08 | 256 / 257 | 67.2 / 67.4 |
+| all3-mid+2dense | 470 | 459 | 0.98 | 0.87 | 271 / 271 | 71.1 / 71.1 |
+| all3-dense | 653 | 651 | 1.00 | 1.09 | 306 / 306 | 80.2 / 80.2 |
+| phr2-corpus (candidates) | 97 | 76 | 0.79 | 0.84 | 16 / 16 | 4.1 / 4.1 |
+| phr3-corpus (candidates) | 180 | 124 | 0.69 | 0.65 | 24 / 24 | 6.2 / 6.3 |
+| phr2-common (candidates) | 169 | 144 | 0.85 | 0.93 | 25 / 25 | 6.5 / 6.5 |
+| phr3-common (candidates) | 213 | 164 | 0.77 | 0.81 | 31 / 31 | 8.2 / 8.2 |
+
+(Phrase rows come from the 20-query run; the first six rows from the 30-query rerun.) **The three-token cold case with a rare token did not speed up**: 1.06 times (a slowdown within the S3 noise: single queries on the same shape ranged from 115 ms to 1.7 s). The reason is in the GET and megabyte columns: the pruned walk skips posting blocks, but a posting block is about 65 bytes and the cache fetches 256 KiB aligned, so the blocks of a dense token sit in nearly every cache block of its region and skipping blocks leaves the same cache blocks to fetch. Only the natural queries, whose longer tokens span fewer cache blocks, drop a few GETs (142 to 125 on `all3-natural`). The phrase candidates are faster cold (0.65 to 0.85) for a different reason: the old code resolved each token's dictionary entry in its own serial wave, and the new code resolves the distinct terms in one.
+
+A cold gain in bytes needs posting blocks read as exact ranges (the exact-batch reader leaf scans use) instead of through 256 KiB cache blocks, which is a `bf-engine` and `bf-storage` change outside this round; `bitmap_within` is then the place that decides which ranges to ask for.
+
+### Against the pass criteria
+
+- **Warm CPU at least 1.3 times lower** on a three-token filter with a rare token: yes, 2.6 to 3.2 times lower (0.31 to 0.37 times), and 2.1 to 2.7 times on the other rare shapes.
+- **Cold p50 at least 1.3 times faster** on a three-token `ContainsAllTokens` with a rare token: **no** (1.0 to 0.9 times), for the byte-granularity reason above. The brief's pass is "either", so it passes on warm CPU.
+- **No query shape slower beyond noise, identical results:** identical bitmaps in every in-process and cold comparison; the only shapes within noise of slower are the all-dense ones above (up to 4 percent warm in the nine-round rerun).
+
+### Tests (`crates/bf-text/tests/segments.rs`)
+
+`multi_token_filters_prune_blocks_and_match_brute_force_in_any_order` (6,000 rows; a rare, a middling, and a dense token, query orders, a repeated token, a missing token, last-token prefixes, and phrases, against the per-document matcher) and `a_rare_token_keeps_a_multi_token_filter_from_reading_the_dense_tokens_blocks` (a cold reader: the same bytes read in either query order, and fewer than the dense token alone plus the rare one). Every existing boolean and phrase test passes unchanged.
+
+### Cost
+
+One c7g.xlarge on demand, about 1.5 hours, about 0.3 US dollars. The instance, key pair, security group, and `tmp/bw40/` are deleted. Scripts: `crates/bf-text/src/bw40_experiment.rs` (`bw40_measure`, `bw40_ab`, `bw40_dump_queries`, `bw40_cold`, all ignored tests).
+
 ## Round C52: why is cold BM25 slower after a 90 second idle gap? (S3 itself; connections are only part of it, and a 3 second keepalive did not fix the latency)
 
 **Answer: the extra time is spent waiting on S3 reads, which are about a quarter slower (and have a longer tail) after a quiet spell, even on live connections. A plain boto3 client with no blowfish code reproduces it (a 64 KB read takes 77 to 515 ms after a 90 second gap against 28 ms when hot). The connection warmer is also broken in a way Round C50 missed, but fixing that did not make the query faster, so no code behavior changed.** One comment and one operations paragraph were wrong (S3 does not close idle connections after 20 to 40 seconds) and are corrected.
