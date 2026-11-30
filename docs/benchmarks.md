@@ -23093,7 +23093,7 @@ Not done: keeping the old graph serving through the install (it is retired at 10
 |---|---:|---:|---|
 | Heat gate | 601 s | 0 s | |
 | Graph build | 270 s | 281 s | |
-| Calibration | 326 s | 209 s | the shadow samples ran at the same rate; the effort settled sooner |
+| Calibration | 326 s | 209 s | not explained: one run each, and the controller's samples are random |
 | **Install to serving** | **1,197 s** | **490 s** | **2.44 times shorter** (pass: 1.3) |
 | Foreground p90 during the build | 51.8 ms | 51.0 ms | 1.5 percent lower (pass: at most 5 percent higher) |
 | Peak RSS in the window | 8,443 MiB | 8,031 MiB | inside the warm budget |
