@@ -3125,12 +3125,12 @@ async fn a_tier_that_starts_at_an_inherited_effort_does_not_wipe_a_serving_sibli
     entries.remove(&newer);
     entries.remove(&sibling);
 }
-/// Round G41b: the swap restarts the window and forgets the failed efforts of every tier of the
-/// plan, under one lock. The tiers share one controller (`feedback` writes the first one with
+/// Round G41b: the swap restarts the window of every tier of the plan with the finished graph's own
+/// controller (its failures were measured on it, Round G41c), under one lock. The tiers share one controller (`feedback` writes the first one with
 /// evidence into all of them), so a sibling left as it was would be copied back over the finished
 /// graph's by the next sample.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_swap_forgets_failed_efforts_for_every_tier_of_the_plan() {
+async fn a_swap_gives_every_tier_of_the_plan_the_finished_graphs_controller() {
     let _exclusive = ADMISSION_GATE.write().await;
     let (e, _vectors, held, _cleanup) = typed_fixture().await;
     let (state, _) = e
