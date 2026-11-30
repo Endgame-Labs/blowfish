@@ -39,6 +39,11 @@ const HEADER: usize = 24;
 /// faster (p50 203 ms against 187 for this interval, same instance), so the interval stays: it
 /// would cost about 0.8 US cents an hour at the pool floor and 12 cents at 256 connections for no
 /// measured latency.
+/// Round C54 added: hyper drops a connection as soon as S3 closes it, so the pool never hands out
+/// a dead socket (no EPIPE or ECONNRESET in 72 waves), and a connection that has to be opened costs
+/// 10 to 13 ms before the response headers (about 1.5 ms more to receive 256 KiB on it). A rebuild
+/// of the pool on the first read after a quiet spell opened 90 connections a query against 32 and
+/// did not make the query faster (90 s idle 1M BM25 p50 253 ms against 246), so it was not kept.
 const WARM_REFRESH: Duration = Duration::from_secs(15);
 /// Safe storage errors. Backend messages are retained as sources, not displayed to HTTP clients.
 #[derive(Debug, thiserror::Error)]

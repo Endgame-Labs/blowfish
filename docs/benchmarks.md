@@ -23716,3 +23716,91 @@ Not measured. The warm graph task runs in read-only servers too, and restages gr
 ### Harness
 
 `bench/c52/measure.py` (C50's harness with `--skip`, a per-query trace, and `/proc` page-fault and CPU counters), `bench/c52/analyze.py` (per-run read statistics from the traces), `bench/c52/pool_watch.sh` (established S3 sockets of one idle server over time), and `bench/c52/s3_idle.py` (the boto3 control; `--keepalive none|head|head404|get1|get1one|get404`).
+
+## Round C54: transport after a quiet spell (not dead sockets, not slow start: a new connection costs 10 to 13 ms and S3 is slow on a range it has not served lately; a pool rebuild did not pass, so nothing ships)
+
+**Answer: H1 (the pool hands out dead sockets) is false, and H2 (slow start) costs at most 1.7 ms a read. What a quiet spell costs the transport is connection setup, 10 to 13 ms on the first wave. The rest of the idle-gap penalty is S3 itself: the first read of a range it has not served lately takes about 85 ms to the first byte instead of about 25, and a keepalive of the same object does not prevent it. I built the one fix the numbers allowed (rebuild the pool when a read ends a quiet spell; no extra cost when idle). It did not help: 90 s idle 1M BM25 p50 was 253 ms against 246 for v0.1.104, short of the 1.2 times bar, so it is not shipped.** Only a comment, `docs/operations.md`, the probe, and the harness change.
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04) in us-west-2, S3, a release `blowfish-scale-server` of v0.1.104 (A) and of A plus the candidate (B), the retained C5 10M layout (read only) and the 1M MS MARCO fixture (read only). The transport probe is `crates/bf-storage/examples/c54_probe.rs` (reads only): ranged GETs straight through `object_store` with the same client options as `Storage::open`, each timed to the response headers and to the last byte. Harness: `bench/c54/` (`measure.py` is C53's extended copy of C50's). Cost: about 2.5 hours of the instance (about 1.1 US dollars); instance, key pair, and security group deleted; nothing written to the bucket.
+
+### 1. H1 and H2: waves of 32 parallel GETs on one pool, by connection state
+
+Each cell is 5 waves of 32 reads at random offsets of one 540 MB object, no strace. "new" is a brand-new client (empty pool), "hot" a pool that has just served an equal wave, and "g1" to "g15" the same pool after 1, 3, 7, or 15 idle seconds. Each entry is time to the response headers p50, plus the body time (headers to last byte) p50, with the p90 of the whole read in parentheses, in ms.
+
+| Read size | new | hot | g1 | g3 | g7 | g15 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 40 + 0.0 (110) | 24 + 0.0 (34) | 24 + 0.0 (31) | 24 + 0.0 (32) | 34 + 0.0 (55) | 34 + 0.0 (54) |
+| 64 KiB | 37 + 2.2 (52) | 24 + 1.5 (33) | 24 + 1.6 (34) | 23 + 1.6 (33) | 33 + 2.2 (43) | 34 + 2.3 (58) |
+| 256 KiB | 38 + 4.1 (67) | 24 + 2.4 (38) | 25 + 2.6 (42) | 26 + 2.6 (46) | 35 + 4.0 (49) | 35 + 3.7 (54) |
+| 512 KiB | 37 + 5.2 (55) | 24 + 3.9 (37) | 25 + 4.0 (38) | 24 + 3.9 (40) | 34 + 5.0 (60) | 35 + 5.2 (63) |
+
+A second pass of 3 rounds ran under `strace -f -e trace=connect,sendto,write,writev,sendmsg -e status=failed --seccomp-bpf` (72 waves, 2,304 GETs; strace adds a few ms to every connect, so only its counts are used):
+
+| State | new connect() calls to S3 per wave of 32 | writes failed with EPIPE or ECONNRESET |
+| --- | ---: | ---: |
+| new client | 32 | 0 |
+| hot, g1, g3 | 0 | 0 |
+| g7, g15 | 32 | 0 |
+
+- **H1, dead sockets: false.** A socket S3 has closed is dropped from the pool by hyper before the next checkout, so no read is ever written to a closed socket: no EPIPE, no ECONNRESET, and so no retry and no failed write, anywhere in the 72 waves. After 7 s or more every one of the 32 sockets had been closed (S3's limit is about 5 s), after 1 or 3 s none had. So lowering `pool_idle_timeout` below 5 s would change nothing, because hyper already learns of the close the moment it happens.
+- **H2, slow start: real but 1 to 2 ms.** A read's body time on a brand-new connection against a live one is 0.0 against 0.0 ms (4 KiB), 2.2 against 1.5 (64 KiB), 4.1 against 2.4 (256 KiB), and 5.2 against 3.9 (512 KiB). That is at most 1.7 ms a read, and the extra is the same after a 1 s or 3 s gap on a live socket as when hot (2.6 and 2.6 against 2.4 ms), so S3's window does not restart from a small one inside 3 s either. It fits C53's finding that warming the pool with 256 KiB GETs gained about 1.05 times, and means size-aware splitting of ranges on new connections has nothing to save.
+- **What a new connection costs:** 10 to 13 ms before the headers, for every size (headers p50 24 ms on a live connection and 33 to 35 ms after 7 s or more, 37 to 40 on a new client). That is the whole difference between hot and a pool that S3 has closed, and a wave pays it once however wide it is.
+
+### 2. H3: S3 is slow on a range it has not served lately
+
+Three experiments, all reads of existing slab objects from a brand-new client (so the connection state is the same), 32 reads at a time, time to the headers p50 / p90 in ms.
+
+**Touched neighbors (`bench/c54/h3.sh`).** One process touched 4 KiB at the start of each MiB of a 128 MiB region 30, 5, and 1 minutes before; a new process read 64 KiB at +512 KiB in each MiB (other bytes of the same MiB). A control region nobody touched was read first, and again at the end.
+
+| Region | Headers p50 / p90 ms |
+| --- | ---: |
+| untouched control, first read | 86.9 / 121.3 |
+| touched 30 min earlier | 82.5 / 101.4 |
+| touched 5 min earlier | 95.3 / 109.2 |
+| touched 1 min earlier | 81.7 / 106.1 |
+| the control's same ranges, read again about 2 minutes after | 25.5 / 40.1 |
+
+**A keepalive of the same key (`bench/c54/warmth.sh`).** 90 s idle, touching a key every 3 s, then 32 random 64 KiB reads of a slab nobody had read: no touch 116 / 141 (and 105 / 123 for a second slab), HEAD of the object 118 / 134, a 1-byte GET of the object 106 / 128, a 1-byte GET of another object of the same prefix 108 / 124, a 1-byte GET of a small object 102 / 142. None keeps S3 fast for other ranges, which matches C52's marker-GET result. C52's boto3 control, where a GET keepalive did help, is not comparable: it re-read the same ranges from a Python connection pool, and I did not repeat it.
+
+**How long a range stays fast (`bench/c54/decay.sh`).** 64 ranges of 64 KiB read, then read again from another new client after a gap, or at +64 KiB or +256 KiB:
+
+| Gap and offset | First read p50 / p90 | Second read p50 / p90 |
+| --- | ---: | ---: |
+| same range, 10 s | 36 / 75 | 31 / 39 |
+| +64 KiB, 10 s | 87 / 123 | 29 / 42 |
+| +256 KiB, 10 s | 84 / 92 | 32 / 46 |
+| same range, 60 s | 92 / 118 | 82 / 113 |
+| same range, 300 s | 34 / 93 | 64 / 91 |
+| same range, 900 s | 72 / 81 | 94 / 97 |
+
+So a first read of a range that S3 has not served lately takes 70 to 120 ms to the first byte, against 25 to 35 once it has; reading a range also makes its neighbors at least 256 KiB away fast; and it is cold again after about a minute (82 ms at 60 s). The lifetime is not clean: some first reads were already warm (36 and 34 ms, most likely from the ANN arms that ran in the same minutes), and the earlier control read about 2 minutes after the first was still fast. I did not find a rule that predicts it. What matters for the idle-gap question is that it is not a connection or client property: it is the same for a brand-new process, a pool kept alive by a 3 s touch, and boto3.
+
+**Where that leaves priming (Sol's idea, and the brief's "background priming only if H3 is large and cheap").** H3 is large: about 60 ms a dependent wave. Touching one range per MiB does nothing, and the object-level keepalives above do nothing, so priming would have to re-read the very ranges (or neighbors within 256 KiB) of the next query every minute. The ranges every query shares (manifest, snapshot header, dictionary roots, 10 to 30 reads) would cost about 1,200 to 3,600 GETs an hour, 0.05 to 0.15 US cents, in-region and free of transfer charges. But a server whose local cache is intact does not read them from S3 at all after an idle gap, so the benefit is only for a process with an empty cache and no history of what to prime (a restart, a new replica), and the query-specific ranges (an ANN query's own leaves, a BM25 query's own term blocks) cannot be primed. I did not build it.
+
+### 3. The candidate: rebuild the pool when a read ends a quiet spell
+
+`Activity` (the in-flight read counter the warmer already used) recorded the time of the last read start or end, and a read that started after 4 s of none woke the warmer, which refilled the pool to its current target at once, unless it had refilled within the last 4 s. The 15 s periodic refresh stayed, the refill did not change its schedule, and a server with no queries paid exactly what it pays today (the refill needs a read to trigger it). Worst case it adds one pool fill (the target, 16 to 256 HEADs, at most 0.01 US cents) per burst of queries that follows 4 s of silence.
+
+A/B on the same instance: A and B side by side for the idle arm (two servers, queries 45 s apart, 20 runs each, answers identical), and alternating one after the other for the ANN arms (3 rounds of 20 runs; round 3 ran B first, since the second variant to run reads ranges the first just warmed in S3: BM25 cache-cold ran A then B and shows it, 157 against 139 ms, for code that should not differ there).
+
+| Arm | A (v0.1.104) p50 / p90 ms | B (candidate) p50 / p90 ms | p50 ratio |
+| --- | ---: | ---: | ---: |
+| 90 s idle, 1M BM25 (20 runs) | 246 / 355 | 253 / 294 | 0.97 |
+| fresh process, 10M ANN (60 runs) | 289.7 / 401.3 | 262.9 / 333.0 | 1.10 |
+| cache-cold, 10M ANN (60 runs) | 223.2 / 261.3 | 217.1 / 266.8 | 1.03 |
+| warm, 10M ANN (60 runs) | 23.5 / 36.9 | 25.0 / 36.9 | 0.94 |
+
+New S3 connections per idle query: A 31.9 (0 in 6 of 20 runs), B 89.9 (the refill itself, 80 to 190). Per-run latency for A with at most 10 new connections was 209 ms (9 runs) and 249 ms with more (11 runs): at most about 40 ms of A's 246 is connections, and with none at all it still took 209 ms against 157 ms cache-cold, which is H3.
+
+**Against the pass bar:** fresh 10M ANN p50 or 90 s idle BM25 p50 at least 1.2 times faster: no (1.10 and 0.97). The fresh ANN gain was in the candidate's favor in all 3 rounds (1.18, 1.13, 1.11) and I cannot say whether it is real: C53 saw the baseline's fresh p50 move between 240 and 332 ms from one run of 20 to the next, and I did not find why a path that should not fire in a fresh process would help it. Warm 0.94 is outside the 2 percent band too (noise on a 23 ms query). So the candidate is not shipped.
+
+### Against the brief
+
+- **H1 (dead sockets and retries):** false; zero failed writes and zero retries in 72 waves.
+- **H2 (slow start):** at most 1.7 ms a read on a new connection; nothing for size-aware splitting to save.
+- **H3 (S3 slower after a quiet spell):** true and about 60 ms a dependent wave, but per range, not per object or connection. A keepalive of the same key does not prevent it, so a keepalive is the wrong tool; why it seemed to help boto3 in C52 stays open (that control re-read the same ranges from a Python pool). Priming is cheap for the ranges every query shares but only helps a process with an empty cache.
+- **A fix:** none ships. Rebuilding the pool after a quiet spell and shortening the pool idle timeout were the only transport changes the numbers supported, and the first did not reach the bar (the second changes nothing, see H1).
+
+### Harness and files
+
+`crates/bf-storage/examples/c54_probe.rs` (`matrix`, `touch`, `region`, `warmth` modes), `bench/c54/analyze_matrix.py`, `h3.sh`, `warmth.sh`, `decay.sh`, `ab.sh`, `ann.sh`, `rest.sh`, `compare.py`, and `measure.py`. The candidate is in the history (commit "C54 WIP: rebuild the connection pool when a read ends a quiet spell") and reverted in the final tree.
