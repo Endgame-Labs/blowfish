@@ -38,8 +38,9 @@ pub struct BuildPhases {
     pub encode: f64,
     /// One-bit codes.
     pub bits: f64,
-    /// The first Vamana pass (alpha 1.0), then the second (alpha 1.2).
+    /// The first Vamana pass (alpha 1.0).
     pub pass1: f64,
+    /// The second Vamana pass (alpha 1.2).
     pub pass2: f64,
     /// Flattening the adjacency into the serving layout.
     pub layout: f64,

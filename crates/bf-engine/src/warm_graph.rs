@@ -400,6 +400,40 @@ pub(crate) struct Cache {
     entries: Mutex<BTreeMap<Key, Heat>>,
     answers: AtomicU64,
     foreground: Arc<Foreground>,
+    /// Past graph-eligible queries per namespace and attribute (Round G40), kept across tier
+    /// replacements so that a new graph is calibrated at once by replaying them.
+    banks: Mutex<BTreeMap<(String, String), Bank>>,
+}
+/// The most queries a bank keeps: one full window of the effort controller.
+const BANK: usize = 512;
+/// Namespaces and attributes whose queries are banked at once.
+const BANKS: usize = 64;
+/// How many times the replay may go around its bank before it leaves the rest to live samples.
+const REPLAY_ROUNDS: usize = 4;
+/// A uniform reservoir of the queries a namespace's attribute has served. It is not tied to a tier,
+/// so a replacement tier (a repack or a recluster keeps every vector) replays the queries the
+/// replaced one answered.
+struct Bank {
+    generation: chrono::DateTime<chrono::Utc>,
+    seen: u64,
+    rng: u64,
+    queries: Vec<Arc<QueryRequest>>,
+}
+impl Bank {
+    fn offer(&mut self, query: &QueryRequest) {
+        self.seen += 1;
+        if self.queries.len() < BANK {
+            self.queries.push(Arc::new(query.clone()));
+            return;
+        }
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        let slot = self.rng % self.seen;
+        if (slot as usize) < BANK {
+            self.queries[slot as usize] = Arc::new(query.clone());
+        }
+    }
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -666,6 +700,7 @@ impl Cache {
             entries: Default::default(),
             answers: AtomicU64::new(0),
             foreground: Arc::new(Foreground::new(foreground)),
+            banks: Default::default(),
         }
     }
     pub(crate) fn scoped(&self) -> Self {
@@ -673,6 +708,7 @@ impl Cache {
             entries: Default::default(),
             answers: AtomicU64::new(0),
             foreground: self.foreground.clone(),
+            banks: Default::default(),
         }
     }
 
@@ -684,8 +720,13 @@ impl Cache {
             }
         }
         entries.clear();
+        self.banks.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     pub(crate) fn delete(&self, ns: &str) {
+        self.banks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| k.0 != ns);
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -796,6 +837,49 @@ impl Cache {
             })
         })
     }
+    /// Keep a uniform sample of the graph-eligible queries a namespace's attribute serves.
+    fn offer(
+        &self,
+        ns: &str,
+        attribute: &str,
+        generation: chrono::DateTime<chrono::Utc>,
+        query: &QueryRequest,
+    ) {
+        let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (ns.to_owned(), attribute.to_owned());
+        if !banks.contains_key(&key) && banks.len() >= BANKS {
+            return;
+        }
+        let bank = banks.entry(key).or_insert_with(|| Bank {
+            generation,
+            seen: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
+            queries: Vec::new(),
+        });
+        if bank.generation != generation {
+            // A recreated namespace shares nothing with the old one's queries.
+            *bank = Bank {
+                generation,
+                seen: 0,
+                rng: bank.rng,
+                queries: Vec::new(),
+            };
+        }
+        bank.offer(query);
+    }
+    fn banked(
+        &self,
+        ns: &str,
+        attribute: &str,
+        generation: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<Arc<QueryRequest>> {
+        self.banks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(ns.to_owned(), attribute.to_owned()))
+            .filter(|b| b.generation == generation)
+            .map_or_else(Vec::new, |b| b.queries.clone())
+    }
     pub(crate) fn observe(
         engine: &Engine,
         ns: &str,
@@ -841,6 +925,7 @@ impl Cache {
             let Some((attribute, sets)) = eligible else {
                 return;
             };
+            cache.offer(ns, attribute, state.created_at, q);
             for set in sets {
                 let key = KeyRef::new(ns, state, attribute, set);
                 let present = entries.contains_key(&key as &dyn KeyView);
@@ -893,6 +978,7 @@ impl Cache {
             let engine = engine.clone();
             let set = set.clone();
             let ns = ns.to_string();
+            let state = state.clone();
             let running = engine.0.stop.track();
             tokio::spawn(async move {
                 let _running = running;
@@ -937,26 +1023,138 @@ impl Cache {
                         }
                     }
                 };
-                let mut entries = engine
-                    .0
-                    .hot_graph
-                    .entries
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(h) = entries.get_mut(&key) {
-                    h.building = None;
-                    h.retry = Instant::now() + RETRY;
-                    match result {
-                        Ok(Some(entry)) if !cancel.cancelled() => {
-                            h.ready = Some(Arc::new(entry));
+                let installed = {
+                    let mut entries = engine
+                        .0
+                        .hot_graph
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut installed = None;
+                    if let Some(h) = entries.get_mut(&key) {
+                        h.building = None;
+                        h.retry = Instant::now() + RETRY;
+                        match result {
+                            Ok(Some(entry)) if !cancel.cancelled() => {
+                                let entry = Arc::new(entry);
+                                h.ready = Some(entry.clone());
+                                installed = Some(entry);
+                            }
+                            Ok(_) => {}
+                            Err(error) => tracing::debug!(%error,"warm graph build deferred"),
                         }
-                        Ok(_) => {}
-                        Err(error) => tracing::debug!(%error,"warm graph build deferred"),
                     }
+                    installed
+                };
+                if let Some(entry) = installed {
+                    let _ = replay(&engine, &ns, &key, &entry, &state).await;
                 }
             });
         }
     }
+}
+/// Calibrate a graph that has just been installed from the queries its tier's namespace served
+/// before (Round G40), at full speed instead of at the live sampler's pace (one sample at a time,
+/// then a wait of several times what it cost).
+///
+/// Each replayed query is a live sample without the exhaustive audit: the graph's answer, the IVF
+/// answer, and the IVF answer at twice the probes, whose union is the cheap truth, then the cost block and the
+/// feedback that moves the shared effort controller. The vectors are those of the tier the
+/// queries were served from (a repack or a recluster keeps every vector, and a delete only
+/// removes rows), and the truth is computed against the new tier, so no old answer is reused and
+/// deleted IDs cannot appear in it. The replay stops once the graph is usable, when the bank is
+/// exhausted after [`REPLAY_ROUNDS`] passes, when the entry is replaced, or at shutdown; the live
+/// sampler then carries on as before.
+async fn replay(
+    engine: &Engine,
+    ns: &str,
+    key: &Key,
+    entry: &Arc<Entry>,
+    state: &NamespaceState,
+) -> usize {
+    let config = &engine.0.config;
+    if config.recall_sample_rate <= 0.0 {
+        return 0;
+    }
+    let cache = &engine.0.hot_graph;
+    let bank = cache.banked(ns, &key.attribute, key.generation);
+    if bank.len() < 32 {
+        return 0;
+    }
+    let started = Instant::now();
+    let mut replayed = 0usize;
+    let mut wide = config.clone();
+    wide.ann_nprobe = config.ann_nprobe.saturating_mul(2);
+    let offset = (started.elapsed().subsec_nanos() as usize) % bank.len();
+    for i in 0..bank.len() * REPLAY_ROUNDS {
+        if engine.0.stop.stopping() {
+            break;
+        }
+        let current = cache
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(|h| h.ready.clone());
+        if !current.is_some_and(|c| Arc::ptr_eq(&c, entry)) {
+            break;
+        }
+        if entry
+            .calibration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usable
+        {
+            break;
+        }
+        let query = &bank[(i + offset) % bank.len()];
+        let Ok(permit) = engine.0.queries.clone().acquire_owned().await else {
+            break;
+        };
+        let scope = Scope::new(cache.clone(), ns).trial();
+        let context = read_cache::ReadContext {
+            hot_graph: Some(scope.clone()),
+            ..read_cache::ReadContext::new(engine.0.read_cache.clone())
+        };
+        let store = engine.0.store.clone();
+        let ivf_context = context.ivf_reference();
+        let ann = trial_plan(&store, state, query, config, context.clone()).await;
+        let Ok((ann, _)) = ann else {
+            drop(permit);
+            continue;
+        };
+        if !scope.used_graph() {
+            // Another tier of the plan is not ready yet (its own install replays), or the plan
+            // declined: nothing here calibrates this graph.
+            break;
+        }
+        let Ok((ivf, _)) = trial_plan(&store, state, query, config, ivf_context.clone()).await
+        else {
+            continue;
+        };
+        let Ok((wide, _)) = trial_plan(&store, state, query, &wide, ivf_context).await else {
+            continue;
+        };
+        let Some(truth) = crate::indexed::union_truth(&[&ann, &ivf, &wide]) else {
+            continue;
+        };
+        cost::measure(&scope, &store, state, query, config, context).await;
+        scope.feedback(
+            crate::indexed::recall(&ann, &truth),
+            crate::indexed::recall(&ivf, &truth),
+        );
+        metrics::counter!("blowfish_ann_calibration_samples_total", "truth" => "replay")
+            .increment(1);
+        replayed += 1;
+        drop(permit);
+    }
+    tracing::info!(
+        replayed,
+        bank = bank.len(),
+        seconds = started.elapsed().as_secs_f64(),
+        "warm graph calibration replayed"
+    );
+    replayed
 }
 struct Source {
     builder: HotGraphBuilder,

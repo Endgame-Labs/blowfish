@@ -2546,3 +2546,128 @@ async fn typed_ids_path_merges_a_base_and_a_delta_like_the_general_path() {
     e.delete_namespace("hot").await.unwrap();
     assert!(e.shutdown(Duration::from_secs(5)).await);
 }
+
+/// Round G40: a graph that has just been installed is calibrated at once from the queries its
+/// namespace served before, and a bank keeps a uniform, bounded sample of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.scratch")
+        .join(format!("g40-replay-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let config = StorageConfig {
+        url: "memory://".into(),
+        cache: CacheConfig {
+            disk_dir: Some(root.join("cache")),
+            memory_bytes: 32 << 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = Storage::open(&config).await.unwrap();
+    let config = EngineConfig {
+        indexing: false,
+        // Any positive rate turns calibration on; this one never samples a live query.
+        recall_sample_rate: 1e-12,
+        decoded_cache_bytes: 64 << 20,
+        ..Default::default()
+    };
+    let e = Engine::with_config(store, config);
+    let mut seed = 11u64;
+    let vectors = (0..2500)
+        .map(|_| {
+            (0..16)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 40) as f32 / 16777216. * 2. - 1.
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let rows = vectors
+        .iter()
+        .enumerate()
+        .map(|(id, v)| json!({"id":id,"vector":v}))
+        .collect::<Vec<_>>();
+    e.write("hot",serde_json::from_value::<WriteRequest>(json!({"distance_metric":"cosine_distance","schema":{"vector":{"type":"[16]f16","ann":true}},"upsert_rows":rows})).unwrap()).await.unwrap();
+    e.index_namespace("hot", true).await.unwrap();
+    let opts = ReclusterOptions {
+        attribute: "vector".into(),
+        cells: 2,
+        cluster_rows: 32,
+        max_slab_rows: 5000,
+        scratch: root.clone(),
+    };
+    e.run_recluster_job("hot", &opts).await.unwrap();
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let entry = Arc::new(admitted_entry(&e, set).await);
+    let mut heat = Heat::new(Instant::now());
+    heat.rate = 100.;
+    heat.ivf_seconds = 1.;
+    heat.ready = Some(entry.clone());
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .insert(key.clone(), heat);
+    // Nothing banked yet: the replay is a no-op and leaves the graph for the live sampler.
+    assert_eq!(replay(&e, "hot", &key, &entry, &state).await, 0);
+    assert!(!entry.calibration.lock().unwrap().usable);
+    for v in vectors.iter().take(300) {
+        let q: QueryRequest = serde_json::from_value(
+            json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
+        )
+        .unwrap();
+        e.0.hot_graph.offer("hot", "vector", state.created_at, &q);
+    }
+    // A reservoir never grows past its bound, however many queries it is offered.
+    for v in vectors.iter().cycle().take(3000) {
+        let q: QueryRequest = serde_json::from_value(
+            json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
+        )
+        .unwrap();
+        e.0.hot_graph.offer("hot", "vector", state.created_at, &q);
+    }
+    let bank = e.0.hot_graph.banked("hot", "vector", state.created_at);
+    assert_eq!(bank.len(), BANK);
+    assert!(
+        e.0.hot_graph
+            .banked(
+                "hot",
+                "vector",
+                state.created_at + chrono::Duration::seconds(1)
+            )
+            .is_empty(),
+        "a recreated namespace shares no queries with the old one"
+    );
+    let replayed = replay(&e, "hot", &key, &entry, &state).await;
+    {
+        // Tiny exact-ish fixtures sit at parity, where the controller needs evidence; what the
+        // replay owes is the samples, at the pace of the queries rather than of the sampler.
+        let c = entry.calibration.lock().unwrap();
+        assert!(
+            replayed >= 512 && (c.quality.trial > 64 || c.quality.serving.is_some()),
+            "the replay must feed the controller: {replayed} samples, trial {}, serving {:?}",
+            c.quality.trial,
+            c.quality.serving
+        );
+    }
+    // A graph that is usable already needs no replay.
+    entry.calibration.lock().unwrap().usable = true;
+    assert_eq!(replay(&e, "hot", &key, &entry, &state).await, 0);
+    e.0.hot_graph.delete("hot");
+    assert!(
+        e.0.hot_graph
+            .banked("hot", "vector", state.created_at)
+            .is_empty()
+    );
+}
