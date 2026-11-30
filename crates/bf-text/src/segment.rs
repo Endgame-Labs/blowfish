@@ -3779,55 +3779,170 @@ impl SegmentReader {
             }
         }
         let candidates = candidates.expect("a non-empty query has a first token");
-        let mut terms: BTreeMap<String, BTreeMap<u32, Vec<(u32, u32)>>> = BTreeMap::new();
+        // Each distinct term streams its position lists in row order. The join walks the candidate rows once,
+        // moves every stream to the row, and matches the shifted positions in reusable buffers.
+        let mut fetched: Vec<Vec<(Postings, Bytes)>> = Vec::new();
+        let mut distinct: Vec<&str> = Vec::new();
         for term in query.exact_terms().keys() {
             let id = self.term(term).await?.unwrap();
             let meta = self.load([id]).await?.remove(&id).unwrap();
-            let mut docs = BTreeMap::new();
             let blocks: Vec<_> = meta
                 .blocks
                 .iter()
                 .filter(|b| candidates.range(b.first..=b.last).next().is_some())
                 .collect();
-            let results = try_join_all(blocks.iter().map(|b| async {
-                let postings = self.postings(b, meta.df).await?;
-                let raw = read_exact(
-                    &*self.source,
-                    b.positions..b.positions + b.positions_size as u64,
-                )
-                .await?;
-                verify(&raw, b.positions_crc)?;
-                Ok::<_, io::Error>((postings, raw))
-            }))
-            .await?;
-            for (postings, raw) in results {
-                let mut decoder = positions::Decoder::new(&raw, self.compressed_positions)?;
-                for (row, tf) in postings.iter().copied() {
-                    let positions = decoder.document(tf)?;
-                    if candidates.contains(row) {
-                        docs.insert(row, positions);
+            fetched.push(
+                try_join_all(blocks.iter().map(|b| async {
+                    let postings = self.postings(b, meta.df).await?;
+                    let raw = read_exact(
+                        &*self.source,
+                        b.positions..b.positions + b.positions_size as u64,
+                    )
+                    .await?;
+                    verify(&raw, b.positions_crc)?;
+                    Ok::<_, io::Error>((postings, raw))
+                }))
+                .await?,
+            );
+            distinct.push(term);
+        }
+        let mut cursors = Vec::with_capacity(fetched.len());
+        for blocks in &fetched {
+            cursors.push(PositionCursor::new(blocks, self.compressed_positions));
+        }
+        let slot: Vec<usize> = query
+            .tokens
+            .iter()
+            .map(|q| {
+                distinct
+                    .iter()
+                    .position(|t| *t == q.text)
+                    .expect("every token is a distinct term")
+            })
+            .collect();
+        let first_position = query.tokens[0].position as i64;
+        let mut at = vec![0usize; query.tokens.len()];
+        let mut out = RoaringBitmap::new();
+        for row in &candidates {
+            for cursor in &mut cursors {
+                cursor.seek(row)?;
+            }
+            at.fill(0);
+            let first = &cursors[slot[0]].positions;
+            'starts: for &(element, position) in first {
+                // Starts and their shifted targets both ascend, so each token keeps one cursor into its list.
+                for (i, q) in query.tokens.iter().enumerate() {
+                    let target = position as i64 + q.position as i64 - first_position;
+                    if !(0..=u32::MAX as i64).contains(&target) {
+                        continue 'starts;
+                    }
+                    let list = &cursors[slot[i]].positions;
+                    let want = (element, target as u32);
+                    while at[i] < list.len() && list[at[i]] < want {
+                        at[i] += 1;
+                    }
+                    if list.get(at[i]) != Some(&want) {
+                        continue 'starts;
                     }
                 }
-                decoder.finish()?;
+                out.try_push(row)
+                    .map_err(|_| invalid("candidate rows out of order"))?;
+                break;
             }
-            terms.insert((*term).to_owned(), docs);
         }
-        let first = &query.tokens[0];
-        Ok(candidates
-            .into_iter()
-            .filter(|row| {
-                terms[&first.text][row].iter().any(|&(element, position)| {
-                    query.tokens.iter().all(|q| {
-                        let target = position as i64 + q.position as i64 - first.position as i64;
-                        target >= 0
-                            && target <= u32::MAX as i64
-                            && terms[&q.text][row]
-                                .binary_search(&(element, target as u32))
-                                .is_ok()
-                    })
-                })
-            })
-            .collect())
+        for cursor in &mut cursors {
+            cursor.finish()?;
+        }
+        Ok(out)
+    }
+}
+
+/// One term's position lists in row order, over the blocks that overlap the candidate rows. Every block it enters is
+/// decoded to its end, so malformed positions fail the same way whichever rows the join asks for.
+struct PositionCursor<'a> {
+    blocks: &'a [(Postings, Bytes)],
+    compressed: bool,
+    /// The block being read, its decoder, and the next posting within it.
+    block: usize,
+    decoder: Option<positions::Decoder<'a>>,
+    next: usize,
+    /// The positions of the last row read.
+    positions: Vec<(u32, u32)>,
+    row: Option<u32>,
+}
+
+impl<'a> PositionCursor<'a> {
+    fn new(blocks: &'a [(Postings, Bytes)], compressed: bool) -> Self {
+        Self {
+            blocks,
+            compressed,
+            block: 0,
+            decoder: None,
+            next: 0,
+            positions: Vec::new(),
+            row: None,
+        }
+    }
+
+    /// Reads the positions of `row`, which the term's postings must contain, into `positions`.
+    fn seek(&mut self, row: u32) -> io::Result<()> {
+        if self.row == Some(row) {
+            return Ok(());
+        }
+        loop {
+            let Some((postings, raw)) = self.blocks.get(self.block) else {
+                return Err(invalid("phrase candidate missing from postings"));
+            };
+            let decoder = match &mut self.decoder {
+                Some(decoder) => decoder,
+                None => self
+                    .decoder
+                    .insert(positions::Decoder::new(raw, self.compressed)?),
+            };
+            while let Some(&(posting_row, tf)) = postings.get(self.next) {
+                self.next += 1;
+                if posting_row < row {
+                    decoder.document_into(tf, &mut self.positions)?;
+                } else if posting_row == row {
+                    decoder.document_into(tf, &mut self.positions)?;
+                    self.row = Some(row);
+                    return Ok(());
+                } else {
+                    return Err(invalid("phrase candidate missing from postings"));
+                }
+            }
+            // Past this block's last posting: finish it and start the next.
+            self.decoder
+                .take()
+                .expect("a block decoder is open")
+                .finish()?;
+            self.block += 1;
+            self.next = 0;
+        }
+    }
+
+    /// Decodes whatever remains of the open block and checks that it ends cleanly.
+    fn finish(&mut self) -> io::Result<()> {
+        if let (Some(mut decoder), Some((postings, _))) =
+            (self.decoder.take(), self.blocks.get(self.block))
+        {
+            while let Some(&(_, tf)) = postings.get(self.next) {
+                self.next += 1;
+                decoder.document_into(tf, &mut self.positions)?;
+            }
+            decoder.finish()?;
+            self.block += 1;
+        }
+        // Blocks the join never entered (past the last candidate) are decoded too.
+        for (postings, raw) in self.blocks.get(self.block..).unwrap_or_default() {
+            let mut decoder = positions::Decoder::new(raw, self.compressed)?;
+            for &(_, tf) in postings.iter() {
+                decoder.document_into(tf, &mut self.positions)?;
+            }
+            decoder.finish()?;
+        }
+        self.block = self.blocks.len();
+        Ok(())
     }
 }
 
@@ -4270,6 +4385,9 @@ mod posting_cache_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "bw39_experiment.rs"]
+mod bw39_experiment;
 #[cfg(test)]
 #[path = "experiments.rs"]
 mod experiments;
