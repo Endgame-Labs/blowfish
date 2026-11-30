@@ -22706,3 +22706,41 @@ asserts that every query of a resident working set is compiled (the gate closes 
 
 Cost: one on-demand m7i.2xlarge for about 2.2 hours (about 1 US dollar with EBS). Terminated; the key pair and security group are deleted. No S3 writes (the
 fixture was only read).
+
+## Round G37: idle rayon workers beside the warm query path (M4): the spinning workers are the recall sampler's, and removing the spin changes q/s by 0.0 percent, so nothing ships
+
+**Question (G36's side finding):** idle rayon workers sat in `swtch_pri` for 9 to 26 percent of busy server samples on the promoted NQ server. Who wakes them, and does stopping it give the 1.10 times the brief asked for?
+
+**Setup:** the Apple M4 (10 cores), the frozen v0.1.19 NQ fixture (2,681,468 rows, 1,024-d f16 cosine; fetched to the Mac with presigned URLs, 26.8 GB), release binaries, indexing off, the graph promoted the ordinary way (`g15_promote.py`, 19 and 23 minutes), IDs only, `native_drive` (16 connections, 10 seconds per arm after a serial quality pass over 1,000 queries), `RAYON_NUM_THREADS=8`. `ef` was pinned by a temporary file the server re-read every 250 ms, and the arms ran on **one promoted server** with a second temporary switch file (neither hook is in the tree).
+
+### 1. Cause
+
+- **The typed ID query path injects nothing into any rayon pool.** A temporary build with a counter in `rayon_core::registry::Registry::inject` (every `spawn_fifo`, `install`, and cold `par_iter` goes through it) counted **fewer than 5,000 injections over 441,675 queries** (under 0.01 per query) at `ef` 80, 16 connections, 22,087 q/s. No `par_iter`, `rayon::join`, or `spawn` sits on the walk, the rerank, `typed_ids`, `Cache::observe`, or the response write.
+- **The spinning workers are the `bf-query` pool** (`query_worker::workers()`, 9 workers), not the global pool. In a macOS `sample` under load, `bf-query-0` to `bf-query-6` held all the `swtch_pri` samples (109 to 315 each, under `WorkerThread::wait_until_cold`); the eight global-pool workers parked in `cvwait`.
+- **The only jobs that reach that pool are the recall sampler's:** `Engine::sample_recall` (called at the end of every `query_ids`) runs `warm_graph::trial_plan`, which dispatches with `query_worker::run(.., false)` (`spawn_fifo`). The metrics show about 33 dispatches a second (327 `path="ready"` per 221,000 queries) and about 5 calibration samples a second (`blowfish_ann_calibration_samples_total{truth="union"}`).
+- **Why they spin:** `query_ids` never calls `InFlight::enter`, so `QUERIES_IN_FLIGHT` is 0 on this path and `fan_out()` answers true inside the sampler's trial plans even with 16 connections busy. Each trial plan fans out over the pool, and the pushes wake every sleeping worker, which yields in `wait_until_cold`. (A microbenchmark of 33 plain `spawn_fifo` jobs a second of 15 ms each on the idle Mac costs no spin: 3.99 s of CPU in 10 s for 0.495 s of work per second, so the cost is the nested fan-out under load, not the injection.)
+
+### 2. Test: register `query_ids` in the in-flight count
+
+`query_ids` took an `InFlight` guard for its whole run (bit 1 of the switch), so `fan_out()` is false inside sampler plans whenever several queries run, and the plans run their pieces one after another. This is the whole change: no setting, no other file.
+
+macOS `sample` (8 seconds, 1 ms, 16 connections, `ef` 125): swtch_pri samples **3,635 with the switch off (every `bf-query` worker 189 to 393, the global pool 741) and 40 with it on**. The spin is gone.
+
+Alternating A/B, order O N N O O N N O (O is v0.1.96's path, N the guard), 10 seconds per arm, identical response SHA-256 and recall in every arm:
+
+| `ef` | `top_k` | arm | q/s (runs) | median | server CPU per query | p50 (ms) | recall@10 |
+|---:|---:|---|---|---:|---:|---:|---:|
+| 125 | 10 | O | 18,825; 18,803; 18,712; 18,662 | **18,758** | 465 us | 0.76 | 0.9678 |
+| 125 | 10 | N | 18,797; 18,716; 18,768; 18,757 | **18,762** (**1.000x**) | 465 us | 0.76 | 0.9678 |
+| 64 | 10 | O | 22,427; 22,500; 22,496; 22,455 | **22,475** | 389 us | 0.64 | 0.9521 |
+| 64 | 10 | N | 22,494; 22,461; 22,454; 22,473 | **22,467** (**1.000x**) | 389 us | 0.64 | 0.9521 |
+| 125 | 100 | O | 10,643; 10,645; 10,650; 10,640 | **10,644** | 857 us | 1.31 | 0.9542 |
+| 125 | 100 | N | 10,557; 10,573; 10,604; 10,546 | **10,565** (**0.993x**) | 861 us | 1.31 | 0.9542 |
+
+(SHA-256 prefixes `8d0768b9…`, `f7f6fa39…`, and `90984051…`.)
+
+**Not passed:** the bar was 1.10 times on any arm; the result is 1.000, 1.000, and 0.993 times (the last inside the 2 percent allowance). **Shipped: nothing.** The `swtch_pri` share in a sampling profile is not lost throughput: yielding hands the core to a runnable thread, and under 16 connections there always is one, so server CPU per query is the same with and without the spin (465, 389, and 857 microseconds both ways). Treat `swtch_pri` in `sample` output as an upper bound that can be zero in practice.
+
+The bulk-ingest and recluster paths were not touched (no code ships), so no ingest run was made. Side observation for a later round: `query_ids` not counting itself in `QUERIES_IN_FLIGHT` is still true on v0.1.96; it makes the sampler's trial plans fan out under load, which costs nothing measurable at 16 connections but would matter on a host with fewer idle cores.
+
+Cleanup: the M4 run directory (fixture, binaries, samples) is deleted and nothing of mine runs there; the fixture was fetched with presigned URLs from the bucket (about 27 GB of S3 egress); no EC2; no bucket writes; `.scratch/g37` is removed.
