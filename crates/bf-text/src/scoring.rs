@@ -123,6 +123,39 @@ pub(crate) struct Saturation {
     /// Exact row-window maxima, independent of IDF and query frequency. They belong
     /// to this normalization table, so changed statistics cannot reuse them.
     pub(crate) maxima: RwLock<BoundCache>,
+    /// BW37 prototype: exact per-posting scores of small terms, by (term, weight).
+    pub(crate) scores: RwLock<TermScoreCache>,
+}
+
+/// BW37 prototype switch (kill test only).
+pub(crate) static BW37_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static BW37_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+pub(crate) static BW37_STATS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Per-posting scores (block order) and sparse window maxima of one small term.
+pub(crate) struct TermScores {
+    pub(crate) scores: Vec<f32>,
+    pub(crate) windows: Vec<(u32, f64)>,
+}
+impl TermScores {
+    pub(crate) fn bytes(&self) -> usize {
+        self.scores.capacity() * 4 + self.windows.capacity() * 16 + 96
+    }
+}
+#[derive(Default)]
+pub(crate) struct TermScoreCache {
+    pub(crate) map: std::collections::HashMap<(u64, u64, u64), Arc<TermScores>, std::hash::BuildHasherDefault<OffsetHasher>>,
+    pub(crate) bytes: usize,
+}
+impl TermWeight {
+    pub(crate) fn key(&self) -> (u64, u64) {
+        (self.idf.to_bits(), self.query.to_bits())
+    }
 }
 
 /// A multiplicative hasher for maps keyed by one object offset or term hash. These keys are
@@ -216,6 +249,7 @@ impl Saturation {
             ),
             values,
             maxima: Default::default(),
+            scores: Default::default(),
         }
     }
     pub(crate) fn matches(&self, stats: &CorpusStats, p: &FtsParams) -> bool {

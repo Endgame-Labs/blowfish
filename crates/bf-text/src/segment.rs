@@ -2906,14 +2906,59 @@ impl SegmentReader {
                     *bound += value;
                 }
             } else if term.small {
-                for postings in term.postings.iter().flatten() {
-                    for &(row, tf) in postings.iter() {
-                        let score =
-                            term.weight
-                                .score_cached(tf, lengths[row as usize], &saturation);
-                        row_bounds.add(row, score);
-                        best[row as usize / BLOCK] =
-                            best[row as usize / BLOCK].max(f64::from(score));
+                let on = crate::scoring::BW37_ON.load(std::sync::atomic::Ordering::Relaxed);
+                let key = term.meta.blocks.first().map(|b| {
+                    let (a, c) = term.weight.key();
+                    (b.offset, a, c)
+                });
+                let hit = if on {
+                    key.and_then(|key| saturation.scores.read().unwrap().map.get(&key).cloned())
+                } else {
+                    None
+                };
+                crate::scoring::BW37_STATS[usize::from(hit.is_some())]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(entry) = hit {
+                    let mut i = 0;
+                    for postings in term.postings.iter().flatten() {
+                        for &(row, _) in postings.iter() {
+                            row_bounds.add(row, entry.scores[i]);
+                            i += 1;
+                        }
+                    }
+                    for &(w, m) in &entry.windows {
+                        best[w as usize] = m;
+                    }
+                } else {
+                    let mut scores = Vec::new();
+                    for postings in term.postings.iter().flatten() {
+                        for &(row, tf) in postings.iter() {
+                            let score =
+                                term.weight
+                                    .score_cached(tf, lengths[row as usize], &saturation);
+                            row_bounds.add(row, score);
+                            if on {
+                                scores.push(score);
+                            }
+                            best[row as usize / BLOCK] =
+                                best[row as usize / BLOCK].max(f64::from(score));
+                        }
+                    }
+                    if let (true, Some(key)) = (on, key) {
+                        let windows = best
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| **m > 0.0)
+                            .map(|(w, &m)| (w as u32, m))
+                            .collect();
+                        let entry = crate::scoring::TermScores { scores, windows };
+                        let mut cache = saturation.scores.write().unwrap();
+                        if cache.bytes + entry.bytes()
+                            <= crate::scoring::BW37_CAP.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            cache.bytes += entry.bytes();
+                            cache.map.insert(key, Arc::new(entry));
+                        }
                     }
                 }
             } else {
@@ -4273,3 +4318,7 @@ mod posting_cache_tests {
 #[cfg(test)]
 #[path = "experiments.rs"]
 mod experiments;
+
+#[cfg(test)]
+#[path = "bw37_measure.rs"]
+mod bw37_measure;
