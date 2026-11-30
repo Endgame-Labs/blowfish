@@ -218,11 +218,11 @@ mod tests {
             "bounded by the old failure"
         );
         e.forget_failures();
-        assert_eq!((e.serving, e.trial, e.bad), (Some(157), 157, 0));
+        assert_eq!((e.serving, e.bad), (Some(157), 0));
         assert_eq!(
-            e.lower(),
+            e.trial,
             157 * 4 / 5,
-            "the next trial is a step below, as after any acceptance"
+            "the next trial is a step below the serving effort"
         );
     }
     fn uniform(seed: &mut u64) -> f64 {
