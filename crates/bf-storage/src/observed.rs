@@ -12,27 +12,63 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+use tokio::sync::Notify;
+
+/// A read that starts after this long with no other read finds every idle connection closed:
+/// S3 closes a connection about five seconds after its last request (Round C52), and this is
+/// under that, so a connection still open at the end of a gap is not counted on.
+pub(crate) const QUIET: Duration = Duration::from_secs(4);
 
 /// In-flight object reads and the highest count seen in the current window. The connection warmer
-/// sizes its pool from the peak: a wave of N parallel reads needs N connections.
-#[derive(Debug, Default)]
+/// sizes its pool from the peak: a wave of N parallel reads needs N connections. It also tells the
+/// warmer when a read ends a quiet spell, so the pool is rebuilt while that read is still running.
+#[derive(Debug)]
 pub(crate) struct Activity {
     inflight: AtomicUsize,
     peak: AtomicUsize,
+    epoch: Instant,
+    /// Milliseconds after `epoch` of the most recent read start or end.
+    last_ms: AtomicU64,
+    quiet: Duration,
+    quiet_ended: Notify,
+}
+impl Default for Activity {
+    fn default() -> Self {
+        Self::with_quiet(QUIET)
+    }
 }
 impl Activity {
+    pub(crate) fn with_quiet(quiet: Duration) -> Self {
+        Self {
+            inflight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            epoch: Instant::now(),
+            last_ms: AtomicU64::new(0),
+            quiet,
+            quiet_ended: Notify::new(),
+        }
+    }
     /// Highest number of concurrent reads since the last call.
     pub(crate) fn take_peak(&self) -> usize {
         self.peak
             .swap(self.inflight.load(Ordering::Relaxed), Ordering::Relaxed)
     }
+    /// Resolves after a read started following a quiet spell (a permit is kept if none was waiting).
+    pub(crate) async fn quiet_ended(&self) {
+        self.quiet_ended.notified().await
+    }
     fn enter(self: &Arc<Self>) -> ReadGuard {
         let now = self.inflight.fetch_add(1, Ordering::Relaxed) + 1;
         self.peak.fetch_max(now, Ordering::Relaxed);
+        let at = self.epoch.elapsed().as_millis() as u64;
+        let last = self.last_ms.fetch_max(at, Ordering::Relaxed);
+        if now == 1 && at.saturating_sub(last) >= self.quiet.as_millis() as u64 {
+            self.quiet_ended.notify_one();
+        }
         ReadGuard(self.clone())
     }
 }
@@ -40,6 +76,35 @@ struct ReadGuard(Arc<Activity>);
 impl Drop for ReadGuard {
     fn drop(&mut self) {
         self.0.inflight.fetch_sub(1, Ordering::Relaxed);
+        let at = self.0.epoch.elapsed().as_millis() as u64;
+        self.0.last_ms.fetch_max(at, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    #[tokio::test]
+    async fn a_read_after_a_quiet_spell_wakes_the_warmer_once() {
+        let a = Arc::new(Activity::with_quiet(Duration::from_millis(60)));
+        let wakes = async |a: &Arc<Activity>| {
+            tokio::time::timeout(Duration::from_millis(20), a.quiet_ended())
+                .await
+                .is_ok()
+        };
+        drop(a.enter());
+        assert!(
+            !wakes(&a).await,
+            "a read right after startup is not a quiet spell"
+        );
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let first = a.enter();
+        assert!(wakes(&a).await, "the first read after the gap wakes it");
+        let second = a.enter();
+        assert!(!wakes(&a).await, "a read while another runs does not");
+        drop((first, second));
+        let _third = a.enter();
+        assert!(!wakes(&a).await, "a read right after reads ended does not");
     }
 }
 

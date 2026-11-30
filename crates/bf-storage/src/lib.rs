@@ -344,21 +344,34 @@ impl Storage {
         tokio::spawn(async move {
             let mut warmed = 0usize;
             let mut last_refresh: Option<std::time::Instant> = None;
+            let mut first = true;
             loop {
+                if weak.strong_count() == 0 {
+                    break;
+                }
+                // A read that ends a quiet spell wakes the warmer at once: every idle connection
+                // is closed by then, and the query's later waves should find a rebuilt pool.
+                let woken = !std::mem::take(&mut first)
+                    && tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(3)) => false,
+                        () = activity.quiet_ended() => true,
+                    };
                 if weak.strong_count() == 0 {
                     break;
                 }
                 let peak = activity.take_peak();
                 let now = std::time::Instant::now();
                 let target = sizer.observe(peak, now);
-                let due = last_refresh.is_none_or(|t| now.duration_since(t) >= WARM_REFRESH);
-                if target > 0 && (due || target > warmed) {
+                let age = last_refresh.map(|t| now.duration_since(t));
+                // Skip a wake-up when the pool was refilled within the quiet window: it is still open.
+                let rebuild = woken && age.is_none_or(|a| a >= observed::QUIET);
+                let due = age.is_none_or(|a| a >= WARM_REFRESH);
+                if target > 0 && (rebuild || due || target > warmed) {
                     // HEAD of a missing key answers 404 on a connection that then returns to the pool.
+                    last_refresh = Some(now);
                     futures::future::join_all((0..target).map(|_| backend.head(&path))).await;
                     warmed = target;
-                    last_refresh = Some(std::time::Instant::now());
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
             }
         });
     }
