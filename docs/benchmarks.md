@@ -23144,3 +23144,30 @@ Client q/s and latency while waiting: the window shortens from 1,197 to 490 seco
 **What is not proven:** the brief asked for **two cutovers per arm**; this has **one per arm**. The baseline's second cutover was invalid: its repack fired while my chunked deletes were still arriving, so the new tier still held 17 percent masked rows, and its freshly built graph was retired for the mask (and held for the 30-minute retry), which is the same path as cause 2 and is fixed by the same edit but was not re-measured. The candidate's second cutover was not run: the first candidate attempt (inheritance alone) cost one 23-minute promotion, and the time box ended. Both arms' first cutovers have the same partial-delete trigger (a repack of 2,141,468 rows with about 6 percent still masked at baseline; 2,101,468 for the candidate), so they are comparable to each other. A second cutover, and a single-request delete that makes the trigger exact, are the next measurement.
 
 Cleanup: the M4 run directory (fixture, clones, binaries, logs) is deleted and nothing of mine runs there; the fixture was fetched with presigned URLs (about 21 GB of S3 egress, repeated for 19 stalled objects); no EC2; no bucket writes.
+
+## Round C50: is the fresh-process and idle-gap cold penalty the connection pool?
+
+**Answer: no. Connection setup is under 10 percent of the fresh-process gap and under 20 percent of the idle-gap difference, so no pool change was made.**
+
+Setup: one on-demand c6in.2xlarge (x86, Ubuntu 24.04) in us-west-2, S3, current main (v0.1.101) `blowfish-scale-server`, the retained C5 10M layout (read only, 48 probes, strong consistency) and the 1M MS MARCO fixture (read only). Harness: `bench/c50/measure.py` (20 runs per arm, a distinct query per run, the server under `strace -f -e trace=connect --seccomp-bpf` to count `connect()` calls to port 443 made by each query). Answers (IDs) were identical across every arm for every query.
+
+| Arm | 10M ANN p50 / p90 ms | new S3 connections per query | 1M BM25 p50 / p90 ms | new connections per query |
+| --- | ---: | ---: | ---: | ---: |
+| (a) fresh process, 1.5 s settle | 437 / 590 | 22.1 | 140 / 196 | 0.0 |
+| (a') fresh process, 10 s settle | 408 / 551 | 131.4 | 171 / 270 | 12.1 |
+| (b) cache-cold, warm process | 291 / 344 | 64.4 | 133 / 193 | 4.1 |
+| (c) caches dropped, then 90 s idle (12 runs) | 151 / 246 | 29.8 | 299 / 402 | 35.9 |
+
+Client settings (`crates/bf-storage/src/lib.rs`): HTTP/1.1, pool idle timeout 600 s, and a background warmer that opens a pool of 256 connections at startup (it does not delay readiness) and refreshes it every 15 s (S3 closes idle sockets at 20 to 40 s). It then follows 1.25 times the largest recent wave. So a fresh server already has a warm pool: ESTABLISHED S3 sockets before the first query had a median of 248 (10M) and 218 (BM25) at the 1.5 s settle.
+
+What the numbers say:
+- A new S3 connection costs 22 ms from this box (curl: DNS 1 ms, TCP 0.7 ms, TLS 20 ms, then a 14 ms request). Regressing latency on new connections over the 60 runs of arms (a), (a'), and (b) gives about 0.43 ms per new connection for ANN (0.8 for BM25; correlation 0.28 and 0.15).
+- Arm (a), 10M ANN: the gap to cache-cold is 146 ms at p50. The 22 new connections explain about 10 ms (7 percent). Fresh runs that made zero new connections still had a median of 391 ms against 273 ms for zero-connection cache-cold runs, so the gap is local to a new process.
+- Arm (a'), 10 s settle: 131 new connections per query (the pool had decayed to a median of about 60 sockets), and still no slower than (a). Connections are not what the latency follows.
+- BM25 fresh is within 7 ms of cache-cold on v0.1.101 (the 449 against 261 ms p90 gap in the summary does not reproduce here).
+- Arm (c): ANN after 90 s idle is faster than cache-cold, most likely because the engine's background work restages data during the idle time, so this arm is not cold. BM25 after 90 s idle is 166 ms slower than cache-cold, but with at most 36 new connections (about 29 ms at 0.8 ms each), and its zero-connection runs have a median of 248 ms, so that is not connections either. I did not chase it.
+- Cost estimate for a pool refresh, had one been needed: 256 HEADs every 15 s is already what runs today, about 61,000 requests an hour (at S3's HEAD price, about 2.5 US cents an hour per server).
+
+Cost of the round: about 2.3 hours of a c6in.2xlarge (about 1 US dollar). Instance, key pair, and security group deleted; nothing was written to the bucket. The first idle pass ran the two workloads concurrently and was discarded in favor of the sequential rerun above.
+
+Not tested: Graviton, and a fresh arm with the warmer off (to measure what the existing warmer saves).
