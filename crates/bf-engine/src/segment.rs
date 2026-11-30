@@ -729,6 +729,9 @@ impl IdFilter {
 /// small (a large list is read only when the filter finds a candidate). A speculative warm-up
 /// that runs before the tail's IDs are known; failures are ignored.
 pub(crate) async fn warm_shadow_check(store: &Storage, segment: &Segment) {
+    if segment.consecutive_ids_from.is_some() {
+        return;
+    }
     let small = segment
         .files
         .get("ids")
@@ -1179,6 +1182,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     );
     crate::ann::task_stage(t0, "seg docs put", &id);
     let ids: Vec<_> = docs.keys().cloned().collect();
+    let consecutive_ids_from = consecutive_run(&ids);
     let filter = IdFilter::build(&ids);
     files.insert(
         "idfilter".into(),
@@ -1302,6 +1306,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
         files,
         live,
         live_generation: 0,
+        consecutive_ids_from,
     })
 }
 /// Every row of a segment at live generation 0, which the segment's own build wrote as the full
@@ -1341,6 +1346,19 @@ pub(crate) async fn set_live(
     )
     .await?;
     Ok(())
+}
+/// The first ID when `ids` (strictly ascending, as a segment's are) are exactly the unsigned
+/// integers `first, first + 1, ...`: with no gap and no string ID, so row `r` holds `first + r`.
+pub(crate) fn consecutive_run(ids: &[Id]) -> Option<u64> {
+    let Id::Uint(first) = ids.first()? else {
+        return None;
+    };
+    // The range check keeps the walk below from overflowing.
+    first.checked_add(ids.len() as u64 - 1)?;
+    ids.iter()
+        .enumerate()
+        .all(|(row, id)| *id == Id::Uint(first + row as u64))
+        .then_some(*first)
 }
 /// True when this segment's ID list is already in the cache, which only validated lists enter:
 /// strictly ascending, so row order is ID order. Reads nothing.
@@ -1390,6 +1408,18 @@ pub(crate) async fn lookup_many(
     if wanted.is_empty() {
         return Ok(RoaringBitmap::new());
     }
+    // A consecutive run holds an ID at row `id - first`: no filter or ID list to read.
+    if let Some(first) = segment.consecutive_ids_from {
+        return Ok(wanted
+            .iter()
+            .filter_map(|id| match id {
+                Id::Uint(n) => n.checked_sub(first),
+                Id::String(_) => None,
+            })
+            .filter(|row| *row < u64::from(segment.row_count))
+            .map(|row| row as u32)
+            .collect());
+    }
     // The small filter first: most segments hold none of the wanted IDs, and then their (large)
     // ID lists are never read.
     let narrowed;
@@ -1429,6 +1459,22 @@ pub(crate) async fn projected_documents(
         return Ok(BTreeMap::new());
     }
     if columns.is_some_and(|c| c.iter().all(|name| name == "id")) {
+        if let Some(first) = segment.consecutive_ids_from {
+            return rows
+                .iter()
+                .map(|row| {
+                    if row >= segment.row_count {
+                        return Err(corrupt());
+                    }
+                    let id = Id::Uint(first + u64::from(row));
+                    let doc = Document::from_iter([(
+                        "id".into(),
+                        serde_json::to_value(&id).map_err(index_error)?,
+                    )]);
+                    Ok((id, doc))
+                })
+                .collect();
+        }
         let ids = ids(store, segment).await?;
         return rows
             .iter()

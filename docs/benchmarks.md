@@ -23465,3 +23465,87 @@ The other directories named in the brief (`cold-search-*` from `local_ann_cold_w
 ### Final checks
 
 `cargo clippy --workspace --all-targets -- -D warnings`: clean. Full debug `cargo test --workspace` (`nice -n 19`, `-j 3`, no `RUST_MIN_STACK`): 848 passed, 0 failed, 31 ignored. origin/main had nothing newer than this branch's base.
+
+## Round C51: a row is computed from its ID in a segment whose IDs are a consecutive run (shipped: cold `id Eq` and 16-ID `In` 1.69 to 2.20 times faster with an empty tail, 1.22 to 1.33 times with a 32-entry tail)
+
+Hypothesis (Sol, `briefs/ideas/1125-sol.md` #1): a cold `id Eq` or short `id In` seeks each ID in the checkpoint before it reads a row. When a segment's
+IDs are exactly `first .. first + rows`, row `r` holds ID `first + r`, so the seek can be arithmetic.
+
+### What changed
+
+A segment's IDs are strictly ascending (validated on read), so a segment is a consecutive run exactly when every ID is unsigned and
+`ids[r] == ids[0] + r`. The segment build now records `ids[0]` as `Segment.consecutive_ids_from` in the manifest (`bf-wal`, `serde(default,
+skip_serializing_if = "Option::is_none")`), computed by `segment::consecutive_run`. A segment of string or UUID IDs, a run with a gap, and every
+segment built before this release carry no field and keep the ID-column seek, so there is no setting and no migration. Where the field is set:
+
+- `id_predicate::row_range` (`Eq`, `NotEq`, `Lt`, `Lte`, `Gt`, `Gte` with an unsigned operand) and `lookup_in` compute the rows with `run_bounds`:
+  no ID-bounds read, no docs directory read, no probe waves. The live mask, later segments' overwrites, and the WAL tail apply exactly as before.
+- `segment::lookup_many` (the tail's shadow check) computes `id - first` directly, and `warm_shadow_check` reads nothing (the segment's ID filter and
+  ID list are not needed).
+- `projected_documents` for an IDs-only projection builds each ID from `first + row` instead of reading the ID list.
+
+An operand that is not an unsigned integer (a float, a string, a negative) falls back to the seek, so every answer is the same as before. Compaction
+and recluster rebuild segments through the same build, so a merged run of adjoining runs stays a run, and a gap makes it a plain segment. Deletes inside
+a run do not matter (the live mask), and an overwrite moves the row to a later segment (the old row is masked).
+
+**Format and rollback.** The manifest field is additive, but `Segment` is `deny_unknown_fields`, as for `SegmentFile.text_header` and `stats_index`:
+a binary older than this release refuses a manifest in which any segment carries the field. So after a writer of this version publishes a segment with a
+run, rolling back needs a backup of the prefix taken before the upgrade (the same rule as the other manifest additions in `docs/operations.md`);
+nothing needs rewriting going forward, and a prefix written only by older binaries is read by this one unchanged.
+
+### Measure (v0.1.102 plus the example, 2M rows with IDs 0..N in 28 segments, cold, S3 us-west-2)
+
+| Shape | Request p50 | GETs | Seek share |
+| --- | ---: | ---: | --- |
+| `id Eq`, empty tail | 166 to 189 ms | 53 | the last segment's seek ends at 134 to 157 ms, about 100 ms or more of the path |
+| `id In` (16), empty tail | 288 to 323 ms | 163 | seek ends at 256 to 288 ms |
+| `id Eq`, 32-entry tail | 256 to 353 ms | 114 | seek ends 5 to 10 ms before the end (it shares the connections with the tail reads) |
+| `id In` (16), 32-entry tail | 357 to 386 ms | 221 | same |
+
+In the segment that holds the ID, the chain is: the ID-bounds header (two serial GETs), the docs directory, probe wave 1 (27 ms, 5 blocks), region wave 2
+(23 ms, 195 blocks), then hydration; every other segment still pays its two bounds GETs. That is far over the 25 ms stop line.
+
+### Setup
+
+One on-demand c7gn.2xlarge (us-west-2, Ubuntu 24.04 arm64), S3 in the same region, `crates/bf-engine/examples/c51_ids.rs` (rows `{id, text, n}`; the 32-entry
+tail is 40 rows of 4 KB text per entry, one overwrite and one delete of a base row) and `bench/c51/pairs.py`. The baseline is **v0.1.102 with the manifest
+field recorded but never read** (the same tree with the lookups' reads of the field replaced by `None`), because a v0.1.102 binary cannot parse a
+manifest that carries the field; the read paths are v0.1.102's. Both arms read the same candidate-built namespaces (`a2`: 2,000,000 rows, IDs 0..N,
+empty tail; `b2`: the same with 32 unindexed entries; `c`: the control, IDs `0, 3, 6, ...`, built by v0.1.102, so no run), one fresh process per sample,
+alternating order, 20 pairs per case. `Eq` asks for row N/2 + 7; `In` lists 16 IDs spread over the namespace; `outs` asks for the ID just past the last row.
+Every reply digest matched across both arms in every sample.
+
+### Results (cold p50 / p90 in ms, 20 alternating pairs)
+
+| Namespace | Case | Base p50 / p90 | Cand p50 / p90 | Speedup | GETs (median) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| empty tail | strong `Eq` | 192.2 / 289.4 | 113.5 / 131.6 | 1.69x | 53 to 20 |
+| empty tail | eventual `Eq` | 222.8 / 671.6 | 121.0 / 163.1 | 1.84x | 53 to 20 |
+| empty tail | strong 16-ID `In` | 322.3 / 356.2 | 166.9 / 225.2 | 1.93x | 160 to 65 |
+| empty tail | eventual 16-ID `In` | 322.5 / 372.7 | 146.4 / 176.5 | 2.20x | 160 to 65 |
+| empty tail | strong `Eq` just past the last ID | 118.0 / 163.1 | 89.8 / 134.3 | 1.31x | 45 to 17 |
+| 32-entry tail | strong `Eq` | 328.9 / 834.8 | 253.2 / 404.6 | 1.30x | 117 to 83 |
+| 32-entry tail | eventual `Eq` | 324.3 / 549.5 | 265.1 / 325.6 | 1.22x | 117 to 83 |
+| 32-entry tail | strong 16-ID `In` | 396.0 / 541.5 | 297.1 / 449.3 | 1.33x | 227 to 128 |
+| 32-entry tail | eventual 16-ID `In` | 355.7 / 385.7 | 272.2 / 354.7 | 1.31x | 227 to 128 |
+| 32-entry tail | strong `Eq` just past the last ID | 313.4 / 466.1 | 236.5 / 381.8 | 1.33x | 109 to 80 |
+| control (stride 3, no run) | strong `Eq` | 194.2 / 276.5 | 192.0 / 237.0 | 1.01x | 54 to 54 |
+| control | eventual `Eq` | 186.4 / 205.3 | 194.5 / 301.2 | 0.96x | 54 to 54 |
+| control | strong 16-ID `In` | 289.2 / 318.9 | 279.1 / 338.0 | 1.04x | 165 to 165 |
+| control | eventual 16-ID `In` | 296.1 / 347.5 | 305.2 / 370.6 | 0.97x | 165 to 165 |
+
+The pass line (1.25 times cold `Eq` and 16-ID `In` on a consecutive-ID namespace, identical answers, no change elsewhere) holds for every empty-tail case
+(1.69 to 2.20 times) and for four of five 32-entry-tail cases; the eventual `Eq` with a 32-entry tail is 1.22 times, inside this machine's noise but under
+the line. The tail's own reads set the floor there: the seek's share is smaller (it ended 5 to 10 ms before the request), and the saving is the shadow check
+and the GETs it no longer competes with (117 to 83). The control, which has no run, shows the same GETs in both arms and p50 within 4 percent either way. Warm
+lookups do not touch these paths (a resident checkpoint answers from memory), so they were not re-measured.
+
+The run cost about 0.5 hours of one c7gn.2xlarge (roughly $0.30); the instance, key pair, security group, and `tmp/c51/` prefix are deleted.
+
+### Tests
+
+`segment::id_predicate::tests` (`consecutive_run` on gaps, single IDs, `u64::MAX`, and strings; a run built at four bases including near `u64::MAX`, with
+every object removed from the segment, matching the document evaluation for each operator and for `In` lists with duplicates, absent IDs, and live holes,
+plus `lookup_many` and the IDs-only hydration; a gap and string IDs record no run), and `tests/id_run.rs` (against the exhaustive evaluator, strong and
+eventual, with and without attributes, asc and desc: runs with an overwrite that moves a row to a later segment, deletes, an unindexed tail, a neighbor
+segment with a gap, IDs at both ends and just outside, compaction of adjoining runs, and string IDs).
