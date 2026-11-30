@@ -12,6 +12,11 @@
 //! * `c54_probe region BUCKET REGION KEY BASE_MIB COUNT SIZE [SHIFT]` reads SIZE bytes at
 //!   `(BASE_MIB + i) MiB + SHIFT` for each of COUNT MiB, 32 at a time, from a brand-new client.
 //!
+//! * `c54_probe warmth BUCKET REGION READKEY TOUCHKEY GAP_SECS KIND [WIDTH]` idles for GAP_SECS, touching
+//!   TOUCHKEY every 3 s with WIDTH (default 1) requests of KIND (`none`, `head`, or `get1`, a one-byte
+//!   range), then reads 32 random 64 KiB ranges of READKEY from a brand-new client. It asks whether S3
+//!   is slower for a key that nobody read for a while, and what keeps it fast.
+//!
 //! `IDLE_SECS` (default 600) is the pool idle timeout, to compare with a value under S3's close.
 use futures::future::join_all;
 use object_store::{
@@ -133,6 +138,48 @@ fn main() {
                         }
                     }
                 }
+            }
+            "warmth" => {
+                let touch = Path::from(a[4].as_str());
+                let gap: u64 = a[5].parse().unwrap();
+                let kind = a[6].as_str();
+                let width: usize = a.get(7).map_or(1, |v| v.parse().unwrap());
+                let keep = client(bucket, region, 600);
+                let end = Instant::now() + Duration::from_secs(gap);
+                while kind != "none" && Instant::now() < end {
+                    let reqs = (0..width).map(|_| {
+                        let (keep, touch) = (keep.clone(), touch.clone());
+                        async move {
+                            let opts = GetOptions {
+                                head: kind == "head",
+                                range: (kind == "get1").then_some(GetRange::Bounded(0..1)),
+                                ..Default::default()
+                            };
+                            if let Ok(got) = keep.get_opts(&touch, opts).await {
+                                let _ = got.bytes().await;
+                            }
+                        }
+                    });
+                    join_all(reqs).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                if kind == "none" {
+                    tokio::time::sleep(Duration::from_secs(gap)).await;
+                }
+                drop(keep);
+                let store = client(bucket, region, 600);
+                let reads = random_reads(&mut seed, size, 65536, 32);
+                let t0 = epoch();
+                let each = wave(&store, &path, reads).await;
+                emit(
+                    "warmth",
+                    &format!("{kind}-w{width}-{}", a[4]),
+                    65536,
+                    0,
+                    t0,
+                    epoch(),
+                    &each,
+                );
             }
             "touch" | "region" => {
                 let base: u64 = a[4].parse().unwrap();
