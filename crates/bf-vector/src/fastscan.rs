@@ -191,9 +191,7 @@ impl FastQuery {
             span = span.max(high - low);
         }
         let delta = if span > 0. { span / LEVELS } else { 1. };
-        let coarse = Tables::build(&x, |group, e| {
-            ((e - lows[group]) / delta + 0.5).clamp(0., LEVELS)
-        });
+        let coarse = Tables::build(&x, &lows, |low, e| (e - low) / delta + 0.5);
         Self {
             coarse,
             fine: std::cell::OnceCell::new(),
@@ -207,8 +205,28 @@ impl FastQuery {
         }
     }
 
-    /// Rebuild the same tables while retaining this worker's allocations.
+    /// Rebuild the same tables while retaining this worker's allocations. A worker's scratch
+    /// takes this path for every query after its first, so it dispatches to the AVX-512 build
+    /// exactly as [`Self::new`] does: the table arithmetic is 16 lanes wide there and scalar
+    /// in the baseline build.
     pub(crate) fn reset(&mut self, q: &[f64], g: &[f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if avx512bw() {
+            // SAFETY: the CPU features were detected.
+            return unsafe { self.reset_avx512(q, g) };
+        }
+        self.reset_body(q, g);
+    }
+
+    /// [`Self::reset`] compiled for AVX-512.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn reset_avx512(&mut self, q: &[f64], g: &[f32]) {
+        self.reset_body(q, g);
+    }
+
+    #[inline(always)]
+    fn reset_body(&mut self, q: &[f64], g: &[f32]) {
         if let Some(tables) = self.fine.take() {
             *self.spare_fine.get_mut() = Some(tables);
         }
@@ -233,30 +251,46 @@ impl FastQuery {
         self.delta = if span > 0. { span / LEVELS } else { 1. };
         self.base = self.lows.iter().sum();
         self.sum = self.x.iter().sum();
-        self.coarse.rebuild(&self.x, |group, e| {
-            ((e - self.lows[group]) / self.delta + 0.5).clamp(0., LEVELS)
-        });
+        let delta = self.delta;
+        self.coarse
+            .rebuild(&self.x, &self.lows, |low, e| (e - low) / delta + 0.5);
     }
 
     /// The fine tables: entry `e`'s residual after the coarse level `L`, `e - low - delta * L`
     /// (within half a step), as `round((residual + delta / 2) / fine_step)`.
     fn fine(&self) -> &Tables {
         self.fine.get_or_init(|| {
-            let (delta, step) = (self.delta, self.fine_step());
-            let mut tables = self
-                .spare_fine
-                .borrow_mut()
-                .take()
-                .unwrap_or_else(Tables::empty);
-            tables.rebuild(&self.x, |group, e| {
-                // As the coarse table stores it (truncated; the value is not negative).
-                let level =
-                    f32::from(((e - self.lows[group]) / delta + 0.5).clamp(0., LEVELS) as u8);
-                let residual = e - self.lows[group] - delta * level;
-                ((residual + delta / 2.) / step + 0.5).clamp(0., LEVELS)
-            });
-            tables
+            #[cfg(target_arch = "x86_64")]
+            if avx512bw() {
+                // SAFETY: the CPU features were detected.
+                return unsafe { self.build_fine_avx512() };
+            }
+            self.build_fine()
         })
+    }
+
+    /// [`Self::build_fine`] compiled for AVX-512, like the coarse tables' builders.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn build_fine_avx512(&self) -> Tables {
+        self.build_fine()
+    }
+
+    #[inline(always)]
+    fn build_fine(&self) -> Tables {
+        let (delta, step) = (self.delta, self.fine_step());
+        let mut tables = self
+            .spare_fine
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(Tables::empty);
+        tables.rebuild(&self.x, &self.lows, |low, e| {
+            // As the coarse table stores it (truncated; the value is not negative).
+            let level = f32::from(table_level((e - low) / delta + 0.5));
+            let residual = e - low - delta * level;
+            (residual + delta / 2.) / step + 0.5
+        });
+        tables
     }
 
     fn fine_step(&self) -> f32 {
@@ -271,12 +305,12 @@ impl FastQuery {
 }
 
 impl Tables {
-    /// Tables over `x` (a multiple of 8 long) with entry `level(group, value)` for each subset
-    /// sum `value` of a group's four coordinates.
+    /// Tables over `x` (a multiple of 8 long) with entry `level(low, value)` for each subset
+    /// sum `value` of a group's four coordinates, where `low` is that group's entry of `lows`.
     #[inline(always)]
-    fn build(x: &[f32], level: impl Fn(usize, f32) -> f32) -> Self {
+    fn build(x: &[f32], lows: &[f32], level: impl Fn(f32, f32) -> f32) -> Self {
         let mut tables = Self::empty();
-        tables.rebuild(x, level);
+        tables.rebuild(x, lows, level);
         tables
     }
 
@@ -289,8 +323,9 @@ impl Tables {
     }
 
     #[inline(always)]
-    fn rebuild(&mut self, x: &[f32], level: impl Fn(usize, f32) -> f32) {
+    fn rebuild(&mut self, x: &[f32], lows: &[f32], level: impl Fn(f32, f32) -> f32) {
         let groups = x.len() / 4;
+        debug_assert_eq!(lows.len(), groups);
         self.lut.resize(groups * 16, 0);
         let lut = &mut self.lut;
         // Entry `n` of a group's table is the sum of the coordinates whose bit is set in `n`,
@@ -308,12 +343,12 @@ impl Tables {
             }
             bits
         };
-        for (g, (group, table)) in x
+        for ((group, table), &low) in x
             .as_chunks::<4>()
             .0
             .iter()
             .zip(lut.as_chunks_mut::<16>().0)
-            .enumerate()
+            .zip(lows)
         {
             let mut entries = [0f32; 16];
             for (i, bits) in BIT.iter().enumerate() {
@@ -322,7 +357,7 @@ impl Tables {
                 }
             }
             for (slot, e) in table.iter_mut().zip(entries) {
-                *slot = level(g, e) as u8;
+                *slot = table_level(level(low, e));
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -741,6 +776,17 @@ impl FastQuery {
     fn dot(&self, bits: &[u8]) -> f32 {
         self.dot_with(bits, false)
     }
+}
+
+/// A table entry: `v` clamped to `0..=LEVELS` and truncated, with NaN as 0. Written as `max`, `min`,
+/// and an unchecked conversion rather than `clamp` and `as`, whose NaN and saturation branches keep
+/// the table builders scalar; the values are identical.
+#[inline(always)]
+#[allow(clippy::manual_clamp)] // `clamp` is the branchy form this avoids (and returns NaN for NaN)
+fn table_level(v: f32) -> u8 {
+    let v = v.max(0.).min(LEVELS);
+    // SAFETY: `max` and `min` return a number in `0..=LEVELS` for every input, NaN included.
+    unsafe { v.to_int_unchecked::<i32>() as u8 }
 }
 
 /// Whether this CPU has AVX-512BW (checked once).

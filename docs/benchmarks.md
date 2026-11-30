@@ -20202,6 +20202,40 @@ What would change this: a prime that is itself free (a read the scan already mak
 
 One on-demand c7gn.4xlarge for about 0.4 hours (about $0.4). The instance is terminated, and the key pair and security group are deleted; no S3 prefix was written, and the fixtures were only read.
 
+## Round BW37: reuse exact BM25 term scores across queries (stopped at the kill test: 0.78 times the CPU only with every term already cached, and 0.95 to 1.0 times inside the 8 MiB budget)
+
+No setting and no engine change merged. Sol's idea (0125 #4): cache each hot small term's exact per-posting scores and window maxima, and reuse them in the setup pass of other queries that contain the term. **Result: identical ordered IDs and score bits on all 500 queries, but the in-process CPU bar (at most 0.8 times, inside the existing cache budget) is missed: 0.78 times needs 112 MB of entries for the five segments (22 MB each, 2.7 times the 8 MiB-per-pool budget), and with that cache sized to 8 MiB per segment the hit rate is 22.6 percent and the CPU is 0.95 to 1.0 times today's.**
+
+### Setup (`bw37-measure`)
+
+The BW35 corpus (the first 1M MS MARCO passages as five 200,000-row segments from `prepare_msmarco`), global statistics, top-10, one thread, warm, `search_internal` with a shared threshold across the five segments (as in BW36). The 500 odd-indexed queries of `bench/scale/data/bm25-msmarco.json` are the held-out stream, and the 500 even-indexed ones are the warm-up set. Time is thread CPU (`/proc/thread-self/schedstat`), because this VM ran at a load of 13 to 21 (single runs vary by 15 percent, so the A/B alternates the two arms four times and I quote the medians). The prototype (an ignored test and a test-only switch in the small-term setup pass, on the round's branch, not merged) caches per `(segment, term, idf bits, query-weight bits)`: one `f32` per posting in block order and the sparse window maxima. A hit adds the stored scores to `row_bounds` and copies the maxima, skipping `score_cached` and the maxima scan. The window loop, the fold, and the final scoring are untouched, so the score bits cannot change.
+
+### Numbers
+
+| Measure | Value |
+| --- | ---: |
+| Small-term uses in the 500 held-out queries (5 segments) | 6,768 |
+| Share already cached after the separate 500-query warm-up set, unbounded | **36.7 percent** (2,485) |
+| Same, entries capped at 8 MiB per segment (the existing pool size) | **22.6 percent** (1,532); 2 MiB: 8.6 percent |
+| Distinct cached entries: after the warm-up set / after warm-up plus held-out | 5,516 / 9,842 (about half the held-out uses are of terms never seen before) |
+| Memory per cached term (mean) | **11.4 KB** (12.7 KB after warm-up): 4 bytes a posting plus 16 bytes per touched window |
+| Total memory, unbounded | 70 MB after the warm-up set, **112 MB** after both |
+| Ordered IDs and score bits vs today | **identical, 500 of 500, every arm** |
+| CPU per query, today (interleaved medians) | about 2,070 µs |
+| Every held-out term already cached (ceiling) | about 1,610 µs = **0.78 times** (112 MB) |
+| Cache built from the warm-up set, held-out stream, unbounded | 2,170 to 2,320 µs including the misses that fill it, no gain |
+| Cap 8 MiB per segment, warm | 0.95 to 1.0 times (noise is larger than the difference) |
+
+The ceiling is only the setup's `score_cached` and window-maxima share. The scatter into `row_bounds` (its sums depend on the query's other terms, so they cannot be cached) and the fold stay, which is why a perfect cache gives 0.78 and not less. Dropping `row_bounds` for cached terms would loosen the bounds (the co-occurrence tightening goes away), and the extra windows it opens would eat the saving; I did not try it.
+
+### Invalidation (what would have shipped)
+
+The entry's key holds every input of a score: the term's block offset (so the segment and the term), the bits of its IDF (which carries the document count and this term's document frequency) and of its query weight (query frequency and `k3`), and the entry lives inside the segment's `Saturation` table, which is replaced when the average document length, `k1`, or `b` changes, so those three drop every entry with the table. A write that changes a term's document frequency or the corpus size changes the IDF bits, so the next query misses and rebuilds instead of reading the old entry. Nothing reads stale statistics, and old keys are only memory until eviction. Live or filtered rows do not enter the setup pass (it scores every posting), so they are not part of the key.
+
+### Verdict
+
+Fails the kill bar (CPU at most 0.8 times inside the existing cache budget): the ceiling is 0.78 with 2.7 times the budget, and the budgeted cache gives about 1.0. The reason is the workload: MS MARCO queries are long (5 or more terms in 70 percent of queries), their small terms are mostly rare words that do not repeat across queries, and the entries that would repeat are the larger ones. I did not run the HTTP A/B. Not tried: weighting admission by use count (a hit-count-aware cache would raise the 22.6 percent, but even every term cached stops at 0.78). Gates: see the done message.
+
 ## Round BW36: rank common BM25 term combinations by document length (stopped at the kill test: 6 times the CPU, and 30 percent of queries qualify)
 
 No engine code changed. Sol's idea: for a query of 2 to 4 terms, every row in which each present term occurs exactly once scores by *which* terms are present and the row's length alone, so group rows by that set (bitmap intersections over a length-ordered row ranking), take the shortest `k` of each group, and score rows with a repeated term the normal way. **Result: identical ordered IDs and score bits on every applicable query, but 6.1 times today's CPU on those queries, and only 30 percent of the 500 queries qualify, so even a free prototype caps the whole-workload gain near 1.05 times (bar 1.30).**
@@ -22644,3 +22678,141 @@ another reason the exact version would have needed more care.) Pass bar: modeled
 
 Side finding: with this 500K prefix, one row comes out of the first pass unassigned (`u32::MAX`, probably a zero or non-finite
 vector), and the refine step then indexes with it and panics in the replay. Not touched here (outside this round's scope).
+
+## Round CW1: the compiled warm path was not slower per query; it paid twice while its cache filled, and its table build ran scalar (EC2)
+
+Question (from RV2): why is the compiled warm ANN tier 16 to 29 percent slower than the plain path on NQ, and should it be fixed or deleted?
+Answer: **it was not slower per query, so it stays.** Two separate costs hid its gain: (1) a compiled attempt that found a leaf or an exact
+row missing had already done the plan, the scan, and the prune, then ran the plain path from the start, so every query of a tier's first
+pass cost about two plain queries; (2) the fast-scan query tables were rebuilt by the scalar baseline build on every query after a
+worker's first, while the plain path takes the AVX-512 build. Both are fixed, with no setting.
+
+### Setup
+
+One on-demand m7i.2xlarge (8 vCPUs, 32 GiB, gp3) in us-west-2, Ubuntu 24.04, release builds. NQ (2,681,468 rows, 1,024-d f16 cosine,
+vectors only, 32 slabs) from the retained v0.1.19 fixture, settled by this build's upgrade passes (`rv1_maint settle`). Server on CPUs 0 to 5,
+3 GiB cache, no disk cache, indexing off, default probes (64); clients on CPUs 6 and 7. The base is v0.1.96 plus a diagnostic switch that
+forces the plain path (never committed); the candidate is this branch. Arms alternate base, candidate, candidate, base on the same host, each
+on a fresh server. Harness: `bench/cw1/paired.sh` and `bench/cw1/passes.py` (with `bench/nq/measure.py` and the RV2 `snap.py`).
+"Fresh" is RV2's measurement: `measure.py --parts latency,throughput --clients 16`, whose throughput is one pass of 2,000 queries after
+1,000 warm-up queries, so a tier that is still filling is timed. "Steady" is `passes.py`: six passes of all 3,452 queries at `top_k` 10 and 16
+clients (the median of passes 2 to 6), then 1-client latency over 1,000 queries. Recall: the sha256 of all 3,452 ordered `top_k` 100 results
+(`snap.py`) is equal between arms, so recall is equal (recall@10 0.9611 and @100 0.9523 on the settled tier, 0.9599 and 0.9523 on the masked one; both checked for the final candidate).
+A first run after the cold arms drops the page cache reads the store from disk (83 to 136 q/s); those runs are discarded and listed below.
+
+### Step 1: reproduction (v0.1.96, the same tier forced onto each path)
+
+| Tier | Path | Pass 1 (a fresh server) | Steady, passes 2 to 6 (q/s) | 1-client p50 / p90, ms |
+| --- | --- | ---: | --- | --- |
+| Settled (mask-free) | compiled | 639, 639 | 1,336 to 1,426 | 3.2 / 3.5 |
+| | plain (forced) | 1,286, 1,242 | 1,276 to 1,291 | 3.8 / 4.4 |
+| 10 percent deleted, repacked (RV2's arm, RV2 build) | compiled | 691, 681 | 1,218 to 1,363 | 3.8 / 4.4 to 6.7 |
+| | plain (forced) | 1,296, 1,337 | 1,209 to 1,345 | 3.7 / 4.2 |
+| 10 percent deleted, masked | plain | 1,227 | 1,187 to 1,282 | 3.8 / 4.4 |
+
+The answers of the two paths are byte-identical on every tier (equal sha256). In steady state the compiled path is **8 to 11 percent faster
+on the settled tier** and level with plain on the repacked one. The "16 to 29 percent slower" in RV2 is the first row of the first column: RV2
+compared a repacked compiled tier against the masked tier with a harness that times one pass, and a fresh compiled tier's pass 1 runs at half
+the plain speed. It would also have shown for any freshly rebuilt tier, which is why it looked like a property of the tier.
+
+### Cause 1: a declined attempt costs two queries
+
+`blowfish_warm_declined_total` on the settled run: of about 9,500 queries, 5,450 fell back (`exact_row_missing` 4,672, `leaf_missing` 775), while
+the exact-vector cache served 265,265 lookups and missed 4,672. Each decline comes after the compiled plan, scan, and prune (most of a query), then the plain path runs in full, so a query costs about two plain ones: the first
+pass ran at 639 to 691 q/s against the plain path's 1,242 to 1,337. A fresh tier declines almost every query
+until its cache holds the rows its queries reach. The sparse exact-vector cache is sized to the code bytes (about 15 percent of NQ's vectors), so
+a query set larger than that also keeps declining (the repacked tier's p99 of 8 ms).
+
+### Cause 2: the table build was scalar on every query but a worker's first
+
+A `perf` profile of the steady compiled path (settled tier, 16 clients, 12 s, 66,000 samples, this host):
+
+| Function | v0.1.96 | Candidate |
+| --- | ---: | ---: |
+| `Tables::block_sums_avx512` (the scan) | 41.1% | 44.6% |
+| `PlaneQuery::dots_avx512` (center ranking) | 8.9% | 9.1% |
+| `FastQuery::scan_avx512` | 8.1% | 8.5% |
+| `l2_squared_avx512` (cluster centers, and the exact rerank) | 6.3% | 6.8% |
+| `FastQuery::reset` (scalar build) / `reset_avx512` | **10.0%** | 3.4% |
+| moka `get`, `try_search`, `resident_plan`, and the rest | about 5% | about 5% |
+
+`FastQuery::new` dispatches to an AVX-512 build, but a worker's scratch keeps its `FastQuery`, so every later query calls `reset`, which had no
+dispatch and compiled to scalar code (one `vcvttss2si` and one byte store per table entry, 4,096 entries per slab, 32 slabs per query). The fine
+tables did the same. The plain path builds a fresh scratch per scan, so it always took the AVX-512 build: that is why the compiled path's gain was
+smaller than its saved planning and I/O work. `reset` and the fine tables now dispatch like `new`, and the table levels use `max`, `min`, and an
+unchecked conversion in place of `clamp` and `as`, whose NaN and saturation branches kept the loop scalar (the values are identical: the sha256 did not
+change, and the `bf-vector` tests pass).
+
+### Fix
+
+1. A decline gate in `WarmTier` (`warm_ann.rs`): compiled attempts stop while 8 of the last 32 attempts declined (a decline costs about two plain queries and
+   a completed attempt saves a fifth of one, so three in four completing is the break-even), one query in eight still attempts, and four completions in
+   a row reopen it. The plain path records the rows it reranks, so the cache fills at the plain path's pace and the gate reopens when it is full.
+   A new reason, `gated`, joins `blowfish_warm_declined_total`.
+2. `FastQuery::reset` and the fine tables dispatch to AVX-512 (`fastscan.rs`).
+
+### Results (base v0.1.96, candidate this branch, same host, base-candidate-candidate-base)
+
+| Case | Base | Candidate | Candidate / base |
+| --- | --- | --- | ---: |
+| Settled tier, fresh, 16 clients, q/s | 903.7, 946.0, 941.2, 957.7 (mean 937.2) | 1,237.4, 1,245.8 (mean 1,241.6) | **1.325** |
+| Settled tier, steady, 16 clients, q/s | 1,432.5, 1,435.9 | 1,545.6, 1,509.0 | **1.065** |
+| Settled tier, steady, 1-client p50 / p90, ms | 3.22 / 3.47 and 3.16 / 3.43 | 2.98 / 3.23 and 2.85 / 3.08 | 0.92 to 0.93 |
+| Settled tier, fresh, 1-client p50 / p90, ms | 3.1 / 3.4 to 3.2 / 3.5 | 2.9 / 3.1 and 3.1 / 3.4 | 0.94 to 1.00 |
+| Settled tier, cold, first 1,000 queries, p50 / p90, ms | 59.4 / 158.7 and 59.3 / 154.6 | 59.4 / 155.6 and 58.5 / 159.4 | 1.00 |
+| Masked tier (10 percent deleted), fresh, q/s | 1,228.3, 1,253.7, 1,258.3 | 1,269.7, 1,262.7 | 1.01 |
+| Masked tier, steady, q/s | 1,270.1, 1,268.7 | 1,287.3, 1,284.4 | 1.01 |
+| Masked tier, 1-client p50 / p90, ms | 3.72 / 4.32 and 3.80 / 4.40 | 3.75 / 4.35 and 3.75 / 4.36 | 1.00 |
+
+Discarded (first run after a cache drop, read from disk): base fresh 87.3, 99.3, and 83.0 q/s, and base steady pass 1 of 128 and 136 q/s. Pass 1
+of a steady run on a fresh server (base, then candidate, q/s): 678 to 703 and 1,004 to 1,021 on the settled tier.
+
+**The mask-free tier's fresh-tier q/s is 1.325 times v0.1.96 at equal recall, which meets the 1.15 bar; its steady-state q/s is 1.065 times, which does not.**
+Nothing is slower: the masked tier and cold p90 are level (inside run spread, under 3 percent), and the compiled path's 1-client latency is 3 to 8 percent
+better. After the fix the table build is 3.4 percent of CPU and the scan is 44.6 percent; what remains of the steady gap to 1.15 is the scan kernel, center
+ranking (9 percent), and the exact distances to cluster centers (7 percent), none of which this round changed. Raising the sparse exact-vector budget above the
+code bytes (the other cause of misses on a tier whose working rows do not fit) was not measured and is left alone.
+
+Tests: the new `the_gate_closes_while_a_quarter_of_attempts_decline_and_reopens_on_recovery`; the compiled residency test now runs two repeat passes before it
+asserts that every query of a resident working set is compiled (the gate closes while the 32 first-seen queries fill the cache, and reopens on the repeats).
+
+Cost: one on-demand m7i.2xlarge for about 2.2 hours (about 1 US dollar with EBS). Terminated; the key pair and security group are deleted. No S3 writes (the
+fixture was only read).
+
+## Round G37: idle rayon workers beside the warm query path (M4): the spinning workers are the recall sampler's, and removing the spin changes q/s by 0.0 percent, so nothing ships
+
+**Question (G36's side finding):** idle rayon workers sat in `swtch_pri` for 9 to 26 percent of busy server samples on the promoted NQ server. Who wakes them, and does stopping it give the 1.10 times the brief asked for?
+
+**Setup:** the Apple M4 (10 cores), the frozen v0.1.19 NQ fixture (2,681,468 rows, 1,024-d f16 cosine; fetched to the Mac with presigned URLs, 26.8 GB), release binaries, indexing off, the graph promoted the ordinary way (`g15_promote.py`, 19 and 23 minutes), IDs only, `native_drive` (16 connections, 10 seconds per arm after a serial quality pass over 1,000 queries), `RAYON_NUM_THREADS=8`. `ef` was pinned by a temporary file the server re-read every 250 ms, and the arms ran on **one promoted server** with a second temporary switch file (neither hook is in the tree).
+
+### 1. Cause
+
+- **The typed ID query path injects nothing into any rayon pool.** A temporary build with a counter in `rayon_core::registry::Registry::inject` (every `spawn_fifo`, `install`, and cold `par_iter` goes through it) counted **fewer than 5,000 injections over 441,675 queries** (under 0.01 per query) at `ef` 80, 16 connections, 22,087 q/s. No `par_iter`, `rayon::join`, or `spawn` sits on the walk, the rerank, `typed_ids`, `Cache::observe`, or the response write.
+- **The spinning workers are the `bf-query` pool** (`query_worker::workers()`, 9 workers), not the global pool. In a macOS `sample` under load, `bf-query-0` to `bf-query-6` held all the `swtch_pri` samples (109 to 315 each, under `WorkerThread::wait_until_cold`); the eight global-pool workers parked in `cvwait`.
+- **The only jobs that reach that pool are the recall sampler's:** `Engine::sample_recall` (called at the end of every `query_ids`) runs `warm_graph::trial_plan`, which dispatches with `query_worker::run(.., false)` (`spawn_fifo`). The metrics show about 33 dispatches a second (327 `path="ready"` per 221,000 queries) and about 5 calibration samples a second (`blowfish_ann_calibration_samples_total{truth="union"}`).
+- **Why they spin:** `query_ids` never calls `InFlight::enter`, so `QUERIES_IN_FLIGHT` is 0 on this path and `fan_out()` answers true inside the sampler's trial plans even with 16 connections busy. Each trial plan fans out over the pool, and the pushes wake every sleeping worker, which yields in `wait_until_cold`. (A microbenchmark of 33 plain `spawn_fifo` jobs a second of 15 ms each on the idle Mac costs no spin: 3.99 s of CPU in 10 s for 0.495 s of work per second, so the cost is the nested fan-out under load, not the injection.)
+
+### 2. Test: register `query_ids` in the in-flight count
+
+`query_ids` took an `InFlight` guard for its whole run (bit 1 of the switch), so `fan_out()` is false inside sampler plans whenever several queries run, and the plans run their pieces one after another. This is the whole change: no setting, no other file.
+
+macOS `sample` (8 seconds, 1 ms, 16 connections, `ef` 125): swtch_pri samples **3,635 with the switch off (every `bf-query` worker 189 to 393, the global pool 741) and 40 with it on**. The spin is gone.
+
+Alternating A/B, order O N N O O N N O (O is v0.1.96's path, N the guard), 10 seconds per arm, identical response SHA-256 and recall in every arm:
+
+| `ef` | `top_k` | arm | q/s (runs) | median | server CPU per query | p50 (ms) | recall@10 |
+|---:|---:|---|---|---:|---:|---:|---:|
+| 125 | 10 | O | 18,825; 18,803; 18,712; 18,662 | **18,758** | 465 us | 0.76 | 0.9678 |
+| 125 | 10 | N | 18,797; 18,716; 18,768; 18,757 | **18,762** (**1.000x**) | 465 us | 0.76 | 0.9678 |
+| 64 | 10 | O | 22,427; 22,500; 22,496; 22,455 | **22,475** | 389 us | 0.64 | 0.9521 |
+| 64 | 10 | N | 22,494; 22,461; 22,454; 22,473 | **22,467** (**1.000x**) | 389 us | 0.64 | 0.9521 |
+| 125 | 100 | O | 10,643; 10,645; 10,650; 10,640 | **10,644** | 857 us | 1.31 | 0.9542 |
+| 125 | 100 | N | 10,557; 10,573; 10,604; 10,546 | **10,565** (**0.993x**) | 861 us | 1.31 | 0.9542 |
+
+(SHA-256 prefixes `8d0768b9…`, `f7f6fa39…`, and `90984051…`.)
+
+**Not passed:** the bar was 1.10 times on any arm; the result is 1.000, 1.000, and 0.993 times (the last inside the 2 percent allowance). **Shipped: nothing.** The `swtch_pri` share in a sampling profile is not lost throughput: yielding hands the core to a runnable thread, and under 16 connections there always is one, so server CPU per query is the same with and without the spin (465, 389, and 857 microseconds both ways). Treat `swtch_pri` in `sample` output as an upper bound that can be zero in practice.
+
+The bulk-ingest and recluster paths were not touched (no code ships), so no ingest run was made. Side observation for a later round: `query_ids` not counting itself in `QUERIES_IN_FLIGHT` is still true on v0.1.96; it makes the sampler's trial plans fan out under load, which costs nothing measurable at 16 connections but would matter on a host with fewer idle cores.
+
+Cleanup: the M4 run directory (fixture, binaries, samples) is deleted and nothing of mine runs there; the fixture was fetched with presigned URLs from the bucket (about 27 GB of S3 egress); no EC2; no bucket writes; `.scratch/g37` is removed.
