@@ -1240,11 +1240,23 @@ impl Wal {
         fence: u64,
     ) -> Vec<Result<Option<CommitRecord>, Error>> {
         use futures::StreamExt;
-        futures::stream::iter(from..=run_end.saturating_add(fence))
-            .map(|s| self.record(s))
-            .buffered(64)
-            .collect::<Vec<_>>()
-            .await
+        // Results come in slot order; the tail ends at the first missing slot (or error), so
+        // stop there and drop the reads still in flight rather than reading a stale listing's
+        // whole run.
+        let mut reads = std::pin::pin!(
+            futures::stream::iter(from..=run_end.saturating_add(fence))
+                .map(|s| self.record(s))
+                .buffered(64)
+        );
+        let mut out = Vec::new();
+        while let Some(read) = reads.next().await {
+            let end = !matches!(read, Ok(Some(_)));
+            out.push(read);
+            if end {
+                break;
+            }
+        }
+        out
     }
     /// Start a body GET for every listed payload in `(after, run_end + 1]`, while the commit
     /// reads that confirm their slots are still in flight. Bounded like every other fetch.
