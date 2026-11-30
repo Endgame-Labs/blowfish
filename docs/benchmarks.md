@@ -23685,3 +23685,12 @@ Not measured. The warm graph task runs in read-only servers too, and restages gr
 ### Harness
 
 `bench/c52/measure.py` (C50's harness with `--skip`, a per-query trace, and `/proc` page-fault and CPU counters), `bench/c52/analyze.py` (per-run read statistics from the traces), `bench/c52/pool_watch.sh` (established S3 sockets of one idle server over time), and `bench/c52/s3_idle.py` (the boto3 control; `--keepalive none|head|head404|get1|get1one|get404`).
+
+## Round G40c: fixes before G40 and G40b merge
+
+An independent review of the replay bank found six things; all are fixed in `warm_graph.rs`.
+
+- **Banks:** only a namespace with a heat entry is banked, a bank is freed when its attribute's heat is pruned (after a replacement tier's heat is inserted, so a recluster keeps its bank), and when all 16 are held the one offered to least recently gives way.
+- **Cost:** a banked query is its f32 vector and four small parameters, copied with no lock held and looked up by borrowed key. Bytes are charged to the warm memory budget: 4,096 queries are 4,096 × (vector + about 100 bytes), so about 16.8 MB per full bank at 1,024 dimensions and 12.6 MB at 768.
+- **Replay:** it stops after one pass of the cursor within a trial (failed plans move the cursor too), reads the namespace's current state first, and waits half of each sample's time (at most 20 ms) with the query slot released. I did not measure foreground p90 under replay.
+- **Effort adoption:** a tier started at an inherited effort holds no evidence; the controller with samples or a serving effort now leads, so a first-sorting new tier cannot wipe its sibling's serving effort (the test fails on the old selection).
