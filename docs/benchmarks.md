@@ -23598,3 +23598,80 @@ A cold gain in bytes needs posting blocks read as exact ranges (the exact-batch 
 ### Cost
 
 One c7g.xlarge on demand, about 1.5 hours, about 0.3 US dollars. The instance, key pair, security group, and `tmp/bw40/` are deleted. Scripts: `crates/bf-text/src/bw40_experiment.rs` (`bw40_measure`, `bw40_ab`, `bw40_dump_queries`, `bw40_cold`, all ignored tests).
+
+## Round C52: why is cold BM25 slower after a 90 second idle gap? (S3 itself; connections are only part of it, and a 3 second keepalive did not fix the latency)
+
+**Answer: the extra time is spent waiting on S3 reads, which are about a quarter slower (and have a longer tail) after a quiet spell, even on live connections. A plain boto3 client with no blowfish code reproduces it (a 64 KB read takes 77 to 515 ms after a 90 second gap against 28 ms when hot). The connection warmer is also broken in a way Round C50 missed, but fixing that did not make the query faster, so no code behavior changed.** One comment and one operations paragraph were wrong (S3 does not close idle connections after 20 to 40 seconds) and are corrected.
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04) in us-west-2, S3, v0.1.102 `blowfish-scale-server`, the read-only 1M MS MARCO fixture (`tmp/msmarco-1m-v021`), the BM25 queries of `bench/scale/data/bm25-msmarco.json`, harness `bench/c52/measure.py` (C50's, plus per-query traces, page faults, and CPU time). Cost: about 3 hours of the instance, roughly 1.5 US dollars. Instance, key pair, and security group deleted; nothing was written to the bucket.
+
+### 1. Reproduction (quiet box, one arm at a time, `strace` for connection counts as in C50, 20 runs, same queries)
+
+| Arm | p50 / p90 ms | new S3 connections per query | established S3 sockets before the query |
+| --- | ---: | ---: | ---: |
+| caches dropped, queries back to back | 141 / 166 | 4.0 | 92 |
+| caches dropped, then 90 s idle | **197 / 278** | **37.4** | 41 |
+
+C50 saw 299 / 402 and 35.9 connections. The connection count reproduces; the gap here is 56 ms at p50, not 166. Medians of the stages (BF_TRACE_STAGES): query total 141 against 195 ms, snapshot (the speculative checkpoint read) 95 against 116, exec 41 against 59, manifest read 29 against 26. So there is no stage that grew: every S3-bound stage is slower by about the same share, and the manifest and snapshot reopen are not it. Answers (ordered IDs and scores) were identical in every arm of every run in this round.
+
+### 2. What it is not
+
+- **Timers in our code.** A read-only server starts no indexer (so no GC or compaction). Its only idle work is the connection warmer, the allocator decay thread, and the warm graph (ANN only). No retention, snapshot TTL, or cache idle expiry applies. A sweep over gap lengths showed no threshold (six servers in lockstep on 8 vCPUs, 8 runs each, so contended: p50 150, 152, 168, 162, 143, and 150 ms for gaps of 0, 10, 30, 60, 90, and 180 s), so there is no timer between 10 and 180 s to match.
+- **The allocator.** jemalloc's idle decay is 30 s, so a query after a gap page-faults its buffers back in: 11,337 minor faults a query after 90 s idle against 3,262 back to back. With `BF_IDLE_DECAY_MS=3600000` the faults fall to 2,228 and the latency does not move (160 against 164 ms; both arms ran beside each other, so absolute times carry contention). Those arms used 85 ms of system CPU a query against 50 back to back, so the faults cannot account for more than that, and removing them changed nothing.
+- **The CPU idling.** CPU time per query is higher after the gap (user 120 against 100 ms, system 85 against 50, contended arms), but it is the reads that lengthen. Per backend read (BF_TRACE_READS, all reads of an arm): p50 27 ms back to back against 34 ms after 90 s, p90 34 against 55.
+
+### 3. The connection warmer is mostly empty between refreshes (this is new)
+
+S3 closes an idle connection after **about 5 seconds**, not the 20 to 40 the code comment and C50 assumed. Evidence: a boto3 client reuses a connection idle for 1 to 5 s and opens a new one after 6 s or more (12 gaps from 1 to 60 s); with the server idle, `ss` shows 255 S3 sockets right after each warmer refresh and 29 to 84 five seconds later; `tcpdump` shows S3 sending a TLS close_notify and a FIN to 155 to 190 of them at once, 6 s after each refresh; fixed pools of 32, 64, and 128 (`BF_WARM_CONNECTIONS`) end up with 0 to 16 sockets 5 s after a refresh. The warmer refreshes every 15 s, so its pool is full for about 5 s of every 15. Queries every 2 s keep their own sockets alive, which is why back-to-back arms are fine.
+
+I changed the warmer to refresh every 3 s (and, in a second build, to read one byte of a format marker object in place of the HEAD of a missing key, through the backend below the activity counter so its own requests do not feed the pool size). The pool then holds 255 to 256 sockets steadily. Paired with v0.1.102 on the same instance, the four arms run side by side (10 runs and 10 more for each idle arm, 20 back-to-back runs for the others; established-socket counts are not comparable because the servers shared the host):
+
+| Arm | v0.1.102 p50 / p90 ms | new connections | 3 s refresh + marker read p50 / p90 ms | new connections |
+| --- | ---: | ---: | ---: | ---: |
+| 90 s idle | 187 / 294 | 20.9 | **203 / 380** | 8.8 |
+| back to back | 129 / 162 | 2.2 | 150 / 169 | 9.6 |
+
+The fix removes about 12 new connections a query and does not make the idle arm faster (an earlier 3 s HEAD build: 256 / 390 ms after 90 s idle, 8.2 new connections, quiet box). **It fails the pass bar (idle p50 within 10 percent of the cache-cold arm), so it is not shipped.** It would also cost keepalive requests: about 0.8 US cents an hour at the pool floor of 16 and 12 cents an hour at 256. The refresh stays at 15 s; the comment above `WARM_REFRESH` and `docs/operations.md` now say what was measured.
+
+Keepalive cost at S3's price for a HEAD or a GET (0.04 US cents per 1,000 requests; a month is 730 hours). The pool is already sized from demand (`PoolSizer`: 1.25 times the largest wave of the last ten minutes, between the floor of 16 and 1,024, starting at 256 for the first ten minutes), so an idle server decays to the floor:
+
+| Pool | refresh every 15 s (today) | refresh every 3 s |
+| --- | ---: | ---: |
+| idle, at the floor of 16 | 0.15 cents an hour, 1.1 dollars a month | 0.77 cents an hour, 5.6 dollars a month |
+| light traffic, waves of 64 (a pool of 80) | 0.77 cents an hour, 5.6 dollars a month | 3.8 cents an hour, 28 dollars a month |
+| busy, a pool of 256 | 2.5 cents an hour, 18 dollars a month | 12.3 cents an hour, 90 dollars a month |
+
+At 3 s only the idle floor is cheap, and the 3 s refresh bought no latency, so its cost is not worth paying. **Not measured (the instance was already terminated):** the 90 s idle arm with a pool that has decayed to 16 against one that has not (the question of whether 16 warm sockets close most of the gap; the boto3 control suggests the touch type matters more than the socket count), the fresh-process arm with the kept-alive pool, and a warm-up GET large enough to open the congestion window. The disk-cache lock hypothesis (C53) shows nowhere in these traces: every S3-bound stage grows by about the same share and no stage waits on a local lock, but I did not instrument the lock.
+
+
+### 4. The slowness is in S3, and a plain client shows it
+
+`bench/c52/s3_idle.py` (boto3, no blowfish code, same bucket, the fixture's 8 text-index objects): 32 parallel 64 KB range reads, with a 64-wide keepalive touch every 3 s. "Hot" repeats the same ranges 1 s apart; "idle" reads them again after 90 s; "fresh" reads ranges never read before. Read p50 / p90 ms, 96 to 128 reads per cell (variants ran side by side in two batches, so tails carry some contention):
+
+| Keepalive touch every 3 s | hot | idle 90 s | fresh ranges after 90 s |
+| --- | ---: | ---: | ---: |
+| none (S3 closes the sockets) | 27.5 / 33.0 | 514.7 / 567.1 | 515.5 / 567.7 |
+| HEAD of the data objects | 30.6 / 39.0 | 44.0 / 168.5 | 43.4 / 158.8 |
+| HEAD of a missing key (what blowfish does) | 29.5 / 35.4 | 39.1 / 105.5 | 33.8 / 135.4 |
+| 1-byte GET of the data objects | 31.7 / 62.3 | 31.2 / 72.9 | 31.1 / 61.3 |
+| 1-byte GET of one object | 33.3 / 51.1 | 30.7 / 41.2 | 30.2 / 37.3 |
+| 1-byte GET of a missing key | 30.5 / 42.0 | 29.5 / 110.0 | 36.8 / 116.9 |
+| 1-byte GET of the data objects (repeat) | 32.2 / 54.3 | 29.3 / 35.8 | 34.3 / 44.0 |
+
+(A first run with a HEAD of one object only: hot 28, idle 77 to 88, fresh after 90 s 98 to 101.) So reads after a gap are slower even with the same ranges and live connections, and it is not the byte ranges that are cold: S3 gives a quick answer to a client that has recently read a real object, and a slow one (with a heavy tail) when it has only touched metadata. With no keepalive at all the new-connection cost dominates.
+
+**Not explained:** the same GET keepalive in blowfish (the marker read above) did not remove the penalty. The server and boto3 differ in client (hyper and rustls against urllib3 and OpenSSL), in read sizes and hedging, and in how many reads run in dependent rounds; I did not separate them. A Rust control that reads 64 KB ranges through `object_store` with and without a GET keepalive is the next measurement. A pure-CPU control for the machine idling (a fixed loop after 0 s and 90 s) was not run; the S3 control already shows the effect without any server.
+
+### 5. ANN
+
+Not measured. The warm graph task runs in read-only servers too, and restages graph pages at idle, which BM25 has no analogue of; that is consistent with C50's faster ANN idle arm, but I did not test it.
+
+### Against the pass criteria
+
+- **Root cause:** found for the connections (S3's 5 s idle close against a 15 s refresh) and for the slower reads (S3 after a quiet spell, shown without our code). Not found: why a GET keepalive helps boto3 but not the server.
+- **Fix, idle p50 within 10 percent of cache-cold:** not met (203 against 129 to 150 ms); the candidate was dropped. No setting added (SPEC 25).
+- **Identical answers, no regression elsewhere:** yes for the candidate; nothing shipped changes behavior.
+
+### Harness
+
+`bench/c52/measure.py` (C50's harness with `--skip`, a per-query trace, and `/proc` page-fault and CPU counters), `bench/c52/analyze.py` (per-run read statistics from the traces), `bench/c52/pool_watch.sh` (established S3 sockets of one idle server over time), and `bench/c52/s3_idle.py` (the boto3 control; `--keepalive none|head|head404|get1|get1one|get404`).
