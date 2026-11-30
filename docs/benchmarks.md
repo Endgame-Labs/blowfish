@@ -23055,3 +23055,42 @@ today's path otherwise.
 Only a sidecar that carries each matching row's (slab, leaf, position) for the common values, which is the inverse of the row maps and the filter column together: 10M rows at 8 bytes is 80 MB per attribute,
 over the 50 MB bar and about the size of what it replaces. A cheaper lever is the plan's own dependency: a per-slab, per-leaf count cache keyed by filter and invalidated by the manifest, which helps repeats and not the
 first cold query.
+
+## Round RZ1: a recluster row left unassigned (fixed: huge f32 vectors, not NQ data)
+
+Round AS1 saw one row end recluster's first pass as `u32::MAX` on the first 500K NQ rows, and the refine step panic on it. Measured
+2026-11-30 on this VM: the real engine path (write, index, recluster with 32 cells) on those 499,999 rows plus the 500,000th checked
+separately completes without a panic, and every row is finite with norm 0.9999 to 1.0001 and none zero. So AS1's stray row came
+from its hook, not from the data or the production path.
+
+The real cause reproduces on a **euclidean f32 namespace with a huge finite vector** (components of 3e19 or more): `norm2` overflows to
+infinity, so `|a|^2 + |b|^2 - 2ab` is infinity or NaN for every candidate and `d < best.0` never fires, which left `u32::MAX` and panicked
+`refine_centers` (`index out of bounds: the len is 50 but the index is 4294967295`). Cosine normalises in f64 and a zero vector has finite
+distances, so neither reached it. The write path rejects NaN, infinity, and f16 overflow but admits zero and huge finite f32 vectors.
+
+Fix: `exact_nearest` (direct squared distance, totally ordered, ties to the lowest leaf) places any row whose expansion distances were all
+non-finite, at all three sites (`reassign_nearby`, the non-batched assignment, and the batched `Scorer`). A row with a finite distance goes
+through the old code unchanged, so assignment is the same as before wherever none was `u32::MAX` (every NQ row). Tests cover zero,
+`1e30`, `-3e19`, mixed, and `f32::MAX` rows through recluster and queries on both metrics, and the scorer's extremes test now requires a valid leaf.
+
+## Round G39: a leaf-range-pruned scan for warm filtered ANN is killed offline (recall ceiling 0.92 to 0.95 at 400 leaves, 0.983 to 0.995 at 2,000), no engine change
+
+**Idea (Neon, 05:25 #1):** rank the tier's IVF leaves against the query, take the top P, and scan only the allowed rows inside their node ranges, instead of streaming every allowed row's one-bit code (5 to 10 percent filters) or widening the walk (20 to 50 percent).
+
+**The structural claim holds.** `read_source` in `crates/bf-engine/src/warm_graph.rs` appends each (slab, cluster) in slab and cluster order, and `HotGraphBuilder` numbers nodes in arrival order, so every leaf is one contiguous node range, recoverable from the append boundaries with no format change. The tier has 32 slabs and 13,392 leaves.
+
+**Kill test (ceiling).** The scan stages (one-bit screen, SQ8 rescore, exact rerank) can only lose recall, so the share of the exact filtered top 10 that sits inside the top P leaves, ranked by center distance, is an upper bound on recall@10 for any P. I measured it before timing anything, with `crates/bf-vector/examples/g39_leaf.rs` on the full NQ fixture (2,681,468 rows, v0.1.19 slabs): 500 queries, exact f32 cosine over the stored f16 values for the filtered truth, leaves ranked by `Index::center_distances` across all slabs. Each filter's allowed set is exact.
+
+| Filter | Allowed | P=128 | P=200 | P=300 | P=400 | P=800 | P=1200 | P=2000 (15%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `id-5` | 134,073 | 0.853 | 0.881 | 0.909 | 0.923 | 0.954 | 0.971 | 0.983 |
+| `id-10` | 268,146 | 0.861 | 0.887 | 0.913 | 0.926 | 0.957 | 0.972 | 0.985 |
+| `id-20` | 536,293 | 0.875 | 0.901 | 0.922 | 0.934 | 0.961 | 0.974 | 0.987 |
+| `id-50` | 1,340,734 | 0.889 | 0.913 | 0.933 | 0.944 | 0.966 | 0.978 | 0.989 |
+| `sc-20` (4 ranges of 5%, seeded) | 536,292 | 0.901 | 0.924 | 0.942 | 0.953 | 0.976 | 0.988 | 0.995 |
+| `slab3` (3 whole slabs, correlated) | 212,765 | 0.307 | 0.355 | 0.398 | 0.444 | 0.556 | 0.630 | 0.750 |
+| `leaf-10` (random 10% of leaves, correlated) | 263,096 | 0.818 | 0.859 | 0.895 | 0.914 | 0.949 | 0.965 | 0.982 |
+
+**Verdict: killed.** The bar was recall@10 of at least 0.995 with P at or under 15 percent of the leaves (2,009). Only `sc-20` reaches it, and only at P=2,000. The G27 `id-N` set tops out at 0.983 to 0.989 there, and at the P values the idea proposed (128 to 400 leaves) the ceiling is 0.85 to 0.94, so recall would fall by 0.06 to 0.15 against today's 0.995 to 1.000. Scanning 2,000 leaves touches 15 percent of the corpus, which is more rows than `id-5` and `id-10` have allowed, so there is no speedup left to measure. The correlated filters are worse: `slab3` caps at 0.75 even at P=2,000, so a widening rule would fall back to today's path on most queries. Why: filtered truth rows are the allowed rows nearest the query, and an IVF center ranking only finds a query's nearest rows to about 0.9 at this leaf size (about 200 rows each), exactly the gap the graph walk and the full code scan close. Timing was not run, because no P passes.
+
+The `title_initial` filter C38 used needs the NQ titles, which the fixture's `data/` does not carry, so the correlated cases here are `slab3` and `leaf-10`. Nothing ships; SPEC is unchanged. The harness (`g39_leaf`, an example) is on the round's branch (`wt/g39`, not merged).

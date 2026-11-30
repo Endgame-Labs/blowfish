@@ -208,7 +208,7 @@ impl<'a> Scorer<'a> {
                 (refs.len() * candidates.len()) as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            for l in candidates {
+            for &l in &candidates {
                 let pick = |j: usize| refs[j.min(refs.len() - 1)];
                 let dots = bf_vector::dots_x4(
                     [pick(0), pick(1), pick(2), pick(3)],
@@ -223,7 +223,22 @@ impl<'a> Scorer<'a> {
                     }
                 }
             }
-            out.extend(best[..refs.len()].iter().map(|(_, l)| *l));
+            for (r, (_, l)) in best[..refs.len()].iter().enumerate() {
+                // A row whose distances were all non-finite keeps the sentinel: place it by
+                // exact distance instead (see `exact_nearest`).
+                out.push(if *l == u32::MAX {
+                    super::exact_nearest(
+                        refs[r],
+                        self.leaves,
+                        block
+                            .wanted
+                            .iter()
+                            .flat_map(|key| self.groups[key].0.iter().copied()),
+                    )
+                } else {
+                    *l
+                });
+            }
         }
         out
     }
@@ -278,22 +293,33 @@ mod tests {
                             super::super::block_distances(&refs, &block.norms, ids.len(), |n| {
                                 (leaves[ids[n] as usize].as_slice(), norms[ids[n] as usize])
                             });
-                        ds.into_iter().map(move |row| {
-                            let mut best = (f32::INFINITY, u32::MAX);
-                            for (d, l) in row.into_iter().zip(&ids) {
-                                if d < best.0 || (d == best.0 && *l < best.1) {
-                                    best = (d, *l);
+                        let (leaves, refs_for_fallback) = (&leaves, refs.clone());
+                        ds.into_iter()
+                            .zip(refs_for_fallback)
+                            .map(move |(row, vector)| {
+                                let mut best = (f32::INFINITY, u32::MAX);
+                                for (d, l) in row.into_iter().zip(&ids) {
+                                    if d < best.0 || (d == best.0 && *l < best.1) {
+                                        best = (d, *l);
+                                    }
                                 }
-                            }
-                            best.1
-                        })
+                                if best.1 == u32::MAX {
+                                    best.1 = super::super::exact_nearest(
+                                        vector,
+                                        leaves,
+                                        ids.iter().copied(),
+                                    );
+                                }
+                                best.1
+                            })
                     })
                     .collect();
-                assert_eq!(
-                    scorer.nearest(&blocks),
-                    expected,
-                    "dims={dims} scale={scale}"
+                let got = scorer.nearest(&blocks);
+                assert!(
+                    got.iter().all(|l| (*l as usize) < leaves.len()),
+                    "every row gets a valid leaf: dims={dims} scale={scale}"
                 );
+                assert_eq!(got, expected, "dims={dims} scale={scale}");
                 let reduced = Scorer::with_bf16(&leaves, &norms, &groups, true);
                 assert_eq!(
                     reduced.nearest(&blocks),
@@ -418,12 +444,16 @@ mod tests {
         });
         let expected: Vec<_> = distances
             .into_iter()
-            .map(|row| {
+            .zip(&refs)
+            .map(|(row, vector)| {
                 let mut best = (f32::INFINITY, u32::MAX);
                 for (c, d) in row.into_iter().enumerate() {
                     if d < best.0 || (d == best.0 && (c as u32) < best.1) {
                         best = (d, c as u32);
                     }
+                }
+                if best.1 == u32::MAX {
+                    best.1 = super::super::exact_nearest(vector, &leaves, 0..leaves.len() as u32);
                 }
                 best.1
             })

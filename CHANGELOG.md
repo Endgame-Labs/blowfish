@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.100] - 2026-11-29
+
+### Fixed
+
+- Recluster no longer panics on a row whose distances to every candidate leaf are non-finite. A euclidean f32 vector with huge components (about 3e19 or more) overflowed the norm, so every distance was infinite or NaN, the row was left without a leaf, and the refine step panicked. Such rows are now placed by exact distance; every other row is assigned exactly as before.
+
 ## [0.1.99] - 2026-11-29
 
 ### Changed
@@ -731,7 +737,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.99...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.100...HEAD
+[0.1.100]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.100
 [0.1.99]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.99
 [0.1.98]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.98
 [0.1.97]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.97
