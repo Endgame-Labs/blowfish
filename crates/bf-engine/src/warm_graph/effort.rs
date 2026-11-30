@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 const MIN: usize = 64; // Twice the graph's maximum construction degree.
 const MAX: usize = 4096;
 const FIRST: usize = 32;
-const WINDOW: usize = 512;
+pub(super) const WINDOW: usize = 512;
 
 /// The beam a tier of `rows` rows walks when the shared effort is `ef` (Round G32). One effort
 /// is calibrated for the plan, but a small tier (a delta holding a few percent of the rows)

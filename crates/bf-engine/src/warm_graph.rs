@@ -409,12 +409,16 @@ pub(crate) struct Cache {
     /// replacements so that a new graph is calibrated at once by replaying them.
     banks: Mutex<BTreeMap<(String, String), Bank>>,
 }
-/// The most queries a bank keeps: one full window of the effort controller.
-const BANK: usize = 512;
+/// The most queries a bank keeps: eight full windows of the effort controller (Round G40b). A
+/// window reads independent queries, and the same graph answers a repeated query the same way,
+/// so each effort the walk tries needs 512 queries of its own: a bank of one window settled
+/// the first look and left every climb after it to the live sampler (about 100 seconds an
+/// effort). A query is a few kilobytes, so a bank is about 16 MB at 1,024 dimensions.
+const BANK: usize = 4096;
 /// Namespaces and attributes whose queries are banked at once.
-const BANKS: usize = 64;
+const BANKS: usize = 16;
 /// How many times the replay may go around its bank before it leaves the rest to live samples.
-const REPLAY_ROUNDS: usize = 8;
+const REPLAY_ROUNDS: usize = 2;
 /// A uniform reservoir of the queries a namespace's attribute has served. It is not tied to a tier,
 /// so a replacement tier (a repack or a recluster keeps every vector) replays the queries the
 /// replaced one answered.
@@ -1124,10 +1128,11 @@ async fn replay(
         {
             let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
             // Round G40b: the controller reads independent queries. Once its window at this
-            // trial holds as many samples as the bank has queries, the next replayed query would
-            // be a repeat of one already in it, and a repeat counted as new evidence narrows the
-            // interval it is judged by. The live sampler supplies fresh queries from here.
-            if c.usable || c.quality.len() >= bank.len() {
+            // trial holds a full window (or as many samples as the bank has queries), the next
+            // replayed query would repeat one already in it, and a repeat counted as new evidence
+            // narrows the interval it is judged by. The live sampler supplies fresh queries from
+            // here. The cursor keeps moving, so the next trial reads the next queries.
+            if c.usable || c.quality.len() >= bank.len().min(effort::WINDOW) {
                 break;
             }
         }

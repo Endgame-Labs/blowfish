@@ -2636,7 +2636,7 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
         e.0.hot_graph.offer("hot", "vector", state.created_at, &q);
     }
     // A reservoir never grows past its bound, however many queries it is offered.
-    for v in vectors.iter().cycle().take(3000) {
+    for v in vectors.iter().cycle().take(BANK + 1000) {
         let q: QueryRequest = serde_json::from_value(
             json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
         )
