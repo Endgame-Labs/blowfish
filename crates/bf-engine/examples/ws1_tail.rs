@@ -68,11 +68,56 @@ fn query_for(case: &str) -> Value {
     json!({"rank_by": ["id", "asc"], "filters": filter, "limit": {"total": 20}, "include_attributes": true,
            "consistency": {"level": "strong"}})
 }
+/// Round C49: S3 request latencies of one cold process, for the t=0 listing decision. `ws1_tail probe <ns>
+/// seq <manifest key>` times the manifest GET (the first request, so it pays the connection), then a missing-slot GET and a
+/// `wal/` listing page on the warm connection. `ws1_tail probe <ns> par` times the manifest GET and both
+/// listing pages started together at t=0. One line of milliseconds; the sampler is `bench/c49/probe.sh`.
+async fn probe(ns: &str, mode: &str, manifest: &str) {
+    let store = open().await;
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    if mode == "seq" {
+        store.get(manifest).await.unwrap();
+        let get = ms(t);
+        let t = Instant::now();
+        let _ = store.get(&format!("ns/{ns}/wal/{:020}.wal", 999_999)).await;
+        let miss = ms(t);
+        let t = Instant::now();
+        store
+            .list_page(&format!("ns/{ns}/wal/"), 1000)
+            .await
+            .unwrap();
+        println!("get={get:.1} miss={miss:.1} list_warm={:.1}", ms(t));
+    } else {
+        let (g, w, d) = tokio::join!(
+            async {
+                store.get(manifest).await.unwrap();
+                ms(t)
+            },
+            async {
+                store
+                    .list_page(&format!("ns/{ns}/wal/"), 1000)
+                    .await
+                    .unwrap();
+                ms(t)
+            },
+            async {
+                store
+                    .list_page(&format!("ns/{ns}/wal-data/"), 1000)
+                    .await
+                    .unwrap();
+                ms(t)
+            },
+        );
+        println!("get={g:.1} list_wal={w:.1} list_data={d:.1}");
+    }
+}
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect();
     let ns = a[2].as_str();
     match a[1].as_str() {
+        "probe" => probe(ns, &a[3], &a[4]).await,
         "build" => {
             let entries: u64 = a[3].parse().unwrap();
             let mut seed = 7u64;

@@ -810,6 +810,8 @@ mod listing {
         hide: Mutex<Option<Hide>>,
         fail: bool,
         after: Mutex<Option<After>>,
+        /// The next this many `wal/` listings never return.
+        stall: AtomicUsize,
     }
     impl std::fmt::Debug for Listing {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -857,7 +859,15 @@ mod listing {
             } else {
                 None
             };
+            let stall = is_wal
+                && self
+                    .stall
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
             stream::once(async move {
+                if stall {
+                    std::future::pending::<()>().await;
+                }
                 if fail {
                     return stream::iter(vec![Err(object_store::Error::Generic {
                         store: "listing",
@@ -899,6 +909,7 @@ mod listing {
             hide: Mutex::new(hide),
             fail,
             after: Mutex::new(None),
+            stall: AtomicUsize::new(0),
         });
         let store = Storage::from_backend(backend.clone(), Path::from(""), false, false)
             .await
@@ -1034,6 +1045,7 @@ mod listing {
                     hide: Mutex::new(None),
                     fail: false,
                     after: Mutex::new(None),
+                    stall: AtomicUsize::new(0),
                 }),
                 Path::from(""),
                 false,
@@ -1059,6 +1071,185 @@ mod listing {
         assert!(tail.len() >= 40 && tail.len() <= 42, "{}", tail.len());
         assert_contiguous(&tail, 1, tail.len() as u64);
         assert_contiguous(&f.wal.tail(0).await.unwrap(), 1, 42);
+    }
+
+    /// The same entries as an ordinary read, with the cold listing started first.
+    async fn listed_tail(wal: &Wal, after: u64) -> Vec<(u64, WalEntry)> {
+        let listing = wal.list_tail();
+        wal.tail_sized_bounded_listed(after, u64::MAX, Some(listing))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.seq, e.entry))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_cold_listing_gives_the_same_tail_for_every_length() {
+        let f = fixture(false, None).await;
+        append(&f.wal, 1..=40).await;
+        for after in [0, 1, 2, 3, 10, 35, 37, 38, 39, 40] {
+            let tail = listed_tail(&f.wal, after).await;
+            assert_eq!(tail.len() as u64, 40 - after, "after {after}");
+            if after < 40 {
+                assert_contiguous(&tail, after + 1, 40);
+            }
+        }
+        // Slots written before the checkpoint (listed, but at or below `after`) are not read.
+        assert_contiguous(&listed_tail(&f.wal, 20).await, 21, 40);
+    }
+
+    #[tokio::test]
+    async fn a_commit_landing_between_the_listing_and_the_fence_is_read() {
+        let f = fixture(false, None).await;
+        append(&f.wal, 1..=40).await;
+        let late = {
+            let store = Storage::from_backend(f.backend.clone(), Path::from(""), false, false)
+                .await
+                .unwrap();
+            Wal::new(store, "ns").unwrap()
+        };
+        // Slots 41 and 42 commit just after the listing was taken (it holds slots 1 to 40), and
+        // before the manifest-gated reads begin: the fence on slot 41 finds one, so the
+        // continuation reads on to the real end.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        *f.backend.after.lock().unwrap() = Some(Box::new(move || tx.send(()).unwrap()));
+        let listing = f.wal.list_tail();
+        tokio::task::spawn_blocking(move || rx.recv().unwrap())
+            .await
+            .unwrap();
+        append(&late, 41..=42).await;
+        let tail = f
+            .wal
+            .tail_sized_bounded_listed(0, u64::MAX, Some(listing))
+            .await
+            .unwrap();
+        let tail: Vec<_> = tail.into_iter().map(|e| (e.seq, e.entry)).collect();
+        assert_contiguous(&tail, 1, 42);
+        // And with the checkpoint just before the new slots, only they come back.
+        assert_contiguous(&listed_tail(&f.wal, 40).await, 41, 42);
+    }
+
+    #[tokio::test]
+    async fn a_listing_older_than_the_checkpoint_loses_nothing() {
+        // The listing holds slots 1 to 10; the manifest names a checkpoint at 5 after 11 to 40
+        // committed meanwhile (the indexer advanced between the two requests).
+        let f = fixture(false, None).await;
+        append(&f.wal, 1..=10).await;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        *f.backend.after.lock().unwrap() = Some(Box::new(move || tx.send(()).unwrap()));
+        let listing = f.wal.list_tail();
+        tokio::task::spawn_blocking(move || rx.recv().unwrap())
+            .await
+            .unwrap();
+        append(&f.wal, 11..=40).await;
+        for after in [5, 10, 12] {
+            let tail = f
+                .wal
+                .tail_sized_bounded_listed(after, u64::MAX, None)
+                .await
+                .unwrap();
+            assert_eq!(tail.len() as u64, 40 - after);
+        }
+        let tail = f
+            .wal
+            .tail_sized_bounded_listed(10, u64::MAX, Some(listing))
+            .await
+            .unwrap();
+        let tail: Vec<_> = tail.into_iter().map(|e| (e.seq, e.entry)).collect();
+        assert_contiguous(&tail, 11, 40);
+    }
+
+    #[tokio::test]
+    async fn payloads_reclaimed_after_the_listing_do_not_change_the_tail() {
+        let f = fixture(false, None).await;
+        append(&f.wal, 1..=40).await;
+        let listing = f.wal.list_tail();
+        // Garbage collection reclaims the payloads through slot 20 (the checkpoint) after the
+        // listing: its listed keys are no longer there, and none of them is in the tail.
+        f.wal.prune_payloads(20).await.unwrap();
+        let tail = f
+            .wal
+            .tail_sized_bounded_listed(20, u64::MAX, Some(listing))
+            .await
+            .unwrap();
+        let tail: Vec<_> = tail.into_iter().map(|e| (e.seq, e.entry)).collect();
+        assert_contiguous(&tail, 21, 40);
+    }
+
+    #[tokio::test]
+    async fn a_listed_payload_reclaimed_before_its_read_acts_as_without_a_listing() {
+        // A reader whose checkpoint is stale (a newer one reclaimed slots in its tail) meets the
+        // same result with a listing as without: the speculative body fails and the record's own
+        // fetch decides (here, a missing body: the same error).
+        let f = fixture(false, None).await;
+        append(&f.wal, 1..=40).await;
+        let listing = f.wal.list_tail();
+        f.wal.prune_payloads(30).await.unwrap();
+        let listed = f
+            .wal
+            .tail_sized_bounded_listed(20, u64::MAX, Some(listing))
+            .await;
+        let plain = f.wal.tail_sized_bounded(20, u64::MAX).await;
+        assert_eq!(listed.is_err(), plain.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_truncated_listing_is_ignored() {
+        let f = fixture(false, None).await;
+        // More slots than one listing page: the page ends before the tail.
+        for seq in 1..=1_010 {
+            let entry = document_entry(format!("{seq}-small"));
+            assert_eq!(
+                f.wal.append(seq, &entry).await.unwrap(),
+                CreateResult::Created
+            );
+        }
+        assert_contiguous(&listed_tail(&f.wal, 1_000).await, 1_001, 1_010);
+        assert_contiguous(&listed_tail(&f.wal, 5).await, 6, 1_010);
+        assert!(listed_tail(&f.wal, 1_010).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_tail_does_not_wait_for_the_listing() {
+        let f = fixture(false, None).await;
+        append(&f.wal, 1..=40).await;
+        f.backend.stall.store(2, Ordering::SeqCst);
+        let listing = f.wal.list_tail();
+        // The listing never returns, yet the fence on slot 41 alone ends the tail.
+        let tail = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            f.wal.tail_sized_bounded_listed(40, u64::MAX, Some(listing)),
+        )
+        .await
+        .expect("an empty tail waited for the listing")
+        .unwrap();
+        assert!(tail.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_listing_costs_a_grace_period_and_nothing_else() {
+        let f = fixture(false, None).await;
+        append(&f.wal, 1..=40).await;
+        // The first listing (the cold one) stalls; the probe waves finish the tail themselves.
+        f.backend.stall.store(1, Ordering::SeqCst);
+        let listing = f.wal.list_tail();
+        let tail = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            f.wal.tail_sized_bounded_listed(0, u64::MAX, Some(listing)),
+        )
+        .await
+        .expect("a stalled listing stalled the tail")
+        .unwrap();
+        let tail: Vec<_> = tail.into_iter().map(|e| (e.seq, e.entry)).collect();
+        assert_contiguous(&tail, 1, 40);
+    }
+
+    #[tokio::test]
+    async fn a_failed_cold_listing_falls_back_to_probing() {
+        let f = fixture(true, None).await;
+        append(&f.wal, 1..=40).await;
+        assert_contiguous(&listed_tail(&f.wal, 0).await, 1, 40);
     }
 }
 

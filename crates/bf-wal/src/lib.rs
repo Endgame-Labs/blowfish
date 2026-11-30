@@ -216,6 +216,26 @@ struct CommitRecord {
     payload_bytes: Option<u64>,
 }
 /// The slot encoded in a staged payload key (`wal-data/<20-digit slot>-<write id>.wal`).
+/// The last slot of the contiguous run of listed commit records that continues from slot
+/// `after`, or `after` when none does. Keys sort by zero-padded sequence; listed slots at or below
+/// `after` are skipped, and a gap or a stray key ends the run.
+fn listed_run_end(listing: &[bf_storage::ObjectInfo], after: u64) -> u64 {
+    let mut run_end = after;
+    for object in listing {
+        let listed_seq = object
+            .key
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".wal"))
+            .and_then(|n| n.parse::<u64>().ok());
+        match listed_seq {
+            Some(n) if n == run_end + 1 => run_end = n,
+            Some(n) if n <= run_end => {}
+            _ => break,
+        }
+    }
+    run_end
+}
 fn payload_slot(key: &str) -> Option<u64> {
     let (slot, id) = key
         .rsplit('/')
@@ -346,6 +366,35 @@ impl Drop for Speculative {
 type Speculation = std::collections::BTreeMap<String, Speculative>;
 /// Listed payloads started at most, so a huge listed run does not spawn a task per slot.
 const SPECULATIVE_BODIES: usize = 256;
+/// Keys read by one t=0 listing page of a namespace's `wal/` or `wal-data/` prefix. A longer
+/// prefix is truncated, and its listing is not used.
+const PRELIST_KEYS: usize = 1000;
+/// How long a reader that has already confirmed two slots waits for a `TailListing` that has not
+/// returned, before it probes in growing waves without it.
+const PRELIST_GRACE: std::time::Duration = std::time::Duration::from_millis(60);
+/// What a `TailListing` found: the whole `wal/` prefix (a complete listing only) and, when it too
+/// was complete, the staged payloads.
+struct Listed {
+    wal: Vec<bf_storage::ObjectInfo>,
+    payloads: Option<Vec<bf_storage::ObjectInfo>>,
+}
+/// A listing of a namespace's WAL started at t=0 of a cold open, beside the manifest GET, before
+/// the checkpoint (so the first slot of the tail) is known. It is advisory only, exactly like the
+/// listing `scan_slots` makes itself: slots are decided by conditional reads issued after the
+/// manifest returned. Dropping it aborts the listing.
+pub struct TailListing {
+    task: tokio::task::JoinHandle<Option<Listed>>,
+}
+impl Drop for TailListing {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl TailListing {
+    async fn wait(&mut self) -> Option<Listed> {
+        (&mut self.task).await.ok().flatten()
+    }
+}
 impl CommitRecord {
     fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut bytes = vec![SLOT_VERSION];
@@ -973,6 +1022,32 @@ impl Wal {
             None => Ok(None),
         }
     }
+    /// Start listing this namespace's `wal/` and `wal-data/` prefixes now, for a tail read that
+    /// begins once the manifest has told the reader where the tail starts. Only a listing of
+    /// at most one page per prefix is kept (a namespace with more slots than that falls back to
+    /// the probe waves), and a failed listing is ignored. Must be called inside a tokio runtime.
+    pub fn list_tail(&self) -> TailListing {
+        let wal = self.clone();
+        TailListing {
+            task: tokio::spawn(async move {
+                let (slot_prefix, payload_prefix) = (
+                    format!("ns/{}/wal/", wal.namespace),
+                    format!("ns/{}/wal-data/", wal.namespace),
+                );
+                let (slots, payloads) = tokio::join!(
+                    wal.store.list_page(&slot_prefix, PRELIST_KEYS),
+                    wal.store.list_page(&payload_prefix, PRELIST_KEYS),
+                );
+                match slots {
+                    Ok((wal, false)) => Some(Listed {
+                        wal,
+                        payloads: payloads.ok().filter(|(_, more)| !more).map(|(p, _)| p),
+                    }),
+                    _ => None,
+                }
+            }),
+        }
+    }
     /// Replay a contiguous tail after `after`, stopping at the first missing slot.
     /// Tombstones let cold and stale nodes skip safely reclaimed document payloads.
     pub async fn tail(&self, after: u64) -> Result<Vec<(u64, WalEntry)>, Error> {
@@ -997,8 +1072,8 @@ impl Wal {
         &self,
         after: u64,
         budget: &std::sync::Arc<FetchBudget>,
+        prelisted: Option<TailListing>,
     ) -> Result<(Vec<(u64, CommitRecord)>, Speculation), Error> {
-        use futures::StreamExt;
         let mut speculation = Speculation::new();
         let mut previous: Option<tokio::sync::oneshot::Receiver<()>> = None;
         let mut records = vec![];
@@ -1006,9 +1081,64 @@ impl Wal {
         let mut window = 2u64;
         let mut listed = None;
         let mut listed_payloads = None;
+        // The listed run's records, when the listing arrived while the first wave was in flight.
+        let mut early_run = None;
+        let mut prelisted = prelisted;
         'scan: loop {
             let slots = seq..seq + window;
-            let found = if window == 4 && records.len() == 2 {
+            let found = if let Some(mut pre) = prelisted.take().filter(|_| records.is_empty()) {
+                // A cold open's listing began before the manifest. The first wave (the two slots
+                // after the checkpoint) starts now exactly as without it, and the listing is used
+                // as soon as both are in hand: when it arrives first, the rest of its run and the
+                // slot after it are read in this same wave; when the first wave returns first,
+                // the listing is awaited (it is nearly done) and its run is read next, in place
+                // of the 4-slot probe wave and the second listing. A first wave that finds a
+                // missing slot ends the tail and the listing is dropped, so a short tail pays
+                // nothing for it.
+                let first = futures::future::try_join_all(slots.map(|s| self.record(s)));
+                tokio::pin!(first);
+                let lists = pre.wait();
+                tokio::pin!(lists);
+                tokio::select! {
+                    found = &mut first => {
+                        let found = found?;
+                        if found.iter().all(Option::is_some) {
+                            let lists = tokio::time::timeout(PRELIST_GRACE, &mut lists)
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Some(lists) = lists {
+                                listed = Some(lists.wal);
+                                listed_payloads = lists.payloads;
+                            }
+                        }
+                        found
+                    }
+                    lists = &mut lists => match lists {
+                        Some(lists) => {
+                            // `seq + 2` is where the first wave ends: the run begins there.
+                            let run_end = listed_run_end(&lists.wal, after);
+                            self.start_bodies(
+                                lists.payloads.unwrap_or_default(),
+                                after,
+                                run_end,
+                                budget,
+                                &mut speculation,
+                                &mut previous,
+                            );
+                            let (found, run) = futures::future::join(
+                                first,
+                                self.read_run(seq + 2, run_end),
+                            )
+                            .await;
+                            early_run = Some(run);
+                            listed = Some(lists.wal);
+                            found?
+                        }
+                        None => first.await?,
+                    },
+                }
+            } else if window == 4 && records.len() == 2 {
                 let prefix = format!("ns/{}/wal/", self.namespace);
                 let (found, listing, payloads) = futures::future::join3(
                     futures::future::try_join_all(slots.map(|s| self.record(s))),
@@ -1036,60 +1166,27 @@ impl Wal {
                 }
             }
             if let Some(listing) = listed.take() {
-                // Keys sort by zero-padded sequence, so the contiguous run is a walk from `seq`.
-                let mut run_end = seq.saturating_sub(1);
-                for object in &listing {
-                    let listed_seq = object
-                        .key
-                        .rsplit('/')
-                        .next()
-                        .and_then(|name| name.strip_suffix(".wal"))
-                        .and_then(|n| n.parse::<u64>().ok());
-                    match listed_seq {
-                        Some(n) if n == run_end + 1 => run_end = n,
-                        Some(n) if n <= run_end => {}
-                        _ => break,
+                let found = match early_run.take() {
+                    Some(found) => found,
+                    None => {
+                        // Keys sort by zero-padded sequence, so the contiguous run is a walk from
+                        // `seq`.
+                        let run_end = listed_run_end(&listing, seq.saturating_sub(1));
+                        // Start the bodies of the listed payloads in the run now, before the
+                        // reads below confirm their slots.
+                        self.start_bodies(
+                            listed_payloads.take().into_iter().flatten().collect(),
+                            after,
+                            run_end,
+                            budget,
+                            &mut speculation,
+                            &mut previous,
+                        );
+                        // The run's slots, then one more: it confirms where the tail ends or, when
+                        // the listing was stale, finds a slot the listing missed.
+                        self.read_run(seq, run_end).await
                     }
-                }
-                // Start the bodies of the listed payloads in the run now, before the reads below
-                // confirm their slots. Bounded like every other fetch; a failed payload listing
-                // just means none start.
-                for object in listed_payloads.take().into_iter().flatten() {
-                    let Some(slot) = payload_slot(&object.key) else {
-                        continue;
-                    };
-                    if slot <= after || slot > run_end + 1 {
-                        continue;
-                    }
-                    if speculation.len() >= SPECULATIVE_BODIES {
-                        break;
-                    }
-                    let (wal, budget, key) = (self.clone(), budget.clone(), object.key.clone());
-                    let size = object.size;
-                    // Permits are requested in slot order (each task waits until the previous one
-                    // has its permit, or was dropped): the bodies holding the budget are always a
-                    // prefix of the unconsumed ones, so the replay's next body is never starved
-                    // by later ones waiting to be consumed.
-                    let (acquired, next) = tokio::sync::oneshot::channel();
-                    let before = previous.replace(next);
-                    let task = tokio::spawn(async move {
-                        if let Some(before) = before {
-                            let _ = before.await;
-                        }
-                        let permit = budget.acquire(size).await;
-                        let _ = acquired.send(());
-                        (wal.store.get(&key).await, permit)
-                    });
-                    speculation.insert(object.key, Speculative { size, task });
-                }
-                // The run's slots, then one more: it confirms where the tail ends or, when the
-                // listing was stale, finds a slot the listing missed.
-                let slots = seq..=run_end + 1;
-                let found = futures::stream::iter(slots)
-                    .map(|s| self.record(s))
-                    .buffered(64)
-                    .collect::<Vec<_>>()
-                    .await;
+                };
                 for record in found {
                     match record? {
                         Some(record) => {
@@ -1105,6 +1202,56 @@ impl Wal {
             window = (window * 2).min(32);
         }
         Ok((records, speculation))
+    }
+    /// The commit records of slots `from..=run_end + 1`: the listed run, then one more, which
+    /// confirms where the tail ends or, when the listing was stale, finds a slot it missed.
+    async fn read_run(&self, from: u64, run_end: u64) -> Vec<Result<Option<CommitRecord>, Error>> {
+        use futures::StreamExt;
+        futures::stream::iter(from..=run_end.saturating_add(1))
+            .map(|s| self.record(s))
+            .buffered(64)
+            .collect::<Vec<_>>()
+            .await
+    }
+    /// Start a body GET for every listed payload in `(after, run_end + 1]`, while the commit
+    /// reads that confirm their slots are still in flight. Bounded like every other fetch.
+    fn start_bodies(
+        &self,
+        payloads: Vec<bf_storage::ObjectInfo>,
+        after: u64,
+        run_end: u64,
+        budget: &std::sync::Arc<FetchBudget>,
+        speculation: &mut Speculation,
+        previous: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    ) {
+        for object in payloads {
+            let Some(slot) = payload_slot(&object.key) else {
+                continue;
+            };
+            if slot <= after || slot > run_end + 1 {
+                continue;
+            }
+            if speculation.len() >= SPECULATIVE_BODIES {
+                break;
+            }
+            let (wal, budget, key) = (self.clone(), budget.clone(), object.key.clone());
+            let size = object.size;
+            // Permits are requested in slot order (each task waits until the previous one
+            // has its permit, or was dropped): the bodies holding the budget are always a
+            // prefix of the unconsumed ones, so the replay's next body is never starved
+            // by later ones waiting to be consumed.
+            let (acquired, next) = tokio::sync::oneshot::channel();
+            let before = previous.replace(next);
+            let task = tokio::spawn(async move {
+                if let Some(before) = before {
+                    let _ = before.await;
+                }
+                let permit = budget.acquire(size).await;
+                let _ = acquired.send(());
+                (wal.store.get(&key).await, permit)
+            });
+            speculation.insert(object.key, Speculative { size, task });
+        }
     }
     /// Replay at most `max_bytes` of decoded logical WAL entries. Atomic entries
     /// are never split; an entry that exceeds the remaining budget stays in the tail.
@@ -1129,9 +1276,36 @@ impl Wal {
     ) -> Result<Vec<SizedEntry>, Error> {
         let budget = std::sync::Arc::new(FetchBudget::default());
         Ok(self
-            .tail_with_budget(after, max_bytes, false, &budget)
+            .tail_with_budget(after, max_bytes, false, &budget, None)
             .await?
             .0)
+    }
+
+    /// `tail_sized_bounded` for a cold open that started `listing` (`list_tail`) before the
+    /// manifest told it `after`. The answer is the same with or without the listing.
+    pub async fn tail_sized_bounded_listed(
+        &self,
+        after: u64,
+        max_bytes: u64,
+        listing: Option<TailListing>,
+    ) -> Result<Vec<SizedEntry>, Error> {
+        let budget = std::sync::Arc::new(FetchBudget::default());
+        Ok(self
+            .tail_with_budget(after, max_bytes, false, &budget, listing)
+            .await?
+            .0)
+    }
+
+    /// `tail_sized_prefix` for a cold open that started `listing` (`list_tail`) early.
+    pub async fn tail_sized_prefix_listed(
+        &self,
+        after: u64,
+        max_bytes: u64,
+        listing: Option<TailListing>,
+    ) -> Result<(Vec<SizedEntry>, bool), Error> {
+        let budget = std::sync::Arc::new(FetchBudget::default());
+        self.tail_with_budget(after, max_bytes, true, &budget, listing)
+            .await
     }
 
     /// The longest prefix of whole entries after `after` whose decoded size stays within
@@ -1158,7 +1332,8 @@ impl Wal {
         max_bytes: u64,
     ) -> Result<(Vec<SizedEntry>, bool), Error> {
         let budget = std::sync::Arc::new(FetchBudget::default());
-        self.tail_with_budget(after, max_bytes, true, &budget).await
+        self.tail_with_budget(after, max_bytes, true, &budget, None)
+            .await
     }
 
     /// `tail_bounded` with a narrower byte budget for fetched payloads, also returning the most
@@ -1172,7 +1347,7 @@ impl Wal {
     ) -> Result<(Vec<(u64, WalEntry)>, u64), Error> {
         let budget = std::sync::Arc::new(FetchBudget::with_limit(fetch_bytes));
         let entries = self
-            .tail_with_budget(after, max_bytes, false, &budget)
+            .tail_with_budget(after, max_bytes, false, &budget, None)
             .await?
             .0
             .into_iter()
@@ -1188,11 +1363,15 @@ impl Wal {
         max_bytes: u64,
         first_always: bool,
         budget: &std::sync::Arc<FetchBudget>,
+        mut prelisted: Option<TailListing>,
     ) -> Result<(Vec<SizedEntry>, bool), Error> {
         use futures::StreamExt;
         let mut previous_head = None;
         loop {
-            let (records, mut speculation) = self.scan_slots(after, budget).await?;
+            // The listing is used by the first scan only: a rescan follows a deletion that
+            // committed meanwhile, which a listing begun before it knows nothing about.
+            let (records, mut speculation) =
+                self.scan_slots(after, budget, prelisted.take()).await?;
             let seq = after + 1 + records.len() as u64;
             let start = records.iter().rposition(|(_, r)| r.tombstone).unwrap_or(0);
             let mut entries = vec![];
