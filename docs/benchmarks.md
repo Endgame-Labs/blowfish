@@ -20820,7 +20820,7 @@ The delta's graph walk costs about 230 us per query (183 + 49). A scan of the de
 
 ### Run notes
 
-Tests: full debug `cargo test --workspace` at `nice -n 19 -j 3`: 719 passed, 0 failed; `cargo clippy --workspace --all-targets -- -D warnings` passes here and on the M4. The M4 run directory (the fixture copy, the store clones, the binaries) is deleted and nothing of mine is running there; the fixture was fetched to the M4 with short-lived presigned URLs (the M4 holds no AWS credentials; the single-stream `rsync` over the tailnet ran at about 5 to 10 MB/s, the parallel `curl` at about 14 MB/s) and cost one more S3 transfer, about $2.3.
+Tests: full debug `cargo test --workspace` at `nice -n 19 -j 3`: 719 passed, 0 failed; `cargo clippy --workspace --all-targets -- -D warnings` passes here and on the M4. The M4 run directory (the fixture copy, the store clones, the binaries) is deleted and nothing of mine is running there; the fixture was fetched to the M4 with short-lived presigned URLs (the M4 holds no AWS credentials; the single-stream `rsync` over the direct link ran at about 5 to 10 MB/s, the parallel `curl` at about 14 MB/s) and cost one more S3 transfer, about $2.3.
 
 ## Round RA1: a restarted server adopts a finished recluster build
 
