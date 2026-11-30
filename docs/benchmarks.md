@@ -22778,3 +22778,64 @@ Alternating A/B, order O N N O O N N O (O is v0.1.96's path, N the guard), 10 se
 The bulk-ingest and recluster paths were not touched (no code ships), so no ingest run was made. Side observation for a later round: `query_ids` not counting itself in `QUERIES_IN_FLIGHT` is still true on v0.1.96; it makes the sampler's trial plans fan out under load, which costs nothing measurable at 16 connections but would matter on a host with fewer idle cores.
 
 Cleanup: the M4 run directory (fixture, binaries, samples) is deleted and nothing of mine runs there; the fixture was fetched with presigned URLs from the bucket (about 27 GB of S3 egress); no EC2; no bucket writes; `.scratch/g37` is removed.
+
+## Round C48: a tier-level leaf-occupancy sidecar is killed offline (modeled 1.14 to 1.23 times at best on broad filters, 1.0 times on `id < 1000`), no engine change
+
+**Killed at the offline gate.** The sidecar is small, but it cannot remove what the cold filtered chain waits on, and a leaf-occupancy bitmap skips almost no leaves at 10M. Nothing was built or run on EC2 (cost $0). The
+model is in `crates/bf-engine/examples/c48_model.py`, fed by the recorded C38 and C40 stage timelines of the same 10M fixture (55 slabs, 15,611 leaves, about 640 rows per leaf). It is a model, not a measurement:
+no sidecar was built from the fixture's data.
+
+### Size (computed from the fixture's geometry)
+
+| Sidecar part | Size on 10M |
+| --- | ---: |
+| Exact `u16` match count per (value, leaf), 40 values of a categorical attribute such as `title_initial` | 1.25 MB |
+| One occupancy bitmap per range bucket, 1,024 buckets of a numeric attribute (a superset only, no exact counts) | 2.00 MB |
+
+Both are far under the 50 MB bar, so size is not the problem.
+
+### Occupied leaves (independent thinning, which is a lower bound on occupancy)
+
+| Shape | Match share | Leaves with no match | Leaves occupied |
+| --- | ---: | ---: | ---: |
+| `title_initial = s` | 7.9% | 0.0% | 15,611 |
+| `title_initial = z` | 0.64% | 1.6% | about 15,356 |
+| `id < 1000` | 0.01% | 93.8% | at most 1,000 |
+
+With about 640 rows per leaf, a leaf is empty for a filter only below roughly 0.2 percent selectivity. A filter that selective has `matching <= exact_fetch_rows` (8,192), and takes the exact-row path, which
+reads no leaf at all. So the occupancy bits skip nothing that the plan would have read, on every shape that scans leaves.
+
+### Why the chain does not shorten much
+
+1. **The plan needs exact counts, not occupancy.** `pick_clusters` takes `in_cluster(n)` (the allowed rows of each leaf) and `matching`; the stop rule and the coverage goal change with them (C38). Exact counts
+   exist in a sidecar only for equality and `In` on a categorical attribute, and only while no delete, update, or patch has touched the tier's rows. Range buckets (`id`, `text_length`) give a superset, so a plan
+   built from them differs from today's, and the answers are not identical.
+2. **The scan still needs the row maps and the filter results.** A probed leaf's rows are scored under the segment masks, which come from `filter.bfx` (61 segments) and the 55 row maps. At 7.9 and 0.64 percent
+   every slab holds probed leaves, so every row map and filter result is needed anyway. The sidecar can only let the leaf reads start earlier, while masks load beside them.
+3. **The exact-row path needs row locations** (`member.locations(&live, ..)` in `ann_dir::search`) and the exact `matching` count, which a bucketed sidecar cannot give. `id < 1000` keeps its full chain.
+
+### Model (p50 ms; the sidecar changes only when the first leaf GET starts)
+
+Today the plan (first leaf GET) is at about 197 ms for the 7.9 percent filter (C38). A sidecar plan needs the directory (about 95 ms) beside the sidecar GET, then about 15 ms of ranking and planning.
+
+| Case | Today (C40) | Plan at 85 ms (generous) | Plan at 110 ms (realistic) | Bar |
+| --- | ---: | ---: | ---: | ---: |
+| 7.9% filter | 590.4 | 478.4 (1.23 times) | 503.4 (1.17 times) | 1.3 |
+| 0.64% filter (`z`) | 718.2 | 606.2 (1.18 times) | 631.2 (1.14 times) | 1.5 |
+| `id < 1000` | 287.9 | 287.9 (1.00 times) | 287.9 (1.00 times) | 1.5 |
+
+The model assumes scoring keeps pace once masks land at about 190 ms, and that the 800 MB to 1.3 GB of early leaf bytes can be held (the engine caps exact vectors per query, and a speculative read that the plan would
+not make adds bytes). Both assumptions favor the sidecar. The kill rule (under 1.25 times on selective filters) is met by every shape.
+
+### Exactness argument (for the record, had it passed)
+
+A sidecar built at recluster or repack time is a superset of every later live match set for the covered rows: a delete only removes rows, an update that moves a row's value shadows the old row (the query path masks
+shadowed rows through the tail IDs and lineage) and writes the new value to the WAL tail or a delta segment, which the query reads as today, and a patch does the same. Skipping an unoccupied leaf therefore never
+drops a match. The argument covers occupancy only. Exact counts, which the plan needs, are exact only while the tier has no deletes or shadowed rows, so a sidecar plan would be gated on that and fall back to
+today's path otherwise.
+
+### What would change the verdict
+
+Only a sidecar that carries each matching row's (slab, leaf, position) for the common values, which is the inverse of the row maps and the filter column together: 10M rows at 8 bytes is 80 MB per attribute,
+over the 50 MB bar and about the size of what it replaces. A cheaper lever is the plan's own dependency: a per-slab, per-leaf count cache keyed by filter and invalidated by the manifest, which helps repeats and not the
+first cold query.
