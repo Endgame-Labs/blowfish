@@ -23094,3 +23094,74 @@ through the old code unchanged, so assignment is the same as before wherever non
 **Verdict: killed.** The bar was recall@10 of at least 0.995 with P at or under 15 percent of the leaves (2,009). Only `sc-20` reaches it, and only at P=2,000. The G27 `id-N` set tops out at 0.983 to 0.989 there, and at the P values the idea proposed (128 to 400 leaves) the ceiling is 0.85 to 0.94, so recall would fall by 0.06 to 0.15 against today's 0.995 to 1.000. Scanning 2,000 leaves touches 15 percent of the corpus, which is more rows than `id-5` and `id-10` have allowed, so there is no speedup left to measure. The correlated filters are worse: `slab3` caps at 0.75 even at P=2,000, so a widening rule would fall back to today's path on most queries. Why: filtered truth rows are the allowed rows nearest the query, and an IVF center ranking only finds a query's nearest rows to about 0.9 at this leaf size (about 200 rows each), exactly the gap the graph walk and the full code scan close. Timing was not run, because no P passes.
 
 The `title_initial` filter C38 used needs the NQ titles, which the fixture's `data/` does not carry, so the correlated cases here are `slab3` and `leaf-10`. Nothing ships; SPEC is unchanged. The harness (`g39_leaf`, an example) is on the round's branch (`wt/g39`, not merged).
+
+## Round BW39: a streaming positional join for `ContainsTokenSequence` (0.30 to 0.37 times the matcher CPU, 1.4 to 1.7 times q/s on common phrases, identical answers)
+
+### What shipped
+
+`SegmentReader::contains_token_sequence` (`crates/bf-text/src/segment.rs`) no longer builds, per term, a `BTreeMap<row, Vec<(element, position)>>` and probes those trees with binary searches. The candidate rows are still the intersection of the terms' row bitmaps, and the position blocks fetched are still the ones overlapping the candidates, so the I/O is unchanged. Then:
+
+1. Each distinct term gets a `PositionCursor` over its fetched blocks. The join walks the candidate rows in order, moves every cursor to the row (decoding and discarding the rows between), and decodes the row's positions into the cursor's one reusable buffer (`Decoder::document_into`; `document` is a wrapper that allocates).
+2. The first token's `(element, position)` pairs ascend, and so do their shifted targets, so each other token keeps one cursor into its own list: a merge, not a binary search per probe. A pair matches only when every token's shifted position is in the **same array element**, as before, so a phrase never crosses the gap between array elements. A negative or overflowing target skips that start, as before. Repeated tokens (`the the`) share one distinct term and one buffer.
+3. Every block a cursor enters is decoded to its end, and blocks past the last candidate are decoded and checked too, so malformed positions (an unsorted list, trailing bytes) fail exactly as they did when the whole block was decoded up front.
+
+No format changed and there is no setting (SPEC 25). The masks are identical on valid segments (tests below).
+
+### 1. Profile: where the old matcher's CPU went (`bw39-measure`)
+
+Fixture: the first 1M MS MARCO passages rebuilt locally as 5 segments of 200,000 rows (`experiments::prepare_msmarco`, current text format), warm readers, the matcher called directly (so no engine mask cache), thread CPU from `/proc/thread-self/schedstat`. 100 distinct common phrases (the 60 most frequent bigrams and 40 most frequent trigrams of the first 100,000 passages: `of the`, `in the`, `is a`, `one of the`, and so on), averaging 31,322 matching rows per query across the 5 segments. Test: `bw39_experiment::bw39_profile` (ignored; set `BF_TEXT_EXPERIMENT` to the fixture directory). Each row is today's matcher cut off after a stage, so the difference between rows is that stage's cost.
+
+| Stage (cumulative) | CPU ms per query | This stage | Share of the matcher |
+| --- | ---: | ---: | ---: |
+| Candidates (term lookup, row bitmaps, intersection) | 12.7 | 12.7 | 8.6% |
+| Position block fetch, CRC, and posting decode | 17.6 | 4.8 | 3.3% |
+| **Position decoding** (every row of every fetched block) | 52.0 | 34.4 | **23.3%** |
+| Tree building (`BTreeMap` insert, one `Vec` per row) | 127.1 | 75.2 | **50.9%** |
+| Probes (`binary_search` per start and token) | 147.7 | 20.6 | 13.9% |
+| BM25 over the resulting mask, same queries (separate) | 5.2 | | |
+
+The brief's stop rule was position decoding over 60 percent of the phrase cost. It is 23 percent, so the join can win, and about half the cost is the trees. (BW29's `seqc` case is a single phrase, `of the`, at 28 to 30 ms CPU a query on 8 segments; these phrases are the most frequent bigrams and trigrams, so they match more rows.)
+
+### 2. Kill test: in process, 500 phrase queries, today's matcher against the streaming join
+
+`bw39_experiment::bw39_ab` keeps today's matcher verbatim (`phrase_stage(.., 5)`) beside the new one, runs 500 queries (the 100 phrases, five times each) over the 5 segments, alternates the arms (AB, BA), and asserts that **every mask is identical** between the arms and between a fresh and a warm reader. "Fresh" opens new readers for each arm (empty term, dictionary, and posting memos, so the arm pays every first use); "warm" runs the same 500 queries again on those readers. Matching alone, no BM25, thread CPU per query (the VM ran at a load of 8 to 15):
+
+| Readers | Today | Streaming join | Ratio | Raw (round 1, round 2) |
+| --- | ---: | ---: | ---: | --- |
+| Fresh (cold memos) | 148.0 ms | 55.0 ms | **0.371** | old 144.9, 148.0; new 50.4, 55.0 |
+| Warm | 172.1 ms | 51.9 ms | **0.302** | old 157.9, 172.1; new 48.4, 51.9 |
+
+The bar was at most 0.77 times the CPU with identical masks. It passes by a wide margin (the median of two rounds is the larger value of each pair).
+
+### 3. HTTP A/B against v0.1.100, cold phrase cache
+
+Builds: `cbd2b7c` (v0.1.100, A) and this branch (B), `blowfish-scale-server` release builds, a fresh local copy of the 1M MS MARCO fixture (8 text segments, `bw29_load.py`, read-only), 4 Rayon workers, a fresh process per arm and round (AB, BA, AB), driver `bench/scale/bw39_ab.py` with `bw39_shapes.py`. Two new shapes, `phr2+bm25` and `phr3+bm25`, give **every query its own phrase** (a distinct frequent bigram or trigram from `bw39_phrases.py`, 300 of each, shuffled), so no phrase repeats in a process and an engine mask cache never answers one: the phrase cache is cold for every request. Each query is also ranked by BM25 on a real MS MARCO query. Medians of 3 rounds; the VM carried a load of 8 to 15 from other workers, so q/s and server CPU are steadier than p50. **Ordered IDs and scores of every answer are identical between A and B** (all shapes, both client counts).
+
+| Shape (16 clients) | A q/s | B q/s | q/s gain | A p50 / p90 ms | B p50 / p90 ms | CPU ms per query, A to B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `phr2+bm25` (distinct common bigrams) | 59.3 | 102.9 | **1.74** | 236.6 / 358.8 | 148.4 / 201.2 | 109.8 to 59.6 (1.84) |
+| `phr3+bm25` (distinct common trigrams) | 70.9 | 99.7 | **1.41** | 203.4 / 295.8 | 143.1 / 205.3 | 88.2 to 60.2 (1.47) |
+
+At 1 client: `phr2+bm25` p50 23.5 to 19.5 ms (1.20 times), CPU 88.1 to 56.7 (1.55); `phr3+bm25` 27.1 to 21.4 (1.27), CPU 88.2 to 59.4 (1.48).
+
+Nothing slower (the shapes the change should not touch, 16 clients, 5 more rounds, q/s median A to B): `plain` 423 to 443 (1.05), `seq+bm25` (a rare phrase) 363 to 366 (1.01), `all2q+bm25` 410 to 423 (1.03), and `seqc+bm25` (the six fixed common phrases, so the mask is cached after one use) 370 to 391 (1.05). Their server CPU per query was 1.02, 1.24, 1.00, and 1.00 times lower. p50 at 16 clients moved between 0.89 and 1.08 times on these shapes, including `plain`, whose code did not change: that is this VM's load, not the build.
+
+### Against the pass criteria
+
+- **Profile gate** (position decoding at most 60 percent of the phrase cost): 23 percent, so the join could proceed.
+- **Kill test** (at most 0.77 times the CPU, identical masks): 0.37 times fresh and 0.30 times warm, 500 queries, every mask identical.
+- **HTTP A/B** (at least 1.25 times q/s on the common-phrase case, nothing slower): 1.74 and 1.41 times on 16 clients, identical answers, the other shapes at 1.01 to 1.05 times.
+
+### Tests added (`crates/bf-text/tests/segments.rs`)
+
+`phrases_match_within_one_array_element_and_never_across_the_gap`, `repeated_term_and_three_term_phrases_match_brute_force` (`the the`, `of the of the`, and others), `phrases_over_many_blocks_with_sparse_candidates_match_brute_force` (2,000 rows, so candidates skip whole 128-row blocks), and the proptest `array_phrases_equal_brute_force`, next to the existing brute-force proptests. Phrases across segments, deletes, and overwrites are covered by `crates/bf-engine/tests/token_filters.rs` (`ContainsTokenSequence` against full scoring across segments, a WAL tail, and deletes).
+
+### Test hygiene
+
+The tests that put their scratch under a named subdirectory of `.scratch/` (`d4-tests`, `d4b-tests`, `d4c`, `rv1`, `rv2b`) left that empty parent behind. They now create their temporary directory directly under `.scratch/` with a prefix, and `TempDir` removes it when the test ends, pass or fail: `slab_repack.rs` (two tests), `vector_locator_tests.rs` (four tests), and `tests/predicate_cache.rs` (`scratch()`).
+
+The other directories named in the brief (`cold-search-*` from `local_ann_cold_wal_tests.rs`, `speculative-leaves-*`, `staged-hydration-*`, and `.tmp*`) already come from `tempfile::TempDir` guards, which remove the directory when the test ends, pass or fail. I could not make them leak in a clean run: after the full debug `cargo test --workspace` on this branch, `.scratch/` held only this round's own files, which I then deleted. The leftovers seen in other worktrees match runs that were killed (timeouts, stopped workers), where no destructor runs, so I changed nothing for them.
+
+### Final checks
+
+`cargo clippy --workspace --all-targets -- -D warnings`: clean. Full debug `cargo test --workspace` (`nice -n 19`, `-j 3`, no `RUST_MIN_STACK`): 848 passed, 0 failed, 31 ignored. origin/main had nothing newer than this branch's base.
