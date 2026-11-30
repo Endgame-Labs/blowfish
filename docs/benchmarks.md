@@ -23543,6 +23543,17 @@ I changed the warmer to refresh every 3 s (and, in a second build, to read one b
 
 The fix removes about 12 new connections a query and does not make the idle arm faster (an earlier 3 s HEAD build: 256 / 390 ms after 90 s idle, 8.2 new connections, quiet box). **It fails the pass bar (idle p50 within 10 percent of the cache-cold arm), so it is not shipped.** It would also cost keepalive requests: about 0.8 US cents an hour at the pool floor of 16 and 12 cents an hour at 256. The refresh stays at 15 s; the comment above `WARM_REFRESH` and `docs/operations.md` now say what was measured.
 
+Keepalive cost at S3's price for a HEAD or a GET (0.04 US cents per 1,000 requests; a month is 730 hours). The pool is already sized from demand (`PoolSizer`: 1.25 times the largest wave of the last ten minutes, between the floor of 16 and 1,024, starting at 256 for the first ten minutes), so an idle server decays to the floor:
+
+| Pool | refresh every 15 s (today) | refresh every 3 s |
+| --- | ---: | ---: |
+| idle, at the floor of 16 | 0.15 cents an hour, 1.1 dollars a month | 0.77 cents an hour, 5.6 dollars a month |
+| light traffic, waves of 64 (a pool of 80) | 0.77 cents an hour, 5.6 dollars a month | 3.8 cents an hour, 28 dollars a month |
+| busy, a pool of 256 | 2.5 cents an hour, 18 dollars a month | 12.3 cents an hour, 90 dollars a month |
+
+At 3 s only the idle floor is cheap, and the 3 s refresh bought no latency, so its cost is not worth paying. **Not measured (the instance was already terminated):** the 90 s idle arm with a pool that has decayed to 16 against one that has not (the question of whether 16 warm sockets close most of the gap; the boto3 control suggests the touch type matters more than the socket count), the fresh-process arm with the kept-alive pool, and a warm-up GET large enough to open the congestion window. The disk-cache lock hypothesis (C53) shows nowhere in these traces: every S3-bound stage grows by about the same share and no stage waits on a local lock, but I did not instrument the lock.
+
+
 ### 4. The slowness is in S3, and a plain client shows it
 
 `bench/c52/s3_idle.py` (boto3, no blowfish code, same bucket, the fixture's 8 text-index objects): 32 parallel 64 KB range reads, with a 64-wide keepalive touch every 3 s. "Hot" repeats the same ranges 1 s apart; "idle" reads them again after 90 s; "fresh" reads ranges never read before. Read p50 / p90 ms, 96 to 128 reads per cell (variants ran side by side in two batches, so tails carry some contention):
