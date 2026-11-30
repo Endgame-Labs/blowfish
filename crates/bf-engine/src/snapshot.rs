@@ -266,6 +266,7 @@ impl OpenHint {
             }
             let queries = &queries;
             let mut tasks = vec![];
+            let mut tiered_predicates = false;
             // A fully covering, usable tier also replaces the segment directories. Legacy
             // source segments may have no namespace directory after tier installation.
             // A directory replaces opening every segment's ANN metadata, IDs, and docs footer.
@@ -306,9 +307,6 @@ impl OpenHint {
             }
             .boxed()
             .shared();
-            if by_dir && with_rest && !self.filters.is_empty() {
-                tasks.push(predicates.clone().map_ok(drop).boxed());
-            }
             for attribute in self.ann.iter().filter(|_| with_rest) {
                 // A lone unfiltered ANN query reads the block-layout directory when there is one.
                 // A recluster's tiers take the scan of the rows they cover; the block-layout
@@ -324,6 +322,7 @@ impl OpenHint {
                     let name = crate::ann_dir::Layout::Slabs.dir_key(attribute);
                     let predicates = predicates.clone();
                     let mut present = present.clone();
+                    tiered_predicates |= filtered;
                     tasks.push(
                         async move {
                             if filtered || scan.is_none() {
@@ -466,6 +465,13 @@ impl OpenHint {
                         .boxed(),
                     );
                 }
+            }
+            // The tier tasks only race `predicates` against `present`: when `present` wins, they
+            // drop their clones and the original would sit unpolled with its segment reads
+            // half done, holding fetch permits the memberships in this same `join_all` need.
+            // Poll one clone to completion so the reads finish (or are all dropped) either way.
+            if with_rest && !self.filters.is_empty() && (by_dir || tiered_predicates) {
+                tasks.push(predicates.clone().map_ok(drop).boxed());
             }
             for seg in segments {
                 for attribute in self.ann.iter().filter(|_| !by_dir && with_rest) {
