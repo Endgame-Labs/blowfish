@@ -27,12 +27,14 @@ by namespace, object key, token, or raw URL.
 | `blowfish_segment_build_millis_total` | Counter | None | Cumulative wall time in milliseconds spent building segments |
 | `blowfish_segment_build_rows_total` | Counter | None | Total rows built into immutable segments |
 | `blowfish_ann_recall` | Histogram | None | Sampled overlap between ANN and exhaustive results (at most one comparison per `BF_RECALL_SAMPLE_INTERVAL_MS`, none in the first interval after startup) |
-| `blowfish_recluster_running` | Gauge | None | 1 while an automatic recluster build runs in this process |
+| `blowfish_recluster_running` | Gauge | None | 1 while an automatic recluster build or slab repack runs in this process |
 | `blowfish_recluster_builds_total` | Counter | `outcome` | Finished recluster builds: `installed`, `discarded` (the segments it covered changed before it could be installed), or `failed` |
 | `blowfish_recluster_build_seconds` | Histogram | None | Time from a build's start until its tier was installed or discarded |
 | `blowfish_recluster_rows_total` | Counter | None | Rows written into installed recluster tiers |
 | `blowfish_recluster_deferred_total` | Counter | `reason` | Builds the trigger wanted but held back: `bulk_load`, `compaction`, `memory`, or `disk` |
 | `blowfish_recluster_discarded_total` | Counter | `reason` | Built tiers dropped before installation: `coverage`, `timeout`, or `superseded` |
+| `blowfish_slab_repacks_total` | Counter | `outcome` | Slab repacks (a tier's slabs rewritten without their dead rows): `installed`, or `discarded` (the tier changed before it could be swapped in) |
+| `blowfish_slab_repack_bytes_total` | Counter | `direction` | Bytes of old slab objects read (`read`) and new slab objects written (`written`) by installed repacks |
 | `blowfish_recluster_tiers_stale_total` | Counter | None | Installed tiers retired because a segment they cover is gone with no lineage (a schema rebuild or a namespace deletion; compaction never causes one) |
 | `blowfish_lineage_merges_total` | Counter | None | Compactions that merged tier-covered segments and recorded where their rows went |
 | `blowfish_alloc_bytes` | Gauge | `kind` | jemalloc memory accounting refreshed on each `/metrics` scrape: `allocated`, `active`, `resident`, or `retained` |

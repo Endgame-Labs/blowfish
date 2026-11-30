@@ -282,7 +282,7 @@ fn reject(ns: &str, reason: &'static str) {
 /// [`auto_recluster::RECORD_INTERVAL`]. Without it the record the tier was adopted from stops
 /// protecting at [`WINDOW`], and an install deferred past that would leave the manifest pointing
 /// at reclaimed objects.
-struct Hold {
+pub(crate) struct Hold {
     store: Storage,
     ns: String,
     /// Names this hold's records, so two holds of one build never share or delete each other's.
@@ -290,7 +290,7 @@ struct Hold {
     task: Option<JoinHandle<()>>,
 }
 impl Hold {
-    async fn start(store: &Storage, ns: &str, id: &str, set: &SlabSet) -> Hold {
+    pub(crate) async fn start(store: &Storage, ns: &str, id: &str, set: &SlabSet) -> Hold {
         let hold = uuid::Uuid::new_v4().simple();
         let prefix = format!("ns/{ns}/indexer/build-{id}-hold{hold}-");
         let record = auto_recluster::BuildRecord {
@@ -330,7 +330,7 @@ impl Hold {
     }
 
     /// Stop refreshing and delete this hold's records.
-    async fn release(mut self) {
+    pub(crate) async fn release(mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
             let _ = task.await;

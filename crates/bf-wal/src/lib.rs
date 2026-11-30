@@ -482,6 +482,11 @@ pub struct SlabSet {
     /// times past this).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub coarse_rows: u64,
+    /// Rows the leaves were trained over: every base build trains its leaves afresh over the live
+    /// rows it covers, even when it reuses the coarse cells, and a repack keeps the number while
+    /// the slabs shrink. Additive: absent (0) in manifests written before it, meaning unknown.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub leaf_rows: u64,
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
