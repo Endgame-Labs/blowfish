@@ -42,11 +42,15 @@ impl Effort {
         }
     }
     /// Start the walk at `effort`, an effort the replaced graph served at, instead of at the
-    /// floor. Nothing is accepted by it: the first acceptance still needs evidence, and an effort
-    /// that falls short climbs from here.
+    /// floor. Nothing is accepted by it: an effort that falls short climbs from here, and the
+    /// first acceptance is held to the bar of a step below a serving effort (Round G40b): a full
+    /// window needs a point estimate at or above IVF *and* a lower bound above -0.002, not the
+    /// bare point estimate that accepts a fresh walk's first trial. The old graph's effort was one
+    /// lucky draw (0.975 against 0.971), and a bare point estimate carried it forward.
     pub fn start_at(&mut self, effort: usize) {
         if self.is_fresh() {
             self.trial = effort.clamp(MIN, MAX);
+            self.validated = true;
         }
     }
     /// True before any observation has moved or accepted anything: a controller just created.
@@ -278,6 +282,7 @@ mod tests {
         e.start_at(100);
         assert_eq!((e.trial, e.serving), (100, None));
         assert!(!e.is_fresh());
+        assert!(e.validated, "the first look is held to the lower bound");
         e.start_at(500);
         assert_eq!(e.trial, 100, "a walk that has begun is not restarted");
         for _ in 0..20 {
@@ -297,6 +302,40 @@ mod tests {
         assert_eq!(f.trial, MIN);
         f.start_at(MAX * 2);
         assert_eq!(f.trial, MAX, "bounded");
+    }
+    /// Round G40b: a lucky full window (a point estimate above IVF whose lower bound is well
+    /// below it) is accepted by a fresh walk but not by one that started at an inherited effort.
+    #[test]
+    fn an_inherited_effort_must_clear_the_lower_bound_on_its_first_full_window() {
+        let window = |e: &mut Effort| {
+            // Paired differences of +0.1 and -0.098 in turn: a mean of +0.001 whose 95 percent
+            // lower bound on 512 samples is near -0.008.
+            for k in 0..WINDOW {
+                let (g, i) = if k % 2 == 0 {
+                    (0.95, 0.85)
+                } else {
+                    (0.85, 0.948)
+                };
+                e.observe(g, i);
+                if e.serving.is_some() {
+                    break;
+                }
+            }
+        };
+        let mut fresh = Effort::new();
+        fresh.trial = 100;
+        window(&mut fresh);
+        let mut inherited = Effort::new();
+        inherited.start_at(100);
+        window(&mut inherited);
+        assert!(
+            fresh.serving.is_some(),
+            "the first look of a fresh walk takes a point estimate"
+        );
+        assert!(
+            inherited.serving.is_none(),
+            "an inherited effort needs the lower bound too"
+        );
     }
     #[test]
     fn a_small_tier_walks_a_narrower_beam_and_a_large_one_the_shared_effort() {

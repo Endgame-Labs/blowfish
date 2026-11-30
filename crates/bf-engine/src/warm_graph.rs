@@ -1121,13 +1121,15 @@ async fn replay(
         if !current.is_some_and(|c| Arc::ptr_eq(&c, entry)) {
             break;
         }
-        if entry
-            .calibration
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .usable
         {
-            break;
+            let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
+            // Round G40b: the controller reads independent queries. Once its window at this
+            // trial holds as many samples as the bank has queries, the next replayed query would
+            // be a repeat of one already in it, and a repeat counted as new evidence narrows the
+            // interval it is judged by. The live sampler supplies fresh queries from here.
+            if c.usable || c.quality.len() >= bank.len() {
+                break;
+            }
         }
         let query = &bank[(i + offset) % bank.len()];
         let Ok(permit) = engine.0.queries.clone().acquire_owned().await else {
