@@ -486,13 +486,15 @@ pub(crate) async fn tier_mask(
     if let Some(mask) = at.mask.get() {
         return Ok(mask.clone());
     }
-    let mask = tier_mask_uncached(store, state, set, at).await?;
+    let mask = tier_mask_over(store, &state.segments, set, at).await?;
     let _ = at.mask.set(mask.clone());
     Ok(mask)
 }
-async fn tier_mask_uncached(
+/// [`tier_mask`] over a segment list (a manifest's, for a job that holds no namespace state),
+/// without the placement's memo.
+pub(crate) async fn tier_mask_over(
     store: &Storage,
-    state: &NamespaceState,
+    segments: &[bf_wal::Segment],
     set: &bf_wal::SlabSet,
     at: &crate::lineage::Placement,
 ) -> Result<Option<Arc<RoaringBitmap>>, ApiError> {
@@ -503,7 +505,7 @@ async fn tier_mask_uncached(
     for (p, place) in at.places.iter().enumerate() {
         match place {
             Place::Here(i) => {
-                if state.segments[*i].live_generation != set.covered[p].live_generation {
+                if segments[*i].live_generation != set.covered[p].live_generation {
                     changed.push(p);
                 }
             }
@@ -525,7 +527,7 @@ async fn tier_mask_uncached(
     }
     for i in &lives {
         key.push('|');
-        key.push_str(&state.segments[*i].live.key);
+        key.push_str(&segments[*i].live.key);
     }
     for map in &at.maps {
         key.push('|');
@@ -540,12 +542,9 @@ async fn tier_mask_uncached(
         return Ok(mask);
     }
     let lives: Vec<usize> = lives.into_iter().collect();
-    let loaded = futures::future::try_join_all(
-        lives
-            .iter()
-            .map(|i| segment::live(store, &state.segments[*i])),
-    )
-    .await?;
+    let loaded =
+        futures::future::try_join_all(lives.iter().map(|i| segment::live(store, &segments[*i])))
+            .await?;
     let live_of = |i: usize| &loaded[lives.binary_search(&i).expect("loaded above")];
     let mut mask = RoaringBitmap::new();
     for (p, c) in set.covered.iter().enumerate() {

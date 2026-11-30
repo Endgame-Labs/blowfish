@@ -20820,7 +20820,7 @@ The delta's graph walk costs about 230 us per query (183 + 49). A scan of the de
 
 ### Run notes
 
-Tests: full debug `cargo test --workspace` at `nice -n 19 -j 3`: 719 passed, 0 failed; `cargo clippy --workspace --all-targets -- -D warnings` passes here and on the M4. The M4 run directory (the fixture copy, the store clones, the binaries) is deleted and nothing of mine is running there; the fixture was fetched to the M4 with short-lived presigned URLs (the M4 holds no AWS credentials; the single-stream `rsync` over the tailnet ran at about 5 to 10 MB/s, the parallel `curl` at about 14 MB/s) and cost one more S3 transfer, about $2.3.
+Tests: full debug `cargo test --workspace` at `nice -n 19 -j 3`: 719 passed, 0 failed; `cargo clippy --workspace --all-targets -- -D warnings` passes here and on the M4. The M4 run directory (the fixture copy, the store clones, the binaries) is deleted and nothing of mine is running there; the fixture was fetched to the M4 with short-lived presigned URLs (the M4 holds no AWS credentials; the single-stream `rsync` over the direct link ran at about 5 to 10 MB/s, the parallel `curl` at about 14 MB/s) and cost one more S3 transfer, about $2.3.
 
 ## Round RA1: a restarted server adopts a finished recluster build
 
@@ -21826,6 +21826,58 @@ The first sweep (before the pair) had the same shape: shallow arms ran faster at
 
 **Shipped:** no behavior change. The round's measurement hook and hop example stayed on its branch and were not merged.
 
+## Round G36: the warm vector request path around the walk (M4): the three layers are 11 percent of server CPU, and built and measured together they give 1.02 times, so nothing ships
+
+**Question (Neon, `briefs/ideas/2125-neon.md` #4):** the in-process walk with the exact f16 rerank runs about 31,600 q/s at `ef` 125 (G34), and the HTTP server about 18,000 (G23). Would an exact fast float parser for the `rank_by` vector, a synchronous rerank from the mapped slab with each slab's CRC checked once, and a lighter `query_ids` close that gap (modeled 1.30 times at `ef` 125, 1.40 at `ef` 64)? Stop if the three together are under 20 percent of server CPU.
+
+**Setup:** the Apple M4 (shared Mac mini, 10 cores, 16 GB), full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries), the frozen v0.1.19 fixture (store and `data/`; the Mac fetched it from the bucket with presigned URLs, because the direct link to the build machine ran at 2 MB/s), release binaries, indexing off, the graph promoted the ordinary way (`g15_promote.py`, 22 minutes to usable), IDs only, the native driver (`native_drive`, 16 connections, 10 seconds per arm after a serial quality pass over 1,000 queries). `ef` was pinned by a temporary file the server re-read every 250 ms, and every arm pair ran on **one promoted server** through a second temporary switch file, so both arms used one graph (G35: builds are nondeterministic). Neither hook is in the tree. The profiles are macOS `sample` (8 seconds, 1 ms) of the server under load; the round's sampling script (on its branch) partitions the busy samples (parked leaves removed) by the nearest named frame going up from each leaf.
+
+### 1. Profile (v0.1.95's code path; share of busy server samples)
+
+| Layer | `ef` 125, `top_k` 10 | `ef` 64, `top_k` 10 | `ef` 125, `top_k` 100 |
+|---|---:|---:|---:|
+| Walk (`search_prefetched`: screen, SQ8, visited set, beam) | 56.1 | 40.7 | 42.6 |
+| **JSON number parse and vector element visitor** (`serde_json::de`, `Element`) | **7.2** | **11.5** | **4.0** |
+| Rerank: futures, `BTreeMap`, `try_join_all`, `measure_phase` | **0.2** | 0.3 | 0.2 |
+| Rerank: per-row CRC32 | **0.3** | 0.0 | 0.1 |
+| Rerank: mapped read, f16 decode, distance (inherent) | 14.1 | 22.3 | 28.9 |
+| **`ids_path` layer** (heat `observe` 0.1, WAL probe 0.4, `thread_cpu` 0.7, the rest 2.3) | **3.5** | 3.7 | 3.7 |
+| Rayon workers idle in `swtch_pri` (not the query path) | 8.7 | 16.5 | 26.2 |
+| Socket write and read, hyper, tokio, allocator, and the rest | 9.8 | 12.5 | 5.8 |
+
+Neon's three numbers: the JSON parse is 7.2 percent (his 9), the rerank futures and CRC together are 0.5 percent (his 8.6: the 2.6 percent that G23 measured for the CRC is 0.3 here, with the aarch64 hardware instruction, and the futures are 0.2), and the `ids_path` overhead is 3.5. **Together they are 11 percent of busy server CPU at `ef` 125 (15 at `ef` 64, 8 at `top_k` 100), under the brief's 20 percent line**, so the ceiling if all three cost nothing is 1.13 times at `ef` 125 and 1.18 at `ef` 64, not 1.30 and 1.40. Most of the rerank's 14 to 29 percent is reading 30 or 100 full vectors, decoding f16, and the distance: that is the work, not wrapper overhead.
+
+The gap between 31,600 q/s in process and about 18,500 over HTTP is not mostly these layers. The rest is the socket and HTTP framing (10 to 12 percent), the rayon idle spin below, and the driver and server sharing the same 10 cores (the driver took 0.2 cores).
+
+**Idle rayon workers burn 9 to 26 percent of the server's busy samples.** `cthread_yield` under `rayon_core::registry::WorkerThread::wait_until_cold` (the eight rayon workers, parked in a yield loop) is 7,437 of 8,425 `swtch_pri` samples at `top_k` 100; the tokio blocking pool's `parking_lot` lock (the older G23 finding: about 850 samples here, from `ann_dir::search`'s `spawn_blocking` and the pool's own wait) is the rest. A warm graph query never uses rayon. This inflates the server CPU per query that the drivers report (`cpu_us`) and may take cycles from the reactors on a 10-core machine; I did not test it (it needs a server restart, and so a new 22-minute promotion). A later round could try fewer rayon workers on a warm-graph server, or a sleep in place of the yield, and compare q/s on one promoted server.
+
+### 2. What I built anyway (commits 1a764a9, 788ab1a, and 6ded912; reverted in the branch tip)
+
+All three layers, each behind one bit of the temporary switch, so that the A/B could run on one graph:
+
+1. **An exact fast parse of the vector** (`fastvec.rs`): `serde_json` as this workspace builds it (no `float_roundtrip`) computes a JSON number as `significand as f64`, times or divided by an exact power of ten. The parser ran that same arithmetic on the same digits for numbers of up to 19 significant digits and a power of ten of at most 22, and declined (the whole body goes to `serde_json`) on anything else. It found the array as the one `"ANN",[` or `"kNN",[` in the body, parsed it, parsed the body with the array replaced by `[0]`, and put the floats back only if the request's own vector was that placeholder. Tests: bit-for-bit equality with `serde_json` on edge floats (Q3's `1.0000000596046449` and its neighbors, `-0.0`, integers, exponents) and on 200,000 random `f32` values written as the shortest `f64` text, and equal parse results (or equal errors) for decoys and malformed bodies. (Floats with a power of ten past 22, such as `1e-45`, would have gone the ordinary way.)
+2. **A rerank that checks each stored row's checksum on its first read, and not on every later one, for a mapped local store** (`RangeRead::local_immutable`, a bit set per cluster in `Index`), with the slab grouping as one sorted vector and each future polled in place. **What it detects:** a row corrupted on disk before the process first read it (the first read checks it, as before), at the first query that touches it. **What it no longer detects:** a bit flip in memory, or a change to the file's bytes, after a row's first read while the index is open. The index lives as long as its graph entry. Reads from object storage, the disk cache, and one-pass scans (`bypass`) kept a checksum on every read, and a test covered both kinds of source. A whole-slab check at map time would have read the full 5.5 GB vector section at open, and so lost the mapping's laziness on a 16 GB machine, which is why the check was per row at first read.
+3. **A lighter `query_ids`**: the WAL probe first and then the search (no `tokio::join!`, no `Arc<AtomicU64>`), and `thread_cpu` read on one query in 16 (it feeds only the heat tracker's baseline for a graph that is not yet ready).
+
+### 3. Measurement (one promoted server, order O N N O O N N O, `top_k` 10 and 100, 10 seconds per arm; O is v0.1.95's path (switch 0), N all three (switch 7))
+
+| `ef` | `top_k` | arm | q/s (runs) | median | server CPU per query | p50 (ms) | recall@10 |
+|---:|---:|---|---|---:|---:|---:|---:|
+| 125 | 10 | O | 18,518; 18,570; 18,479; 18,463; 18,508; 17,335 | **18,494** | 475 us | 0.73 | 0.9649 |
+| 125 | 10 | N | 18,954; 18,912; 18,877; 18,903 | **18,908** (**1.022x**) | 466 us | 0.70 | 0.9649 |
+| 64 | 10 | O | 22,417; 22,345; 22,452; 22,346 | **22,382** | 392 us | 0.61 | 0.9473 |
+| 64 | 10 | N | 22,984; 22,858; 22,891; 22,945 | **22,918** (**1.024x**) | 380 us | 0.59 | 0.9473 |
+| 125 | 100 | O | 10,349; 10,410; 10,401; 10,375 | **10,388** | 879 us | 1.32 | 0.9540 |
+| 125 | 100 | N | 10,542; 10,484; 10,490; 10,493 | **10,492** (**1.010x**) | 866 us | 1.31 | 0.9540 |
+
+The response SHA-256 over all 1,000 quality-pass queries is identical in every arm (`aadf5857…` at `ef` 125, `629bcae7…` at `ef` 64, `d5ed4b75…` at `top_k` 100), and recall is unchanged. Ablation at `ef` 125, `top_k` 10 (two runs each, same server): the fast parse alone 18,716 (1.012x), the rerank alone 18,622 (1.007x), the light `query_ids` alone 18,047 (0.976x, noisy: 18,495 and 17,598), none 18,494.
+
+**Not passed:** the bar was 1.25 times at `ef` 125 (1.30 at `ef` 64), and the three layers together give 1.02 times at both. The parse is worth about 1 percent of q/s where its profile share is 7 to 11 percent; I did not separate why (the replacement still scans the body, copies it once, and parses it a second time with the placeholder). **Shipped: nothing.** The checksum-once rerank also weakens an integrity check for 0.5 percent of CPU, which is the wrong trade. The tree's code is v0.1.95's (8b9a5f0) plus the round's arms script (on its branch) and the round's sampling script (on its branch) (the switch they name is not in the tree).
+
+**For a later round:** (a) the rayon idle spin above (9 to 26 percent of busy samples); (b) the rerank's own 14 to 29 percent: a fused f16 dot over the mapped bytes, with no decode into a `Vec<f32>` (`extend_f16` is 4 to 6 percent by itself, `memmove` and `memset` about 2 more); (c) the HTTP framing, which is 10 to 12 percent and outside this round's crates.
+
+Cleanup: the M4 run directory (fixture, store, binaries, samples) is deleted and nothing of mine runs there; the fixture was fetched to the Mac with presigned URLs for 25 GB of S3 transfer (about $2.3); no EC2; no bucket writes; `.scratch/g36` removed.
+
 ## Round W12c: pacing that only waits when the indexer is draining: killed (16 clients write p90 3.2 s against 4.2 s, but rows per second 8 percent lower)
 
 Not merged: neither W12c's rule nor W12d's beat v0.1.92's pacing at 16 clients, so v0.1.92's pacing stays.
@@ -22445,6 +22497,187 @@ slabs survive GC), an upload that never publishes (GC reclaims exactly the orpha
 
 Cost: about 1.9 instance-hours of m7i.2xlarge on demand (about 0.40 US dollars an hour) plus EBS, under 1 US dollar. The instance, its key pair, and its security group are
 deleted, and no S3 prefix was written.
+
+## Round RV2: deletes are reclaimed by repacking slabs (shipped); a base under half its training rows is rebuilt; the compiled warm path costs mask-free tiers 16 to 29 percent of their throughput (lead)
+
+Question: should the slab repack of RV1 replace the masked recluster as the one way deletes are reclaimed (SPEC 25), and should it run below
+the 20 percent trigger? Answer: **yes, it replaces the masked rebuild at every delete share, and a full rebuild remains for one case**: when the
+base holds under half the rows its leaves were trained over (`RETRAIN_SHARE`, tracked in the tier's existing `coarse_rows`, no format change).
+The trigger stays at **20 percent masked** for now, not lower: the repack pays for itself in bytes from 10 percent, but a tier with no mask takes the
+compiled warm path, which is slower than the plain path a masked tier takes (below), and that is not the repack's to fix.
+
+### Setup
+
+Two on-demand m7i.2xlarge hosts (8 vCPUs, 32 GiB, gp3) in us-west-2, Ubuntu 24.04, release builds of this branch at RV1's prototype plus the
+tests below (the repack code is unchanged by RV2's trigger edits, so every arm ran the same slab writer). NQ (2,681,468 rows, 1,024-d f16 cosine,
+vectors only, 32 slabs) from the retained v0.1.19 fixture, settled by v0.1.93; the 10M run on a private copy of the retained 10M checkpoint
+(10,000,000 rows, 55 slabs, 15,611 leaves of 640 rows). Nothing was written to a retained fixture. Server on CPUs 0 to 5, 3 GiB raw cache, no disk cache,
+indexing off; clients on CPUs 6 and 7. Arms are paired on one host from one deleted copy. Harness: `bench/rv2/` (`run.sh`, `run10.sh`, `mkdel.py`, `snap.py`, `q10.py`,
+`insert.py`, `summarize.py`) and the `rv1_repack` example (`delete-file` step). Recall@10 and @100 are against the exact top 100 over the live rows, all 3,452 queries.
+Deletes: uniform (`id % M < D`) at 10, 20, 40, 60, and 80 percent, and whole regions (128 random corpus rows as centers, every row to its nearest, all rows
+of 16 or 64 centers deleted: 12.4 and 50.7 percent), so leaves empty.
+
+### Hardening (step 1)
+
+Review of the prototype found no correctness defect: the renumbering is one table built from the snapshot's mask and lineage places, the ID maps
+and row maps are rewritten for every rewritten slab, the installed tier records the snapshot's live generations (so a later delete still masks), the
+install is fenced on the replaced directory and on the covered segments' row counts, and the old objects are retired in the same publication. Tests added
+to the existing ones (pinned branch, uninstalled upload, lineage rebase, trigger): **a delete and an upsert that land between the job's snapshot and its install** stay masked and equal a
+control that never repacked; **writes after a repack** (inserts and updates) answer as on a tier never repacked, and the trigger's numbers follow the shrunken base (a delta is due
+against the new base size); **a slab with no live row** leaves the tier (reported as `emptied`) and the answers and GC hold; the retrain rule rebuilds a tier whose base lost
+60 percent (new base over the live rows, `coarse_rows` reset) and answers only live rows; and the trigger's decisions at both boundaries and after an earlier repack. Where answers differ from
+the masked tier's at the same snapshot, it is the probe budget: it follows the stored rows over the leaf count (`tier_probe_budget`), so a repacked tier with the same leaves and fewer
+rows probes more of them. The unit tests, where the budget does not change, return identical ordered rows and distances.
+
+### Step 2: when do the kept centroids stop being good?
+
+Default probes (64), 3 GiB cache, one host. "masked" is the tier left alone (nothing reclaims below 20 percent today). Time is the maintenance step alone (warm page cache).
+
+| Deleted | Arm | Seconds | GB written | Settled GB | Recall@10 | Recall@100 | Warm p50 / p90 ms | q/s, 16 clients |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 10% | masked | | | 6.205 | 0.9599 | 0.9523 | 3.8 / 4.4 | 1,231 |
+| | repack | 10.4 | 5.41 | 5.611 | 0.9619 | 0.9543 | 4.2 / 4.6 | 948 |
+| | recluster | 107.4 | 10.35 | 5.602 | 0.9625 | 0.9529 | 4.0 / 4.5 | 945 |
+| 20% | masked | | | 6.205 | 0.9594 | 0.9518 | 3.9 / 4.6 | 1,226 |
+| | repack | 9.3 | 4.82 | 5.020 | 0.9633 | 0.9559 | 3.9 / 4.4 | 950 |
+| | recluster | 91.9 | 9.20 | 5.002 | 0.9618 | 0.9542 | 3.8 / 4.2 | 1,019 |
+| 40% | masked | | | 6.205 | 0.9571 | 0.9501 | 4.0 / 4.6 | 1,225 |
+| | repack | 7.0 | 3.64 | 3.838 | 0.9653 | 0.9595 | 3.9 / 4.3 | 1,006 |
+| | recluster | 63.3 | 6.90 | 3.801 | 0.9607 | 0.9539 | 3.4 / 3.8 | 1,156 |
+| 60% | repack | 4.8 | 2.46 | 2.655 | 0.9706 | 0.9641 | 3.3 / 3.8 | 1,004 |
+| | recluster | 41.1 | 4.60 | 2.600 | 0.9614 | 0.9557 | 3.0 / 3.3 | 1,313 |
+| 80% | repack | 2.5 | 1.27 | 1.473 | 0.9773 | 0.9702 | 3.7 / 4.0 | 1,768 |
+| | recluster | 20.6 | 2.30 | 1.399 | 0.9636 | 0.9548 | 2.6 / 2.9 | 2,922 |
+| regions, 12.4% | masked | | | 6.205 | 0.9560 | 0.9494 | 3.9 / 4.5 | 1,222 |
+| | repack | 10.1 | 5.27 | 5.472 | 0.9588 | 0.9519 | 4.0 / 4.5 | 970 |
+| | recluster | 106.1 | 10.08 | 5.461 | 0.9604 | 0.9530 | 3.8 / 4.3 | 965 |
+| regions, 50.7% | masked | | | 6.205 | 0.9509 | 0.9429 | 4.0 / 4.6 | 1,207 |
+| | repack | 5.8 | 3.01 | 3.208 | 0.9636 | 0.9573 | 3.7 / 4.2 | 976 |
+| | recluster | 50.4 | 5.67 | 3.162 | 0.9525 | 0.9474 | 3.4 / 3.7 | 1,227 |
+
+The repack is 8 to 10 times faster at every share and writes about half the bytes. Its recall is above the masked tier's everywhere and at or above the recluster's from 20
+percent up (by 0.002 at 20, 0.005 at 40, 0.009 at 60, 0.014 at 80, and 0.011 when whole regions go); at 10 and 12 percent it is 0.0006 and 0.0016 below a recluster (a share that
+no recluster runs at today), a recluster whose own recall moves by that much between builds. The higher recall is the probe budget again: the leaves are the same, so a repack probes more of
+them, and that costs throughput (the next table).
+
+**At matched recall** (explicit `nprobe` sweeps 24 to 56 on both tiers, the same host; repack's q/s interpolated at the recluster's default-probe recall):
+
+| Deleted | Recluster at default: recall@10, q/s | Repack at that recall: q/s | Repack against recluster |
+| --- | --- | ---: | ---: |
+| 20% | 0.9618, 891 | 959 | +7.7% |
+| 40% | 0.9607, 1,156 | 1,083 | -6.3% |
+| 60% | 0.9614, 1,231 | 1,118 | -9.2% |
+| 80% | 0.9636, 2,922 | 2,304 | -21.1% |
+
+Keeping the centroids is nearly free to 60 percent deleted (5 to 9 percent of throughput at matched recall, a repacked leaf holding 40 percent of the rows it was trained for) and
+costs a fifth at 80 percent (leaves of 40 rows). That sets **`RETRAIN_SHARE` = 0.5**: past half of the trained rows gone, the trigger builds a new base over the live rows, with new
+coarse cells. It also makes the 40 percent point of the pass criteria a repack. Whole-region deletes are different: leaves empty and are dropped, the rest stay full, and the repack
+holds its recall edge (0.9636 against 0.9525 at 50.7 percent).
+
+**Cold** (first 1,000 queries after a restart with dropped page caches, p50 / p90 ms, every run listed):
+
+| Deleted | Masked | Repack | Recluster |
+| --- | --- | --- | --- |
+| 10% | 57.6 / 145.8; 57.7 / 146.5 | 60.3 / 154.5; 59.7 / 155.8 | 57.5 / 145.5 |
+| 20% | 58.8 / 152.7 | 59.1 / 158.9 | 56.9 / 152.1 |
+| 40% | 60.3 / 160.6; 60.9 / 158.6 | 59.9 / 163.2; 59.0 / 166.1; 59.0 / 166.6 (nprobe 56); 59.3 / 163.6 (nprobe 56) | 59.4 / 151.2; 58.5 / 148.8; 59.3 / 149.3; 59.6 / 147.5 |
+| 50.7% (regions) | 64.0 / 171.4 | 60.8 / 169.8 | 62.0 / 171.2 |
+| 80% | 64.3 / 153.9 | 51.6 / 131.6 | 53.5 / 140.9 |
+
+Cold p90 against a fresh recluster is 4 to 10 percent higher at 20 to 40 percent deleted (mean 164.9 against 149.2 ms at 40: +10.5 percent; and +3.3 percent against the masked tier), the same
+as the masked tier's, and lower at 80 percent. Lowering the probes to the recluster's recall (nprobe 56) does not change it, so it is the leaves' size and count (13,400 leaves of
+120 rows, against 8,000 of 200), not the budget. **This misses the pass bar of 3 percent at 20 to 60 percent deleted on NQ**; at 10M it passes (below).
+
+**Inserts after a repack** (40 percent deleted, repacked, a server with indexing on, then every deleted row re-inserted in five batches of 214,518 with 90 s between, `bench/rv2/run.sh grow`): the
+trigger behaves. Each batch crossed 4 percent of the (now 1.61M-row) base and built a delta (7.1, 13.6, and 23.4 s for 214K, 429K, and 644K rows; the rows outside plus the delta reach half the base
+at the fourth batch) and a **merge** over everything started, installing 121 s later (2.47M rows, 32 slabs, retrained leaves), with a delta for the last batch (8.3 s). Recall@10 at the end, against the
+original all-rows truth, is 0.9603. So a repack leaves the delta and merge triggers intact, and they come sooner because they are shares of the shrunken base.
+
+### Step 3: 10M (40 percent deleted, one m7i.2xlarge)
+
+A private copy of the retained checkpoint; 3,999,238 rows deleted (`id % 5 < 2`, sparing the 2,000 oracle truth ids, so the oracle's exact top 10 is still the live truth and recall is exact over the
+oracle's 200 queries). The delete itself took 22 minutes at 10M, one request per 200K ids.
+
+| | Masked | Repack | Full recluster (today's masked rebuild) |
+| --- | --- | --- | --- |
+| Maintenance wall time | | **68.0 s** | 1,554.9 s (**22.9 times** slower) |
+| Bytes written / read | | 13.35 GB / 22.09 GB | 25.74 GB / about 75.7 GB (page cache included) |
+| Peak RSS | | 2.07 GB | 1.44 GB |
+| Settled store | 46.17 GB | 37.36 GB | 37.46 GB |
+| Leaves | 15,611 of 640 rows | 15,611 (about 384 rows) | 29,986 of 200 rows |
+| Recall@10, 200 queries | 0.970 | 0.974 | 0.9785 |
+| Warm p50 / p90 ms | 4.27 / 5.30 | 3.90 / 4.91 | 4.82 / 5.90 |
+| Cold p50 / p90 ms, three runs | 64.5 / 156.0; 63.0 / 171.6; 62.7 / 154.7 | 58.4 / 165.8; 58.7 / 157.4; 57.8 / 159.5 | 80.2 / 250.3; 80.4 / 244.4; 79.9 / 250.5 |
+
+Against the rebuild: 22.9 times faster (the bar was 3), half the bytes, cold p90 **36 percent lower** (median 159.5 against 250.3); recall 0.0045 lower, which is 9 of 2,000 neighbor slots and about the
+spread of a 200-query run, so it misses "not lower" in the letter. Against the masked tier, recall is higher (+0.004), warm p90 is lower, and cold p90 is within 2.2 percent (median 159.5 against 156.0), inside
+the 3 percent bar. **Lead (the coordinator asked for it noted):** the rebuild's cold p90 of 250 ms is not the repack's concern but a finding about the rebuild: under 10M rows `target_leaf_rows` picks 200-row leaves, which
+makes 30,000 leaves where the 640-row layout measured best at 10M, so deleting a tenth of a 10M tier today moves its leaf size from the regime that won at that scale to the one that did not. The repack keeps the 640-row leaves
+(384 live rows each), and the retrain rule only rebuilds past half the training rows, so a shrinking 10M tier is no longer pushed into the 200-row regime by a delete.
+
+### Why the repack's q/s is lower than the masked tier's (explained; not the probe budget)
+
+At default settings a repacked tier serves 948 q/s against the masked tier's 1,231 at 10 percent (and 1,006 against 1,225 at 40). The recluster, a fresh tier with no mask at all, serves 945 and 1,156: the repack matches it.
+The cause is a code path, not the layout. A tier with no mask is eligible for the compiled warm path (`warm_eligible = mask.is_none()` in `ann.rs`, `warm_ann.rs`), and a masked tier is not.
+Switching that path off (an experiment-only environment check, not committed), same hosts, same arms:
+
+| Deleted, 16 clients | Masked | Repack, warm path on | Repack, warm path off | Recluster, on / off |
+| --- | ---: | ---: | ---: | --- |
+| 10% (EC2, 3 GiB cache) | 1,203 to 1,241 | 936 to 948 | 1,288 (np 56: 1,365 at recall 0.9568) | 954 / 1,302 |
+| 40% (EC2) | 1,209 to 1,225 | 989 to 1,006 | 1,334 (np 56: 1,426 at recall 0.9617) | 1,129 / 1,590 |
+| 10% (EC2, 12 GiB cache) | 1,226 to 1,234 | 916 | 1,285 | 975 / 1,284 |
+| 10% (Mac mini M4, 3 GiB, two runs) | 2,058 to 2,066 | 1,718 to 1,727 | 2,038 to 2,098 | |
+| 10% (Mac mini M4, 10 GiB) | 1,817 | 1,796 | 2,108 | |
+
+With the path off, a repack is **4 to 7 percent faster than the masked tier at 10 percent and 16 to 18 percent faster at 40 (at higher recall, 0.9617 against 0.9571)** on EC2, and equal to it on the M4 (2,038 to 2,098 against 2,058 to 2,066, at higher recall). The
+profile shows the compiled path spending its extra time in `FastQuery::reset` (10.8 percent against 5.5 percent for the plain path's `FastQuery::new`) and in the per-slab resident scans (32 slabs), about 37 percent more CPU per
+query at 16 clients (the plain path's throughput is 1.19 to 1.41 times the compiled path's). It declines (`leaf_missing`, `exact_row_missing`) on the first pass and then serves the second pass's queries, and is still slower than the plain path; a bigger cache does not change that.
+This is the path every freshly rebuilt tier already takes, so it is the same cost the masked rebuild imposes at 20 percent and above today; the repack only makes it reachable at lower shares. I did not touch it: it is outside this round's files and it moves every
+mask-free tier's numbers. Hence the trigger stays at 20 percent (no new regression), and **lowering `REPACK_SHARE` to 0.10 is one constant once the compiled path is no slower than the plain one** (the repack wins at matched recall
+from 10 percent with the path off, by 4 to 7 percent in q/s and 0.002 in recall at 10 percent).
+
+### What changed
+
+- `auto_recluster.rs`: `next_tier` now returns, after merge and delta, `shrunk` (base live rows under half of `coarse_rows`: a base rebuild with new coarse cells over the live rows, `target(..., retrain)`) and otherwise `repack` at
+  `REPACK_SHARE` (0.20) masked. The `masked` reason, `MASKED_SHARE`, and the rebuild it started are gone. A tier built before `coarse_rows` was recorded only repacks. `Layout` carries the trained rows.
+- `slab_repack.rs`: the doc comment and the trigger, shrunk-rebuild, delete-before-install, write-after, and emptied-slab tests. `docs/design/auto-recluster.md` describes the one path and the rule. The foreground `Engine::recluster` (examples, tests) is unchanged.
+- **SPEC 25** (for Kyle, not edited by me): "deletes are reclaimed by one path, the slab repack, at 20 percent masked; a base that lost half its training rows is rebuilt; no setting".
+
+### Leads for the coordinator
+
+1. **The compiled warm path is slower than the plain path for mask-free tiers on NQ** (16 to 29 percent of q/s, both on x86 and on the M4, with 3, 10, and 12 GiB caches). It costs every recluster tier, not only a repacked one; the table above and `perf` profiles
+   (`FastQuery::reset` per slab, 10.8 percent) are the starting point. Fixing it unblocks `REPACK_SHARE` at 0.10 and would speed up every tier the system builds.
+2. A leaf-merge repack (merge the small leaves of a slab and re-encode only those) would close the 5 to 9 percent matched-recall gap and the cold p90 gap at 20 to 60 percent without a retrain; the one-bit codes are per leaf center, so it re-encodes the merged leaves, not the slab.
+3. The rebuild at 10M moves a tier from 640-row to 200-row leaves once it falls under 10M rows (cold p90 250 against 159 ms above).
+
+### Cost
+
+Two m7i.2xlarge hosts on demand (about 0.40 US dollars an hour each) for about 3.3 and 2.1 hours, a 450 to 500 GiB gp3 volume each, plus one 11.8 GB staged object in this account's bucket for about 25 minutes (copied to the Mac mini, deleted): about 4 US dollars in all.
+Both instances are terminated, the security group and key pair are gone, `tmp/rv2/` is empty, and the Mac mini's run directory is deleted.
+
+### Round RV2b addendum: review fixes
+
+- **GC protection.** A staged repack's directory and pages are written under `segments/ann-dir3-*`, outside the
+  job's build-record prefix, and nothing held them. The staged tier now has a hold (the adoption hold's build
+  record naming every object, refreshed until the install has an outcome), and a repack that errors or is
+  dropped withdraws its staged tier. `gc_while_a_repacked_tier_is_staged_keeps_its_objects` runs GC with zero
+  retention between staging and the install, and fails without the hold.
+- **`RETRAIN_SHARE` counts the leaves' training rows.** `coarse_rows` is carried through merges and reused cells,
+  while leaves are retrained on every base build, so the rule was wrong both ways. A new additive `SlabSet`
+  field, `leaf_rows` (skipped when zero; zero means unknown, so such a tier only repacks), records them. Note for
+  the merge: `SlabSet` denies unknown fields, so a binary older than this change cannot read a manifest whose
+  base carries `leaf_rows` (the same cost `coarse_rows` had when it was added). The `decide` unit test now models
+  a real repack (covered rows unchanged, slab rows shrunk).
+- **Trigger progress.** A repack that finds no tier to rewrite backs the same manifest generation off for an
+  hour; a tier with no live row no longer stops a later tier from being repacked (an all-dead delta is still
+  retired only by a merge or compaction). A slab of densely numbered rows (a one-slab tier of a fresh namespace)
+  or of a vector too short to pad to eight lanes cannot be repacked in place (the 409 forever); those tiers now
+  take the base rebuild, foreground and background (`every_layout_a_slab_build_makes_can_be_repacked`). Slab
+  builds never make flat sections.
+- **Lost publication reply.** A replacing tier already installed is reported as installed instead of
+  superseded; a coverage mismatch is discarded (unit test for both).
+- Not added: a mid-build delete on a tier rebased through lineage, and a compaction between the snapshot and
+  `start_job` end to end (the coverage discard is covered by the unit test above).
 
 ## Round XB1: certified BF16 matrix kernels on x86 (safe, identical, 1.02 to 1.04 times recluster and 1.08 to 1.12 times bulk ingest; the 1.3 bar is not met)
 

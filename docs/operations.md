@@ -632,6 +632,12 @@ manifests, segments, WAL slots, and WAL payloads. Keep the configured break-glas
 separately; it is never stored in the bucket. Enable provider versioning or snapshot retention where
 available. Treat backups as sensitive because they contain documents and key hashes.
 
+On a versioned bucket, the objects blowfish's GC deletes stay behind as noncurrent versions, so
+the bucket keeps every byte that compaction, reclustering, and repacks replace, and storage grows
+well past the live data after heavy rewrites. Add a lifecycle rule that expires noncurrent versions
+after your recovery window (for example 7 days) and removes expired delete markers. Never expire current
+versions (see the lifecycle warning above).
+
 For a portable, consistent backup today, stop every writer and background mutator, wait for shutdown,
 then copy the complete prefix or snapshot the backing volume. An arbitrary live recursive copy is
 not guaranteed to be a consistent point in time, particularly during namespace deletion or GC.

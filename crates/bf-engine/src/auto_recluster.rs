@@ -43,9 +43,23 @@ const BASE_GAIN: f64 = 1.25;
 const DELTA_SHARE: f64 = 0.04;
 const DELTA_GROWTH: f64 = 0.25;
 /// The delta (with the rows outside it) merges into a new base at this share of the base, and
-/// the tiers are rebuilt once deletes and updates mask this share of their rows.
+/// the tiers' leaves are retrained once deletes and updates have taken this share of the rows
+/// the base was trained over (`RETRAIN_SHARE`).
 const MERGE_SHARE: f64 = 0.5;
-const MASKED_SHARE: f64 = 0.2;
+/// Deletes and updates are reclaimed by rewriting a tier's slabs without the dead rows
+/// (`slab_repack.rs`: same leaves, codes, and live vectors, no retraining) once a tier's rows are
+/// this much masked: the share at which the rebuild this replaces started. Round RV2 measured the
+/// repack paying for itself in bytes from a tenth of a tier, but a tier without a mask takes the
+/// compiled warm path, which costs NQ 16 to 29 percent of its throughput at default settings
+/// against the plain path a masked tier takes (the same cost a freshly built tier pays), so a
+/// lower share waits for that path to be fixed.
+pub(crate) const REPACK_SHARE: f64 = 0.20;
+/// Repacking keeps the leaves, so each one holds fewer rows as rows go (round RV2: at matched
+/// recall a repacked NQ tier costs 5 to 9 percent of throughput from 20 to 60 percent deleted,
+/// and 23 at 80). Once the base holds this share fewer rows than its leaves were trained
+/// over, the tiers are rebuilt instead (a base over the live rows, with new coarse cells and
+/// leaves).
+pub(crate) const RETRAIN_SHARE: f64 = 0.5;
 /// A merge retrains the coarse cells once the rows have grown this many times past the rows
 /// they were trained over.
 const COARSE_GROWTH: u64 = 4;
@@ -55,6 +69,10 @@ const BULK_WINDOW: Duration = Duration::from_secs(300);
 /// deliberately shorter than the history window: a completed load must not wait five minutes.
 const LOAD_QUIET: Duration = Duration::from_secs(2);
 /// How soon a deferred evaluation runs again, though nothing was published since.
+/// How long the same manifest generation waits to be evaluated again after a repack found no tier
+/// it can rewrite (the trigger's masked estimate counts dead rows outside the tiers too). A new
+/// generation is evaluated at once.
+pub(crate) const RETRY_NO_REPACK: Duration = Duration::from_secs(3600);
 const RETRY_DEFERRED: Duration = Duration::from_secs(60);
 /// How soon a failed build is tried again.
 const RETRY_FAILED: Duration = Duration::from_secs(600);
@@ -133,6 +151,8 @@ impl Kind {
 pub(crate) struct Layout {
     pub covered_rows: u64,
     pub base_rows: u64,
+    /// Rows the base's leaves were trained over (0 when unknown).
+    pub trained_rows: u64,
     pub delta_rows: u64,
     pub uncovered_rows: u64,
     pub uncovered_segments: usize,
@@ -172,6 +192,7 @@ pub(crate) fn layout(
     let mut out = Layout {
         covered_rows,
         base_rows: tiers.first().map_or(0, SlabSet::rows),
+        trained_rows: tiers.first().map_or(0, |b| b.leaf_rows),
         delta_rows: tiers.iter().skip(1).map(SlabSet::rows).sum(),
         uncovered_rows,
         uncovered_segments: uncovered.len(),
@@ -258,8 +279,9 @@ pub(crate) fn decide(
 
 /// With a base installed: a merge once the delta and the rows outside it reach half the base, a
 /// delta once the rows outside the tiers reach [`DELTA_SHARE`] of the base and
-/// [`DELTA_GROWTH`] of the delta, a new base once [`MASKED_SHARE`] of the tiers' rows are
-/// masked, and otherwise nothing.
+/// [`DELTA_GROWTH`] of the delta, a new base (`shrunk`) once the base's live rows are
+/// [`RETRAIN_SHARE`] below the rows its leaves were trained over, a repack once [`REPACK_SHARE`] of
+/// the tiers' rows are masked, and otherwise nothing.
 fn next_tier(l: &Layout) -> Option<&'static str> {
     let (base, delta, outside) = (
         l.base_rows as f64,
@@ -272,13 +294,19 @@ fn next_tier(l: &Layout) -> Option<&'static str> {
     if delta + outside >= MERGE_SHARE * base {
         return Some("merge");
     }
-    // A delta first: it takes seconds and covers the new rows, where a masked rebuild takes as
-    // long as a base build, and steady updates would otherwise leave their rows outside the
-    // tiers for all of it.
+    // A delta first: it takes seconds and covers the new rows, where a rebuild takes as long as a
+    // base build, and steady updates would otherwise leave their rows outside the tiers for all
+    // of it.
     if l.uncovered_rows > 0 && outside >= (DELTA_SHARE * base).max(DELTA_GROWTH * delta) {
         return Some("delta");
     }
-    (l.masked_rows as f64 >= MASKED_SHARE * l.covered_rows as f64).then_some("masked")
+    // The base's live rows, over the rows its leaves were trained over (all of the masked rows
+    // are taken as the base's: a delta is small beside it).
+    let live = l.base_rows.saturating_sub(l.masked_rows) as f64;
+    if l.trained_rows > 0 && live < (1.0 - RETRAIN_SHARE) * l.trained_rows as f64 {
+        return Some("shrunk");
+    }
+    (l.masked_rows as f64 >= REPACK_SHARE * l.covered_rows as f64).then_some("repack")
 }
 
 /// The trigger while a base builds over `building`: a delta over the rows outside it, once they
@@ -352,8 +380,15 @@ pub(crate) struct Target {
 }
 
 /// The build `kind` makes for `attr` over `manifest`. A delta leaves out the segments of a base
-/// building beside it (`building`).
-fn target(manifest: &Manifest, attr: &str, kind: Kind, building: &BTreeSet<String>) -> Target {
+/// building beside it (`building`). A base that `retrain`s trains its coarse cells again, over
+/// the rows that are live now, instead of reusing the old base's.
+fn target(
+    manifest: &Manifest,
+    attr: &str,
+    kind: Kind,
+    building: &BTreeSet<String>,
+    retrain: bool,
+) -> Target {
     let tiers = manifest
         .ann_tiers
         .get(attr)
@@ -398,7 +433,7 @@ fn target(manifest: &Manifest, attr: &str, kind: Kind, building: &BTreeSet<Strin
             segments: manifest.segments.clone(),
             coarse: base
                 .and_then(|b| b.coarse.clone().map(|f| (f, b.coarse_rows)))
-                .filter(|(_, rows)| all <= rows.saturating_mul(COARSE_GROWTH)),
+                .filter(|(_, rows)| !retrain && all <= rows.saturating_mul(COARSE_GROWTH)),
         },
     }
 }
@@ -408,6 +443,9 @@ pub(crate) struct Pending {
     attr: String,
     set: SlabSet,
     kind: Kind,
+    /// A repacked tier replaces, in place, the installed tier with this directory key (and
+    /// covers no new rows); it is discarded if that tier is gone by the time it installs.
+    replaces: Option<String>,
     built_at: Instant,
     outcome: tokio::sync::watch::Sender<Option<bool>>,
 }
@@ -497,6 +535,13 @@ impl Jobs {
             entry.1 = Some(Instant::now() + wait);
         }
     }
+    /// Like [`Self::retry_later`], but never earlier than a retry already set.
+    pub(crate) fn retry_at_least(&self, ns: &str, wait: Duration) {
+        if let Some(entry) = self.lock().evaluated.get_mut(ns) {
+            let at = Instant::now() + wait;
+            entry.1 = Some(entry.1.map_or(at, |old| old.max(at)));
+        }
+    }
     /// Take the namespace's waiting tier (a base before a delta) for installation in `manifest`.
     /// Returns a guard that puts it back unless [`Installing::published`] is called, or `None`
     /// when there is none (or it was dropped: its covered segments changed, the base covers its
@@ -514,6 +559,53 @@ impl Jobs {
         if pending.built_at.elapsed() > INSTALL_TIMEOUT {
             discard(ns, &pending, "timeout");
             return None;
+        }
+        if let Some(replaces) = pending.replaces.clone() {
+            let mut installed = manifest
+                .ann_tiers
+                .get(&pending.attr)
+                .cloned()
+                .unwrap_or_default();
+            let Some(at) = installed.iter().position(|t| t.dir.key == replaces) else {
+                // A publication whose reply was lost already installed this tier: its outcome is
+                // success, not a supersession.
+                if installed.iter().any(|t| t.dir.key == pending.set.dir.key) {
+                    let _ = pending.outcome.send(Some(true));
+                    return None;
+                }
+                discard(ns, &pending, "superseded");
+                return None;
+            };
+            // The tier covers segments as they were at its snapshot: a merge since then
+            // (compaction was protected only once its job registered) invalidates its rows.
+            let present: HashMap<&str, u32> = manifest
+                .segments
+                .iter()
+                .map(|s| (s.id.as_str(), s.row_count))
+                .collect();
+            if !pending
+                .set
+                .covered
+                .iter()
+                .all(|c| present.get(c.segment.as_str()) == Some(&c.rows))
+            {
+                discard(ns, &pending, "coverage");
+                return None;
+            }
+            let old = std::mem::replace(&mut installed[at], pending.set.clone());
+            // Slabs the repack left alone, and the cells, are in both tiers and stay.
+            let kept: BTreeSet<String> = installed.iter().flat_map(tier_keys).collect();
+            for key in tier_keys(&old) {
+                if !kept.contains(&key) {
+                    crate::indexer::retire(manifest, key);
+                }
+            }
+            manifest.ann_tiers.insert(pending.attr.clone(), installed);
+            return Some(Installing {
+                jobs: self,
+                ns: ns.to_string(),
+                pending: Some(pending),
+            });
         }
         let live: HashMap<&str, u32> = manifest
             .segments
@@ -606,6 +698,18 @@ impl Jobs {
         kind: Kind,
         age: Duration,
     ) -> tokio::sync::watch::Receiver<Option<bool>> {
+        self.stage_replacing(ns, attr, set, kind, age, None)
+    }
+    /// [`Self::stage`] for a tier that replaces the installed tier `replaces` in place.
+    pub(crate) fn stage_replacing(
+        &self,
+        ns: &str,
+        attr: &str,
+        set: SlabSet,
+        kind: Kind,
+        age: Duration,
+        replaces: Option<String>,
+    ) -> tokio::sync::watch::Receiver<Option<bool>> {
         let (outcome, rx) = tokio::sync::watch::channel(None);
         let mut state = self.lock();
         state.building.remove(&(ns.to_string(), kind));
@@ -615,6 +719,7 @@ impl Jobs {
                 attr: attr.to_string(),
                 set,
                 kind,
+                replaces,
                 // A tier adopted from an earlier run has been waiting since its record was written.
                 built_at: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
                 outcome,
@@ -677,6 +782,13 @@ pub(crate) struct Job {
     jobs: Option<(std::sync::Arc<crate::Inner>, String, Kind)>,
 }
 impl Job {
+    pub(crate) async fn finish_job(self, store: &bf_storage::Storage, ns: &str) {
+        self.finish(store, ns).await;
+    }
+    /// This build's ID.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
     /// The ID prefix of this build's slabs (`ns/<ns>/slabs/<prefix>...` holds its objects).
     pub(crate) fn slab_prefix(&self) -> &str {
         &self.slab_prefix
@@ -772,7 +884,7 @@ pub(crate) fn building() -> bool {
 
 /// Memory a slab build may use: the budget after the block cache, the decoded cache, the
 /// unindexed limit, and a segment build if one is running, as rows of a slab; `None` below the floor.
-fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
+pub(crate) fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
     let config = &engine.0.config;
     let (cache, _) = engine.0.store.cache_limits();
     let in_flight = if INDEXING.load(Ordering::Acquire) > 0 {
@@ -1044,7 +1156,10 @@ impl Engine {
                 "recluster: starting a build"
             );
             let stop = engine.0.stop.clone();
-            let Some(result) = stop.run(engine.background_build(&ns, &attr, why)).await else {
+            let Some(result) = stop
+                .run(engine.background_build(&ns, &attr, why, false))
+                .await
+            else {
                 // Its record stays until it is stale; the next start builds again.
                 tracing::info!(
                     namespace = ns.as_str(),
@@ -1061,7 +1176,7 @@ impl Engine {
                     "recluster: tier installed"
                 ),
                 // Deferred (memory, disk, or another lease holder), or discarded.
-                Ok(None) => engine.0.jobs.retry_later(&ns, RETRY_DEFERRED),
+                Ok(None) => engine.0.jobs.retry_at_least(&ns, RETRY_DEFERRED),
                 Err(e) => {
                     engine.0.jobs.retry_later(&ns, RETRY_FAILED);
                     metrics::counter!("blowfish_recluster_builds_total", "outcome" => "failed")
@@ -1072,11 +1187,12 @@ impl Engine {
         });
     }
 
-    async fn background_build(
+    pub(crate) async fn background_build(
         &self,
         ns: &str,
         attr: &str,
         why: &'static str,
+        drive: bool,
     ) -> Result<Option<recluster::ReclusterReport>, ApiError> {
         let wal = Wal::new(self.0.store.clone(), ns).map_err(log_error)?;
         let Some((_, manifest)) = wal.latest_manifest().await.map_err(log_error)? else {
@@ -1092,12 +1208,21 @@ impl Engine {
         {
             return Ok(None);
         }
+        // A tier whose layout the repack does not rewrite takes the base rebuild instead.
+        let why = if why == "repack" {
+            match self.background_repack(ns, attr, &manifest).await? {
+                crate::slab_repack::Outcome::Done(report) => return Ok(report),
+                crate::slab_repack::Outcome::Rebuild => "shrunk",
+            }
+        } else {
+            why
+        };
         let kind = Kind::of(why);
         let building = match kind {
             Kind::Delta => self.0.jobs.building_base(ns).unwrap_or_default(),
             Kind::Base => BTreeSet::new(),
         };
-        let target = target(&manifest, attr, kind, &building);
+        let target = target(&manifest, attr, kind, &building, why == "shrunk");
         if target.segments.is_empty() {
             return Ok(None);
         }
@@ -1133,7 +1258,7 @@ impl Engine {
             max_slab_rows,
             "recluster: building"
         );
-        self.build_and_install(ns, &manifest, &target, &opts, false)
+        self.build_and_install(ns, &manifest, &target, &opts, drive)
             .await
             .map(Some)
     }
@@ -1231,7 +1356,7 @@ impl Engine {
 
     /// Register a build: its covered segments (compaction leaves them alone) and its first build
     /// record (written before any object is uploaded), refreshed every [`RECORD_INTERVAL`].
-    async fn start_job(
+    pub(crate) async fn start_job(
         &self,
         ns: &str,
         kind: Kind,
@@ -1331,7 +1456,7 @@ impl Engine {
                 (acquire(kind).await, kind, BTreeSet::new())
             }
         };
-        let target = target(&manifest, &opts.attribute, kind, &building);
+        let target = target(&manifest, &opts.attribute, kind, &building, false);
         if target.segments.is_empty() {
             return Err(ApiError::new(
                 409,
@@ -1358,13 +1483,13 @@ impl Engine {
 }
 
 /// Count and log a deferred build.
-fn defer(ns: &str, reason: &'static str, numbers: Option<Layout>) {
+pub(crate) fn defer(ns: &str, reason: &'static str, numbers: Option<Layout>) {
     metrics::counter!("blowfish_recluster_deferred_total", "reason" => reason).increment(1);
     tracing::info!(namespace = ns, reason, numbers = ?numbers, "recluster: deferred");
 }
 
 /// Clears its build slots when a build ends, however it ends.
-struct Running(Vec<Kind>);
+pub(crate) struct Running(Vec<Kind>);
 impl Drop for Running {
     fn drop(&mut self) {
         for kind in &self.0 {
@@ -1375,7 +1500,7 @@ impl Drop for Running {
 
 /// Take the build slot of `kind`, waiting for the build holding it (and for a base, until no
 /// delta runs).
-async fn acquire(kind: Kind) -> Running {
+pub(crate) async fn acquire(kind: Kind) -> Running {
     loop {
         if !(kind == Kind::Base && DELTA_RUNNING.load(Ordering::Acquire))
             && !slot(kind).swap(true, Ordering::AcqRel)
@@ -1631,6 +1756,64 @@ mod tests {
         .unwrap()
     }
 
+    /// A repacked tier whose publication succeeded but whose reply was lost is already installed:
+    /// the next pass reports success, not a supersession. A tier built over segments that a
+    /// merge changed before its job registered is discarded for coverage.
+    #[test]
+    fn a_replacing_tier_already_installed_succeeds_and_a_changed_coverage_is_discarded() {
+        let covered = [("s0", 100)];
+        let old = tier(&covered, 1);
+        let mut new = tier(&covered, 1);
+        new.dir.key = "new".into();
+        let jobs = Jobs::default();
+        let mut manifest = Manifest {
+            format_version: 1,
+            schema: bf_types::Schema::new(),
+            distance_metric: Default::default(),
+            id_type: bf_types::AttributeType::Scalar(bf_types::ScalarType::Uint),
+            created_at: chrono::Utc::now(),
+            indexed_through: 0,
+            indexer_epoch: 1,
+            deleted: false,
+            segments: vec![segment("s0", 100)],
+            stats: Default::default(),
+            text_stats: None,
+            ann_dirs: Default::default(),
+            ann_tiers: Default::default(),
+            lineage: Default::default(),
+            updated_at: None,
+            retired: vec![],
+            checkpoints: vec![],
+            pruned_through: 0,
+            bulk_load_at: None,
+            root: false,
+        };
+        manifest.ann_tiers.insert("v".into(), vec![new.clone()]);
+        let rx = jobs.stage_replacing(
+            "n",
+            "v",
+            new.clone(),
+            Kind::Base,
+            Duration::ZERO,
+            Some(old.dir.key.clone()),
+        );
+        assert!(jobs.install("n", &mut manifest).is_none());
+        assert_eq!(*rx.borrow(), Some(true));
+
+        manifest.ann_tiers.insert("v".into(), vec![old.clone()]);
+        manifest.segments = vec![segment("s0", 90)];
+        let rx = jobs.stage_replacing(
+            "n",
+            "v",
+            new,
+            Kind::Base,
+            Duration::ZERO,
+            Some(old.dir.key.clone()),
+        );
+        assert!(jobs.install("n", &mut manifest).is_none());
+        assert_eq!(*rx.borrow(), Some(false));
+    }
+
     #[test]
     fn beside_a_base_build_only_rows_outside_it_get_a_delta() {
         let mut base = tier(
@@ -1804,33 +1987,84 @@ mod tests {
     }
 
     #[test]
-    fn a_base_whose_rows_are_a_fifth_masked_is_rebuilt() {
+    fn deleted_rows_are_repacked_and_a_base_under_half_its_training_rows_is_rebuilt() {
         let segments: Vec<_> = (0..4).map(|i| segment(&format!("s{i}"), 100_000)).collect();
+        let covered = [
+            ("s0", 100_000),
+            ("s1", 100_000),
+            ("s2", 100_000),
+            ("s3", 100_000),
+        ];
+        let mut base = tier(&covered, 1);
+        base.leaf_rows = 400_000;
         let mut tiers = std::collections::BTreeMap::new();
-        tiers.insert(
-            "v".to_string(),
-            vec![tier(
-                &[
-                    ("s0", 100_000),
-                    ("s1", 100_000),
-                    ("s2", 100_000),
-                    ("s3", 100_000),
-                ],
-                1,
-            )],
-        );
-        let at = |live| decide(&segments, &tiers, &[], Some(live), false, false);
-        assert_eq!(at(400_000).0, Decision::Nothing);
-        assert_eq!(at(330_000).0, Decision::Nothing);
-        let (decision, numbers) = at(320_000);
-        assert_eq!(decision, Decision::Build("v".into(), "masked"));
-        assert_eq!(numbers.unwrap().masked_rows, 80_000);
+        tiers.insert("v".to_string(), vec![base]);
+        let at = |tiers: &std::collections::BTreeMap<String, Vec<SlabSet>>, live| {
+            decide(&segments, tiers, &[], Some(live), false, false)
+        };
+        assert_eq!(at(&tiers, 400_000).0, Decision::Nothing);
+        // Below a fifth masked, the dead rows stay. From there, the slabs are repacked without
+        // them, until the base holds under half the rows its leaves were trained over: then the
+        // tier is rebuilt.
+        assert_eq!(at(&tiers, 321_000).0, Decision::Nothing);
+        assert_eq!(at(&tiers, 320_000).0, Decision::Build("v".into(), "repack"));
+        assert_eq!(at(&tiers, 200_000).0, Decision::Build("v".into(), "repack"));
+        let (decision, numbers) = at(&tiers, 199_000);
+        assert_eq!(decision, Decision::Build("v".into(), "shrunk"));
+        assert_eq!(numbers.unwrap().masked_rows, 201_000);
+        // A repack keeps the segments' rows covered and the leaves' training rows, and shrinks
+        // only the slabs: a tier already repacked once (to 320,000 rows) counts the earlier
+        // deletes, so a small further delete can tip it into a rebuild.
+        let mut repacked = tier(&covered, 1);
+        repacked.leaf_rows = 400_000;
+        repacked.slabs[0].row_count = 320_000;
+        tiers.insert("v".to_string(), vec![repacked]);
+        assert_eq!(at(&tiers, 320_000).0, Decision::Nothing);
+        assert_eq!(at(&tiers, 250_000).0, Decision::Build("v".into(), "repack"));
+        assert_eq!(at(&tiers, 190_000).0, Decision::Build("v".into(), "shrunk"));
+        // A tier that does not know its leaves' training rows (built before they were recorded)
+        // repacks and never rebuilds for shrinking.
+        let mut unknown = tier(&covered, 1);
+        unknown.leaf_rows = 0;
+        tiers.insert("v".to_string(), vec![unknown]);
+        assert_eq!(at(&tiers, 150_000).0, Decision::Build("v".into(), "repack"));
+        // Coarse cells trained at 100,000 rows and carried through merges say nothing about the
+        // leaves: a base of 400,000 rows (leaves trained over all of them) is not "shrunk" at
+        // 300,000 live rows, and one whose leaves were trained over 400,000 is "shrunk" at
+        // 190,000 whatever its coarse rows.
+        let mut carried = tier(&covered, 1);
+        carried.coarse_rows = 100_000;
+        carried.leaf_rows = 400_000;
+        tiers.insert("v".to_string(), vec![carried.clone()]);
+        assert_eq!(at(&tiers, 300_000).0, Decision::Build("v".into(), "repack"));
+        assert_eq!(at(&tiers, 190_000).0, Decision::Build("v".into(), "shrunk"));
+        carried.leaf_rows = 100_000;
+        carried.coarse_rows = 400_000;
+        tiers.insert("v".to_string(), vec![carried]);
+        assert_eq!(at(&tiers, 100_000).0, Decision::Build("v".into(), "repack"));
         // Rows outside the tier are live rows the tier does not mask.
+        let mut base = tier(
+            &[
+                ("s0", 100_000),
+                ("s1", 100_000),
+                ("s2", 100_000),
+                ("s3", 100_000),
+            ],
+            1,
+        );
+        base.leaf_rows = 400_000;
+        tiers.insert("v".to_string(), vec![base]);
         let mut more = segments.clone();
         more.push(segment("n", 10_000));
-        let (decision, numbers) = decide(&more, &tiers, &[], Some(340_000), false, false);
+        let (decision, numbers) = decide(&more, &tiers, &[], Some(405_000), false, false);
         assert_eq!(decision, Decision::Nothing);
         assert_eq!(numbers, None);
+        let (decision, numbers) = decide(&more, &tiers, &[], Some(341_000), false, false);
+        assert_eq!(decision, Decision::Nothing);
+        assert_eq!(numbers, None);
+        let (decision, numbers) = decide(&more, &tiers, &[], Some(320_000), false, false);
+        assert_eq!(decision, Decision::Build("v".into(), "repack"));
+        assert_eq!(numbers.unwrap().masked_rows, 90_000);
         // With both due, the delta goes first (steady updates mask the base as fast as they
         // write rows outside it).
         more.push(segment("m", 10_000));
