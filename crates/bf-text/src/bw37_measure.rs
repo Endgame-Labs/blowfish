@@ -106,7 +106,12 @@ fn bw37_measure() {
     // Reuse across a separate warm-up set: cache built by the even queries only.
     crate::scoring::BW37_ON.store(true, Relaxed);
     for r in &readers {
-        r.saturation(&stats, &params).scores.write().unwrap().map.clear();
+        r.saturation(&stats, &params)
+            .scores
+            .write()
+            .unwrap()
+            .map
+            .clear();
     }
     run(&readers, &warm, &stats, &params);
     let sizes = |readers: &[SegmentReader]| -> (usize, usize) {

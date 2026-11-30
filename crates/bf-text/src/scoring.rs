@@ -128,8 +128,10 @@ pub(crate) struct Saturation {
 }
 
 /// BW37 prototype switch (kill test only).
-pub(crate) static BW37_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(crate) static BW37_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+pub(crate) static BW37_ON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static BW37_CAP: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
 pub(crate) static BW37_STATS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -149,7 +151,11 @@ impl TermScores {
 }
 #[derive(Default)]
 pub(crate) struct TermScoreCache {
-    pub(crate) map: std::collections::HashMap<(u64, u64, u64), Arc<TermScores>, std::hash::BuildHasherDefault<OffsetHasher>>,
+    pub(crate) map: std::collections::HashMap<
+        (u64, u64, u64),
+        Arc<TermScores>,
+        std::hash::BuildHasherDefault<OffsetHasher>,
+    >,
     pub(crate) bytes: usize,
 }
 impl TermWeight {
