@@ -221,6 +221,9 @@ impl Disk {
             self.clock += 1;
             self.entries.insert(r.name.clone(), (r.size, self.clock));
             self.order.insert((self.clock, r.name));
+            // Blocks reserved together cannot evict each other while in flight, so a batch can
+            // overshoot the budget: settle it now that they can be evicted.
+            let _ = self.evict(0);
         } else {
             self.bytes -= r.size;
         }
@@ -387,5 +390,24 @@ mod tests {
         disk.commit(b, true);
         assert_eq!(disk.bytes, 2 * size);
         assert!(disk.locate(&digest("y")).is_none());
+    }
+
+    #[test]
+    fn a_batch_of_reservations_settles_back_within_the_budget() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let size = HEADER as u64 + 1000;
+        let mut disk = open(dir.path(), 2 * size);
+        let value = Bytes::from(vec![5u8; 1000]);
+        let batch: Vec<_> = (0..5)
+            .map(|i| disk.reserve(&digest(format!("b{i}")), 1000).unwrap())
+            .collect();
+        for r in &batch {
+            r.write(&value).unwrap();
+        }
+        for r in batch {
+            disk.commit(r, true);
+        }
+        assert!(disk.bytes <= 2 * size, "{} over the budget", disk.bytes);
+        assert_eq!(disk.entries.len(), 2);
     }
 }
