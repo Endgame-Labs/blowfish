@@ -1159,6 +1159,7 @@ impl Cache {
                                         entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
                                     new.quality = old.quality.clone();
                                     new.quality.restart_window();
+                                    new.quality.forget_failures();
                                     new.usable = old.usable;
                                     new.graph_ratio = old.graph_ratio;
                                     new.sampled = old.sampled;
@@ -1571,8 +1572,13 @@ fn pace(worker: usize) -> bool {
         }
     };
     drop(sample);
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get()) as f64 * 0.8;
-    cores - foreground - base as f64 >= (worker - base + 1) as f64
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    borrow_allowed(cores, foreground, base, worker)
+}
+/// Whether worker `worker` (at or beyond the `base` always-on ones) fits in the cores the foreground
+/// leaves: four fifths of `cores`, less `foreground` cores in use and the `base` workers.
+fn borrow_allowed(cores: usize, foreground: f64, base: usize, worker: usize) -> bool {
+    cores as f64 * 0.8 - foreground - base as f64 >= (worker - base + 1) as f64
 }
 impl Engine {
     async fn construct_hot_graph(
