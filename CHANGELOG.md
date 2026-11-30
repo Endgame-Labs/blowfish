@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.102] - 2026-11-30
+
+### Changed
+
+- **Phrase filters (`ContainsTokenSequence`) on common phrases are 1.41 to 1.74 times faster.** The matcher built a tree of rows and position lists for every term and then probed them, about half of its CPU. It now merges the terms' position streams in row order with reusable buffers. On 1M MS MARCO passages with a cold phrase cache, 16-client throughput rose 1.74 times for common two-word phrases and 1.41 times for three-word phrases, with 1.5 to 1.8 times less server CPU per query and identical results. Other query shapes are unchanged.
+
 ## [0.1.101] - 2026-11-30
 
 ### Changed
@@ -743,7 +749,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.101...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.102...HEAD
+[0.1.102]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.102
 [0.1.101]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.101
 [0.1.100]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.100
 [0.1.99]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.99

@@ -73,6 +73,13 @@ impl<'a> Decoder<'a> {
     }
 
     pub(super) fn document(&mut self, tf: u32) -> io::Result<Vec<(u32, u32)>> {
+        let mut out = Vec::new();
+        self.document_into(tf, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes the next document's positions into `out`, replacing its contents and reusing its allocation.
+    pub(super) fn document_into(&mut self, tf: u32, out: &mut Vec<(u32, u32)>) -> io::Result<()> {
         // Every occurrence consumes at least one byte, two for array blocks,
         // or eight for legacy blocks. Bound allocation before trusting TF.
         let minimum = if !self.compressed {
@@ -85,7 +92,8 @@ impl<'a> Decoder<'a> {
         if u64::from(tf) * minimum > (self.c.data.len() - self.c.at) as u64 {
             return Err(invalid("truncated positions"));
         }
-        let mut out = Vec::with_capacity(tf as usize);
+        out.clear();
+        out.reserve(tf as usize);
         let (mut element, mut position) = (0u32, 0u32);
         for _ in 0..tf {
             if self.compressed {
@@ -107,7 +115,7 @@ impl<'a> Decoder<'a> {
         if !out.windows(2).all(|p| p[0] <= p[1]) {
             return Err(invalid("unsorted positions"));
         }
-        Ok(out)
+        Ok(())
     }
 
     pub(super) fn finish(self) -> io::Result<()> {
