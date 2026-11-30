@@ -8,6 +8,10 @@ use super::{
 };
 use parking_lot::RwLock;
 use rayon::prelude::*;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 /// Reusable per-thread construction state. Nothing here allocates after warm-up.
 struct Work {
@@ -52,7 +56,7 @@ impl Work {
 pub(super) const DEGREE: usize = 32;
 /// Construction beam width, steered by one-bit Hamming distance. Round GB1 measured this
 /// matching or beating exact SQ8 steering at the same width on recall, with far fewer row reads.
-const BEAM: usize = 64;
+pub(super) const BEAM: usize = 64;
 #[derive(Clone, Copy)]
 pub(super) struct Neighbors {
     ids: [u32; DEGREE * 2],
@@ -136,14 +140,141 @@ pub(super) fn reservation(rows: u64, padded: u64, queries: u64) -> Option<u64> {
 pub(super) fn with_margin(bytes: u64) -> u64 {
     bytes.saturating_add(bytes / MARGIN_DIVISOR)
 }
-pub fn build(
+/// One link-construction pass over a slice of the insertion order.
+#[derive(Clone, Copy, Debug)]
+pub struct Pass {
+    /// DiskANN's alpha squared (see `Work::prune`).
+    pub alpha: f32,
+    /// Construction beam width.
+    pub beam: usize,
+    /// The slice of the shuffled insertion order this pass inserts, as fractions of the rows.
+    pub from: f64,
+    /// The end of that slice.
+    pub to: f64,
+    /// A point whose pruned list is shorter than `retry_below` searches again at `retry_beam`
+    /// (0 disables the retry).
+    pub retry_below: usize,
+    /// The wider beam of the retry.
+    pub retry_beam: usize,
+}
+impl Pass {
+    /// A pass over every row.
+    pub const fn full(alpha: f32, beam: usize) -> Self {
+        Self {
+            alpha,
+            beam,
+            from: 0.,
+            to: 1.,
+            retry_below: 0,
+            retry_beam: 0,
+        }
+    }
+}
+/// The passes of one build. Production runs [`Plan::production`].
+#[derive(Clone, Debug)]
+pub struct Plan {
+    /// The passes, in order.
+    pub passes: Vec<Pass>,
+}
+impl Plan {
+    /// Two full passes at beam 64: alpha 1.0, then 1.2.
+    pub fn production() -> Self {
+        Self {
+            passes: vec![Pass::full(1., BEAM), Pass::full(1.2, BEAM)],
+        }
+    }
+}
+/// What one pass spent, summed over its workers (CPU nanoseconds) with event counts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassProfile {
+    /// Wall seconds of the pass, closing prune included.
+    pub wall: f64,
+    /// The beam search (Hamming-steered).
+    pub search_ns: u64,
+    /// True distances for the expanded nodes.
+    pub dist_ns: u64,
+    /// The point's own write lock, the candidate pool, the prune, and the list replace.
+    pub own_ns: u64,
+    /// Reverse edges in all: lock waits, pushes, and the overflow prunes.
+    pub reverse_ns: u64,
+    /// Of `reverse_ns`: waiting to take the targets' write locks.
+    pub lock_wait_ns: u64,
+    /// Of `reverse_ns`: the overflow prunes (distances and prune together).
+    pub overflow_ns: u64,
+    /// The closing prune of lists above the degree bound.
+    pub cleanup_ns: u64,
+    /// Points inserted.
+    pub points: u64,
+    /// Searches repeated at the retry beam.
+    pub retries: u64,
+    /// Reverse edges that found the target's list full and pruned it.
+    pub overflows: u64,
+    /// Reverse edges appended to a list with room.
+    pub pushes: u64,
+    /// Scores made by the searches.
+    pub scores: u64,
+}
+/// Per-pass totals the workers add into when they finish.
+#[derive(Default)]
+struct Totals {
+    search: AtomicU64,
+    dist: AtomicU64,
+    own: AtomicU64,
+    reverse: AtomicU64,
+    lock_wait: AtomicU64,
+    overflow: AtomicU64,
+    points: AtomicU64,
+    retries: AtomicU64,
+    overflows: AtomicU64,
+    pushes: AtomicU64,
+    scores: AtomicU64,
+}
+#[derive(Default)]
+struct Local {
+    search: u64,
+    dist: u64,
+    own: u64,
+    reverse: u64,
+    lock_wait: u64,
+    overflow: u64,
+    points: u64,
+    retries: u64,
+    overflows: u64,
+    pushes: u64,
+    scores: u64,
+}
+struct Meter<'a> {
+    total: &'a Totals,
+    local: Local,
+}
+impl Drop for Meter<'_> {
+    fn drop(&mut self) {
+        let (t, l) = (self.total, &self.local);
+        t.search.fetch_add(l.search, Ordering::Relaxed);
+        t.dist.fetch_add(l.dist, Ordering::Relaxed);
+        t.own.fetch_add(l.own, Ordering::Relaxed);
+        t.reverse.fetch_add(l.reverse, Ordering::Relaxed);
+        t.lock_wait.fetch_add(l.lock_wait, Ordering::Relaxed);
+        t.overflow.fetch_add(l.overflow, Ordering::Relaxed);
+        t.points.fetch_add(l.points, Ordering::Relaxed);
+        t.retries.fetch_add(l.retries, Ordering::Relaxed);
+        t.overflows.fetch_add(l.overflows, Ordering::Relaxed);
+        t.pushes.fetch_add(l.pushes, Ordering::Relaxed);
+        t.scores.fetch_add(l.scores, Ordering::Relaxed);
+    }
+}
+fn ns(since: Instant) -> u64 {
+    since.elapsed().as_nanos() as u64
+}
+pub(super) fn build(
     v: &Codes,
     bits: &super::binary::Bits,
     entry: u32,
+    plan: &Plan,
     cancelled: &(impl Fn() -> bool + Sync),
-) -> crate::Result<(Vec<RwLock<Neighbors>>, [f64; 2])> {
+) -> crate::Result<(Vec<RwLock<Neighbors>>, Vec<PassProfile>)> {
     let n = v.scales.len();
-    let mut pass_seconds = [0.; 2];
+    let mut profiles = Vec::new();
     let degree = DEGREE.min(n.saturating_sub(1));
     let mut links = Vec::with_capacity(n);
     for i in 0..n {
@@ -172,82 +303,123 @@ pub fn build(
         seed ^= seed << 17;
         ids.swap(i, seed as usize % (i + 1));
     }
-    for (pass, alpha) in [1., 1.2].into_iter().enumerate() {
-        let pass_started = std::time::Instant::now();
-        ids.par_iter().for_each_init(
-            || Work::new(n),
-            |w, &point| {
+    for pass in &plan.passes {
+        let pass_started = Instant::now();
+        let totals = Totals::default();
+        let from = ((n as f64 * pass.from) as usize).min(n);
+        let to = ((n as f64 * pass.to) as usize).clamp(from, n);
+        ids[from..to].par_iter().for_each_init(
+            || {
+                (
+                    Work::new(n),
+                    Meter {
+                        total: &totals,
+                        local: Local::default(),
+                    },
+                )
+            },
+            |(w, m), &point| {
                 if cancelled() {
                     return;
                 }
-                w.expanded.clear();
-                let Work {
-                    search, expanded, ..
-                } = w;
                 let own = bits.row(point);
-                search.search_with(
-                    |id, out| {
-                        let row = links[id as usize].read();
-                        let row = row.as_slice();
-                        out[..row.len()].copy_from_slice(row);
-                        row.len()
-                    },
-                    entry,
-                    BEAM,
-                    |id| bits.distance(own, id),
-                    |id| bits.prefetch(id),
-                    |hit| expanded.push(hit),
-                    None,
-                );
-                // Steering used Hamming distance; the prune test needs true distances. Only the
-                // expanded nodes are measured, a small fraction of everything the search scored.
-                for i in 0..w.expanded.len() {
-                    if let Some(next) = w.expanded.get(i + 4) {
-                        v.prefetch(next.id);
+                let mut beam = pass.beam;
+                loop {
+                    let t = Instant::now();
+                    w.expanded.clear();
+                    let Work {
+                        search, expanded, ..
+                    } = w;
+                    let scored = search.search_with(
+                        |id, out| {
+                            let row = links[id as usize].read();
+                            let row = row.as_slice();
+                            out[..row.len()].copy_from_slice(row);
+                            row.len()
+                        },
+                        entry,
+                        beam,
+                        |id| bits.distance(own, id),
+                        |id| bits.prefetch(id),
+                        |hit| expanded.push(hit),
+                        None,
+                    );
+                    m.local.scores += scored as u64;
+                    m.local.search += ns(t);
+                    // Steering used Hamming distance; the prune test needs true distances. Only the
+                    // expanded nodes are measured, a small fraction of everything the search scored.
+                    let t = Instant::now();
+                    for i in 0..w.expanded.len() {
+                        if let Some(next) = w.expanded.get(i + 4) {
+                            v.prefetch(next.id);
+                        }
+                        let id = w.expanded[i].id;
+                        w.expanded[i].distance = v.between(point, id);
                     }
-                    let id = w.expanded[i].id;
-                    w.expanded[i].distance = v.between(point, id);
-                }
-                let mut current = links[point as usize].write();
-                // Candidates are unique, so only current neighbors they miss cost another score.
-                w.pool.clear();
-                w.pool.extend_from_slice(&w.expanded);
-                w.expanded.sort_unstable_by_key(|h| h.id);
-                for &id in current.as_slice() {
-                    if w.expanded.binary_search_by_key(&id, |h| h.id).is_err() {
-                        w.pool.push(Hit {
-                            id,
-                            distance: v.between(point, id),
-                        });
+                    m.local.dist += ns(t);
+                    let t = Instant::now();
+                    let mut current = links[point as usize].write();
+                    // Candidates are unique, so only current neighbors they miss cost another score.
+                    w.pool.clear();
+                    w.pool.extend_from_slice(&w.expanded);
+                    w.expanded.sort_unstable_by_key(|h| h.id);
+                    for &id in current.as_slice() {
+                        if w.expanded.binary_search_by_key(&id, |h| h.id).is_err() {
+                            w.pool.push(Hit {
+                                id,
+                                distance: v.between(point, id),
+                            });
+                        }
                     }
+                    w.prune(v, point, degree, pass.alpha);
+                    if pass.retry_beam > beam && w.picked.len() < pass.retry_below {
+                        // Too few links survived the short search: keep the old list and search
+                        // again, wider.
+                        drop(current);
+                        m.local.own += ns(t);
+                        m.local.retries += 1;
+                        beam = pass.retry_beam;
+                        continue;
+                    }
+                    current.replace(&w.picked);
+                    drop(current);
+                    m.local.own += ns(t);
+                    break;
                 }
-                w.prune(v, point, degree, alpha);
-                current.replace(&w.picked);
-                drop(current);
+                let t = Instant::now();
                 w.targets.clear();
                 w.targets.extend_from_slice(&w.picked);
                 for target in 0..w.targets.len() {
                     let neighbor = w.targets[target];
+                    let waited = Instant::now();
                     let mut incoming = links[neighbor as usize].write();
+                    m.local.lock_wait += ns(waited);
                     if incoming.as_slice().contains(&point) {
                         continue;
                     }
                     if incoming.as_slice().len() < degree * 2 {
                         incoming.push(point);
+                        m.local.pushes += 1;
                     } else {
+                        let over = Instant::now();
                         w.pool.clear();
                         w.pool
                             .extend(incoming.as_slice().iter().chain([&point]).map(|&id| Hit {
                                 id,
                                 distance: v.between(neighbor, id),
                             }));
-                        w.prune(v, neighbor, degree, alpha);
+                        w.prune(v, neighbor, degree, pass.alpha);
                         incoming.replace(&w.picked);
+                        m.local.overflow += ns(over);
+                        m.local.overflows += 1;
                     }
                 }
+                m.local.reverse += ns(t);
+                m.local.points += 1;
             },
         );
         super::check(cancelled)?;
+        let cleanup_ns = AtomicU64::new(0);
         links.par_iter().enumerate().for_each_init(
             || Work::new(0),
             |w, (point, row)| {
@@ -256,20 +428,37 @@ pub fn build(
                 }
                 let mut row = row.write();
                 if row.as_slice().len() > degree {
+                    let t = Instant::now();
                     w.pool.clear();
                     w.pool.extend(row.as_slice().iter().map(|&id| Hit {
                         id,
                         distance: v.between(point as u32, id),
                     }));
-                    w.prune(v, point as u32, degree, alpha);
+                    w.prune(v, point as u32, degree, pass.alpha);
                     row.replace(&w.picked);
+                    cleanup_ns.fetch_add(ns(t), Ordering::Relaxed);
                 }
             },
         );
         super::check(cancelled)?;
-        pass_seconds[pass] = pass_started.elapsed().as_secs_f64();
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        profiles.push(PassProfile {
+            wall: pass_started.elapsed().as_secs_f64(),
+            search_ns: get(&totals.search),
+            dist_ns: get(&totals.dist),
+            own_ns: get(&totals.own),
+            reverse_ns: get(&totals.reverse),
+            lock_wait_ns: get(&totals.lock_wait),
+            overflow_ns: get(&totals.overflow),
+            cleanup_ns: get(&cleanup_ns),
+            points: get(&totals.points),
+            retries: get(&totals.retries),
+            overflows: get(&totals.overflows),
+            pushes: get(&totals.pushes),
+            scores: get(&totals.scores),
+        });
     }
-    Ok((links, pass_seconds))
+    Ok((links, profiles))
 }
 
 #[cfg(test)]
@@ -342,7 +531,7 @@ mod tests {
         let checks = AtomicUsize::new(0);
         let bits = super::super::binary::Bits::new(&codes, &|| false).unwrap();
         let result = pool.install(|| {
-            build(&codes, &bits, 0, &|| {
+            build(&codes, &bits, 0, &Plan::production(), &|| {
                 checks.fetch_add(1, Ordering::Relaxed) >= 2000
             })
         });
@@ -350,7 +539,9 @@ mod tests {
             matches!(result, Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
         );
         assert!(checks.load(Ordering::Relaxed) >= 2000);
-        let (nodes, _) = pool.install(|| build(&codes, &bits, 0, &|| false)).unwrap();
+        let (nodes, _) = pool
+            .install(|| build(&codes, &bits, 0, &Plan::production(), &|| false))
+            .unwrap();
         assert_eq!(nodes.len(), n);
         assert!(std::mem::size_of::<RwLock<Neighbors>>() <= 280);
         for (id, row) in nodes.into_iter().enumerate() {

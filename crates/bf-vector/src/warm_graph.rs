@@ -14,6 +14,7 @@ pub use builder::HotGraphBuilder;
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+pub use vamana::{Pass, PassProfile, Plan};
 
 /// Rows of one scan chunk: the allowed rows split over two chunks per pool thread, but never
 /// below 8,192 rows, so a small scan stays on one thread and pays no fan-out.

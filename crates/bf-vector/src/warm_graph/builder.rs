@@ -163,7 +163,17 @@ impl HotGraphBuilder {
     }
     /// Build one monolithic R32/L64 SQ8 Vamana graph, with two passes and bounded adjacency.
     /// Construction checks cancellation between source rows, graph points, and bounded phases.
-    pub fn finish(mut self, cancelled: &(impl Fn() -> bool + Sync)) -> Result<HotGraph> {
+    pub fn finish(self, cancelled: &(impl Fn() -> bool + Sync)) -> Result<HotGraph> {
+        Ok(self.finish_with(&vamana::Plan::production(), cancelled)?.0)
+    }
+    /// [`HotGraphBuilder::finish`] with the passes given, and what each pass spent. Measurement
+    /// rounds use it to build a graph after fewer passes or at another beam.
+    #[doc(hidden)]
+    pub fn finish_with(
+        mut self,
+        plan: &vamana::Plan,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<(HotGraph, Vec<vamana::PassProfile>)> {
         check(cancelled)?;
         if self.rows.len() != self.count
             || self.codes.values.len() != self.count * self.codes.dims
@@ -197,7 +207,7 @@ impl HotGraphBuilder {
         let started = std::time::Instant::now();
         let bits = super::binary::Bits::new(&codes, cancelled)?;
         let bits_seconds = started.elapsed().as_secs_f64();
-        let (nodes, passes) = vamana::build(&codes, &bits, best.0, cancelled)?;
+        let (nodes, passes) = vamana::build(&codes, &bits, best.0, plan, cancelled)?;
         let layout_started = std::time::Instant::now();
         let mut links = Vec::with_capacity(self.count);
         let mut degrees = Vec::with_capacity(self.count);
@@ -229,11 +239,11 @@ impl HotGraphBuilder {
         let phases = super::BuildPhases {
             encode: self.encode_seconds,
             bits: bits_seconds,
-            pass1: passes[0],
-            pass2: passes[1],
+            pass1: passes.first().map_or(0., |p| p.wall),
+            pass2: passes.get(1).map_or(0., |p| p.wall),
             layout: layout_started.elapsed().as_secs_f64(),
         };
-        Ok(HotGraph {
+        let graph = HotGraph {
             phases,
             dims: self.dims,
             rows,
@@ -244,7 +254,8 @@ impl HotGraphBuilder {
             codes,
             bits,
             norms: std::mem::take(&mut self.norms),
-        })
+        };
+        Ok((graph, passes))
     }
 }
 
