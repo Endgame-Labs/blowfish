@@ -13,7 +13,11 @@ use crate::{Error, Result, RoaringBitmap, rabitq};
 pub use builder::HotGraphBuilder;
 pub use quant::dot_i8;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+pub use vamana::{Pass, PassProfile, Plan};
 
 /// Rows of one scan chunk: the allowed rows split over two chunks per pool thread, but never
 /// below 8,192 rows, so a small scan stays on one thread and pays no fan-out.
@@ -31,24 +35,43 @@ fn check(cancelled: &(impl Fn() -> bool + Sync)) -> Result<()> {
         Ok(())
     }
 }
+/// Wall seconds of each construction phase (the encode is the sum over every `append`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildPhases {
+    /// Normalizing, rotating, and SQ8-encoding the source rows.
+    pub encode: f64,
+    /// One-bit codes.
+    pub bits: f64,
+    /// The first Vamana pass (alpha 1.0).
+    pub pass1: f64,
+    /// The second Vamana pass (alpha 1.2).
+    pub pass2: f64,
+    /// Flattening the adjacency into the serving layout.
+    pub layout: f64,
+}
 /// Immutable graph, rotated SQ8 codes, and original tier-row coordinates.
 pub struct HotGraph {
+    phases: BuildPhases,
     dims: usize,
     rows: Vec<u32>,
     links: Vec<[u32; 34]>,
     degrees: Vec<u8>,
     entries: Vec<u32>,
-    codes: quant::Codes,
+    codes: Arc<quant::Codes>,
     norms: Vec<crate::CosineNorm>,
     /// Graph node of each tier row (`u32::MAX` where the tier row is not a node), or empty when
     /// the tier's row numbers are too sparse for a dense table. Serves [`HotGraph::scan`].
     nodes: Vec<u32>,
     /// One-bit codes, which screen the rows of a filtered scan.
-    bits: binary::Bits,
+    bits: Arc<binary::Bits>,
 }
 /// Reusable per-query exact visitation and bounded beam.
 pub struct HotScratch(navigation::Scratch);
 impl HotGraph {
+    /// How long each construction phase took.
+    pub fn phases(&self) -> BuildPhases {
+        self.phases
+    }
     /// Number of graph nodes.
     pub fn len(&self) -> usize {
         self.rows.len()
@@ -72,6 +95,19 @@ impl HotGraph {
             + self.norms.capacity() * 4
             + self.nodes.capacity() * 4
             + self.bits.bytes()) as u64
+    }
+    /// Bytes a row adds that a graph does not share with the graph built from the same codes after
+    /// another pass: its flat links, degree, row, node-table slot, and norm.
+    pub const OWN_BYTES_PER_ROW: u64 = 4 + 136 + 1 + 4 + 4;
+    /// Capacities this graph holds beyond the codes and one-bit codes it shares with the graph that
+    /// a staged build goes on to return (see [`HotGraphBuilder::finish_staged`]).
+    pub fn own_bytes(&self) -> u64 {
+        (self.rows.capacity() * 4
+            + self.links.capacity() * 136
+            + self.degrees.capacity()
+            + self.entries.capacity() * 4
+            + self.norms.capacity() * 4
+            + self.nodes.capacity() * 4) as u64
     }
     /// Conservative construction/load reservation, excluding source-index metadata.
     /// `workers` is the maximum number of simultaneous query scratch arrays.
@@ -413,6 +449,69 @@ mod tests {
         }
 
         assert!(graph.resident_bytes() < HotGraph::reservation(n, dims, 2).unwrap());
+    }
+    /// Round G41: a staged build hands over a servable graph after the first pass, and the graph it
+    /// returns after the last pass is a separate one (the first is unchanged by the later passes).
+    #[test]
+    fn a_staged_build_hands_over_a_servable_graph_after_the_first_pass() {
+        let (dims, n) = (16, 300);
+        let source = (0..n)
+            .map(|id| {
+                (0..dims)
+                    .map(|d| ((id * 23 + d * 41) as f32 * 0.113).sin())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut b = HotGraphBuilder::new(dims, n).unwrap();
+        let ids = (0..n as u32).collect::<Vec<_>>();
+        let packed = source
+            .iter()
+            .flatten()
+            .flat_map(|x| f16::from_f32(*x).to_le_bytes())
+            .collect::<Vec<_>>();
+        b.append(&ids, &packed, &|| false).unwrap();
+        let mut staged = Vec::new();
+        let (last, passes) = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| {
+                b.finish_staged(
+                    &Plan::production(),
+                    |graph| {
+                        staged.push(graph);
+                        Ok(())
+                    },
+                    &|| false,
+                )
+            })
+            .unwrap();
+        assert_eq!(passes.len(), 2);
+        assert_eq!(
+            staged.len(),
+            1,
+            "one hand-over, after the first of two passes"
+        );
+        let first = &staged[0];
+        assert_eq!((first.len(), last.len()), (n, n));
+        assert!(first.phases().pass1 > 0. && first.phases().pass2 == 0.);
+        assert!(last.phases().pass2 > 0.);
+        for graph in [first, &last] {
+            let mut scratch = graph.scratch();
+            let found = (0..n)
+                .step_by(7)
+                .filter(|&i| {
+                    let (hits, _) = graph
+                        .candidates(&source[i], 64, 10, None, &mut scratch)
+                        .unwrap();
+                    hits.contains(&(i as u32))
+                })
+                .count();
+            assert_eq!(found, (0..n).step_by(7).count());
+        }
+        // The two graphs share their codes rather than copying them.
+        assert!(Arc::ptr_eq(&first.codes, &last.codes));
+        assert!(Arc::ptr_eq(&first.bits, &last.bits));
     }
     #[test]
     fn scan_scores_only_allowed_rows_and_matches_a_brute_force_order() {

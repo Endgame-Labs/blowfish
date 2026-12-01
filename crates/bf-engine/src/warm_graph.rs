@@ -192,6 +192,21 @@ impl Reservation {
         RESERVED.fetch_add(bytes, Ordering::AcqRel);
         Self(bytes)
     }
+    /// Move `bytes` of this charge into a charge of their own: the total held does not change.
+    fn split(&mut self, bytes: u64) -> Self {
+        let bytes = bytes.min(self.0);
+        self.0 -= bytes;
+        Self(bytes)
+    }
+    /// Charge exactly `bytes` (already allocated, so even past the cap), up or down.
+    fn set(&mut self, bytes: u64) {
+        if bytes >= self.0 {
+            RESERVED.fetch_add(bytes - self.0, Ordering::AcqRel);
+            self.0 = bytes;
+        } else {
+            self.shrink(bytes);
+        }
+    }
     fn shrink(&mut self, bytes: u64) {
         if bytes < self.0 {
             RESERVED.fetch_sub(self.0 - bytes, Ordering::AcqRel);
@@ -326,8 +341,10 @@ impl IdTable {
 }
 struct Entry {
     graph: HotGraph,
-    sources: Vec<Index<segment::ObjectReader>>,
-    locations: Locations,
+    /// Shared with the graph that replaces this one (Round G41): the source indexes and row
+    /// locations are the same objects.
+    sources: Arc<Vec<Index<segment::ObjectReader>>>,
+    locations: Arc<Locations>,
     scratch: Mutex<Vec<HotScratch>>,
     mask_live: Mutex<Option<(std::sync::Weak<RoaringBitmap>, usize)>>,
     slots: tokio::sync::Semaphore,
@@ -343,17 +360,77 @@ struct Entry {
     /// The unsigned ID of every tier row (`u64::MAX` where a row has none now), built once in the
     /// background by the first ID-only query. Absent when any ID is a string, and until built,
     /// queries hydrate IDs from the documents.
-    ids: std::sync::OnceLock<IdTable>,
-    ids_started: std::sync::atomic::AtomicBool,
+    ids: Arc<std::sync::OnceLock<IdTable>>,
+    ids_started: Arc<std::sync::atomic::AtomicBool>,
     /// The bytes of a string ID table beyond the 16 a row the graph's reservation already holds.
-    ids_extra: std::sync::OnceLock<Reservation>,
+    ids_extra: Arc<std::sync::OnceLock<Reservation>>,
+}
+/// The row-to-ID table of a tier, its build flag, and its extra charge: the same for every graph
+/// built over one tier, so the finished graph that replaces a first-pass graph keeps them (Round G41).
+type IdShare = (
+    Arc<std::sync::OnceLock<IdTable>>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::OnceLock<Reservation>>,
+);
+impl Entry {
+    /// An entry over `graph`, uncalibrated. `build_cpu` and `source_cpu` are the CPU seconds spent so
+    /// far, which the usefulness test weighs a graph's savings against.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        graph: HotGraph,
+        sources: Arc<Vec<Index<segment::ObjectReader>>>,
+        locations: Arc<Locations>,
+        reservation: Reservation,
+        workers: usize,
+        build_cpu: f64,
+        source_cpu: f64,
+        build_wall_seconds: f64,
+        build_reservation_bytes: u64,
+        (ids, ids_started, ids_extra): IdShare,
+    ) -> Self {
+        Self {
+            graph,
+            sources,
+            locations,
+            scratch: Mutex::new(Vec::new()),
+            mask_live: Mutex::new(None),
+            slots: tokio::sync::Semaphore::new(workers),
+            calibration: Mutex::new(Calibration {
+                quality: effort::Effort::new(),
+                trial_seconds: 0.,
+                trial_ratio: 0.,
+                usable: false,
+                graph_ratio: 0.,
+                // Include a conservative allowance for source metadata and CRC decoding.
+                build_seconds: (build_cpu + source_cpu) * 1.1,
+                sampled: false,
+            }),
+            _reservation: reservation,
+            installed_at: Instant::now(),
+            build_wall_seconds,
+            measured_cpu_seconds: build_cpu + source_cpu,
+            build_reservation_bytes,
+            phase_cpu: Default::default(),
+            searches: AtomicU64::new(0),
+            ids,
+            ids_started,
+            ids_extra,
+            pending_cost: Mutex::default(),
+        }
+    }
 }
 struct Heat {
     first: Instant,
     last: Instant,
     rate: f64,
     ivf_seconds: f64,
+    /// The effort this tier's graph last served at, or its replaced tier's: the first effort a
+    /// new graph for the same vectors tries (Round G40).
+    effort: Option<usize>,
     retry: Instant,
+    /// A verification failed (Round G41c): the first pass's graph keeps serving, and once `retry`
+    /// has passed the tier builds again although a graph is ready.
+    rebuild: bool,
     building: Option<HotCancellation>,
     ready: Option<Arc<Entry>>,
 }
@@ -364,7 +441,9 @@ impl Heat {
             last: now,
             rate: 0.,
             ivf_seconds: 0.,
+            effort: None,
             retry: now,
+            rebuild: false,
             building: None,
             ready: None,
         }
@@ -394,12 +473,141 @@ struct Inherited {
     last: Instant,
     rate: f64,
     ivf_seconds: f64,
+    effort: Option<usize>,
 }
 /// Engine/backend ownership is implicit in this private cache. Scoped engines get separate caches.
 pub(crate) struct Cache {
     entries: Mutex<BTreeMap<Key, Heat>>,
     answers: AtomicU64,
     foreground: Arc<Foreground>,
+    /// Past graph-eligible queries per namespace and attribute (Round G40), kept across tier
+    /// replacements so that a new graph is calibrated at once by replaying them.
+    banks: Mutex<BTreeMap<String, BTreeMap<String, Bank>>>,
+}
+/// The most queries a bank keeps: eight full windows of the effort controller (Round G40b). A
+/// window reads independent queries, and the same graph answers a repeated query the same way,
+/// so each effort the walk tries needs 512 queries of its own: a bank of one window settled
+/// the first look and left every climb after it to the live sampler (about 100 seconds an
+/// effort). A banked query is its f32 vector and a few parameters (4,096 bytes of vector at
+/// 1,024 dimensions), so a full bank is about 16 MB there and 12 MB at 768, and it is charged
+/// against the warm memory budget.
+const BANK: usize = 4096;
+/// The most bytes one bank holds (Round G41c). The count bound alone let a bank of very wide
+/// vectors (10,000 dimensions) hold 160 MB, and 16 banks 2.8 GB, all charged with `force`. A bank
+/// stops at whichever comes first: 4,096 queries (about 17 MiB at 1,024 dimensions, so nothing
+/// changes there) or this many bytes. Wide vectors keep fewer queries, and a bank that holds fewer
+/// than the replay's minimum leaves the calibration to the live sampler.
+const BANK_BYTES: u64 = 18 << 20;
+/// How many queries of `each` bytes a bank keeps: at most [`BANK`], and at most what fits in
+/// [`BANK_BYTES`] (never fewer than one).
+fn bank_capacity(each: u64) -> usize {
+    BANK.min((BANK_BYTES / each.max(1)) as usize).max(1)
+}
+/// Namespaces and attributes whose queries are banked at once. When all are held, the one offered
+/// to least recently gives way to a newcomer.
+const BANKS: usize = 16;
+/// How many times the replay may go around its bank before it leaves the rest to live samples.
+const REPLAY_ROUNDS: usize = 2;
+/// What a replay needs of a graph-eligible query: its vector and parameters, not the request
+/// (its filters and extra fields, or the vector's wire string).
+struct BankedQuery {
+    vector: Vec<f32>,
+    k: usize,
+    offset: usize,
+    include_attributes: Option<bf_types::IncludeAttributes>,
+    consistency: bf_types::Consistency,
+}
+impl BankedQuery {
+    fn new(query: &QueryRequest) -> Option<Self> {
+        let Some(RankBy::Vector { vector, .. }) = &query.rank_by else {
+            return None;
+        };
+        Some(Self {
+            vector: vector.clone(),
+            k: query.total().unwrap_or(10),
+            offset: query.offset,
+            include_attributes: query.include_attributes.clone(),
+            consistency: query.consistency.clone(),
+        })
+    }
+    fn bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() + self.vector.len() * 4) as u64
+    }
+    /// What banking `query` would cost, before it is copied; `None` when it is not a vector query.
+    fn size_of(query: &QueryRequest) -> Option<u64> {
+        let Some(RankBy::Vector { vector, .. }) = &query.rank_by else {
+            return None;
+        };
+        Some((std::mem::size_of::<Self>() + vector.len() * 4) as u64)
+    }
+    /// The request the replay runs, for the attribute this bank belongs to.
+    fn request(&self, attribute: &str) -> QueryRequest {
+        QueryRequest {
+            rank_by: Some(RankBy::Vector {
+                attribute: attribute.to_owned(),
+                exact: false,
+                vector: self.vector.clone(),
+                wire_vector: serde_json::Value::Null,
+            }),
+            top_k: Some(self.k),
+            offset: self.offset,
+            include_attributes: self.include_attributes.clone(),
+            consistency: self.consistency.clone(),
+            ..Default::default()
+        }
+    }
+}
+/// A uniform reservoir of the queries a namespace's attribute has served. It is not tied to a tier,
+/// so a replacement tier (a repack or a recluster keeps every vector) replays the queries the
+/// replaced one answered.
+struct Bank {
+    generation: chrono::DateTime<chrono::Utc>,
+    seen: u64,
+    rng: u64,
+    touched: Instant,
+    queries: Vec<Arc<BankedQuery>>,
+    bytes: u64,
+    /// The bank's bytes, charged against the warm memory budget.
+    reservation: Reservation,
+}
+impl Bank {
+    fn new(generation: chrono::DateTime<chrono::Utc>, rng: u64, now: Instant) -> Self {
+        Self {
+            generation,
+            seen: 0,
+            rng,
+            touched: now,
+            queries: Vec::new(),
+            bytes: 0,
+            reservation: Reservation::force(0),
+        }
+    }
+    /// Count one more offered query, and say which slot it takes if the reservoir keeps it.
+    /// `each` is the size of the offered query in bytes, which sets how many the bank keeps.
+    fn slot(&mut self, now: Instant, each: u64) -> Option<usize> {
+        self.seen += 1;
+        self.touched = now;
+        let capacity = bank_capacity(each);
+        if self.queries.len() < capacity {
+            return Some(self.queries.len());
+        }
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        let slot = (self.rng % self.seen) as usize;
+        (slot < self.queries.len().min(capacity)).then_some(slot)
+    }
+    fn place(&mut self, slot: usize, item: Arc<BankedQuery>) {
+        let added = item.bytes();
+        if slot < self.queries.len() {
+            self.bytes -= self.queries[slot].bytes();
+            self.queries[slot] = item;
+        } else {
+            self.queries.push(item);
+        }
+        self.bytes += added;
+        self.reservation.set(self.bytes);
+    }
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -442,12 +650,20 @@ impl Drop for Job {
         }
     }
 }
+/// The graphs a plan answered from (`None` once the plan is abandoned).
+type Used = Arc<Mutex<Option<Vec<(Key, Arc<Entry>)>>>>;
 #[derive(Clone)]
 pub(crate) struct Scope {
     cache: Arc<Cache>,
     namespace: Arc<str>,
     trial: bool,
-    used: Arc<Mutex<Option<Vec<Key>>>>,
+    /// The graph of each tier that answered, with the entry itself: feedback is keyed by tier, and
+    /// a sample taken on one graph must not be credited to its replacement (Round G41b).
+    used: Used,
+    /// A finished graph that is being verified while the graph it will replace keeps serving
+    /// (Round G41b): this scope's queries walk it in place of the tier's ready graph, and its
+    /// samples feed its own controller only.
+    candidate: Option<(Key, Arc<Entry>)>,
 }
 impl Scope {
     pub(crate) fn namespace(&self) -> &str {
@@ -459,7 +675,13 @@ impl Scope {
             namespace: namespace.into(),
             trial: false,
             used: Arc::new(Mutex::new(Some(Vec::new()))),
+            candidate: None,
         }
+    }
+    /// The same scope, walking `entry` as the graph of tier `key`.
+    fn with_candidate(mut self, key: Key, entry: Arc<Entry>) -> Self {
+        self.candidate = Some((key, entry));
+        self
     }
     pub(crate) fn trial(&self) -> Self {
         Self {
@@ -484,9 +706,10 @@ impl Scope {
         if !seconds.is_finite() || seconds <= 0. {
             return;
         }
-        let Some(mut used) = self.used.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        let Some(used) = self.used.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return;
         };
+        let mut used: Vec<Key> = used.into_iter().map(|(key, _)| key).collect();
         used.sort();
         used.dedup();
         let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,20 +724,46 @@ impl Scope {
         }
     }
     pub(crate) fn feedback(&self, recall: f64, reference: f64) {
-        let mut used = {
+        let used = {
             let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
             let Some(used) = used.as_mut() else {
                 return;
             };
             std::mem::take(used)
         };
-        used.sort();
-        used.dedup();
-        let n_keys = used.len();
         if !recall.is_finite() || !reference.is_finite() {
             return;
         }
+        if let Some((key, candidate)) = &self.candidate {
+            // A verification sample reaches the candidate's controller and nothing else.
+            if used
+                .iter()
+                .any(|(k, e)| k == key && Arc::ptr_eq(e, candidate))
+            {
+                let mut c = candidate
+                    .calibration
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                c.quality.observe(recall, reference);
+                c.sampled = true;
+            }
+            return;
+        }
         let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // A sample taken on a graph that has been replaced since (the swap of a finished graph for
+        // the first pass's, a retirement) says nothing about its replacement: drop it.
+        if used.iter().any(|(k, e)| {
+            !entries
+                .get(k)
+                .and_then(|h| h.ready.as_ref())
+                .is_some_and(|ready| Arc::ptr_eq(ready, e))
+        }) {
+            return;
+        }
+        let mut used: Vec<Key> = used.into_iter().map(|(key, _)| key).collect();
+        used.sort();
+        used.dedup();
+        let n_keys = used.len();
         let mut retired = Vec::new();
         // Round G32: a sample is the recall of the whole plan (every tier that answered, each at
         // its own effort), so the tiers of one namespace share one effort controller. Separate
@@ -554,12 +803,20 @@ impl Scope {
                         .sampled
                 })
         });
-        let Some(mut shared) = used
+        // The controller with evidence leads (Round G40c): a tier that started at an inherited
+        // effort (`start_at`) is not fresh either, but it holds no samples and no accepted effort,
+        // and adopting it by key order would wipe the sibling tier's serving effort.
+        let candidates: Vec<_> = used
             .iter()
             .chain(group.iter())
             .filter_map(|k| state(&entries, k))
-            .find(|q| !q.is_fresh())
-            .or_else(|| group.iter().find_map(|k| state(&entries, k)))
+            .collect();
+        let Some(mut shared) = candidates
+            .iter()
+            .find(|q| q.has_evidence())
+            .or_else(|| candidates.iter().find(|q| !q.is_fresh()))
+            .or_else(|| candidates.first())
+            .cloned()
         else {
             return;
         };
@@ -616,6 +873,9 @@ impl Scope {
                 );
                 let rate_now = h.rate_at(Instant::now());
                 drop(c);
+                if c_serving.is_some() {
+                    h.effort = c_serving;
+                }
                 if reject {
                     tracing::info!(
                         exhausted = update.exhausted,
@@ -633,6 +893,7 @@ impl Scope {
                         "warm graph retired"
                     );
                     retired.push(h.ready.take());
+                    h.effort = None;
                     h.first = Instant::now();
                     h.retry = Instant::now() + RETRY;
                 }
@@ -666,6 +927,7 @@ impl Cache {
             entries: Default::default(),
             answers: AtomicU64::new(0),
             foreground: Arc::new(Foreground::new(foreground)),
+            banks: Default::default(),
         }
     }
     pub(crate) fn scoped(&self) -> Self {
@@ -673,6 +935,7 @@ impl Cache {
             entries: Default::default(),
             answers: AtomicU64::new(0),
             foreground: self.foreground.clone(),
+            banks: Default::default(),
         }
     }
 
@@ -684,8 +947,13 @@ impl Cache {
             }
         }
         entries.clear();
+        self.banks.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     pub(crate) fn delete(&self, ns: &str) {
+        self.banks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ns);
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -700,10 +968,32 @@ impl Cache {
                 }
             });
     }
+    /// Drop the heat of idle tiers, and free the banks of attributes left with none: the same
+    /// release path as [`Self::observe`], so a quiet server does not keep a cold bank charged.
+    fn sweep_idle(&self, now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pruned = Vec::new();
+        entries.retain(|k, h| {
+            let idle = now.duration_since(h.last) > IDLE;
+            if idle {
+                if let Some(c) = &h.building {
+                    c.cancel();
+                }
+                pruned.push((k.namespace.clone(), k.attribute.clone()));
+            }
+            !idle
+        });
+        let gone = Self::unheated(&entries, pruned);
+        drop(entries);
+        self.release_banks(gone);
+    }
     #[cfg(test)]
     fn prune(&self, ns: &str, state: &NamespaceState, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        Self::prune_locked(&mut entries, ns, state, now);
+        let pruned = Self::prune_locked(&mut entries, ns, state, now);
+        let gone = Self::unheated(&entries, pruned);
+        drop(entries);
+        self.release_banks(gone);
     }
     /// The measured demand of this namespace's replaced tiers, by attribute: the busiest one of each
     /// attribute, for a tier that has just replaced it to inherit. Read before [`Self::prune_locked`]
@@ -734,6 +1024,7 @@ impl Cache {
                             last: h.last,
                             rate: h.rate,
                             ivf_seconds: h.ivf_seconds,
+                            effort: h.effort,
                         },
                     ),
                 );
@@ -747,7 +1038,8 @@ impl Cache {
         ns: &str,
         state: &NamespaceState,
         now: Instant,
-    ) {
+    ) -> Vec<(String, String)> {
+        let mut pruned = Vec::new();
         entries.retain(|k, h| {
             let stale = now.duration_since(h.last) > IDLE
                 || (k.namespace == ns
@@ -759,8 +1051,12 @@ impl Cache {
             if stale && let Some(c) = &h.building {
                 c.cancel();
             }
+            if stale {
+                pruned.push((k.namespace.clone(), k.attribute.clone()));
+            }
             !stale
         });
+        pruned
     }
     /// Whether a ready, usable graph would answer this plain vector query. Used to let a query
     /// larger than the usual inline limit stay on the HTTP reactor.
@@ -795,6 +1091,129 @@ impl Cache {
                         .usable
             })
         })
+    }
+    /// Keep a uniform sample of the graph-eligible queries a namespace's attribute serves. The
+    /// locks are short and nothing is copied under them: the reservoir picks its slot, the query
+    /// is copied with no lock held, and then it is placed.
+    fn offer(
+        &self,
+        ns: &str,
+        attribute: &str,
+        generation: chrono::DateTime<chrono::Utc>,
+        query: &QueryRequest,
+        now: Instant,
+    ) {
+        let Some(each) = BankedQuery::size_of(query) else {
+            return;
+        };
+        let held = self
+            .banks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ns)
+            .is_some_and(|m| m.contains_key(attribute));
+        // Creating a bank needs heat behind it, checked under the `entries` lock (taken before
+        // `banks`, as in `clear`) so a prune that just dropped the heat cannot be followed by a
+        // bank nothing will ever release.
+        let entries = (!held).then(|| self.entries.lock().unwrap_or_else(|e| e.into_inner()));
+        let slot = {
+            let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+            let held = banks.get(ns).is_some_and(|m| m.contains_key(attribute));
+            if !held {
+                let heated = entries.as_ref().is_some_and(|e| {
+                    e.keys()
+                        .any(|k| k.namespace == ns && k.attribute == attribute)
+                });
+                if !heated {
+                    return;
+                }
+                if banks.values().map(BTreeMap::len).sum::<usize>() >= BANKS {
+                    let oldest = banks
+                        .iter()
+                        .flat_map(|(n, m)| m.iter().map(move |(a, b)| (b.touched, n, a)))
+                        .min()
+                        .map(|(_, n, a)| (n.clone(), a.clone()));
+                    if let Some((n, a)) = oldest
+                        && let Some(m) = banks.get_mut(&n)
+                    {
+                        m.remove(&a);
+                        if m.is_empty() {
+                            banks.remove(&n);
+                        }
+                    }
+                }
+                banks.entry(ns.to_owned()).or_default().insert(
+                    attribute.to_owned(),
+                    Bank::new(generation, 0x9E37_79B9_7F4A_7C15, now),
+                );
+            }
+            let bank = banks
+                .get_mut(ns)
+                .and_then(|m| m.get_mut(attribute))
+                .expect("bank present");
+            if bank.generation != generation {
+                // A recreated namespace shares nothing with the old one's queries.
+                *bank = Bank::new(generation, bank.rng, now);
+            }
+            bank.slot(now, each)
+        };
+        drop(entries);
+        let Some(slot) = slot else {
+            return;
+        };
+        let Some(item) = BankedQuery::new(query).map(Arc::new) else {
+            return;
+        };
+        let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bank) = banks.get_mut(ns).and_then(|m| m.get_mut(attribute))
+            && bank.generation == generation
+        {
+            bank.place(slot, item);
+        }
+    }
+    fn banked(
+        &self,
+        ns: &str,
+        attribute: &str,
+        generation: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<Arc<BankedQuery>> {
+        self.banks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ns)
+            .and_then(|m| m.get(attribute))
+            .filter(|b| b.generation == generation)
+            .map_or_else(Vec::new, |b| b.queries.clone())
+    }
+    /// Of the attributes whose heat was just pruned, those with none left: their banks go. Read
+    /// under the `entries` lock (a replacement tier's heat is inserted before it is read).
+    fn unheated(
+        entries: &BTreeMap<Key, Heat>,
+        pruned: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        pruned
+            .into_iter()
+            .filter(|(ns, attribute)| {
+                !entries
+                    .keys()
+                    .any(|k| k.namespace == *ns && k.attribute == *attribute)
+            })
+            .collect()
+    }
+    /// Free these banks, so a namespace that has gone cold gives its bank to one that is hot.
+    fn release_banks(&self, gone: Vec<(String, String)>) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+        for (ns, attribute) in gone {
+            if let Some(m) = banks.get_mut(&ns) {
+                m.remove(&attribute);
+                if m.is_empty() {
+                    banks.remove(&ns);
+                }
+            }
+        }
     }
     pub(crate) fn observe(
         engine: &Engine,
@@ -834,11 +1253,16 @@ impl Cache {
         // One lock for the whole query: prune, then record the heat of each tier. The keys are
         // borrowed, so nothing allocates under the lock unless a tier is new.
         let mut launches = Vec::new();
+        let gone;
+        let mut banking = false;
         {
             let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
             let heirs = Self::heirs(&entries, ns, state, now);
-            Self::prune_locked(&mut entries, ns, state, now);
+            let pruned = Self::prune_locked(&mut entries, ns, state, now);
             let Some((attribute, sets)) = eligible else {
+                let gone = Self::unheated(&entries, pruned);
+                drop(entries);
+                cache.release_banks(gone);
                 return;
             };
             for set in sets {
@@ -858,19 +1282,21 @@ impl Cache {
                         heat.last = old.last;
                         heat.rate = old.rate;
                         heat.ivf_seconds = old.ivf_seconds;
+                        heat.effort = old.effort;
                     }
                     entries.insert(key.owned(), heat);
                 }
                 let h = entries
                     .get_mut(&key as &dyn KeyView)
                     .expect("heat entry present");
+                banking = true;
                 let baseline = if h.ready.is_none() {
                     seconds
                 } else {
                     h.ivf_seconds
                 };
                 h.observe(now, baseline);
-                if h.ready.is_some()
+                if (h.ready.is_some() && !h.rebuild)
                     || h.building.is_some()
                     || now < h.retry
                     || now.duration_since(h.first) < DWELL
@@ -884,15 +1310,24 @@ impl Cache {
                 if forecast >= 2. * estimate {
                     let c = HotCancellation::default();
                     h.building = Some(c.clone());
-                    launches.push((key.owned(), set, c));
+                    h.rebuild = false;
+                    launches.push((key.owned(), set, c, h.ready.clone()));
                 }
             }
+            // After the replacement tier's heat is in: its bank survives the swap.
+            gone = Self::unheated(&entries, pruned);
         }
-        for (key, set, cancel) in launches {
+        cache.release_banks(gone);
+        // Only a namespace with heat (a tier on its way to a graph) is banked, and with no lock held.
+        if banking && let Some((attribute, _)) = eligible {
+            cache.offer(ns, attribute, state.created_at, q, now);
+        }
+        for (key, set, cancel, prior) in launches {
             let attribute = key.attribute.clone();
             let engine = engine.clone();
             let set = set.clone();
             let ns = ns.to_string();
+            let state = state.clone();
             let running = engine.0.stop.track();
             tokio::spawn(async move {
                 let _running = running;
@@ -922,12 +1357,25 @@ impl Cache {
                     }
                     return;
                 };
-                let build = engine.construct_hot_graph(&ns, &attribute, &set, &cancel, slot);
+                let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<Entry>>();
+                let build = engine.construct_hot_graph(
+                    &ns,
+                    &attribute,
+                    &set,
+                    &cancel,
+                    slot,
+                    Some(first_tx),
+                );
                 tokio::pin!(build);
                 let mut check_source = tokio::time::interval(Duration::from_secs(30));
+                // The graph built by the first Vamana pass, once it serves (Round G41).
+                let mut first: Option<Arc<Entry>> = None;
                 let result = loop {
                     tokio::select! {
                         result = &mut build => break result,
+                        Some(entry) = first_rx.recv() => {
+                            first = install_first_pass(&engine, &ns, &key, &cancel, &state, entry).or(first);
+                        }
                         _ = check_source.tick() => {
                             if engine.0.stop.stopping() { cancel.cancel(); }
                             if let Ok(wal) = Wal::new(engine.0.store.clone(), &ns)
@@ -937,25 +1385,457 @@ impl Cache {
                         }
                     }
                 };
-                let mut entries = engine
-                    .0
-                    .hot_graph
-                    .entries
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(h) = entries.get_mut(&key) {
-                    h.building = None;
-                    h.retry = Instant::now() + RETRY;
-                    match result {
-                        Ok(Some(entry)) if !cancel.cancelled() => {
-                            h.ready = Some(Arc::new(entry));
+                while let Ok(entry) = first_rx.try_recv() {
+                    first =
+                        install_first_pass(&engine, &ns, &key, &cancel, &state, entry).or(first);
+                }
+                // What the build left to calibrate: a graph to replay as the tier's own, or (after
+                // a first pass) a finished graph to verify while the first pass's keeps serving.
+                enum Installed {
+                    Fresh(Arc<Entry>),
+                    Verify(Arc<Entry>, Arc<Entry>),
+                }
+                let installed = {
+                    let mut entries = engine
+                        .0
+                        .hot_graph
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut installed = None;
+                    if let Some(h) = entries.get_mut(&key) {
+                        h.building = None;
+                        h.retry = Instant::now() + RETRY;
+                        // The graph answering for the tier while this build ran: its first pass's,
+                        // or (a rebuild after a failed verification) the one serving before it.
+                        let serving = first.clone().or_else(|| prior.clone());
+                        let serving_first = serving
+                            .as_ref()
+                            .is_some_and(|f| h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, f)));
+                        // The first pass's graph was retired while the last pass ran: the finished
+                        // graph is better than the one that failed, so it goes on to its own
+                        // verdict like any new graph (Round G41b) instead of being discarded.
+                        let retired = serving.is_some() && h.ready.is_none();
+                        match (result, &serving) {
+                            (Ok(Some(entry)), None) | (Ok(Some(entry)), Some(_))
+                                if !cancel.cancelled() && (serving.is_none() || retired) =>
+                            {
+                                // A graph over the same vectors starts at the effort the last
+                                // one served at; the controller still needs its own evidence
+                                // to accept it, and walks up from there when it is not enough.
+                                if let Some(effort) = h.effort {
+                                    entry
+                                        .calibration
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .quality
+                                        .start_at(effort);
+                                }
+                                let entry = Arc::new(entry);
+                                h.ready = Some(entry.clone());
+                                installed = Some(Installed::Fresh(entry));
+                            }
+                            (Ok(Some(entry)), Some(first))
+                                if !cancel.cancelled() && serving_first =>
+                            {
+                                // The finished graph does not replace the first pass's yet: it
+                                // starts at the effort the first pass's graph serves at, and has
+                                // to clear the recall bound there on its own samples (the lower
+                                // confidence bound of `start_at`) before it is swapped in.
+                                {
+                                    let old =
+                                        first.calibration.lock().unwrap_or_else(|e| e.into_inner());
+                                    let effort = old.quality.serving.unwrap_or(old.quality.trial);
+                                    entry
+                                        .calibration
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .quality
+                                        .start_at(effort);
+                                }
+                                installed = Some(Installed::Verify(Arc::new(entry), first.clone()));
+                            }
+                            (Ok(_), None) => {}
+                            (result, Some(serving)) => {
+                                // The last pass did not finish (cancelled, or the tier changed), or
+                                // the first pass's graph was retired while it ran: the graph that is
+                                // serving holds only its own charge, and the shared codes are the
+                                // build's, so it goes with the build.
+                                if let Err(error) = &result {
+                                    tracing::debug!(%error, "warm graph build deferred");
+                                }
+                                if first.is_some()
+                                    && h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, serving))
+                                {
+                                    h.ready = None;
+                                }
+                            }
+                            (Err(error), None) => {
+                                tracing::debug!(%error,"warm graph build deferred")
+                            }
                         }
-                        Ok(_) => {}
-                        Err(error) => tracing::debug!(%error,"warm graph build deferred"),
                     }
+                    installed
+                };
+                // The channel only carried first-pass graphs: nothing more arrives.
+                drop(first_rx);
+                match installed {
+                    Some(Installed::Fresh(entry)) => {
+                        drop(first);
+                        let _ = replay(&engine, &ns, &key, &entry, &state, Replay::Fresh).await;
+                    }
+                    Some(Installed::Verify(finished, old)) => {
+                        let swapped =
+                            verify_finished(&engine, &ns, &key, &state, &finished, &old, &cancel)
+                                .await;
+                        // The first pass's graph (its links and its charge) goes as soon as the
+                        // swap is done, not after the recalibration that follows.
+                        drop(old);
+                        drop(first);
+                        if swapped {
+                            tracing::info!(
+                                "warm graph swapped for the finished graph; recalibrating"
+                            );
+                            let _ =
+                                replay(&engine, &ns, &key, &finished, &state, Replay::Walk).await;
+                        } else {
+                            // Not earned (or the tier changed meanwhile): the first pass's graph
+                            // keeps serving and the live sampler keeps calibrating it. The
+                            // finished graph is dropped, and a rebuild waits for RETRY.
+                            tracing::info!(
+                                "warm graph: the finished graph did not earn its effort; the first pass's graph keeps serving"
+                            );
+                        }
+                    }
+                    None => drop(first),
                 }
             });
         }
+    }
+}
+/// Verify the finished graph while `old`, the first pass's graph, keeps serving (Round G41b): replay
+/// it as a candidate at the effort `old` serves at, then swap it in if it earned an effort. `true`
+/// when it was swapped in. When it was not (it fell short, and the tier still serves `old`), the tier
+/// is marked for a rebuild after [`RETRY`], so a failed verification does not leave the first pass's
+/// graph serving forever (Round G41c).
+async fn verify_finished(
+    engine: &Engine,
+    ns: &str,
+    key: &Key,
+    state: &NamespaceState,
+    finished: &Arc<Entry>,
+    old: &Arc<Entry>,
+    cancel: &HotCancellation,
+) -> bool {
+    // The overlap window: the first pass's graph keeps serving while the finished graph is
+    // replayed at the inherited effort, which is seconds at replay speed (a window of 512
+    // samples, climbing when it falls short).
+    let _ = replay(
+        engine,
+        ns,
+        key,
+        finished,
+        state,
+        Replay::Verify {
+            serving: old.clone(),
+        },
+    )
+    .await;
+    if cancel.cancelled() {
+        return false;
+    }
+    if swap_in(engine, key, finished, old) {
+        return true;
+    }
+    if !engine.0.stop.stopping()
+        && let Some(h) = engine
+            .0
+            .hot_graph
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        && h.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, old))
+    {
+        h.rebuild = true;
+        h.retry = Instant::now() + RETRY;
+    }
+    false
+}
+/// Put the verified `finished` graph in place of `old`, the first pass's graph that has been
+/// serving (Round G41b). `false` when the finished graph has not been accepted at an effort, or the
+/// tier no longer serves `old` (retired, replaced, or gone). The finished graph takes the
+/// calibration of `old` (usable, cost ratio, sampled) and its own accepted effort. Every graph of
+/// the namespace's plan shares one controller, so the restarted window applies to each tier under the same lock, or the next sample would write a sibling's old
+/// controller back over the finished graph's.
+fn swap_in(engine: &Engine, key: &Key, finished: &Arc<Entry>, old: &Arc<Entry>) -> bool {
+    let mut entries = engine
+        .0
+        .hot_graph
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !entries
+        .get(key)
+        .and_then(|h| h.ready.as_ref())
+        .is_some_and(|r| Arc::ptr_eq(r, old))
+    {
+        return false;
+    }
+    let quality = {
+        let before = old.calibration.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = finished
+            .calibration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if c.quality.serving.is_none() {
+            return false;
+        }
+        // The window restarts, but the failed efforts stay: the finished graph earned its effort
+        // with its own controller (Round G41b), so any failure it holds was measured on this graph.
+        c.quality.restart_window();
+        c.usable = before.usable;
+        c.graph_ratio = before.graph_ratio;
+        c.sampled = before.sampled;
+        c.quality.clone()
+    };
+    if let Some(h) = entries.get_mut(key) {
+        h.ready = Some(finished.clone());
+    }
+    for (k, h) in entries.iter() {
+        if k.namespace == key.namespace
+            && k.generation == key.generation
+            && k.attribute == key.attribute
+            && let Some(entry) = h.ready.as_ref()
+        {
+            entry
+                .calibration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quality = quality.clone();
+        }
+    }
+    true
+}
+/// Install the graph the first Vamana pass built as the tier's graph and calibrate it by replay in
+/// a task of its own, while the second pass keeps building (Round G41). `None` when the tier's heat
+/// is gone or the build was cancelled.
+fn install_first_pass(
+    engine: &Engine,
+    ns: &str,
+    key: &Key,
+    cancel: &HotCancellation,
+    state: &NamespaceState,
+    entry: Arc<Entry>,
+) -> Option<Arc<Entry>> {
+    {
+        let mut entries = engine
+            .0
+            .hot_graph
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = entries.get_mut(key)?;
+        // A rebuild after a failed verification has a graph serving already: its first pass is
+        // no better than that, and the finished graph is verified against it instead.
+        if cancel.cancelled() || h.ready.is_some() {
+            return None;
+        }
+        if let Some(effort) = h.effort {
+            entry
+                .calibration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quality
+                .start_at(effort);
+        }
+        h.ready = Some(entry.clone());
+    }
+    let (engine, ns, key, state, running, replayed) = (
+        engine.clone(),
+        ns.to_owned(),
+        key.clone(),
+        state.clone(),
+        engine.0.stop.track(),
+        entry.clone(),
+    );
+    tokio::spawn(async move {
+        let _running = running;
+        let _ = replay(&engine, &ns, &key, &replayed, &state, Replay::Fresh).await;
+    });
+    Some(entry)
+}
+/// What a replay is for.
+#[derive(Clone)]
+enum Replay {
+    /// A graph that was just installed and has no accepted effort: replay until it is usable.
+    Fresh,
+    /// A graph that serves already (the finished graph that replaced the first pass's): replay
+    /// until its effort has settled, because the walk down from the effort the first pass's graph
+    /// needed is what the replay is for.
+    Walk,
+    /// A finished graph that does not serve yet (Round G41b): replay it as a candidate, the
+    /// ready graph `serving` answering meanwhile, until it has earned an effort.
+    Verify { serving: Arc<Entry> },
+}
+/// Calibrate a graph that has just been installed from the queries its tier's namespace served
+/// before (Round G40), at full speed instead of at the live sampler's pace (one sample at a time,
+/// then a wait of several times what it cost).
+///
+/// Each replayed query is a live sample without the exhaustive audit: the graph's answer, the IVF
+/// answer, and the IVF answer at twice the probes, whose union is the cheap truth, then the cost block and the
+/// feedback that moves the shared effort controller. The vectors are those of the tier the
+/// queries were served from (a repack or a recluster keeps every vector, and a delete only
+/// removes rows), and the truth is computed against the new tier, so no old answer is reused and
+/// deleted IDs cannot appear in it. The replay stops once the graph is usable, when the bank is
+/// exhausted after [`REPLAY_ROUNDS`] passes, when the entry is replaced, or at shutdown; the live
+/// sampler then carries on as before.
+async fn replay(
+    engine: &Engine,
+    ns: &str,
+    key: &Key,
+    entry: &Arc<Entry>,
+    state: &NamespaceState,
+    mode: Replay,
+) -> usize {
+    let config = &engine.0.config;
+    if config.recall_sample_rate <= 0.0 {
+        return 0;
+    }
+    let cache = &engine.0.hot_graph;
+    let bank = cache.banked(ns, &key.attribute, key.generation);
+    if bank.len() < 32 {
+        return 0;
+    }
+    let started = Instant::now();
+    // The namespace as it is now, as a live sample reads it: deletes and writes that landed
+    // while the graph was built are in the truth (a failed read keeps the build's state).
+    let current_state = engine
+        .snapshot(ns, &bf_types::Consistency::Strong)
+        .await
+        .ok()
+        .map(|(state, _)| state);
+    let state = current_state.as_ref().unwrap_or(state);
+    if state.created_at != key.generation
+        || !state
+            .ann_tiers
+            .get(&key.attribute)
+            .is_some_and(|sets| sets.iter().any(|s| s.dir.key == key.tier))
+    {
+        // Replaced by a recluster or a repack: another tier's controller is not ours to feed.
+        return 0;
+    }
+    let mut replayed = 0usize;
+    let mut wide = config.clone();
+    wide.ann_nprobe = config.ann_nprobe.saturating_mul(2);
+    let offset = (started.elapsed().subsec_nanos() as usize) % bank.len();
+    let mut pass = Pass::default();
+    for i in 0..bank.len() * REPLAY_ROUNDS {
+        if engine.0.stop.stopping() {
+            break;
+        }
+        let current = cache
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(|h| h.ready.clone());
+        let holder = match &mode {
+            Replay::Verify { serving } => serving,
+            _ => entry,
+        };
+        if !current.is_some_and(|c| Arc::ptr_eq(&c, holder)) {
+            break;
+        }
+        {
+            let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
+            // Round G40b: the controller reads independent queries, and the same graph answers a
+            // repeated query the same way, so stop after one pass of the bank within a trial (the
+            // live sampler supplies fresh queries).
+            let done = match mode {
+                Replay::Fresh => c.usable,
+                Replay::Walk => c.quality.settled(),
+                Replay::Verify { .. } => c.quality.serving.is_some(),
+            };
+            if done || pass.spent(c.quality.trial, i, bank.len()) {
+                break;
+            }
+        }
+        let request = bank[(i + offset) % bank.len()].request(&key.attribute);
+        let query = &request;
+        let sample_started = Instant::now();
+        let Ok(permit) = engine.0.queries.clone().acquire_owned().await else {
+            break;
+        };
+        let scope = match &mode {
+            Replay::Verify { .. } => Scope::new(cache.clone(), ns)
+                .trial()
+                .with_candidate(key.clone(), entry.clone()),
+            _ => Scope::new(cache.clone(), ns).trial(),
+        };
+        let context = read_cache::ReadContext {
+            hot_graph: Some(scope.clone()),
+            ..read_cache::ReadContext::new(engine.0.read_cache.clone())
+        };
+        let store = engine.0.store.clone();
+        let ivf_context = context.ivf_reference();
+        let ann = trial_plan(&store, state, query, config, context.clone()).await;
+        let Ok((ann, _)) = ann else {
+            drop(permit);
+            continue;
+        };
+        if !scope.used_graph() {
+            // Another tier of the plan is not ready yet (its own install replays), or the plan
+            // declined: nothing here calibrates this graph.
+            break;
+        }
+        let Ok((ivf, _)) = trial_plan(&store, state, query, config, ivf_context.clone()).await
+        else {
+            continue;
+        };
+        let Ok((wide, _)) = trial_plan(&store, state, query, &wide, ivf_context).await else {
+            continue;
+        };
+        let Some(truth) = crate::indexed::union_truth(&[&ann, &ivf, &wide]) else {
+            continue;
+        };
+        cost::measure(&scope, &store, state, query, config, context).await;
+        scope.feedback(
+            crate::indexed::recall(&ann, &truth),
+            crate::indexed::recall(&ivf, &truth),
+        );
+        metrics::counter!("blowfish_ann_calibration_samples_total", "truth" => "replay")
+            .increment(1);
+        replayed += 1;
+        drop(permit);
+        // Pace like the live sampler: the slot is free for foreground queries, and the next
+        // sample waits half as long as this one took (never over 20 ms), so replay holds a slot
+        // about two thirds of the time at most while it runs.
+        tokio::time::sleep((sample_started.elapsed() / 2).min(Duration::from_millis(20))).await;
+    }
+    tracing::info!(
+        replayed,
+        bank = bank.len(),
+        seconds = started.elapsed().as_secs_f64(),
+        "warm graph calibration replayed"
+    );
+    replayed
+}
+/// Where the replay stands in its bank: a pass starts with each trial of the controller.
+#[derive(Default)]
+struct Pass {
+    trial: usize,
+    from: usize,
+}
+impl Pass {
+    /// Whether the replay, at cursor `at`, has gone once around a bank of `len` queries since
+    /// `trial` began. The cursor moves past a plan that failed too, so counting samples instead
+    /// would let a small bank wrap and count a query twice in one window.
+    fn spent(&mut self, trial: usize, at: usize, len: usize) -> bool {
+        if self.trial != trial {
+            *self = Self { trial, from: at };
+        }
+        at - self.from >= len
     }
 }
 struct Source {
@@ -965,11 +1845,14 @@ struct Source {
 }
 struct Built {
     graph: HotGraph,
-    sources: Vec<Index<segment::ObjectReader>>,
-    locations: Locations,
+    sources: Arc<Vec<Index<segment::ObjectReader>>>,
+    locations: Arc<Locations>,
     source_cpu: f64,
     build_cpu: f64,
+    source_wall: f64,
+    finish_wall: f64,
     reservation: Reservation,
+    ids: IdShare,
     _slot: BuildSlot,
     _running: crate::stop::Running,
 }
@@ -1118,6 +2001,7 @@ impl Engine {
         set: &SlabSet,
         cancel: &HotCancellation,
         _slot: BuildSlot,
+        first: Option<tokio::sync::mpsc::UnboundedSender<Arc<Entry>>>,
     ) -> Result<Option<Entry>, ApiError> {
         let start = Instant::now();
         let wal = Wal::new(self.0.store.clone(), ns).map_err(segment::index_error)?;
@@ -1157,6 +2041,8 @@ impl Engine {
         let Some(estimate) = HotGraph::reservation(count, dims, workers)
             .and_then(|n| n.checked_add(metadata.saturating_mul(3)))
             .and_then(|n| n.checked_add(count as u64 * 20))
+            // The first pass's graph (flat links, row tables) is built while the adjacency lives on.
+            .and_then(|n| n.checked_add(count as u64 * HotGraph::OWN_BYTES_PER_ROW))
             .and_then(|n| n.checked_add(1 << 20))
         else {
             return Ok(None);
@@ -1207,6 +2093,7 @@ impl Engine {
             pool().install(|| {
                 let _busy = bf_alloc::busy();
                 let source_started = thread_cpu();
+                let source_wall_started = Instant::now();
                 let source = read_source(&engine, &source_set, &source_attribute, dims, count, &c);
                 let Source { builder, sources, locations } = runtime.block_on(async {
                     tokio::select! {
@@ -1216,13 +2103,58 @@ impl Engine {
                     }
                 })?;
                 let source_cpu = (thread_cpu() - source_started).max(0.);
+                let source_wall = source_wall_started.elapsed().as_secs_f64();
+                let finish_started = Instant::now();
                 let before: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
                 let checks = AtomicU64::new(0);
-                let graph = builder.finish(&|| c.cancelled() || stop.stopping() || overcommitted()
-                    || (checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(16384) && !memory_available(build_floor(limit) / 2))).map_err(segment::index_error)?;
-                let locations = Locations::new(locations);
+                let cancelled = || c.cancelled() || stop.stopping() || overcommitted()
+                    || (checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(16384) && !memory_available(build_floor(limit) / 2));
+                let sources = Arc::new(sources);
+                let locations = Arc::new(Locations::new(locations));
+                let mut reservation = reservation;
+                let ids = IdShare::default();
+                let graph = match &first {
+                    // Round G41: the graph is servable after its first pass. Hand it over as an entry
+                    // of its own (the codes and the source handles are shared) and carry on with the
+                    // second pass; the caller swaps the finished graph in.
+                    Some(tx) => builder
+                        .finish_staged(
+                            &bf_vector::warm_graph::Plan::production(),
+                            |graph| {
+                                let cpu: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
+                                let phases = graph.phases();
+                                tracing::info!(
+                                    rows = count,
+                                    seconds = start.elapsed().as_secs_f64(),
+                                    bits_wall = phases.bits,
+                                    pass1_wall = phases.pass1,
+                                    layout_wall = phases.layout,
+                                    "warm graph first pass built; calibrating recall while the second pass builds"
+                                );
+                                let charge = reservation.split(graph.own_bytes());
+                                let entry = Entry::new(
+                                    graph,
+                                    sources.clone(),
+                                    locations.clone(),
+                                    charge,
+                                    workers,
+                                    (cpu - before).max(0.),
+                                    source_cpu,
+                                    start.elapsed().as_secs_f64(),
+                                    estimate,
+                                    ids.clone(),
+                                );
+                                let _ = tx.send(Arc::new(entry));
+                                Ok(())
+                            },
+                            &cancelled,
+                        )
+                        .map(|(graph, _)| graph),
+                    None => builder.finish(&cancelled),
+                }
+                .map_err(segment::index_error)?;
                 let after: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
-                Ok::<_, ApiError>(Built { graph, sources, locations, source_cpu, build_cpu: (after-before).max(0.), reservation, _slot, _running: worker_running })
+                Ok::<_, ApiError>(Built { graph, sources, locations, source_cpu, build_cpu: (after-before).max(0.), source_wall, finish_wall: finish_started.elapsed().as_secs_f64(), reservation, ids, _slot, _running: worker_running })
             })
         }).await.map_err(segment::index_error)??;
         let current = wal.latest_manifest().await.map_err(segment::index_error)?;
@@ -1258,37 +2190,29 @@ impl Engine {
             seconds = start.elapsed().as_secs_f64(),
             resident_bytes = resident,
             reserved_bytes = retained,
+            source_wall = built.source_wall,
+            source_cpu = built.source_cpu,
+            encode_wall = built.graph.phases().encode,
+            finish_wall = built.finish_wall,
+            finish_cpu = built.build_cpu,
+            bits_wall = built.graph.phases().bits,
+            pass1_wall = built.graph.phases().pass1,
+            pass2_wall = built.graph.phases().pass2,
+            layout_wall = built.graph.phases().layout,
             "warm graph constructed; calibrating recall"
         );
-        Ok(Some(Entry {
-            graph: built.graph,
-            sources: built.sources,
-            locations: built.locations,
-            scratch: Mutex::new(Vec::new()),
-            mask_live: Mutex::new(None),
-            slots: tokio::sync::Semaphore::new(workers),
-            calibration: Mutex::new(Calibration {
-                quality: effort::Effort::new(),
-                trial_seconds: 0.,
-                trial_ratio: 0.,
-                usable: false,
-                graph_ratio: 0.,
-                // Include a conservative allowance for source metadata and CRC decoding.
-                build_seconds: (built.build_cpu + built.source_cpu) * 1.1,
-                sampled: false,
-            }),
-            _reservation: built.reservation,
-            installed_at: Instant::now(),
-            build_wall_seconds: start.elapsed().as_secs_f64(),
-            measured_cpu_seconds: built.build_cpu + built.source_cpu,
-            build_reservation_bytes: estimate,
-            phase_cpu: Default::default(),
-            searches: AtomicU64::new(0),
-            ids: std::sync::OnceLock::new(),
-            ids_started: std::sync::atomic::AtomicBool::new(false),
-            ids_extra: std::sync::OnceLock::new(),
-            pending_cost: Mutex::default(),
-        }))
+        Ok(Some(Entry::new(
+            built.graph,
+            built.sources,
+            built.locations,
+            built.reservation,
+            workers,
+            built.build_cpu,
+            built.source_cpu,
+            start.elapsed().as_secs_f64(),
+            estimate,
+            built.ids,
+        )))
     }
 }
 pub(crate) fn available(
@@ -1634,7 +2558,14 @@ pub(crate) async fn search(
     let Some(scope) = current() else {
         return Ok(None);
     };
-    let entry = scope.cache.ready(&scope.namespace, state, attribute, set);
+    let candidate = scope
+        .candidate
+        .as_ref()
+        .filter(|(key, _)| *key == KeyRef::new(&scope.namespace, state, attribute, set).owned());
+    let entry = match candidate {
+        Some((_, entry)) => Some(entry.clone()),
+        None => scope.cache.ready(&scope.namespace, state, attribute, set),
+    };
     let Some(entry) = entry else {
         return Ok(None);
     };
@@ -1690,7 +2621,10 @@ pub(crate) async fn search(
                 .unwrap_or_else(|e| e.into_inner())
                 .as_mut()
             {
-                used.push(KeyRef::new(&scope.namespace, state, attribute, set).owned());
+                used.push((
+                    KeyRef::new(&scope.namespace, state, attribute, set).owned(),
+                    entry.clone(),
+                ));
             }
             scope.cache.answers.fetch_add(1, Ordering::Relaxed);
             Ok(Some(found))
@@ -2192,21 +3126,7 @@ pub(crate) fn start(engine: &Engine) {
             let Some(cache) = cache.upgrade() else {
                 break;
             };
-            let now = Instant::now();
-            cache
-                .entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, h| {
-                    if now.duration_since(h.last) <= IDLE {
-                        true
-                    } else {
-                        if let Some(c) = &h.building {
-                            c.cancel();
-                        }
-                        false
-                    }
-                });
+            cache.sweep_idle(Instant::now());
         }
     });
 }

@@ -23518,6 +23518,106 @@ The other directories named in the brief (`cold-search-*` from `local_ann_cold_w
 
 `cargo clippy --workspace --all-targets -- -D warnings`: clean. Full debug `cargo test --workspace` (`nice -n 19`, `-j 3`, no `RUST_MIN_STACK`): 848 passed, 0 failed, 31 ignored. origin/main had nothing newer than this branch's base.
 
+## Round G40: after a tier replacement the warm graph serves 2.3 to 3.7 times sooner (M4): the new graph is calibrated from a bank of past queries in 6 to 19 seconds, and the build is what is left
+
+**Question:** after a repack installs a replacement tier, what does the 490 to 650 seconds before its warm graph serves consist of, and can the build or the calibration be shortened with no new setting (SPEC 25)?
+
+**Setup:** G38's, on the Apple M4: the frozen v0.1.19 NQ fixture (2,681,468 rows, 1,024-d f16 cosine, settled once by the server), release binaries, indexing on, `RAYON_NUM_THREADS=8`, 4 GiB cache, one APFS copy-on-write clone per run, **paced** traffic (16 workers share 800 q/s, IDs only, `top_k` 10, recall@10 against the live exact truth every 10 seconds). The graph is promoted the ordinary way, then a slice of rows (`id % 4 == 0`) is deleted, which starts a repack (cutover 1), then another slice (`id % 4 == 1`), which starts a second one (cutover 2, 1,340,734 rows). Harness: `bench/g40/` (`cutover.py` now also polls the server's CPU time; `G40_CHUNK` sets how many IDs one delete request carries; `summary.py` prints each cutover's phases and client numbers). Baseline: v0.1.101 plus only the phase timers below (`blowfish-base`). Candidate: this branch. The fixture's `segments/` and `wal-data/` are needed by the server, so all of `store/` was copied to the Mac (the home link ran at 5 to 12 MB/s, which cost an hour).
+
+Two harness notes. (1) A repack starts when 20 percent of the tier is masked, so deletes sent in 20,000-ID requests race it: the candidate's first cutover-2 run (`g40a`) installed a tier that was still 19.8 percent masked, which no graph serves (a graph is retired above 10 percent masked), so that cutover is invalid and is not counted. The matched runs below send each slice in one request (`G40_CHUNK=670367`), so the tier is clean. (2) The first baseline run used 20,000-ID requests (`base`); a second one uses the single request (`base2`).
+
+### 1. Measurement (`g40-measure`)
+
+Build, v0.1.101, cutover 1 (2,141,468 rows), wall seconds; the initial promotion's build (2,681,468 rows) has the same shape:
+
+| Phase | Wall s | Notes |
+|---|---:|---|
+| Source read and decode | 41 | one thread (23 CPU seconds); the SQ8 encode inside it is 20 s, and the rest is reading and decoding the leaves |
+| One-bit codes | 8.5 | |
+| Vamana pass 1 (alpha 1.0) | 108 | |
+| Vamana pass 2 (alpha 1.2) | 136 | |
+| Layout | 0.1 | |
+| **Build** | **295 to 305** | the two Vamana passes are 254 s: 676 CPU seconds on the three background-QoS pool threads, 2.66 cores |
+
+The build is link construction, not input or encode, and it is not throttled by a budget beyond the pool's three threads (a third of the 10 cores, background QoS).
+
+Calibration is not waiting on a lock, a budget, or the build: it is a **sample count**. The effort controller needs a full window of up to 512 paired samples at each effort it tries (64, 80, 100, 125, then up to 157 and 197 in cutover 2), about 1,900 samples in cutover 1 and over 3,000 in cutover 2, and the live sampler takes about 5.4 a second under this traffic (one at a time, then a wait of six times what it cost). That is 353 and 567 seconds. Server CPU in the window: 3.6 to 3.8 cores and 5.5 ms a query (IVF) against 0.5 ms with the graph; the build phase 4.5 to 5 cores and 8 to 9.4 ms a query.
+
+### 2. Changes (no new setting)
+
+- **A bank of past queries** (`Cache::offer`, `Bank` in `warm_graph.rs`): a uniform reservoir of 512 graph-eligible queries per namespace and attribute (the same queries the graph serves: ANN, no filter, `k` and offset at most 256), fed from the query path, reset when the namespace is recreated, dropped with it. It lives across tier replacements.
+- **Replay at install** (`replay`): the moment a graph is installed, the bank is replayed at full speed, one query at a time through the same admission as a live query: the graph's answer, the IVF answer, and the IVF answer at twice the probes, whose union is the cheap truth (the live sampler's own cheap path), then the cost block and `feedback` into the one shared controller. It stops when the graph is usable, the bank has gone round eight times, the entry is replaced, or the server stops. The live sampler carries on as before, audit included.
+- **The replaced tier's effort is the first trial** (`Heat::effort`, `Effort::start_at`): the serving effort is remembered with the tier's heat, inherited by the replacement as G38 inherits heat, and used as the walk's starting trial instead of 64. Nothing is accepted by it: the controller still needs the same evidence, and climbs from there when the effort falls short (cutover 2 climbed 100, 125, 157, 197).
+- **Parallel SQ8 encode** (`HotGraphBuilder::append`): blocks of 64 source rows are encoded across the pool and joined in order (codes, scales, and norms are identical to the serial pass for any split of appends: a test; the center's float sum associates by block). The encode fell from 20 to 12 to 13 s.
+- Phase timers in the "warm graph constructed" log line (source, encode, one-bit codes, each pass, layout).
+
+**Sol's idea (keep exact top-100 answers and reuse them) is not what was built, and why.** Replaying stored answers needs the vectors to be unchanged. A repack and a delete-only recluster keep every vector, but a recluster after growth (a merged delta) does not, and the old exact answers would then be stale. Recomputing the truth against the new tier costs 10 to 50 milliseconds a sample on this loaded server (1,455 to 2,436 samples in 19 to 29 seconds), so nothing needs to be stored or assumed about deletes or leaves, and no clustered delete can exhaust saved answers. **Calibrating on a partial graph or overlapping the build** is not possible: every plan the controller measures walks the finished graph.
+
+**Not done:** reusing the replaced graph's links. The old graph is retired when more than 10 percent of its rows are masked, before the repack installs, and keeping it through the build would hold a second 3.6 GB graph (peak RSS well over 1.1 times). More build threads would shorten the Vamana passes in proportion but raise foreground p90 during the build, which is the criterion this round must hold; GB1 set three workers on a 10-core host for that reason, so it stays.
+
+### 3. Result
+
+Matched pair: one delete request per slice (`G40_CHUNK=670367`), v0.1.101 with timers (`base2`) against this branch (`g40b`), same traffic and fixture, seconds from the tier's install to the graph serving:
+
+| | v0.1.101 | G40 | |
+|---|---:|---:|---|
+| Cutover 1, 2,011,101 rows: build | 325 | 281 | |
+| Cutover 1: calibration | 371 | 6 | replay of 541 samples in 5.5 s, starting at the inherited effort 100 |
+| **Cutover 1: install to serving** | **696** | **288** | **2.42 times shorter** (pass: 1.3) |
+| Cutover 2, 1,340,734 rows: build | 218 | 186 | |
+| Cutover 2: calibration | 368 | 19 | replay of 1,840 samples in 19.2 s; effort climbed 100, 125, 157, 197 |
+| **Cutover 2: install to serving** | **586** | **205** | **2.86 times shorter** |
+| Initial promotion (for reference; the dwell gate is 600 s of it) | 1,265 | 944 | 1.34 times, replay of 1,455 samples in 19 s |
+| Foreground p90 during the build, cutovers 1 and 2 (ms) | 54.5, 56.4 | 57.8, 59.7 | +6.1 and +5.9 percent (see below) |
+| Peak RSS in the window (MiB) | 10,892, 10,274 | 10,551, 11,299 | 0.97 and 1.10 times |
+| Recall@10 vs live exact truth after serving | 0.9638, 0.9670 | 0.9589, 0.9713 | -0.0049 and +0.0043 (see below) |
+
+The earlier runs with 20,000-ID requests agree: v0.1.101 (`base`) took 658 s in cutover 1 (build 305, calibration 353) and 768 s in cutover 2 (201 and 567); this branch's first run (`g40a`) took **267 s** in cutover 1 (build 263, calibration 4; 2.46 times shorter than that baseline) and its cutover 2 was the invalid one. Build-phase p90 over all four baseline cutovers is 54.5 to 57.7 ms (mean 56.5) and over the three valid candidate ones 54.7 to 59.7 (mean 57.4, +1.6 percent); the same binary differed by 5.7 percent between `g40a` and `g40b` in cutover 1, so the +6 percent of the matched pair is inside that spread, not outside it, but it is not under the 5 percent bar either. The build is untouched except for the parallel encode (12 to 13 s against 20).
+
+The Vamana passes are now nearly all that is left (build 281 and 186 s of 288 and 205). They are unchanged: 111 and 131 s (cutover 1) and 70 and 87 s (cutover 2) against v0.1.101's 99 and 178 s and 99 and 86 s in `base2` (the same tier varies by that much between runs). RSS peaks come 0 to 50 seconds after the install (the repack rewriting 4.5 GB and, for the single delete request, the 670,367-ID write) and are the same in both arms; the plateau during the build is allocator state and moved both ways (8.5 GB against 7.3 in cutover 1, 4.8 against 5.9 in cutover 2).
+
+**Recall after serving:** matched in cutover 2 (+0.0043), **not matched in cutover 1 (-0.0049)**. The cause is the inherited start: the initial promotion's controller accepted effort 100 on a window that read 0.975 against IVF's 0.971 (G32's known noise), the repack inherited it, and cutover 1's replay accepted 100 at once, where v0.1.101 walked 64, 80, 100, 125 and accepted 125 (0.9891 against 0.9693 on its window, also luck). Both outcomes are the controller's parity rule at a random window; the inheritance carries one draw forward instead of making a new one. The live sampler (audit included) keeps testing lower efforts after the replay and would withdraw an effort it can show is short, and recall in the window while IVF served was 0.9637, so the graph at 100 sits 0.005 under IVF here. If the recall floor should bind, the fix is to inherit the effort only as a start for the climb and still require the first look at it to clear the lower bound (a one-line change to `Effort::start_at`); it was not measured.
+
+### 4. Tests
+
+- `replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded` (bank bound, generation reset, delete, replay feeds the controller, and a usable graph needs no replay), `a_walk_that_starts_at_an_inherited_effort_still_needs_evidence_and_can_climb`, the extended `a_replacement_tier_inherits_the_replaced_tiers_heat`, and `parallel_encoding_matches_per_row_encoding_for_any_split`.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean. Full debug `cargo test --workspace` (`nice -n 19`, `-j 3`, no `RUST_MIN_STACK`): 852 passed, 0 failed, 31 ignored, after merging origin/main (v0.1.102). macOS: `cargo check --workspace --all-targets` on the M4: finished clean.
+
+
+**What is not proven:** each arm has one run of each cutover. Calibration is the controller's decision on random windows, so the effort it settles on differs between runs (v0.1.101 accepted 125 in cutover 1 where the candidate accepted its inherited 100, which is where the lower recall after serving in cutover 1 comes from; the live sampler, audit included, keeps refining after the replay). The replay's truth is the union of the three plans, as in the live cheap path; it has no exhaustive audit of its own.
+
+### Addendum, Round G40b: the inherited effort has to earn its recall (M4)
+
+**Why:** G40's cutover 1 recall after serving was 0.0049 under v0.1.101's, because the new graph inherited effort 100 and accepted it on a lucky first window (0.975 against 0.971). The brief: make the first look at the inherited effort clear the lower confidence bound, check that replay samples are judged like live ones, and check that the replay's truth is computed on the new tier.
+
+**Checks (no change needed):** replay samples go through `scope.feedback` into the one shared controller, exactly the live sampler's path, so acceptance and confidence are the same; the replay's truth is `union_truth` of the graph, IVF, and IVF at twice the probes, all run against the new tier's own state at install, so deleted IDs and any change in leaves cannot appear in it.
+
+**Changes (`warm_graph.rs`, `warm_graph/effort.rs`):**
+- `Effort::start_at` now marks the controller validated, so the first acceptance of an inherited start is held to the bar of a step below a serving effort: a full window needs a point estimate at or above IVF **and** a lower bound above -0.002 (a fresh walk still takes the bare point estimate). A positive lower bound at the early z still accepts at once. Test: `an_inherited_effort_must_clear_the_lower_bound_on_its_first_full_window` (a window of +0.001 whose lower bound is near -0.008 is accepted by a fresh walk and not by an inherited one).
+- **The bar slowed calibration to 350 to 404 s, and the cause was the bank, not the bar.** With the bank at one window (512 queries) every climb after the first look (100, 125, 157, 197) had to wait for the live sampler at about 100 seconds an effort: first run 622 s in cutover 1 (build 272, calibration 350; recall after serving 0.9716), and with a 4,096-query bank but a replay that stopped after one window per trial 403 s (calibration 163). A window reads independent queries and the same graph answers a repeated query the same way, so one bank pass has one window of evidence per effort. The bank is now 4,096 queries (eight windows; about 16 MB at 1,024 dimensions; at most 16 banks), and the replay keeps a cursor through it, counting distinct queries per trial and stopping only after a full pass at one trial (at most two passes in all). Replayed repeats are never counted as evidence. The replay now takes 10 to 27 s and climbs 100, 125, 157, 177 or 197 in the replay itself.
+
+**Measurement:** G40's harness and setup (M4, the frozen NQ fixture re-fetched, one delete request per slice, paced 800 q/s, recall against the live exact truth every 10 seconds, release binaries, `RAYON_NUM_THREADS=8`, 4 GiB cache, one run at a time). Arms: v0.1.101 plus phase timers (`e1bcc4a`, runs `base2` from G40 and `b1` now), and this branch (`n1`, `n2`; built from this branch's tip after the merge of origin/main). Both cutovers of every run are delete-triggered repacks; the harness has no path for a recluster after growth, so **recluster was not measured**. Each run is a promotion followed by two cutovers; per arm that is four cutovers, from two runs.
+
+| Cutover | v0.1.101 `base2` | v0.1.101 `b1` | G40b `n1` | G40b `n2` |
+|---|---:|---:|---:|---:|
+| 1: install to serving (s) | 696 | 1,000 | **259** | **273** |
+| 1: build + calibration (s) | 325 + 371 | 394 + 607 | 246 + 13 | 262 + 12 |
+| 2: install to serving (s) | 586 | 868 | **179** | **165** |
+| 2: build + calibration (s) | 218 + 368 | 193 + 675 | 169 + 10 | 155 + 10 |
+| Recall@10 after serving, 1 and 2 | 0.9638, 0.9670 | 0.9720, 0.9765 | 0.9679, 0.9708 | 0.9715, 0.9728 |
+| Foreground p90 in the build, 1 and 2 (ms) | 54.5, 56.4 | 58.4, 68.9 | 56.0, 57.0 | 58.7, 58.7 |
+| Peak RSS in the window, 1 and 2 (MiB) | 10,892, 10,274 | 9,755, 12,369 | 9,704, 10,984 | 12,562, 13,545 |
+| Initial promotion (s) | 1,265 | 1,289 | 906 | 920 |
+
+(G40, one run: 288 and 205 s; recall 0.9589 and 0.9713.)
+
+- **Install to serving:** the mean is 788 s for v0.1.101 (586 to 1,000) and 219 s for G40b (165 to 273), 3.6 times shorter; the worst G40b cutover against the best v0.1.101 one is 2.1 times. Pass (bar 2).
+- **Recall after serving:** v0.1.101 differs from itself between runs by 0.0082 (cutover 1) and 0.0095 (cutover 2): its settled effort is a draw (`b1` settled on efforts 197 and 247, `base2` accepted 125 in cutover 1), and recall follows it. G40b's values (0.9679, 0.9708, 0.9715, 0.9728) lie inside v0.1.101's four (0.9638 to 0.9765); per cutover the mean of its two runs against the mean of v0.1.101's two is +0.0018 (cutover 1) and 0.0000 (cutover 2). Nothing is lower than v0.1.101 beyond that spread. Pass. The lowest single G40b value is 0.0041 under `b1` cutover 1 and 0.0057 under `b1` cutover 2, both inside the spread and in the direction of v0.1.101's own highest settled efforts.
+- **Foreground p90 in the build:** pooled mean 57.6 ms (G40b) against 59.6 (v0.1.101), -3 percent; with `b1`'s 68.9 ms cutover 2 left out, 57.6 against 56.4, +2.1 percent. The same binary's spread: 54.5 to 58.4 (7 percent) and 56.4 to 68.9 (22 percent) for v0.1.101, 56.0 to 58.7 (5 percent) and 57.0 to 58.7 (3 percent) for G40b. Pass (bar 5).
+- **Peak RSS:** mean 10,822 MiB (v0.1.101) against 11,699 (G40b), 1.08 times; highest against highest 1.10 (13,545 against 12,369 MiB). It is the same allocator state and repack write G40 described (the peak is 0 to 50 s after install); `n2` was the run that hit 12.5 and 13.5 GB, and `n1` 9.7 and 11.0. Borderline: inside 1.1 on the mean, at 1.10 on the maximum.
+
+**Not proven:** two runs per arm; the p90 and RSS spreads are as wide as the bars, so a 5 percent or 10 percent regression would not show. Recluster after growth is not measured. The merge gate's macOS and debug results are in the report. The G40 arm was not re-run (G40's numbers above are its own round's single run).
+
 ## Round C51: a row is computed from its ID in a segment whose IDs are a consecutive run (shipped: cold `id Eq` and 16-ID `In` 1.69 to 2.20 times faster with an empty tail, 1.22 to 1.33 times with a 32-entry tail)
 
 Hypothesis (Sol, `briefs/ideas/1125-sol.md` #1): a cold `id Eq` or short `id In` seeks each ID in the checkpoint before it reads a row. When a segment's
@@ -23768,6 +23868,125 @@ Not measured. The warm graph task runs in read-only servers too, and restages gr
 ### Harness
 
 `bench/c52/measure.py` (C50's harness with `--skip`, a per-query trace, and `/proc` page-fault and CPU counters), `bench/c52/analyze.py` (per-run read statistics from the traces), `bench/c52/pool_watch.sh` (established S3 sockets of one idle server over time), and `bench/c52/s3_idle.py` (the boto3 control; `--keepalive none|head|head404|get1|get1one|get404`).
+
+## Round G41: a replacement tier's graph serves after one Vamana pass, and the second pass finishes in the background (M4)
+
+**Question:** after G40 the replay calibrates a new graph in 6 to 27 seconds, and 90 percent of the 165 to 316 seconds between a tier's install and its graph serving is the two Vamana link passes. Which of four advisor ideas (serve after pass one; a narrow beam; deferred reverse edges; a subsample bootstrap) does the profile support, and does the cheapest one cut install-to-serving by at least 1.4 times with no new setting (SPEC 25)?
+
+**Setup:** the Apple M4 (10 cores, 16 GB), the frozen v0.1.19 NQ fixture (2,681,468 rows, 1,024-d f16 cosine, re-fetched to the Mac), release binaries. Measurement (1): `crates/bf-vector/examples/g41_build.rs`, in process: it builds the graph under a plan of passes on 3 worker threads, prints what each pass spent, and sweeps the effort (recall@10 against the 3,452-query exact truth, scores a query, q/s on 8 threads). One build per row; two builds of the same plan differ by about 0.0015 recall at effort 100. Cutovers (3): G40's harness (`bench/g41/`, from `bench/g40/`): promotion, then three delete-triggered repacks (`id % 4 == 0`, then `1`, then `2`, one delete request each; tiers of 2,011,101, 1,340,734, and 670,367 rows), paced 800 q/s from 16 workers, recall against the live exact truth every 10 seconds, 4 GiB cache, `RAYON_NUM_THREADS=8`. The harness now waits for the last pass before the next cutover and records when each graph finished. **Control** is this branch's start (G40b) merged with origin/main (v0.1.104), unchanged; the latest release has no G40 or G40b yet, so the control is the code this round builds on. One run per arm (promotion plus three cutovers), one arm at a time.
+
+### 1. Measurement (`g41-measure`)
+
+**Where the Vamana time goes** (production plan at the start of the round, CPU seconds summed over three workers; wall 70 and 97 s in process, 124 and 156 s in the server at background QoS):
+
+| | search | true distances | own list: lock and prune | reverse edges | closing prune | total |
+|---|---:|---:|---:|---:|---:|---:|
+| pass 1 (alpha 1.0) | 148.4 | 10.9 | 39.9 | 4.3 (lock waits 0.6) | 5.8 | 204 |
+| pass 2 (alpha 1.2) | 154.4 | 11.0 | 56.2 | 8.3 (lock waits 1.8) | 28.9 | 230 |
+
+Search is 73 and 67 percent, with 1,467 and 1,532 one-bit scores a point. **Reverse edges are 2 and 3.6 percent** (113,000 and 120,000 hub prunes in a pass, 2 to 4 s), so Neon 10:25 #2 (deferred reverse edges with coalesced hub prunes) has nothing to coalesce and was not built.
+
+**The pass-one graph against the two-pass graph** (same 3,452 queries; the calibrator accepts the lowest effort at parity with IVF, about 0.970 here):
+
+| effort | two-pass: recall, scores/q, q/s | pass one only: recall, scores/q, q/s |
+|---:|---|---|
+| 64 | 0.9546, 587, 43.5k | 0.9410, 505, 47.9k |
+| 100 | 0.9694, 777, 33.5k | 0.9596, 678, 37.0k |
+| 125 | 0.9745, 906, 28.5k | 0.9647, 795, 31.9k |
+| 157 | 0.9792, 1,067, 24.9k | 0.9705, 944, 26.7k |
+| 197 | 0.9829, 1,266, 20.7k | 0.9754, 1,129, 23.1k |
+
+At matched recall pass one needs about 1.57 times the effort (157 against 100): 21 percent more scores and 20 percent fewer q/s while it serves. That is the price of serving 97 s sooner, and it ends when pass two finishes.
+
+**Other ideas, same harness** (3 workers, effort 100):
+
+| plan | build wall | recall@10 | |
+|---|---:|---:|---|
+| 1.0 at beam 64, 1.2 at beam 64 (start of round) | 173 s | 0.9694 | |
+| a second build of the same plan, at 6 workers | 101 s | 0.9709 | 6 workers: 1.71 times faster for 24 percent more CPU (599 s against 483) |
+| 1.0 at beam 64, **1.2 at beam 24** | **131 s** (pass 2: 45 s) | **0.9698** | the beam of the second pass is the lever |
+| the same, retrying at beam 64 the rows left with fewer than 12 links (22,000 of them) or 16 (119,000) | 122 and 124 s | 0.9691 and 0.9727 | no measurable gain: not kept |
+| pass one alone at beam 32 and at beam 24 | 54 s, 43 s | 0.9268, 0.9087 | pass one cannot go narrow: a pass-one graph at beam 64 reads 0.9596 |
+| 1.0 and 1.2 on a random 20 percent, then 1.2 on the rest (Neon 13:25 #2) | 142 s | 0.9632 | 1.2 times faster, -0.006 recall: rejected |
+| one pass at alpha 1.2 | 134 s | 0.9616 | -0.008: rejected |
+
+The second pass starts from a graph that already navigates, so a beam of 24 finds the same neighbors in half the time; the first pass starts from random links and needs the wide beam. A point keeps its current neighbors in the pool it prunes, so a short search cannot lose the links pass one gave it.
+
+**The background pool** is derived, not fixed: `build_threads()` is the number of cores divided by three, clamped to two to six: 3 on the M4's 10 cores, at background QoS (macOS utility class, Linux `SCHED_IDLE`). With no foreground load 6 workers take 101 s for the production plan of the start of the round (1.71 times faster than 3, for 24 percent more CPU: 4 performance and 6 efficiency cores).
+
+### 2. What was built
+
+No new setting.
+
+- **A staged build** (`HotGraphBuilder::finish_staged`, `vamana::build`): when pass one has finished and its closing prune has bounded every list, the adjacency is flattened into a complete `HotGraph` and handed to the caller, and pass two carries on. The codes and the one-bit codes are `Arc`s shared by both graphs (2.7 GB and 343 MB are not copied); the flat links, the row tables, and the norms (149 bytes a row, 0.4 GB for NQ) are the first graph's own, and the build's reservation grows by that much (`HotGraph::OWN_BYTES_PER_ROW`) and is split, not added, when the graph is handed over, so the total held never changes. A test checks that the first graph is servable, that the last graph is a separate one, and that they share their codes.
+- **Pass two at beam 24** (`Plan::production`: alpha 1.0 at beam 64, then alpha 1.2 at beam 24). `vamana::build` takes a plan and reports a profile per pass (search, distances, prune, reverse edges, closing prune; the `PASS` lines of `g41_build`).
+- **The engine installs the first graph at once** (`warm_graph.rs`: `construct_hot_graph` takes a channel; the build worker sends `Arc<Entry>` after pass one; `install_first_pass`): it is the tier's graph, starts at the replaced tier's effort as G40 does, and is calibrated by the G40 replay in a task of its own while pass two builds. The first graph and the finished graph share their source handles, row locations, and row-to-ID table (`Arc`s), so the finished graph pays for none of them again, and the ID-only fast path does not restart.
+- **The finished graph swaps in atomically** under the heat lock: only if the first graph is still the one serving, with the controller's state carried over (serving effort and usability kept, window restarted, **the efforts that failed forgotten**, since they failed on a worse graph: `Effort::forget_failures`, test `a_replacement_graph_walks_below_the_floor_its_predecessor_failed_at`), then replayed until the effort has settled (`replay(.., walk)`). If the last pass fails, is cancelled, or the tier changes, the first graph is retired with the build, whose reservation covers the codes it shares. The graph never stops serving: queries in flight finish on the old entry.
+
+### 3. Result
+
+Control: this branch's start (G40b) merged with origin/main (v0.1.104). Candidate: this round's code (the staged build, pass two at beam 24, the finished graph forgetting its predecessor's failed efforts), which is the binary measured. One run each: promotion, then three repack cutovers (2,011,101; 1,340,734; and 670,367 rows), seconds from the tier's install:
+
+| Cutover | Control | Candidate | |
+|---|---:|---:|---|
+| 1 (2,011,101 rows): install to serving | 316 | **165** | **1.92 times shorter** (pass: 1.4) |
+| 2 (1,340,734 rows): install to serving | 195 | **107** | **1.82 times** |
+| 3 (670,367 rows): install to serving | 99 | **61** | **1.62 times** |
+| install to the finished graph, 1, 2, 3 | 300, 180, 81 | 197, 128, 64 | the build ends sooner as well |
+| Initial promotion (the dwell gate is 600 s of it) | 928 | 792 | |
+| Recall@10 vs live exact truth, after serving, 1, 2, 3 | 0.9688, 0.9710, 0.9749 | 0.9706, 0.9755, 0.9766 | +0.0018, +0.0045, +0.0017 |
+| Recall@10, after the finished graph, 1, 2, 3 | 0.9686, 0.9710, 0.9749 | 0.9681, 0.9761, 0.9765 | -0.0005, +0.0051, +0.0016 |
+| Foreground p90, install to finished graph, 1, 2, 3 (ms) | 55.1, 56.6, 61.7 | 51.9, 59.3, 68.4 | |
+| **Foreground p90, every 10 s window of the three, pooled (ms)** | 56.5 (56 windows) | 56.9 (39 windows) | **+0.7 percent** (pass: 5) |
+| Peak RSS, install to finished graph, 1, 2, 3 (MiB) | 11,365, 12,544, 10,323 | 11,353, 13,448, 10,418 | 1.00, 1.07, 1.01 times (pass: 1.1) |
+
+Where the candidate's time goes (server wall, seconds; the control's, in brackets, is the whole build for the same cutover): the first pass ends 137, 90, and 40 seconds after the install for cutovers 1, 2, and 3 (source read, encode, one-bit codes, pass one; the control's build takes 299, 180, and 81), the replay then takes 27, 16, and 21 (control: 16, 15, and 17), and pass two takes 60, 59, 38, and 24 for the promotion and the three cutovers (control: 156, 122, 76, and 41). The finished graph swaps in without a gap, and the replay that walks its effort down takes 13 to 25 s.
+
+- **Install to serving:** 1.62 to 1.92 times shorter, all three cutovers over the bar of 1.4.
+- **Recall after serving:** not lower. After the swap the difference is -0.0005, +0.0051, +0.0016, inside the spread G40b measured between two runs of one binary (0.008 to 0.010).
+- **Foreground p90:** pooled over every window from install to the finished graph, 56.9 ms against 56.5 (+0.7 percent). Cutover 3 alone reads 11 percent higher (68.4 against 61.7: 6 windows against 8). While pass two builds behind a serving graph the p90 is 25 to 28 ms, against 18 to 27 for a settled control graph with no build running and 55 to 62 on IVF.
+- **Peak RSS:** at most 1.07 times (cutover 2: 13,448 against 12,544 MiB), the first graph's links.
+- **Steady-state warm q/s at matched recall** (the final graph must be as good): in process, the same plan builds a graph that reads the same at every effort: recall@10 at effort 100, 125, and 247 is 0.9698, 0.9756, and 0.9857 for beam 24 in pass two against 0.9694, 0.9745, and 0.9858 for beam 64, at 33.6k, 28.8k, and 17.3k q/s against 33.5k, 28.5k, and 17.4k (within 1 percent). In the server the controller settled on slightly higher efforts after the swap, 141, 159, 224, and 315 (promotion, then cutovers 1, 2, and 3), than in the control's run, 125, 157, 197, and 309 (1 to 14 percent higher; at 1 percent in two of four); the first-pass graph needed 197, 348, 312, and 438. The controller's accepted effort is a draw, and G40b found one binary varying from 125 to 247 between runs, so one run cannot tell a worse graph from a different draw; the in-process sweep says the graph is the same. **This is the weakest of the criteria**: it is not measured as a server q/s at matched recall.
+
+**The borrowing arm (Sol 14:25 #1), not shipped.** The build pool gets up to 6 workers (three fifths of the cores, at most six), the base 3 always run, and the others took a block of 256 points only while four fifths of the cores less the foreground's CPU use (process CPU less the pool's, sampled twice a second) less the base workers left room for them (about 1.4 foreground cores while the graph serves, so all 3 extras; 3.8 on IVF, so one). Measured on the same harness (one run: `borrow1`):
+
+| | candidate | borrowing | |
+|---|---:|---:|---|
+| Cutover 1: install to serving; to finished graph | 165; 197 | 127; 150 | 1.3 times sooner |
+| Cutover 2: install to serving; to finished graph | 107; 128 | 75; 87 | 1.4 times sooner |
+| Promotion: pass one | 142 | 67 | 2.1 times (in-process: 1.71 times for 6 workers against 3) |
+| Foreground p90, install to finished graph, cutovers 1, 2 (ms) | 51.9, 59.3 | 57.8, 67.2 | +11 and +13 percent |
+| **Cutover 3** | 61 s to serving | **never built in 550 s; I stopped the run** | the graph was "building" with no first pass |
+
+It misses the same bar of 5 percent on foreground p90 (cutovers 1 and 2: 57.8 and 67.2 ms against the control's 55.1 and 56.6, +5 and +19 percent), and it stalled in cutover 3: the tier's build began with IVF serving, and I believe (not isolated) that a worker the gate had paused kept the block it already held, so the pass could not finish while the foreground stayed busy, which it stays until the graph serves. The CPU rule did not see the p90 rise. A fix (workers claiming blocks from a shared cursor only when allowed) is possible, but the p90 miss is the finding, so the code was removed (the commit that added it, `0b036cf`, stays in the history).
+
+### 4. Tests
+
+- `a_staged_build_hands_over_a_servable_graph_after_the_first_pass` (bf-vector: one hand-over after pass one, both graphs find their own rows, the two share their codes), `a_staged_build_yields_a_first_pass_entry_that_shares_its_sources_with_the_finished_one` (bf-engine: the first entry arrives before the build returns; sources, locations, and the ID table are shared; its charge is its own links, split off the build's), `a_replacement_graph_walks_below_the_floor_its_predecessor_failed_at`.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean. Debug `cargo test --workspace`: see the report. macOS: `cargo check --workspace --all-targets` on the M4.
+
+**What is not proven:** one run per arm (three cutovers each); the control is G40b, not a release (v0.1.104 has neither G40 nor G40b); the settled efforts above; recluster after growth is not measured (the harness only repacks); the borrowing arm's cause is a hypothesis; the pass-two beam was tuned on the full tier in process, not on repacked tiers.
+
+## Round G40c: fixes before G40 and G40b merge
+
+An independent review of the replay bank found six things; all are fixed in `warm_graph.rs`.
+
+- **Banks:** only a namespace with a heat entry is banked, a bank is freed when its attribute's heat is pruned (after a replacement tier's heat is inserted, so a recluster keeps its bank), and when all 16 are held the one offered to least recently gives way.
+- **Cost:** a banked query is its f32 vector and four small parameters, copied with no lock held and looked up by borrowed key. Bytes are charged to the warm memory budget: 4,096 queries are 4,096 × (vector + about 100 bytes), so about 16.8 MB per full bank at 1,024 dimensions and 12.6 MB at 768.
+- **Replay:** it stops after one pass of the cursor within a trial (failed plans move the cursor too), reads the namespace's current state first, and waits half of each sample's time (at most 20 ms) with the query slot released. I did not measure foreground p90 under replay.
+- **Effort adoption:** a tier started at an inherited effort holds no evidence; the controller with samples or a serving effort now leads, so a first-sorting new tier cannot wipe its sibling's serving effort (the test fails on the old selection).
+
+### Round G41b: the finished graph earns its effort before it replaces the first pass's
+
+A review of G41's staged swap found that no query ever sees mixed links, and asked for five fixes (in `warm_graph.rs`, local, no M4 run; G42 has the M4):
+
+1. **Verify before the swap.** The finished graph no longer takes `serving`, `usable`, and `graph_ratio` from the pass-one graph on trust. It starts as a candidate at the effort the pass-one graph serves at (`start_at`: its first acceptance must clear the lower confidence bound), and is replayed from the bank while the pass-one graph keeps serving. Candidate queries walk the candidate in place of the tier's ready graph and feed only the candidate's own controller. It is swapped in when it is accepted, and when it falls short it climbs from there. The overlap window is one replay: a 512-sample window at replay speed, a few seconds on the M4, longer if it has to climb. A candidate that never earns an effort is dropped (the bank bounds the replay), the pass-one graph keeps serving under the live sampler, and the next build waits for RETRY. After the swap the existing walk-down replay runs as before.
+2. **The pass-one graph is dropped as soon as the swap is done.** Its links (about 400 MB at 2.68M rows) and its charge no longer outlive the swap by the length of the walk-down replay.
+3. **One reset for every tier.** `restart_window` and `forget_failures` apply to every tier of the plan under the swap's one lock. Before, only the finished entry was reset, and the next sample wrote the first sibling's old controller (with its failed efforts) over it.
+4. **A sample belongs to the graph that took it.** `Scope.used` records the entry with its key, and feedback and cost blocks drop a sample whose entry is no longer the tier's ready graph (one in flight at a swap).
+5. **A retired pass-one graph no longer discards the finished one.** When the usefulness test retires the pass-one graph while the last pass runs, the finished graph is installed as a new graph (starting at no inherited effort) and goes on to its own verdict.
+
+**Check:** the install path of the pass-one graph is unchanged (the verification starts after the build finishes), so install-to-serving is G41's, and install-to-finished-serving gains the one replay window. In process on the 2,500-row test fixture (debug build, 16-d, which is far harder on a graph than NQ: the candidate climbed from 100 to 387), the candidate replay took 3,642 samples in 56.8 s; the tests are `a_swap_forgets_failed_efforts_for_every_tier_of_the_plan`, `a_sample_taken_on_a_replaced_graph_is_not_credited_to_its_replacement`, and the verification section of `replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded`. M4 numbers for the overlap window come with G42.
 
 ## Round C54: transport after a quiet spell (not dead sockets, not slow start: a new connection costs 10 to 13 ms and S3 is slow on a range it has not served lately; a pool rebuild did not pass, so nothing ships)
 
