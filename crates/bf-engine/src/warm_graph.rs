@@ -1054,6 +1054,14 @@ impl Cache {
     /// Drop the heat of idle tiers and of this namespace's replaced ones.
     /// Drop the stitches whose member graph is gone from every ready hub, so their charge ends
     /// with the member's (Round G50b).
+    /// The ready graphs, as pointers to compare with a stitch's members.
+    fn ready_entries(&self) -> Vec<*const Entry> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .values()
+            .filter_map(|h| h.ready.as_ref().map(Arc::as_ptr))
+            .collect()
+    }
     fn sweep_stitches(&self) {
         let ready: Vec<Arc<Entry>> = {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());

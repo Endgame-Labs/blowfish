@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **A namespace with a delta tier no longer rebuilds its stitched graph while two replacement graphs are being verified.** When two candidates were verified at once, the stitch that serves queries could be dropped, so queries went back to the slower per-tier walk until it was rebuilt. The serving plan's stitch is now kept, and its effort measurement restarts when the stitch lands, so it no longer mixes per-tier and stitched samples.
+
 ## [0.1.112] - 2026-12-01
 
 ### Changed
