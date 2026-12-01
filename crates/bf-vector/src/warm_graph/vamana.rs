@@ -41,7 +41,7 @@ impl Work {
     /// Round G33 swept the second-pass alpha on the 2.68M NQ fixture (1.0, 1.2, 1.44, 1.6, 1.75):
     /// raising it only keeps more redundant short edges (mean degree 30.96 at 1.2, 31.90 at 1.44)
     /// and recall@10 at a fixed `ef` fell monotonically, so 1.2 stays.
-    fn prune(&mut self, v: &Codes, center: u32, degree: usize, alpha: f32) {
+    fn prune(&mut self, m: &Metric, center: u32, degree: usize, alpha: f32) {
         self.pool.retain(|p| p.id != center);
         self.pool.sort_unstable();
         self.picked.clear();
@@ -49,7 +49,24 @@ impl Work {
             let picked = self.pool[0];
             self.picked.push(picked.id);
             self.pool
-                .retain(|p| p.id != picked.id && alpha * v.between(picked.id, p.id) > p.distance);
+                .retain(|p| p.id != picked.id && alpha * m.between(picked.id, p.id) > p.distance);
+        }
+    }
+}
+/// The distance a pass measures and prunes with: exact SQ8 (`1 - dot`), or the one-bit Hamming
+/// distance the beam search already steers by (round G47). Occlusion compares two distances, so
+/// any monotone scale works at alpha 1.0; a Hamming pass must run at alpha 1.0.
+struct Metric<'a> {
+    v: &'a Codes,
+    bits: &'a super::binary::Bits,
+    hamming: bool,
+}
+impl Metric<'_> {
+    fn between(&self, a: u32, b: u32) -> f32 {
+        if self.hamming {
+            self.bits.distance(self.bits.row(a), b)
+        } else {
+            self.v.between(a, b)
         }
     }
 }
@@ -159,6 +176,11 @@ pub struct Pass {
     pub from: f64,
     /// The end of that slice.
     pub to: f64,
+    /// Beam by insertion progress (round G47): `(from fraction of the pass, beam)` in ascending order;
+    /// the last entry at or below the progress wins, and `beam` applies before the first entry.
+    pub ramp: &'static [(f64, usize)],
+    /// Measure and prune with one-bit Hamming distance instead of SQ8 (alpha must be 1.0).
+    pub hamming: bool,
 }
 impl Pass {
     /// A pass over every row.
@@ -168,6 +190,8 @@ impl Pass {
             beam,
             from: 0.,
             to: 1.,
+            ramp: &[],
+            hamming: false,
         }
     }
 }
@@ -323,6 +347,14 @@ pub(super) fn build(
     }
     for (index, pass) in plan.passes.iter().enumerate() {
         let pass_started = Instant::now();
+        let metric = Metric {
+            v,
+            bits,
+            hamming: pass.hamming,
+        };
+        let metric = &metric;
+        let started = AtomicU64::new(0);
+        let span = (n as f64 * (pass.to - pass.from)).max(1.);
         let totals = Totals::default();
         let from = ((n as f64 * pass.from) as usize).min(n);
         let to = ((n as f64 * pass.to) as usize).clamp(from, n);
@@ -342,7 +374,16 @@ pub(super) fn build(
                 }
                 let own = bits.row(point);
                 {
-                    let beam = pass.beam;
+                    let beam = if pass.ramp.is_empty() {
+                        pass.beam
+                    } else {
+                        let progress = started.fetch_add(1, Ordering::Relaxed) as f64 / span;
+                        pass.ramp
+                            .iter()
+                            .rev()
+                            .find(|(from, _)| progress >= *from)
+                            .map_or(pass.beam, |&(_, beam)| beam)
+                    };
                     let t = Instant::now();
                     w.expanded.clear();
                     let Work {
@@ -367,12 +408,14 @@ pub(super) fn build(
                     // Steering used Hamming distance; the prune test needs true distances. Only the
                     // expanded nodes are measured, a small fraction of everything the search scored.
                     let t = Instant::now();
-                    for i in 0..w.expanded.len() {
-                        if let Some(next) = w.expanded.get(i + 4) {
-                            v.prefetch(next.id);
+                    if !pass.hamming {
+                        for i in 0..w.expanded.len() {
+                            if let Some(next) = w.expanded.get(i + 4) {
+                                v.prefetch(next.id);
+                            }
+                            let id = w.expanded[i].id;
+                            w.expanded[i].distance = v.between(point, id);
                         }
-                        let id = w.expanded[i].id;
-                        w.expanded[i].distance = v.between(point, id);
                     }
                     m.local.dist += ns(t);
                     let t = Instant::now();
@@ -385,11 +428,11 @@ pub(super) fn build(
                         if w.expanded.binary_search_by_key(&id, |h| h.id).is_err() {
                             w.pool.push(Hit {
                                 id,
-                                distance: v.between(point, id),
+                                distance: metric.between(point, id),
                             });
                         }
                     }
-                    w.prune(v, point, degree, pass.alpha);
+                    w.prune(metric, point, degree, pass.alpha);
                     current.replace(&w.picked);
                     drop(current);
                     m.local.own += ns(t);
@@ -414,9 +457,9 @@ pub(super) fn build(
                         w.pool
                             .extend(incoming.as_slice().iter().chain([&point]).map(|&id| Hit {
                                 id,
-                                distance: v.between(neighbor, id),
+                                distance: metric.between(neighbor, id),
                             }));
-                        w.prune(v, neighbor, degree, pass.alpha);
+                        w.prune(metric, neighbor, degree, pass.alpha);
                         incoming.replace(&w.picked);
                         m.local.overflow += ns(over);
                         m.local.overflows += 1;
@@ -440,9 +483,9 @@ pub(super) fn build(
                     w.pool.clear();
                     w.pool.extend(row.as_slice().iter().map(|&id| Hit {
                         id,
-                        distance: v.between(point as u32, id),
+                        distance: metric.between(point as u32, id),
                     }));
-                    w.prune(v, point as u32, degree, pass.alpha);
+                    w.prune(metric, point as u32, degree, pass.alpha);
                     row.replace(&w.picked);
                     cleanup_ns.fetch_add(ns(t), Ordering::Relaxed);
                 }
@@ -507,7 +550,13 @@ mod tests {
                     distance: codes.between(0, id),
                 })
                 .collect();
-            w.prune(&codes, 0, DEGREE, alpha);
+            let bits = super::super::binary::Bits::new(&codes, &|| false).unwrap();
+            let metric = Metric {
+                v: &codes,
+                bits: &bits,
+                hamming: false,
+            };
+            w.prune(&metric, 0, DEGREE, alpha);
             w.picked.clone()
         };
         // Node 2 (40 degrees) is 0.0603 from the pick and 0.234 from the center: alpha 1.0 occludes it.

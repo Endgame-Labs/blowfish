@@ -24480,3 +24480,26 @@ What changed with it, and what was measured at which builder:
 - A `top_k` above 30 widens its beam to 2 `k` instead of 2.56 `k`. On the shipped builds (R32 beams 64 and 24, R48 beams 96 and 24, two builds each, 500 exact-truth queries), R32 at the old beam of 256 reads recall@100 of 0.9588 and 0.9570; R48 reads 0.9558 and 0.9564 at 175 (short of it), 0.9628 and 0.9623 at 200, and 0.9723 and 0.9717 at 256. So 200 is the smallest round factor that matches (about 183 would be the exact crossing).
 - A filtered search that walks the graph (filters of 12.5 percent and wider) widens its beam by 40 `k` over the filter's share instead of 80. On the shipped builds, recall@10 at multiplier 80 for R32 against 20, 30, 40, 50, and 60 for R48 (two builds each): at 50 percent 0.9968 and 0.9964 against 0.9926/0.9920, 0.9950/0.9952, **0.9964/0.9960**, 0.9978/0.9966, and 0.9982/0.9968; at 25 percent 0.9986 and 0.9980 against 0.9958/0.9954, 0.9978/0.9970, **0.9988/0.9980**, 0.9992/0.9980, and 0.9994/0.9986; at 12 percent 0.9994 and 0.9996 against 0.9976/0.9982, 0.9984/0.9990, **0.9984/0.9990**, 0.9994/0.9994, and 0.9996/0.9996. Multiplier 40 is within 0.001 of R32's at every filter and build (the 12 percent miss is exactly 0.0010 on one build) and 30 misses at 50 percent (0.0018 and 0.0012), so 40 is the smallest that meets the bar. At the same beam the filtered walk runs 0.85 to 0.88 times as fast, and at 40 against 80 it runs 1.7 to 2.3 times as fast (harness builds).
 - The `top_k` 100 and filtered recalls above are measured on the shipped builds, but the filtered rates are from the harness builds at the earlier pass plan (beam 64 in both passes). The full path through the HTTP server was not measured (the 26 GB NQ store was not on the Mac, and copying it ran at 5 to 12 MB/s in Round G40).
+
+## Round G47: win back G46's build time (M4): killed, every variant that makes the first pass 1.30 times faster costs 5 to 15 percent of serving q/s
+
+**Question (Neon, `briefs/ideas/0525-neon.md` #3):** G46's degree 48 with a first-pass beam of 96 took pass one from 33 to 53 s (whole build 56 to 80 s on 2.68M NQ). Can the first pass get 1.30 times faster with the final matched-recall q/s within 2 percent (kill beyond 3 percent)? Variants: (a) ramp the first-pass beam with insertion progress; (b) measure and prune the first pass with the one-bit Hamming distance the beam search already steers by (so the SQ8 distance step and every SQ8 `between` in pass one disappear; alpha is 1.0 there, so the scale does not matter).
+
+**Setup:** the M4 mini, full NQ (2,681,468 rows, 3,452 queries), release build, 10 threads, two builds per arm, interleaved. Harness `g47_real` (G46's `g46_real`, extended to keep the pass-one graph through `finish_staged`): full in-process path (rotation, walk, exact rerank of 30) at the smallest `ef` reaching recall@10 0.965 and 0.975, three 3-second runs, median. Pass two is alpha 1.2 at beam 24 in every arm. The ramp is a shared insertion counter, so it follows real progress across threads.
+
+| Arm (first pass) | Pass one s | Build s | Pass one gain | Pass-one graph q/s at 0.965 / 0.975 | Final q/s at 0.965 | Final q/s at 0.975 |
+|---|---:|---:|---:|---:|---:|---:|
+| control: beam 96, SQ8 (shipped) | 53.2 | 80.8 | 1.00 | 46,935 / 37,483 | 52,440 | 43,272 |
+| bits: beam 96, Hamming prune | 45.9 | 75.9 | 1.16 | 45,992 / 36,413 (-2.0 / -2.9%) | 52,769 (+0.6%) | 42,763 (-1.2%) |
+| mild ramp 64 to 96 at 30%, Hamming | 39.6 | 69.1 | 1.35 | 43,163 / 35,238 (-8 / -6%) | 49,685 (-5.3%) | 40,128 (-7.3%) |
+| ramp 32, 64 at 25%, 96 at 60% | 36.9 | 62.7 | 1.44 | 37,693 / 27,487 (-20 / -27%) | 48,733 (-7.1%) | 39,110 (-9.6%) |
+| ramp 32, 64, 96, Hamming | 29.8 | 57.7 | 1.78 | 38,034 / 27,884 (-19 / -26%) | 46,945 (-10.5%) | 36,825 (-14.9%) |
+
+Build-to-build spread: pass one within 0.2 s, final q/s within 1 to 6 percent (control 52,516 and 52,364 at 0.965; 41,955 and 44,589 at 0.975).
+
+**Findings:**
+1. **The early edges are not overwritten.** The brief's premise (insertions into a sparse graph are redone later) does not hold: a pass-two beam of 24 cannot repair a first pass built at a narrow beam, and the cost grows with the time saved (about 1 percent of final q/s per 1 percent of pass-one time saved, and double that for the pass-one graph that serves first).
+2. **Hamming pruning alone is free but small.** It matches the control (final q/s +0.6 and -1.2 percent, inside the spread) but pass one gains only 1.16 times, because the beam search is most of the pass. It is the only arm that stays inside the 2 percent line.
+3. **Pruning in Hamming space is not what hurts.** It never made a ramp worse: the 32/64/96 ramp loses more without it than the milder ramp with it.
+
+**Verdict:** killed by the brief's rule: nothing reaches 1.30 times and stays within 3 percent (the mild ramp reaches 1.35 times at -5 to -7 percent; the lone arm inside the line, Hamming pruning, gains 1.16 times). G46's build time stays. A 1.16 times faster first pass for free is available as a separate small change if Kyle wants it. Experiment code (`Pass::ramp`, `Pass::hamming`, `examples/g47_real.rs`) is on the round's branch, not for merge.
