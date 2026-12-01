@@ -81,10 +81,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The delta's rows: the rewritten corpus rows, then the new embeddings (as f16, as the server stores them).
     let mut delta_bytes = Vec::with_capacity(2 * half * dims * 2);
     delta_bytes.extend_from_slice(&corpus.bytes[(n - half) * dims * 2..]);
-    for x in fresh.bytes.chunks_exact(4) {
-        delta_bytes.extend_from_slice(
-            &f16::from_f32(f32::from_le_bytes(x.try_into().unwrap())).to_le_bytes(),
-        );
+    for x in fresh.bytes.as_chunks::<4>().0 {
+        delta_bytes.extend_from_slice(&f16::from_f32(f32::from_le_bytes(*x)).to_le_bytes());
     }
     let t = Instant::now();
     let (base, delta) = pool.install(|| {
