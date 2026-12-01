@@ -167,118 +167,119 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         graph.resident_bytes() as f64 / 1e6
     );
     let eval = |label: &str, graph: &HotGraph| -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n=== ARM {arm} / {label} ===");
-    // Candidate rows of every query at an ef, with the exact rerank read from the file.
-    let recall = |ef: usize| -> f64 {
-        let found: usize = pool.install(|| {
-            (0..nq)
-                .into_par_iter()
-                .map_init(
-                    || (graph.scratch(), Vec::new()),
-                    |(s, buf), i| {
-                        let rows = graph
-                            .candidates_with_norms(&queries[i], ef, 30, None, s)
-                            .unwrap()
-                            .0;
-                        let mut hits: Vec<(f32, u32)> = rows
+        println!("\n=== ARM {arm} / {label} ===");
+        // Candidate rows of every query at an ef, with the exact rerank read from the file.
+        let recall = |ef: usize| -> f64 {
+            let found: usize = pool.install(|| {
+                (0..nq)
+                    .into_par_iter()
+                    .map_init(
+                        || (graph.scratch(), Vec::new()),
+                        |(s, buf), i| {
+                            let rows = graph
+                                .candidates_with_norms(&queries[i], ef, 30, None, s)
+                                .unwrap()
+                                .0;
+                            let mut hits: Vec<(f32, u32)> = rows
+                                .iter()
+                                .map(|&(r, _)| {
+                                    corpus.bytes(r as usize, 1, buf);
+                                    let (mut d, mut n) = (0f32, 0f32);
+                                    for (b, x) in buf.as_chunks::<2>().0.iter().zip(&normalized[i])
+                                    {
+                                        let v = f16::from_le_bytes(*b).to_f32();
+                                        d += v * x;
+                                        n += v * v;
+                                    }
+                                    (1. - d / n.sqrt(), r)
+                                })
+                                .collect();
+                            hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                            hits.truncate(10);
+                            hits.iter().filter(|h| truth[i].contains(&h.1)).count()
+                        },
+                    )
+                    .sum()
+            });
+            found as f64 / (nq * 10) as f64
+        };
+        println!("\n| ef | recall@10 |\n|---:|---:|");
+        for ef in [40, 64, 100, 150] {
+            println!("| {ef} | {:.4} |", recall(ef));
+        }
+        for &target in &targets {
+            let (mut lo, mut hi) = (30usize, 400usize);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if recall(mid) >= target {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            let ef = lo;
+            let r = recall(ef);
+            // Gather the rerank rows this ef can need, then time rotation + walk + rerank.
+            let mut index: HashMap<u32, usize> = HashMap::new();
+            let mut values: Vec<f16> = Vec::new();
+            let mut inv: Vec<f32> = Vec::new();
+            let mut s = graph.scratch();
+            let mut buf = Vec::new();
+            for q in &queries {
+                for (r, _) in graph.candidates_with_norms(q, ef, 30, None, &mut s)?.0 {
+                    index.entry(r).or_insert_with(|| {
+                        corpus.bytes(r as usize, 1, &mut buf);
+                        let v: Vec<f16> = buf
+                            .as_chunks::<2>()
+                            .0
                             .iter()
-                            .map(|&(r, _)| {
-                                corpus.bytes(r as usize, 1, buf);
-                                let (mut d, mut n) = (0f32, 0f32);
-                                for (b, x) in buf.as_chunks::<2>().0.iter().zip(&normalized[i]) {
-                                    let v = f16::from_le_bytes(*b).to_f32();
-                                    d += v * x;
-                                    n += v * v;
-                                }
-                                (1. - d / n.sqrt(), r)
-                            })
+                            .map(|b| f16::from_le_bytes(*b))
                             .collect();
-                        hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                        hits.truncate(10);
-                        hits.iter().filter(|h| truth[i].contains(&h.1)).count()
-                    },
-                )
-                .sum()
-        });
-        found as f64 / (nq * 10) as f64
-    };
-    println!("\n| ef | recall@10 |\n|---:|---:|");
-    for ef in [40, 64, 100, 150] {
-        println!("| {ef} | {:.4} |", recall(ef));
-    }
-    for &target in &targets {
-        let (mut lo, mut hi) = (30usize, 400usize);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if recall(mid) >= target {
-                hi = mid;
-            } else {
-                lo = mid + 1;
+                        inv.push(
+                            1. / v
+                                .iter()
+                                .map(|x| x.to_f32() * x.to_f32())
+                                .sum::<f32>()
+                                .sqrt(),
+                        );
+                        values.extend(v);
+                        inv.len() - 1
+                    });
+                }
             }
-        }
-        let ef = lo;
-        let r = recall(ef);
-        // Gather the rerank rows this ef can need, then time rotation + walk + rerank.
-        let mut index: HashMap<u32, usize> = HashMap::new();
-        let mut values: Vec<f16> = Vec::new();
-        let mut inv: Vec<f32> = Vec::new();
-        let mut s = graph.scratch();
-        let mut buf = Vec::new();
-        for q in &queries {
-            for (r, _) in graph.candidates_with_norms(q, ef, 30, None, &mut s)?.0 {
-                index.entry(r).or_insert_with(|| {
-                    corpus.bytes(r as usize, 1, &mut buf);
-                    let v: Vec<f16> = buf
-                        .as_chunks::<2>()
-                        .0
+            let mut runs = Vec::new();
+            for _ in 0..rounds {
+                runs.push(throughput(threads, seconds, nq, &graph, &|i, st| {
+                    let rows = graph
+                        .candidates_with_norms(&queries[i], ef, 30, None, st)
+                        .unwrap()
+                        .0;
+                    let mut h: Vec<(f32, u32)> = rows
                         .iter()
-                        .map(|b| f16::from_le_bytes(*b))
+                        .map(|&(r, _)| {
+                            let k = index[&r];
+                            let v = &values[k * dims..(k + 1) * dims];
+                            let d: f32 = v
+                                .iter()
+                                .zip(&normalized[i])
+                                .map(|(a, b)| a.to_f32() * b)
+                                .sum();
+                            (1. - d * inv[k], r)
+                        })
                         .collect();
-                    inv.push(
-                        1. / v
-                            .iter()
-                            .map(|x| x.to_f32() * x.to_f32())
-                            .sum::<f32>()
-                            .sqrt(),
-                    );
-                    values.extend(v);
-                    inv.len() - 1
-                });
+                    h.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    h.truncate(10);
+                    std::hint::black_box(h);
+                }));
             }
+            runs.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "\ntarget {target}: ef {ef}, recall {r:.4}, full in-process q/s median {:.0} (runs {:?})",
+                runs[runs.len() / 2],
+                runs.iter().map(|x| x.round() as u64).collect::<Vec<_>>()
+            );
         }
-        let mut runs = Vec::new();
-        for _ in 0..rounds {
-            runs.push(throughput(threads, seconds, nq, &graph, &|i, st| {
-                let rows = graph
-                    .candidates_with_norms(&queries[i], ef, 30, None, st)
-                    .unwrap()
-                    .0;
-                let mut h: Vec<(f32, u32)> = rows
-                    .iter()
-                    .map(|&(r, _)| {
-                        let k = index[&r];
-                        let v = &values[k * dims..(k + 1) * dims];
-                        let d: f32 = v
-                            .iter()
-                            .zip(&normalized[i])
-                            .map(|(a, b)| a.to_f32() * b)
-                            .sum();
-                        (1. - d * inv[k], r)
-                    })
-                    .collect();
-                h.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                h.truncate(10);
-                std::hint::black_box(h);
-            }));
-        }
-        runs.sort_by(|a, b| a.total_cmp(b));
-        println!(
-            "\ntarget {target}: ef {ef}, recall {r:.4}, full in-process q/s median {:.0} (runs {:?})",
-            runs[runs.len() / 2],
-            runs.iter().map(|x| x.round() as u64).collect::<Vec<_>>()
-        );
-    }
-    Ok(())
+        Ok(())
     };
     if let Some((g, secs)) = &pass_one {
         println!("pass-one graph ready {secs:.1}s after finish started");
@@ -286,4 +287,3 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     eval("final", &graph)
 }
-
