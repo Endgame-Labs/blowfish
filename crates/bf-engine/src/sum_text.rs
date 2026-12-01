@@ -442,9 +442,19 @@ impl<'a> Build<'a> {
             self.bonuses.push((filter, chain));
             return Some(Expr::Bonus(self.bonuses.len() - 1));
         }
+        let stream = monotone_attribute(x);
+        // A combination of several attributes is not one stream, but each of its monotone pieces
+        // can be: its nodes join the expression tree and every piece lists its own best rows.
+        if stream.is_none() {
+            let (docs, bonuses) = (self.docs.len(), self.bonuses.len());
+            if let Some(expr) = self.split(x) {
+                return Some(expr);
+            }
+            self.docs.truncate(docs);
+            self.bonuses.truncate(bonuses);
+        }
         let mut columns = Default::default();
         let upper = upper_of(x, &mut columns);
-        let stream = monotone_attribute(x);
         if upper.is_none() {
             // Without a static bound the term needs a stream, and every row's value must be computable.
             stream.as_ref()?;
@@ -457,6 +467,34 @@ impl<'a> Build<'a> {
             stream,
         });
         Some(Expr::Doc(self.docs.len() - 1))
+    }
+}
+
+impl<'a> Build<'a> {
+    /// A term with no BM25 that combines pieces (`Sum`, `Max`, a positive `Product`, or `Saturate`),
+    /// as expression nodes over its pieces, each a row-wise term of its own. The nodes evaluate
+    /// exactly as `query::arithmetic` does, and every one is non-decreasing in its children.
+    fn split(&mut self, x: &'a RankBy) -> Option<Expr> {
+        Some(match x {
+            RankBy::Sum(xs) if !xs.is_empty() => {
+                Expr::Sum(xs.iter().map(|x| self.rowwise(x)).collect::<Option<_>>()?)
+            }
+            RankBy::Max(xs) if !xs.is_empty() => {
+                Expr::Max(xs.iter().map(|x| self.rowwise(x)).collect::<Option<_>>()?)
+            }
+            RankBy::Product { weight, expr, .. } if WEIGHT_RANGE.contains(weight) => {
+                Expr::Mul(*weight, Box::new(self.rowwise(expr)?))
+            }
+            RankBy::Saturate { expr, params } => {
+                let (midpoint, exponent) = bounded_params(params)?;
+                Expr::Saturate {
+                    midpoint,
+                    exponent,
+                    expr: Box::new(self.rowwise(expr)?),
+                }
+            }
+            _ => return None,
+        })
     }
 }
 
@@ -763,7 +801,15 @@ pub(crate) struct Candidates {
     /// A row outside `rows` totals strictly less than this, so the `k`th total must reach it
     /// (`Dist` of text: rows that match a little total just under the zero-score rows).
     pub at_least: f64,
+    /// For a plan with several streams: the bound for a row outside the lists if every stream
+    /// listed `DEPTHS[i]` rows (`-inf` when that lists every row), for the caller to compare with the
+    /// `k`th total. `None` when the plan has fewer streams or the segment cannot tell.
+    pub depth_bounds: Option<[f64; DEPTHS.len()]>,
 }
+
+/// Stream depths (rows per stream and segment) at which a plan with several streams checks whether
+/// any depth the ladder can reach would prove the answer. The last is twice `STREAM_LIST`.
+pub(crate) const DEPTHS: [usize; 3] = [4096, STREAM_LIST, 2 * STREAM_LIST];
 
 /// Most dictionary values a stream looks at while it lists rows.
 const MAX_SCAN: usize = 1 << 16;
@@ -771,8 +817,8 @@ const MAX_SCAN: usize = 1 << 16;
 /// The rows a stream listed, and the term's value bounding every allowed row it did not list
 /// (`None` when it listed them all).
 struct Drawn {
-    /// Each listed row with its attribute value (read from the dictionary, not the column).
-    rows: Vec<(u32, serde_json::Value)>,
+    /// Each listed row with the term's value for it (read from the dictionary, not the column).
+    rows: Vec<(u32, f64)>,
     cut: Option<f64>,
 }
 /// How a draw ended.
@@ -783,6 +829,21 @@ enum Draw {
     /// It ran past the kept top values, and the full dictionary is needed.
     NeedFull,
 }
+
+/// A stream term's value for a row whose attribute holds `value`: the full scorer's arithmetic on a
+/// document of that one attribute (the term reads no other).
+fn value_score(
+    state: &NamespaceState,
+    term: &DocTerm<'_>,
+    value: &serde_json::Value,
+) -> Result<f64, ApiError> {
+    let attribute = term.stream.as_deref().expect("stream attribute");
+    let doc = Document::from_iter([(attribute.to_string(), value.clone())]);
+    crate::query::score(state, &doc, term.rank)
+}
+
+/// Dictionaries up to this many values are scanned to read the rows' term values without the column.
+const FILL_VALUES: usize = 4096;
 
 /// Lists up to `n` allowed rows from the largest attribute value down, a whole value at a time (the
 /// last one may be split, lowest rows first, and then bounds the rest). `None` when it looked at
@@ -795,16 +856,12 @@ fn draw(
     allowed: &RoaringBitmap,
     n: usize,
 ) -> Result<Draw, ApiError> {
-    let attribute = term.stream.as_deref().expect("stream attribute");
-    let at = |v: &serde_json::Value| -> Result<f64, ApiError> {
-        let doc = Document::from_iter([(attribute.to_string(), v.clone())]);
-        crate::query::score(state, &doc, term.rank)
-    };
+    let at = |v: &serde_json::Value| value_score(state, term, v);
     // Nulls sort first and read as 0; numbers follow in ascending order.
     let lo = usize::from(values.first().is_some_and(|(v, _)| v.is_null()));
     let mut top = values.len();
     let mut null_pending = lo == 1;
-    let mut rows: Vec<(u32, serde_json::Value)> = vec![];
+    let mut rows: Vec<(u32, f64)> = vec![];
     let mut scanned = 0;
     loop {
         let next_number = (top > lo).then(|| values[top - 1].0.as_f64().unwrap_or(0.0));
@@ -832,21 +889,22 @@ fn draw(
         if hits.is_empty() {
             continue;
         }
+        let score = at(value)?;
         if rows.len() >= n {
             return Ok(Draw::Done(Drawn {
                 rows,
-                cut: Some(at(value)?),
+                cut: Some(score),
             }));
         }
         let room = n - rows.len();
         if hits.len() > room {
-            rows.extend(hits[..room].iter().map(|r| (*r, value.clone())));
+            rows.extend(hits[..room].iter().map(|r| (*r, score)));
             return Ok(Draw::Done(Drawn {
                 rows,
-                cut: Some(at(value)?),
+                cut: Some(score),
             }));
         }
-        rows.extend(hits.into_iter().map(|r| (r, value.clone())));
+        rows.extend(hits.into_iter().map(|r| (r, score)));
     }
 }
 
@@ -869,6 +927,7 @@ impl SegmentSum {
             bound: 0.0,
             exhaustive: true,
             at_least: 0.0,
+            depth_bounds: Some([f64::NEG_INFINITY; DEPTHS.len()]),
         };
         for class in &self.classes {
             let c = if plan.decreasing {
@@ -886,6 +945,10 @@ impl SegmentSum {
             out.bound = out.bound.max(c.bound);
             out.exhaustive &= c.exhaustive;
             out.at_least = out.at_least.max(c.at_least);
+            out.depth_bounds = match (out.depth_bounds, c.depth_bounds) {
+                (Some(a), Some(b)) => Some(std::array::from_fn(|i| a[i].max(b[i]))),
+                _ => None,
+            };
         }
         Ok(Some(out))
     }
@@ -944,7 +1007,7 @@ impl SegmentSum {
             .map(|d| d.upper.unwrap_or(f64::INFINITY))
             .collect();
         let mut covered = false;
-        let mut known: Vec<HashMap<u32, serde_json::Value>> = vec![HashMap::new(); plan.docs.len()];
+        let mut known: Vec<HashMap<u32, f64>> = vec![HashMap::new(); plan.docs.len()];
         for (j, doc) in plan.docs.iter().enumerate() {
             let Some(values) = &self.streams[j] else {
                 continue;
@@ -986,6 +1049,31 @@ impl SegmentSum {
             }
             union.extend(drawn.rows.iter().map(|(row, _)| *row));
             known[j].extend(drawn.rows);
+        }
+        // A short dictionary also gives the value of every other row in the union (the rows another
+        // term listed), so those rows need no column read either.
+        for (j, doc) in plan.docs.iter().enumerate() {
+            let Some(values) = &self.streams[j] else {
+                continue;
+            };
+            if values.truncated
+                || values.values.len() > FILL_VALUES
+                || known[j].len() == union.len() as usize
+            {
+                continue;
+            }
+            for (value, bitmap) in &values.values {
+                let hits: Vec<u32> = if bitmap.len() <= 256 {
+                    bitmap.iter().filter(|r| union.contains(*r)).collect()
+                } else {
+                    (bitmap & &union).iter().collect()
+                };
+                if hits.is_empty() {
+                    continue;
+                }
+                let score = value_score(state, doc, value)?;
+                known[j].extend(hits.into_iter().map(|r| (r, score)));
+            }
         }
         // A stream that listed every allowed row leaves nothing outside the union.
         let bound = if covered {
@@ -1041,11 +1129,62 @@ impl SegmentSum {
                 );
             }
         }
+        let depth_bounds = (!all_matches)
+            .then(|| self.depth_bounds(state, plan, class, &cutoffs, &doc_bounds))
+            .flatten();
         Ok(Some(Candidates {
             rows,
             bound,
             exhaustive,
             at_least: 0.0,
+            depth_bounds,
+        }))
+    }
+
+    /// The bound for a row outside the lists at each of `DEPTHS`, assuming every stream lists that
+    /// many of the class's rows (an estimate: the dictionary counts every row, so a filter scales
+    /// the depth by the share of rows it leaves). `None` for a plan with fewer than two streams.
+    fn depth_bounds(
+        &self,
+        state: &NamespaceState,
+        plan: &SumPlan<'_>,
+        class: &Class,
+        cutoffs: &[f32],
+        doc_bounds: &[f64],
+    ) -> Option<[f64; DEPTHS.len()]> {
+        if plan.docs.iter().filter(|d| d.stream.is_some()).count() < 2 {
+            return None;
+        }
+        let total = self.readers.first()?.num_docs() as f64;
+        let share = (class.rows.len() as f64 / total.max(1.0)).max(1e-9);
+        let mut cuts = vec![doc_bounds.to_vec(); DEPTHS.len()];
+        for (j, doc) in plan.docs.iter().enumerate() {
+            let Some(values) = &self.streams[j] else {
+                continue;
+            };
+            let mut next = 0;
+            let mut seen = 0f64;
+            for (value, bitmap) in values.values.iter().rev() {
+                seen += bitmap.len() as f64 * share;
+                while next < DEPTHS.len() && seen >= DEPTHS[next] as f64 {
+                    cuts[next][j] = cuts[next][j].min(value_score(state, doc, value).ok()?);
+                    next += 1;
+                }
+                if next == DEPTHS.len() {
+                    break;
+                }
+            }
+            // Past the dictionary's end: every row is listed, unless smaller values were dropped.
+            for cut in &mut cuts[next..] {
+                cut[j] = if values.truncated {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+        }
+        Some(std::array::from_fn(|i| {
+            plan.bound(cutoffs, &class.bonus, &cuts[i])
         }))
     }
 
@@ -1120,6 +1259,7 @@ impl SegmentSum {
             bound: (f64::from(cutoff) - t).abs(),
             exhaustive: !full,
             at_least: if full { t.abs() } else { 0.0 },
+            depth_bounds: None,
         }))
     }
 
@@ -1180,6 +1320,7 @@ impl SegmentSum {
                     bound: 0.0,
                     exhaustive: true,
                     at_least: 0.0,
+                    depth_bounds: None,
                 }));
             }
             w *= 4;
@@ -1197,21 +1338,37 @@ impl SegmentSum {
         state: &NamespaceState,
         plan: &SumPlan<'_>,
         rows: &RoaringBitmap,
-        known: &[HashMap<u32, serde_json::Value>],
+        known: &[HashMap<u32, f64>],
     ) -> Result<HashMap<u32, Vec<f64>>, ApiError> {
         if plan.docs.is_empty() || rows.is_empty() {
             return Ok(HashMap::new());
         }
+        // Only the terms some row still lacks need their columns.
+        let unknown: Vec<bool> = known
+            .iter()
+            .map(|k| k.len() < rows.len() as usize)
+            .collect();
         let columns: std::collections::BTreeSet<String> = plan
             .docs
             .iter()
-            .flat_map(|d| d.columns.iter().cloned())
+            .zip(&unknown)
+            .filter(|(_, u)| **u)
+            .flat_map(|(d, _)| d.columns.iter().cloned())
             .collect();
         let unread: RoaringBitmap = rows
             .iter()
-            .filter(|row| known.iter().any(|k| !k.contains_key(row)))
+            .filter(|row| {
+                known
+                    .iter()
+                    .zip(&unknown)
+                    .any(|(k, u)| *u && !k.contains_key(row))
+            })
             .collect();
-        let docs = segment::projected_rows(&self.store, &self.seg, &unread, Some(&columns)).await?;
+        let docs = if unread.is_empty() {
+            Default::default()
+        } else {
+            segment::projected_rows(&self.store, &self.seg, &unread, Some(&columns)).await?
+        };
         let mut out = HashMap::with_capacity(rows.len() as usize);
         for row in rows {
             let values = plan
@@ -1220,11 +1377,7 @@ impl SegmentSum {
                 .enumerate()
                 .map(|(j, d)| match known[j].get(&row) {
                     // A streamed term reads one attribute, and the dictionary holds its value.
-                    Some(v) => {
-                        let attribute = d.stream.as_deref().expect("stream attribute");
-                        let doc = Document::from_iter([(attribute.to_string(), v.clone())]);
-                        crate::query::score(state, &doc, d.rank)
-                    }
+                    Some(v) => Ok(*v),
                     _ => {
                         let doc = docs.get(&row).ok_or_else(segment::corrupt)?;
                         crate::query::score(state, doc, d.rank)
@@ -1385,11 +1538,52 @@ mod tests {
             ])),
             Some((1, 0, 1, false))
         );
-        // Two attributes, or a decreasing term without a bound, have neither.
+        // Two attributes combined by a monotone node split into one term (and stream) each, however
+        // the nodes nest; a `Dist` is not monotone, so it keeps the old path.
+        for combined in [
+            serde_json::json!(["Sum", [["Attribute", "n"], ["Attribute", "m"]]]),
+            serde_json::json!(["Max", [["Attribute", "n"], ["Attribute", "m"]]]),
+            serde_json::json!([
+                "Product",
+                3,
+                ["Sum", [["Attribute", "n"], ["Attribute", "m"]]]
+            ]),
+            serde_json::json!(["Saturate", ["Sum", [["Attribute", "n"], ["Attribute", "m"]]], {"midpoint": 9}]),
+            serde_json::json!([
+                "Sum",
+                [
+                    ["Saturate", ["Attribute", "n"], {}],
+                    ["Saturate", ["Attribute", "m"], {}]
+                ]
+            ]),
+        ] {
+            assert_eq!(
+                shape(serde_json::json!(["Sum", [bm(), combined.clone()]])),
+                Some((1, 0, 2, false)),
+                "{combined}"
+            );
+        }
         assert_eq!(
             shape(serde_json::json!([
                 "Sum",
-                [bm(), ["Sum", [["Attribute", "n"], ["Attribute", "m"]]]]
+                [bm(), ["Attribute", "n"], ["Attribute", "m"]]
+            ])),
+            Some((1, 0, 2, false))
+        );
+        assert_eq!(
+            shape(serde_json::json!([
+                "Sum",
+                [["Sum", [bm(), ["Attribute", "n"]]], ["Attribute", "m"]]
+            ])),
+            Some((1, 0, 2, false))
+        );
+        assert_eq!(
+            shape(serde_json::json!([
+                "Sum",
+                [
+                    bm(),
+                    ["Sum", [["Attribute", "n"], ["Dist", ["Attribute", "m"], 3]]]
+                ]
             ])),
             None
         );

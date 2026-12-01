@@ -24359,6 +24359,103 @@ The one measurement that could reopen it: **a merge at 100M where the uploads ar
 if the wait for the outstanding upload is over 30 percent of a merge's wall time, by-reference merges would pay there. If only the bytes matter, the no-format lever is the merge trigger itself (`MERGE_SHARE` 0.5 to a larger share rewrites the base less often),
 which trades query cost (the delta is scanned beside the base) and is untested here.
 
+## Round BW41: BM25 with two or more numeric boosts streams from lists (2 to 25 times lower p50 than the scan, identical answers)
+
+Sol's idea (`briefs/ideas/0425-sol.md` #1): a rank with two boosts falls back to scanning rows. The confirm step (message `bw41-confirm`) found that
+only some shapes do, and that the shapes that already streamed were slow for another reason.
+
+### Confirm (v0.1.109, 1M MS MARCO, one client, 100 queries per shape)
+
+Fixture: a fresh load of the first 1M MS MARCO passages (`msmarco_load.py --attrs bw41`: `pop`, `ts`, `cat`, `pr` as in BW28, plus uint `pr2`
+independent of `pr`, and uint `prn = 100 - pr`, all `filterable`), 7 text segments, local file store, `top_k` 10, IDs only.
+
+1. A group of boosts nested inside the `Sum` (`Sum(BM25, Sum(pr, pr2))`, `Sum(BM25, Max(pr, pr2))`) was **one** row-wise term that reads two
+   attributes, so it had no stream and took the ordinal scan (250 to 590 ms, 1.1 to 2.3 s CPU).
+2. Flat and outer-nested sums (`Sum(BM25, pr, pr2)`, `Sum(Sum(BM25, pr), pr2)`) did stream, but cost 4 to 6 times the one-boost query
+   (the unit cost was the column reads of the other term's value for every stream row, redone in each round).
+3. Negatively correlated boosts (`pr + prn` is constant, so every row's boost sum is about the same) can never be proved from the streams:
+   each unseen row is bounded by the two stream cuts added together, and the cuts stay near the top. The old plan ran every round (256 to 16,384
+   rows per stream), then scanned: **1.3 to 1.5 times slower than the plain scan**.
+
+### What changed (`sum_text.rs`, `indexed.rs`)
+
+1. **Each monotone term gets its own stream.** A text-free `Sum`, `Max`, positive-weight `Product`, or `Saturate` that reads several attributes
+   is split into expression nodes (`Build::split`) whose leaves are row-wise terms, each with its own stream where it is monotone in one
+   attribute. The nodes evaluate exactly as `query::arithmetic` does (same tree, same order), so totals carry the full scorer's bits, and the bound
+   is the existing evaluator at the BM25 cutoffs and each stream's cut. A shape that cannot be split keeps its old path.
+2. **Stream rows need no column read.** A stream term's value for each listed row is computed once per dictionary value (not per row),
+   and for a dictionary of at most 4,096 values every other row in the union gets its value from the dictionary too (`FILL_VALUES`), so a row another
+   term listed no longer reads a column. Terms whose dictionary is truncated (a float with a million values) still read the column for the rows
+   outside the top.
+3. **Bounded depth.** With two or more streams, each segment also reports the bound for an unseen row if every stream had listed 4,096, 16,384,
+   or 32,768 rows (the dictionary's cumulative counts, scaled by the share of rows a filter leaves). After each round the caller compares
+   them with the `k`th total found; when no depth the ladder can reach beats it, the plan goes straight to the scan instead of running every
+   round. This only decides how long to try: acceptance still uses the real bound, so answers cannot change.
+
+### Measurement
+
+Paired A/B on one VM, two servers on the same read-only store (4 Rayon workers each), one query at a time with the order alternating, 100
+queries per shape after a 20-query warm-up, `bench/scale/bw41_ab.py`. The VM carried a load of 4 to 12 from other workers, which is why the
+pairs are used; differences under about 5 percent at 5 ms are noise (repeat runs of the controls moved by that much both ways). Before is the
+v0.1.109 release build, after is this round's commit. Every one of the 2,300 pairs returned identical ordered IDs and `f64` scores.
+
+| Shape | Plan (before -> after) | Before p50 / p90 ms | Before CPU ms | After p50 / p90 ms | After CPU ms | p50 after / before |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `Sum(BM25, pr)` (control, one boost) | lists + stream | 11 / 19 | 42 | 11 / 18 | 39 | 1.03 |
+| `Sum(BM25, 0.5*pr)` (control) | lists + stream | 10 / 16 | 31 | 8 / 13 | 24 | 0.81 |
+| `Sum(BM25, Sum(pr, pr2))` | scan -> 2 streams | 247 / 268 | 1182 | 24 / 32 | 107 | 0.10 |
+| `Sum(BM25, Max(pr, pr2))` | scan -> 2 streams | 245 / 270 | 1178 | 9 / 14 | 28 | 0.04 |
+| `Sum(Sum(BM25, pr), pr2)` | 2 streams (slow) -> 2 streams | 49 / 68 | 243 | 24 / 34 | 108 | 0.49 |
+| `Sum(BM25, pr, pr2)` (flat three-term) | 2 streams (slow) -> 2 streams | 50 / 64 | 234 | 25 / 35 | 104 | 0.49 |
+| `Sum(BM25, 0.5*pr, 2*pr2)` | 2 streams (slow) -> 2 streams | 52 / 66 | 243 | 25 / 33 | 106 | 0.48 |
+| `Product(2, Sum(BM25, pr, pr2))` | 2 streams (slow) -> 2 streams | 50 / 64 | 234 | 24 / 32 | 105 | 0.48 |
+| `Max(BM25, 0.5*pr)` (one boost in `Max`) | stream | 26 / 44 | 102 | 18 / 35 | 72 | 0.69 |
+| `Max(Sum(BM25, pr), 0.5*pr2)` | stream | 23 / 43 | 82 | 13 / 26 | 46 | 0.55 |
+| `Product(2, Sum(BM25, pr))` (one boost in `Product`) | stream | 13 / 21 | 43 | 10 / 17 | 33 | 0.81 |
+| `Sum(BM25, Sum(pr, prn))`, prn = 100 - pr | scan -> gives up after round 0, scan | 250 / 285 | 1182 | 256 / 295 | 1240 | 1.02 |
+| `Sum(Sum(BM25, pr), prn)` | all rounds, then scan -> gives up, scan | 361 / 404 | 1813 | 249 / 281 | 1194 | 0.69 |
+| `Sum(BM25, pr, prn)` | all rounds, then scan -> gives up, scan | 356 / 397 | 1803 | 244 / 268 | 1167 | 0.68 |
+| `Sum(BM25, pr, 0.5*prn)` | all rounds, then scan -> gives up, scan | 363 / 409 | 1833 | 247 / 277 | 1203 | 0.68 |
+
+The one-boost controls are unchanged (0.77 to 1.03 times; the dictionary fill helps a little). The two-boost shapes are now about 2.3 times the
+one-boost query (24 ms against 10 ms), because two streams and two exact term values double the candidate work, so they do not reach the brief's
+"within 1.3 times of the one-boost query" mark. The pass criterion (at least 1.3 times lower p50 on the two-boost shapes) is met: 2.0 to 2.1 times on the
+flat and outer-nested sums, and 10 to 27 times on the nested-inner shapes that scanned. Other plans:
+
+Other plans:
+
+| Control | Before p50 / p90 ms | After p50 / p90 ms | p50 after / before |
+| --- | ---: | ---: | ---: |
+| plain BM25 | 2.2 / 3.7 | 2.0 / 3.3 | 0.94 |
+| `Sum(BM25, 200*Saturate(pop, 300))` | 13.4 / 23.3 | 12.6 / 20.2 | 0.95 |
+| `Sum(BM25, 3*Saturate(pop, 100))` | 5.4 / 9.1 | 5.7 / 8.6 | 1.06 |
+| recency boost | 5.9 / 8.8 | 5.7 / 8.4 | 0.97 |
+| `Sum` of two `Saturate` clauses | 7.8 / 14.0 | 7.7 / 14.9 | 0.99 |
+| `Dist(BM25, 10)` | 4.1 / 7.3 | 4.0 / 8.0 | 0.98 |
+| `Sum(BM25, Sum(3*Saturate(pop), 2*Saturate(pr)))` | 6.7 / 10.9 | 6.7 / 11.6 | 1.00 |
+| `Sum(BM25, 3*Saturate(pop), 2*Saturate(pr))` | 5.8 / 12.7 | 5.9 / 10.7 | 1.02 |
+
+Peak memory was not measured at 16 clients. Cold reads and EC2 were not measured.
+
+### Tests
+
+`tests/common/shapes.rs` has 14 new shapes (a nested and an outer-nested sum, a flat three-term sum, weighted pairs, negatively correlated pairs
+(`b = 100 - a`), `Max` of boosts, a boost inside `Max` and `Product`, `Saturate` of two boosts, a float and a uint boost, and two boosts with two
+clauses) with new filterable uint columns `a`, `b`, and `c`. `tests/rank_shapes.rs` holds each against `query_exhaustive` (full scoring, scores
+included) over a tie-heavy and a varied corpus, two segments, a WAL tail, and a reindex, at four page shapes and with `limit.per`;
+`tests/rank_shapes_lists.rs` asserts the independent shapes are accepted from lists with no fallback. The `sum_text` unit test covers the split rules.
+
+### Not done
+
+The two-boost sums are still about 2.3 times a one-boost query. A segment-parallel round (the candidate futures of one query share a task)
+and a Fagin-style stop that advances the streams value by value would lower it further. The negatively correlated shapes cost the scan plus one round
+(a 0 to 5 percent slowdown on the scan shape, within noise); they cannot be proved from streams.
+
+Two advisor ideas arrived after the measurements and were not tried. One is a compiled columnar evaluation of the boosts fused with BM25 scoring.
+The other is a single stream over the combined value of a boost group such as `Sum(pr, prn)`: its cancellation would be visible to the bound
+(`pr + prn` is constant here), where two independent streams cannot see it. The second would turn the negatively correlated shapes from a scan into a list
+answer, but it needs a combined sorted index (or a per-segment merge of the two dictionaries), which is a format change.
+
 ## Round G46: a higher-degree warm graph with the one-bit screen (M4): passes the kill test, R 48 and R 64 run 1.34 to 1.48 times as fast as R 32 at matched recall
 
 **Question (Neon, `briefs/ideas/0125-neon.md` #1):** the production graph caps out-degree at 32, a choice made before the one-bit screen existed (G29 only lowered the degree, G33 and G35 only moved alpha at R 32). With the screen rejecting most neighbors cheaply, does a higher degree reach the answer in fewer hops, so fewer full SQ8 scores at matched recall, despite more screened edges? Kill line: no variant reaches 1.15 times in-process q/s at matched recall.
