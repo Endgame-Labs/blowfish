@@ -24121,6 +24121,35 @@ A second run (`ef` 100, walk only, a different graph build, so ratios only) asks
 
 Costs: nothing ships, there is no production change, and no bucket writes or EC2 were used. The experiment module was not merged: it lives on the round's branch, where G44 builds on it. The corpus was fetched to the Mac with presigned URLs (5.5 GB); the Mac's run directory is deleted and nothing of mine runs there.
 
+## Round G45: splitting graph hubs into directional clones (M4): killed at the measurement, because the graph has no hubs to split (the top 10 percent of nodes take 21 percent of expansions)
+
+**Question (Neon, `briefs/ideas/2325-neon.md` #1):** G34 found 87 percent of expanded nodes contribute no useful edge. If a few high in-degree hubs carry most expansions and fan 32 edges across the whole sphere, split each into K directional clones (one angular cone of its out-edges each), and rewire every in-edge to the clone that continues its direction. The walk would then see short degrees on the nodes it visits most. Neon assumed the top 10 percent of nodes take about 50 percent of expansions. The kill line was under 25 percent.
+
+### Measurement (`g45_split` with `STATSONLY=1`, Apple M4 mini, v0.1.107, all 2,681,468 NQ rows, 3,452 queries, production walk)
+
+In-degree of the production graph: mean 32.2, p50 29, p90 51, p95 60, p99 83, p99.9 133, max 176,683. The distribution is nearly flat: the 90th percentile is 1.6 times the median. Only a handful of nodes are real hubs.
+
+`ef` 100 (111.1 expansions, 3,644 neighbor ids read, 773 scored per query; 292,609 distinct nodes expanded across all queries):
+
+| Top share of nodes by in-degree | In-degree at the cut | Share of in-edges | Share of expansions | Share of neighbor ids read |
+|---:|---:|---:|---:|---:|
+| 1% | 83 | 3.6% | 5.1% | 5.2% |
+| 5% | 60 | 12.0% | 13.2% | 13.4% |
+| 10% | 51 | 20.5% | 21.1% | 21.5% |
+| 15% | 46 | 27.9% | 28.3% | 28.7% |
+| 20% | 42 | 34.7% | 34.9% | 35.4% |
+| 50% | 29 | 67.2% | 66.4% | 67.2% |
+
+At `ef` 125 (135.8 expansions per query) the rows are the same within a point: 4.8, 12.8, 20.9, 28.0, 34.7, and 66.3 percent of expansions.
+
+### Result
+
+**Killed at step 1: the top 10 percent of nodes take 21.1 percent of expansions at `ef` 100 and 20.9 at 125, under the 25 percent line.** Expansions track in-degree almost one for one (21.1 percent of expansions for 20.5 percent of in-edges), so the walk visits nodes about as often as the graph points at them, and there is no concentration for a split to exploit. Even a perfect split that cut every top-10-percent expansion from 32.8 neighbor ids to about 9 would remove at most 21.5 percent times 73 percent, about 16 percent of neighbor-id work, so at most 1.19 times on the walk and less on the full path, before any recall loss from in-edges reaching only one cone. That is under the 1.20 line even in the ideal case, and Neon's arithmetic (1.40 times in process) rested on the 50 percent assumption this graph does not meet. The K-clone builder and the walk over a split graph were written (`g45_split.rs`, in the experiment feature) but not run: the kill test was not needed.
+
+The measurement also says something about the walk: the 111 expansions per query are spread over a graph with no routing hubs (the walk at `ef` 100 touches 292,609 distinct nodes across 3,452 queries, so queries do not even reuse each other's nodes much), which agrees with G34's finding that query traces do not repeat. A lever that depends on a small hot set of nodes will not work on this graph.
+
+Costs: nothing in production changes, no bucket writes or EC2. The 5.5 GB corpus went to the Mac through presigned URLs, and the Mac's run directory is deleted (`cjk-dicts` kept). The experiment code is not merged (as with G43 and G44); it lives on branch `wt/g45` at commit `f838531` (`crates/bf-vector/src/warm_graph/g45_split.rs` and `examples/g45_split.rs`, run with `--features g43-experiment`).
+
 ## Round G44: variance-ordered dimensions with chunked early abort (M4): killed, the best variant is 0.79 times the production walk, because the skew is mild and the abort rarely fires
 
 **Question (Neon, `briefs/ideas/2225-neon.md` #3):** G42 and G43 put the warm walk's time in compute (the SQ8 dot, the one-bit Hamming screen, and beam inserts). Sort the coordinates by energy (the unrotated vectors, instead of the evenly spread rotation), score each neighbor in chunks, and stop as soon as it cannot enter the beam, possibly dropping the one-bit screen. Kill line: no variant reaches 1.20 times the in-process q/s at identical (exact bound) or matched (within 0.001 recall@10) recall.
