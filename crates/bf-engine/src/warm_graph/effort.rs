@@ -63,7 +63,11 @@ impl Effort {
     }
     /// True before any observation has moved or accepted anything: a controller just created.
     pub fn is_fresh(&self) -> bool {
-        self.serving.is_none() && self.trial == START && self.bad == 0 && self.samples.is_empty()
+        self.serving.is_none()
+            && !self.validated
+            && self.trial == START
+            && self.bad == 0
+            && self.samples.is_empty()
     }
     /// True once the controller has measured or accepted something: it holds samples, a serving
     /// effort, or a failed lower bound. A controller that only `start_at` an inherited effort has

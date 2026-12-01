@@ -1368,6 +1368,28 @@ async fn shadowed_rows_stay_traversable_but_are_never_returned() {
             let common = got_ids.iter().filter(|i| want_ids.contains(i)).count();
             let bar = if top_k == 10 { 90 } else { 95 };
             assert!(common * 100 >= top_k * bar, "recall {common}/{top_k}");
+            // Shadowing stays exact: a moved or overwritten row comes back only at its new (tail)
+            // position, so any row the graph returns that the control also returns carries the
+            // control's distance bit for bit, and 17, 40, and 41 appear only where the control
+            // has them. A leak of an old, shadowed position would differ here.
+            let dist = |rows: &Value, id: u64| {
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["id"].as_u64() == Some(id))
+                    .map(|r| r["$dist"].as_f64().unwrap().to_bits())
+            };
+            for &id in &got_ids {
+                if [17, 40, 41].contains(&id) {
+                    assert!(
+                        want_ids.contains(&id),
+                        "moved row {id} at a shadowed position"
+                    );
+                }
+                if want_ids.contains(&id) {
+                    assert_eq!(dist(&got, id), dist(&want, id), "row {id} distance");
+                }
+            }
         }
     }
     let _ = hidden;
