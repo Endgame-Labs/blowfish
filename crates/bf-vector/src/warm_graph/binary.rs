@@ -102,10 +102,19 @@ impl Bits {
         codes: &Codes,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> crate::Result<Self> {
+        let mean = mean(codes, cancelled)?;
+        Self::with_mean(codes, &mean, cancelled)
+    }
+    /// Sign codes of `codes` centered on a given `mean` (Round G49: a delta tier's rows centered
+    /// on the base's mean, so one beam can compare codes across both tiers).
+    pub(super) fn with_mean(
+        codes: &Codes,
+        mean: &[f32],
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> crate::Result<Self> {
         let dims = codes.dims;
         let per = dims.div_ceil(64);
         let n = codes.scales.len();
-        let mean = mean(codes, cancelled)?;
         let mut words = vec![0u64; n * per];
         words
             .par_chunks_mut(per)
@@ -115,7 +124,7 @@ impl Bits {
                 if cancelled() {
                     return;
                 }
-                for (i, (&x, &m)) in row.iter().zip(&mean).enumerate() {
+                for (i, (&x, &m)) in row.iter().zip(mean).enumerate() {
                     if f32::from(x) * scale > m {
                         out[i / 64] |= 1 << (i % 64);
                     }
@@ -135,6 +144,17 @@ impl Bits {
             }
         }
         out
+    }
+    /// The rows of `self` followed by the rows of `other` (Round G49).
+    #[cfg(feature = "g49-experiment")]
+    pub(super) fn concat(&self, other: &Self) -> Self {
+        let mut words = Vec::with_capacity(self.words.len() + other.words.len());
+        words.extend_from_slice(&self.words);
+        words.extend_from_slice(&other.words);
+        Self {
+            words,
+            per: self.per,
+        }
     }
     /// Bytes retained.
     pub(super) fn bytes(&self) -> usize {

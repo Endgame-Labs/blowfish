@@ -124,6 +124,11 @@ impl Scratch {
             .sum();
         sum.div_ceil(n as u32) as u16
     }
+    /// The sorted beam of the last search (Round G49).
+    #[cfg(feature = "g49-experiment")]
+    pub fn hits(&self) -> Vec<Hit> {
+        self.beam.iter().map(|b| b.hit).collect()
+    }
     #[cfg(test)]
     pub fn search(
         &mut self,

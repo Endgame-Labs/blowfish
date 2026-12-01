@@ -24531,3 +24531,84 @@ The single parallel scan (one client) is unchanged within noise (0.3 to 2.2 ms p
 The unfiltered walk was not touched (a separate prefix copy leaves its cache lines as they were), so no regression check was needed. The parallel gather was not measured separately: one parallel scan already takes 0.3 to 2.2 ms, and `scan_chunk` splits the screens across the pool.
 
 **Decision:** killed. The production scan, `SCAN_SHARE` (12.5 percent), and the graph's resident bytes are unchanged. The experiment (`HotGraph::scan_prefix`, the `Bits` prefix copy, and `g48_scan`) stays on the round's branch.
+
+## Round G49: one walk across the base and delta graphs (M4): passes the kill test at 1.72 to 1.87 times in process at matched recall, and the delta tier is 45 to 49 percent of a warm query's walk and rerank time
+
+**Question (Sol, `briefs/ideas/0725-sol.md` #2):** with a delta tier holding 5 percent of the rows, G31 measured the delta's walk and rerank at 232 of 702 microseconds per query. G32 then narrowed a small tier's beam (`tier_ef`). Today's share was unknown. Would one beam over both graphs, joined by sparse bridge links, answer from one shortlist and save most of the second search?
+
+**Setup:** the Apple M4 mini (16 GB, 10 cores, shared; other agents' jobs ran during some runs, the load average read 17 to 21 at the end), full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine, 3,452 queries, `truth.npy`), release build of v0.1.110 (degree 48) plus experiment code behind the `g49-experiment` feature of `bf-vector` (`warm_graph/stitch.rs` and `examples/g49_tiers.rs`; not in the production path). The live set is the whole corpus, so `truth.npy` is exact for it. A delta of D percent holds D/2 percent **same-vector rewrites** (random base rows; their base twins are shadowed) and D/2 percent **new embeddings** (random rows held out of the base). The base is built over every row except the new ones, and the delta over the rewrites and the new rows, each with the production builder (`HotGraphBuilder::finish`). A second layout (`LAYOUT=block`) takes the new rows and the rewrites as two contiguous blocks at the end of the corpus, G31's shape.
+
+Everything is in process, like G46: query rotation, walk, and the exact f16 rerank of 30 rows per walk (gathered ahead), 10 threads, 3 seconds a run, median of 3 runs, recall@10 against the exact top 10. **Today's plan:** the base walks at `ef` with its shadowed rows dropped, the delta walks at `tier_ef(rows, ef)` (the engine's function, copied), each reranks its 30, and the 60 merge into the top 10. **Stitched:** one walk over the union of the two graphs, node ids `0..nb` the base and the rest the delta, scored with each tier's own SQ8 codes (a row's code and scale are per row, so scores compare across tiers), screened with one-bit codes that are all centered on the base's mean (the delta's own mean differs, so its codes are recomputed), one beam of `ef`, then the top 30 live nodes are reranked. Shadowed base nodes stay traversable and never reach the shortlist, as in a single tier today. **Bridges:** each delta node walks the base graph with its own code as the query (beam 128) and links to its `m` nearest base nodes, and each of those base nodes links back to it, up to 24 per base node (a node's list had room: 50 base links plus 24 of 96).
+
+### The measurement (`g49-measure`): the delta's share, at matched recall@10 of 0.965
+
+| Delta | Layout | `ef` (delta beam) | two tiers q/s | base alone q/s | delta share | single-thread us per query: base walk, base rerank, delta walk, delta rerank |
+|---|---|---|---:|---:|---:|---|
+| 5 percent | random | 51 (51) | 27,843 | 51,371 | 45.8 percent | 91, 21, 68, 23 |
+| 5 percent | random, second run | 52 (52) | 27,350 | 50,730 | 46.1 percent | 96, 23, 73, 24 |
+| 5 percent | block | 50 (50) | 28,008 | 50,805 | 44.9 percent | 92, 23, 67, 24 |
+| 15 percent | random | 53 (53) | 26,015 and 25,713 | 50,528 and 50,318 | 48.5 and 48.9 percent | 97, 23, 81, 23 |
+
+("Base alone" is the base's walk and rerank with no delta tier. It is a cost reference, not an answer: it misses the delta's rows.) The share is far over the 20 percent kill line. The reason is that the degree-48 graph reaches 0.965 at an `ef` of about 50, and `tier_ef` never narrows a beam to below 64 (or below `ef` when `ef` is under 64), so the delta walks the same beam as the base. A graph walk's cost hardly depends on the graph's size: a 134,073-row delta walks in 68 to 73 microseconds against the base's 91 to 96.
+
+### The kill test (`g49-kill`): stitched against two tiers, matched recall
+
+| Delta | Bridges (`m`) | stitched `ef` | recall (stitched vs two tiers) | stitched q/s | against two tiers |
+|---|---|---:|---|---:|---:|
+| 5 percent random | 2 | 54 | 0.9664 vs 0.9654 | 48,722 | 1.78 |
+| 5 percent random | 4 | 55 and 54 | 0.9660 and 0.9665 vs 0.9654 | 48,580 and 48,580 | 1.74 and 1.78 |
+| 5 percent random | 8 | 51 | 0.9650 vs 0.9654 | 49,724 | 1.82 |
+| 5 percent random | 16 | 51 | 0.9653 vs 0.9656 | 48,880 | (the two-tier arm of this run was disturbed by other load) |
+| 5 percent random | 32 | 51 | 0.9651 vs 0.9656 | 47,745 | (same) |
+| 5 percent block | 4 | 53 | 0.9650 vs 0.9651 | 48,973 | 1.75 |
+| 5 percent block | 16 | 52 | 0.9654 vs 0.9656 | 49,242 | 1.73 |
+| 5 percent block | 32 | 50 | 0.9651 vs 0.9656 | 49,077 | 1.72 |
+| 15 percent random | 4 | 52 | 0.9656 vs 0.9653 | 48,557 | 1.87 |
+| 15 percent random | 32 | 48 | 0.9655 vs 0.9653 | 47,238 | 1.84 |
+| one graph over every row (what a recluster gives, no delta) | | 48 | 0.9651 | 53,474 | 1.92 |
+
+Stitched shortlists of 40 and 60 rows (against 30) were slower and no better (46,218 and 40,042 q/s at `m` 4). **Pass: 1.72 to 1.87 times in-process q/s at a 5 percent delta (1.25 needed), recall within 0.001 of today's plan in every row** (it is 0.0010 under in one row, 0.0011 over in another). The stitched walk reaches 91 to 95 percent of the ceiling (one graph over every row). No query returned a row twice in any run, which is what a shadowed twin leaking would look like, and a unit test (`a_stitched_walk_never_returns_a_shadowed_base_row`) checks it directly: a rewrite moved to another vector never comes back from its shadowed base node when queried at the old vector, and a new row is found at its own vector through the bridges.
+
+### What the aggregate hides: new rows are crowded out unless the bridges are dense
+
+Recall@10 split by what the truth row is, at the matched `ef` (the number in brackets is how many of the 36,520 truth slots are of that kind):
+
+| Delta | Plan | new rows | rewritten rows | plain base rows |
+|---|---|---:|---:|---:|
+| 5 percent random | two tiers | 0.972 (821) | 0.969 (893) | 0.965 |
+| | stitched `m` 2 | 0.916 | 0.980 | 0.967 |
+| | stitched `m` 4 | 0.933 | 0.980 | 0.967 |
+| | stitched `m` 8 | 0.944 | 0.978 | 0.965 |
+| | stitched `m` 16 | 0.957 | 0.980 | 0.965 |
+| | stitched `m` 32 | 0.965 | 0.980 | 0.965 |
+| 5 percent block | two tiers | 0.992 (360) | 0.992 (369) | 0.965 |
+| | stitched `m` 4 | 0.897 | 0.976 | 0.966 |
+| | stitched `m` 16 | 0.961 | 0.976 | 0.965 |
+| | stitched `m` 32 | 0.964 | 0.981 | 0.965 |
+| 15 percent random | two tiers | 0.9705 (2,577) | 0.961 (2,538) | 0.965 |
+| | stitched `m` 32 | 0.9697 | 0.973 | 0.9645 |
+
+Sol's risk is real: a new embedding is reachable only through the base nodes that link to it, so with few bridges the walk finds it less often than a walk that starts inside the delta (0.916 to 0.933 at `m` 2 and 4 on a 5 percent delta, 0.897 for a block of new rows). NQ queries do not favor recent rows, so the aggregate recall hides this (new rows are 2 percent of the truth slots at 5 percent). A workload that asks mostly for the freshest documents would see 3 to 9 points less recall with `m` 4. Denser bridges close it: `m` 32 reaches 0.965 (random), 0.964 (block), and 0.970 (15 percent), within 0.007 to 0.028 of two tiers, at no measurable speed cost (47,200 to 49,100 q/s). Rewritten rows are better than two tiers' (the dead twin is a free bridge: the walk reaches the old node and follows its link to the live copy).
+
+### Cost of the bridges
+
+| Delta | `m` | bridge build (10 threads) | links | memory over the two graphs (experiment) |
+|---|---:|---:|---:|---:|
+| 5 percent (134,072 rows) | 4 | 2.2 s | 536,288 down and 536,279 up | 367 MB |
+| 5 percent | 32 | 3.8 s | 4.29 M down, 4.29 M up | 397 MB |
+| 15 percent (402,220 rows) | 4 | 6.2 s | 1.61 M each way | 393 MB |
+| 15 percent | 32 | 10.7 s | 12.9 M each way | 483 MB |
+
+For comparison, the delta graph's own build took 3.2 to 4.0 s at 5 percent and 11.6 to 12.4 s at 15. Most of the memory in the experiment is a combined copy of the one-bit codes (335 MB, 128 bytes a row over both tiers) that a production change would not keep: the base's codes would be extended by the delta's rows (17 MB at 5 percent). The links are 8 bytes per delta node per `m`.
+
+### What this does not show
+
+- **It is an in-process measurement (rotation, walk, rerank), the convention of G46, not the HTTP full path.** The server adds fixed work per query (parsing, the WAL-tail check, building the response, the typed ID path, the scheduler) that the stitched walk does not remove. If that fixed work is F microseconds, the speedup is (360 + F) / (206 + F) at 5 percent (the two-tier and stitched CPU per query here are 360 and 206 microseconds at 10 threads): 1.49 at F 100, 1.38 at 200, 1.31 at 300, and 1.22 at 500. G31 measured about 195 microseconds of non-walk work per query on the typed path before the degree-48 graph, so the HTTP gain is probably 1.3 to 1.4 times, but that is an estimate. A server A/B (promote both graphs, 30 minutes) is the first step of the plan.
+- One delta tier. A store with several delta slabs would stitch each delta to the base (the base is the hub), not tested here.
+- Same-vector rewrites and new embeddings only (a rewrite to a different vector is the unit test, not a measured case), no filters (the stitched walk's filtered and scan paths were not looked at), and `top_k` 10 only.
+- The recall figures are one build of each graph and one random choice of rows (seed 7); build-to-build noise of about 0.005 at a fixed `ef` (G33) is inside the spread of the matched `ef` (48 to 55) and is not separated from the effect.
+- The two-tier arm of the 5 percent `m` 8, 16, and 32 sweep ran while the machine's load average was 17 to 21, so its ratios are not given; the stitched q/s of those runs (47,700 to 49,700) match the quiet runs'.
+
+### Run notes
+
+Experiment code is on this round's branch and not meant to merge: it is the `g49-experiment` feature and one example. Tests: `cargo test -p bf-vector --features g49-experiment` passes the new test. The M4 run directory (the data files, the sources, the logs) is deleted.

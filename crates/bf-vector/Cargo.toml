@@ -8,6 +8,8 @@ repository.workspace = true
 [features]
 # Test-only: `downgrade_layout`, which writes the row-major layout an older release used.
 legacy-fixtures = []
+# Round G49 experiment: a stitched walk across a base and a delta graph. Not used by production.
+g49-experiment = []
 
 [dependencies]
 parking_lot = "=0.12.5"
@@ -27,3 +29,7 @@ bf-vector = { path = ".", features = ["legacy-fixtures"] }
 hnsw_rs = "=0.3.5"
 proptest = "=1.12.0"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
+
+[[example]]
+name = "g49_tiers"
+required-features = ["g49-experiment"]

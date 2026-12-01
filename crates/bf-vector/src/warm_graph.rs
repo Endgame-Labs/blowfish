@@ -7,6 +7,9 @@ mod binary;
 mod builder;
 mod navigation;
 mod quant;
+#[cfg(feature = "g49-experiment")]
+#[doc(hidden)]
+pub mod stitch;
 mod vamana;
 mod vectors;
 use crate::{Error, Result, RoaringBitmap, rabitq};
