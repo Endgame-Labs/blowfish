@@ -2561,6 +2561,9 @@ async fn the_tiers_of_a_plan_share_one_effort_and_a_new_tier_adopts_it() {
 async fn typed_ids_path_merges_a_base_and_a_delta_like_the_general_path() {
     let _exclusive = ADMISSION_GATE.write().await;
     let (e, vectors, held, cleanup) = typed_fixture().await;
+    // The per-tier walk answers both paths: a stitch finishing between the two answers of a query
+    // would make them two different (approximate) walks (Round G50).
+    *e.0.hot_graph.stitch_next.lock().unwrap() = Instant::now() + Duration::from_secs(3600);
     // Rewrite rows 2000 to 2099 (same vector, new group) and add 40 rows beside existing ones.
     let rewrites = (2000..2100)
         .map(|i| json!({"id":i,"vector":vectors[i],"group":7}))
@@ -3650,6 +3653,8 @@ async fn writes_after_the_stitch_shadow_rows_without_a_rebuild() {
 async fn a_replaced_delta_is_served_per_tier_while_the_bridges_are_rebuilt() {
     let _exclusive = ADMISSION_GATE.write().await;
     let mut f = stitching_fixture().await;
+    // Only this test builds stitches (no background build between a typed and a general answer).
+    *f.e.0.hot_graph.stitch_next.lock().unwrap() = Instant::now() + Duration::from_secs(3600);
     query(
         &f.e,
         "hot",
