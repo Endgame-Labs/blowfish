@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.111] - 2026-12-01
+
+### Changed
+
+- **A BM25 query that adds two or more numeric boosts streams its candidates from ranked lists instead of scanning every row.** A boost group nested inside the sum, such as `Sum(BM25, Sum(popularity, freshness))` or `Sum(BM25, Max(a, b))`, had no ranked stream and scanned every matching row. Each monotone boost now gets its own stream. On 1M MS MARCO rows (100 queries per shape, one client), the nested shapes went from 245 to 247 ms at the median to 9 to 24 ms, 10 to 27 times faster. Flat sums such as `Sum(BM25, a, b)` are about 2 times faster (50 to 25 ms). Boosts that cancel each other out (negatively correlated) now give up on the lists early, 1.46 times faster. Results are identical: the same IDs, tie order, and score bits on all 2,300 paired queries.
+
 ## [0.1.110] - 2026-12-01
 
 ### Changed
@@ -801,7 +807,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.110...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.111...HEAD
+[0.1.111]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.111
 [0.1.110]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.110
 [0.1.109]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.109
 [0.1.108]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.108
