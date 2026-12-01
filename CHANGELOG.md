@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.108] - 2026-12-01
+
+### Changed
+
+- **After a recluster replaces a tier, its warm graph serves about 6 times sooner.** On a 2.68M-row, 1,024-dimension tier on an Apple M4, the time from a tier's install to its warm graph serving fell from 788 seconds on average to about 2 minutes. Two changes stack. First, a new graph is calibrated by replaying a bank of the namespace's recent queries (seconds) instead of waiting for live traffic to sample every effort (G40, 3.6 times sooner). Second, the graph serves after one Vamana pass while the second pass finishes in the background (G41, a further 1.6 to 1.9 times). The finished graph must then earn its own effort on a replay, judged by the lower confidence bound of its recall, while the first pass's graph keeps serving. It is swapped in only when it does, and the first pass's graph is freed at the swap. A live query is only ever answered by a graph at an accepted effort, or by IVF. Until the swap, the first-pass graph serves at a higher effort for the same recall, about 20 percent fewer queries per second. A failed verification keeps the first pass's graph serving and retries the build 30 minutes later. Banked queries are capped by count and by bytes (18 MiB), and are freed when a namespace goes idle. A replaced tier stops its replay, and a tier that starts at an inherited effort no longer resets its sibling's serving effort.
+
 ## [0.1.107] - 2026-11-30
 
 ### Fixed
@@ -783,7 +789,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.107...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.108...HEAD
+[0.1.108]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.108
 [0.1.107]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.107
 [0.1.106]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.106
 [0.1.105]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.105
