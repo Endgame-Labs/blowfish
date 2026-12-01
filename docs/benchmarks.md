@@ -24451,6 +24451,11 @@ The two-boost sums are still about 2.3 times a one-boost query. A segment-parall
 and a Fagin-style stop that advances the streams value by value would lower it further. The negatively correlated shapes cost the scan plus one round
 (a 0 to 5 percent slowdown on the scan shape, within noise); they cannot be proved from streams.
 
+Two advisor ideas arrived after the measurements and were not tried. One is a compiled columnar evaluation of the boosts fused with BM25 scoring.
+The other is a single stream over the combined value of a boost group such as `Sum(pr, prn)`: its cancellation would be visible to the bound
+(`pr + prn` is constant here), where two independent streams cannot see it. The second would turn the negatively correlated shapes from a scan into a list
+answer, but it needs a combined sorted index (or a per-segment merge of the two dictionaries), which is a format change.
+
 ## Round G46: a higher-degree warm graph with the one-bit screen (M4): passes the kill test, R 48 and R 64 run 1.34 to 1.48 times as fast as R 32 at matched recall
 
 **Question (Neon, `briefs/ideas/0125-neon.md` #1):** the production graph caps out-degree at 32, a choice made before the one-bit screen existed (G29 only lowered the degree, G33 and G35 only moved alpha at R 32). With the screen rejecting most neighbors cheaply, does a higher degree reach the answer in fewer hops, so fewer full SQ8 scores at matched recall, despite more screened edges? Kill line: no variant reaches 1.15 times in-process q/s at matched recall.
