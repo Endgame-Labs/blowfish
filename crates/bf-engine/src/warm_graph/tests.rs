@@ -82,6 +82,14 @@ fn same_rows(left: Value, right: Value) {
 }
 // Other unit tests create engines with large nominal cache budgets in this process. A real
 // optional graph may refuse that pressure. Wait for admission rather than assuming exclusivity.
+/// Keep the background stitch of namespace "hot" off for an hour.
+fn hold_stitching(e: &Engine) {
+    e.0.hot_graph
+        .stitch_next
+        .lock()
+        .unwrap()
+        .insert("hot".into(), Instant::now() + Duration::from_secs(3600));
+}
 async fn admitted_entry(e: &Engine, set: &SlabSet) -> Entry {
     let started = Instant::now();
     loop {
@@ -2561,6 +2569,9 @@ async fn the_tiers_of_a_plan_share_one_effort_and_a_new_tier_adopts_it() {
 async fn typed_ids_path_merges_a_base_and_a_delta_like_the_general_path() {
     let _exclusive = ADMISSION_GATE.write().await;
     let (e, vectors, held, cleanup) = typed_fixture().await;
+    // The per-tier walk answers both paths: a stitch finishing between the two answers of a query
+    // would make them two different (approximate) walks (Round G50).
+    hold_stitching(&e);
     // Rewrite rows 2000 to 2099 (same vector, new group) and add 40 rows beside existing ones.
     let rewrites = (2000..2100)
         .map(|i| json!({"id":i,"vector":vectors[i],"group":7}))
@@ -3292,4 +3303,883 @@ fn a_bank_holds_at_most_a_byte_budget_of_queries() {
     let bytes: u64 = bank.iter().map(|q| q.bytes()).sum();
     assert!(bytes <= BANK_BYTES, "{bytes} bytes");
     assert!(bank.len() >= 32, "enough queries left for a replay");
+}
+
+// ---- Round G50: one walk across a base and its delta tiers ----
+
+fn cosine_distance(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| f64::from(*x) * f64::from(*y))
+        .sum();
+    let na: f64 = a.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    1. - dot / (na * nb)
+}
+/// The ids of the `k` nearest live vectors, exactly.
+fn exact_ids(live: &BTreeMap<u64, Vec<f32>>, query: &[f32], k: usize) -> Vec<u64> {
+    let mut all: Vec<(f64, u64)> = live
+        .iter()
+        .map(|(id, v)| (cosine_distance(query, v), *id))
+        .collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    all.into_iter().take(k).map(|(_, id)| id).collect()
+}
+fn answer_ids(rows: &Value) -> Vec<u64> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_u64().unwrap())
+        .collect()
+}
+struct Stitching {
+    e: Engine,
+    vectors: Vec<Vec<f32>>,
+    base: Arc<Entry>,
+    base_key: Key,
+    delta: Arc<Entry>,
+    delta_key: Key,
+    cleanup: Cleanup,
+}
+impl Stitching {
+    fn ordered(&self) -> stitched::Ordered {
+        stitched::ordered(vec![self.base.clone(), self.delta.clone()])
+    }
+    /// Install `entry` as the ready graph of the tier `key`, usable at the base's effort.
+    fn install(&self, key: &Key, entry: &Arc<Entry>) {
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 100.;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(entry.clone());
+        self.e
+            .0
+            .hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .insert(key.clone(), heat);
+        let mut c = entry.calibration.lock().unwrap();
+        c.quality = effort::Effort::new();
+        c.usable = true;
+    }
+    async fn wait_ids(&self, entry: &Arc<Entry>) {
+        let started = Instant::now();
+        while entry.ids.get().is_none() && started.elapsed() < Duration::from_secs(30) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(entry.ids.get().is_some(), "an ID table was never built");
+    }
+}
+/// A base and a delta (100 rewrites of rows 2000 to 2099 with the same vector, and 40 new rows
+/// beside existing ones), both with ready graphs and ID tables.
+async fn stitching_fixture() -> Stitching {
+    let (e, vectors, held, cleanup) = typed_fixture().await;
+    let rewrites = (2000..2100)
+        .map(|i| json!({"id":i,"vector":vectors[i],"group":7}))
+        .chain((0..40).map(|i| json!({"id":5000+i,"vector":vectors[100 + i * 3],"group":1})))
+        .collect::<Vec<_>>();
+    e.write(
+        "hot",
+        serde_json::from_value::<WriteRequest>(json!({"upsert_rows":rewrites})).unwrap(),
+    )
+    .await
+    .unwrap();
+    e.index_namespace("hot", true).await.unwrap();
+    let opts = ReclusterOptions {
+        attribute: "vector".into(),
+        cells: 2,
+        cluster_rows: 32,
+        max_slab_rows: 5000,
+        scratch: cleanup.0.clone(),
+    };
+    e.run_recluster_job("hot", &opts).await.unwrap();
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    assert_eq!(state.ann_tiers["vector"].len(), 2, "a base and a delta");
+    let base_key = Key::new("hot", &state, "vector", &state.ann_tiers["vector"][0]);
+    let delta_set = &state.ann_tiers["vector"][1];
+    let delta_key = Key::new("hot", &state, "vector", delta_set);
+    let delta = Arc::new(admitted_entry(&e, delta_set).await);
+    let fixture = Stitching {
+        e,
+        vectors,
+        base: held,
+        base_key,
+        delta,
+        delta_key,
+        cleanup,
+    };
+    fixture.install(&fixture.delta_key, &fixture.delta);
+    // The base entry of the typed fixture is keyed by the earlier state's tier: install it again
+    // under the recluster's key.
+    let base_set = &state.ann_tiers["vector"][0];
+    let base = Arc::new(admitted_entry(&fixture.e, base_set).await);
+    let fixture = Stitching { base, ..fixture };
+    fixture.install(&fixture.base_key, &fixture.base);
+    fixture
+}
+
+/// Round G50: a plan of a base and a delta walks as one once it is stitched, answers like exact
+/// search, and the typed and general paths still write the same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stitched_plan_answers_like_exact_search_on_both_paths() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    // Hold the background stitch off, so the per-tier walk is what answers first.
+    hold_stitching(&f.e);
+    // The general path starts the ID tables.
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.base).await;
+    f.wait_ids(&f.delta).await;
+    assert!(
+        stitched::find(&f.ordered()).is_none(),
+        "nothing stitched yet"
+    );
+    // Until the bridges exist the per-tier walk answers, on both paths.
+    let vectors = f.vectors.clone();
+    let before = f.e.0.hot_graph.answers.load(Ordering::Relaxed);
+    on_reactor_typed_and_general(&f.e, {
+        let vectors = vectors.clone();
+        move |_, typed, general| async move {
+            for i in [0, 17, 2001, 5] {
+                let body = json!({"rank_by":["vector","ANN",vectors[i]],"top_k":10});
+                assert_eq!(typed(body.clone()).await.unwrap(), general(body).await);
+            }
+        }
+    })
+    .await;
+    assert!(f.e.0.hot_graph.answers.load(Ordering::Relaxed) > before);
+    let live: BTreeMap<u64, Vec<f32>> = (0..2500u64)
+        .map(|i| (i, f.vectors[i as usize].clone()))
+        .chain((0..40u64).map(|i| (5000 + i, f.vectors[100 + i as usize * 3].clone())))
+        .collect();
+    let (per_tier_agree, per_tier_total) = recall_against_exact(&f.e, &vectors, &live).await;
+    assert!(
+        stitched::ensure(&f.e, &f.ordered(), None).await,
+        "the plan stitches"
+    );
+    let stitch = stitched::find(&f.ordered()).expect("stitched");
+    assert!(stitch.resident_bytes() > 0 && stitch.reserved() >= stitch.resident_bytes());
+    // The base's entry holds it.
+    assert_eq!(f.base.stitched.lock().unwrap().len(), 1);
+    let before = f.e.0.hot_graph.answers.load(Ordering::Relaxed);
+    on_reactor_typed_and_general(&f.e, {
+        let vectors = vectors.clone();
+        move |_, typed, general| async move {
+            for i in [0, 17, 130, 400, 2001, 2050, 2099, 2300, 2499] {
+                for k in [1, 5, 10, 30, 37] {
+                    let body = json!({"rank_by":["vector","ANN",vectors[i]],"top_k":k});
+                    let got = typed(body.clone())
+                        .await
+                        .expect("the typed path serves a stitched plan");
+                    assert_eq!(got, general(body).await, "query {i} top_k {k}");
+                }
+            }
+        }
+    })
+    .await;
+    assert!(f.e.0.hot_graph.answers.load(Ordering::Relaxed) > before);
+    // Against exact search, the stitched walk is as good as the per-tier walks were.
+    let (agree, total) = recall_against_exact(&f.e, &vectors, &live).await;
+    eprintln!("stitched {agree} of {total}; per tier {per_tier_agree} of {per_tier_total}");
+    assert_eq!(total, per_tier_total);
+    assert!(
+        agree + 5 >= per_tier_agree && agree * 100 >= total * 95,
+        "the stitched walk found {agree} of {total} exact rows, the per-tier walks {per_tier_agree}"
+    );
+    // Rows the delta holds are found at their own vectors through the bridges.
+    for i in 0..40usize {
+        let rows = query(
+            &f.e,
+            "hot",
+            json!({"rank_by":["vector","ANN",f.vectors[100 + i * 3]],"top_k":4}),
+        )
+        .await;
+        assert!(
+            answer_ids(&rows).contains(&(5000 + i as u64)),
+            "new row {i}"
+        );
+    }
+    cleanup_stitching(f).await;
+}
+/// Recall@k (agreeing rows, rows asked) of the general path against exact search, over a spread of
+/// queries and `top_k`.
+async fn recall_against_exact(
+    e: &Engine,
+    vectors: &[Vec<f32>],
+    live: &BTreeMap<u64, Vec<f32>>,
+) -> (usize, usize) {
+    let (mut agree, mut total) = (0, 0);
+    for i in [0, 17, 130, 400, 2001, 2050, 2099, 2300, 2499] {
+        for k in [1, 5, 10, 30, 37] {
+            let rows = query(
+                e,
+                "hot",
+                json!({"rank_by":["vector","ANN",vectors[i]],"top_k":k}),
+            )
+            .await;
+            let ids = answer_ids(&rows);
+            assert_eq!(ids.len(), k);
+            let truth = exact_ids(live, &vectors[i], k);
+            total += k;
+            agree += ids.iter().filter(|id| truth.contains(id)).count();
+        }
+    }
+    (agree, total)
+}
+async fn cleanup_stitching(f: Stitching) {
+    let Stitching {
+        e,
+        base,
+        delta,
+        cleanup,
+        ..
+    } = f;
+    drop((base, delta));
+    e.delete_namespace("hot").await.unwrap();
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+    drop(cleanup);
+}
+
+/// Round G50: writes after the stitch need no rebuild. A rewrite moved to another vector never
+/// returns from its shadowed node (queried at its old vector), a delete in the base and a delete in
+/// the delta never return, and the same holds once the writes are indexed into the live masks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_after_the_stitch_shadow_rows_without_a_rebuild() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.base).await;
+    f.wait_ids(&f.delta).await;
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    let stitch = stitched::find(&f.ordered()).unwrap();
+    let mut live: BTreeMap<u64, Vec<f32>> = (0..2500u64)
+        .map(|i| (i, f.vectors[i as usize].clone()))
+        .chain((0..40u64).map(|i| (5000 + i, f.vectors[100 + i as usize * 3].clone())))
+        .collect();
+    // A rewrite of base row 300 to row 1800's vector (flipped), a delete in the base (700) and one
+    // in the delta (2050, a rewritten row; and 5003, a new one).
+    let moved: Vec<f32> = f.vectors[1800].iter().map(|x| -x).collect();
+    f.e.write(
+        "hot",
+        serde_json::from_value::<WriteRequest>(json!({
+            "upsert_rows":[{"id":300,"vector":moved,"group":2}],
+            "deletes":[700, 2050, 5003]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    live.insert(300, moved.clone());
+    for id in [700u64, 2050, 5003] {
+        live.remove(&id);
+    }
+    let check = |stage: &'static str| {
+        let (e, vectors, live) = (f.e.clone(), f.vectors.clone(), live.clone());
+        async move {
+            let moved = live[&300].clone();
+            // At its old vector, the moved row (a base node, shadowed) is not returned from it.
+            let rows = query(
+                &e,
+                "hot",
+                json!({"rank_by":["vector","ANN",vectors[300]],"top_k":10}),
+            )
+            .await;
+            let ids = answer_ids(&rows);
+            let first = rows[0]["$dist"].as_f64().unwrap();
+            assert!(
+                !(ids[0] == 300 && first < 1e-3),
+                "{stage}: row 300 came back from its shadowed node: {rows}"
+            );
+            let truth = exact_ids(&live, &vectors[300], 10);
+            assert!(
+                ids.iter().filter(|id| truth.contains(id)).count() >= 9,
+                "{stage}"
+            );
+            // At its new vector, it is first, once.
+            let rows = query(
+                &e,
+                "hot",
+                json!({"rank_by":["vector","ANN",moved],"top_k":5}),
+            )
+            .await;
+            let ids = answer_ids(&rows);
+            assert_eq!(ids[0], 300, "{stage}");
+            assert_eq!(ids.iter().filter(|id| **id == 300).count(), 1, "{stage}");
+            for (id, at) in [(700usize, 700usize), (2050, 2050), (5003, 100 + 3 * 3)] {
+                let rows = query(
+                    &e,
+                    "hot",
+                    json!({"rank_by":["vector","ANN",vectors[at]],"top_k":10}),
+                )
+                .await;
+                let ids = answer_ids(&rows);
+                assert!(
+                    !ids.contains(&(id as u64)),
+                    "{stage}: deleted row {id} came back"
+                );
+                let truth = exact_ids(&live, &vectors[at], 10);
+                assert!(
+                    ids.iter().filter(|x| truth.contains(x)).count() >= 9,
+                    "{stage}: {id}"
+                );
+            }
+        }
+    };
+    check("with the writes in the tail").await;
+    assert!(
+        stitched::find(&f.ordered()).is_some_and(|s| Arc::ptr_eq(&s, &stitch)),
+        "a write needs no rebuild"
+    );
+    // The writes indexed: rows leave the tiers through their live masks.
+    f.e.index_namespace("hot", true).await.unwrap();
+    check("with the writes indexed").await;
+    assert!(
+        stitched::find(&f.ordered()).is_some_and(|s| Arc::ptr_eq(&s, &stitch)),
+        "indexing the writes needs no rebuild"
+    );
+    cleanup_stitching(f).await;
+}
+
+/// Round G50: a replaced delta makes the stitch stale at once, the per-tier walk answers while the
+/// bridges are rebuilt, and the new stitch is a different object over the new delta; a stale stitch
+/// goes (and its charge with it) when it is found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_delta_is_served_per_tier_while_the_bridges_are_rebuilt() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let mut f = stitching_fixture().await;
+    // Only this test builds stitches (no background build between a typed and a general answer).
+    hold_stitching(&f.e);
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.base).await;
+    f.wait_ids(&f.delta).await;
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    let first = stitched::find(&f.ordered()).unwrap();
+    // The delta is replaced by a graph over the same tier (a repack, a rebuild).
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let delta_set = &state.ann_tiers["vector"][1];
+    let replacement = Arc::new(admitted_entry(&f.e, delta_set).await);
+    f.install(&f.delta_key, &replacement);
+    f.delta = replacement;
+    let vectors = f.vectors.clone();
+    assert!(
+        stitched::find(&f.ordered()).is_none(),
+        "the old bridges point at a dropped graph"
+    );
+    assert!(
+        f.base.stitched.lock().unwrap().is_empty(),
+        "a stale stitch is dropped with its charge when found"
+    );
+    assert_eq!(
+        Arc::strong_count(&first),
+        1,
+        "nothing else keeps the stale stitch"
+    );
+    assert!(first.reserved() > 0);
+    drop(first);
+    // Meanwhile the per-tier walk answers, on both paths.
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.delta).await;
+    on_reactor_typed_and_general(&f.e, {
+        let vectors = vectors.clone();
+        move |_, typed, general| async move {
+            for i in [0, 17, 2001] {
+                let body = json!({"rank_by":["vector","ANN",vectors[i]],"top_k":10});
+                assert_eq!(
+                    typed(body.clone())
+                        .await
+                        .expect("served per tier while rebuilding"),
+                    general(body).await
+                );
+            }
+        }
+    })
+    .await;
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    let second = stitched::find(&f.ordered()).unwrap();
+    assert!(second.members_match(&f.ordered()));
+    cleanup_stitching(f).await;
+}
+
+/// Round G50: a recluster that replaces the base leaves the old stitch with nothing to point at: it
+/// goes with the old hub's entry, the new plan answers from IVF until its graphs are ready, and a
+/// graph over the new base serves like exact search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recluster_replacing_the_base_takes_its_stitch_with_it() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.base).await;
+    f.wait_ids(&f.delta).await;
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    let old_hub = Arc::downgrade(&f.base);
+    let Stitching {
+        e,
+        vectors,
+        base,
+        base_key,
+        delta,
+        delta_key,
+        cleanup,
+    } = f;
+    // The recluster: with every row inside the tiers it builds a base over every segment.
+    let opts = ReclusterOptions {
+        attribute: "vector".into(),
+        cells: 2,
+        cluster_rows: 32,
+        max_slab_rows: 5000,
+        scratch: cleanup.0.clone(),
+    };
+    e.run_recluster_job("hot", &opts).await.unwrap();
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let sets = &state.ann_tiers["vector"];
+    let old_keys = [base_key.tier.clone(), delta_key.tier.clone()];
+    assert!(
+        sets.iter().all(|s| !old_keys.contains(&s.dir.key)),
+        "the recluster replaced every tier"
+    );
+    // The old graphs are retired with their tiers.
+    e.0.hot_graph.entries.lock().unwrap().clear();
+    drop((base, delta));
+    assert_eq!(
+        old_hub.strong_count(),
+        0,
+        "the old hub (and its stitch) are gone"
+    );
+    let live: BTreeMap<u64, Vec<f32>> = (0..2500u64)
+        .map(|i| (i, vectors[i as usize].clone()))
+        .chain((0..40u64).map(|i| (5000 + i, vectors[100 + i as usize * 3].clone())))
+        .collect();
+    let exact_enough = |rows: &Value, at: usize| {
+        let ids = answer_ids(rows);
+        let truth = exact_ids(&live, &vectors[at], ids.len());
+        assert!(ids.iter().filter(|id| truth.contains(id)).count() * 100 >= ids.len() * 90);
+    };
+    // No graph is ready: IVF answers.
+    for at in [3, 700, 2050] {
+        let rows = query(
+            &e,
+            "hot",
+            json!({"rank_by":["vector","ANN",vectors[at]],"top_k":10}),
+        )
+        .await;
+        exact_enough(&rows, at);
+    }
+    // A graph per tier of the new plan: one tier is the zero-delta case, and more are stitched.
+    let mut entries = Vec::new();
+    for set in sets {
+        let entry = Arc::new(admitted_entry(&e, set).await);
+        let key = Key::new("hot", &state, "vector", set);
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 100.;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(entry.clone());
+        e.0.hot_graph.entries.lock().unwrap().insert(key, heat);
+        {
+            let mut c = entry.calibration.lock().unwrap();
+            c.quality = effort::Effort::new();
+            c.usable = true;
+        }
+        entries.push(entry);
+    }
+    if entries.len() > 1 {
+        assert!(stitched::ensure(&e, &stitched::ordered(entries.clone()), None).await);
+    }
+    for at in [3, 700, 2050, 2499] {
+        let rows = query(
+            &e,
+            "hot",
+            json!({"rank_by":["vector","ANN",vectors[at]],"top_k":10}),
+        )
+        .await;
+        exact_enough(&rows, at);
+    }
+    drop(entries);
+    e.delete_namespace("hot").await.unwrap();
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+    drop(cleanup);
+}
+
+/// Round G50 (G41's staged swap with a delta present): a finished graph for the base is verified as
+/// a candidate in the stitched plan (its bridges built before the replay starts), the walk it
+/// samples is the candidate's plus the delta's, and once swapped in the same stitch serves with no
+/// rebuild gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_swap_with_a_delta_present_verifies_and_serves_one_stitch() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.base).await;
+    f.wait_ids(&f.delta).await;
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let base_set = &state.ann_tiers["vector"][0];
+    let finished = Arc::new(admitted_entry(&f.e, base_set).await);
+    // The plan's controller is accepted at 100; the finished graph earns the same on its own.
+    let mut shared = effort::Effort::new();
+    shared.start_at(100);
+    for _ in 0..effort::WINDOW {
+        shared.observe(1., 1.);
+    }
+    for entry in [&f.base, &f.delta] {
+        entry.calibration.lock().unwrap().quality = shared.clone();
+    }
+    {
+        let mut c = finished.calibration.lock().unwrap();
+        c.quality.start_at(100);
+        for _ in 0..effort::WINDOW {
+            c.quality.observe(1., 1.);
+        }
+    }
+    // The replay builds the candidate's stitch before its first sample.
+    stitched::prepare(&f.e, "hot", &state, &f.base_key, &finished).await;
+    let candidate_plan = stitched::ordered(vec![finished.clone(), f.delta.clone()]);
+    let candidate_stitch =
+        stitched::find(&candidate_plan).expect("the candidate's plan is stitched");
+    assert!(
+        stitched::find(&f.ordered()).is_some(),
+        "the serving plan keeps its stitch while the candidate verifies"
+    );
+    // A verification query walks the candidate and the delta, and says so.
+    let scope = Scope::new(f.e.0.hot_graph.clone(), "hot")
+        .trial()
+        .with_candidate(f.base_key.clone(), finished.clone());
+    let context = read_cache::ReadContext {
+        hot_graph: Some(scope.clone()),
+        ..read_cache::ReadContext::new(f.e.0.read_cache.clone())
+    };
+    let request: QueryRequest =
+        serde_json::from_value(json!({"rank_by":["vector","ANN",f.vectors[2001]],"top_k":10}))
+            .unwrap();
+    let (answer, _) = trial_plan(&f.e.0.store, &state, &request, &f.e.0.config, context)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&answer).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+    let used = scope.used.lock().unwrap().clone().unwrap();
+    assert!(used.iter().any(|(_, e)| Arc::ptr_eq(e, &finished)));
+    assert!(used.iter().any(|(_, e)| Arc::ptr_eq(e, &f.delta)));
+    assert!(
+        !used.iter().any(|(_, e)| Arc::ptr_eq(e, &f.base)),
+        "not the old base"
+    );
+    // The swap: the stitch built for the candidate is the plan's from then on.
+    assert!(swap_in(&f.e, &f.base_key, &finished, &f.base));
+    let ready =
+        f.e.0
+            .hot_graph
+            .ready("hot", &state, "vector", base_set)
+            .unwrap();
+    assert!(Arc::ptr_eq(&ready, &finished));
+    let served = stitched::find(&stitched::ordered(vec![ready, f.delta.clone()])).unwrap();
+    assert!(
+        Arc::ptr_eq(&served, &candidate_stitch),
+        "no rebuild after the swap"
+    );
+    let rows = query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[2001]],"top_k":10}),
+    )
+    .await;
+    assert_eq!(answer_ids(&rows)[0], 2001);
+    drop(finished);
+    cleanup_stitching(f).await;
+}
+
+/// Round G50: one effort serves the whole plan. Stitching restarts the controller's window and
+/// keeps its serving effort; a trial walks the trial effort and traffic the serving one; a tier that
+/// is not usable keeps a serving query off the plan, as it kept it off the per-tier walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_effort_serves_the_stitched_plan_and_only_a_usable_plan_serves() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let sets = &state.ann_tiers["vector"];
+    // Accepted at 100, then a lower trial: serving 100, trial 80.
+    let mut shared = effort::Effort::new();
+    shared.start_at(100);
+    for _ in 0..effort::WINDOW {
+        shared.observe(1., 1.);
+    }
+    assert_eq!(shared.serving, Some(100));
+    for _ in 0..20 {
+        shared.observe(1., 1.);
+    }
+    assert!(shared.len() > 0);
+    for entry in [&f.base, &f.delta] {
+        entry.calibration.lock().unwrap().quality = shared.clone();
+    }
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    for entry in [&f.base, &f.delta] {
+        let c = entry.calibration.lock().unwrap();
+        assert_eq!(
+            c.quality.serving,
+            Some(100),
+            "stitching keeps the accepted effort"
+        );
+        assert_eq!(
+            c.quality.len(),
+            0,
+            "and restarts the window the plan is measured in"
+        );
+    }
+    let vector = f.vectors[3].clone();
+    let cache = &f.e.0.hot_graph;
+    let traffic = Scope::new(cache.clone(), "hot");
+    let trial = traffic.trial();
+    let ef = |scope: &Scope| {
+        stitched::plan_for(
+            cache,
+            "hot",
+            &state,
+            "vector",
+            sets,
+            &vector,
+            10,
+            Some(scope),
+        )
+        .map(|p| p.ef)
+    };
+    assert_eq!(ef(&traffic), Some(100), "traffic walks the serving effort");
+    assert_eq!(
+        ef(&trial),
+        Some(f.base.calibration.lock().unwrap().quality.trial)
+    );
+    // A tier that is not usable keeps traffic off the plan; a trial may still walk it.
+    f.delta.calibration.lock().unwrap().usable = false;
+    assert_eq!(ef(&traffic), None);
+    assert!(ef(&trial).is_some());
+    f.delta.calibration.lock().unwrap().usable = true;
+    // Requests the walk does not take decline: k beyond the bound, a zero vector, a wrong width.
+    assert!(
+        stitched::plan_for(
+            cache,
+            "hot",
+            &state,
+            "vector",
+            sets,
+            &vector,
+            MAX_K + 1,
+            Some(&traffic)
+        )
+        .is_none()
+    );
+    assert!(
+        stitched::plan_for(
+            cache,
+            "hot",
+            &state,
+            "vector",
+            sets,
+            &[0.; 16],
+            10,
+            Some(&traffic)
+        )
+        .is_none()
+    );
+    assert!(
+        stitched::plan_for(
+            cache,
+            "hot",
+            &state,
+            "vector",
+            sets,
+            &vector[..8],
+            10,
+            Some(&traffic)
+        )
+        .is_none()
+    );
+    cleanup_stitching(f).await;
+}
+
+/// Round G50b: verifying a candidate that replaces a delta builds its own stitch beside the
+/// serving one: the hub keeps both, the serving stitch stays in place, and no serving controller
+/// window is reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verifying_a_candidate_delta_keeps_the_serving_stitch_and_window() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.base).await;
+    f.wait_ids(&f.delta).await;
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    let serving = stitched::find(&f.ordered()).unwrap();
+    for _ in 0..7 {
+        f.base.calibration.lock().unwrap().quality.observe(1., 1.);
+        f.delta.calibration.lock().unwrap().quality.observe(1., 1.);
+    }
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let candidate = Arc::new(admitted_entry(&f.e, &state.ann_tiers["vector"][1]).await);
+    candidate
+        .calibration
+        .lock()
+        .unwrap()
+        .quality
+        .observe(1., 1.);
+    stitched::prepare(&f.e, "hot", &state, &f.delta_key, &candidate).await;
+    let plan = stitched::ordered(vec![f.base.clone(), candidate.clone()]);
+    let own = stitched::find(&plan).expect("the candidate plan has its stitch");
+    assert!(!Arc::ptr_eq(&own, &serving));
+    assert!(
+        stitched::find(&f.ordered()).is_some_and(|s| Arc::ptr_eq(&s, &serving)),
+        "the serving stitch stays in place"
+    );
+    assert_eq!(f.base.stitched.lock().unwrap().len(), 2);
+    assert_eq!(f.base.calibration.lock().unwrap().quality.len(), 7);
+    assert_eq!(f.delta.calibration.lock().unwrap().quality.len(), 7);
+    assert_eq!(candidate.calibration.lock().unwrap().quality.len(), 0);
+    drop((own, serving, candidate));
+    cleanup_stitching(f).await;
+}
+
+/// Round G50b: a scope verifying a candidate walks the candidate's trial, not another member's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_candidates_trial_sets_the_stitched_beam() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.base).await;
+    f.wait_ids(&f.delta).await;
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let sets = &state.ann_tiers["vector"];
+    let finished = Arc::new(admitted_entry(&f.e, &sets[0]).await);
+    {
+        let mut c = finished.calibration.lock().unwrap();
+        c.usable = true;
+        c.quality = effort::Effort::new();
+    }
+    f.delta.calibration.lock().unwrap().quality.trial = 77;
+    stitched::prepare(&f.e, "hot", &state, &f.base_key, &finished).await;
+    let cache = &f.e.0.hot_graph;
+    let scope = Scope::new(cache.clone(), "hot")
+        .trial()
+        .with_candidate(f.base_key.clone(), finished.clone());
+    let vector = f.vectors[3].clone();
+    let ef = || {
+        stitched::plan_for(
+            cache,
+            "hot",
+            &state,
+            "vector",
+            sets,
+            &vector,
+            10,
+            Some(&scope),
+        )
+        .map(|p| p.ef)
+    };
+    let first = finished.calibration.lock().unwrap().quality.trial;
+    assert_eq!(ef(), Some(first), "the candidate's trial, not the delta's");
+    finished.calibration.lock().unwrap().quality.trial = first + 40;
+    assert_eq!(
+        ef(),
+        Some(first + 40),
+        "a raised trial widens the next walk"
+    );
+    drop(finished);
+    cleanup_stitching(f).await;
+}
+
+/// Round G50b: evicting a delta frees its stitch's bytes at the next sweep (a trim does it),
+/// without any query finding the stale stitch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicting_a_delta_frees_the_stitch_bytes() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let mut f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[17]],"top_k":10}),
+    )
+    .await;
+    f.wait_ids(&f.base).await;
+    f.wait_ids(&f.delta).await;
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    let bytes = f.base.stitched.lock().unwrap()[0].reserved();
+    assert!(bytes > 0);
+    // The delta goes: its heat entry is evicted and the last handle dropped.
+    f.e.0.hot_graph.entries.lock().unwrap().remove(&f.delta_key);
+    let old = std::mem::replace(&mut f.delta, f.base.clone());
+    drop(old);
+    assert_eq!(
+        f.base.stitched.lock().unwrap().len(),
+        1,
+        "stale until swept"
+    );
+    let held = RESERVED.load(Ordering::Acquire);
+    f.e.0.hot_graph.sweep_stitches();
+    assert!(f.base.stitched.lock().unwrap().is_empty());
+    assert_eq!(RESERVED.load(Ordering::Acquire), held - bytes);
+    cleanup_stitching(f).await;
 }

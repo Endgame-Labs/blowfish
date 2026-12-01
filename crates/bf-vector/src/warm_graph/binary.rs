@@ -102,10 +102,19 @@ impl Bits {
         codes: &Codes,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> crate::Result<Self> {
+        let mean = mean(codes, cancelled)?;
+        Self::with_mean(codes, &mean, cancelled)
+    }
+    /// Sign codes of `codes` centered on a given `mean` (a delta tier's rows centered on the
+    /// hub's mean, so one beam compares codes across tiers).
+    pub(super) fn with_mean(
+        codes: &Codes,
+        mean: &[f32],
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> crate::Result<Self> {
         let dims = codes.dims;
         let per = dims.div_ceil(64);
         let n = codes.scales.len();
-        let mean = mean(codes, cancelled)?;
         let mut words = vec![0u64; n * per];
         words
             .par_chunks_mut(per)
@@ -115,7 +124,7 @@ impl Bits {
                 if cancelled() {
                     return;
                 }
-                for (i, (&x, &m)) in row.iter().zip(&mean).enumerate() {
+                for (i, (&x, &m)) in row.iter().zip(mean).enumerate() {
                     if f32::from(x) * scale > m {
                         out[i / 64] |= 1 << (i % 64);
                     }
@@ -135,6 +144,17 @@ impl Bits {
             }
         }
         out
+    }
+    /// An empty set of rows of the same width as `self`'s.
+    pub(super) fn empty_like(&self) -> Self {
+        Self {
+            words: Vec::new(),
+            per: self.per,
+        }
+    }
+    /// Add the rows of `other` after this one's.
+    pub(super) fn append(&mut self, other: &Self) {
+        self.words.extend_from_slice(&other.words);
     }
     /// Bytes retained.
     pub(super) fn bytes(&self) -> usize {

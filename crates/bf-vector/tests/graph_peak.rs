@@ -38,9 +38,12 @@ unsafe impl GlobalAlloc for Counting {
 }
 #[global_allocator]
 static ALLOC: Counting = Counting;
+/// The allocator's counters are global: the tests of this file take turns.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn reservation_slope_matches_the_measured_construction_peak() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (dims, n) = (256usize, 30_000usize);
     let base = LIVE.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
@@ -83,4 +86,60 @@ fn reservation_slope_matches_the_measured_construction_peak() {
     assert!(measured < HotGraph::reservation(n, dims, 2).unwrap() as usize);
     // The retained graph is what the shrunken reservation must still cover.
     assert!((graph.resident_bytes() as usize) < measured);
+}
+
+#[test]
+fn stitch_reservation_covers_the_measured_build_peak_and_retained_bytes() {
+    use bf_vector::warm_graph::Stitch;
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let dims = 256usize;
+    let build = |n: usize, seed: u64| {
+        let mut builder = HotGraphBuilder::new(dims, n).unwrap();
+        let mut state = seed;
+        for start in (0..n).step_by(1000) {
+            let count = 1000.min(n - start);
+            let rows = (start..start + count).map(|r| r as u32).collect::<Vec<_>>();
+            let packed = (0..count * dims)
+                .flat_map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    f16::from_f32((state % 2001) as f32 / 1000. - 1.).to_le_bytes()
+                })
+                .collect::<Vec<_>>();
+            builder.append(&rows, &packed, &|| false).unwrap();
+        }
+        builder.finish(&|| false).unwrap()
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let (hub, delta) = (build(20_000, 99), build(2_000, 7));
+    let base = LIVE.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let (stitch, _) = pool
+        .install(|| Stitch::new(&[&hub, &delta], &|| false))
+        .unwrap();
+    let peak = PEAK.load(Ordering::Relaxed) - base;
+    let retained = LIVE.load(Ordering::Relaxed) - base;
+    let (kept, ceiling) = Stitch::reservation(hub.len(), delta.len(), dims, 0, 2);
+    eprintln!(
+        "stitch: retained {retained} (resident {}), peak {peak}, reserved {kept} / {ceiling}",
+        stitch.resident_bytes()
+    );
+    assert!(
+        retained as u64 <= stitch.resident_bytes() + 4096 * 4,
+        "resident_bytes undercounts what the stitch holds"
+    );
+    assert!(
+        retained as u64 <= kept && peak as u64 <= ceiling,
+        "the reservation undercounts the stitch"
+    );
+    // The model's fixed 1 MiB of slack aside, it sits close to what was measured.
+    let modeled = ceiling as f64 - (1 << 20) as f64 * 17. / 16.;
+    assert!(
+        peak as f64 >= modeled * 0.8,
+        "the reservation ({modeled}) is far above the measured peak ({peak})"
+    );
 }

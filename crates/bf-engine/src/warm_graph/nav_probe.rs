@@ -241,6 +241,7 @@ async fn same_graph_navigation_cpu() {
         ids: Default::default(),
         ids_started: Default::default(),
         ids_extra: Default::default(),
+        stitched: Mutex::new(Vec::new()),
     });
     let key = Key::new("nq", &state, "vector", set);
     let mut heat = Heat::new(Instant::now());

@@ -32,17 +32,18 @@ here = pathlib.Path(__file__).resolve().parent
 probes = os.environ.get("G8_PROBES", "64")
 port = os.environ.get("G32_PORT", "18443")  # Round G32: servers side by side take their own ports
 rate = os.environ.get("G10_HEAT_QPS", "800")
+cache = int(float(os.environ.get("G50_CACHE_GIB", "4")) * 2**30)  # Round G50: two servers share the M4's 16 GB
 (run / "tmp").mkdir(exist_ok=True)
 (run / "server.toml").write_text(
     "\n".join([
         f'listen = "127.0.0.1:{port}"', "require_auth = false", "[engine]", "indexing = true",
         f"ann_nprobe = {probes}", "[storage]",
         f'url = "{pathlib.Path(os.environ.get("G30_STORE", run / "store")).resolve().as_uri()}"', "[storage.cache]",
-        f"memory_bytes = {4 * 2**30}", "disk_bytes = 0", "block_size = 4000",
+        f"memory_bytes = {cache}", "disk_bytes = 0", "block_size = 4000",
         "max_coalesce_blocks = 512", "fetch_concurrency = 512",
     ]) + "\n")
 env = dict(os.environ, RAYON_NUM_THREADS="8", TOKIO_WORKER_THREADS="8", BF_ANN_NPROBE=probes,
-           BF_DECODED_CACHE_BYTES=str(4 * 2**30), TMPDIR=str(run / "tmp"))
+           BF_DECODED_CACHE_BYTES=str(cache), TMPDIR=str(run / "tmp"))
 
 
 def get(path):

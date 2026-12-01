@@ -24745,3 +24745,86 @@ By the decision rule (B ships if it reaches 1.2 times and C beats B by under 1.1
 ### Run notes
 
 Experiment code is on this round's branch and not meant to merge: it is the `g49-experiment` feature and one example. Tests: `cargo test -p bf-vector --features g49-experiment` passes the new test. The M4 run directory (the data files, the sources, the logs) is deleted.
+
+## Round G50: one stitched walk across a base and its delta graphs, in production (M4): 1.18 times v0.1.111's full-path q/s with a 5 percent delta (1.15 at equal recall), 1.48 times at `top_k` 100, and new embeddings found 0.5 to 0.7 points less often
+
+**What changed.** A plan of several tiers (a recluster's base and the delta slabs after it) used to walk each tier's graph and rerank 30 rows per tier. Round G49 measured the delta's walk and rerank at 45 to 49 percent of the plan's walk time, because `tier_ef` never narrows a beam to below 64 and the effort is about 50 at degree 48. Now one beam walks the union, with one shortlist and one exact rerank.
+
+- **`bf_vector::warm_graph::Stitch`** (`warm_graph/stitch.rs`). Each delta node links to its 32 nearest hub (base) nodes, found by walking the hub with the delta node's own SQ8 code at a beam of 128. Each hub node links back to at most 24 delta nodes, and the delta nodes' nearest neighbors are placed first (a tier's new embeddings follow its rewrites, and arrival order starved them of links back). A node's list is its 50 own links plus these (96 slots). The deltas' one-bit codes are recomputed on the hub's mean and kept in one tail array; the hub's codes and arrays are not copied. Node ids are the tiers' concatenation, hub first.
+- **One walk.** `Stitch::candidates_with_norms` is the walk, and `HotGraph::candidates_with_norms` is the same code over a stitch with no deltas (a store with no delta is a stitch with zero deltas), so a single graph and a plan share it. A single graph measures 0.992 times the old walk in process (four alternating runs on 300,000 rows at `ef` 48 and 64: 60,833 and 52,734 queries a second before, 60,419 and 52,308 after), about 0.7 percent slower.
+- **Shadowing at query time.** Each tier's live mask (its live rows less those the unindexed tail shadows, exactly what `candidates_with_norms` took per tier before) is passed to the walk: dead rows are traversed and dropped from the shortlist. A write after the stitch needs no rebuild.
+- **Engine** (`warm_graph/stitched.rs`). A `Stitched` is derived and disposable. It lives in the hub's `Entry` (the plan's largest graph) and is keyed by the ordered members' weak pointers, so a replaced tier makes it stale at once and a stale one is dropped, with its charge, when found. `observe` builds it in the background once every tier's graph is ready (one build at a time; a failed attempt waits 20 seconds), and `replay` builds it before its first sample, so G41's candidate graph (a finished graph verified in place of the first pass's) has its own stitch before it is sampled, and the swap keeps it. Installing a stitch restarts the controller's window and keeps the serving effort, because the plan the controller measured is not the plan that will serve. Its memory is a `Reservation` (bridges, tail codes, walk scratch, and the stated 1/16 margin) taken at the build's peak and shrunk to what it retains. `resident_bytes` counts it, and `crates/bf-vector/tests/graph_peak.rs` checks the model against a counting allocator (the GM1 test; the file's two tests now take turns on the allocator's global counters). On the M4 store a 2-tier stitch is 61.8 MB resident and 81.7 MB reserved (the hub graph holds 3.9 GB), and it builds in 4 seconds on 10 threads.
+- **One effort.** The tiers already shared one controller (G32). The plan's walk takes the shared effort; `tier_ef` and `TIER_FLOOR` are deleted.
+- **The old path while a stitch is missing.** Until the bridges exist (seconds after the last graph is ready or a tier is replaced), each tier answers from its own graph through the same walk at the plan's effort. Mixed plans (a graph on some tiers and IVF on the others) are as before.
+- **Declined paths.** The stitched plan serves an unfiltered vector query. Filtered queries (the post-filter walk and the filtered scan), and masked paths, keep the per-tier code, so they are unchanged and were not measured. `top_k` up to 256 (the graph's bound) is served by the stitched walk (a beam of 2 times `top_k` and a shortlist of 1.5 times `top_k` over the union above 30), and measured below. A hybrid query's vector part enters through the same function, so it takes the same walk. A plan whose union has fewer than `top_k` live rows declines, where the per-tier path declined if any one tier had fewer.
+
+**Tests** (all in `warm_graph/tests.rs` unless noted; `stitch.rs` has six more at the vector level):
+- a plan answers like exact search on both paths (stitched 724 of 747 exact rows, the per-tier walks 720 of 747), and the typed and general paths write the same bytes;
+- a rewrite moved to another vector, queried at its old vector, never comes back from its shadowed base node, a delete in the base and one in a delta never come back (a write after the stitch needs no rebuild, with the writes in the tail and indexed);
+- a replaced delta: the stitch is stale at once and is dropped with its charge, the per-tier walk answers on both paths while it is rebuilt, and the new stitch is another object over the new delta;
+- a recluster replacing the base: the old hub, with its stitch, is freed; IVF answers until the new graphs are ready; and a new plan serves like exact search;
+- G41's staged swap with a delta present: the candidate's stitch is built before the replay, a verification query walks the candidate and the delta (not the old base), and after the swap the same stitch serves with no rebuild;
+- one effort serves the plan (a stitch keeps the serving effort and restarts the window; traffic walks the serving effort and a trial the trial effort; an unusable tier keeps traffic off the plan; a zero vector, a wrong width, and a `top_k` above the bound decline);
+- the GM1 allocator test: a stitch's retained bytes are within `resident_bytes` and its build peak is within the reservation.
+
+### The server A/B
+
+**Setup.** The Apple M4 mini (16 GB, 10 cores), full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine; the frozen v0.1.19 fixture, `tmp/nq-fixture-v019` copied through presigned URLs), release builds, caches of 1 GiB. A 5 percent delta written through HTTP after the base graph was promoted (`g50_delta.py`): 67,036 same-vector rewrites (the last IDs) and 67,036 new embeddings (each the mean of two random corpus rows, IDs from 3,000,000); the automatic recluster published one delta slab of 134,072 rows 2.4 seconds later. Both graphs promoted the ordinary way under 800 queries a second of heat (`g30_promote.py` and `graph_heat.py`), then 10 minutes of 15-second blocks (`g50_ab.py`: the native driver, 16 connections, `top_k` 10, IDs only, a serial quality pass over the first 1,000 queries against exact truth over the live set, `g50_truth.py`). The status endpoint's phase counters give the walk and rerank CPU per query, and the server CPU per query over the timed window gives the rest, F. **The two servers could not run together:** with both building the base graph at once the M4 thrashed (load 34, 52 percent system time, a 10 GB compressor), so each arm was promoted and measured alone, one after the other, from the same fixture and the same writes (the blocks are not interleaved). v0.1.111 is this branch's base commit, built the same way.
+
+| Arm | q/s, mean of the blocks (range) | recall@10, mean (range) | p50 / p99 ms | server CPU per query | walk and rerank | F |
+|---|---:|---|---|---:|---:|---:|
+| v0.1.111 (39 blocks) | 14,975 (14,374 to 15,585) | 0.9658 (0.9614 to 0.9709) | 0.93 / 2.2 | 620 us | 465 us | 155 us |
+| stitched, first build (6bafb26; 40 blocks) | **17,802** (17,490 to 17,975) | 0.9648 (0.9612 to 0.9700) | 0.78 / 2.0 | 522 us | 329 us | 193 us |
+| **stitched, final build (9f88a94; the 31 blocks with the stitch)** | **17,704** (15,988 to 18,147) | 0.9636 (0.9629 to 0.9636) | 0.79 / 2.0 | 521 us | 325 us | 196 us |
+| the same build, the first 9 blocks (the stitch not built yet: each tier walked its own graph) | 13,526 (10,606 to 14,318) | 0.9643 | 0.98 / 2.3 | 664 us | 512 us | 152 us |
+
+The controllers settled at different efforts in different blocks (53 to 77), so by effort at the same recall:
+
+| Effort (v0.1.111, stitched) | v0.1.111 q/s (recall) | stitched q/s (recall) | ratio |
+|---|---|---|---:|
+| 55, 53 | 15,520 (0.9619) | 17,920 (0.9616) | 1.155 |
+| 61, 60 | 15,177 (0.9651; one block) | 17,871 (0.9652) | 1.178 |
+| 69, 67 | 14,676 (0.9680) | 17,697 (0.9684) | 1.206 |
+| 77, 75 | 14,506 (0.9694) | 17,543 (0.9694) | 1.209 |
+
+**The final build against v0.1.111:** 17,704 against 14,975 q/s is 1.18 times over the whole run. The final build ran at effort 60 only (recall 0.9636); v0.1.111's blocks at effort 55 (0.9619) and 61 (0.9651) bracket that recall, so at 0.9636 it ran about 15,350 q/s and the ratio at equal recall is **about 1.15**. The recall of the final build is 0.0015 under the old arm's at the same effort (61), and 0.0022 under its mean. The walk and rerank saving is 1.41 times (465 to 329 us), as G49 measured in process. F is the server's non-walk CPU per query; it is 193 against 155 us for the first build. At `top_k` 100 it is 187 against 217, and inside the stitched arm it falls from 204 to 175 as the effort rises, so part of it is background sampling that differs by run, not fixed work of the plan; I left it.
+
+**`top_k` 100** (the stitched walk at a beam of 200 and a shortlist of 150; five blocks of 15 seconds each): v0.1.111 6,370 q/s at recall@100 0.9597 (the first two blocks of the old arm, 5,700, ran just after a recall pass), the first build 9,400 at 0.9586, and the final build **9,456 at 0.9586, 1.48 times** (walk and rerank 780 against 1,240 us, F 187 against 217).
+
+### Recall on rows near fresh writes
+
+8,000 queries each near a delta row (half near a new embedding, half near a rewritten row, with noise: `fresh-queries.npy`), exact top-10 truth over the live set; recall@10 split by what the truth row is (new embedding: 5,857 slots; rewritten: 23,653; other: 50,490). IVF's recall on the same set before any graph was promoted: new 0.9309, rewritten 0.9598, other 0.9855.
+
+| Arm | new embeddings | rewritten | other (base) rows | all |
+|---|---:|---:|---:|---:|
+| v0.1.111 (two runs) | 0.9846, 0.9833 | 0.9954, 0.9953 | 0.8034, 0.7946 | 0.8734, 0.8678 |
+| stitched, first build (two runs) | 0.9737, 0.9710 | 0.9961, 0.9956 | 0.9345, 0.9310 | 0.9556, 0.9530 |
+| stitched, final build (two runs, identical) | 0.9781 | 0.9959 | 0.9358 | 0.9567 |
+
+The two walks lose about a fifth of the ordinary rows around these queries (0.80, against IVF's 0.9855) and find new embeddings very well; the final stitched build finds 0.5 to 0.7 points fewer new embeddings (0.9781 against 0.9846 and 0.9833; the first build 1.1 to 1.4 under) and 13 points more of the ordinary rows. The change between the two builds is the order in which a hub node's links back are given out (the nearest neighbors of every delta node first) and a new graph build: the in-process runs below see it only inside the build-to-build noise (about 0.004), so I cannot say which of the two moved the number. Round G49's in-process matched-recall numbers for the same split were within 0.001 for new rows on held-out real rows; these new embeddings are the mean of two unrelated rows, so they sit between clusters and are reached only through the bridges, which is the hard case.
+
+**In process, on the same store** (`bf-vector/examples/g50_tiers.rs`: both graphs built in process, the two plans' recall by kind, 8,000 queries):
+
+| `ef` | two walks, new | stitched m32, new | stitched m40, new | other rows, two walks / stitched |
+|---:|---:|---:|---:|---|
+| 53 | 0.9892 | 0.9792 | 0.9797 | 0.7925 / 0.9354 |
+| 60 | 0.9896 | 0.9809 | 0.9810 | 0.8037 / 0.9387 |
+| 67 | 0.9899 | 0.9833 | 0.9836 | 0.8135 / 0.9423 |
+| 75 | 0.9899 | 0.9850 | 0.9850 | 0.8217 / 0.9447 |
+
+Two fixes the coordinator asked for did nothing measurable here. **Seeding the beam at every tier's nearest entry** gave bit-for-bit the same recall as one start at every `ef` and shortlist (an experiment; the production walk keeps one start), because a delta's entry never wins a place in a beam that the query's own neighbors fill. **A shortlist of 40 or 50** (instead of 30) changed nothing (and is 5 to 10 percent slower). **Forty bridges per delta node and 32 back** add 0.0000 to 0.0005 for new rows and about 0.001 for the other rows, at 8 MB more and no gain in speed, so the production count stays at 32. The gap to two walks is 0.010, 0.009, 0.007, and 0.005 at `ef` 53 to 75: it shrinks with the effort, because the walk shares one beam between the tiers.
+
+### What this does not show
+
+- The arms were not interleaved (the M4 cannot hold two servers), so slow drift on the machine between runs is not cancelled. The v0.1.111 run and the stitched run each used 40 blocks over 10 minutes and the block-to-block spread inside each is under 4 percent.
+- The two controllers chose different efforts in the same blocks, so the by-effort ratios use about 1 to 20 blocks each.
+- One delta tier (a rewrite-and-new mix of 5 percent). Several delta slabs stitch each delta to the base (the base is the hub): tested for correctness at the vector level, not measured.
+- Filtered queries, the filtered scan, and hybrid queries were not measured (the first two do not use the stitched walk).
+- **The stitch took 144 seconds to rebuild once under load.** It is built on the build pool (two background-priority threads), and the final build's replay of its delta's finished graph found the stitch stale, the rebuild waited behind the driver's full load, and the first 9 blocks above ran on the per-tier walk (13,526 q/s, 24 percent under the stitched blocks). A server under saturating load that replaces a tier serves the per-tier walk for as long as its build pool is starved. Nothing is lost beyond speed, and it is the same pool every graph build uses.
+- F, the fixed work per query, differs by run (155 against 193 us at `top_k` 10, the reverse at `top_k` 100) and I did not find a cause.
+
+### Run notes
+
+The v0.1.111 binary and each stitched build ran alone on the M4 (about 25 to 40 minutes each from start to the end of a steady run: the 10-minute heat gate, the base graph, the delta's own heat gate and build). The fixture and every store were deleted from the M4 with the run directory (`cjk-dicts` kept). Nothing of mine runs there. No EC2 and no bucket writes: the fixture was copied through short-lived presigned URLs (26.8 GB, about $2.4 of S3 transfer). Harness: `g50_delta.py`, `g50_truth.py`, `g50_fresh.py`, `g50_ab.py`, and a cache-size switch in `g30_promote.py`.
+
+Round G50b (review fixes, no new measurement): a hub keeps one stitch for each live plan (two slots, so a candidate's verify never replaces the serving stitch, and only the candidate's controller window restarts), a candidate's scope walks the candidate's trial, stale stitches are swept in `trim` and after evictions so their charge ends with the member's, and the background-stitch cooldown is per namespace.

@@ -315,6 +315,12 @@ fn from_tiers<'a>(
             graph_tiers.push(enabled);
         }
         let accelerated = graph_tiers.iter().any(|enabled| *enabled);
+        // Every tier's graph is ready and joined to the others by bridges: one walk, one
+        // shortlist, and one exact rerank answer for the whole plan (Round G50).
+        let stitched = allowed.is_none()
+            && tiers.len() > 1
+            && graph_tiers.iter().all(|enabled| *enabled)
+            && crate::warm_graph::serves_plan(state, attribute, tiers, vector, graph_k);
         let declined = std::sync::atomic::AtomicBool::new(false);
         // Graph tiers and IVF tiers contribute independent top-k candidates. Unsupported graph
         // shapes retain the ordinary joint IVF scan, including its candidate bounds.
@@ -326,11 +332,26 @@ fn from_tiers<'a>(
         } else {
             (0..tiers.len()).map(|_| None).collect::<Vec<_>>()
         };
+        let whole = stitched.then(|| {
+            let (declined, positions) = (&declined, &positions);
+            async move {
+                let found = from_plan(
+                    store, state, attribute, vector, k, columns, tiers, positions,
+                )
+                .await?;
+                if found.is_none() {
+                    declined.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(found)
+            }
+            .boxed()
+        });
         let parts = tiers
             .iter()
             .zip(&positions)
             .zip(seats)
             .zip(graph_tiers)
+            .filter(|_| !stitched)
             .map(|(((set, at), seat), expected)| {
                 let declined = &declined;
                 let allowed = &allowed;
@@ -413,7 +434,8 @@ fn from_tiers<'a>(
             }
             .boxed()
         });
-        let found = futures::future::try_join_all(parts.chain(rest)).await?;
+        let found =
+            futures::future::try_join_all(whole.into_iter().chain(parts).chain(rest)).await?;
         if declined.load(std::sync::atomic::Ordering::Relaxed) {
             // Admission, masks, or source availability can change after planning. Restore the
             // complete joint IVF plan, including its shared probe bounds, for this query.
@@ -465,6 +487,33 @@ fn from_tiers<'a>(
         Ok(Some((scores, docs)))
     }
     .boxed()
+}
+
+/// An unfiltered query answered from one stitched walk across the graphs of every tier (Round
+/// G50): the tiers' live rows, less those the unindexed tail shadows, and the plan's best `k`.
+/// `None` when the walk declines (the caller restores the joint IVF plan).
+#[allow(clippy::too_many_arguments)]
+async fn from_plan(
+    store: &Storage,
+    state: &NamespaceState,
+    attribute: &str,
+    vector: &[f32],
+    k: usize,
+    columns: &BTreeSet<String>,
+    tiers: &[bf_wal::SlabSet],
+    positions: &[Arc<crate::lineage::Placement>],
+) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
+    let mut masks = Vec::with_capacity(tiers.len());
+    let mut navigates = Vec::with_capacity(tiers.len());
+    for (set, at) in tiers.iter().zip(positions) {
+        let mask = tier_mask(store, state, set, at).await?;
+        navigates.push(graph_mask(store, state, set, at, mask.as_ref()).await?);
+        masks.push(mask);
+    }
+    crate::warm_graph::search_plan(
+        store, state, attribute, tiers, positions, vector, &masks, &navigates, k, columns,
+    )
+    .await
 }
 
 /// Live-row masks of recluster tiers whose covered segments changed since the build, by tier

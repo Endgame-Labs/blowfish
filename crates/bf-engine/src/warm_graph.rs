@@ -47,6 +47,8 @@ pub(crate) mod cost;
 mod effort;
 #[cfg(all(test, target_os = "macos"))]
 mod nav_probe;
+mod stitched;
+pub(crate) use stitched::{search_ids_plan, search_plan, serves_plan};
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 /// What one unit-test engine charges against the process-wide foreground share.
 #[cfg(test)]
@@ -367,6 +369,10 @@ struct Entry {
     ids_started: Arc<std::sync::atomic::AtomicBool>,
     /// The bytes of a string ID table beyond the 16 a row the graph's reservation already holds.
     ids_extra: Arc<std::sync::OnceLock<Reservation>>,
+    /// The bridges that join this graph, when it is the hub of a plan, to its delta tiers (Round
+    /// G50). Derived: it goes with this entry, and one for each live plan it serves in
+    /// (at most two), and a stale one is dropped when it is found, swept, or trimmed.
+    stitched: Mutex<Vec<Arc<stitched::Stitched>>>,
 }
 /// The row-to-ID table of a tier, its build flag, and its extra charge: the same for every graph
 /// built over one tier, so the finished graph that replaces a first-pass graph keeps them (Round G41).
@@ -419,6 +425,7 @@ impl Entry {
             ids_started,
             ids_extra,
             pending_cost: Mutex::default(),
+            stitched: Mutex::new(Vec::new()),
         }
     }
 }
@@ -486,6 +493,10 @@ pub(crate) struct Cache {
     /// Past graph-eligible queries per namespace and attribute (Round G40), kept across tier
     /// replacements so that a new graph is calibrated at once by replaying them.
     banks: Mutex<BTreeMap<String, BTreeMap<String, Bank>>>,
+    /// One stitch build at a time (Round G50), and the earliest the next background attempt may
+    /// start per namespace (a failed attempt waits, so a plan that cannot be stitched costs no CPU per query).
+    stitching: tokio::sync::Mutex<()>,
+    stitch_next: Mutex<BTreeMap<String, Instant>>,
 }
 /// The most queries a bank keeps: eight full windows of the effort controller (Round G40b). A
 /// window reads independent queries, and the same graph answers a repeated query the same way,
@@ -904,6 +915,7 @@ impl Scope {
         }
         drop(entries);
         drop(retired);
+        self.cache.sweep_stitches();
     }
 }
 fn current() -> Option<Scope> {
@@ -931,6 +943,8 @@ impl Cache {
             answers: AtomicU64::new(0),
             foreground: Arc::new(Foreground::new(foreground)),
             banks: Default::default(),
+            stitching: Default::default(),
+            stitch_next: Mutex::new(BTreeMap::new()),
         }
     }
     pub(crate) fn scoped(&self) -> Self {
@@ -939,6 +953,8 @@ impl Cache {
             answers: AtomicU64::new(0),
             foreground: self.foreground.clone(),
             banks: Default::default(),
+            stitching: Default::default(),
+            stitch_next: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1036,6 +1052,17 @@ impl Cache {
         heirs.into_iter().map(|(k, (_, v))| (k, v)).collect()
     }
     /// Drop the heat of idle tiers and of this namespace's replaced ones.
+    /// Drop the stitches whose member graph is gone from every ready hub, so their charge ends
+    /// with the member's (Round G50b).
+    fn sweep_stitches(&self) {
+        let ready: Vec<Arc<Entry>> = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.values().filter_map(|h| h.ready.clone()).collect()
+        };
+        for entry in ready {
+            stitched::sweep(&entry);
+        }
+    }
     fn prune_locked(
         entries: &mut BTreeMap<Key, Heat>,
         ns: &str,
@@ -1258,6 +1285,7 @@ impl Cache {
         let mut launches = Vec::new();
         let gone;
         let mut banking = false;
+        let mut stitch_plan = None;
         {
             let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
             let heirs = Self::heirs(&entries, ns, state, now);
@@ -1317,10 +1345,25 @@ impl Cache {
                     launches.push((key.owned(), set, c, h.ready.clone()));
                 }
             }
+            // A plan of several tiers whose graphs are all ready walks as one once they are stitched.
+            if sets.len() > 1 {
+                stitch_plan = sets
+                    .iter()
+                    .map(|set| {
+                        let key = KeyRef::new(ns, state, attribute, set);
+                        entries
+                            .get(&key as &dyn KeyView)
+                            .and_then(|h| h.ready.clone())
+                    })
+                    .collect::<Option<Vec<_>>>();
+            }
             // After the replacement tier's heat is in: its bank survives the swap.
             gone = Self::unheated(&entries, pruned);
         }
         cache.release_banks(gone);
+        if let Some(entries) = stitch_plan {
+            stitched::schedule(engine, ns, entries);
+        }
         // Only a namespace with heat (a tier on its way to a graph) is banked, and with no lock held.
         if banking && let Some((attribute, _)) = eligible {
             cache.offer(ns, attribute, state.created_at, q, now);
@@ -1728,6 +1771,9 @@ async fn replay(
         // Replaced by a recluster or a repack: another tier's controller is not ours to feed.
         return 0;
     }
+    // The plan this graph serves in, walked as one: stitched before the first sample, so the
+    // samples measure the walk that will serve (a candidate has its own, as the swap keeps it).
+    stitched::prepare(engine, ns, state, key, entry).await;
     let mut replayed = 0usize;
     let mut wide = config.clone();
     wide.ann_nprobe = config.ann_nprobe.saturating_mul(2);
@@ -2580,14 +2626,11 @@ pub(crate) async fn search(
         if !scope.trial && !c.usable {
             return Ok(None);
         }
-        effort::tier_ef(
-            entry.graph.len(),
-            if scope.trial {
-                c.quality.trial
-            } else {
-                c.quality.serving.unwrap_or(c.quality.trial)
-            },
-        )
+        if scope.trial {
+            c.quality.trial
+        } else {
+            c.quality.serving.unwrap_or(c.quality.trial)
+        }
     };
     if k == 0
         || k > MAX_K
@@ -2757,16 +2800,46 @@ async fn search_entry(
         (true, Some(allowed)) => k.min(allowed.len() as usize),
         _ => k,
     };
+    hydrate(
+        store,
+        state,
+        set,
+        at,
+        mask.as_deref(),
+        columns,
+        entry,
+        &exact,
+        need,
+        k,
+    )
+    .await
+}
+/// The IDs (and, unless only IDs are wanted, the documents) of a tier's reranked rows `(row,
+/// distance)`. `None` declines: a row has no live home, or fewer than `need` rows resulted (the
+/// ID table, when it answers, wants `ids_need`).
+#[allow(clippy::too_many_arguments)]
+async fn hydrate(
+    store: &Storage,
+    state: &NamespaceState,
+    set: &SlabSet,
+    at: &Placement,
+    mask: Option<&RoaringBitmap>,
+    columns: &BTreeSet<String>,
+    entry: &Entry,
+    exact: &[(u32, f32)],
+    need: usize,
+    ids_need: usize,
+) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
     if columns.is_empty()
         && let Some(table) = entry.ids.get()
-        && let Some(found) = ids_from_table(table, &exact, mask.as_deref(), set, at, k)
+        && let Some(found) = ids_from_table(table, exact, mask, set, at, ids_need)
     {
         return Ok(found);
     }
     let mut by_segment: BTreeMap<usize, RoaringBitmap> = BTreeMap::new();
     let mut distances = BTreeMap::new();
-    for (row, distance) in exact {
-        if mask.as_ref().is_some_and(|m| !m.contains(row)) {
+    for &(row, distance) in exact {
+        if mask.is_some_and(|m| !m.contains(row)) {
             continue;
         }
         let Some((i, local)) = at.real(&set.covered, row) else {
@@ -2882,10 +2955,7 @@ pub(crate) async fn search_ids(
         if !c.usable {
             return None;
         }
-        effort::tier_ef(
-            entry.graph.len(),
-            c.quality.serving.unwrap_or(c.quality.trial),
-        )
+        c.quality.serving.unwrap_or(c.quality.trial)
     };
     if k == 0
         || k > MAX_K
@@ -3149,7 +3219,17 @@ impl Engine {
             let calibration=h.ready.as_ref().map(|e|{let c=e.calibration.lock().unwrap_or_else(|e|e.into_inner());serde_json::json!({"ef":c.quality.serving.unwrap_or(c.quality.trial),"trial_ef":c.quality.trial,"usable":c.usable,"samples":c.quality.len(),"paired_quality":c.quality.statistics(),"trial_cpu_seconds":c.trial_seconds,"build_cpu_seconds":e.measured_cpu_seconds,"build_wall_seconds":e.build_wall_seconds,"build_reservation_bytes":e.build_reservation_bytes,"reserved_bytes":e._reservation.0,"promotion_cpu_cost_seconds":c.build_seconds,"graph_cost_ratio":c.graph_ratio,"resident_bytes":e.graph.resident_bytes()+e.ids.get().map_or(0,IdTable::resident_bytes),"id_table_bytes":e.ids.get().map_or(0,IdTable::resident_bytes),"phase_searches":e.searches.load(Ordering::Relaxed),"phase_cpu_seconds":e.phase_cpu.iter().map(|v|v.load(Ordering::Relaxed) as f64/1e9).collect::<Vec<_>>()})});
             serde_json::json!({"attribute":k.attribute,"building":h.building.is_some(),"calibration":calibration,"heat_seconds":h.first.elapsed().as_secs_f64(),"query_rate":h.rate_at(Instant::now()),"ivf_cpu_seconds":h.ivf_seconds,"retry_seconds":h.retry.saturating_duration_since(Instant::now()).as_secs_f64()})
         }).collect::<Vec<_>>();
-        serde_json::json!({"graphs":graphs,"answered":self.0.hot_graph.answers.load(Ordering::Relaxed),"process_reserved_bytes":RESERVED.load(Ordering::Relaxed)})
+        let stitched = entries
+            .iter()
+            .filter(|(k, _)| k.namespace == namespace)
+            .flat_map(|(k, h)| {
+                h.ready
+                    .as_ref()
+                    .map(|e| stitched::status(&k.attribute, e))
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({"graphs":graphs,"stitched":stitched,"answered":self.0.hot_graph.answers.load(Ordering::Relaxed),"process_reserved_bytes":RESERVED.load(Ordering::Relaxed)})
     }
 }
 
@@ -3223,9 +3303,6 @@ fn memory_available(bytes: u64) -> bool {
 /// Whole-graph eviction under process pressure, lowest predicted CPU benefit first. A scoped
 /// engine shares its parent's foreground budgets, but owns its graph identities independently.
 fn trim() {
-    if !overcommitted() {
-        return;
-    }
     let caches = {
         let mut registry = CACHES.lock().unwrap_or_else(|e| e.into_inner());
         registry.retain(|c| c.strong_count() > 0);
@@ -3234,6 +3311,13 @@ fn trim() {
             .filter_map(std::sync::Weak::upgrade)
             .collect::<Vec<_>>()
     };
+    // A stitch whose member was replaced or evicted holds charge for nothing.
+    for cache in &caches {
+        cache.sweep_stitches();
+    }
+    if !overcommitted() {
+        return;
+    }
     let mut choices = Vec::new();
     for cache in caches {
         let entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -3263,6 +3347,7 @@ fn trim() {
             })
         };
         drop(retired);
+        cache.sweep_stitches();
     }
 }
 
@@ -3320,6 +3405,7 @@ fn make_room(bytes: u64, benefit_per_byte: f64) {
             })
         };
         drop(retired);
+        cache.sweep_stitches();
     }
 }
 

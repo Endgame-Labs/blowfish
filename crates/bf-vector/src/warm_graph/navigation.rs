@@ -82,6 +82,8 @@ const TAIL: usize = 8;
 #[derive(Clone, Copy)]
 pub struct Screen<'a> {
     bits: &'a Bits,
+    /// The rows from node `tail_start` on, when a stitched walk's later tiers keep their codes apart.
+    tail: Option<(&'a Bits, u32)>,
     query: &'a [u64],
     margin: u16,
 }
@@ -95,8 +97,27 @@ impl<'a> Screen<'a> {
     pub(super) fn with_margin(bits: &'a Bits, query: &'a [u64], margin: u16) -> Self {
         Self {
             bits,
+            tail: None,
             query,
             margin,
+        }
+    }
+    /// Nodes from `start` on take their codes from `tail` (row `node - start`), the rest from the
+    /// screen's own codes.
+    pub(super) fn with_tail(mut self, tail: &'a Bits, start: u32) -> Self {
+        self.tail = Some((tail, start));
+        self
+    }
+    fn hamming(&self, id: u32) -> u16 {
+        match self.tail {
+            Some((tail, start)) if id >= start => tail.hamming(self.query, id - start),
+            _ => self.bits.hamming(self.query, id),
+        }
+    }
+    fn prefetch(&self, id: u32) {
+        match self.tail {
+            Some((tail, start)) if id >= start => tail.prefetch(id - start),
+            _ => self.bits.prefetch(id),
         }
     }
     fn skips(&self, tail: u16, h: u16) -> bool {
@@ -123,6 +144,10 @@ impl Scratch {
             .map(|b| u32::from(b.h))
             .sum();
         sum.div_ceil(n as u32) as u16
+    }
+    /// The sorted beam of the last search.
+    pub fn hits(&self) -> impl Iterator<Item = Hit> + '_ {
+        self.beam.iter().map(|b| b.hit)
     }
     #[cfg(test)]
     pub fn search(
@@ -185,7 +210,7 @@ impl Scratch {
                 id: entry,
                 distance: score(entry),
             },
-            h: screen.map_or(0, |sc| sc.bits.hamming(sc.query, entry)),
+            h: screen.map_or(0, |sc| sc.hamming(entry)),
             expanded: false,
         });
         let mut evaluations = 1;
@@ -219,10 +244,10 @@ impl Scratch {
             let mut hamming = [0u16; MAX_LINKS];
             if let Some(screen) = &screen {
                 for &id in pending {
-                    screen.bits.prefetch(id);
+                    screen.prefetch(id);
                 }
                 for (h, &id) in hamming.iter_mut().zip(pending) {
-                    *h = screen.bits.hamming(screen.query, id);
+                    *h = screen.hamming(id);
                 }
             }
             let mut tail = self.tail_hamming();
