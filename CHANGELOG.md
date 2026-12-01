@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.109] - 2026-12-01
+
 ### Fixed
 
 - **`flush_cache` no longer returns while a background disk write still holds the cache.** A disk-cache write started behind a read signaled "finished" before it released its handle on the disk index, so a store dropped right after `flush_cache` kept its disk-bytes gauge for a moment longer. The write now releases the index first. Query results were never affected.
@@ -793,7 +795,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.108...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.109...HEAD
+[0.1.109]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.109
 [0.1.108]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.108
 [0.1.107]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.107
 [0.1.106]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.106
