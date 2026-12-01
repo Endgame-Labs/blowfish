@@ -266,35 +266,64 @@ async fn filtered_writes_in_one_group_match_sequential_reference() {
         json!({"upsert_rows": [{"id": 801, "vector": [1.0, 1.0], "k": 4, "s": "g", "tags": []}]}),
         json!({"delete_by_filter": ["s", "Eq", "g"]}),
     ];
-    let subject = engine().await;
-    let reference = engine().await;
-    for (e, indexed) in [(&subject, true), (&reference, false)] {
-        e.write(
-            "t",
-            serde_json::from_value(json!({"distance_metric": "euclidean_squared",
-                "schema": {"vector": {"type": "[2]f32"}}, "upsert_rows": base_rows()}))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        if indexed {
-            e.index_namespace("t", true).await.unwrap();
-        }
-        for edit in tail_edits() {
-            write(e, edit).await.unwrap();
-        }
-    }
+    let subject = seeded(true).await;
     let grouped = futures_join(&subject, &requests).await;
-    let mut sequential = vec![];
-    for r in &requests {
-        sequential.push(write(&reference, r.clone()).await);
+    let grouped_contents = dump(&subject).await;
+    // Concurrent requests carry no ordering guarantee: `Engine::write` awaits a freshness probe
+    // and a settings read before it enqueues, so a later request can overtake an earlier one.
+    // (Writes a caller awaits one after another keep their order.) The group must equal running
+    // the requests one by one in *some* order, and each response must match its request's.
+    // The submission order is tried first, so the common case builds one reference.
+    let mut orders = vec![];
+    permutations(&mut (0..requests.len()).collect::<Vec<_>>(), 0, &mut orders);
+    orders.sort_by_key(|o| o.iter().enumerate().filter(|(i, v)| i != *v).count());
+    for order in &orders {
+        let reference = seeded(false).await;
+        let mut sequential = vec![Ok(Value::Null); requests.len()];
+        for &i in order {
+            sequential[i] = write(&reference, requests[i].clone()).await;
+        }
+        if grouped == sequential && grouped_contents == dump(&reference).await {
+            return;
+        }
     }
-    assert_eq!(grouped, sequential);
-    assert_eq!(dump(&subject).await, dump(&reference).await);
+    panic!("the group matches no sequential order of its requests: {grouped:?}");
+}
+
+/// A namespace holding the base rows plus tail edits, with its segments indexed or not.
+async fn seeded(indexed: bool) -> Engine {
+    let e = engine().await;
+    e.write(
+        "t",
+        serde_json::from_value(json!({"distance_metric": "euclidean_squared",
+            "schema": {"vector": {"type": "[2]f32"}}, "upsert_rows": base_rows()}))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    if indexed {
+        e.index_namespace("t", true).await.unwrap();
+    }
+    for edit in tail_edits() {
+        write(&e, edit).await.unwrap();
+    }
+    e
+}
+
+fn permutations(items: &mut Vec<usize>, k: usize, out: &mut Vec<Vec<usize>>) {
+    if k == items.len() {
+        out.push(items.clone());
+        return;
+    }
+    for i in k..items.len() {
+        items.swap(k, i);
+        permutations(items, k + 1, out);
+        items.swap(k, i);
+    }
 }
 
 async fn futures_join(e: &Engine, requests: &[Value]) -> Vec<Result<Value, String>> {
-    // join_all polls in order, so the requests reach the namespace's queue in order.
+    // join_all starts the requests in order, but they may reach the write queue in another.
     futures::future::join_all(requests.iter().map(|r| write(e, r.clone()))).await
 }
 
