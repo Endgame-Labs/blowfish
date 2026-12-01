@@ -1597,6 +1597,10 @@ async fn verify_finished(
     if cancel.cancelled() {
         return false;
     }
+    // The swap installs the finished graph's stitch with it (Round G52): reused from the first
+    // pass's at once, or built here while `old` still serves, never after the swap on the starved
+    // background pool. A no-op when the replay's stitch is there.
+    stitched::prepare(engine, ns, state, key, finished).await;
     if swap_in(engine, key, finished, old) {
         return true;
     }
@@ -2034,6 +2038,20 @@ fn build_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(2, |n| n.get() / 3)
         .clamp(2, 6)
+}
+/// The threads that build a stitch (Round G52), at normal priority. A stitch is seconds of work
+/// (4 s idle on 10 threads) that a plan serves slower without, and on the background pool
+/// under a saturating query load it took 139.6 s in process (Linux idle scheduling; 144 s on the
+/// M4) against 1.3 s on two normal threads. Its peak memory is charged like any build's.
+fn stitch_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(build_threads())
+            .thread_name(|n| format!("warm-stitch-{n}"))
+            .build()
+            .expect("warm graph stitch pool")
+    })
 }
 fn pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();

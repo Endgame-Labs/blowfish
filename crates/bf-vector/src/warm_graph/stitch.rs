@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{CosineNorm, Error, Result, RoaringBitmap};
 use rayon::prelude::*;
+use std::sync::{Arc, Weak};
 
 /// Hub nodes each delta node links to (Round G49: 4 loses 4 to 9 points of recall on new rows,
 /// 32 keeps them within 0.007 of two separate walks).
@@ -36,14 +37,20 @@ pub type Candidate = (usize, u32, CosineNorm);
 pub struct Stitch {
     /// First node of each delta, in order; its length is the number of deltas.
     starts: Vec<u32>,
-    /// One-bit codes of every delta node, centered on the hub's mean.
-    tail: Option<binary::Bits>,
+    /// One-bit codes of every delta node, centered on the hub's mean. The bridge arrays are shared
+    /// (`Arc`) so [`Self::reuse`] gives a graph that keeps its codes and row order the same
+    /// stitch without copying or rebuilding it.
+    tail: Option<Arc<binary::Bits>>,
     /// Links from each hub node to delta nodes (`up_off` has one slot more than the hub has nodes).
-    up_off: Vec<u32>,
-    up: Vec<u32>,
+    up_off: Arc<Vec<u32>>,
+    up: Arc<Vec<u32>>,
     /// Links from each delta node (all deltas in node order) to hub nodes, `bridges` each.
-    down: Vec<u32>,
+    down: Arc<Vec<u32>>,
     bridges: usize,
+    /// The codes of the graphs this stitch was built over (the hub's first), held weakly: the
+    /// identity of everything the bridges derive from, except the hub's links, which the hub's
+    /// identity covers.
+    built_over: Vec<Weak<quant::Codes>>,
 }
 
 /// What building a stitch cost, for reports.
@@ -61,6 +68,43 @@ impl Stitch {
     /// The stitch of a single graph: nothing to join.
     pub fn single() -> Self {
         Self::default()
+    }
+    /// The stitch of `new` made from this one, which joined `old`, when the bridges cannot differ:
+    /// the same hub graph, and delta graphs that carry the very codes (and so the row order) of
+    /// the old deltas and the same tier rows, as a delta's first-pass graph and its finished graph
+    /// do. Bridges come from walking the hub with each delta row's code and from those links
+    /// inverted, and the deltas' own links are never read, so they are the same bits. `None`
+    /// (build instead) for anything else: another hub, a repack or reorder (other codes), a
+    /// different slab, or a stitch that was not built over `old`.
+    pub fn reuse(&self, old: &[&HotGraph], new: &[&HotGraph]) -> Option<Self> {
+        let same = |a: &HotGraph, b: &HotGraph| {
+            Arc::ptr_eq(&a.codes, &b.codes)
+                && a.dims == b.dims
+                && a.rows == b.rows
+                && a.len() == b.len()
+        };
+        if self.tail.is_none()
+            || old.len() != new.len()
+            || old.len() != self.starts.len() + 1
+            || old.len() != self.built_over.len()
+            || !std::ptr::eq(old[0], new[0])
+            || old.iter().zip(&self.built_over).any(|(g, w)| {
+                w.upgrade()
+                    .is_none_or(|codes| !Arc::ptr_eq(&codes, &g.codes))
+            })
+            || !old.iter().zip(new).skip(1).all(|(a, b)| same(a, b))
+        {
+            return None;
+        }
+        Some(Self {
+            starts: self.starts.clone(),
+            tail: self.tail.clone(),
+            up_off: self.up_off.clone(),
+            up: self.up.clone(),
+            down: self.down.clone(),
+            bridges: self.bridges,
+            built_over: new.iter().map(|g| Arc::downgrade(&g.codes)).collect(),
+        })
     }
     /// Join `graphs[1..]` to `graphs[0]`, the hub. `cancelled` is polled between blocks of work.
     pub fn new(
@@ -181,11 +225,12 @@ impl Stitch {
         Ok((
             Self {
                 starts,
-                tail: Some(tail),
-                up_off,
-                up,
-                down,
+                tail: Some(Arc::new(tail)),
+                up_off: Arc::new(up_off),
+                up: Arc::new(up),
+                down: Arc::new(down),
                 bridges,
+                built_over: graphs.iter().map(|g| Arc::downgrade(&g.codes)).collect(),
             },
             stats,
         ))
@@ -544,6 +589,117 @@ mod tests {
             stitch.resident_bytes()
         );
         assert!(Stitch::single().resident_bytes() == 0);
+    }
+
+    /// A delta's first-pass graph and its finished graph (they share codes and row order).
+    fn staged(rows: &[(u32, Vec<f32>)]) -> (HotGraph, HotGraph) {
+        let mut b = HotGraphBuilder::new(DIMS, rows.len()).unwrap();
+        for (id, v) in rows {
+            let bytes: Vec<u8> = v
+                .iter()
+                .flat_map(|x| f16::from_f32(*x).to_le_bytes())
+                .collect();
+            b.append(&[*id], &bytes, &|| false).unwrap();
+        }
+        let mut first = None;
+        let (finished, _) = b
+            .finish_staged(
+                &crate::warm_graph::Plan::production(),
+                |g| {
+                    first = Some(g);
+                    Ok(())
+                },
+                &|| false,
+            )
+            .unwrap();
+        (first.expect("a first pass graph"), finished)
+    }
+    fn same_bridges(a: &Stitch, b: &Stitch) {
+        assert_eq!(a.starts, b.starts);
+        assert_eq!(a.up_off, b.up_off);
+        assert_eq!(a.up, b.up);
+        assert_eq!(a.down, b.down);
+        assert_eq!(a.bridges, b.bridges);
+        let (ta, tb) = (a.tail.as_ref().unwrap(), b.tail.as_ref().unwrap());
+        assert_eq!(ta.bytes(), tb.bytes());
+        for row in 0..(ta.bytes() / (DIMS.div_ceil(64) * 8)) as u32 {
+            assert_eq!(ta.row(row), tb.row(row));
+        }
+    }
+
+    #[test]
+    fn a_finished_graph_reuses_its_first_pass_stitch_bit_for_bit() {
+        let (base_rows, delta_rows) = (base_rows(), delta_rows());
+        let base = graph(&base_rows, DIMS);
+        let (first, finished) = staged(&delta_rows);
+        // The passes changed the links, not the codes.
+        assert!(first.links != finished.links);
+        let old = stitched(&base, &[&first]);
+        let reused = old
+            .reuse(&[&base, &first], &[&base, &finished])
+            .expect("the same codes and row order reuse the bridges");
+        let built = stitched(&base, &[&finished]);
+        same_bridges(&reused, &built);
+        // And it walks the same: identical candidates over the finished graph.
+        let graphs = [&base, &finished];
+        let (mut a, mut b) = (reused.scratch(&graphs), built.scratch(&graphs));
+        for (_, v) in delta_rows.iter().step_by(9) {
+            let ra = reused
+                .candidates_with_norms(&graphs, v, 64, 10, &[None, None], &mut a)
+                .unwrap();
+            let rb = built
+                .candidates_with_norms(&graphs, v, 64, 10, &[None, None], &mut b)
+                .unwrap();
+            assert_eq!(ra.0.len(), rb.0.len());
+            assert!(
+                ra.0.iter()
+                    .zip(&rb.0)
+                    .all(|(x, y)| (x.0, x.1) == (y.0, y.1))
+            );
+        }
+        // The reused stitch is itself reusable for the next swap.
+        assert!(
+            reused
+                .reuse(&[&base, &finished], &[&base, &finished])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn reuse_is_refused_when_the_bridges_could_differ() {
+        let (base_rows, delta_rows) = (base_rows(), delta_rows());
+        let base = graph(&base_rows, DIMS);
+        let (first, finished) = staged(&delta_rows);
+        let old = stitched(&base, &[&first]);
+        // Another hub graph, even over the same rows (a recluster or a hub's own swap).
+        let other_hub = graph(&base_rows, DIMS);
+        assert!(
+            old.reuse(&[&base, &first], &[&other_hub, &finished])
+                .is_none()
+        );
+        // A delta rebuilt from the same rows has its own codes: a repack or reorder looks like it.
+        let rebuilt = graph(&delta_rows, DIMS);
+        assert!(old.reuse(&[&base, &first], &[&base, &rebuilt]).is_none());
+        // The same vectors in another order, and another slab's rows.
+        let mut shuffled = delta_rows.clone();
+        shuffled.reverse();
+        let reordered = graph(&shuffled, DIMS);
+        assert!(old.reuse(&[&base, &first], &[&base, &reordered]).is_none());
+        // Different tier rows over the very same codes are not the same stitch either.
+        let mut moved = staged(&delta_rows).1;
+        moved.rows = moved.rows.iter().map(|r| r + 1).collect();
+        assert!(old.reuse(&[&base, &first], &[&base, &moved]).is_none());
+        // A stitch that was not built over `old`, a different count, and a single graph.
+        let unrelated = stitched(&base, &[&rebuilt]);
+        assert!(
+            unrelated
+                .reuse(&[&base, &first], &[&base, &finished])
+                .is_none()
+        );
+        assert!(old.reuse(&[&base, &first], &[&base]).is_none());
+        assert!(Stitch::single().reuse(&[&base], &[&base]).is_none());
+        // The old stitch stays valid for its own graphs.
+        assert!(old.reuse(&[&base, &first], &[&base, &first]).is_some());
     }
 
     #[test]
