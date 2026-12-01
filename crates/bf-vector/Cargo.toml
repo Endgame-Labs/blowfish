@@ -8,24 +8,6 @@ repository.workspace = true
 [features]
 # Test-only: `downgrade_layout`, which writes the row-major layout an older release used.
 legacy-fixtures = []
-# Round G43 experiment: packed-record graph copy and prefetch walks, for the `g43_pack` example.
-g43-experiment = []
-
-[[example]]
-name = "g43_pack"
-required-features = ["g43-experiment"]
-
-[[example]]
-name = "g44_energy"
-required-features = ["g43-experiment"]
-
-[[example]]
-name = "g45_split"
-required-features = ["g43-experiment"]
-
-[[example]]
-name = "g44_abort"
-required-features = ["g43-experiment"]
 
 [dependencies]
 parking_lot = "=0.12.5"
