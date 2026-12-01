@@ -19,7 +19,7 @@ pub(super) const WINDOW: usize = 512;
 /// supplies only its few best neighbors and a walk on a small graph reaches them at a narrower
 /// beam: a 134,073-row delta walked at the base's beam cost 232 of 702 microseconds. The beam
 /// shrinks with the fourth root of the tier's size against a million rows (never below
-/// [`MIN`]), the plan the controller measures is the plan it serves, and a tier of a million rows
+/// [`TIER_FLOOR`]), the plan the controller measures is the plan it serves, and a tier of a million rows
 /// or more walks at `ef` itself.
 pub(super) fn tier_ef(rows: usize, ef: usize) -> usize {
     let share = (rows as f64 / 1_000_000.).min(1.).powf(0.25);
