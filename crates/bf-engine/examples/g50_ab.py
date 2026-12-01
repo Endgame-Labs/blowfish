@@ -20,6 +20,7 @@ run = Path(run)
 data = Path(os.environ.get("DATA", run / "fixture/data"))
 drive = os.environ.get("DRIVE", str(run / "native_drive"))
 rows = int(os.environ.get("ROWS", "1000"))
+k = os.environ.get("K", "10")  # K=100 with TRUTH=truth100-live.npy measures `top_k` 100
 
 
 def status(port):
@@ -45,13 +46,13 @@ with open(out, "a") as f:
             label, pid, port = arm.split(":")
             before = status(port)
             env = dict(os.environ, NATIVE_DRIVE_ROWS=str(rows), NATIVE_DRIVE_TRUTH=os.environ.get("TRUTH", "truth-live.npy"))
-            raw = subprocess.run([drive, str(data), port, "bf", "10", seconds, "0", "", pid],
+            raw = subprocess.run([drive, str(data), port, "bf", k, seconds, "0", "", pid],
                                  env=env, capture_output=True, text=True, check=True).stdout
             r = json.loads(raw.strip().splitlines()[-1])
             after = status(port)
             queries = rows + r["queries"]
             walk_us = (phase_seconds(after) - phase_seconds(before)) / queries * 1e6
-            line = {"min": round((time.monotonic() - begun) / 60, 2), "arm": label, "qps": round(r["qps"]),
+            line = {"min": round((time.monotonic() - begun) / 60, 2), "arm": label, "k": int(k), "qps": round(r["qps"]),
                     "p50_ms": round(r["p50_ms"], 2), "p99_ms": round(r["p99_ms"], 1),
                     "recall": round(r["recall"], 4), "cpu_us": round(r["server_cpu_us_per_query"]),
                     "walk_rerank_us": round(walk_us), "f_us": round(r["server_cpu_us_per_query"] - walk_us),

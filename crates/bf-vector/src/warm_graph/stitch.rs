@@ -67,6 +67,16 @@ impl Stitch {
         graphs: &[&HotGraph],
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Result<(Self, StitchStats)> {
+        Self::with_bridges(graphs, BRIDGES, UP_CAP, cancelled)
+    }
+    /// [`Self::new`] with `bridges` links from each delta node and at most `up_cap` back from each
+    /// hub node (a node's list holds its own links and these: at most 96 in all).
+    pub fn with_bridges(
+        graphs: &[&HotGraph],
+        bridges: usize,
+        up_cap: usize,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<(Self, StitchStats)> {
         let started = std::time::Instant::now();
         let Some((hub, deltas)) = graphs.split_first() else {
             return Err(Error::InvalidInput("no graphs".into()));
@@ -77,13 +87,15 @@ impl Stitch {
         let total: usize = graphs.iter().map(|g| g.len()).sum();
         if total >= u32::MAX as usize
             || graphs.iter().any(|g| g.dims != hub.dims || g.is_empty())
-            || hub.links[0].len() + UP_CAP > MAX_LINKS
-            || hub.links[0].len() + BRIDGES > MAX_LINKS
+            || graphs
+                .iter()
+                .any(|g| g.links[0].len() + bridges.max(up_cap) > MAX_LINKS)
+            || bridges == 0
         {
             return Err(Error::InvalidInput("graphs do not match".into()));
         }
         let nb = hub.len() as u32;
-        let bridges = BRIDGES.min(hub.len());
+        let bridges = bridges.min(hub.len());
         let mean = binary::mean(&hub.codes, cancelled)?;
         let mut tail = hub.bits.empty_like();
         let mut starts = Vec::with_capacity(deltas.len());
@@ -139,7 +151,7 @@ impl Stitch {
         let mut up_off = vec![0u32; hub.len() + 1];
         for &b in down.iter().filter(|b| **b != u32::MAX) {
             let slot = &mut up_off[b as usize + 1];
-            *slot = (*slot + 1).min(UP_CAP as u32);
+            *slot = (*slot + 1).min(up_cap as u32);
         }
         for i in 0..hub.len() {
             up_off[i + 1] += up_off[i];
@@ -147,11 +159,18 @@ impl Stitch {
         let mut up = vec![0u32; up_off[hub.len()] as usize];
         let mut filled = vec![0u8; hub.len()];
         let mut stats = StitchStats::default();
-        for (d, list) in down.chunks(bridges).enumerate() {
-            for &b in list.iter().filter(|b| **b != u32::MAX) {
+        // A hub node keeps `up_cap` links back, so the delta nodes compete for them. Each delta node's
+        // nearest hub neighbor is placed before anyone's second, and so on, so no delta node is left
+        // without a way in because its row came late in the tier (a tier's new rows follow its rewrites).
+        for rank in 0..bridges {
+            for d in 0..delta_nodes {
+                let b = down[d * bridges + rank];
+                if b == u32::MAX {
+                    continue;
+                }
                 stats.down_links += 1;
                 let used = &mut filled[b as usize];
-                if (*used as usize) < UP_CAP {
+                if (*used as usize) < up_cap {
                     up[(up_off[b as usize] + u32::from(*used)) as usize] = nb + d as u32;
                     *used += 1;
                 }
