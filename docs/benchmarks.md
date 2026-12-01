@@ -24859,3 +24859,37 @@ shifts sit in the 80-leaf maximum for most leaves). That repeats RR4's global re
 help. The stop bar was 30% of rows; pass 2 is only about 8 s of the 104.6 s replay, so even full certification would save under 8%.
 No code is kept. Not tried: accumulating the refined center sums inside pass 1 (it would save the refine stage's 3.9 s read, but needs
 pass 1 to hold 1,024 f64 sums per leaf, 110 MB, and is a separate idea).
+
+## Round RR12: narrower first-pass routing does not pay now that the second pass heals placement (killed)
+
+Idea (Neon): since RR9's second pass rescores every row against its leaf's 80 nearest leaves, the first pass's wide routing
+(`GROUP_PROBES` = 12 nearest leaf groups among the `NEAR_CELLS` = 4 nearest coarse cells) might be redundant. Measured 2026-12-01 on
+this VM (shared with T10, so absolute times are about 3x slower than RR9's c7gd.2xlarge, and only paired rows are comparable), on the
+RR9 replay: `rr7_prepare` checkpoint of local NQ (2,681,468 rows, 1,024-d f16 cosine, 13,392 leaves, 32 slabs), copied for every arm,
+`rr7_install` then `rr7_quality` (3,452 queries, top-k 10, rerank factor 32, concurrency 4), four Rayon threads, release build, peak RSS
+about 1.07 GB. The sweep read test-only environment overrides for the routing counts (removed afterwards). Narrowing applied to pass 1
+only; the neighbor lists in pass 2 kept `NEAR_CELLS` = 4 and 80 neighbors. Pass 1 is the `leaf_assignment` stage; the control was run
+twice and the first run (478 s) overlapped heavy T10 work, so `ctl2` is the control.
+
+| Arm (probes, cells) | Pass 1 s | Refine s | Pass 2 s | Install s | Speedup | Rows moved in pass 2 | Recall@10 48 / 64 | Δ vs control, 48 / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| control (12, 4) | 41.4 | 3.9 | 7.7 | 129.6 | 1.00x | 14.0% | 0.95049 / 0.96075 | 0 / 0 |
+| 6, 4 | 32.7 | 3.8 | 7.9 | 119.1 | 1.09x | 15.0% | 0.94910 / 0.96008 | −0.00139 / −0.00067 |
+| 4, 4 | 34.9 | 4.7 | 9.3 | 141.8 | 0.91x | 16.4% | 0.94968 / 0.95982 | −0.00081 / −0.00093 |
+| 3, 4 | 30.3 | 4.1 | 8.1 | 117.9 | 1.10x | 18.0% | 0.94933 / 0.96057 | −0.00116 / −0.00017 |
+| 2, 4 | 27.2 | 4.0 | 7.9 | 120.0 | 1.08x | 21.3% | 0.94754 / 0.95713 | −0.00295 / −0.00362 |
+| 12, 3 | 39.1 | 3.8 | 7.9 | 128.4 | 1.01x | 14.2% | 0.95023 / 0.96028 | −0.00026 / −0.00046 |
+| 12, 2 | 36.6 | 3.8 | 8.2 | 126.4 | 1.03x | 15.2% | 0.94907 / 0.96005 | −0.00142 / −0.00070 |
+| 4, 3 | 28.0 | 3.8 | 8.1 | 115.6 | 1.12x | 16.5% | 0.94933 / 0.95982 | −0.00116 / −0.00093 |
+| 3, 2 | 22.5 | 3.8 | 7.8 | 111.1 | 1.17x | 18.5% | 0.94849 / 0.95959 | −0.00200 / −0.00116 |
+| 6, 4 with 160 pass-2 neighbors | 34.5 | 3.7 | 12.0 | 125.0 | 0.96x | 15.9% | 0.94942 / 0.96028 | −0.00107 / −0.00047 |
+
+Install time includes the unchanged stages (copy, coarse assignment, leaf k-means about 100 s of the control's total on this shared
+host, upload), so even a halved pass 1 gives at most 1.17x here. Cold and warm latency stayed within noise of the control at every
+setting (cold p50 about 11.6 to 16 ms at 48 probes, warm p50 about 4.5 to 5.5 ms; the shared host moves single arms by that much).
+
+Result: no setting passes. The best install speedup is 1.17x (3, 2), below the 1.2x bar, and no arm holds recall@10 within 0.0003 of
+the control at both probe counts (the closest, 12 probes with 3 cells, loses 0.00046 at 64 probes and saves nothing). Narrowing pass 1
+shifts more rows in pass 2 (14.0% up to 21.3%) but pass 2 does not recover the loss: it only searches near the first-pass leaf, so a row
+whose first-pass leaf was far off stays wrong. Doubling pass 2 to 160 neighbors at 6 probes recovers only 0.0003 of the 0.0014 and
+costs 4 s, so a wider pass 2 is not a way back. Constants unchanged; no code kept, no CHANGELOG line.
