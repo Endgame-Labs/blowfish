@@ -24121,6 +24121,35 @@ A second run (`ef` 100, walk only, a different graph build, so ratios only) asks
 
 Costs: nothing ships, there is no production change, and no bucket writes or EC2 were used. The experiment module was not merged: it lives on the round's branch, where G44 builds on it. The corpus was fetched to the Mac with presigned URLs (5.5 GB); the Mac's run directory is deleted and nothing of mine runs there.
 
+## Round G45: splitting graph hubs into directional clones (M4): killed at the measurement, because the graph has no hubs to split (the top 10 percent of nodes take 21 percent of expansions)
+
+**Question (Neon, `briefs/ideas/2325-neon.md` #1):** G34 found 87 percent of expanded nodes contribute no useful edge. If a few high in-degree hubs carry most expansions and fan 32 edges across the whole sphere, split each into K directional clones (one angular cone of its out-edges each), and rewire every in-edge to the clone that continues its direction. The walk would then see short degrees on the nodes it visits most. Neon assumed the top 10 percent of nodes take about 50 percent of expansions. The kill line was under 25 percent.
+
+### Measurement (`g45_split` with `STATSONLY=1`, Apple M4 mini, v0.1.107, all 2,681,468 NQ rows, 3,452 queries, production walk)
+
+In-degree of the production graph: mean 32.2, p50 29, p90 51, p95 60, p99 83, p99.9 133, max 176,683. The distribution is nearly flat: the 90th percentile is 1.6 times the median. Only a handful of nodes are real hubs.
+
+`ef` 100 (111.1 expansions, 3,644 neighbor ids read, 773 scored per query; 292,609 distinct nodes expanded across all queries):
+
+| Top share of nodes by in-degree | In-degree at the cut | Share of in-edges | Share of expansions | Share of neighbor ids read |
+|---:|---:|---:|---:|---:|
+| 1% | 83 | 3.6% | 5.1% | 5.2% |
+| 5% | 60 | 12.0% | 13.2% | 13.4% |
+| 10% | 51 | 20.5% | 21.1% | 21.5% |
+| 15% | 46 | 27.9% | 28.3% | 28.7% |
+| 20% | 42 | 34.7% | 34.9% | 35.4% |
+| 50% | 29 | 67.2% | 66.4% | 67.2% |
+
+At `ef` 125 (135.8 expansions per query) the rows are the same within a point: 4.8, 12.8, 20.9, 28.0, 34.7, and 66.3 percent of expansions.
+
+### Result
+
+**Killed at step 1: the top 10 percent of nodes take 21.1 percent of expansions at `ef` 100 and 20.9 at 125, under the 25 percent line.** Expansions track in-degree almost one for one (21.1 percent of expansions for 20.5 percent of in-edges), so the walk visits nodes about as often as the graph points at them, and there is no concentration for a split to exploit. Even a perfect split that cut every top-10-percent expansion from 32.8 neighbor ids to about 9 would remove at most 21.5 percent times 73 percent, about 16 percent of neighbor-id work, so at most 1.19 times on the walk and less on the full path, before any recall loss from in-edges reaching only one cone. That is under the 1.20 line even in the ideal case, and Neon's arithmetic (1.40 times in process) rested on the 50 percent assumption this graph does not meet. The K-clone builder and the walk over a split graph were written (`g45_split.rs`, in the experiment feature) but not run: the kill test was not needed.
+
+The measurement also says something about the walk: the 111 expansions per query are spread over a graph with no routing hubs (the walk at `ef` 100 touches 292,609 distinct nodes across 3,452 queries, so queries do not even reuse each other's nodes much), which agrees with G34's finding that query traces do not repeat. A lever that depends on a small hot set of nodes will not work on this graph.
+
+Costs: nothing in production changes, no bucket writes or EC2. The 5.5 GB corpus went to the Mac through presigned URLs, and the Mac's run directory is deleted (`cjk-dicts` kept). The experiment code is not merged (as with G43 and G44); it lives on branch `wt/g45` at commit `f838531` (`crates/bf-vector/src/warm_graph/g45_split.rs` and `examples/g45_split.rs`, run with `--features g43-experiment`).
+
 ## Round G44: variance-ordered dimensions with chunked early abort (M4): killed, the best variant is 0.79 times the production walk, because the skew is mild and the abort rarely fires
 
 **Question (Neon, `briefs/ideas/2225-neon.md` #3):** G42 and G43 put the warm walk's time in compute (the SQ8 dot, the one-bit Hamming screen, and beam inserts). Sort the coordinates by energy (the unrotated vectors, instead of the evenly spread rotation), score each neighbor in chunks, and stop as soon as it cannot enter the beam, possibly dropping the one-bit screen. Kill line: no variant reaches 1.20 times the in-process q/s at identical (exact bound) or matched (within 0.001 recall@10) recall.
@@ -24258,3 +24287,74 @@ Queries where S3 had already served the vector ranges (4 of the 13) save 0 to 11
 ### Files
 
 `crates/bf-storage/examples/c54_probe.rs` (`layout` mode), `bench/c55/analyze.py`, `bench/c55/trace_layout.py`, `bench/c55/data/{layout,long,gaps}.jsonl`. The trace needs `c16_layout` output (`crates/bf-engine/examples/c16_layout.rs`) and a `BF_TRACE_READS=1` server log.
+
+## Round RV3: rebuilding a base without rewriting its exact vectors (design and measurement from the code and RV2 and C55's numbers): killed, the saving is 91 percent of the uploaded bytes but at most 4 percent of the rebuild's time
+
+Question (Sol, idea 0025 #2): when a live base is rebuilt, write only the new leaf membership and scan codes, and point rerank at the existing immutable
+vector pages. Answer: **kill.** The by-reference tier writes 91 percent fewer object-store bytes, but a rebuild is CPU-bound, so the copy it avoids is at most
+4.4 percent of the rebuild's time, and the design costs a second rebuild path, a conflict with delete reclamation, and the C55 layout. No product code,
+no EC2, no bucket writes: this is reading code plus RV2 and C55's published numbers (`.scratch/rv3/model.py`, deleted; every formula is below).
+
+### 1. What a base rebuild writes today
+
+`build_tier` (`recluster.rs`) copies every live vector once into a **local spill file** (`spill.rs`, 2,048 B a row at 1,024-d f16), trains or reuses the coarse
+cells, assigns rows to leaves, then builds each slab from the spill and uploads it: one ANN object per slab (`Fragment::build_ann`: resident header, each leaf's blob
+and codes in tour order, then the vectors region), a row map (`slab_rows`), then the directory, its paged copy, and `coarse.bin`. Since the disk-footprint work the slab is
+the one authoritative copy of a row's vector, so a rebuild moves it.
+
+RV2's 10M run, 6,000,762 live rows (`id % 5 < 2` deleted), recluster arm: **25.74 GB written** is the process's `wchar`, which counts both the spill and the uploads:
+
+| Kind | GB | Per row | Where it goes |
+| --- | ---: | ---: | --- |
+| Spill file (exact vectors, once) | 12.29 | 2,048 B | local disk, deleted at the end |
+| Slab uploads: exact vectors | 12.29 | 2,048 B | object store |
+| Slab uploads: codes, blobs, centers, CRCs, row IDs, row map, directory, coarse cells | 1.16 | 193 B | object store |
+| Total | 25.74 | | |
+
+The 13.45 GB of uploads matches the repack's 13.35 GB for the same rows (RV2), and NQ at 40 percent agrees (3.624 GB of slabs for 1.61M rows, 2,252 B a row: 91 percent vectors).
+**Sol's 25.74 to 13.45 GB is arithmetically right but is not an object-store saving:** the 12.29 GB he removes is the spill, which a by-reference build still needs (assignment,
+sampling, and leaf building read each row's vector at random, three times; reading old slabs for that would be 2 KB cold GETs). The vectors a by-reference tier avoids are the second 12.29 GB, the
+uploads.
+
+### 2. What a by-reference rebuild would write
+
+Same leaves, codes, and blobs (1.16 GB), plus a per-row reference to the vector's old object and offset (object index plus a 4-byte offset: 6 B a row, 36 MB at 6M rows), and a list of referenced
+objects in the manifest's tier record. The spill stays.
+
+| 10M, 6.0M live rows | Today | By reference | Saved |
+| --- | ---: | ---: | ---: |
+| Object-store bytes written | 13.45 GB | 1.20 GB | **91 %** |
+| Process `wchar` (spill included) | 25.74 GB | 13.49 GB | 47.6 % |
+| Bytes read | unchanged: every vector is read once to build codes and leaves | | 0 |
+| Time | 1,554.9 s | at most 1,487 s | **at most 4.4 %** |
+
+Time is the number that fails the brief's 30 percent bar. RV2's repack does the same copy (reads 22 GB, writes 13.35 GB, and rebuilds the directory and install) with no clustering at all and takes **68 s**,
+so the rewrite cannot cost more than 68 of the rebuild's 1,555 s, and in the build it overlaps compute (one upload outstanding behind the next slab's encode). C17 measured the same thing from the other side:
+writing 21 GB more to local disk beside the uploads changed recluster time by 0.998 times (497.5 against 498.4 s). The rebuild is CPU: k-means, leaf assignment, and RaBitQ encoding.
+
+Over a namespace's life it is more. A pure-growth path copies each row once into a delta, then merges at +50 percent of the base (`MERGE_SHARE`), so each merge rewrites the whole base: about 3 times the final rows in
+merge bytes, plus 1 for the deltas. Making only merges by-reference models **9,008 to 2,884 row-slab-units, 68 percent fewer object bytes over the namespace's life** (2,252 B a copied row, 211 B a by-reference row). That is real, but it is bytes
+and request volume on a bucket in the same region, not time, and no measured cost today comes from it.
+
+### 3. Rerank locality, GC, and repeated rebuilds
+
+- **Cold rerank: not the problem.** C55's 13 cold 10M queries rerank 156 four-KiB reads (about 78 rows) from 35 to 120 leaves: 0.65 to 2.2 rows per leaf, so almost every rerank read is already one row, and the 64 KiB merge
+  gap (32 rows of a 640-row leaf) rarely joins two. Scattering a new leaf's rows over old slabs adds few GETs; I estimate the rerank wave within 2 percent of today's (about 100 ms of a 283 ms cold p50), **not measured**.
+  Rows live in the leaf's own blob, so the references ride with the code read: 6 B x 640 rows is 3.8 KiB on an 8.5 KiB blob, which is 4.4 percent more cold scan bytes (about 1.5 MB on a 33 MB query) unless the references are
+  run-length coded. So the 10 percent cold-cost bar is not what fails.
+- **It forecloses C55's layout.** C55 modeled laying out each leaf's vectors right after its codes at **34 ms, 11 percent off a cold 10M p50**, because a read warms the bytes within 2 MiB. A by-reference tier keeps its vectors in other
+  objects, 25 to 500 MiB from its codes, for good. That is a larger measured-in-model gain than anything a by-reference rebuild buys in time.
+- **Dead space.** An old slab stays alive while any tier references any of its rows, so a growth merge pins the old slabs whole: their codes (177 B of 2,225 B, 8 percent of the slab) are dead weight for good, and every
+  overwritten or deleted row's 2 KB stays until the slab is copied. Delete reclamation (SPEC 25, the RV2 repack) rewrites vectors to free them; a repack of a by-reference tier would free nothing unless it copies. So the delete and
+  retrain paths (`shrunk`, repack) must keep copying, and **a by-reference merge would be a second way to rebuild a base**, against "one way per thing". A materialize job to bound the dead space is today's rebuild under another name.
+- **Repeated rebuilds** do not chain if the reference is the original object and offset (a flat table, resolved when the rebuild reads its inputs), but GC then needs a reference count per old object across every live tier and branch, and the
+  directory, the vector locator (`vector_locator`), the stage (C17 prestage, which writes exact vectors per slab), and snapshot readers all change. A tier with references needs a new `TIER_FORMAT_VERSION`; older binaries must not read it.
+
+### 4. Verdict and what would change it
+
+**Kill.** Bytes saved are 91 percent of the uploads (68 percent over a growth lifetime), time saved is at most 4.4 percent, against a format change, a manifest field, per-object reference counting in GC, a second rebuild path, a delete path that
+still copies, and the loss of C55's layout. No `rv3-plan`.
+
+The one measurement that could reopen it: **a merge at 100M where the uploads are the bottleneck** (a slow or throttled link, not a 6 to 8 vCPU host). `BF_TRACE_STAGES` already records the build's `upload` stage;
+if the wait for the outstanding upload is over 30 percent of a merge's wall time, by-reference merges would pay there. If only the bytes matter, the no-format lever is the merge trigger itself (`MERGE_SHARE` 0.5 to a larger share rewrites the base less often),
+which trades query cost (the delta is scanned beside the base) and is untested here.
