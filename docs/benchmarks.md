@@ -24892,3 +24892,72 @@ shifts sit in the 80-leaf maximum for most leaves). That repeats RR4's global re
 help. The stop bar was 30% of rows; pass 2 is only about 8 s of the 104.6 s replay, so even full certification would save under 8%.
 No code is kept. Not tried: accumulating the refined center sums inside pass 1 (it would save the refine stage's 3.9 s read, but needs
 pass 1 to hold 1,024 f64 sums per leaf, 110 MB, and is a separate idea).
+
+## Round T10: where warm vector queries spend CPU under steady writes with indexing on (profile only, no fix shipped)
+
+Question (T1's open item): with indexing on, T1 saw 2,719 to 2,869 q/s under 50 upserts/s and said "the cost is elsewhere". An advisor claimed the tail scan is
+about 1,580 of 2,100 us per query. Measured at v0.1.113 (main ff32b2b), the tail scan is not the cost. About half of the query CPU is the exact
+rescoring of small index segments that no recluster tier covers, through the IVF path, on every query, with or without writes.
+
+Setup. Synthetic fixture, built locally by `crates/bf-engine/examples/t10_fixture.py`: 1,000,000 rows, 768-d `[768]f16`, cosine, a mixture of 4,096 Gaussian
+centers (sigma 0.036), 1,000 queries from the same mixture, exact top-10 truth over the base rows. It is harder for the graph than the NQ fixture (the effort
+controller served ef 166 to 290 where NQ needs about 48). Loaded with indexing on, reclustered into one tier (32 slabs over 11 load segments), heated 10
+minutes, graph built and calibrated. Server: release build of this tree, `file://` store, 4 GiB decoded cache. The profiled and paired runs are on one EC2
+c7i.4xlarge (16 vCPU, Ubuntu 24.04), 16 Python keep-alive clients on the same host (`t10_drive.py`), `top_k` 10, IDs only, 40 s per arm after an 8 s warm-up.
+The local VM (8 vCPUs, load average 15 to 23 from other workers) swung 6,700 to 1,300 q/s between identical arms, so none of its timings are used. Writes
+are one Python writer, half rewrites of random existing rows (the row's own vector plus 0.01 noise, so the exact truth barely moves) and half new rows.
+The first 500/s attempt (one row per request) reached only 48 rows/s, so the 500/s arms send 10 rows per request (`T10_WRITE_BATCH=10`) and reached 440 and 290 rows/s.
+
+Before the EC2 runs, the store had been through several local write phases, so the index was the tier plus 9 to 13 small uncovered segments (4,556 to 6,254
+rows in total, merging and re-flushing as the indexer ran; the 11 tier segments held the 1M rows). That is the steady state of a namespace with indexing on
+under writes, and it is the whole story below.
+
+| Arm (EC2, paired order) | q/s | p50 ms | Server CPU per query | Instructions per query | Tail rows (steady) | Overlap with the preceding no-write results |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| no writes | 2,814 | 5.27 | 4,584 us | 27.2 M | 0 | |
+| 50 upserts/s (48 reached) | 2,315 (0.82x) | 5.88 | 5,425 us | 31.7 M | 30 to 310 | 1.000 |
+| 500 rows/s (440 reached) | 1,348 (0.48x of 2,806) | 5.76 | 8,165 us | 49.1 M | 390 to 890 | 0.994 |
+| no writes | 3,394 | | 3,835 us | | 0 | |
+| 500 rows/s (290 reached) | 2,341 (0.69x) | | 5,545 us | | 330 to 530 | 0.9998 |
+
+Recall@10 against the base-corpus truth was 0.9973 with and without 50 upserts/s; with 500 rows/s the new rows legitimately enter the true top 10, so only the overlap
+column (results against the same state without writes) is the quality check. The tail stays small with indexing on because the indexer flushes it every few seconds.
+
+CPU profile (`perf record -F 199 --call-graph dwarf`, 15 s mid-run, flat by symbol; the dwarf call-graph report never finished, so shares are by symbol). Graph
+phase counters from the status endpoint, per graph search: walk 443 us, exact rerank 70 us, about 0.5 ms of the 4.5 ms.
+
+| Share of samples | no writes | 50/s | 500 rows/s |
+| --- | ---: | ---: | ---: |
+| Uncovered segments through IVF: `Index::rerank_recorded`, `extend_f16`, f16 to f32, `norms_and_dot`, CRC32 of the read ranges (plus `ann_dir::search` and `fastscan` at 500/s) | 52% | 50% | about 55% |
+| Graph walk (stitch candidates, binary and quantized scores) | 9.6% | 9.9% | 6.6% |
+| Tail scan (`dot_i8` screen, scorer, exact distance of survivors) | 0.1% | 0.2% | 2.7% |
+| Roaring shadow and live masks | 2.2% | 1.7% | 0.6% |
+| Indexer, merges, request handling, WAL and freshness checks | no symbol above 1% (unsymbolized addresses: 2.8%) | same | same |
+
+Top cost, with numbers: scoring the rows of segments outside the graph tier, about 50% of query CPU, about 2.3 ms per query at about 5,000 uncovered rows (roughly 0.45
+us per row, per query). It is not caused by writes: the no-write arm pays it too. Writes add to it by creating more delta segments and rows (and by the tail itself at
+a few percent), which is where the 0.82x at 50/s and 0.48x to 0.69x at 500 rows/s come from. The tail scan (after T1's prepared block and the eight-bit screen) is at most 3% even with
+890 tail rows.
+
+Mechanism. `from_tiers` (`crates/bf-engine/src/ann.rs`) answers the tier from its graph and every uncovered segment through `from_directory` (the IVF plan over the
+namespace directory, exact rerank of the shortlist, document hydration). A segment of a few hundred rows has fewer clusters than `nprobe` and fewer rows than the rerank
+shortlist, so each query reads, CRC-checks, converts, and scores essentially all of its rows again. The typed ID-only path (`ids_path.rs`) also declines when
+the tier does not cover every segment (`covers_all`), so these queries take the general path: `blowfish_query_cpu_dispatch_total{path="inline"}` never appears. Before the
+first write phase the same server measured 6,702 q/s and 880 us per query on the noisy local VM (tier only, indexing on); after a few write phases and with writes stopped it
+measured 1,300 q/s with the same graph.
+
+Why no fix shipped. The cost clears the 25% bar, and the exact fix is clear in principle, but it is a new scan path rather than a tweak: keep small uncovered segments resident as
+prepared vectors (f32 values, validity and norm, the eight-bit codes and error bounds of `tail.rs`, row to ID, live mask, charged to the vector budget), score them exactly with the
+certified screen against the running k-th distance, and merge them with the graph's rows both in `from_tiers` and in the typed ID path. It changes ANN results only where IVF's
+approximate shortlist was wrong (it becomes exact over those rows). It could not be built, gated, and measured in the round's time box, and the VM's noise made a paired A/B impossible
+without another EC2 warm-up (the graph needs about 25 minutes of heat, build, and calibration before any measurement). Recommended next round: that resident delta block, measured on the same tier plus
+deltas store, expecting about 1.8x to 2x q/s from removing half the CPU. A cheaper alternative to compare: let auto-recluster fold small deltas into a delta tier sooner
+(v0.1.112 stitches base and delta graphs), at the price of a 10-minute dwell and a build per tier.
+
+Other findings. (1) The warm graph's effort controller keeps replaying graph, IVF, and wide-IVF plans in the background whenever it walks effort: on the hard synthetic fixture
+(trial 232 to 290 against serving 185) a single light client left the server at 230 to 310% CPU. Any paired measurement has to wait until the controller settles, or it measures the controller.
+(2) A one-row-per-request Python writer tops out near 50 rows/s on this host; use `T10_WRITE_BATCH`.
+
+Costs: one on-demand c7i.4xlarge for about 1.3 hours (about $0.95 of compute plus a 60 GB gp3 volume for the same time); the 1.8 GB store and the data were copied to it by scp
+and deleted with it. The instance, key pair, and security group are deleted, and `describe-instances` shows nothing of mine. No bucket writes. Harnesses: `t10_fixture.py`,
+`t10_drive.py` in `crates/bf-engine/examples/`.
