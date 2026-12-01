@@ -7,6 +7,7 @@ mod binary;
 mod builder;
 mod navigation;
 mod quant;
+mod stitch;
 mod vamana;
 mod vectors;
 use crate::{Error, Result, RoaringBitmap, rabitq};
@@ -17,6 +18,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+pub use stitch::{BRIDGES, Candidate, Stitch, StitchStats, UP_CAP};
 use vamana::LINKS;
 pub use vamana::{Pass, PassProfile, Plan};
 /// Bytes of one flat link row.
@@ -313,38 +315,12 @@ impl HotGraph {
         live: Option<&RoaringBitmap>,
         scratch: &mut HotScratch,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
-        crate::distance::validate(query, self.dims)?;
-        if ef == 0 || count == 0 || query.iter().all(|x| *x == 0.) {
-            return Err(Error::InvalidInput("unsupported graph query shape".into()));
-        }
-        let q = vectors::normalized(query);
-        let rotated = rabitq::RaBitQ::new(q.len(), 42)?.rotate(&q);
-        let (code, scale) = quant::encode(&rotated);
-        let signs = self.bits.query(&rotated);
-        let screen = navigation::Screen::new(&self.bits, &signs);
-        let entry = self
-            .entries
-            .iter()
-            .map(|&id| (id, self.codes.score(&code, scale, id)))
-            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
-            .unwrap()
-            .0;
-        let (mut hits, evaluations) = scratch.0.search_prefetched(
-            &self.links,
-            &self.degrees,
-            entry,
-            ef.max(count).min(self.len()),
-            |id| self.codes.score(&code, scale, id),
-            |id| self.codes.prefetch(id),
-            Some(screen),
-        );
-        hits.retain(|h| live.is_none_or(|m| m.contains(self.rows[h.id as usize])));
-        hits.truncate(count);
+        // One graph is a stitch with no deltas: the same walk as a plan of several tiers.
+        let (hits, evaluations) =
+            Stitch::single().candidates_with_norms(&[self], query, ef, count, &[live], scratch)?;
         Ok((
-            hits.into_iter()
-                .map(|h| (self.rows[h.id as usize], self.norms[h.id as usize]))
-                .collect(),
-            evaluations + self.entries.len(),
+            hits.into_iter().map(|(_, row, norm)| (row, norm)).collect(),
+            evaluations,
         ))
     }
 }

@@ -209,6 +209,7 @@ impl Engine {
                 let result = async {
                     let mut covered = (sets.len() > 1).then(|| vec![false; state.segments.len()]);
                     let mut found: Vec<(IdRef, f32)> = Vec::new();
+                    let mut parts = Vec::with_capacity(sets.len());
                     for set in sets {
                         let at = lineage::place_memoized(&self.0.store, state, set)
                             .await
@@ -232,23 +233,49 @@ impl Engine {
                             crate::ann::graph_mask(&self.0.store, state, set, &at, mask.as_ref())
                                 .await
                                 .ok()?;
-                        let hits = warm_graph::search_ids(
+                        parts.push((set, at, mask, navigate));
+                    }
+                    // A plan of several stitched tiers answers from one walk (Round G50); until
+                    // its bridges are built, each tier answers from its own graph.
+                    let whole = if sets.len() > 1 {
+                        warm_graph::search_ids_plan(
                             &self.0.hot_graph,
                             ns,
                             state,
                             attribute,
-                            set,
-                            &at,
+                            sets,
+                            &parts.iter().map(|p| &*p.1).collect::<Vec<_>>(),
                             vector,
-                            mask.as_ref(),
-                            navigate.as_ref(),
+                            &parts.iter().map(|p| p.2.as_ref()).collect::<Vec<_>>(),
+                            &parts.iter().map(|p| p.3.as_ref()).collect::<Vec<_>>(),
                             k,
                         )
-                        .await?;
-                        if found.is_empty() {
-                            found = hits;
-                        } else {
-                            found.extend(hits);
+                        .await
+                    } else {
+                        None
+                    };
+                    if let Some(whole) = whole {
+                        found = whole;
+                    } else {
+                        for (set, at, mask, navigate) in &parts {
+                            let hits = warm_graph::search_ids(
+                                &self.0.hot_graph,
+                                ns,
+                                state,
+                                attribute,
+                                set,
+                                at,
+                                vector,
+                                mask.as_ref(),
+                                navigate.as_ref(),
+                                k,
+                            )
+                            .await?;
+                            if found.is_empty() {
+                                found = hits;
+                            } else {
+                                found.extend(hits);
+                            }
                         }
                     }
                     if covered.is_some_and(|covered| covered.iter().any(|c| !c)) {

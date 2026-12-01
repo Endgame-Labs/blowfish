@@ -8,23 +8,10 @@ const MIN: usize = 32;
 /// recall on NQ, so it settles in the fewest steps (a graph that falls short climbs by a fifth,
 /// one that clears IVF steps down by a fifth).
 const START: usize = 48;
-/// The narrowest beam a small tier walks (Round G32 measured deltas with this floor).
-const TIER_FLOOR: usize = 64;
 const MAX: usize = 4096;
 const FIRST: usize = 32;
 pub(super) const WINDOW: usize = 512;
 
-/// The beam a tier of `rows` rows walks when the shared effort is `ef` (Round G32). One effort
-/// is calibrated for the plan, but a small tier (a delta holding a few percent of the rows)
-/// supplies only its few best neighbors and a walk on a small graph reaches them at a narrower
-/// beam: a 134,073-row delta walked at the base's beam cost 232 of 702 microseconds. The beam
-/// shrinks with the fourth root of the tier's size against a million rows (never below
-/// [`TIER_FLOOR`]), the plan the controller measures is the plan it serves, and a tier of a million rows
-/// or more walks at `ef` itself.
-pub(super) fn tier_ef(rows: usize, ef: usize) -> usize {
-    let share = (rows as f64 / 1_000_000.).min(1.).powf(0.25);
-    ((ef as f64 * share).ceil() as usize).clamp(TIER_FLOOR.min(ef), ef)
-}
 #[derive(Clone)]
 pub(super) struct Effort {
     pub trial: usize,
@@ -356,27 +343,6 @@ mod tests {
             "an inherited effort needs the lower bound too"
         );
     }
-    #[test]
-    fn a_small_tier_walks_a_narrower_beam_and_a_large_one_the_shared_effort() {
-        assert_eq!(tier_ef(2_681_468, 125), 125);
-        assert_eq!(tier_ef(1_000_000, 100), 100);
-        let delta = tier_ef(134_073, 100);
-        assert!((TIER_FLOOR..100).contains(&delta), "{delta}");
-        assert_eq!(tier_ef(134_073, 125), 76);
-        assert_eq!(
-            tier_ef(500, 100),
-            TIER_FLOOR,
-            "never below the small-tier floor"
-        );
-        assert_eq!(tier_ef(500, TIER_FLOOR), TIER_FLOOR);
-        let mut last = 0;
-        for rows in [1_000, 10_000, 100_000, 1_000_000, 10_000_000] {
-            let ef = tier_ef(rows, 200);
-            assert!(ef >= last, "monotone in the tier's size");
-            last = ef;
-        }
-    }
-
     /// Round G32: stepping down from a validated effort takes more than a point estimate at parity.
     /// With the standard error of a full window near 0.0055, a true deficit of 0.0104 (effort 112
     /// here) passed one window in thirty when `g >= i` was enough, and every step down drew again.
