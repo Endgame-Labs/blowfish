@@ -26,18 +26,18 @@ pub(crate) struct Vector {
     screen: Option<Screen>,
 }
 /// The most coordinates a screened vector may have: `bf_vector::warm_graph::dot_i8` sums `i32`.
-const SCREEN_MAX_DIMS: usize = 4096;
+pub(crate) const SCREEN_MAX_DIMS: usize = 4096;
 /// A float vector as `scale * codes`, with its real norm and the norm of the quantization error.
 /// Both are bounds, rounded up, so the lower bound on a distance below is never too high.
-struct Screen {
-    codes: Vec<i8>,
-    scale: f64,
-    norm: f64,
-    error: f64,
+pub(crate) struct Screen {
+    pub(crate) codes: Vec<i8>,
+    pub(crate) scale: f64,
+    pub(crate) norm: f64,
+    pub(crate) error: f64,
 }
 impl Screen {
     /// `None` unless every coordinate is finite and some coordinate is nonzero.
-    fn new(values: &[f32]) -> Option<Self> {
+    pub(crate) fn new(values: &[f32]) -> Option<Self> {
         if values.is_empty() || values.len() > SCREEN_MAX_DIMS {
             return None;
         }
@@ -118,7 +118,7 @@ pub(crate) struct Scorer<'a> {
 /// How far below its true value, in cosine distance, a screen's bound may sit for reasons the
 /// bound itself does not cover: the exact kernel accumulates its dot product and norms in `f32`
 /// (relative error under 1e-4 at the supported sizes, and in practice about 1e-6).
-const SCREEN_SLACK: f64 = 2e-4;
+pub(crate) const SCREEN_SLACK: f64 = 2e-4;
 #[cfg(test)]
 thread_local! {
     /// Makes this thread's [`Scorer::new`] build a scorer without the screen.

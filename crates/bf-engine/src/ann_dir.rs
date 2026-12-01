@@ -2255,7 +2255,7 @@ pub(crate) async fn search(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn hydrate(
+pub(crate) async fn hydrate(
     store: &Storage,
     state: &NamespaceState,
     real: Option<Real<'_>>,
