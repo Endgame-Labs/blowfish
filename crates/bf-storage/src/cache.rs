@@ -642,7 +642,10 @@ impl RangeCache {
         }
         let _pending = Pending(spills);
         tokio::task::spawn_blocking(move || {
+            // Declared first, so it drops last: `flush` must not return while this task still
+            // holds the disk index, or a dropped cache's gauge would lag behind `flush`.
             let _pending = _pending;
+            let disk = disk;
             // Hold the index lock only to reserve and to publish, one block at a time: file
             // creation, writes, and renames run outside it, so the next read wave's lookups never
             // queue behind a fill, and in-flight bytes never pass the budget. A full or damaged

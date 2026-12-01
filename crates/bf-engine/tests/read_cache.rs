@@ -32,6 +32,11 @@ struct Counting {
     waves: AtomicUsize,
     /// The highest wave whose reads have returned.
     returned_wave: AtomicUsize,
+    /// The highest wave that has been released from [`Counting::hold`], and the lock that elects
+    /// one reader at a time to watch for the wave's end (many held reads sampling the process
+    /// would keep it busy themselves).
+    released_wave: AtomicUsize,
+    watcher: tokio::sync::Mutex<()>,
     /// When the last segment read of each wave was issued.
     last_issue: Mutex<std::collections::HashMap<usize, std::time::Instant>>,
     heads: AtomicUsize,
@@ -61,6 +66,7 @@ impl Counting {
     fn reset_waves(&self) {
         self.waves.store(0, Ordering::SeqCst);
         self.returned_wave.store(0, Ordering::SeqCst);
+        self.released_wave.store(0, Ordering::SeqCst);
         self.last_issue.lock().unwrap().clear();
     }
     /// Approximate a read's wave as one past the highest returned wave. Holding reads until
@@ -78,17 +84,64 @@ impl Counting {
     /// Hold a read of `wave` until no read of that wave has been issued for [`QUIET`]. Reads of
     /// later waves (which can depend only on returned reads) do not extend it.
     async fn hold(&self, wave: usize) {
+        let _watcher = self.watcher.lock().await;
         loop {
-            // A reset meanwhile releases it.
+            // A reset meanwhile releases it, and so does the wave's end, seen by another reader.
+            if self.released_wave.load(Ordering::SeqCst) >= wave {
+                return;
+            }
             let Some(last) = self.last_issue.lock().unwrap().get(&wave).copied() else {
                 return;
             };
             let wait = (last + QUIET).saturating_duration_since(std::time::Instant::now());
-            if wait.is_zero() {
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            // Silence on the wall clock is not proof that the engine has finished issuing the
+            // wave: a producer starved of CPU (a loaded machine, a debug build opening dozens
+            // of segments) is silent too, and releasing early would count its late reads as
+            // extra dependent waves. A starved thread is runnable, an engine waiting on our
+            // reads is not, so the wave ends only when nothing in the process can run.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            if runnable_threads() == 0 && self.last_issue.lock().unwrap().get(&wave) == Some(&last)
+            {
+                self.released_wave.fetch_max(wave, Ordering::SeqCst);
                 return;
             }
-            tokio::time::sleep(wait).await;
         }
+    }
+}
+/// How many threads of this process, other than the caller's, are runnable (running, or ready
+/// and waiting for a CPU). Linux only: elsewhere it reports zero, which leaves the wall-clock
+/// quiet window as the only test.
+fn runnable_threads() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let me = std::fs::read_link("/proc/thread-self")
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_owned()));
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return 0;
+        };
+        tasks
+            .flatten()
+            .filter(|t| Some(t.file_name()) != me)
+            .filter(|t| {
+                std::fs::read_to_string(t.path().join("stat"))
+                    // The state follows the parenthesized command name, which can hold spaces.
+                    .ok()
+                    .and_then(|s| {
+                        s.rsplit_once(')')
+                            .map(|(_, rest)| rest.trim_start().starts_with('R'))
+                    })
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
     }
 }
 /// Explicit gates for a fixture's expected read batches. No response in a batch can return
