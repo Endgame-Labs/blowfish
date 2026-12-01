@@ -1599,8 +1599,18 @@ async fn verify_finished(
     }
     // The swap installs the finished graph's stitch with it (Round G52): reused from the first
     // pass's at once, or built here while `old` still serves, never after the swap on the starved
-    // background pool. A no-op when the replay's stitch is there.
-    stitched::prepare(engine, ns, state, key, finished).await;
+    // background pool. A no-op when the replay's stitch is there, and skipped when the finished
+    // graph earned no effort, since the swap below would refuse it.
+    let accepted = finished
+        .calibration
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .quality
+        .serving
+        .is_some();
+    if accepted {
+        stitched::prepare(engine, ns, state, key, finished).await;
+    }
     if swap_in(engine, key, finished, old) {
         return true;
     }
