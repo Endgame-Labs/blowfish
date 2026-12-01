@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.113] - 2026-12-01
+
 ### Fixed
 
 - **A namespace with a delta tier no longer rebuilds its stitched graph while two replacement graphs are being verified.** When two candidates were verified at once, the stitch that serves queries could be dropped, so queries went back to the slower per-tier walk until it was rebuilt. The serving plan's stitch is now kept, and its effort measurement restarts when the stitch lands, so it no longer mixes per-tier and stitched samples.
@@ -817,7 +819,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.112...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.113...HEAD
+[0.1.113]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.113
 [0.1.112]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.112
 [0.1.111]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.111
 [0.1.110]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.110
