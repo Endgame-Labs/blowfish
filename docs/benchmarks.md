@@ -24503,3 +24503,31 @@ Build-to-build spread: pass one within 0.2 s, final q/s within 1 to 6 percent (c
 3. **Pruning in Hamming space is not what hurts.** It never made a ramp worse: the 32/64/96 ramp loses more without it than the milder ramp with it.
 
 **Verdict:** killed by the brief's rule: nothing reaches 1.30 times and stays within 3 percent (the mild ramp reaches 1.35 times at -5 to -7 percent; the lone arm inside the line, Hamming pruning, gains 1.16 times). G46's build time stays. A 1.16 times faster first pass for free is available as a separate small change if Kyle wants it. Experiment code (`Pass::ramp`, `Pass::hamming`, `examples/g47_real.rs`) is on the round's branch, not for merge.
+
+## Round G48: a 128-bit prefix screen in the warm graph's filtered scan (M4): killed, 1.0 to 1.4 times the scans per second only at a recall loss of 0.01 to 0.06
+
+**Question (Neon, `briefs/ideas/0625-neon.md` #2):** `HotGraph::scan` computes the full 1,024-bit Hamming distance (128 bytes) for every allowed row to keep the best 6,000 for the SQ8 rescore. Screening first on a 128-bit prefix kept as a separate 16-byte-a-row copy (43 MB at 2.68M rows), keeping the best 10, 15, or 25 percent, then computing the full width only for those, should cut the bytes and popcounts per allowed row. Kill line: under 1.5 times the scan rate at 5 and 10 percent masks, or recall@10 more than 0.001 below the full-width screen.
+
+**Setup:** the Apple M4 mini (10 cores), full BEIR NQ (2,681,468 rows, 1,024-d), the production builder at v0.1.110 (degree 48; resident 3,714 MB with the prefix copy), in process (`g48_scan`, kept on the round's branch, not in the production path). The scan is production's call: `count` 30, `keep` 6,000 (`scan_screen(10)`). Masks: random rows (a fixed hash) and correlated rows (one contiguous id range starting at a third of the table), at 1, 5, 10, and 12.5 percent. 200 queries; recall@10 is after an exact f16 rerank of the scan's 30 rows, against the exact filtered top 10. Rates are 10 threads each running serial scans (the 16-client shape), three runs of 3 seconds each (medians below; runs agree within 2 percent). The prefix screen runs before the full-width screen and keeps `share` of the allowed rows (it is skipped when that is no more than the 6,000 the full screen keeps).
+
+| Mask | Allowed | Share 0 (today): scans/s, recall | 0.10 | 0.15 | 0.25 |
+|---|---:|---|---|---|---|
+| random 1% | 26,598 | 7,613, 1.0000 | 7,539, 1.0000 (skipped) | 7,563, 1.0000 (skipped) | 6,960, 0.9635 |
+| random 5% | 133,518 | 2,594, 1.0000 | 2,695 (1.04x), 0.9430 | 2,569 (0.99x), 0.9665 | 2,339 (0.90x), 0.9845 |
+| random 10% | 267,940 | 1,382, 1.0000 | 1,676 (1.21x), 0.9635 | 1,607 (1.16x), 0.9810 | 1,448 (1.05x), 0.9910 |
+| random 12.5% | 335,203 | 1,102, 1.0000 | 1,501 (1.36x), 0.9705 | 1,381 (1.25x), 0.9850 | 1,237 (1.12x), 0.9930 |
+| correlated 1% | 26,814 | 11,292, 1.0000 | 11,334, 1.0000 (skipped) | 11,293, 1.0000 (skipped) | 11,547, 0.9670 |
+| correlated 5% | 134,073 | 3,750, 1.0000 | 4,706 (1.25x), 0.9410 | 4,448 (1.19x), 0.9645 | 3,956 (1.05x), 0.9850 |
+| correlated 10% | 268,146 | 2,085, 1.0000 | 2,908 (1.39x), 0.9630 | 2,624 (1.26x), 0.9815 | 2,245 (1.08x), 0.9925 |
+| correlated 12.5% | 335,183 | 1,729, 1.0000 | 2,470 (1.43x), 0.9650 | 2,235 (1.29x), 0.9820 | 1,861 (1.08x), 0.9925 |
+
+The single parallel scan (one client) is unchanged within noise (0.3 to 2.2 ms p50 at every mask, within 0.1 ms to 0.3 ms of today's at every share).
+
+**Finding:** no setting passes. The best rate at 5 percent is 1.25 times (correlated) with recall 0.941, and at 10 percent 1.39 times with recall 0.963; every setting that keeps recall within 0.01 (share 0.25) runs 0.90 to 1.08 times the rate. Two reasons:
+
+1. **The 128-bit prefix is a poor screen.** The full-width screen keeps 6,000 of 133,000 to 335,000 rows (1.8 to 4.5 percent), so the prefix screen must keep the true neighbors among rows ranked by 128 bits, where the Hamming distance has about 5.3 bits of noise against a spread of a few bits between a near neighbor and the crowd. Keeping 25 percent still loses 0.007 to 0.015 of recall@10; the 1,024-bit screen loses nothing at 6,000.
+2. **The full screen is not as expensive as the G14 figure.** At 5 percent today's scan takes 3.9 ms for 133,518 rows, 29 ns an allowed row (G14's 155 ns was the SQ8 scan before the one-bit screen), and a share of the cost is the row gather, the histogram, and the survivor filters that the prefix stage repeats over every allowed row; the bytes it saves are the minority.
+
+The unfiltered walk was not touched (a separate prefix copy leaves its cache lines as they were), so no regression check was needed. The parallel gather was not measured separately: one parallel scan already takes 0.3 to 2.2 ms, and `scan_chunk` splits the screens across the pool.
+
+**Decision:** killed. The production scan, `SCAN_SHARE` (12.5 percent), and the graph's resident bytes are unchanged. The experiment (`HotGraph::scan_prefix`, the `Bits` prefix copy, and `g48_scan`) stays on the round's branch.
