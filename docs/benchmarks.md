@@ -24899,7 +24899,7 @@ phase counters from the status endpoint, per graph search: walk 443 us, exact re
 | Graph walk (stitch candidates, binary and quantized scores) | 9.6% | 9.9% | 6.6% |
 | Tail scan (`dot_i8` screen, scorer, exact distance of survivors) | 0.1% | 0.2% | 2.7% |
 | Roaring shadow and live masks | 2.2% | 1.7% | 0.6% |
-| Indexer, merges, request handling, WAL and freshness checks | none above 1% each | none above 1% each | none above 1% each |
+| Indexer, merges, request handling, WAL and freshness checks | no symbol above 1% (unsymbolized addresses: 2.8%) | same | same |
 
 Top cost, with numbers: scoring the rows of segments outside the graph tier, about 50% of query CPU, about 2.3 ms per query at about 5,000 uncovered rows (roughly 0.45
 us per row, per query). It is not caused by writes: the no-write arm pays it too. Writes add to it by creating more delta segments and rows (and by the tail itself at
