@@ -31,14 +31,17 @@ const SCAN_MAX_K: usize = 100;
 /// Beam width and exact-rerank shortlist for a request of `k` rows, given the calibrated beam.
 ///
 /// Up to [`RERANK`] rows nothing changes. Beyond that the shortlist is 1.5 x `k` and the beam
-/// 2.56 x `k` (never below the calibrated beam). Round G8 measured on NQ at `k` 100: beam 256 with
-/// shortlist 150 matches the IVF tier's recall@100 (0.9533 against 0.9523) at about 1/17 of its cost,
-/// and a shortlist beyond 1.5 x `k` adds no recall because the beam bounds the candidates.
+/// 2 x `k` (never below the calibrated beam). Round G8 measured on NQ at `k` 100 with degree 32:
+/// beam 256 with shortlist 150 matches the IVF tier's recall@100 (0.9533 against 0.9523) at about
+/// 1/17 of its cost, and a shortlist beyond 1.5 x `k` adds no recall because the beam bounds the
+/// candidates. Round G46 moved the graph to degree 48, which reaches the same recall@100 at a beam
+/// 0.8 times as wide: on the shipped builds R32 at beam 256 reads recall@100 0.9588 and 0.9570, and
+/// R48 reads 0.9558 and 0.9564 at 175, 0.9628 and 0.9623 at 200, so the beam is 200 at `k` 100.
 fn plan(k: usize, calibrated: usize) -> (usize, usize) {
     if k <= RERANK {
         return (calibrated, RERANK);
     }
-    (calibrated.max((k * 128).div_ceil(50)), (k * 3).div_ceil(2))
+    (calibrated.max(k * 2), (k * 3).div_ceil(2))
 }
 pub(crate) mod cost;
 mod effort;
@@ -2373,11 +2376,14 @@ pub(crate) fn scan_eligible(
         })
 }
 /// The beam of a post-filter walk is this many times `k / share`, where `share` is the allowed rows'
-/// share of the graph. Round G27 measured full NQ at `k` 10: 40 gives recall@10 0.988 (50 percent
-/// filter) and 0.993 (20 percent) against IVF's 0.983 and 0.994, and 80 gives 0.993 and 0.995, so 80
-/// is the first setting at or above IVF's recall on both, at 2.4 to 2.7 times IVF's rate.
-const WALK_BEAM_PER_ROW: f64 = 80.;
-/// The widest beam of a post-filter walk (80 times `k` 10 at the 1-in-8 share is 6,400).
+/// share of the graph. Round G27 measured full NQ at degree 32 and `k` 10: 40 gives recall@10 0.988
+/// (50 percent filter) and 0.993 (20 percent) against IVF's 0.983 and 0.994, and 80 gives 0.993 and
+/// 0.995, so 80 was the first setting at or above IVF's recall on both. Round G46 moved the graph to
+/// degree 48, which at 40 holds the recall degree 32 had at 80 within 0.001 on the shipped builds
+/// (random masks of 50, 25, and 12 percent, two builds each: 0.9960 to 0.9990 against 0.9964 to
+/// 0.9996; at 30 the 50 percent mask falls 0.0012 to 0.0018 short) at 1.7 to 2.3 times the rate.
+const WALK_BEAM_PER_ROW: f64 = 40.;
+/// The widest beam of a post-filter walk (40 times `k` 10 at the 1-in-8 share is 3,200).
 const WALK_BEAM_MAX: usize = 8192;
 /// The most rows a post-filter walk is measured for.
 const WALK_MAX_K: usize = 10;
@@ -3334,10 +3340,10 @@ mod plan_tests {
 
     #[test]
     fn large_requests_scale_with_k_and_never_narrow() {
-        assert_eq!(plan(100, 64), (256, 150));
-        assert_eq!(plan(31, 64), (80, 47));
+        assert_eq!(plan(100, 64), (200, 150));
+        assert_eq!(plan(31, 64), (64, 47));
         assert_eq!(plan(100, 400), (400, 150));
-        assert_eq!(plan(256, 64), (656, 384));
+        assert_eq!(plan(256, 64), (512, 384));
         let mut last = plan(RERANK + 1, 64);
         for k in RERANK + 2..=MAX_K {
             let now = plan(k, 64);

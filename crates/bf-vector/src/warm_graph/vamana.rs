@@ -53,10 +53,16 @@ impl Work {
         }
     }
 }
-pub(super) const DEGREE: usize = 32;
+/// Out-degree cap of the graph. Round G46 measured 48 against 32 on the 2.68M NQ fixture: at matched
+/// recall@10 the walk runs 1.23 to 1.47 times as fast (half the hops and a quarter fewer SQ8 scores),
+/// because the one-bit screen makes the extra edges cheap. 64 gains 1 to 3 percent more for twice the
+/// memory. Every size that depends on it derives from this constant.
+pub(super) const DEGREE: usize = 48;
+/// Ids per flat link row: the out-degree plus the two ring links (previous and next node).
+pub(crate) const LINKS: usize = DEGREE + 2;
 /// Construction beam width, steered by one-bit Hamming distance. Round GB1 measured this
 /// matching or beating exact SQ8 steering at the same width on recall, with far fewer row reads.
-pub(super) const BEAM: usize = 64;
+pub(super) const BEAM: usize = 96;
 /// Construction beam of the second pass; see [`Plan::production`].
 const SECOND_BEAM: usize = 24;
 #[derive(Clone, Copy)]
@@ -106,11 +112,11 @@ pub(super) fn peak_bytes_per_row(padded: u64) -> Option<u64> {
         .checked_add(lock)?
         .checked_add(padded.div_ceil(8).next_multiple_of(8))?
         .checked_add(4)?;
-    // Flat links (34 ids of 4 bytes) and the degree byte, while the build adjacency still exists,
+    // Flat links ([`LINKS`] ids of 4 bytes) and the degree byte, while the build adjacency still exists,
     // plus the one-bit codes, which stay resident for filtered scans.
     let publication = base
         .checked_add(lock)?
-        .checked_add(34 * 4 + 1)?
+        .checked_add(LINKS as u64 * 4 + 1)?
         .checked_add(padded.div_ceil(8).next_multiple_of(8))?;
     Some(building.max(publication))
 }
@@ -118,7 +124,7 @@ pub(super) fn peak_bytes_per_row(padded: u64) -> Option<u64> {
 fn retained_bytes_per_row(padded: u64) -> Option<u64> {
     // Codes, scale, tier row, norm, flat links and degree, and the resident one-bit codes.
     padded
-        .checked_add(4 + 4 + 4 + 34 * 4 + 1)?
+        .checked_add(4 + 4 + 4 + LINKS as u64 * 4 + 1)?
         .checked_add(padded.div_ceil(8).next_multiple_of(8))
 }
 /// Reservation for building and then serving a graph: the construction peak with a stated 1/16
@@ -172,7 +178,16 @@ pub struct Plan {
     pub passes: Vec<Pass>,
 }
 impl Plan {
-    /// Alpha 1.0 at beam 64, then alpha 1.2 at beam 24.
+    /// Alpha 1.0 at beam 96, then alpha 1.2 at beam 24.
+    ///
+    /// Round G46 raised the first beam from 64 to 96 with the degree from 32 to 48: a degree-48 list
+    /// needs more candidates, and at beam 64 the new degree ran only 1.04 to 1.09 times as fast as
+    /// degree 32 in process (full path, matched recall@10), while at beam 96 it runs 1.20 and 1.21
+    /// times (0.965 and 0.975) for 23 s more build (79 s against 56 s on 2.68M NQ, 10 threads).
+    /// A wider second beam (36, 48) buys a little more speed for more build time, and the same wide
+    /// beams barely help degree 32 (1.07 and 1.01 times).
+    ///
+    /// Round G41's notes, at degree 32 and beam 64:
     ///
     /// Round G41 measured on the 2.68M-row NQ fixture (three workers, recall@10 at effort 100 from
     /// a 3,452-query exact truth): the first pass needs the wide beam (at beam 32 the graph reads
@@ -553,7 +568,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(nodes.len(), n);
-        assert!(std::mem::size_of::<RwLock<Neighbors>>() <= 280);
+        assert!(std::mem::size_of::<RwLock<Neighbors>>() <= 4 * 2 * DEGREE + 32);
         for (id, row) in nodes.into_iter().enumerate() {
             let row = row.into_inner();
             assert!(row.as_slice().len() <= DEGREE);
