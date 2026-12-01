@@ -113,7 +113,7 @@ pub(super) async fn ensure(engine: &Engine, ordered: &Ordered) -> bool {
     }
     let workers = engine.0.config.query_concurrency.max(1);
     let threads = pool().current_num_threads();
-    let (retained, peak) = reservation(ordered, workers, threads);
+    let (_, peak) = reservation(ordered, workers, threads);
     let limit = bf_alloc::memory_limit_bytes();
     let cap = limit.saturating_mul(4) / 5;
     if !memory_available(peak.saturating_add(build_floor(limit))) {
@@ -146,7 +146,7 @@ pub(super) async fn ensure(engine: &Engine, ordered: &Ordered) -> bool {
         stitch.resident_bytes() + workers as u64 * Stitch::scratch_bytes(total) + (1 << 20),
     );
     // Charged exactly, even past the estimate (the memory is allocated: the next admission sees it).
-    reserved.set(actual.min(retained.max(actual)));
+    reserved.set(actual);
     let stitched = Arc::new(Stitched {
         members: ordered.iter().map(|(_, e)| Arc::downgrade(e)).collect(),
         stitch,

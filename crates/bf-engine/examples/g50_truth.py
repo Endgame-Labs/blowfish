@@ -2,7 +2,7 @@
 # dependencies = ["numpy==2.5.4"]
 # ///
 """Round G50: exact top-10 truth over the live set of the delta store (the corpus and the new embeddings of
-g50_delta.py), for the first 1,000 standard queries (`truth-live.npy`, and `truth100-live.npy` for `top_k` 100) and for 1,000 freshness-biased queries, each
+g50_delta.py), for the first 1,000 standard queries (`truth-live.npy`, and `truth100-live.npy` for `top_k` 100) and for 8,000 freshness-biased queries, each
 near a delta row (`fresh-queries.npy`, `fresh-truth.npy`).
 
 Usage: uv run g50_truth.py DATA_DIR
@@ -19,8 +19,8 @@ n, half = corpus.shape[0], fresh.shape[0]
 rng = np.random.default_rng(51)
 std = np.load(data / "queries.npy")[:1000].astype(np.float32)
 # Freshness-biased: half near a new row, half near a rewritten row (the last `half` IDs).
-near_new = rng.choice(half, 500, replace=False)
-near_old = n - half + rng.choice(half, 500, replace=False)
+near_new = rng.choice(half, 4000, replace=False)
+near_old = n - half + rng.choice(half, 4000, replace=False)
 base = np.concatenate([fresh[near_new], np.asarray(corpus[near_old], dtype=np.float32)])
 noise = rng.normal(0, 0.1, base.shape).astype(np.float32) * np.abs(base).mean()
 fq = (base + noise).astype(np.float32)
