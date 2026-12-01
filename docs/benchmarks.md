@@ -24828,3 +24828,34 @@ Two fixes the coordinator asked for did nothing measurable here. **Seeding the b
 The v0.1.111 binary and each stitched build ran alone on the M4 (about 25 to 40 minutes each from start to the end of a steady run: the 10-minute heat gate, the base graph, the delta's own heat gate and build). The fixture and every store were deleted from the M4 with the run directory (`cjk-dicts` kept). Nothing of mine runs there. No EC2 and no bucket writes: the fixture was copied through short-lived presigned URLs (26.8 GB, about $2.4 of S3 transfer). Harness: `g50_delta.py`, `g50_truth.py`, `g50_fresh.py`, `g50_ab.py`, and a cache-size switch in `g30_promote.py`.
 
 Round G50b (review fixes, no new measurement): a hub keeps one stitch for each live plan (two slots, so a candidate's verify never replaces the serving stitch, and only the candidate's controller window restarts), a candidate's scope walks the candidate's trial, stale stitches are swept in `trim` and after evictions so their charge ends with the member's, and the background-stitch cooldown is per namespace.
+
+## Round RR11: a local drift bound cannot skip recluster's second-pass rows (killed at measure)
+
+Idea (Neon 12-01 #4): in pass 2 a row in leaf L is scored against N(L), L's 80 nearest leaves by refined center. With δ_j the distance
+a center moved in refinement, the triangle inequality gives: the row's new distance to L is at most √d1 + δ_L (d1 its old squared
+distance to L), and to any other j in N(L) at least √d_j − δ_j (d_j its old squared distance to j). So the row cannot move when
+√d2 − √d1 > δ_L + max over j in N(L), j ≠ L, of δ_j, where d2 must bound the old distance to every leaf in N(L) other than L. Pass 1 does not
+supply that: its runner-up comes from its own routed candidates (nearest groups of the four nearest cells), which need not cover N(L),
+so an exact bound would need extra distances. The measurement therefore uses the best case: d2 is the exact minimum old distance over
+N(L), so a real implementation can certify no more rows than this.
+
+Measured 2026-12-01, local, on the RR9 replay (`replay_leaf_assignment` over the 2,681,468-row NQ corpus, 1,024-d f16 cosine, 13,392
+leaves, four Rayon threads, release build, instrumentation only in a test build, then removed). Pass 1 as in v0.1.113, then a test-only
+scan scored each row against old and refined centers over N(L):
+
+| Quantity | Value |
+| --- | ---: |
+| Leaf stages: pass 1, refine, neighbor lists, pass 2 | 59.1, 3.9, 1.3, 7.9 s |
+| Center shift δ p50 / p90 / p99 / max | 0.130 / 0.207 / 0.317 / 0.549 |
+| Rows moved in pass 2 | 373,491 (13.9%) |
+| Rows certified by the local bound (best-case d2) | 2,562 (0.10%) |
+| Rows certified by a second exact bound, 2·‖x − c_L‖ < distance to L's nearest listed leaf (refined centers, Elkan) | 1,183 (0.04%) |
+| Rows certified by either | 2,924 (0.11%) |
+| Certified rows that moved anyway | 2 (floating-point edge at a 0.001 margin) |
+
+Peak RSS of the replay was 468 MB. The bound is valid but far too loose: on unit-normalized 1,024-d vectors a row's distance to its two
+nearest leaves differs by about 0.1 or less, while δ_L plus the largest neighbor shift is already about 0.2 to 0.5 (the p99 and max
+shifts sit in the 80-leaf maximum for most leaves). That repeats RR4's global result (614 certified) at 0.1%, so the local form does not
+help. The stop bar was 30% of rows; pass 2 is only about 8 s of the 104.6 s replay, so even full certification would save under 8%.
+No code is kept. Not tried: accumulating the refined center sums inside pass 1 (it would save the refine stage's 3.9 s read, but needs
+pass 1 to hold 1,024 f64 sums per leaf, 110 MB, and is a separate idea).
