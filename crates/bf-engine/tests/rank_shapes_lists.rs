@@ -36,6 +36,17 @@ async fn bounded_shapes_are_accepted_from_lists() {
             "bare attribute",
             "weighted bare attribute",
             "bare float guarded by max",
+            "two boosts inner sum",
+            "two boosts outer sum",
+            "three-term sum",
+            "weighted two boosts",
+            "max of boosts inside sum",
+            "max with a boost",
+            "max of sum and boost",
+            "product of three-term sum",
+            "saturate of two boosts",
+            "float and uint boosts",
+            "two boosts and two clauses",
         ];
         if !accepted.contains(&name) {
             continue;

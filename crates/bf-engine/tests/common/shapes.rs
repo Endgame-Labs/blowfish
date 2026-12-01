@@ -58,6 +58,7 @@ pub fn row(id: u64, text: fn(u64) -> String) -> Value {
     let day = 1 + (id * 7) % 28;
     let month = 1 + (id / 3) % 12;
     json!({"id": id, "text": text(id), "n": id % 5, "pop": pop, "m": (id * 37) % 101, "q": pop,
+        "a": (id * 37) % 101, "b": 100 - (id * 37) % 101, "c": (id * 53) % 97,
         "ts": format!("2026-{month:02}-{day:02}T00:00:00Z")})
 }
 /// IDs descend within each batch, so row order opposes ID order for tied scores.
@@ -174,6 +175,111 @@ pub fn shapes(a: &str, b: &str) -> Vec<(&'static str, Value)> {
             "bare float guarded by max",
             json!(["Sum", [ca, ["Max", [["Attribute", "pop"], 0]]]]),
         ),
+        // Two or more numeric boosts: each monotone term streams on its own (`a` and `c` are independent,
+        // `b` is `100 - a`, so `a` and `b` are negatively correlated and the stop comes late).
+        (
+            "two boosts inner sum",
+            json!([
+                "Sum",
+                [ca, ["Sum", [["Attribute", "a"], ["Attribute", "c"]]]]
+            ]),
+        ),
+        (
+            "two boosts outer sum",
+            json!([
+                "Sum",
+                [["Sum", [ca, ["Attribute", "a"]]], ["Attribute", "c"]]
+            ]),
+        ),
+        (
+            "three-term sum",
+            json!(["Sum", [ca, ["Attribute", "a"], ["Attribute", "c"]]]),
+        ),
+        (
+            "weighted two boosts",
+            json!([
+                "Sum",
+                [
+                    ca,
+                    ["Product", 0.5, ["Attribute", "a"]],
+                    ["Product", 2, ["Attribute", "c"]]
+                ]
+            ]),
+        ),
+        (
+            "negatively correlated inner",
+            json!([
+                "Sum",
+                [ca, ["Sum", [["Attribute", "a"], ["Attribute", "b"]]]]
+            ]),
+        ),
+        (
+            "negatively correlated flat",
+            json!(["Sum", [ca, ["Attribute", "a"], ["Attribute", "b"]]]),
+        ),
+        (
+            "negatively correlated weighted",
+            json!([
+                "Sum",
+                [
+                    ["Sum", [ca, ["Attribute", "a"]]],
+                    ["Product", 0.5, ["Attribute", "b"]]
+                ]
+            ]),
+        ),
+        (
+            "max of boosts inside sum",
+            json!([
+                "Sum",
+                [ca, ["Max", [["Attribute", "a"], ["Attribute", "c"]]]]
+            ]),
+        ),
+        (
+            "max with a boost",
+            json!(["Max", [ca, ["Product", 0.5, ["Attribute", "a"]]]]),
+        ),
+        (
+            "max of sum and boost",
+            json!([
+                "Max",
+                [
+                    ["Sum", [ca, ["Attribute", "a"]]],
+                    ["Product", 0.5, ["Attribute", "c"]]
+                ]
+            ]),
+        ),
+        (
+            "product of three-term sum",
+            json!([
+                "Product",
+                2.0,
+                ["Sum", [ca, ["Attribute", "a"], ["Attribute", "c"]]]
+            ]),
+        ),
+        (
+            "saturate of two boosts",
+            json!(["Sum", [ca, ["Product", 5, ["Saturate", ["Sum", [["Attribute", "a"], ["Attribute", "c"]]], {"midpoint": 100}]]]]),
+        ),
+        (
+            "float and uint boosts",
+            json!([
+                "Sum",
+                [
+                    ca,
+                    [
+                        "Sum",
+                        [["Max", [["Attribute", "pop"], 0]], ["Attribute", "c"]]
+                    ]
+                ]
+            ]),
+        ),
+        (
+            "two boosts and two clauses",
+            json!([
+                "Sum",
+                [ca, cb, ["Sum", [["Attribute", "a"], ["Attribute", "c"]]]]
+            ]),
+        ),
         (
             "bare attribute and popularity and clause",
             json!(["Sum", [ca, ["Attribute", "n"], popularity(3.0), cb]]),
@@ -206,7 +312,9 @@ async fn corpus_with(e: &Engine, f: fn(u64) -> String, filterable: bool) {
         json!({"schema":{"text":{"type":"string","full_text_search":true},
             "pop":{"type":"float","filterable":filterable},"ts":{"type":"datetime"},
             "n":{"type":"uint","filterable":filterable},
-            "m":{"type":"uint","filterable":false},"q":{"type":"float","filterable":false}},
+            "m":{"type":"uint","filterable":false},"q":{"type":"float","filterable":false},
+            "a":{"type":"uint","filterable":filterable},"b":{"type":"uint","filterable":filterable},
+            "c":{"type":"uint","filterable":filterable}},
             "upsert_rows": batch_with(0..500, f)}),
     )
     .await;
