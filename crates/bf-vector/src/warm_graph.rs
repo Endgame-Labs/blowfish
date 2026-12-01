@@ -24,6 +24,8 @@ const LINK_ROW: usize = LINKS * 4;
 
 /// Rows of one scan chunk: the allowed rows split over two chunks per pool thread, but never
 /// below 8,192 rows, so a small scan stays on one thread and pays no fan-out.
+/// Share of the allowed rows the 128-bit prefix screen keeps before the full-width screen (0 skips the prefix screen).
+const PREFIX_SHARE: f64 = 0.;
 fn scan_chunk(allowed: usize, threads: usize) -> usize {
     allowed.div_ceil(threads.max(1) * 2).max(8192)
 }
@@ -155,7 +157,88 @@ impl HotGraph {
         } else {
             usize::MAX
         };
-        self.scan_chunked(query, count, keep, allowed, chunk)
+        self.scan_chunked(query, count, keep, allowed, chunk, PREFIX_SHARE)
+    }
+    /// [`Self::scan`] with an explicit share of the allowed rows the 128-bit prefix screen keeps (0 or 1 skips it).
+    #[doc(hidden)]
+    pub fn scan_prefix(
+        &self,
+        query: &[f32],
+        count: usize,
+        keep: usize,
+        allowed: &RoaringBitmap,
+        parallel: bool,
+        prefix_share: f64,
+    ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
+        crate::distance::validate(query, self.dims)?;
+        if count == 0 || self.nodes.is_empty() || query.iter().all(|x| *x == 0.) {
+            return Err(Error::InvalidInput("unsupported graph query shape".into()));
+        }
+        let chunk = if parallel {
+            scan_chunk(allowed.len() as usize, rayon::current_num_threads())
+        } else {
+            usize::MAX
+        };
+        self.scan_chunked(query, count, keep, allowed, chunk, prefix_share)
+    }
+    /// One screening stage: the Hamming distance of every row of every part, then the `keep` nearest rows overall (ties to the earliest rows), per part and in order.
+    fn screen_stage(
+        &self,
+        stages: &[&[u32]],
+        keep: usize,
+        width: usize,
+        distance: impl Fn(&[u32], usize) -> u16 + Sync,
+    ) -> Vec<Vec<u32>> {
+        let (distances, histograms): (Vec<Vec<u16>>, Vec<Vec<usize>>) = stages
+            .par_iter()
+            .map(|part| {
+                let mut out = Vec::with_capacity(part.len());
+                let mut histogram = vec![0usize; width + 1];
+                for i in 0..part.len() {
+                    let d = distance(part, i);
+                    histogram[d as usize] += 1;
+                    out.push(d);
+                }
+                (out, histogram)
+            })
+            .unzip();
+        let mut total = vec![0usize; width + 1];
+        for h in &histograms {
+            total.iter_mut().zip(h).for_each(|(t, x)| *t += x);
+        }
+        let (mut cutoff, mut below) = (0, 0);
+        while below + total[cutoff] < keep {
+            below += total[cutoff];
+            cutoff += 1;
+        }
+        let mut ties = keep - below;
+        let quotas = histograms
+            .iter()
+            .map(|h| {
+                let q = ties.min(h[cutoff]);
+                ties -= q;
+                q
+            })
+            .collect::<Vec<_>>();
+        stages
+            .par_iter()
+            .zip(&distances)
+            .zip(quotas)
+            .map(|((part, distance), mut ties)| {
+                part.iter()
+                    .zip(distance)
+                    .filter(|(_, d)| {
+                        let d = **d as usize;
+                        d < cutoff
+                            || (d == cutoff && ties > 0 && {
+                                ties -= 1;
+                                true
+                            })
+                    })
+                    .map(|(id, _)| *id)
+                    .collect()
+            })
+            .collect()
     }
     /// [`Self::scan`] with the allowed rows split into chunks of `chunk` rows, screened and
     /// rescored on the current rayon pool. The result does not depend on `chunk`: the screen's
@@ -168,6 +251,7 @@ impl HotGraph {
         keep: usize,
         allowed: &RoaringBitmap,
         chunk: usize,
+        prefix_share: f64,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         let rotated = rabitq::RaBitQ::new(query.len(), 42)?.rotate(&vectors::normalized(query));
         let (code, scale) = quant::encode(&rotated);
@@ -182,53 +266,29 @@ impl HotGraph {
         // Prefetching a fixed distance ahead overlaps the row-sized random reads.
         const AHEAD: usize = 24;
         let screen = ids.len() > keep;
-        // Stage one: Hamming distance of every allowed row, with a histogram per chunk.
-        let (distances, histograms): (Vec<Vec<u16>>, Vec<Vec<usize>>) = if screen {
+        let mut parts: Vec<Vec<u32>> = Vec::new();
+        if screen {
             let signs = self.bits.query(&rotated);
-            ids.par_chunks(chunk)
-                .map(|part| {
-                    let mut distance = Vec::with_capacity(part.len());
-                    let mut histogram = vec![0usize; self.codes.dims + 1];
-                    for (i, &id) in part.iter().enumerate() {
-                        if let Some(&next) = part.get(i + AHEAD) {
-                            self.bits.prefetch(next);
-                        }
-                        let d = self.bits.hamming(&signs, id);
-                        histogram[d as usize] += 1;
-                        distance.push(d);
+            let mut stages: Vec<&[u32]> = ids.chunks(chunk).collect();
+            // Stage zero: the 128-bit prefix of every allowed row, keeping `share` of them.
+            let head = (ids.len() as f64 * prefix_share).ceil() as usize;
+            if self.bits.has_head() && head > keep && head < ids.len() {
+                parts = self.screen_stage(&stages, head, self.bits.head_bits(), |part, i| {
+                    if let Some(&next) = part.get(i + AHEAD) {
+                        self.bits.prefetch_head(next);
                     }
-                    (distance, histogram)
-                })
-                .unzip()
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        // Hamming distances are small integers: find the cutoff from the merged histogram, then
-        // keep every row below it and the first rows (in row order) at it. Each chunk gets the
-        // share of those ties that fall inside it.
-        let (cutoff, quotas) = if screen {
-            let mut total = vec![0usize; self.codes.dims + 1];
-            for h in &histograms {
-                total.iter_mut().zip(h).for_each(|(t, x)| *t += x);
+                    self.bits.head_hamming(&signs, part[i])
+                });
+                stages = parts.iter().map(|p| p.as_slice()).collect();
             }
-            let (mut cutoff, mut below) = (0, 0);
-            while below + total[cutoff] < keep {
-                below += total[cutoff];
-                cutoff += 1;
-            }
-            let mut ties = keep - below;
-            let quotas = histograms
-                .iter()
-                .map(|h| {
-                    let q = ties.min(h[cutoff]);
-                    ties -= q;
-                    q
-                })
-                .collect::<Vec<_>>();
-            (cutoff, quotas)
-        } else {
-            (0, Vec::new())
-        };
+            // The full width of every row left.
+            parts = self.screen_stage(&stages, keep, self.bits.width(), |part, i| {
+                if let Some(&next) = part.get(i + AHEAD) {
+                    self.bits.prefetch(next);
+                }
+                self.bits.hamming(&signs, part[i])
+            });
+        }
         let order = |a: &(f32, u32), b: &(f32, u32)| {
             a.0.total_cmp(&b.0)
                 .then(self.rows[a.1 as usize].cmp(&self.rows[b.1 as usize]))
@@ -245,23 +305,7 @@ impl HotGraph {
             .par_chunks(chunk)
             .enumerate()
             .map(|(c, part)| {
-                let survivors: Vec<u32> = if screen {
-                    let mut ties = quotas[c];
-                    part.iter()
-                        .zip(&distances[c])
-                        .filter(|(_, d)| {
-                            let d = **d as usize;
-                            d < cutoff
-                                || (d == cutoff && ties > 0 && {
-                                    ties -= 1;
-                                    true
-                                })
-                        })
-                        .map(|(id, _)| *id)
-                        .collect()
-                } else {
-                    part.to_vec()
-                };
+                let survivors: &[u32] = if screen { &parts[c] } else { part };
                 let mut scored = Vec::with_capacity(survivors.len());
                 for (i, &id) in survivors.iter().enumerate() {
                     if let Some(&next) = survivors.get(i + AHEAD) {
@@ -631,10 +675,12 @@ mod tests {
         for q in (0..10).map(|i| &source[i * 211]) {
             for keep in [10, 50, 600, 1100] {
                 let whole = graph
-                    .scan_chunked(q, 10, keep, &allowed, usize::MAX)
+                    .scan_chunked(q, 10, keep, &allowed, usize::MAX, 0.)
                     .unwrap();
                 for chunk in [1, 7, 64, 333, 1499] {
-                    let split = graph.scan_chunked(q, 10, keep, &allowed, chunk).unwrap();
+                    let split = graph
+                        .scan_chunked(q, 10, keep, &allowed, chunk, 0.)
+                        .unwrap();
                     assert_eq!(whole.1, split.1);
                     assert_eq!(whole.0.len(), split.0.len());
                     for (a, b) in whole.0.iter().zip(&split.0) {

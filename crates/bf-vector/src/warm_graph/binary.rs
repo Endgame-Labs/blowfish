@@ -91,8 +91,13 @@ unsafe fn hamming_neon(a: &[u64], b: &[u64]) -> u16 {
     }
 }
 
+/// Words of the prefix copy each row keeps (128 bits).
+const HEAD_WORDS: usize = 2;
+
 pub(super) struct Bits {
     words: Vec<u64>,
+    /// The first `HEAD_WORDS` of every row, contiguous, for the filtered scan's prefix screen (empty for rows under 4 words).
+    head: Vec<u64>,
     per: usize,
 }
 impl Bits {
@@ -122,7 +127,7 @@ impl Bits {
                 }
             });
         super::check(cancelled)?;
-        Ok(Self { words, per })
+        Ok(Self::with_head(words, per))
     }
     /// Sign bits of a rotated query, in the layout of a row. The rows were centered on their
     /// mean, and a query's dot product with the mean is the same for every row, so the query is
@@ -136,13 +141,46 @@ impl Bits {
         }
         out
     }
+    fn with_head(words: Vec<u64>, per: usize) -> Self {
+        let head = if per >= 2 * HEAD_WORDS {
+            let mut head = Vec::with_capacity(words.len() / per * HEAD_WORDS);
+            for row in words.chunks_exact(per) {
+                head.extend_from_slice(&row[..HEAD_WORDS]);
+            }
+            head
+        } else {
+            Vec::new()
+        };
+        Self { words, head, per }
+    }
     /// Bytes retained.
     pub(super) fn bytes(&self) -> usize {
-        self.words.capacity() * 8
+        (self.words.capacity() + self.head.capacity()) * 8
+    }
+    /// Bits in a row.
+    pub(super) fn width(&self) -> usize {
+        self.per * 64
+    }
+    /// Whether the prefix copy exists.
+    pub(super) fn has_head(&self) -> bool {
+        !self.head.is_empty()
+    }
+    /// Bits in the prefix.
+    pub(super) fn head_bits(&self) -> usize {
+        HEAD_WORDS * 64
+    }
+    /// Hamming distance between a query's signs and the first 128 bits of a row.
+    pub(super) fn head_hamming(&self, query: &[u64], id: u32) -> u16 {
+        let start = id as usize * HEAD_WORDS;
+        hamming(&query[..HEAD_WORDS], &self.head[start..start + HEAD_WORDS])
+    }
+    pub(super) fn prefetch_head(&self, id: u32) {
+        let start = id as usize * HEAD_WORDS;
+        super::quant::prefetch_lines(self.head[start..].as_ptr().cast(), HEAD_WORDS * 8);
     }
     #[cfg(test)]
     pub(super) fn from_words(words: Vec<u64>, per: usize) -> Self {
-        Self { words, per }
+        Self::with_head(words, per)
     }
     pub(super) fn row(&self, id: u32) -> &[u64] {
         let start = id as usize * self.per;
