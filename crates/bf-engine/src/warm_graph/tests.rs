@@ -4320,3 +4320,146 @@ async fn trim_and_make_room_sweep_stale_stitches() {
     );
     cleanup_stitching(f).await;
 }
+
+/// The delta's first-pass graph and its finished graph, from one staged build.
+async fn staged_delta(f: &Stitching) -> (Arc<Entry>, Arc<Entry>) {
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let set = &state.ann_tiers["vector"][1];
+    let started = Instant::now();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let finished = loop {
+        let Some(slot) = BuildSlot::take() else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        match f
+            .e
+            .construct_hot_graph(
+                "hot",
+                "vector",
+                set,
+                &HotCancellation::default(),
+                slot,
+                Some(tx.clone()),
+            )
+            .await
+            .unwrap()
+        {
+            Some(entry) => break entry,
+            None => assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "never admitted"
+            ),
+        }
+    };
+    drop(tx);
+    (rx.try_recv().expect("a first pass"), Arc::new(finished))
+}
+
+/// Round G52: a delta's finished graph takes its first pass's bridges, so the swap installs a
+/// ready stitch: no build (the build lock is held the whole time), the bridge bytes charged once and
+/// shared, and the same stitch serves after the swap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_delta_reuses_its_first_pass_stitch_and_the_swap_installs_it() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    let (first, finished) = staged_delta(&f).await;
+    f.install(&f.delta_key, &first);
+    let serving_plan = stitched::ordered(vec![f.base.clone(), first.clone()]);
+    assert!(stitched::ensure(&f.e, &serving_plan, None).await);
+    let serving = stitched::find(&serving_plan).unwrap();
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    // A build would wait for this lock forever: reuse must not need it.
+    let building = f.e.0.hot_graph.stitching.lock().await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        stitched::prepare(&f.e, "hot", &state, &f.delta_key, &finished),
+    )
+    .await
+    .expect("the candidate's stitch is reused, not built");
+    let plan = stitched::ordered(vec![f.base.clone(), finished.clone()]);
+    let reused = stitched::find(&plan).expect("the finished graph's plan is stitched");
+    assert!(!Arc::ptr_eq(&reused, &serving));
+    assert!(
+        reused.shares_bridges_with(&serving),
+        "the bridges are the first pass's, not a copy"
+    );
+    assert!(
+        stitched::find(&serving_plan).is_some(),
+        "the serving plan keeps its stitch"
+    );
+    // The swap keeps it.
+    {
+        let mut c = finished.calibration.lock().unwrap();
+        c.quality.start_at(100);
+        for _ in 0..effort::WINDOW {
+            c.quality.observe(1., 1.);
+        }
+    }
+    assert!(swap_in(&f.e, &f.delta_key, &finished, &first));
+    let served =
+        stitched::find(&stitched::ordered(vec![f.base.clone(), finished.clone()])).unwrap();
+    assert!(Arc::ptr_eq(&served, &reused), "no rebuild after the swap");
+    // The first pass goes; its stitch is swept, and the shared bridges stay charged and held.
+    drop(serving);
+    drop(serving_plan);
+    f.install(&f.delta_key, &finished);
+    drop(first);
+    stitched::sweep(&f.base);
+    assert!(stitched::find(&plan).is_some());
+    assert_eq!(f.base.stitched.lock().unwrap().len(), 1);
+    assert!(reused.reserved() > 0);
+    drop(building);
+    let rows = query(
+        &f.e,
+        "hot",
+        json!({"rank_by":["vector","ANN",f.vectors[2001]],"top_k":10}),
+    )
+    .await;
+    assert_eq!(answer_ids(&rows)[0], 2001);
+    drop((finished, reused, served));
+    cleanup_stitching(f).await;
+}
+
+/// Round G52: bridges are reused only for the very codes they were built over. A delta rebuilt from
+/// its slab (a repack, a reorder, a recluster's rewrite: its own codes) falls back to a build,
+/// which the verify step runs before the swap, never reusing the first pass's bridges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delta_rebuilt_from_its_slab_is_stitched_by_a_build_not_by_reuse() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    let serving = stitched::find(&f.ordered()).unwrap();
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let rebuilt = delta_copy(&f, Duration::ZERO).await;
+    let plan = plan_of(&f, &rebuilt);
+    // With the build lock held, a build waits, and reuse must not have answered.
+    let building = f.e.0.hot_graph.stitching.lock().await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            stitched::prepare(&f.e, "hot", &state, &f.delta_key, &rebuilt),
+        )
+        .await
+        .is_err(),
+        "other codes need a build"
+    );
+    assert!(stitched::find(&plan).is_none());
+    drop(building);
+    stitched::prepare(&f.e, "hot", &state, &f.delta_key, &rebuilt).await;
+    let built = stitched::find(&plan).expect("built before the swap");
+    assert!(!built.shares_bridges_with(&serving));
+    drop((serving, built, rebuilt));
+    cleanup_stitching(f).await;
+}

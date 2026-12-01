@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **A namespace with a delta tier no longer serves the slower per-tier walk for minutes after its delta graph is installed under heavy load.** The stitch that joins a base graph to its delta graphs was built on the two background-priority build threads, which a saturating query load starves (139.6 seconds against 0.18 idle in process; 700 seconds on the M4 server). Stitch builds now run on their own normal-priority threads (1.32 seconds in the same test), and a delta's finished graph reuses its first-pass graph's bridges bit for bit instead of rebuilding them (they depend on the hub and the delta's codes, not its links), so the swap installs a ready stitch. A repack, a reorder, or a different slab still builds its own. No server measurement of the new build exists yet.
+
 ## [0.1.113] - 2026-12-01
 
 ### Fixed
