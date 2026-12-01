@@ -20,6 +20,10 @@ name = "g44_energy"
 required-features = ["g43-experiment"]
 
 [[example]]
+name = "g45_split"
+required-features = ["g43-experiment"]
+
+[[example]]
 name = "g44_abort"
 required-features = ["g43-experiment"]
 

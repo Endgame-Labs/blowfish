@@ -9,6 +9,8 @@ mod builder;
 mod g43_pack;
 #[cfg(feature = "g43-experiment")]
 mod g44_abort;
+#[cfg(feature = "g43-experiment")]
+mod g45_split;
 mod navigation;
 mod quant;
 mod vamana;
@@ -21,6 +23,8 @@ pub use g43_pack::{Cfg, Packed, Prep, Scr};
 pub use g44_abort::{
     AbortMode, G44Codes, G44Query, G44Variant, Work, energy, energy_rotated, factors,
 };
+#[cfg(feature = "g43-experiment")]
+pub use g45_split::{G45Split, Scr45, W45};
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
