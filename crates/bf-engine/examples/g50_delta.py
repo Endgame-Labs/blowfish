@@ -2,8 +2,7 @@
 # dependencies = ["numpy==2.5.4"]
 # ///
 """Round G50: a 5 percent delta of two kinds through the HTTP API: FRACTION/2 of the rows rewritten (same ID, same
-vector, a new `title`: the last rows) and FRACTION/2 new embeddings (new IDs from NEW_BASE, each a random corpus row
-plus noise), so the automatic recluster publishes one delta tier over them.
+vector, a new `title`: the last rows) and FRACTION/2 new embeddings (new IDs from NEW_BASE, each the mean of two random corpus rows), so the automatic recluster publishes one delta tier over them.
 
 Usage: uv run g50_delta.py DATA_DIR PORT FRACTION [BATCH]
 DATA_DIR holds corpus.f16 (rows x 1,024 f16). Writes DATA_DIR/new_vectors.npy (the new rows' f32 vectors, in ID
@@ -20,9 +19,10 @@ corpus = np.load(data / "corpus.f16", mmap_mode="r")
 n = corpus.shape[0]
 half = int(n * float(fraction) / 2)
 rng = np.random.default_rng(50)
-sources = rng.choice(n, half, replace=False)
-fresh = np.asarray(corpus[np.sort(sources)], dtype=np.float32)
-fresh += rng.normal(0, 0.15, fresh.shape).astype(np.float32) * np.abs(fresh).mean()
+# A new embedding sits between two unrelated documents: near neither, and in no base row's immediate neighborhood.
+first = np.sort(rng.choice(n, half, replace=False))
+second = np.sort(rng.choice(n, half, replace=False))
+fresh = (np.asarray(corpus[first], dtype=np.float32) + np.asarray(corpus[second], dtype=np.float32)) / 2
 np.save(data / "new_vectors.npy", fresh)
 jobs = [("rewrite", s) for s in range(n - half, n, batch)] + [("new", s) for s in range(0, half, batch)]
 lock = threading.Lock()
