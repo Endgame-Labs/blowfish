@@ -38,9 +38,12 @@ unsafe impl GlobalAlloc for Counting {
 }
 #[global_allocator]
 static ALLOC: Counting = Counting;
+/// The allocator's counters are global: the tests of this file take turns.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn reservation_slope_matches_the_measured_construction_peak() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (dims, n) = (256usize, 30_000usize);
     let base = LIVE.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
@@ -88,6 +91,7 @@ fn reservation_slope_matches_the_measured_construction_peak() {
 #[test]
 fn stitch_reservation_covers_the_measured_build_peak_and_retained_bytes() {
     use bf_vector::warm_graph::Stitch;
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let dims = 256usize;
     let build = |n: usize, seed: u64| {
         let mut builder = HotGraphBuilder::new(dims, n).unwrap();
@@ -132,8 +136,10 @@ fn stitch_reservation_covers_the_measured_build_peak_and_retained_bytes() {
         retained as u64 <= kept && peak as u64 <= ceiling,
         "the reservation undercounts the stitch"
     );
+    // The model's fixed 1 MiB of slack aside, it sits close to what was measured.
+    let modeled = ceiling as f64 - (1 << 20) as f64 * 17. / 16.;
     assert!(
-        peak as f64 >= ceiling as f64 * 0.5,
-        "the reservation is far above the measured peak"
+        peak as f64 >= modeled * 0.8,
+        "the reservation ({modeled}) is far above the measured peak ({peak})"
     );
 }
