@@ -140,8 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             buf.par_chunks_exact(dims * 2)
                 .flat_map_iter(|row| {
                     let v: Vec<f32> = row
-                        .chunks_exact(2)
-                        .map(|b| f16::from_le_bytes([b[0], b[1]]).to_f32())
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| f16::from_le_bytes(*b).to_f32())
                         .collect();
                     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
                     v.into_iter().map(move |x| x / n)
@@ -163,7 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             (1. - d, r)
                         })
                         .collect();
-                    all.extend(top.drain(..));
+                    all.append(top);
                     if all.len() > 10 {
                         all.select_nth_unstable_by(9, |a, b| {
                             a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
