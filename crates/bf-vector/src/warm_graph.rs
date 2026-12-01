@@ -350,6 +350,46 @@ impl HotGraph {
             evaluations + self.entries.len(),
         ))
     }
+    /// [`Self::candidates_with_norms`] with each candidate's SQ8 distance, nearest first (Round G49:
+    /// scores compare across tiers, so a merged shortlist can be cut before the exact rerank).
+    #[cfg(feature = "g49-experiment")]
+    pub fn candidates_scored(
+        &self,
+        query: &[f32],
+        ef: usize,
+        count: usize,
+        live: Option<&RoaringBitmap>,
+        scratch: &mut HotScratch,
+    ) -> Result<Vec<(u32, f32)>> {
+        crate::distance::validate(query, self.dims)?;
+        let q = vectors::normalized(query);
+        let rotated = rabitq::RaBitQ::new(q.len(), 42)?.rotate(&q);
+        let (code, scale) = quant::encode(&rotated);
+        let signs = self.bits.query(&rotated);
+        let screen = navigation::Screen::new(&self.bits, &signs);
+        let entry = self
+            .entries
+            .iter()
+            .map(|&id| (id, self.codes.score(&code, scale, id)))
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+            .unwrap()
+            .0;
+        let (mut hits, _) = scratch.0.search_prefetched(
+            &self.links,
+            &self.degrees,
+            entry,
+            ef.max(count).min(self.len()),
+            |id| self.codes.score(&code, scale, id),
+            |id| self.codes.prefetch(id),
+            Some(screen),
+        );
+        hits.retain(|h| live.is_none_or(|m| m.contains(self.rows[h.id as usize])));
+        hits.truncate(count);
+        Ok(hits
+            .into_iter()
+            .map(|h| (self.rows[h.id as usize], h.distance))
+            .collect())
+    }
 }
 /// A cancellation flag usable by source streaming and CPU construction alike.
 #[derive(Clone, Default)]

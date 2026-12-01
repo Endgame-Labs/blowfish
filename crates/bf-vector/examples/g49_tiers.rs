@@ -369,27 +369,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut store = Store::default();
     let nd = delta.len();
 
-    // Today's plan: the base walks at ef (shadowed rows dropped), the delta at its tier beam.
+    // Arms of the two-tier plan (Round G49, the cheap arm): the delta's beam floor, how many rows
+    // the delta walk returns, and a merged shortlist (0 = rerank every row of both tiers, today).
+    let arms: Vec<(usize, usize, usize)> = std::env::var("ARMS")
+        .unwrap_or("64:30:0".into())
+        .split(',')
+        .map(|a| {
+            let p: Vec<usize> = a.split(':').map(|x| x.parse().unwrap()).collect();
+            (p[0], p[1], p[2])
+        })
+        .collect();
+    let tier_ef_at = |rows: usize, ef: usize, floor: usize| {
+        let share = (rows as f64 / 1_000_000.).min(1.).powf(0.25);
+        ((ef as f64 * share).ceil() as usize).clamp(floor.min(ef), ef)
+    };
     type Two = (HotScratch, HotScratch);
     let make_two = || (base.scratch(), delta.scratch());
-    let two: Cands<Two> = Box::new(|i, ef, s: &mut Two| {
-        let mut rows: Vec<u32> = base
-            .candidates_with_norms(&queries[i], ef, 30, Some(&base_live), &mut s.0)
-            .unwrap()
-            .0
-            .into_iter()
-            .map(|x| x.0)
-            .collect();
-        rows.extend(
-            delta
-                .candidates_with_norms(&queries[i], tier_ef(nd, ef), 30, None, &mut s.1)
-                .unwrap()
-                .0
-                .into_iter()
-                .map(|x| x.0),
-        );
-        rows
-    });
+    let two_arm = |floor: usize, dcount: usize, merge: usize| -> Cands<Two> {
+        let (base, delta, base_live, queries) = (&base, &delta, &base_live, &queries);
+        Box::new(move |i, ef, s: &mut Two| {
+            if merge == 0 {
+                let mut rows: Vec<u32> = base
+                    .candidates_with_norms(&queries[i], ef, 30, Some(base_live), &mut s.0)
+                    .unwrap()
+                    .0
+                    .into_iter()
+                    .map(|x| x.0)
+                    .collect();
+                rows.extend(
+                    delta
+                        .candidates_with_norms(
+                            &queries[i],
+                            tier_ef_at(nd, ef, floor),
+                            dcount,
+                            None,
+                            &mut s.1,
+                        )
+                        .unwrap()
+                        .0
+                        .into_iter()
+                        .map(|x| x.0),
+                );
+                rows
+            } else {
+                let mut all = base
+                    .candidates_scored(&queries[i], ef, 30, Some(base_live), &mut s.0)
+                    .unwrap();
+                all.extend(
+                    delta
+                        .candidates_scored(
+                            &queries[i],
+                            tier_ef_at(nd, ef, floor),
+                            dcount,
+                            None,
+                            &mut s.1,
+                        )
+                        .unwrap(),
+                );
+                all.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+                all.truncate(merge);
+                all.into_iter().map(|x| x.0).collect()
+            }
+        })
+    };
+    let two: Cands<Two> = two_arm(arms[0].0, arms[0].1, arms[0].2);
     // The base alone (no delta): a cost reference for the delta's share, not a valid answer.
     let make_one = || base.scratch();
     let base_only: Cands<HotScratch> = Box::new(|i, ef, s| {
@@ -410,6 +453,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect()
     });
 
+    if env("CHEAP", 0) > 0 {
+        // The cheap arm: every `ARMS` entry (floor:delta rows returned:merged shortlist) at matched
+        // recall, with the new-row recall and the 10-thread q/s, interleaved over the rounds.
+        let report = |acc: ([(usize, usize); 3], usize)| {
+            format!(
+                "new {:.4}, rewritten {:.4}, plain {:.4}, repeats {}",
+                acc.0[0].0 as f64 / acc.0[0].1.max(1) as f64,
+                acc.0[1].0 as f64 / acc.0[1].1.max(1) as f64,
+                acc.0[2].0 as f64 / acc.0[2].1.max(1) as f64,
+                acc.1
+            )
+        };
+        let (st, _) = Stitched::new(&base, &delta, dead.clone(), ms[0], upcap, bridge_ef)?;
+        let make_st = || st.scratch();
+        let (stp, qp) = (&st, &queries);
+        let stitched_c: Cands<HotScratch> = Box::new(move |i, ef, s| {
+            stp.candidates_with_norms(&qp[i], ef, 30, s)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|x| x.0)
+                .collect()
+        });
+        let mut plans: Vec<(String, Cands<Two>, usize, f64)> = Vec::new();
+        for &(floor, dcount, merge) in &arms {
+            let c = two_arm(floor, dcount, merge);
+            let (ef, r) = ctx.match_ef(&mut store, &make_two, &c, target);
+            let acc = ctx.classes(&mut store, &make_two, &c, ef, &is_new, &dead);
+            println!(
+                "arm floor {floor} delta rows {dcount} merged {merge}: ef {ef} (delta beam {}), recall {r:.4}; {}",
+                tier_ef_at(nd, ef, floor),
+                report(acc)
+            );
+            plans.push((
+                format!("floor {floor} rows {dcount} merge {merge}"),
+                c,
+                ef,
+                r,
+            ));
+        }
+        let (ef_s, r_s) = ctx.match_ef(&mut store, &make_st, &stitched_c, target);
+        let acc = ctx.classes(&mut store, &make_st, &stitched_c, ef_s, &is_new, &dead);
+        println!(
+            "stitched m {}: ef {ef_s}, recall {r_s:.4}; {}",
+            ms[0],
+            report(acc)
+        );
+        let mut results: Vec<Vec<f64>> = vec![Vec::new(); plans.len() + 1];
+        for _ in 0..rounds {
+            for (k, (_, c, ef, _)) in plans.iter().enumerate() {
+                results[k].push(ctx.throughput(&store, threads, &make_two, c, *ef));
+            }
+            results[plans.len()].push(ctx.throughput(&store, threads, &make_st, &stitched_c, ef_s));
+        }
+        let today = median(results[0].clone());
+        let b_best = results[..plans.len()]
+            .iter()
+            .skip(1)
+            .map(|r| median(r.clone()))
+            .fold(0., f64::max);
+        for (k, r) in results.iter().enumerate() {
+            let name = plans
+                .get(k)
+                .map_or(format!("stitched m {}", ms[0]), |p| p.0.clone());
+            println!(
+                "{name}: {:.0} q/s (runs {:?}) = {:.2}x today",
+                median(r.clone()),
+                r.iter().map(|x| x.round() as u64).collect::<Vec<_>>(),
+                median(r.clone()) / today
+            );
+        }
+        let c = median(results[plans.len()].clone());
+        println!(
+            "stitched against the best cheap arm: {:.2}x",
+            c / b_best.max(1.)
+        );
+        return Ok(());
+    }
     println!("\n## Today's two-tier plan");
     println!("\n| ef | delta beam | recall@10 |\n|---:|---:|---:|");
     for ef in [64, 80, 100, 125, 150] {

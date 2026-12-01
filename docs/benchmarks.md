@@ -24698,6 +24698,42 @@ Sol's risk is real: a new embedding is reachable only through the base nodes tha
 
 For comparison, the delta graph's own build took 3.2 to 4.0 s at 5 percent and 11.6 to 12.4 s at 15. Most of the memory in the experiment is a combined copy of the one-bit codes (335 MB, 128 bytes a row over both tiers) that a production change would not keep: the base's codes would be extended by the delta's rows (17 MB at 5 percent). The links are 8 bytes per delta node per `m`.
 
+### The cheap arm against the stitched walk (`g49-ab`, in process; the server A/B was not run)
+
+The coordinator asked for a cheap arm first: **B** lowers the delta's beam floor (`TIER_FLOOR` 64 to 32 or 16, same fourth-root rule) and cuts the shortlist before the exact rerank: the delta walk returns fewer rows (10 or 12 instead of 30), the two tiers' rows are merged by their SQ8 distance (comparable across tiers), and only the best 20 or 30 are reranked, instead of 30 per tier. The merge is exact for the rows it keeps, and recall barely moved (below). Same harness, same store shapes, arms interleaved over 3 runs, `ef` matched per arm to 0.965 (within 0.001), stitched at `m` 32 (cap 24, beam 128):
+
+| Delta | Arm | `ef` | recall | new rows | rewritten | q/s | against today |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 5 percent random | **A**: today (floor 64, 30 + 30 reranked) | 49 | 0.9652 | 0.972 | 0.968 | 28,521 | 1.00 |
+| | floor 32, 30 + 30 | 50 | 0.9652 | 0.957 | 0.956 | 30,630 | 1.07 |
+| | floor 16, 30 + 30 | 50 | 0.9651 | 0.956 | 0.956 | 30,906 | 1.08 |
+| | floor 16, delta 12 rows, merged shortlist 30 | 50 | 0.9651 | 0.956 | 0.956 | 34,613 | 1.21 |
+| | **B**: floor 16, delta 10 rows, merged shortlist 20 | 50 | 0.9651 | 0.956 | 0.956 | 35,643 | 1.25 |
+| | **C**: stitched, `m` 32 | 47 | 0.9652 | 0.971 | 0.983 | 50,765 | 1.78 (1.42 over B) |
+| 5 percent block | A | 51 | 0.9662 | 0.986 | 0.984 | 27,938 | 1.00 |
+| | B (floor 16, 10 rows, merged 20) | 51 | 0.9659 | 0.969 | 0.973 | 35,229 | 1.26 |
+| | C | 49 | 0.9651 | 0.972 | 0.984 | 49,602 | 1.78 (1.41 over B) |
+| 15 percent random | A | 52 | 0.9656 | 0.970 | 0.972 | 26,123 | 1.00 |
+| | B | 53 | 0.9653 | 0.964 | 0.966 | 30,417 | 1.16 |
+| | C | 43 | 0.9662 | 0.965 | 0.976 | 50,304 | 1.93 (1.65 over B) |
+
+At `ef` about 50 the fourth-root rule already puts a 5 percent delta's beam at 31 to 32, so a floor of 16 and a floor of 32 are the same arm (the floor only matters above, where it was 64); the saving of arm B comes from the delta returning 10 rows and the merged rerank of 20, not from the floor. B costs the new rows 1.5 points of recall at 5 percent (0.956 against 0.972; the delta's beam is narrower), and is no better than C on any row.
+
+**What the fixed per-query work does to these ratios.** The in-process CPU per query (10 threads) at 5 percent is 351 microseconds for A, 281 for B, and 197 for C. If the server adds F microseconds of work per query that no arm removes, the ratios are (351 + F) / (281 + F) and so on. F was about 195 microseconds on G31's typed path (702 total against 507 of walk and rerank on two tiers), and nothing since has been measured that would move it much:
+
+| Delta | F (us) | B over A | C over A | C over B |
+|---|---:|---:|---:|---:|
+| 5 percent | 100 | 1.18 | 1.52 | 1.28 |
+| 5 percent | **195** | **1.15** | **1.39** | **1.21** |
+| 5 percent | 300 | 1.12 | 1.31 | 1.17 |
+| 15 percent | 100 | 1.13 | 1.62 | 1.43 |
+| 15 percent | **195** | **1.10** | **1.47** | **1.33** |
+| 15 percent | 300 | 1.09 | 1.37 | 1.26 |
+
+By the decision rule (B ships if it reaches 1.2 times and C beats B by under 1.15 times; C goes to production if it clears 1.2 times over A and 1.15 times over B), the projection at F of 195 is: **B does not reach 1.2 times (1.10 to 1.15), C clears both bars (1.39 to 1.47 over A, 1.21 to 1.33 over B), at every F up to 300.** The only F at which C misses 1.15 over B at 5 percent is above 363 microseconds. This is a projection from G31's F, not a server measurement.
+
+**Why the server A/B was not run.** The stitched walk exists only as an in-process structure over two graphs; serving it needs it inside the engine's warm-graph cache (one `Entry` per tier today, with its own row locations, scratch pool, cost model, and the effort controller's usable and trial logic), which is the production change the plan describes, not a flag. Three servers do not fit in the M4's 16 GB (each holds a 3.7 GB graph plus its caches; G32 ran two), the store needs fetching (26 GB, 35 minutes), and each promotion takes 20 to 30 minutes, so the A/B would not have fit what was left of the 3-hour box even with the engine work. What would settle it cheaply is F: one promoted server on the 5 percent delta store (arm A), its q/s and CPU per query at the harness's `ef`, against this harness's 351 microseconds.
+
 ### What this does not show
 
 - **It is an in-process measurement (rotation, walk, rerank), the convention of G46, not the HTTP full path.** The server adds fixed work per query (parsing, the WAL-tail check, building the response, the typed ID path, the scheduler) that the stitched walk does not remove. If that fixed work is F microseconds, the speedup is (360 + F) / (206 + F) at 5 percent (the two-tier and stitched CPU per query here are 360 and 206 microseconds at 10 threads): 1.49 at F 100, 1.38 at 200, 1.31 at 300, and 1.22 at 500. G31 measured about 195 microseconds of non-walk work per query on the typed path before the degree-48 graph, so the HTTP gain is probably 1.3 to 1.4 times, but that is an estimate. A server A/B (promote both graphs, 30 minutes) is the first step of the plan.
