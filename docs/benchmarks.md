@@ -24829,6 +24829,39 @@ The v0.1.111 binary and each stitched build ran alone on the M4 (about 25 to 40 
 
 Round G50b (review fixes, no new measurement): a hub keeps one stitch for each live plan (two slots, so a candidate's verify never replaces the serving stitch, and only the candidate's controller window restarts), a candidate's scope walks the candidate's trial, stale stitches are swept in `trim` and after evictions so their charge ends with the member's, and the background-stitch cooldown is per namespace.
 
+## Round G52: the unstitched gap after a delta graph installs (pool starvation, and bridges a finished graph can reuse)
+
+**Cause.** The stitch build runs on the build pool: two threads at background priority (SCHED_IDLE and nice 19 on Linux, the background QoS class on macOS). Under a saturating query load those threads get almost no CPU. In process on this VM (`bf-vector/examples/g52_starve.rs`: a 50,000-row hub, a 3,000-row delta, 128 dimensions, 16 query threads walking the hub):
+
+| Stitch build | Seconds |
+|---|---:|
+| 8 threads, idle machine | 0.18 |
+| 2 background-priority threads, 16 query threads | 139.6 |
+| 2 normal-priority threads, 16 query threads | 1.32 |
+| Reused from the first pass's stitch | 0.000004 |
+
+So it is pool starvation, not a queue behind other background work and not the 20-second cooldown (the cooldown only spaces retries after a refused build; it adds nothing while a build runs).
+
+**On the M4 server (arm A, v0.1.111's successor fc84206, one server alone, the NQ fixture with a 5 percent delta, 16 connections, `top_k` 10, IDs only):**
+
+| Event (UTC) | Time | Wait |
+|---|---|---:|
+| Delta first-pass graph installed | 19:44:55 | |
+| First-pass stitch built | 19:56:35 | 699.9 s |
+| Candidate (finished delta) stitch built, while the first pass serves | 20:04:07 | 451.5 s |
+| Swap to the finished delta graph | 20:04:58 | |
+
+The plan ran without a stitch for 700 s (14,815 q/s, against 17,493 stitched before the swap and 17,269 after, so about 15 percent slower). The candidate's stitch (built by the verify replay before the swap) took 451 s on the starved pool, so the swap waited that long; it did find a ready stitch, and the first poll after it showed one (0.4 s). Recall after the stitch served: 0.9619 at effort 54 (17,564 q/s); fresh set 0.9521 overall, 0.9693 for new embeddings, 0.9956 for rewritten rows, 0.9298 for other rows.
+
+**What changed.**
+- **Reuse (`Stitch::reuse`).** A stitch derives from the hub graph (its links, codes, one-bit codes, and entries) and from each delta's codes in row order. It never reads a delta's own links, which are all the second pass changes. A delta's first-pass and finished graphs share the same `Arc` of codes (`finish_staged`) and the same tier rows, so the finished graph's plan takes the first pass's bridges as they are (the bridge arrays are shared `Arc`s, charged once). The key is exact: the same hub graph object, the same codes allocation for each delta, equal tier rows and length, and a stitch that was built over exactly those graphs. A repack, a reorder, a recluster's rewrite, a different slab, or another hub graph has other codes or another hub, so it is refused and the stitch is built as before. The test builds both and compares every bridge array and the tail's one-bit rows (bit-identical), and then the walks (identical candidates).
+- **Before the swap.** `verify_finished` prepares the candidate's stitch again before `swap_in` (a no-op when the replay's is there), so the swap installs the stitch with it, reused at once or built while the old graph serves.
+- **Build priority.** Stitch builds run on their own two-thread normal-priority pool (`stitch_pool`), with the build's peak charged as before. Reuse needs no pool at all, but the first-pass stitch (a hub and a delta that have no earlier stitch to reuse) and a rebuilt delta still build, and under load they took 700 s on the background pool.
+
+**Tests** (`warm_graph/tests.rs`, `stitch.rs`): reuse is bit-identical to a build; it is refused for another hub, a delta rebuilt from the same rows, a reordered delta, shifted tier rows, a stitch built over other graphs, and a single graph; a finished delta installs its stitch with the build lock held (no build), shares the bridge bytes, and the same stitch serves after the swap; a delta rebuilt from its slab is stitched by a build, not by reuse. Full debug `cargo test --workspace`: 920 passed, 0 failed, 35 ignored.
+
+**What was not measured.** **The server arm B (this change on the M4) did not run, so the pass bar (a time without a stitch at least 3 times shorter under the same load) is not shown at server level.** The first attempt had its base graph retired by the economics gate (the heat stopped before the load saturated), and the second attempt's base-graph rebuild was starved by an IVF-speed load, so a two-graph plan never existed; the 26.8 GB fixture download (38 minutes) had used the time box. The in-process numbers above are the evidence: 139.6 s against 1.32 s for the same stitch on the same load, and 4 microseconds for reuse. A rerun should start the load right after the base graph's promotion and before the delta is written.
+
 ## Round RR11: a local drift bound cannot skip recluster's second-pass rows (killed at measure)
 
 Idea (Neon 12-01 #4): in pass 2 a row in leaf L is scored against N(L), L's 80 nearest leaves by refined center. With δ_j the distance

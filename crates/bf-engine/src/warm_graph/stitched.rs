@@ -20,7 +20,11 @@ pub(super) struct Stitched {
     members: Vec<std::sync::Weak<Entry>>,
     stitch: Stitch,
     scratch: Mutex<Vec<HotScratch>>,
-    _reservation: Reservation,
+    /// What the bridges and one-bit codes cost: shared with the stitch this one was reused from
+    /// (Round G52), so the bytes stay charged while either holds them.
+    _bridges: Arc<Reservation>,
+    /// The walk scratch this stitch retains.
+    _scratch: Reservation,
 }
 /// A shortlisted row's cluster, ordinal, and norm in its slab.
 type Located = (usize, usize, bf_vector::CosineNorm);
@@ -60,7 +64,12 @@ impl Stitched {
     /// Bytes this stitch holds: the bridges, the deltas' one-bit codes, and its scratch.
     #[cfg(test)]
     pub(super) fn reserved(&self) -> u64 {
-        self._reservation.0
+        self._bridges.0 + self._scratch.0
+    }
+    /// Whether the two stitches hold the same bridge bytes (one reused from the other).
+    #[cfg(test)]
+    pub(super) fn shares_bridges_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self._bridges, &other._bridges)
     }
     #[cfg(test)]
     pub(super) fn resident_bytes(&self) -> u64 {
@@ -79,7 +88,7 @@ pub(super) fn status(attribute: &str, hub: &Entry) -> Vec<serde_json::Value> {
                 "attribute": attribute,
                 "tiers": s.members.len(),
                 "resident_bytes": s.stitch.resident_bytes(),
-                "reserved_bytes": s._reservation.0,
+                "reserved_bytes": s._bridges.0 + s._scratch.0,
             })
         })
         .collect()
@@ -109,12 +118,10 @@ fn reservation(ordered: &Ordered, workers: usize, threads: usize) -> (u64, u64) 
         threads,
     )
 }
-/// Build the stitch of a plan, unless one is built or memory does not allow it. Builds run one at
-/// a time. `true` when the plan has a stitch on return.
-///
-/// The windows of the controllers whose plan changes restart: every member's for the serving plan
-/// (`candidate` is `None`), and only the candidate's for a plan a replay is verifying, so building
-/// it leaves the serving controller's samples alone.
+/// Stitch a plan, unless one is built or memory does not allow it: from the bridges of a stitch
+/// whose graphs this plan's replace when they cannot differ (see [`reuse`]), else by building them.
+/// Builds run one at a time. `true` when the plan has a stitch on return. `candidate` is the graph
+/// a replay is verifying in its tier's place (see [`install`] for the windows that restart).
 pub(super) async fn ensure(
     engine: &Engine,
     ordered: &Ordered,
@@ -127,12 +134,16 @@ pub(super) async fn ensure(
         return true;
     }
     let cache = &engine.0.hot_graph;
+    // Bridges that cannot differ need no build: no lock, no memory check, no pool.
+    if reuse(engine, ordered, candidate) {
+        return true;
+    }
     let _building = cache.stitching.lock().await;
     if find(ordered).is_some() {
         return true;
     }
     let workers = engine.0.config.query_concurrency.max(1);
-    let threads = pool().current_num_threads();
+    let threads = stitch_pool().current_num_threads();
     let (_, peak) = reservation(ordered, workers, threads);
     let limit = bf_alloc::memory_limit_bytes();
     let cap = limit.saturating_mul(4) / 5;
@@ -150,7 +161,7 @@ pub(super) async fn ensure(
     let started = Instant::now();
     let built = tokio::task::spawn_blocking(move || {
         let _running = running;
-        pool().install(|| {
+        stitch_pool().install(|| {
             let _busy = bf_alloc::busy();
             let graphs: Vec<&HotGraph> = members.iter().map(|e| &e.graph).collect();
             Stitch::new(&graphs, &|| stop.stopping() || overcommitted())
@@ -160,19 +171,109 @@ pub(super) async fn ensure(
     let Ok(Ok((stitch, stats))) = built else {
         return false;
     };
-    let graphs: Vec<&HotGraph> = ordered.iter().map(|(_, e)| &e.graph).collect();
-    let total: usize = graphs.iter().map(|g| g.len()).sum();
-    let actual = HotGraph::with_margin(
-        stitch.resident_bytes() + workers as u64 * Stitch::scratch_bytes(total) + (1 << 20),
-    );
+    let total: usize = ordered.iter().map(|(_, e)| e.graph.len()).sum();
+    let scratch = workers as u64 * Stitch::scratch_bytes(total);
+    let actual = HotGraph::with_margin(stitch.resident_bytes() + scratch + (1 << 20));
     // Charged exactly, even past the estimate (the memory is allocated: the next admission sees it).
     reserved.set(actual);
-    let stitched = Arc::new(Stitched {
-        members: ordered.iter().map(|(_, e)| Arc::downgrade(e)).collect(),
-        stitch,
-        scratch: Mutex::new(Vec::new()),
-        _reservation: reserved,
-    });
+    let scratch = reserved.split(scratch.min(actual));
+    install(
+        cache,
+        ordered,
+        candidate,
+        Stitched {
+            members: ordered.iter().map(|(_, e)| Arc::downgrade(e)).collect(),
+            stitch,
+            scratch: Mutex::new(Vec::new()),
+            _bridges: Arc::new(reserved),
+            _scratch: scratch,
+        },
+    );
+    tracing::info!(
+        tiers = ordered.len(),
+        rows = total,
+        seconds = started.elapsed().as_secs_f64(),
+        down_links = stats.down_links,
+        up_links = stats.up_links,
+        reserved_bytes = actual,
+        "warm graph tiers stitched"
+    );
+    true
+}
+/// Make a stitch of `ordered` out of one already held for the same hub, when only the deltas'
+/// own links differ (Round G52): a delta's first-pass graph and its finished graph carry the same
+/// codes in the same row order, and bridges are a function of the hub and those codes, so the
+/// finished graph's plan is stitched at once, with no build and no pool. `true` when it is.
+/// Anything else (another hub, a repack, a reorder, another slab) is `false`: build instead.
+fn reuse(engine: &Engine, ordered: &Ordered, candidate: Option<&Arc<Entry>>) -> bool {
+    let cache = &engine.0.hot_graph;
+    let sources: Vec<Arc<Stitched>> = {
+        let slot = ordered[0]
+            .1
+            .stitched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.iter().filter(|s| !s.stale()).cloned().collect()
+    };
+    for source in sources {
+        if source.members.len() != ordered.len() {
+            continue;
+        }
+        let Some(old): Option<Vec<Arc<Entry>>> = source
+            .members
+            .iter()
+            .map(std::sync::Weak::upgrade)
+            .collect()
+        else {
+            continue;
+        };
+        if !Arc::ptr_eq(&old[0], &ordered[0].1) {
+            continue;
+        }
+        let old_graphs: Vec<&HotGraph> = old.iter().map(|e| &e.graph).collect();
+        let new_graphs: Vec<&HotGraph> = ordered.iter().map(|(_, e)| &e.graph).collect();
+        let Some(stitch) = source.stitch.reuse(&old_graphs, &new_graphs) else {
+            continue;
+        };
+        let workers = engine.0.config.query_concurrency.max(1);
+        let total: usize = new_graphs.iter().map(|g| g.len()).sum();
+        let limit = bf_alloc::memory_limit_bytes();
+        let cap = limit.saturating_mul(4) / 5;
+        // Only the walk scratch is new memory: the bridges are the source's, and stay charged.
+        let Some(scratch) = Reservation::new(
+            workers as u64 * Stitch::scratch_bytes(total),
+            cap.saturating_sub(FOREGROUND.load(Ordering::Acquire)),
+        ) else {
+            return false;
+        };
+        install(
+            cache,
+            ordered,
+            candidate,
+            Stitched {
+                members: ordered.iter().map(|(_, e)| Arc::downgrade(e)).collect(),
+                stitch,
+                scratch: Mutex::new(Vec::new()),
+                _bridges: source._bridges.clone(),
+                _scratch: scratch,
+            },
+        );
+        tracing::info!(
+            tiers = ordered.len(),
+            rows = total,
+            "warm graph tiers stitched by reusing the bridges of the graphs they replace"
+        );
+        return true;
+    }
+    false
+}
+/// Put a finished stitch in its hub's slots and restart the windows of the controllers whose plan
+/// it changes.
+///
+/// The windows of the controllers whose plan changes restart: every member's for the serving plan
+/// (`candidate` is `None`, or a candidate already swapped in), and only the candidate's for a plan
+/// a replay is verifying, so installing it leaves the serving controller's samples alone.
+fn install(cache: &Cache, ordered: &Ordered, candidate: Option<&Arc<Entry>>, stitched: Stitched) {
     let ready = cache.ready_entries();
     let serves = ordered.iter().all(|(_, e)| ready.contains(&Arc::as_ptr(e)));
     // The plan the controller measured is not the plan that will serve: its window restarts, so
@@ -190,33 +291,20 @@ pub(super) async fn ensure(
             .quality
             .restart_window();
     }
-    {
-        // Another plan's stitch stays. When the hub is full, a stitch that is not the serving
-        // plan's goes first (the oldest of them), so verifying two candidates at once never
-        // pushes the serving stitch out; with none, the oldest goes.
-        let ready = cache.ready_entries();
-        let mut slot = ordered[0]
-            .1
-            .stitched
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        slot.retain(|s| !s.stale());
-        while slot.len() >= SLOTS {
-            let at = slot.iter().position(|s| !s.serving(&ready)).unwrap_or(0);
-            slot.remove(at);
-        }
-        slot.push(stitched);
+    // Another plan's stitch stays. When the hub is full, a stitch that is not the serving
+    // plan's goes first (the oldest of them), so verifying two candidates at once never
+    // pushes the serving stitch out; with none, the oldest goes.
+    let mut slot = ordered[0]
+        .1
+        .stitched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slot.retain(|s| !s.stale());
+    while slot.len() >= SLOTS {
+        let at = slot.iter().position(|s| !s.serving(&ready)).unwrap_or(0);
+        slot.remove(at);
     }
-    tracing::info!(
-        tiers = ordered.len(),
-        rows = total,
-        seconds = started.elapsed().as_secs_f64(),
-        down_links = stats.down_links,
-        up_links = stats.up_links,
-        reserved_bytes = actual,
-        "warm graph tiers stitched"
-    );
-    true
+    slot.push(Arc::new(stitched));
 }
 /// The nearest `k` rows of the whole plan, exactly reranked, as `(tier, row, distance)` with the
 /// tier's index in the plan's order, nearest first. `None` when the plan cannot answer.
