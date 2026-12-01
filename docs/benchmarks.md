@@ -24717,7 +24717,7 @@ The coordinator asked for a cheap arm first: **B** lowers the delta's beam floor
 | | B | 53 | 0.9653 | 0.964 | 0.966 | 30,417 | 1.16 |
 | | C | 43 | 0.9662 | 0.965 | 0.976 | 50,304 | 1.93 (1.65 over B) |
 
-At `ef` about 50 the fourth-root rule already puts a 5 percent delta's beam at 31 to 32, so a floor of 16 and a floor of 32 are the same arm (the floor only matters above, where it was 64); the saving of arm B comes from the delta returning 10 rows and the merged rerank of 20, not from the floor. B costs the new rows 1.5 points of recall at 5 percent (0.956 against 0.972; the delta's beam is narrower), and is no better than C on any row.
+At `ef` about 50 the fourth-root rule already puts a 5 percent delta's beam at 31 to 32, so a floor of 16 and a floor of 32 are the same arm (the floor only matters above, where it was 64); the saving of arm B comes from the delta returning 10 rows and the merged rerank of 20, not from the floor. B costs the new rows 1.6 points of recall at 5 percent (0.956 against 0.972; the delta's beam is narrower), and is no better than C on any row.
 
 **What the fixed per-query work does to these ratios.** The in-process CPU per query (10 threads) at 5 percent is 351 microseconds for A, 281 for B, and 197 for C. If the server adds F microseconds of work per query that no arm removes, the ratios are (351 + F) / (281 + F) and so on. F was about 195 microseconds on G31's typed path (702 total against 507 of walk and rerank on two tiers), and nothing since has been measured that would move it much:
 
