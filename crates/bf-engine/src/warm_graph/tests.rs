@@ -1361,13 +1361,34 @@ async fn shadowed_rows_stay_traversable_but_are_never_returned() {
             seen.sort_unstable();
             seen.dedup();
             assert_eq!(seen.len(), top_k, "no duplicate rows");
-            if top_k == 10 {
-                same_rows(got, want);
-            } else {
-                // The ID sets can differ at the very tail (graph recall); nearly all must match.
-                let want_ids = ids(&want);
-                let common = got_ids.iter().filter(|i| want_ids.contains(i)).count();
-                assert!(common * 100 >= top_k * 95, "recall {common}/{top_k}");
+            // The graph is approximate (degree 48 at the controller's own effort misses one of the
+            // ten nearest of these 2,500 random rows, so exact equality was luck of the build): at
+            // least nine in ten at top_k 10, and 95 percent at top_k 100, must match the control.
+            let want_ids = ids(&want);
+            let common = got_ids.iter().filter(|i| want_ids.contains(i)).count();
+            let bar = if top_k == 10 { 90 } else { 95 };
+            assert!(common * 100 >= top_k * bar, "recall {common}/{top_k}");
+            // Shadowing stays exact: a moved or overwritten row comes back only at its new (tail)
+            // position, so any row the graph returns that the control also returns carries the
+            // control's distance bit for bit, and 17, 40, and 41 appear only where the control
+            // has them. A leak of an old, shadowed position would differ here.
+            let dist = |rows: &Value, id: u64| {
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["id"].as_u64() == Some(id))
+                    .map(|r| r["$dist"].as_f64().unwrap().to_bits())
+            };
+            for &id in &got_ids {
+                if [17, 40, 41].contains(&id) {
+                    assert!(
+                        want_ids.contains(&id),
+                        "moved row {id} at a shadowed position"
+                    );
+                }
+                if want_ids.contains(&id) {
+                    assert_eq!(dist(&got, id), dist(&want, id), "row {id} distance");
+                }
             }
         }
     }
@@ -2239,9 +2260,9 @@ fn walk_beam_widens_with_the_filter_and_leaves_narrow_filters_to_the_scan() {
     // Narrower than 1 in 8 (and exactly 1 in 8): the scan answers.
     assert_eq!(walk_beam(10, 125_000, rows, 100), None);
     assert_eq!(walk_beam(10, 50_000, rows, 100), None);
-    // 50 percent: 80 * 10 / 0.5; 20 percent: 80 * 10 / 0.2.
-    assert_eq!(walk_beam(10, 500_000, rows, 100), Some(1_600));
-    assert_eq!(walk_beam(10, 200_000, rows, 100), Some(4_000));
+    // 50 percent: 40 * 10 / 0.5; 20 percent: 40 * 10 / 0.2.
+    assert_eq!(walk_beam(10, 500_000, rows, 100), Some(800));
+    assert_eq!(walk_beam(10, 200_000, rows, 100), Some(2_000));
     // Everything allowed still uses at least the calibrated beam.
     assert_eq!(walk_beam(1, 1_000_000, rows, 100), Some(100));
     // Larger pages and empty requests are not measured.

@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **The warm graph's out-degree is 48 instead of 32, and it answers a query about 1.2 times as fast, but it takes about 23 seconds longer to build.** On the 2,681,468-row NQ fixture on an Apple M4 (in process: query rotation, graph walk, and the exact rerank of 30 rows, 10 threads; three builds of the new graph against four of the old), the graph reaches recall@10 of 0.965 at `ef` 45 to 54 instead of 74 to 89 and 0.975 at `ef` 69 to 76 instead of 108 to 125, which is 51,500 instead of 43,000 queries per second on average at 0.965 (1.20 times) and 41,900 instead of 33,700 at 0.975 (1.24 times), because the one-bit screen makes the extra edges cheap. The graph's links grow by 64 bytes a row (172 MB on this fixture, 4.9 percent of the graph). A denser list needs a wider first-pass build beam (96, it was 64), so the first pass takes 53 seconds instead of 33 and the whole build 80 instead of 57. A tier's warm graph starts serving after the first pass, so it starts serving about 20 seconds later after an install. The serving effort controller now starts at 48 and may go as low as 32, a `top_k` above 30 widens its beam to 2 times `top_k` (it was 2.56), and a filtered search that walks the graph widens its beam by 40 times `top_k` over the filter's share (it was 80), because the denser graph reaches the same recall with narrower beams. Graphs live in memory, so a server that upgrades rebuilds each one at the new degree when its namespace next heats.
+
 ## [0.1.109] - 2026-12-01
 
 ### Fixed

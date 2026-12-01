@@ -24358,3 +24358,125 @@ still copies, and the loss of C55's layout. No `rv3-plan`.
 The one measurement that could reopen it: **a merge at 100M where the uploads are the bottleneck** (a slow or throttled link, not a 6 to 8 vCPU host). `BF_TRACE_STAGES` already records the build's `upload` stage;
 if the wait for the outstanding upload is over 30 percent of a merge's wall time, by-reference merges would pay there. If only the bytes matter, the no-format lever is the merge trigger itself (`MERGE_SHARE` 0.5 to a larger share rewrites the base less often),
 which trades query cost (the delta is scanned beside the base) and is untested here.
+
+## Round G46: a higher-degree warm graph with the one-bit screen (M4): passes the kill test, R 48 and R 64 run 1.34 to 1.48 times as fast as R 32 at matched recall
+
+**Question (Neon, `briefs/ideas/0125-neon.md` #1):** the production graph caps out-degree at 32, a choice made before the one-bit screen existed (G29 only lowered the degree, G33 and G35 only moved alpha at R 32). With the screen rejecting most neighbors cheaply, does a higher degree reach the answer in fewer hops, so fewer full SQ8 scores at matched recall, despite more screened edges? Kill line: no variant reaches 1.15 times in-process q/s at matched recall.
+
+**Setup:** the Apple M4 mini (16 GB, 10 cores), full BEIR NQ (2,681,468 rows, 1,024-d, 3,452 queries, `truth.npy`), release build of v0.1.107. `g46_degree` (`g43-experiment` feature; the code is kept on the round's branch, not in the production path) builds the production graph, then builds the other graphs over the same SQ8 and one-bit codes with a copy of the production builder (the same pass structure: random start, two passes over one shuffled order, beam 64 steered by Hamming distance, reciprocal prune, lists held to twice the degree until the final prune, and the two ring links). Only the degree and the alpha schedule vary. The walk is a copy of the serving walk that reads flat links of any stride, with the same one-bit screen, prefetching, and beam. Recall@10 is measured after the exact f16 rerank of 30 candidates (rows read from the corpus file). Matched points are the smallest `ef` whose recall reaches the target (found by bisection, so within 0.001 of it). Throughput: 10 threads, 3 seconds a point, 3 runs per point in alternating order, median shown, walk alone on prepared queries. One build per variant, so build-to-build noise (G33 saw about 0.005 of recall at a fixed `ef`) is not separated from the effect.
+
+"Production alphas" are the production schedule (pass 1 at 1.0, pass 2 at 1.2). "a1.2" means both passes at 1.2 (the brief's "alpha 1.2" for Neon's variants).
+
+**Build cost and memory** (graph build only, 10 threads, in process; the production builder's own finish took 81.2 s with the bit codes and medoid, and its R 32 build matches the 82.6 s control here):
+
+| Variant | Build s | Mean out-degree incl. ring links | Links MB | Links bytes per row |
+|---|---:|---:|---:|---:|
+| R 32 (control, production) | 82.6 | 32.2 | 367 | 137 |
+| R 48 | 85.4 | 42.4 | 539 | 201 |
+| R 64 | 90.0 | 47.3 | 711 | 265 |
+| R 48, a1.2 | 169.6 | 49.2 | 539 | 201 |
+| R 64, a1.2 | 238.0 | 64.9 | 711 | 265 |
+
+**Matched recall, work per query, and walk q/s:**
+
+| Target | Variant | `ef` | Recall@10 | Hops | Neighbor ids read | Screened | Scored | Walk q/s | vs R 32 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.965 | R 32 | 87 | 0.9654 | 98.3 | 3,226 | 1,947 | 708 | 48,606 | 1.000 |
+| 0.965 | R 48 | 48 | 0.9658 | 56.8 | 2,546 | 1,733 | 545 | 65,267 | 1.343 |
+| 0.965 | R 64 | 41 | 0.9656 | 49.0 | 2,557 | 1,804 | 529 | 67,210 | 1.383 |
+| 0.965 | R 48 a1.2 | 53 | 0.9658 | 61.6 | 3,032 | 2,065 | 589 | 57,932 | 1.192 |
+| 0.965 | R 64 a1.2 | 38 | 0.9665 | 45.6 | 2,970 | 2,249 | 518 | 64,292 | 1.323 |
+| 0.975 | R 32 | 130 | 0.9752 | 140.8 | 4,617 | 2,642 | 928 | 35,384 | 1.000 |
+| 0.975 | R 48 | 66 | 0.9751 | 74.5 | 3,334 | 2,176 | 660 | 51,955 | 1.468 |
+| 0.975 | R 64 | 58 | 0.9753 | 65.6 | 3,413 | 2,301 | 652 | 52,395 | 1.481 |
+| 0.975 | R 48 a1.2 | 79 | 0.9753 | 87.1 | 4,290 | 2,779 | 755 | 43,027 | 1.216 |
+| 0.975 | R 64 a1.2 | 53 | 0.9751 | 60.2 | 3,922 | 2,870 | 635 | 50,556 | 1.429 |
+
+Runs agree within about 1.5 percent (for example R 64 at 0.965: 67,210, 66,724, 67,689). The R 32 control at `ef` 100 reads recall 0.9698 against the production walk's 0.9692.
+
+**What it shows:**
+
+1. **Higher degree wins at matched recall.** R 48 and R 64 at the production alphas reach recall 0.965 at `ef` 48 and 41 against 87, and 0.975 at 66 and 58 against 130. Hops fall 42 to 53 percent, SQ8 scores fall 23 to 30 percent, and screened edges fall 7 to 18 percent too, because fewer hops means fewer expansions, so the screen sees fewer unseen neighbors in total. The neighbor ids read fall 21 to 28 percent. Neon's arithmetic (about half the `ef`, 40 to 45 percent fewer SQ8 dots) was close on `ef` and hops and optimistic on dots (23 to 30 percent).
+2. **R 48 gets most of it.** R 64 is 3 percent faster at 0.965 and 1 percent at 0.975, at twice the memory increment of R 48. The difference is inside run-to-run noise plus one build each.
+3. **Alpha 1.2 in the first pass is worse and slower to build.** The a1.2 variants are 0.83 to 0.97 times their production-alpha twins and take 2 to 2.6 times as long to build. The production schedule stays.
+4. **Full q/s (estimate, not measured):** G44 put the rotation and exact rerank at about 4 microseconds a query on this machine (full 37.8k against walk 44.7k at `ef` 100). Adding that to each variant gives about 1.30 times (R 64) and 1.40 times (R 64, 0.975) end to end in process.
+
+**Verdict:** the kill line (1.15 times) is passed by every production-alpha variant (1.34 to 1.48 times), and by the a1.2 variants too. Not killed. Build time rises 3 percent (R 48) or 9 percent (R 64), and the links grow 64 or 128 bytes a row. The production proposal is in the `g46-plan` message. Not measured in the first pass: recall at 10M (the diameter is larger there), `top_k` 100, the filtered walk, and a second build of each variant. The confirmation below covers all but 10M.
+
+### G46 confirmation: R 32 against R 48 in the same harness (second builds, `top_k` 100, filtered walks, full path)
+
+Same machine and harness (`g46_confirm`, the code is kept on the round's branch). Each degree is built twice at the production alphas, and the graphs are compared at matched recall. Exact truth for `top_k` 100 and the masks comes from a brute-force pass over the 500 first queries (masks are a hash of the row, so they are random, not the NQ categories).
+
+**1. Build-to-build spread.** Matched recall@10, walk q/s, three runs each:
+
+| Target | R 32 builds (ef; q/s) | R 48 builds (ef; q/s) | R 48 over R 32 (means) |
+|---:|---|---|---:|
+| 0.965 | 86, 49,203; 86, 48,956 | 53, 60,569; 53, 60,379 | 1.232 |
+| 0.975 | 128, 36,307; 137, 33,990 | 73, 47,775; 71, 48,576 | 1.371 |
+
+The first pass saw R 48 at `ef` 48 and 66 (1.34 and 1.47 times), the best of three R 48 builds, so the honest range is about 1.23 to 1.34 times at 0.965 and 1.37 to 1.47 times at 0.975. Build to build, the `ef` for a target moves by up to 10 percent (R 32 at 0.975: 128 and 137, q/s 6.8 percent apart), which is the noise G33 saw. Graph build seconds: R 32 76.2, 76.5, 78.0, and 82.6; R 48 85.4, 85.5, 85.7, and 93.5 (the last was run while I was also copying files), so about +10 percent (7 to 9 s at 2.68M).
+
+**2. `top_k` 100** (shortlist 150, the production plan; recall@100 against exact truth, 500 queries; walk q/s over all 3,452 queries):
+
+| Target recall@100 | R 32 builds (ef; q/s) | R 48 builds (ef; q/s) | R 48 over R 32 |
+|---:|---|---|---:|
+| 0.95 | 214, 23,307; 219, 22,711 | 150, 26,579; 153, 26,245 | 1.148 |
+| 0.96 | 272, 19,204; 266, 19,423 | 181, 22,715; 183, 22,502 | 1.171 |
+
+At the production beam of 256 (`plan` takes `max(calibrated, k * 2.56)`): R 32 recall 0.958 at 20,225 q/s, R 48 recall 0.973 at 17,068 q/s. The 256 floor is tuned to R 32 (Round G8), and at R 48 it over-searches: R 48 matches R 32's recall at beam 150 to 153. With the floor kept, `top_k` 100 gets slower (0.84 times); with it retuned to about `k * 1.5` it gains about 1.15 times.
+
+**3. Filtered post-filter walk.** The walk the engine uses for filters of 12.5 percent and wider widens the beam to `80 * k / share` (clamped), filters the beam, and reranks the first 30 survivors; narrower filters use the code scan, which reads no links. Recall@10 and walk q/s on one build each (second builds agree within 0.001 of recall and 1 percent of q/s at the production multiplier):
+
+| Selectivity | Multiplier | R 32 recall / q/s | R 48 recall / q/s |
+|---:|---:|---|---|
+| 50% | 80 (production) | 0.9976 / 3,467 | 0.9986 / 2,957 |
+| 50% | 40 | 0.9946 / 6,964 | 0.9978 / 5,977 |
+| 50% | 20 | 0.9890 / 13,400 | 0.9938 / 11,300 |
+| 25% | 80 | 0.9988 / 1,575 | 0.9992 / 1,372 |
+| 25% | 40 | 0.9968 / 3,465 | 0.9984 / 2,961 |
+| 25% | 20 | 0.9916 / 7,020 | 0.9960 / 5,984 |
+| 12% | 80 | 0.9994 / 593 | 0.9998 / 528 |
+| 12% | 40 | 0.9988 / 1,489 | 0.9990 / 1,298 |
+| 12% | 20 | 0.9950 / 3,305 | 0.9972 / 2,819 |
+| 10% | 80 | 0.9996 / 453 | 0.9996 / 409 |
+| 10% | 40 | 0.9984 / 1,191 | 0.9990 / 1,040 |
+| 10% | 20 | 0.9958 / 2,696 | 0.9978 / 2,322 |
+
+At the same beam R 48 is 0.85 to 0.88 times as fast with slightly higher recall (more edges per hop, and the beam is the cost). At matched recall it wins: R 48 at multiplier 40 equals or comes within 0.0006 of R 32 at 80 (0.9978 against 0.9976, 0.9984 against 0.9988, 0.9990 against 0.9994, 0.9990 against 0.9996) and runs 1.7 (50%), 1.9 (25%), 2.2 (12%), and 2.3 (10%) times as fast. The 80 was set at R 32 against IVF's recall (0.988 to 0.995, Round G27), and every setting here is above that. So the filtered walk gains only if the multiplier is retuned with the degree.
+
+**4. Full in-process path** (query rotation, walk, exact rerank of 30 rows gathered ahead, 3,452 queries):
+
+| Target | R 32 (ef; q/s) | R 48 (ef; q/s) | R 48 over R 32 |
+|---:|---|---|---:|
+| 0.965 | 86; 39,696 | 53; 47,011 | 1.184 |
+| 0.975 | 128; 30,795 | 73; 38,890 | 1.263 |
+
+The full path dilutes the walk gain to 1.18 and 1.26 times (against 1.23 and 1.37 for the walk alone on the same builds).
+
+**Engine note for the plan:** serving `ef` is calibrated per graph against IVF's recall, starting at `MIN` 64 in `effort.rs` ("twice the graph's maximum construction degree"). At R 48 the target recall is reached near `ef` 40 to 50, so a floor of 64 (let alone 96, if it kept following the degree) would erase part of the gain.
+
+### G46 on the current builder: degree 48 needs a wider first-pass beam (production builder, production entry, in process)
+
+The experiment harness above built graphs with the pre-G41 pass plan (beam 64 in both passes). Since then Round G41 cut the second pass to beam 24. `g46_real` (an example kept on the round's branch) builds with the tree's own `HotGraphBuilder::finish` and times the production entry `candidates_with_norms` with the exact rerank of 30 gathered rows (full in-process path), median of 3 runs of 3 seconds on 10 threads, on the same 2.68M NQ fixture and queries. The control is the v0.1.109 production graph (degree 32, beams 64 and 24).
+
+| Build | Degree | Beams | Build step s | `ef` at 0.965 | q/s | vs control | `ef` at 0.975 | q/s | vs control |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| Production (2 builds) | 32 | 64, 24 | 56.4, 56.6 | 85, 81 | 42,721; 43,644 | 1.00 | 118, 117 | 33,613; 33,728 | 1.00 |
+| As is (2 builds) | 48 | 64, 24 | 61.6, 62.0 | 62, 68 | 46,568; 45,437 | 1.04 to 1.09 | 91, 100 | 36,728; 35,104 | 1.04 to 1.09 |
+| | 48 | 64, 36 | 68.8 | 57 | 47,968 | 1.11 | 86 | 37,436 | 1.11 |
+| | 48 | 64, 64 | 94.4 | 53 | 48,294 | 1.12 | 75 | 39,172 | 1.16 |
+| | 48 | 80, 36 | 78.0 | 55 | 48,697 | 1.13 | 77 | 39,684 | 1.18 |
+| **Shipped** | 48 | **96, 24** | **79.2** | 52 | 51,619 | **1.20** | 76 | 40,818 | **1.21** |
+| | 48 | 96, 36 | 87.8 | 53 | 50,280 | 1.16 | 80 | 39,057 | 1.16 |
+| | 48 | 96, 48 | 94.1 | 45 | 53,836 | 1.25 | 61 | 45,055 | 1.34 |
+| | 48 | 128, 64 | 124.0 | 43 | 53,913 | 1.25 | 57 | 45,966 | 1.36 |
+| | 32 | 96, 48 | 84.9 | 71 | 46,130 | 1.07 | 114 | 34,179 | 1.01 |
+
+The control means are 43,183 and 33,670 q/s. At the current beams a degree-48 graph gains only 4 to 9 percent, because a beam of 24 in the second pass hands the prune too few candidates for 48 links (the first pass does the work, and beam 64 is thin for that many). A first beam of 96 restores most of the gain at +23 s of build (+40 percent). Repeat builds on the shipped plan and the control (full in-process path): the control's four builds read 43,004 q/s at 0.965 and 33,729 at 0.975 on average (spread 40,343 to 45,307, and `ef` 74 to 89, so the builds differ by up to 12 percent), the shipped plan's three read 51,503 (1.20 times) and 41,926 (1.24 times), each build above 1.15 times the control mean. The pass walls on the 2.68M tier (10 threads) are 32.6 and 33.0 s for the first pass at beam 64 against 53.0 and 53.0 s at beam 96, and 21.3 to 21.8 s against 24.2 and 24.6 s for the second; a tier's warm graph serves after the first pass (Round G41), so the wider beam delays first serving by about 20 s. The same wide beams barely help degree 32 (1.07 and 1.01 times), so the gain belongs to the degree. Shipped: degree 48 with beams 96 and 24. A second beam of 48 would add about 5 to 13 points of speed for 15 s more build.
+
+What changed with it, and what was measured at which builder:
+
+- The serving effort controller starts at 48 and may go as low as 32 (it started at, and was floored at, 64, twice the old degree); it still calibrates against IVF's recall, and the small-tier floor stays 64.
+- A `top_k` above 30 widens its beam to 2 `k` instead of 2.56 `k`. On the shipped builds (R32 beams 64 and 24, R48 beams 96 and 24, two builds each, 500 exact-truth queries), R32 at the old beam of 256 reads recall@100 of 0.9588 and 0.9570; R48 reads 0.9558 and 0.9564 at 175 (short of it), 0.9628 and 0.9623 at 200, and 0.9723 and 0.9717 at 256. So 200 is the smallest round factor that matches (about 183 would be the exact crossing).
+- A filtered search that walks the graph (filters of 12.5 percent and wider) widens its beam by 40 `k` over the filter's share instead of 80. On the shipped builds, recall@10 at multiplier 80 for R32 against 20, 30, 40, 50, and 60 for R48 (two builds each): at 50 percent 0.9968 and 0.9964 against 0.9926/0.9920, 0.9950/0.9952, **0.9964/0.9960**, 0.9978/0.9966, and 0.9982/0.9968; at 25 percent 0.9986 and 0.9980 against 0.9958/0.9954, 0.9978/0.9970, **0.9988/0.9980**, 0.9992/0.9980, and 0.9994/0.9986; at 12 percent 0.9994 and 0.9996 against 0.9976/0.9982, 0.9984/0.9990, **0.9984/0.9990**, 0.9994/0.9994, and 0.9996/0.9996. Multiplier 40 is within 0.001 of R32's at every filter and build (the 12 percent miss is exactly 0.0010 on one build) and 30 misses at 50 percent (0.0018 and 0.0012), so 40 is the smallest that meets the bar. At the same beam the filtered walk runs 0.85 to 0.88 times as fast, and at 40 against 80 it runs 1.7 to 2.3 times as fast (harness builds).
+- The `top_k` 100 and filtered recalls above are measured on the shipped builds, but the filtered rates are from the harness builds at the earlier pass plan (beam 64 in both passes). The full path through the HTTP server was not measured (the 26 GB NQ store was not on the Mac, and copying it ran at 5 to 12 MB/s in Round G40).

@@ -1,6 +1,6 @@
 use super::{
     HotGraph, check, quant,
-    vamana::{self, Neighbors},
+    vamana::{self, LINKS, Neighbors},
 };
 use crate::{Error, Result, rabitq::RaBitQ};
 use half::f16;
@@ -166,7 +166,7 @@ impl HotGraphBuilder {
         self.encode_seconds += started.elapsed().as_secs_f64();
         Ok(())
     }
-    /// Build one monolithic R32/L64 SQ8 Vamana graph, with two passes and bounded adjacency.
+    /// Build one monolithic degree-48 SQ8 Vamana graph, with two passes and bounded adjacency.
     /// Construction checks cancellation between source rows, graph points, and bounded phases.
     pub fn finish(self, cancelled: &(impl Fn() -> bool + Sync)) -> Result<HotGraph> {
         Ok(self.finish_with(&vamana::Plan::production(), cancelled)?.0)
@@ -260,7 +260,7 @@ impl HotGraphBuilder {
             let mut degrees = Vec::with_capacity(count);
             for (id, neighbors) in lists.enumerate() {
                 check(cancelled)?;
-                let mut row = [0; 34];
+                let mut row = [0; LINKS];
                 let mut used = neighbors.as_slice().len();
                 row[..used].copy_from_slice(neighbors.as_slice());
                 for other in [(id + 1) % count, (id + count - 1) % count] {

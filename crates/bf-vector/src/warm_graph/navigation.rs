@@ -1,4 +1,7 @@
-use super::binary::Bits;
+use super::{
+    binary::Bits,
+    vamana::{DEGREE, LINKS},
+};
 use std::cmp::Ordering;
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
@@ -58,7 +61,7 @@ impl Visited {
     }
 }
 /// Largest adjacency list a search can read: construction keeps up to twice the final degree.
-pub const MAX_LINKS: usize = 64;
+pub const MAX_LINKS: usize = 2 * DEGREE;
 #[derive(Clone, Copy)]
 struct BeamHit {
     hit: Hit,
@@ -124,7 +127,7 @@ impl Scratch {
     #[cfg(test)]
     pub fn search(
         &mut self,
-        links: &[[u32; 34]],
+        links: &[[u32; LINKS]],
         degrees: &[u8],
         entry: u32,
         ef: usize,
@@ -135,7 +138,7 @@ impl Scratch {
     #[allow(clippy::too_many_arguments)]
     pub fn search_prefetched(
         &mut self,
-        links: &[[u32; 34]],
+        links: &[[u32; LINKS]],
         degrees: &[u8],
         entry: u32,
         ef: usize,
@@ -299,7 +302,7 @@ mod tests {
         }
         pub fn search(
             &mut self,
-            links: &[[u32; 34]],
+            links: &[[u32; LINKS]],
             degrees: &[u8],
             entry: u32,
             ef: usize,
@@ -365,7 +368,7 @@ mod tests {
         let links = (0..n)
             .map(|_| std::array::from_fn(|_| next() % n as u32))
             .collect::<Vec<_>>();
-        let degrees = vec![34; n];
+        let degrees = vec![LINKS as u8; n];
         let distances = (0..n).map(|_| (next() % 41) as f32).collect::<Vec<_>>();
         for ef in [1, 7, 32, 80, 100, 256, n] {
             let mut actual = Scratch::new(n);
@@ -414,7 +417,7 @@ mod tests {
         let links = (0..n)
             .map(|_| std::array::from_fn(|_| (next() % n as u64) as u32))
             .collect::<Vec<_>>();
-        let degrees = vec![34; n];
+        let degrees = vec![LINKS as u8; n];
         let (mut screened, mut plain) = (Scratch::new(n), Scratch::new(n));
         let (mut kept, mut full) = (0, 0);
         for pass in 0..200 {
@@ -481,7 +484,9 @@ mod tests {
             .map(|i| std::array::from_fn(|j| (i + j + 1).min(n - 1) as u32))
             .collect::<Vec<_>>();
         let mut scratch = Scratch::new(n);
-        let (hits, _) = scratch.search(&links, &vec![34; n], 0, ef, |id| (n - id as usize) as f32);
+        let (hits, _) = scratch.search(&links, &vec![LINKS as u8; n], 0, ef, |id| {
+            (n - id as usize) as f32
+        });
         assert_eq!(
             hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             (n - ef..n).rev().map(|id| id as u32).collect::<Vec<_>>()
