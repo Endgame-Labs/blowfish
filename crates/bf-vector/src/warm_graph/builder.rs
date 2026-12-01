@@ -166,7 +166,7 @@ impl HotGraphBuilder {
         self.encode_seconds += started.elapsed().as_secs_f64();
         Ok(())
     }
-    /// Build one monolithic R32/L64 SQ8 Vamana graph, with two passes and bounded adjacency.
+    /// Build one monolithic degree-48 SQ8 Vamana graph, with two passes and bounded adjacency.
     /// Construction checks cancellation between source rows, graph points, and bounded phases.
     pub fn finish(self, cancelled: &(impl Fn() -> bool + Sync)) -> Result<HotGraph> {
         Ok(self.finish_with(&vamana::Plan::production(), cancelled)?.0)
