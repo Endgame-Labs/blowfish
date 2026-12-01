@@ -41,6 +41,7 @@ fn builder(first: u64, rows: usize, dims: usize) -> HotGraphBuilder {
     }
     b
 }
+#[cfg(target_os = "linux")]
 fn background() {
     // The engine's build pool on Linux: nice 19 and SCHED_IDLE.
     unsafe {
@@ -48,6 +49,11 @@ fn background() {
         let p = libc::sched_param { sched_priority: 0 };
         libc::sched_setscheduler(0, libc::SCHED_IDLE, &p);
     }
+}
+#[cfg(not(target_os = "linux"))]
+fn background() {
+    // Linux only: the macOS pool uses a QoS class this example does not set.
+    eprintln!("background priority is Linux only; the background arm runs at normal priority");
 }
 fn main() {
     let (base_n, delta_n, dims) = (env("BASE", 200_000), env("DELTA", 10_000), env("DIMS", 128));
