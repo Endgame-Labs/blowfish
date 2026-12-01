@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **`flush_cache` no longer returns while a background disk write still holds the cache.** A disk-cache write started behind a read signaled "finished" before it released its handle on the disk index, so a store dropped right after `flush_cache` kept its disk-bytes gauge for a moment longer. The write now releases the index first. Query results were never affected.
+
 ## [0.1.108] - 2026-12-01
 
 ### Changed
