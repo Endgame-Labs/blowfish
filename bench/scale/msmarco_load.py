@@ -50,11 +50,12 @@ def main():
     p.add_argument("--rows", type=int, default=1_000_000)
     p.add_argument("--batch", type=int, default=5000)
     p.add_argument("--inflight", type=int, default=4)
-    p.add_argument("--attrs", choices=["none", "plain", "filterable", "sparse", "bw34"], default="none",
+    p.add_argument("--attrs", choices=["none", "plain", "filterable", "sparse", "bw34", "bw41"], default="none",
                    help="add pop (float, 1000*u^4), ts, cat (id%%8), and pr (uint 0..100, uniform) from a hash of the id; "
                         "'plain' makes them non-filterable, 'filterable' filterable; "
                         "'sparse' is 'plain' plus sparse uint attributes (non-filterable, uniform 0..100, same hash family as pr): "
                         "m1 misses one row in 100,000 (id %% 100000 == 7), m50 half the rows, m90 nine in ten; "
+                        "'bw41' is 'filterable' plus uint pr2 (independent of pr) and prn (100 - pr, negatively correlated), both filterable; "
                         "'bw34' is 'sparse' with filterable int columns cat (id%%8) and cat2 ((id//8)%%5), for limit.per, and plain pop, pr, and m*")
     a = p.parse_args()
     url = f"{a.base_url}/v2/namespaces/{a.namespace}"
@@ -67,9 +68,12 @@ def main():
             if first:
                 body["schema"] = {"text": {"type": "string", "full_text_search": True}}
                 if a.attrs != "none":
-                    f = a.attrs == "filterable"
+                    f = a.attrs in ("filterable", "bw41")
                     for name, ty in (("pop", "float"), ("ts", "int"), ("cat", "int"), ("pr", "uint")):
                         body["schema"][name] = {"type": ty, "filterable": f or (a.attrs == "bw34" and name == "cat")}
+                    if a.attrs == "bw41":
+                        for name in ("pr2", "prn"):
+                            body["schema"][name] = {"type": "uint", "filterable": True}
                     if a.attrs == "bw34":
                         body["schema"]["cat2"] = {"type": "int", "filterable": True}
                     if a.attrs in ("sparse", "bw34"):
@@ -89,6 +93,8 @@ def main():
                 u = (h ^ (h >> 13)) % 1_000_003 / 1_000_003
                 row.update(pop=1000 * u ** 4, ts=1_600_000_000 + h % 100_000_000, cat=int(d["docid"]) % 8,
                            pr=zlib.crc32(b"pr" + d["docid"].encode()) % 101)
+                if a.attrs == "bw41":
+                    row.update(pr2=zlib.crc32(b"pr2" + d["docid"].encode()) % 101, prn=100 - row["pr"])
                 if a.attrs == "bw34":
                     row["cat2"] = (int(d["docid"]) // 8) % 5
                 if a.attrs in ("sparse", "bw34"):

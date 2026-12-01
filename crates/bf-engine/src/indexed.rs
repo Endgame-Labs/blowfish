@@ -1512,6 +1512,7 @@ async fn sum_finish(
     }
     let mut n = sum_text::first_list(k, plan.loose());
     let mut round = 0;
+    let started = std::time::Instant::now();
     while let Some(list) = n {
         let rounds = futures::future::try_join_all(
             segments
@@ -1519,6 +1520,7 @@ async fn sum_finish(
                 .map(|s| s.candidates(state, &plan, list, k, round > 0)),
         )
         .await?;
+        crate::ann::stage(started, &format!("sum round {round} list {list}"));
         // A segment that cannot prove its boosted rows needs the full scorer.
         let Some(rounds) = rounds.into_iter().collect::<Option<Vec<_>>>() else {
             break;
@@ -1580,6 +1582,18 @@ async fn sum_finish(
             .await;
         }
         n = sum_text::next_list(list, plan.docs.iter().any(|d| d.stream.is_some()));
+        // Several streams that no depth the ladder reaches can make enough (boosts that offset each
+        // other, so every row stays near the same total) would only repeat rounds the scan then
+        // repeats: go straight to it.
+        if let Some(kth) = sum_text::kth_total(&mut totals, k)
+            && let Some(bounds) = rounds
+                .iter()
+                .map(|r| r.depth_bounds)
+                .collect::<Option<Vec<_>>>()
+            && !(0..sum_text::DEPTHS.len()).any(|i| bounds.iter().all(|b| b[i] < kth))
+        {
+            n = None;
+        }
         // Scoring every matching row proves a row-wise term's rows only when the bound for rows
         // that match no text stays under the `k`th total already found, which it cannot when a
         // boost dominates the text (then the all-rows scorer is cheaper).
@@ -1645,7 +1659,9 @@ async fn prepare_scalar(
     // (see `sum_text`); the segments are hydrated after the tail has scored its documents.
     let sum_plan =
         if sum_of_text(q.rank_by.as_ref()) && !per && sum_text::first_list(k, false).is_some() {
-            sum_prepare(store, state, q, &clauses).await?
+            let opened = sum_prepare(store, state, q, &clauses).await?;
+            crate::ann::stage(segment_started, "sum prepare");
+            opened
         } else {
             None
         };
