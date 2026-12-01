@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.112] - 2026-12-01
+
 ### Changed
 
 - **A namespace with a delta tier answers a warm vector query from one walk across the base and the delta graphs, about 1.15 to 1.18 times as fast.** A base and its delta tiers used to walk each graph separately and rerank 30 rows per tier, and a delta holding 5 percent of the rows cost nearly as much as the base because its beam could not narrow. Now the graphs are joined by 32 links from each delta row into the base (and links back), and one beam, one shortlist of 30, and one exact rerank answer for the whole plan. On the 2,681,468-row NQ fixture with a 5 percent delta (134,072 rows) on an Apple M4, through the HTTP server with 16 connections at `top_k` 10: 17,704 queries per second against v0.1.111's 14,975 (1.18 times; about 1.15 times at equal recall, 0.9636 against 0.9619 to 0.9651), 1.48 times at `top_k` 100 (9,456 against 6,370 at recall@100 0.9586 against 0.9597). Rows next to the writes are found more often on the whole (recall@10 over queries near the delta's rows 0.957 against 0.873) but new embeddings that sit between existing rows are found 0.5 to 0.7 points less often (0.978 against 0.985). The bridges are built in the background in about 4 seconds, take 62 MB on a 3.9 GB base graph, and are rebuilt when a tier is replaced, and each tier answers from its own graph meanwhile. Filtered queries are unchanged. A single graph with no delta is 0.7 percent slower.
@@ -811,7 +813,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.111...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.112...HEAD
+[0.1.112]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.112
 [0.1.111]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.111
 [0.1.110]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.110
 [0.1.109]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.109
