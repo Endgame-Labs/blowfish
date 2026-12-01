@@ -2239,9 +2239,9 @@ fn walk_beam_widens_with_the_filter_and_leaves_narrow_filters_to_the_scan() {
     // Narrower than 1 in 8 (and exactly 1 in 8): the scan answers.
     assert_eq!(walk_beam(10, 125_000, rows, 100), None);
     assert_eq!(walk_beam(10, 50_000, rows, 100), None);
-    // 50 percent: 80 * 10 / 0.5; 20 percent: 80 * 10 / 0.2.
-    assert_eq!(walk_beam(10, 500_000, rows, 100), Some(1_600));
-    assert_eq!(walk_beam(10, 200_000, rows, 100), Some(4_000));
+    // 50 percent: 40 * 10 / 0.5; 20 percent: 40 * 10 / 0.2.
+    assert_eq!(walk_beam(10, 500_000, rows, 100), Some(800));
+    assert_eq!(walk_beam(10, 200_000, rows, 100), Some(2_000));
     // Everything allowed still uses at least the calibrated beam.
     assert_eq!(walk_beam(1, 1_000_000, rows, 100), Some(100));
     // Larger pages and empty requests are not measured.

@@ -17,7 +17,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use vamana::LINKS;
 pub use vamana::{Pass, PassProfile, Plan};
+/// Bytes of one flat link row.
+const LINK_ROW: usize = LINKS * 4;
 
 /// Rows of one scan chunk: the allowed rows split over two chunks per pool thread, but never
 /// below 8,192 rows, so a small scan stays on one thread and pays no fan-out.
@@ -54,7 +57,7 @@ pub struct HotGraph {
     phases: BuildPhases,
     dims: usize,
     rows: Vec<u32>,
-    links: Vec<[u32; 34]>,
+    links: Vec<[u32; LINKS]>,
     degrees: Vec<u8>,
     entries: Vec<u32>,
     codes: Arc<quant::Codes>,
@@ -87,7 +90,7 @@ impl HotGraph {
     /// Capacities retained by the graph, excluding allocator overhead and query scratch.
     pub fn resident_bytes(&self) -> u64 {
         (self.rows.capacity() * 4
-            + self.links.capacity() * 136
+            + self.links.capacity() * LINK_ROW
             + self.degrees.capacity()
             + self.entries.capacity() * 4
             + self.codes.values.capacity()
@@ -98,12 +101,12 @@ impl HotGraph {
     }
     /// Bytes a row adds that a graph does not share with the graph built from the same codes after
     /// another pass: its flat links, degree, row, node-table slot, and norm.
-    pub const OWN_BYTES_PER_ROW: u64 = 4 + 136 + 1 + 4 + 4;
+    pub const OWN_BYTES_PER_ROW: u64 = 4 + LINK_ROW as u64 + 1 + 4 + 4;
     /// Capacities this graph holds beyond the codes and one-bit codes it shares with the graph that
     /// a staged build goes on to return (see [`HotGraphBuilder::finish_staged`]).
     pub fn own_bytes(&self) -> u64 {
         (self.rows.capacity() * 4
-            + self.links.capacity() * 136
+            + self.links.capacity() * LINK_ROW
             + self.degrees.capacity()
             + self.entries.capacity() * 4
             + self.norms.capacity() * 4

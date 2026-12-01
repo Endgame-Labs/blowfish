@@ -1,7 +1,15 @@
 //! Paired query recall controls effort; common query difficulty cancels in the difference.
 use std::collections::VecDeque;
 
-const MIN: usize = 64; // Twice the graph's maximum construction degree.
+/// The lowest effort the controller serves. Round G46: at degree 48 a graph reaches IVF's recall
+/// (0.96) near `ef` 40 to 50, so the floor sits below that (it was 64, twice the degree 32).
+const MIN: usize = 32;
+/// Where a fresh graph's controller starts: near the effort a degree-48 graph needs for IVF's
+/// recall on NQ, so it settles in the fewest steps (a graph that falls short climbs by a fifth,
+/// one that clears IVF steps down by a fifth).
+const START: usize = 48;
+/// The narrowest beam a small tier walks (Round G32 measured deltas with this floor).
+const TIER_FLOOR: usize = 64;
 const MAX: usize = 4096;
 const FIRST: usize = 32;
 pub(super) const WINDOW: usize = 512;
@@ -15,7 +23,7 @@ pub(super) const WINDOW: usize = 512;
 /// or more walks at `ef` itself.
 pub(super) fn tier_ef(rows: usize, ef: usize) -> usize {
     let share = (rows as f64 / 1_000_000.).min(1.).powf(0.25);
-    ((ef as f64 * share).ceil() as usize).clamp(MIN.min(ef), ef)
+    ((ef as f64 * share).ceil() as usize).clamp(TIER_FLOOR.min(ef), ef)
 }
 #[derive(Clone)]
 pub(super) struct Effort {
@@ -34,7 +42,7 @@ pub(super) struct Update {
 impl Effort {
     pub fn new() -> Self {
         Self {
-            trial: MIN,
+            trial: START,
             serving: None,
             validated: false,
             bad: 0,
@@ -55,7 +63,7 @@ impl Effort {
     }
     /// True before any observation has moved or accepted anything: a controller just created.
     pub fn is_fresh(&self) -> bool {
-        self.serving.is_none() && self.trial == MIN && self.bad == 0 && self.samples.is_empty()
+        self.serving.is_none() && self.trial == START && self.bad == 0 && self.samples.is_empty()
     }
     /// True once the controller has measured or accepted something: it holds samples, a serving
     /// effort, or a failed lower bound. A controller that only `start_at` an inherited effort has
@@ -306,8 +314,9 @@ mod tests {
         let mut f = Effort::new();
         f.start_at(1);
         assert_eq!(f.trial, MIN);
-        f.start_at(MAX * 2);
-        assert_eq!(f.trial, MAX, "bounded");
+        let mut g = Effort::new();
+        g.start_at(MAX * 2);
+        assert_eq!(g.trial, MAX, "bounded");
     }
     /// Round G40b: a lucky full window (a point estimate above IVF whose lower bound is well
     /// below it) is accepted by a fresh walk but not by one that started at an inherited effort.
@@ -348,10 +357,14 @@ mod tests {
         assert_eq!(tier_ef(2_681_468, 125), 125);
         assert_eq!(tier_ef(1_000_000, 100), 100);
         let delta = tier_ef(134_073, 100);
-        assert!((MIN..100).contains(&delta), "{delta}");
+        assert!((TIER_FLOOR..100).contains(&delta), "{delta}");
         assert_eq!(tier_ef(134_073, 125), 76);
-        assert_eq!(tier_ef(500, 100), MIN, "never below the construction floor");
-        assert_eq!(tier_ef(500, MIN), MIN);
+        assert_eq!(
+            tier_ef(500, 100),
+            TIER_FLOOR,
+            "never below the small-tier floor"
+        );
+        assert_eq!(tier_ef(500, TIER_FLOOR), TIER_FLOOR);
         let mut last = 0;
         for rows in [1_000, 10_000, 100_000, 1_000_000, 10_000_000] {
             let ef = tier_ef(rows, 200);
@@ -453,7 +466,7 @@ mod tests {
         for _ in 0..8 {
             e.observe(0., 1.);
         }
-        assert_eq!(e.trial, MIN);
+        assert_eq!(e.trial, START);
         assert!(e.serving.is_none());
         e.trial = 128;
         e.samples.clear();
@@ -499,7 +512,7 @@ mod tests {
                 assert!(e.serving.is_none(), "accepted at {n} samples");
             }
         }
-        assert_eq!(e.serving, Some(MIN));
+        assert_eq!(e.serving, Some(START));
     }
 
     #[test]
