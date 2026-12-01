@@ -43,6 +43,13 @@ impl Stitched {
                 .zip(ordered)
                 .all(|(weak, (_, entry))| std::sync::Weak::as_ptr(weak) == Arc::as_ptr(entry))
     }
+    /// Whether every member is a ready graph of the cache: the plan that serves, as opposed to
+    /// one a replay is verifying with a candidate graph that is not swapped in yet.
+    fn serving(&self, ready: &[*const Entry]) -> bool {
+        self.members
+            .iter()
+            .all(|m| ready.contains(&std::sync::Weak::as_ptr(m)))
+    }
     fn stale(&self) -> bool {
         self.members.iter().any(|m| m.strong_count() == 0)
     }
@@ -166,10 +173,14 @@ pub(super) async fn ensure(
         scratch: Mutex::new(Vec::new()),
         _reservation: reserved,
     });
+    let ready = cache.ready_entries();
+    let serves = ordered.iter().all(|(_, e)| ready.contains(&Arc::as_ptr(e)));
     // The plan the controller measured is not the plan that will serve: its window restarts, so
-    // the next samples measure the stitched walk.
+    // the next samples measure the stitched walk. A plan that serves (a candidate already swapped
+    // in counts) restarts every member's, the hub's shared controller included, so a window never
+    // mixes per-tier and stitched samples.
     for (_, entry) in ordered {
-        if candidate.is_some_and(|c| !Arc::ptr_eq(c, entry)) {
+        if !serves && candidate.is_some_and(|c| !Arc::ptr_eq(c, entry)) {
             continue;
         }
         entry
@@ -180,7 +191,10 @@ pub(super) async fn ensure(
             .restart_window();
     }
     {
-        // Another plan's stitch stays: the oldest goes when the hub is full.
+        // Another plan's stitch stays. When the hub is full, a stitch that is not the serving
+        // plan's goes first (the oldest of them), so verifying two candidates at once never
+        // pushes the serving stitch out; with none, the oldest goes.
+        let ready = cache.ready_entries();
         let mut slot = ordered[0]
             .1
             .stitched
@@ -188,7 +202,8 @@ pub(super) async fn ensure(
             .unwrap_or_else(|e| e.into_inner());
         slot.retain(|s| !s.stale());
         while slot.len() >= SLOTS {
-            slot.remove(0);
+            let at = slot.iter().position(|s| !s.serving(&ready)).unwrap_or(0);
+            slot.remove(at);
         }
         slot.push(stitched);
     }

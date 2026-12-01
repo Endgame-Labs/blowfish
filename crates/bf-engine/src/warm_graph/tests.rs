@@ -4183,3 +4183,140 @@ async fn evicting_a_delta_frees_the_stitch_bytes() {
     assert_eq!(RESERVED.load(Ordering::Acquire), held - bytes);
     cleanup_stitching(f).await;
 }
+
+/// A copy of the fixture's delta graph (a candidate for its tier that is not installed), built
+/// with the entry's `installed_at` moved `age` into the past.
+async fn delta_copy(f: &Stitching, age: Duration) -> Arc<Entry> {
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let mut entry = admitted_entry(&f.e, &state.ann_tiers["vector"][1]).await;
+    entry.installed_at = Instant::now() - age;
+    Arc::new(entry)
+}
+fn plan_of(f: &Stitching, delta: &Arc<Entry>) -> stitched::Ordered {
+    stitched::ordered(vec![f.base.clone(), delta.clone()])
+}
+fn held_by_hub(f: &Stitching, plans: &[&stitched::Ordered]) -> Vec<bool> {
+    plans
+        .iter()
+        .map(|p| {
+            f.base
+                .stitched
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.members_match(p))
+        })
+        .collect()
+}
+
+/// Round G51: a hub full of stitches evicts a plan that is not serving first, so verifying
+/// candidates one after another never pushes the serving plan's stitch out (the rebuild thrash).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_hub_evicts_candidate_stitches_before_the_serving_one() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    let (second, third) = (
+        delta_copy(&f, Duration::ZERO).await,
+        delta_copy(&f, Duration::ZERO).await,
+    );
+    let (serving, p2, p3) = (f.ordered(), plan_of(&f, &second), plan_of(&f, &third));
+    assert!(stitched::ensure(&f.e, &serving, None).await);
+    assert!(stitched::ensure(&f.e, &p2, Some(&second)).await);
+    assert_eq!(held_by_hub(&f, &[&serving, &p2, &p3]), [true, true, false]);
+    // A third plan: the oldest was the serving one, but the candidate goes.
+    assert!(stitched::ensure(&f.e, &p3, Some(&third)).await);
+    assert_eq!(held_by_hub(&f, &[&serving, &p2, &p3]), [true, false, true]);
+    // And again, with the candidate the oldest of the three plans ever built.
+    let fourth = delta_copy(&f, Duration::ZERO).await;
+    let p4 = plan_of(&f, &fourth);
+    assert!(stitched::ensure(&f.e, &p4, Some(&fourth)).await);
+    assert_eq!(held_by_hub(&f, &[&serving, &p3, &p4]), [true, false, true]);
+    cleanup_stitching(f).await;
+}
+
+/// Round G51: a stitch of the serving plan restarts the hub's shared window even when a delta
+/// (a Walk swap's entry) is the candidate that asked, so the window never mixes per-tier and
+/// stitched samples; a plan still being verified leaves the serving window alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serving_stitch_restarts_the_hubs_window_after_a_walk_swap() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    let fill = |entry: &Arc<Entry>| {
+        let mut c = entry.calibration.lock().unwrap();
+        c.quality.start_at(100);
+        for _ in 0..8 {
+            c.quality.observe(1., 1.);
+        }
+        assert!(c.quality.len() > 0);
+    };
+    let window = |entry: &Arc<Entry>| entry.calibration.lock().unwrap().quality.len();
+    let candidate = delta_copy(&f, Duration::ZERO).await;
+    fill(&f.base);
+    fill(&candidate);
+    // A plan with a candidate that is not installed restarts the candidate's window only.
+    assert!(stitched::ensure(&f.e, &plan_of(&f, &candidate), Some(&candidate)).await);
+    assert_eq!(window(&candidate), 0);
+    assert!(window(&f.base) > 0, "the serving window is not touched");
+    // The serving plan, asked for by the delta as in a Walk replay: the hub's window restarts too.
+    fill(&f.delta);
+    assert!(stitched::ensure(&f.e, &f.ordered(), Some(&f.delta)).await);
+    assert_eq!(
+        window(&f.base),
+        0,
+        "the leader's window holds no per-tier samples"
+    );
+    assert_eq!(window(&f.delta), 0);
+    cleanup_stitching(f).await;
+}
+
+/// Round G51: `trim` and `make_room` sweep the stitches of a graph they did not evict themselves
+/// (a replaced member), through their own calls and not a direct `sweep_stitches()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trim_and_make_room_sweep_stale_stitches() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    let slots = |f: &Stitching| f.base.stitched.lock().unwrap().len();
+    assert!(stitched::ensure(&f.e, &f.ordered(), None).await);
+    // trim: a member dies, its stitch lingers (nothing looked), then trim drops it.
+    let doomed = delta_copy(&f, Duration::ZERO).await;
+    assert!(stitched::ensure(&f.e, &plan_of(&f, &doomed), Some(&doomed)).await);
+    assert_eq!(slots(&f), 2);
+    drop(doomed);
+    assert_eq!(slots(&f), 2, "a stale stitch stays until something sweeps");
+    trim();
+    assert_eq!(slots(&f), 1, "trim swept it");
+    // make_room: it evicts an old ready graph, the member of the second stitch, and sweeps.
+    let old = delta_copy(&f, Duration::from_secs(700)).await;
+    let key = Key {
+        tier: format!("{}-old", f.delta_key.tier),
+        ..f.delta_key.clone()
+    };
+    {
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 0.001;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(old.clone());
+        f.e.0.hot_graph.entries.lock().unwrap().insert(key, heat);
+    }
+    assert!(stitched::ensure(&f.e, &plan_of(&f, &old), Some(&old)).await);
+    assert_eq!(slots(&f), 2);
+    drop(old);
+    assert_eq!(
+        slots(&f),
+        2,
+        "the cache's ready graph keeps the member alive"
+    );
+    make_room(u64::MAX / 2, 1e18);
+    assert_eq!(
+        slots(&f),
+        1,
+        "make_room evicted the member and swept its stitch"
+    );
+    cleanup_stitching(f).await;
+}
