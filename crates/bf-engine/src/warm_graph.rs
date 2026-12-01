@@ -370,8 +370,9 @@ struct Entry {
     /// The bytes of a string ID table beyond the 16 a row the graph's reservation already holds.
     ids_extra: Arc<std::sync::OnceLock<Reservation>>,
     /// The bridges that join this graph, when it is the hub of a plan, to its delta tiers (Round
-    /// G50). Derived: it goes with this entry, and a stale one is dropped when it is found.
-    stitched: Mutex<Option<Arc<stitched::Stitched>>>,
+    /// G50). Derived: it goes with this entry, and one for each live plan it serves in
+    /// (at most two), and a stale one is dropped when it is found, swept, or trimmed.
+    stitched: Mutex<Vec<Arc<stitched::Stitched>>>,
 }
 /// The row-to-ID table of a tier, its build flag, and its extra charge: the same for every graph
 /// built over one tier, so the finished graph that replaces a first-pass graph keeps them (Round G41).
@@ -424,7 +425,7 @@ impl Entry {
             ids_started,
             ids_extra,
             pending_cost: Mutex::default(),
-            stitched: Mutex::new(None),
+            stitched: Mutex::new(Vec::new()),
         }
     }
 }
@@ -493,9 +494,9 @@ pub(crate) struct Cache {
     /// replacements so that a new graph is calibrated at once by replaying them.
     banks: Mutex<BTreeMap<String, BTreeMap<String, Bank>>>,
     /// One stitch build at a time (Round G50), and the earliest the next background attempt may
-    /// start (a failed attempt waits, so a plan that cannot be stitched costs no CPU per query).
+    /// start per namespace (a failed attempt waits, so a plan that cannot be stitched costs no CPU per query).
     stitching: tokio::sync::Mutex<()>,
-    stitch_next: Mutex<Instant>,
+    stitch_next: Mutex<BTreeMap<String, Instant>>,
 }
 /// The most queries a bank keeps: eight full windows of the effort controller (Round G40b). A
 /// window reads independent queries, and the same graph answers a repeated query the same way,
@@ -914,6 +915,7 @@ impl Scope {
         }
         drop(entries);
         drop(retired);
+        self.cache.sweep_stitches();
     }
 }
 fn current() -> Option<Scope> {
@@ -942,7 +944,7 @@ impl Cache {
             foreground: Arc::new(Foreground::new(foreground)),
             banks: Default::default(),
             stitching: Default::default(),
-            stitch_next: Mutex::new(Instant::now()),
+            stitch_next: Mutex::new(BTreeMap::new()),
         }
     }
     pub(crate) fn scoped(&self) -> Self {
@@ -952,7 +954,7 @@ impl Cache {
             foreground: self.foreground.clone(),
             banks: Default::default(),
             stitching: Default::default(),
-            stitch_next: Mutex::new(Instant::now()),
+            stitch_next: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1050,6 +1052,17 @@ impl Cache {
         heirs.into_iter().map(|(k, (_, v))| (k, v)).collect()
     }
     /// Drop the heat of idle tiers and of this namespace's replaced ones.
+    /// Drop the stitches whose member graph is gone from every ready hub, so their charge ends
+    /// with the member's (Round G50b).
+    fn sweep_stitches(&self) {
+        let ready: Vec<Arc<Entry>> = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.values().filter_map(|h| h.ready.clone()).collect()
+        };
+        for entry in ready {
+            stitched::sweep(&entry);
+        }
+    }
     fn prune_locked(
         entries: &mut BTreeMap<Key, Heat>,
         ns: &str,
@@ -1349,7 +1362,7 @@ impl Cache {
         }
         cache.release_banks(gone);
         if let Some(entries) = stitch_plan {
-            stitched::schedule(engine, entries);
+            stitched::schedule(engine, ns, entries);
         }
         // Only a namespace with heat (a tier on its way to a graph) is banked, and with no lock held.
         if banking && let Some((attribute, _)) = eligible {
@@ -3209,10 +3222,11 @@ impl Engine {
         let stitched = entries
             .iter()
             .filter(|(k, _)| k.namespace == namespace)
-            .filter_map(|(k, h)| {
+            .flat_map(|(k, h)| {
                 h.ready
                     .as_ref()
-                    .and_then(|e| stitched::status(&k.attribute, e))
+                    .map(|e| stitched::status(&k.attribute, e))
+                    .unwrap_or_default()
             })
             .collect::<Vec<_>>();
         serde_json::json!({"graphs":graphs,"stitched":stitched,"answered":self.0.hot_graph.answers.load(Ordering::Relaxed),"process_reserved_bytes":RESERVED.load(Ordering::Relaxed)})
@@ -3289,9 +3303,6 @@ fn memory_available(bytes: u64) -> bool {
 /// Whole-graph eviction under process pressure, lowest predicted CPU benefit first. A scoped
 /// engine shares its parent's foreground budgets, but owns its graph identities independently.
 fn trim() {
-    if !overcommitted() {
-        return;
-    }
     let caches = {
         let mut registry = CACHES.lock().unwrap_or_else(|e| e.into_inner());
         registry.retain(|c| c.strong_count() > 0);
@@ -3300,6 +3311,13 @@ fn trim() {
             .filter_map(std::sync::Weak::upgrade)
             .collect::<Vec<_>>()
     };
+    // A stitch whose member was replaced or evicted holds charge for nothing.
+    for cache in &caches {
+        cache.sweep_stitches();
+    }
+    if !overcommitted() {
+        return;
+    }
     let mut choices = Vec::new();
     for cache in caches {
         let entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -3329,6 +3347,7 @@ fn trim() {
             })
         };
         drop(retired);
+        cache.sweep_stitches();
     }
 }
 
@@ -3386,6 +3405,7 @@ fn make_room(bytes: u64, benefit_per_byte: f64) {
             })
         };
         drop(retired);
+        cache.sweep_stitches();
     }
 }
 

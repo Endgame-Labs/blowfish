@@ -24826,3 +24826,5 @@ Two fixes the coordinator asked for did nothing measurable here. **Seeding the b
 ### Run notes
 
 The v0.1.111 binary and each stitched build ran alone on the M4 (about 25 to 40 minutes each from start to the end of a steady run: the 10-minute heat gate, the base graph, the delta's own heat gate and build). The fixture and every store were deleted from the M4 with the run directory (`cjk-dicts` kept). Nothing of mine runs there. No EC2 and no bucket writes: the fixture was copied through short-lived presigned URLs (26.8 GB, about $2.4 of S3 transfer). Harness: `g50_delta.py`, `g50_truth.py`, `g50_fresh.py`, `g50_ab.py`, and a cache-size switch in `g30_promote.py`.
+
+Round G50b (review fixes, no new measurement): a hub keeps one stitch for each live plan (two slots, so a candidate's verify never replaces the serving stitch, and only the candidate's controller window restarts), a candidate's scope walks the candidate's trial, stale stitches are swept in `trim` and after evictions so their charge ends with the member's, and the background-stitch cooldown is per namespace.

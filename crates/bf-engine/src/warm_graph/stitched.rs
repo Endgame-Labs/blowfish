@@ -60,30 +60,35 @@ impl Stitched {
         self.stitch.resident_bytes()
     }
 }
-/// The diagnostics of the stitch a hub entry holds, for the status endpoint.
-pub(super) fn status(attribute: &str, hub: &Entry) -> Option<serde_json::Value> {
+/// The most stitches a hub holds: the plan that serves and the plan a replay is verifying.
+const SLOTS: usize = 2;
+/// The diagnostics of the stitches a hub entry holds, for the status endpoint.
+pub(super) fn status(attribute: &str, hub: &Entry) -> Vec<serde_json::Value> {
     let slot = hub.stitched.lock().unwrap_or_else(|e| e.into_inner());
-    let s = slot.as_ref().filter(|s| !s.stale())?;
-    Some(serde_json::json!({
-        "attribute": attribute,
-        "tiers": s.members.len(),
-        "resident_bytes": s.stitch.resident_bytes(),
-        "reserved_bytes": s._reservation.0,
-    }))
+    slot.iter()
+        .filter(|s| !s.stale())
+        .map(|s| {
+            serde_json::json!({
+                "attribute": attribute,
+                "tiers": s.members.len(),
+                "resident_bytes": s.stitch.resident_bytes(),
+                "reserved_bytes": s._reservation.0,
+            })
+        })
+        .collect()
+}
+/// Drop the stitches of `hub` that have a replaced or evicted member: their bridges point at
+/// nothing, and the charge goes now.
+pub(super) fn sweep(hub: &Entry) {
+    let mut slot = hub.stitched.lock().unwrap_or_else(|e| e.into_inner());
+    slot.retain(|s| !s.stale());
 }
 /// The stitch of exactly these entries, if one is built.
 pub(super) fn find(ordered: &Ordered) -> Option<Arc<Stitched>> {
     let hub = &ordered.first()?.1;
     let mut slot = hub.stitched.lock().unwrap_or_else(|e| e.into_inner());
-    match slot.as_ref() {
-        Some(s) if s.matches(ordered) => Some(s.clone()),
-        // A member was replaced: its bridges point at nothing, and the charge goes now.
-        Some(s) if s.stale() => {
-            *slot = None;
-            None
-        }
-        _ => None,
-    }
+    slot.retain(|s| !s.stale());
+    slot.iter().find(|s| s.matches(ordered)).cloned()
 }
 /// What a stitch of `ordered` is charged: `(retained, peak)` (see [`Stitch::reservation`]).
 fn reservation(ordered: &Ordered, workers: usize, threads: usize) -> (u64, u64) {
@@ -99,7 +104,15 @@ fn reservation(ordered: &Ordered, workers: usize, threads: usize) -> (u64, u64) 
 }
 /// Build the stitch of a plan, unless one is built or memory does not allow it. Builds run one at
 /// a time. `true` when the plan has a stitch on return.
-pub(super) async fn ensure(engine: &Engine, ordered: &Ordered) -> bool {
+///
+/// The windows of the controllers whose plan changes restart: every member's for the serving plan
+/// (`candidate` is `None`), and only the candidate's for a plan a replay is verifying, so building
+/// it leaves the serving controller's samples alone.
+pub(super) async fn ensure(
+    engine: &Engine,
+    ordered: &Ordered,
+    candidate: Option<&Arc<Entry>>,
+) -> bool {
     if ordered.len() < 2 {
         return false;
     }
@@ -156,6 +169,9 @@ pub(super) async fn ensure(engine: &Engine, ordered: &Ordered) -> bool {
     // The plan the controller measured is not the plan that will serve: its window restarts, so
     // the next samples measure the stitched walk.
     for (_, entry) in ordered {
+        if candidate.is_some_and(|c| !Arc::ptr_eq(c, entry)) {
+            continue;
+        }
         entry
             .calibration
             .lock()
@@ -163,11 +179,19 @@ pub(super) async fn ensure(engine: &Engine, ordered: &Ordered) -> bool {
             .quality
             .restart_window();
     }
-    *ordered[0]
-        .1
-        .stitched
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(stitched);
+    {
+        // Another plan's stitch stays: the oldest goes when the hub is full.
+        let mut slot = ordered[0]
+            .1
+            .stitched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.retain(|s| !s.stale());
+        while slot.len() >= SLOTS {
+            slot.remove(0);
+        }
+        slot.push(stitched);
+    }
     tracing::info!(
         tiers = ordered.len(),
         rows = total,
@@ -318,19 +342,31 @@ pub(super) fn plan_for(
     {
         return None;
     }
-    // One effort serves the plan: every member holds the shared controller's state.
-    let mut ef = 0;
+    // One effort serves the plan. A scope verifying a candidate walks at the candidate's trial
+    // (its controller is the one the samples feed); otherwise the hub's controller leads.
+    let leader = scope
+        .and_then(|s| s.candidate.as_ref())
+        .and_then(|(_, c)| ordered.iter().find(|(_, e)| Arc::ptr_eq(e, c)))
+        .map_or(&ordered[0].1, |(_, e)| e);
     for (_, entry) in &ordered {
-        let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
-        if !trial && !c.usable {
+        if !trial
+            && !entry
+                .calibration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .usable
+        {
             return None;
         }
-        ef = if trial {
+    }
+    let ef = {
+        let c = leader.calibration.lock().unwrap_or_else(|e| e.into_inner());
+        if trial {
             c.quality.trial
         } else {
             c.quality.serving.unwrap_or(c.quality.trial)
-        };
-    }
+        }
+    };
     let stitched = find(&ordered)?;
     Some(Plan {
         ordered,
@@ -573,11 +609,11 @@ pub(super) async fn prepare(
     ) else {
         return;
     };
-    ensure(engine, &ordered(entries)).await;
+    ensure(engine, &ordered(entries), Some(entry)).await;
 }
 /// Stitch a plan whose tiers all have graphs and that has none yet, in a task of its own (a
 /// failed attempt waits before the next).
-pub(super) fn schedule(engine: &Engine, entries: Vec<Arc<Entry>>) {
+pub(super) fn schedule(engine: &Engine, ns: &str, entries: Vec<Arc<Entry>>) {
     let ordered = ordered(entries);
     if ordered.len() < 2 || find(&ordered).is_some() {
         return;
@@ -585,15 +621,17 @@ pub(super) fn schedule(engine: &Engine, entries: Vec<Arc<Entry>>) {
     let cache = &engine.0.hot_graph;
     {
         let mut next = cache.stitch_next.lock().unwrap_or_else(|e| e.into_inner());
-        if Instant::now() < *next || cache.stitching.try_lock().is_err() {
+        let now = Instant::now();
+        next.retain(|_, t| *t > now);
+        if next.contains_key(ns) || cache.stitching.try_lock().is_err() {
             return;
         }
-        *next = Instant::now() + BUSY_RETRY;
+        next.insert(ns.to_string(), now + BUSY_RETRY);
     }
     let engine = engine.clone();
     let running = engine.0.stop.track();
     tokio::spawn(async move {
         let _running = running;
-        ensure(&engine, &ordered).await;
+        ensure(&engine, &ordered, None).await;
     });
 }
