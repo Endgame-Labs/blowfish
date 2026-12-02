@@ -37,6 +37,9 @@ const BLOCK: usize = codec::BLOCK;
 const PIECE: u64 = 8 << 20;
 const DOWNLOADS: usize = 4;
 /// Concurrent range reads while copying a tier's routing and codes, which a query waits for.
+/// Each holds one `PIECE` (8 MiB) while in flight, about 128 MiB, doubled briefly while a piece
+/// is encoded. The `pending` marker admits one code stage at a time per engine, so this is a
+/// fixed bound for the whole process, small beside the server's memory: no separate budget.
 const URGENT_DOWNLOADS: usize = 16;
 const RETRY: Duration = Duration::from_secs(60);
 
@@ -261,6 +264,11 @@ impl<'a> Spans<'a> {
             .filter_map(|s| s.files.get(object).map(|f| (s, f)))
             .collect();
         files.sort_by_key(|(_, f)| f.base);
+        // Pieces join only when they come from the same object version: the code prefix names
+        // it, and a tail whose identity differs is never mixed in.
+        if let Some(first) = files.first().map(|(_, f)| f.identity.clone()) {
+            files.retain(|(_, f)| f.identity == first);
+        }
         Self { files }
     }
     /// For each range, the (span index, subrange) pieces that cover it, or `None` when any part
@@ -313,6 +321,10 @@ struct State {
     /// Stages holding each object: a code prefix, and later an exact-vector tail.
     files: HashMap<String, Vec<Weak<Stage>>>,
     pending: HashSet<String>,
+    /// Exact-tail copies in flight, by the exact stage's key. They are slow and paced, so they
+    /// are tracked apart from `pending`: a tier's code stage never waits behind one, and at most
+    /// one runs at a time.
+    exact_pending: HashSet<String>,
     failed: HashMap<String, Instant>,
     cancelled: HashSet<String>,
     /// Tiers whose companion phase has finished (or had nothing to add) in this process.
@@ -631,7 +643,9 @@ impl Manager {
                 _ => {}
             }
         }
-        let mut candidates = Vec::new();
+        // (path, bytes, exact, is a code stage, tier key): code stages and packs come before exact stages, so the
+        // stage cap and the capacity never keep a tail whose code stage was dropped.
+        let mut found: Vec<(PathBuf, u64, bool, bool, String)> = Vec::new();
         let mut retained = 0u64;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
@@ -639,34 +653,48 @@ impl Manager {
                 continue;
             }
             let stage = entry.path();
-            let bytes = read_record(&stage).ok().and_then(|r| {
+            let record = read_record(&stage).ok();
+            let bytes = record.as_ref().and_then(|r| {
                 r.files.values().try_fold(
                     fs::metadata(stage.join("complete")).ok()?.len(),
                     |sum, f| sum.checked_add(f.stored_len()),
                 )
             });
-            if let Some(bytes) = bytes.filter(|_| candidates.len() < MAX_STAGES) {
-                retained = retained.saturating_add(bytes);
-                candidates.push((stage, bytes));
-            } else {
-                let _ = fs::remove_dir_all(stage);
+            match (record, bytes) {
+                (Some(r), Some(bytes)) => {
+                    retained = retained.saturating_add(bytes);
+                    let tier = format!("{}{}", r.scope, r.set.dir.key);
+                    found.push((stage, bytes, r.exact, !r.exact && !r.companions, tier));
+                }
+                _ => {
+                    let _ = fs::remove_dir_all(stage);
+                }
             }
         }
+        found.sort_by_key(|(_, _, exact, _, _)| *exact);
         // Add back our own retained bytes so restarting does not repeatedly shrink the cap.
         let capacity = limit
             .unwrap_or(MAX_BYTES)
             .min(MAX_BYTES)
             .min(free_bytes(&base)?.saturating_add(retained) / 4);
         let mut kept = 0u64;
-        candidates.retain(|(path, bytes)| {
-            if kept.saturating_add(*bytes) <= capacity {
+        let mut candidates = Vec::new();
+        // Tiers whose code stage is kept: only their exact stages may follow.
+        let mut tiers = HashSet::new();
+        for (stage, bytes, exact, code, tier) in found {
+            let keep = candidates.len() < MAX_STAGES
+                && kept.saturating_add(bytes) <= capacity
+                && (!exact || tiers.contains(&tier));
+            if keep {
                 kept += bytes;
-                true
+                if code {
+                    tiers.insert(tier);
+                }
+                candidates.push((stage, bytes));
             } else {
-                let _ = fs::remove_dir_all(path);
-                false
+                let _ = fs::remove_dir_all(stage);
             }
-        });
+        }
         Ok(Arc::new(Self {
             path,
             capacity,
@@ -699,6 +727,21 @@ impl Manager {
                         Some(Ok((record, stage))) => {
                             let key = record_key(&record);
                             let mut state = self.state.lock().expect("ANN staging lock");
+                            // Code stages are adopted first. Tails without an adopted code
+                            // stage are useless, and are dropped rather than served.
+                            if record.exact
+                                && !state.ready.contains_key(&stage_key(
+                                    &record.scope,
+                                    &record.set.dir.key,
+                                    false,
+                                ))
+                            {
+                                stage.bad.store(true, Ordering::Relaxed);
+                                drop(state);
+                                drop(stage);
+                                let _ = fs::remove_dir_all(path);
+                                continue;
+                            }
                             for (hint, (object, len)) in record.hints {
                                 state.hints.insert(hint, Hint { object, len });
                             }
@@ -949,11 +992,9 @@ impl Manager {
     pub(crate) fn checkpoint(&self, scope: &str, ns: &str) -> Option<Checkpoint> {
         let prefix = format!("{scope}stage:ns/{ns}/");
         let state = self.state.lock().expect("ANN staging lock");
-        if !state
-            .ready
-            .iter()
-            .any(|(key, (_, stage))| key.starts_with(&prefix) && !stage.bad.load(Ordering::Relaxed))
-        {
+        if !state.ready.iter().any(|(key, (_, stage))| {
+            key.starts_with(&prefix) && !key.ends_with(EXACT) && !stage.bad.load(Ordering::Relaxed)
+        }) {
             return None;
         }
         let key = format!("{scope}ns/{ns}/");
@@ -981,6 +1022,7 @@ impl Manager {
         let pending: Vec<_> = state
             .pending
             .iter()
+            .chain(state.exact_pending.iter())
             .filter(|key| key.starts_with(&prefix))
             .cloned()
             .collect();
@@ -1046,6 +1088,7 @@ impl Manager {
             .ready
             .keys()
             .chain(state.pending.iter())
+            .chain(state.exact_pending.iter())
             .filter(|key| key.starts_with(&prefix) && !live.contains(*key))
             .cloned()
             .collect();
@@ -1065,7 +1108,7 @@ impl Manager {
             .collect();
         let mut removed = Vec::new();
         for key in obsolete {
-            if state.pending.contains(&key) {
+            if state.pending.contains(&key) || state.exact_pending.contains(&key) {
                 state.cancelled.insert(key.clone());
             }
             if let Some((_, stage)) = state.ready.remove(&key) {
@@ -1245,6 +1288,7 @@ impl Manager {
                 .is_some_and(|p| !p.active.load(Ordering::Acquire));
             let go = !(main && state.settled.contains(&key))
                 && state.pending.is_empty()
+                && !state.exact_pending.contains(&ekey)
                 && !uncommitted
                 && !state
                     .failed
@@ -1267,11 +1311,17 @@ impl Manager {
             // that staged no pack). Add whichever companions no stage holds yet.
             let mut lease = self.empty_lease();
             let extras = self.plan_companions(&scope, extras(), &|_| false, &mut lease);
-            if extras.is_empty() && exact_present {
+            if extras.is_empty() {
                 let mut state = self.state.lock().expect("ANN staging lock");
-                state.pending.remove(&key);
-                state.settled.insert(key);
-                return;
+                // Another tier's tail copy holds the one exact slot: this tier waits for a later
+                // query rather than spawning a task that could not start.
+                if exact_present || !state.exact_pending.is_empty() {
+                    state.pending.remove(&key);
+                    if exact_present {
+                        state.settled.insert(key);
+                    }
+                    return;
+                }
             }
             let job = (!extras.is_empty()).then_some((lease, extras));
             tokio::spawn(async move {
@@ -1358,7 +1408,7 @@ impl Manager {
     /// Phases two and three, after the code stage is published: gather the tier's companions into
     /// one pack, then copy the exact-vector tails (paced behind queries) into a second stage.
     /// Queries use each stage as soon as it is published. The pending marker taken for the tier
-    /// is released here.
+    /// is released before the tails, which run under their own marker, one tier at a time.
     async fn finish_tier(
         self: &Arc<Self>,
         store: &Storage,
@@ -1415,20 +1465,37 @@ impl Manager {
                 _ => ok = false,
             }
         }
-        let exact = if ok && !cancelled(self) {
-            self.stop
-                .run(self.build_exact(store, scope, set, &key))
-                .await
-        } else {
-            None
+        // Release the code marker now: the tails are slow and paced, and every other tier's
+        // code stage must be free to start. The exact copy has a marker of its own, and only
+        // one runs at a time. A tier that finds the slot busy is retried by its next query.
+        let ekey = exact_key(scope, &set.dir.key);
+        let start = {
+            let mut state = self.state.lock().expect("ANN staging lock");
+            state.pending.remove(&key);
+            let cancelled = state.cancelled.remove(&key);
+            let start = ok
+                && !cancelled
+                && state.exact_pending.is_empty()
+                && state.ready.contains_key(&key);
+            if start {
+                state.exact_pending.insert(ekey.clone());
+            }
+            start
         };
+        if !start {
+            return;
+        }
+        let exact = self
+            .stop
+            .run(self.build_exact(store, scope, set, &key))
+            .await;
         let mut state = self.state.lock().expect("ANN staging lock");
-        state.pending.remove(&key);
-        let cancelled = state.cancelled.remove(&key);
+        state.exact_pending.remove(&ekey);
+        let cancelled = state.cancelled.remove(&ekey);
         match exact {
             Some(Ok(stage)) if !cancelled => {
                 if let Some(stage) = stage {
-                    Self::install(&mut state, exact_key(scope, &set.dir.key), scope, stage);
+                    Self::install(&mut state, ekey, scope, stage);
                     metrics::counter!("blowfish_ann_staging_total", "outcome" => "exact")
                         .increment(1);
                 }
@@ -1542,7 +1609,24 @@ impl Manager {
             durable: false,
         };
         stage.files = self
-            .download_many(store, &sources, &stage.path, true, true)
+            .download_many(
+                store,
+                &sources,
+                &stage.path,
+                true,
+                true,
+                Some(Arc::new({
+                    let (manager, ekey) = (self.clone(), exact_key(scope, &set.dir.key));
+                    move || {
+                        manager
+                            .state
+                            .lock()
+                            .expect("ANN staging lock")
+                            .cancelled
+                            .contains(&ekey)
+                    }
+                })),
+            )
             .await?;
         // The tails must come from the very objects whose prefixes are staged.
         for (object, file) in &stage.files {
@@ -1850,7 +1934,7 @@ impl Manager {
             stage.files.extend(reused);
         }
         stage.files.extend(
-            self.download_many(store, &sources_to_copy, &stage.path, true, !two_phase)
+            self.download_many(store, &sources_to_copy, &stage.path, true, !two_phase, None)
                 .await?,
         );
         let sources: HashMap<_, _> = std::iter::once(&set.dir)
@@ -2166,6 +2250,7 @@ impl Manager {
         path: &Path,
         compress: bool,
         paced: bool,
+        cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> io::Result<HashMap<String, StagedFile>> {
         let mut files = HashMap::new();
         let mut jobs = Vec::new();
@@ -2226,32 +2311,38 @@ impl Manager {
             );
         }
         let mut reads = futures::stream::iter(jobs.into_iter().map(
-            |(key, reader, file, base, compress, range, paced)| async move {
-                let span = base + range.start..base + range.end;
-                let bytes = if paced {
-                    reader.read_direct(span).await
-                } else {
-                    reader.read_direct_urgent(span).await
-                }
-                .map_err(io::Error::other)?;
-                tokio::task::spawn_blocking(move || {
-                    let mut data = Vec::with_capacity(bytes.len());
-                    let mut ends = Vec::new();
-                    let mut crc = Vec::new();
-                    for raw in bytes.chunks(BLOCK) {
-                        let block = if compress {
-                            codec::encode(raw)
-                        } else {
-                            raw.to_vec()
-                        };
-                        crc.push(crc32fast::hash(&block));
-                        data.extend(block);
-                        ends.push(data.len() as u32);
+            |(key, reader, file, base, compress, range, paced)| {
+                let cancel = cancel.clone();
+                async move {
+                    if cancel.as_ref().is_some_and(|cancelled| cancelled()) {
+                        return Err(io::Error::other("ANN staging cancelled"));
                     }
-                    (key, file, range.start, data, ends, crc)
-                })
-                .await
-                .map_err(io::Error::other)
+                    let span = base + range.start..base + range.end;
+                    let bytes = if paced {
+                        reader.read_direct(span).await
+                    } else {
+                        reader.read_direct_urgent(span).await
+                    }
+                    .map_err(io::Error::other)?;
+                    tokio::task::spawn_blocking(move || {
+                        let mut data = Vec::with_capacity(bytes.len());
+                        let mut ends = Vec::new();
+                        let mut crc = Vec::new();
+                        for raw in bytes.chunks(BLOCK) {
+                            let block = if compress {
+                                codec::encode(raw)
+                            } else {
+                                raw.to_vec()
+                            };
+                            crc.push(crc32fast::hash(&block));
+                            data.extend(block);
+                            ends.push(data.len() as u32);
+                        }
+                        (key, file, range.start, data, ends, crc)
+                    })
+                    .await
+                    .map_err(io::Error::other)
+                }
             },
         ))
         // Preserve per-file order while overlapping bounded GETs and encoding work.
@@ -2877,7 +2968,8 @@ pub(crate) fn prefetch(key: &str, ranges: &[Range<u64>]) -> bool {
     }
     let stages = manager.stages(&context.cache.key(key));
     let spans = Spans::of(&stages, key);
-    if spans.files.is_empty() {
+    // Tails alone (no code prefix) are not a staged fragment, even when no range is asked for.
+    if !spans.files.first().is_some_and(|(_, f)| f.base == 0) {
         return false;
     }
     let Some(plan) = spans.plan(ranges) else {
@@ -3193,6 +3285,11 @@ mod tests {
         };
         (store, set, ann, end)
     }
+    /// No code stage and no exact copy is being built.
+    fn idle(manager: &Manager) -> bool {
+        let state = manager.state.lock().unwrap();
+        state.pending.is_empty() && state.exact_pending.is_empty()
+    }
     async fn ready(manager: &Arc<Manager>, scope: &str, set: &SlabSet) -> Arc<Stage> {
         let key = format!("{scope}stage:{}", set.dir.key);
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -3202,6 +3299,7 @@ mod tests {
                     // The code stage, once the tier's whole job (companions, exact tails) is over.
                     if let Some((_, stage)) = state.ready.get(&key)
                         && state.pending.is_empty()
+                        && state.exact_pending.is_empty()
                     {
                         return stage.clone();
                     }
@@ -3468,7 +3566,7 @@ mod tests {
         for damage_record in [false, true] {
             let work = scratch();
             let (store, set, _, _) = fixture(14).await;
-            let (path, _, _) = completed(work.path(), &store, &set).await;
+            let (path, exact, _) = completed(work.path(), &store, &set).await;
             let record = read_record(&path).unwrap();
             let target = if damage_record {
                 path.join("complete")
@@ -3483,14 +3581,9 @@ mod tests {
                 .unwrap();
             let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
             manager.recover(&store).await;
-            assert!(
-                !manager.state.lock().unwrap().ready.contains_key(&stage_key(
-                    "",
-                    &set.dir.key,
-                    false
-                ))
-            );
-            assert!(!path.exists());
+            // Nothing is adopted: an exact stage never outlives its tier's code stage.
+            assert!(manager.state.lock().unwrap().ready.is_empty());
+            assert!(!path.exists() && !exact.exists());
         }
     }
 
@@ -3498,22 +3591,14 @@ mod tests {
     async fn crash_before_final_directory_publication_leaves_nothing_adoptable() {
         let work = scratch();
         let (store, set, _, _) = fixture(19).await;
-        let (path, _, _) = completed(work.path(), &store, &set).await;
+        let (path, exact, _) = completed(work.path(), &store, &set).await;
         let partial = path.parent().unwrap().join("interrupted-publication");
         fs::rename(path, &partial).unwrap();
         let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
         manager.recover(&store).await;
-        // The exact-vector tails are a stage of their own and are still adoptable, but the
-        // interrupted code stage is not.
-        assert!(
-            !manager
-                .state
-                .lock()
-                .unwrap()
-                .ready
-                .contains_key(&stage_key("", &set.dir.key, false))
-        );
-        assert!(!partial.exists());
+        // Nothing is adopted: the orphaned exact stage is dropped with its code stage.
+        assert!(manager.state.lock().unwrap().ready.is_empty());
+        assert!(!partial.exists() && !exact.exists());
     }
 
     #[tokio::test]
@@ -3565,11 +3650,106 @@ mod tests {
         manager.observe(&store, "", &set, 32, 16, &Vec::new);
         let stage = ready(&manager, "", &set).await;
         let path = stage.path.clone();
+        let exact = manager.state.lock().unwrap().ready[&exact_key("", &set.dir.key)]
+            .1
+            .path
+            .clone();
         drop(stage);
+        drop(manager);
+        // One byte under the tier's total: the exact tails are evicted first, the code stage
+        // stays. Then a cap under the code stage alone removes it too.
+        let manager = Manager::open(work.path(), Some(bytes - 1), Arc::default()).unwrap();
+        assert!(!exact.exists());
+        assert!(path.exists());
+        assert_eq!(*manager.candidates.lock().unwrap(), vec![path.clone()]);
         drop(manager);
         let manager = Manager::open(work.path(), Some(bytes / 8), Arc::default()).unwrap();
         assert!(!path.exists());
         assert!(manager.candidates.lock().unwrap().is_empty());
+    }
+
+    /// Another tier's paced tail copy holds the one exact slot. A tier's routing and codes still
+    /// publish at once, its own tails wait for the slot, and the next query then copies them.
+    #[tokio::test]
+    async fn a_running_tail_copy_never_delays_another_tiers_code_stage() {
+        let work = scratch();
+        let (store, set, _, _) = fixture(41).await;
+        let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+        let busy = exact_key("a\0", "ns/a/segments/directory-0");
+        manager
+            .state
+            .lock()
+            .unwrap()
+            .exact_pending
+            .insert(busy.clone());
+        manager.observe(&store, "b\0", &set, 32, 16, &Vec::new);
+        let code = stage_key("b\0", &set.dir.key, false);
+        let exact = exact_key("b\0", &set.dir.key);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                {
+                    let state = manager.state.lock().unwrap();
+                    if state.ready.contains_key(&code) && state.pending.is_empty() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the code stage publishes while another tier's tails are copying");
+        // The slot is still held, so B's tails are not started, and B is not settled.
+        manager.observe(&store, "b\0", &set, 32, 16, &Vec::new);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let state = manager.state.lock().unwrap();
+            assert!(!state.ready.contains_key(&exact));
+            assert!(state.pending.is_empty());
+            assert_eq!(state.exact_pending.len(), 1);
+            assert!(state.exact_pending.contains(&busy));
+        }
+        // The slot frees: the next query starts the tails.
+        manager.state.lock().unwrap().exact_pending.remove(&busy);
+        manager.observe(&store, "b\0", &set, 32, 16, &Vec::new);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(idle(&manager) && manager.state.lock().unwrap().ready.contains_key(&exact)) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the tails are staged once the slot is free");
+    }
+
+    #[tokio::test]
+    async fn tails_alone_do_not_count_as_a_staged_tier() {
+        let work = scratch();
+        let (store, set, _, _) = fixture(42).await;
+        let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+        manager.observe(&store, "", &set, 32, 16, &Vec::new);
+        let _code = ready(&manager, "", &set).await;
+        let exact = exact_key("", &set.dir.key);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.state.lock().unwrap().ready.contains_key(&exact) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let checkpoint = Checkpoint {
+            generation: 1,
+            indexed_through: 1,
+        };
+        manager.note_checkpoint("", "test", Some(checkpoint));
+        assert_eq!(manager.checkpoint("", "test"), Some(checkpoint));
+        let held = manager
+            .state
+            .lock()
+            .unwrap()
+            .ready
+            .remove(&stage_key("", &set.dir.key, false))
+            .unwrap();
+        assert_eq!(manager.checkpoint("", "test"), None);
+        drop(held);
     }
 
     #[tokio::test]
@@ -3676,7 +3856,7 @@ mod tests {
             sources.push((file(&key, data.len() as u64, 0), 0, data.len() as u64));
         }
         let files = manager
-            .download_many(&store, &sources, work.path(), false, true)
+            .download_many(&store, &sources, work.path(), false, true, None)
             .await
             .unwrap();
         for (n, (source, _, len)) in sources.iter().enumerate() {
@@ -3715,7 +3895,7 @@ mod tests {
             data.len() as u64 - base,
         )];
         let files = manager
-            .download_many(&store, &sources, work.path(), false, true)
+            .download_many(&store, &sources, work.path(), false, true, None)
             .await
             .unwrap();
         let tail = &files["tail-source"];
@@ -4001,7 +4181,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(row[0].as_ref().try_into().unwrap()), 7);
         // Everything is settled: another observation starts nothing.
         manager.observe(&store, "", &set, 32, 16, &|| extras.clone());
-        assert!(manager.state.lock().unwrap().pending.is_empty());
+        assert!(idle(&manager));
         drop((main, pack, got, row));
         drop(manager);
 
@@ -4014,7 +4194,7 @@ mod tests {
                 .is_some()
         );
         manager.observe(&store, "", &set, 32, 16, &|| extras.clone());
-        assert!(manager.state.lock().unwrap().pending.is_empty());
+        assert!(idle(&manager));
         assert!(
             manager
                 .read("ids-a", "ids-a", std::slice::from_ref(&range))
@@ -4167,7 +4347,7 @@ mod tests {
         // The next observation stages the missing tails without touching the code stage.
         manager.observe(&store, "", &set, 32, 16, &Vec::new);
         tokio::time::timeout(Duration::from_secs(10), async {
-            while spans(&manager) < 2 || !manager.state.lock().unwrap().pending.is_empty() {
+            while spans(&manager) < 2 || !idle(&manager) {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
@@ -4286,7 +4466,7 @@ mod tests {
         manager.observe(&store, "", &set, 32, 16, &Vec::new);
         manager.remove_namespace("", "test");
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !manager.state.lock().unwrap().pending.is_empty() {
+            while !idle(&manager) {
                 tokio::task::yield_now().await;
             }
         })
@@ -4356,7 +4536,7 @@ mod tests {
         manager.observe(&store, "", &set, 32, 16, &Vec::new);
         stop.begin();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !manager.state.lock().unwrap().pending.is_empty() {
+            while !idle(&manager) {
                 tokio::task::yield_now().await;
             }
         })
@@ -4365,7 +4545,7 @@ mod tests {
         assert_eq!(manager.state.lock().unwrap().used, 0);
         assert!(manager.state.lock().unwrap().ready.is_empty());
         manager.observe(&store, "", &set, 32, 16, &Vec::new);
-        assert!(manager.state.lock().unwrap().pending.is_empty());
+        assert!(idle(&manager));
     }
 
     #[tokio::test]
@@ -4679,7 +4859,11 @@ mod tests {
         manager.observe(&store, "", &set, 32, 16, &Vec::new);
         {
             let state = manager.state.lock().unwrap();
-            assert!(state.pending.is_empty() && state.ready.is_empty());
+            assert!(
+                state.pending.is_empty()
+                    && state.exact_pending.is_empty()
+                    && state.ready.is_empty()
+            );
         }
         pre.activate();
         manager.observe(&store, "", &set, 32, 16, &Vec::new);
@@ -4699,7 +4883,8 @@ mod tests {
                 .map(|(_, f)| f.base + f.len)
                 .max()
                 .unwrap();
-            let all = std::slice::from_ref(&(0..held.min(g.len))).to_vec();
+            assert_eq!(held, g.len, "the control holds the whole object");
+            let all = std::slice::from_ref(&(0..g.len)).to_vec();
             assert_eq!(
                 g.read(&all).unwrap(),
                 control_manager.read(name, name, &all).unwrap()
