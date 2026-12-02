@@ -113,8 +113,9 @@ pub(crate) async fn measure(
     let ef = efs.iter().fold(0usize, |all, ef| {
         all.wrapping_mul(1_000_003).wrapping_add(*ef)
     });
-    // This allocation is covered by the engine's per-graph metadata allowance. Requests,
-    // source generations, and exact responses are never retained beyond this bounded queue.
+    // This queue is at most `BYTES` per graph, covered by the engine's per-graph metadata
+    // allowance. A replay's kept IVF answers are separate: byte-capped, charged to the warm
+    // budget, and freed when the replay ends.
     let batch = entries[0]
         .pending_cost
         .lock()

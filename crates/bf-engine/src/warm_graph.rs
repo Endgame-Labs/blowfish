@@ -261,6 +261,19 @@ impl Calibration {
     fn saving(&self, ivf_seconds: f64) -> f64 {
         (ivf_seconds * (1. - self.graph_ratio)).max(0.)
     }
+    /// Adopt the trial's measured ratio as the serving one, when the trial effort was just accepted
+    /// or this tier joined an accepted effort. A trial with no cost block yet (ratio 0) never
+    /// overwrites a known ratio: that would stop a serving graph until the next block.
+    fn adopt_ratio(&mut self, accepted: bool, serving: bool) {
+        if self.trial_ratio > 0. && (accepted || (self.graph_ratio == 0. && serving)) {
+            self.graph_ratio = self.trial_ratio;
+        }
+    }
+    /// Whether the replay's `n`th sample should feed a cost block: every one until the current
+    /// trial has its first block, then one in `COST_STRIDE`.
+    fn wants_cost(&self, n: usize) -> bool {
+        self.trial_ratio == 0. || n.is_multiple_of(COST_STRIDE)
+    }
 }
 enum Locations {
     Dense(Vec<[u32; 3]>),
@@ -499,7 +512,7 @@ pub(crate) struct Cache {
     stitch_next: Mutex<BTreeMap<String, Instant>>,
     /// The IVF answers a replay computed for banked queries, so the next replay over the same
     /// snapshot (the walk after a swap, a second pass over the bank) does not compute them again.
-    replay_ivf: Mutex<ReplayAnswers>,
+    replay_ivf: Mutex<BTreeMap<(String, String), ReplayAnswers>>,
 }
 /// The most queries a bank keeps: eight full windows of the effort controller (Round G40b). A
 /// window reads independent queries, and the same graph answers a repeated query the same way,
@@ -865,13 +878,9 @@ impl Scope {
                     continue;
                 }
                 c.sampled = true;
-                if update.accepted
-                    || (c.graph_ratio == 0. && c.trial_ratio > 0. && shared.serving.is_some())
-                {
-                    // The second case is a tier that joined an accepted effort: its first
-                    // measured ratio stands in until the next acceptance replaces it.
-                    c.graph_ratio = c.trial_ratio;
-                }
+                // A tier that joined an accepted effort adopts its first measured ratio until the
+                // next acceptance replaces it.
+                c.adopt_ratio(update.accepted, shared.serving.is_some());
                 if update.changed {
                     c.trial_seconds = 0.;
                     c.trial_ratio = 0.;
@@ -948,7 +957,7 @@ impl Cache {
             banks: Default::default(),
             stitching: Default::default(),
             stitch_next: Mutex::new(BTreeMap::new()),
-            replay_ivf: Mutex::new(ReplayAnswers::default()),
+            replay_ivf: Default::default(),
         }
     }
     pub(crate) fn scoped(&self) -> Self {
@@ -959,7 +968,7 @@ impl Cache {
             banks: Default::default(),
             stitching: Default::default(),
             stitch_next: Mutex::new(BTreeMap::new()),
-            replay_ivf: Mutex::new(ReplayAnswers::default()),
+            replay_ivf: Default::default(),
         }
     }
 
@@ -1810,10 +1819,17 @@ async fn replay(
         seq: state.seq,
         manifest_seq: state.manifest_seq,
     };
+    let answers_key = (ns.to_owned(), key.attribute.clone());
+    let _answers_guard = ReplayAnswersGuard {
+        cache: cache.clone(),
+        key: answers_key.clone(),
+    };
     let offset = cache
         .replay_ivf
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .entry(answers_key.clone())
+        .or_default()
         .start(
             &stamp,
             (started.elapsed().subsec_nanos() as usize) % bank.len(),
@@ -1885,10 +1901,11 @@ async fn replay(
             .replay_ivf
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&stamp, identity);
+            .get(&answers_key)
+            .and_then(|kept| kept.get(&stamp, identity));
         let (ivf, wide) = if let Some(pair) = cached {
             metrics::counter!("blowfish_ann_replay_ivf_total", "result" => "hit").increment(1);
-            pair
+            (pair.0.expand(&ann), pair.1.expand(&ann))
         } else {
             metrics::counter!("blowfish_ann_replay_ivf_total", "result" => "miss").increment(1);
             let Ok((ivf, ivf_cpu)) =
@@ -1903,24 +1920,33 @@ async fn replay(
                 continue;
             };
             calibration_cpu("wide", wide_cpu);
-            let pair = (
-                Arc::new(compact_answer(&ivf)),
-                Arc::new(compact_answer(&wide)),
-            );
             cache
                 .replay_ivf
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .put(&stamp, identity, pair.clone());
-            pair
+                .entry(answers_key.clone())
+                .or_default()
+                .put(
+                    &stamp,
+                    identity,
+                    Arc::new((Compact::of(&ivf), Compact::of(&wide))),
+                );
+            (ivf, wide)
         };
-        let (ivf, wide) = (&*ivf, &*wide);
+        let (ivf, wide) = (&ivf, &wide);
         let Some(truth) = crate::indexed::union_truth(&[&ann, ivf, wide]) else {
             continue;
         };
         // The cost block repeats each path eight times over, twice (Round CAL1): a replay asks for
         // one block in `COST_STRIDE` samples, since its ratio only needs the trial's average.
-        if replayed.is_multiple_of(COST_STRIDE) {
+        // Until the current trial has its first cost block, every sample feeds one (a stride
+        // alone could let a rung accept before any block finished, leaving no ratio).
+        let wants_cost = entry
+            .calibration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wants_cost(replayed);
+        if wants_cost {
             cost::measure(&scope, &store, state, query, config, context).await;
         }
         scope.feedback(
@@ -1948,6 +1974,10 @@ async fn replay(
 const COST_STRIDE: usize = 8;
 /// The most banked queries whose IVF answers a replay keeps: one bank.
 const REPLAY_ANSWERS: usize = BANK;
+/// The most bytes one replay's kept IVF answers hold. A row is a compact `(id, f32)` pair (about
+/// 60 bytes), so a full bank at `top_k` 100 would be about 50 MB uncapped; this caps it well below.
+/// The bytes are charged to the warm memory budget while held and freed when the replay ends.
+const REPLAY_BYTES: usize = 8 << 20;
 /// What an IVF answer depends on: the namespace's snapshot and its attribute. It does not depend on
 /// any graph, on the trial effort, or on the tier: the replay's IVF plans never walk a graph.
 #[derive(Clone, PartialEq, Eq)]
@@ -1958,8 +1988,49 @@ struct ReplayStamp {
     seq: u64,
     manifest_seq: u64,
 }
+/// An answer reduced to what the controller reads: each row's ID and distance.
+struct Compact(Vec<(serde_json::Value, f32)>);
+impl Compact {
+    fn of(answer: &bf_types::QueryResponse) -> Self {
+        Self(
+            answer
+                .result
+                .rows
+                .iter()
+                .flatten()
+                .filter_map(|row| {
+                    Some((row.get("id")?.clone(), row.get("$dist")?.as_f64()? as f32))
+                })
+                .collect(),
+        )
+    }
+    fn bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(id, _)| {
+                std::mem::size_of::<(serde_json::Value, f32)>() + id.as_str().map_or(0, str::len)
+            })
+            .sum()
+    }
+    /// The answer as a response shaped like `template`, rows holding only `id` and `$dist`.
+    fn expand(&self, template: &bf_types::QueryResponse) -> bf_types::QueryResponse {
+        let mut out = template.clone();
+        out.result.rows = Some(
+            self.0
+                .iter()
+                .map(|(id, dist)| {
+                    let mut row = serde_json::Map::new();
+                    row.insert("id".into(), id.clone());
+                    row.insert("$dist".into(), serde_json::json!(*dist as f64));
+                    row
+                })
+                .collect(),
+        );
+        out
+    }
+}
 /// The IVF answer and the answer at twice the probes, for one banked query.
-type IvfPair = (Arc<bf_types::QueryResponse>, Arc<bf_types::QueryResponse>);
+type IvfPair = Arc<(Compact, Compact)>;
 #[derive(Default)]
 struct ReplayAnswers {
     stamp: Option<ReplayStamp>,
@@ -1967,15 +2038,22 @@ struct ReplayAnswers {
     /// so it meets the queries whose IVF answers are kept before any it has not seen.
     offset: usize,
     answers: BTreeMap<u64, IvfPair>,
+    bytes: usize,
+    charge: Option<Reservation>,
 }
 impl ReplayAnswers {
+    fn reset(&mut self, stamp: &ReplayStamp, offset: usize) {
+        self.stamp = Some(stamp.clone());
+        self.offset = offset;
+        self.answers.clear();
+        self.bytes = 0;
+        self.charge = None;
+    }
     /// The bank position a replay of `stamp`'s snapshot starts at: the one the first replay of it
     /// chose, else `fresh`, which then becomes that one.
     fn start(&mut self, stamp: &ReplayStamp, fresh: usize) -> usize {
         if self.stamp.as_ref() != Some(stamp) {
-            self.stamp = Some(stamp.clone());
-            self.offset = fresh;
-            self.answers.clear();
+            self.reset(stamp, fresh);
         }
         self.offset
     }
@@ -1987,25 +2065,33 @@ impl ReplayAnswers {
     }
     fn put(&mut self, stamp: &ReplayStamp, query: u64, pair: IvfPair) {
         if self.stamp.as_ref() != Some(stamp) {
-            self.stamp = Some(stamp.clone());
-            self.offset = 0;
-            self.answers.clear();
+            self.reset(stamp, 0);
         }
-        if self.answers.len() < REPLAY_ANSWERS {
-            self.answers.insert(query, pair);
+        let bytes = pair.0.bytes() + pair.1.bytes() + 64;
+        if self.answers.len() < REPLAY_ANSWERS
+            && self.bytes + bytes <= REPLAY_BYTES
+            && self.answers.insert(query, pair).is_none()
+        {
+            self.bytes += bytes;
+            self.charge
+                .get_or_insert_with(|| Reservation::force(0))
+                .set(self.bytes as u64);
         }
     }
 }
-/// An answer reduced to what the controller reads: each row's ID and distance. Attributes of a
-/// banked query that asked for them are not kept.
-fn compact_answer(answer: &bf_types::QueryResponse) -> bf_types::QueryResponse {
-    let mut out = answer.clone();
-    if let Some(rows) = out.result.rows.as_mut() {
-        for row in rows.iter_mut() {
-            row.retain(|name, _| name == "id" || name == "$dist");
-        }
+/// Drops a replay's kept answers when the replay ends, however it ends.
+struct ReplayAnswersGuard {
+    cache: Arc<Cache>,
+    key: (String, String),
+}
+impl Drop for ReplayAnswersGuard {
+    fn drop(&mut self) {
+        self.cache
+            .replay_ivf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
-    out
 }
 impl BankedQuery {
     /// A hash of what makes the query's answer: its vector and parameters.

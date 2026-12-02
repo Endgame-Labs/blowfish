@@ -2826,8 +2826,8 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
     }
     // Round CAL1: the IVF answers the replay computed stay for the next replay of this snapshot,
     // and a later replay of the same bank over the same state computes none of them again.
-    let kept = e.0.hot_graph.replay_ivf.lock().unwrap().answers.len();
-    assert!(kept >= 32, "the replay keeps its IVF answers: {kept}");
+    // They live only across one replay: nothing is held (or charged) once it ends.
+    assert!(e.0.hot_graph.replay_ivf.lock().unwrap().is_empty());
     // A graph that is usable already needs no replay.
     entry.calibration.lock().unwrap().usable = true;
     assert_eq!(
@@ -4490,8 +4490,8 @@ fn replay_ivf_answers_are_kept_per_snapshot_and_reduced_to_ids_and_distances() {
         performance: Default::default(),
         billing: Default::default(),
     };
-    let compact = compact_answer(&answer(&[1, 2]));
-    let rows = compact.result.rows.as_ref().unwrap();
+    let compact = Compact::of(&answer(&[1, 2]));
+    let rows = compact.expand(&answer(&[])).result.rows.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()
@@ -4504,7 +4504,7 @@ fn replay_ivf_answers_are_kept_per_snapshot_and_reduced_to_ids_and_distances() {
         seq,
         manifest_seq: 1,
     };
-    let pair = || (Arc::new(compact.clone()), Arc::new(compact.clone()));
+    let pair = || Arc::new((Compact::of(&answer(&[1, 2])), Compact::of(&answer(&[1, 2]))));
     let mut kept = ReplayAnswers::default();
     assert!(kept.get(&stamp(1), 7).is_none());
     kept.put(&stamp(1), 7, pair());
@@ -4558,5 +4558,66 @@ fn replay_ivf_answers_are_kept_per_snapshot_and_reduced_to_ids_and_distances() {
     assert_ne!(
         banked(vec![1., 2.], 10).identity(),
         banked(vec![1., 2.], 11).identity()
+    );
+}
+
+/// Round CAL1b: a rung that accepts before the strided cost block finished keeps the graph usable
+/// and its ratio, and samples feed cost blocks until the trial has its first one.
+#[test]
+fn an_accept_without_a_cost_block_keeps_the_known_ratio() {
+    let mut c = Calibration {
+        quality: effort::Effort::new(),
+        trial_seconds: 0.,
+        trial_ratio: 0.,
+        usable: true,
+        graph_ratio: 0.6,
+        build_seconds: 0.,
+        sampled: true,
+    };
+    assert!(c.wants_cost(1), "no block yet: every sample feeds one");
+    c.adopt_ratio(true, true);
+    assert_eq!(c.graph_ratio, 0.6, "a zero trial ratio never overwrites");
+    c.trial_ratio = 0.5;
+    assert!(
+        !c.wants_cost(1) && c.wants_cost(COST_STRIDE),
+        "then the stride"
+    );
+    c.adopt_ratio(true, true);
+    assert_eq!(c.graph_ratio, 0.5);
+}
+
+/// Round CAL1b: kept answers are bounded by bytes, charged while held, and freed at the end;
+/// namespaces keep separate stores.
+#[test]
+fn replay_answers_are_byte_capped_charged_and_freed() {
+    let wide = |n: usize| {
+        Compact(
+            (0..n)
+                .map(|i| (json!(format!("id-{i:040}")), 0.5f32))
+                .collect(),
+        )
+    };
+    let stamp = ReplayStamp {
+        namespace: "ns".into(),
+        generation: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+        attribute: "vector".into(),
+        seq: 1,
+        manifest_seq: 1,
+    };
+    let mut kept = ReplayAnswers::default();
+    for q in 0..REPLAY_ANSWERS as u64 {
+        kept.put(&stamp, q, Arc::new((wide(100), wide(100))));
+    }
+    assert!(kept.bytes <= REPLAY_BYTES && kept.bytes > 0);
+    assert!(kept.answers.len() < REPLAY_ANSWERS, "the byte cap bound it");
+    assert_eq!(
+        kept.charge.as_ref().unwrap().0,
+        kept.bytes as u64,
+        "charged"
+    );
+    kept.reset(&stamp, 0);
+    assert!(
+        kept.answers.is_empty() && kept.bytes == 0 && kept.charge.is_none(),
+        "freed"
     );
 }
