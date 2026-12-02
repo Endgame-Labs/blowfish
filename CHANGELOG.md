@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.121] - 2026-12-02
+
 ### Changed
 
 - **A cold 10M ANN query is served from its routing and codes about 4 s after the first query instead of 14 s, because the stager serves the verified bytes from the page cache while they are written to disk.** The 14 s was the `fsync` of 1.6 GB to a 125 MB/s volume (the S3 transfer is about 3 s). The tier is published once every range has landed, been checksummed, and its source identities were rechecked; each read still verifies every block, and the durable stage replaces the live one when it is synced. A crash before then leaves no completion record, so the next start downloads again. 1-client cold p50 falls from 179-192 to 86-112 ms, and the 15-minute mean at 16 clients is no worse (115.8 against 120.1 ms). Details are in [Round C60](docs/benchmarks.md).
@@ -872,7 +874,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.120...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.121...HEAD
+[0.1.121]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.121
 [0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120
 [0.1.119]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.119
 [0.1.118]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.118
