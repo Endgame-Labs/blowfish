@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.119] - 2026-12-02
+
 ### Changed
 
 - **A cold query on a node with a disk cache uses about 1.2 times less CPU and has about 1.1 times lower p50 under load, because the background ANN stager now yields to queries and a block spills to disk on its second fetch.** While a query is reading from object storage, the stager copies one range at a time instead of four (it still finishes: 335 s instead of 171 s under steady 16-client load, and 168 s with no load, as before), and a block fetched for the first time stays in memory and is written to the disk tier only when it is fetched again. On a cold 10M ANN over S3 with 16 clients on 8 vCPUs, p50 went from 697 to 620 ms and CPU per query from 289 to 239 ms; with 1 client, p50 stayed at about 225 ms and CPU fell from 816 to 606 ms. Restart warmth was no worse in the ANN restart tests, but a block that was read only once before a restart is no longer on disk afterwards. There is no new setting.
@@ -857,7 +859,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.118...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.119...HEAD
+[0.1.119]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.119
 [0.1.118]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.118
 [0.1.117]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.117
 [0.1.116]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.116
