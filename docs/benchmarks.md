@@ -25123,6 +25123,9 @@ Tests: `replay_ivf_answers_are_kept_per_snapshot_and_reduced_to_ids_and_distance
 
 Costs: no EC2 and no bucket writes. The 1M x 768 store (4.8 GB) was built on the M4 and deleted with the run directory. Harness scripts were run from `.scratch` (not committed): a poller of the status and metrics endpoints, a 16-client slice loop around `native_drive`, and a cycle script.
 
+
+**CAL1b review fixes.** The cost stride now feeds every sample until the trial has its first cost block (then one in eight), a known graph ratio is never overwritten by an empty trial, and the replay's IVF answers are compact `(id, f32)` rows, capped at 8 MiB per namespace and attribute, charged to the warm budget, and freed when the replay ends. Local in-process replay test: settles in about 31 s, as before the fixes (no change in the numbers above).
+
 ## Round G53: x86 kernels for the warm graph walk (killed: below the 1.3 times bar, kernels not kept)
 
 The question: on x86-64, release builds target baseline SSE2, so does the warm graph's `dot_i8` (NumKong's portable path) and the one-bit Hamming (`popcnt` only) leave
