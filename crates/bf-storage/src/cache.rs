@@ -428,10 +428,67 @@ pub(crate) struct RangeCache {
     layout_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     planning: AsyncMutex<Planning>,
     fetches: Semaphore,
+    /// Foreground cold reads in flight, which background provisioning yields to.
+    foreground: Foreground,
+    /// One slot for background provisioning reads while a foreground read is active.
+    background: Semaphore,
     prefetches: Arc<Semaphore>,
     pub(crate) hedge: crate::hedge::Hedger,
     /// Disk writes started behind reads and not yet finished.
     spills: Arc<Spills>,
+}
+/// How long after its last read finishes the foreground still counts as busy. A cold query
+/// pauses between its waves of reads to decode and score, and that gap must not look idle.
+const FOREGROUND_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Tracks foreground (query) object-store reads, so background provisioning can yield to them.
+struct Foreground {
+    inflight: std::sync::atomic::AtomicUsize,
+    /// Milliseconds after `origin` at which the last foreground read finished.
+    last_end_ms: AtomicU64,
+    origin: std::time::Instant,
+}
+impl Default for Foreground {
+    fn default() -> Self {
+        Self {
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            last_end_ms: AtomicU64::new(0),
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+impl Foreground {
+    fn now_ms(&self) -> u64 {
+        // One extra millisecond keeps "finished at time zero" distinct from "never".
+        self.origin.elapsed().as_millis() as u64 + 1
+    }
+    fn begin(&self) {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+    }
+    fn end(&self) {
+        self.last_end_ms.store(self.now_ms(), Ordering::SeqCst);
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+    /// Whether a foreground read is in flight or finished within [`FOREGROUND_GRACE`].
+    fn busy(&self) -> bool {
+        if self.inflight.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        let last = self.last_end_ms.load(Ordering::SeqCst);
+        last != 0 && self.now_ms().saturating_sub(last) < FOREGROUND_GRACE.as_millis() as u64
+    }
+}
+/// A foreground fetch slot: the mark that a query read is active, plus the shared fetch
+/// permit. The mark is made first and undone on drop, so a cancelled wait cannot leave it set.
+struct ForegroundSlot<'a> {
+    foreground: &'a Foreground,
+    _permit: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+impl Drop for ForegroundSlot<'_> {
+    fn drop(&mut self) {
+        self._permit = None;
+        self.foreground.end();
+    }
 }
 #[derive(Default)]
 struct Spills {
@@ -439,6 +496,22 @@ struct Spills {
     idle: tokio::sync::Notify,
 }
 impl RangeCache {
+    /// Wait for a foreground fetch slot and mark the foreground busy until it is dropped.
+    async fn foreground_slot(&self) -> ForegroundSlot<'_> {
+        // Marked busy before the wait: a read queued behind others is still a query waiting.
+        self.foreground.begin();
+        let mut slot = ForegroundSlot {
+            foreground: &self.foreground,
+            _permit: None,
+        };
+        slot._permit = Some(
+            self.fetches
+                .acquire()
+                .await
+                .expect("cache semaphore stays open"),
+        );
+        slot
+    }
     /// Empty the memory and disk tiers and the object-length cache (bench cold-cache runs).
     pub(crate) fn drop_all(&self) {
         if let Some(mapped) = self.mapped.get() {
@@ -493,6 +566,8 @@ impl RangeCache {
             .build();
         Ok(Self {
             fetches: Semaphore::new(config.fetch_concurrency),
+            foreground: Foreground::default(),
+            background: Semaphore::new(1),
             prefetches: Arc::new(Semaphore::new(config.prefetch_concurrency)),
             hedge: crate::hedge::Hedger::new(
                 std::env::var("BF_HEDGE_BUDGET")
@@ -622,7 +697,29 @@ impl RangeCache {
     /// Write fetched values to the disk tier behind the read: a block-by-block write that the
     /// read awaited cost about a millisecond per 4 KB block, which made a cold 2 MB read take
     /// half a second after the network transfer had finished.
-    fn spill_to_disk(&self, spill: Vec<(String, Bytes)>) {
+    fn spill_to_disk(&self, mut spill: Vec<(String, Bytes)>) {
+        // C58 EXPERIMENT (temporary): BF_C58_SPILL=off | second
+        match std::env::var("BF_C58_SPILL").as_deref() {
+            Ok("off") => return,
+            Ok("second") => {
+                use std::hash::{Hash, Hasher};
+                static GHOST: std::sync::OnceLock<moka::sync::Cache<u64, ()>> =
+                    std::sync::OnceLock::new();
+                let ghost = GHOST.get_or_init(|| moka::sync::Cache::new(8_000_000));
+                spill.retain(|(name, _)| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    name.hash(&mut h);
+                    let k = h.finish();
+                    if ghost.contains_key(&k) {
+                        true
+                    } else {
+                        ghost.insert(k, ());
+                        false
+                    }
+                });
+            }
+            _ => {}
+        }
         let Some(disk) = self.disk.clone().filter(|_| !spill.is_empty()) else {
             return;
         };
@@ -779,10 +876,22 @@ impl RangeReader {
         if range.start >= range.end || range.end > self.len() {
             return Err(Error::Config("invalid object range"));
         }
-        let _permit = self
-            .storage
-            .0
-            .cache
+        let cache = &self.storage.0.cache;
+        // Yield to queries: while a foreground read is active, background provisioning reads
+        // go one at a time (a quarter of its usual four), so it still finishes under steady
+        // load. With no query reading, it runs at full speed.
+        let _paced = if cache.foreground.busy() {
+            Some(
+                cache
+                    .background
+                    .acquire()
+                    .await
+                    .expect("cache semaphore stays open"),
+            )
+        } else {
+            None
+        };
+        let _permit = cache
             .fetches
             .acquire()
             .await
@@ -1026,11 +1135,7 @@ impl RangeReader {
         let cache = &self.storage.0.cache;
         let from = spans[0].start;
         let to = spans.iter().map(|r| r.end).max().unwrap_or(from);
-        let _permit = cache
-            .fetches
-            .acquire()
-            .await
-            .expect("cache semaphore stays open");
+        let _permit = cache.foreground_slot().await;
         let bytes = cache
             .hedge
             .get_range(
@@ -1213,11 +1318,7 @@ impl RangeReader {
                 let group = async move {
                     let cache = &reader.storage.0.cache;
                     let queued = std::time::Instant::now();
-                    let _permit = cache
-                        .fetches
-                        .acquire()
-                        .await
-                        .expect("cache semaphore stays open");
+                    let _permit = cache.foreground_slot().await;
                     if crate::observed::trace_reads() {
                         eprintln!(
                             "TRACE_SLOT wait_us={} end_us={}",
@@ -1379,11 +1480,7 @@ impl Storage {
             layout
         } else {
             let path = self.path(key);
-            let _permit = cache
-                .fetches
-                .acquire()
-                .await
-                .expect("cache semaphore stays open");
+            let _permit = cache.foreground_slot().await;
             let meta = self.0.backend.head(&path).await?;
             let offset = if meta.size >= HEADER as u64 {
                 let prefix = self.0.backend.get_range(&path, 0..HEADER as u64).await?;
@@ -1821,5 +1918,46 @@ mod group_tests {
             .poll(&mut std::task::Context::from_waker(&waker));
         assert!(matches!(polled, Poll::Ready(Err(_))));
         assert_eq!(polls.load(Ordering::SeqCst), 2, "never polled again");
+    }
+}
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::*;
+
+    #[test]
+    fn busy_while_a_read_is_in_flight_and_for_the_grace_after_it() {
+        let fg = Foreground::default();
+        assert!(!fg.busy(), "no read has ever run");
+        fg.begin();
+        assert!(fg.busy());
+        fg.end();
+        assert!(fg.busy(), "a query pauses between waves of reads");
+        std::thread::sleep(FOREGROUND_GRACE + std::time::Duration::from_millis(50));
+        assert!(!fg.busy());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_slot_wait_leaves_the_foreground_idle() {
+        let cache = std::sync::Arc::new(
+            RangeCache::open(CacheConfig {
+                fetch_concurrency: 1,
+                ..CacheConfig::default()
+            })
+            .await
+            .expect("cache"),
+        );
+        let held = cache.foreground_slot().await;
+        let waiter = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                let _slot = cache.foreground_slot().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        waiter.abort();
+        let _ = waiter.await;
+        drop(held);
+        assert_eq!(cache.foreground.inflight.load(Ordering::SeqCst), 0);
     }
 }
