@@ -708,6 +708,10 @@ pub(crate) fn get<T: Any + Send + Sync>(key: &str, logical_bytes: u64) -> Option
     context.stats.record_memory_hit(logical_bytes);
     Some(value)
 }
+/// A decoded entry already in the cache, without recording a hit or reading anything.
+pub(crate) fn peek<T: Any + Send + Sync>(key: &str) -> Option<Arc<T>> {
+    context()?.cache.get(key)
+}
 pub(crate) fn insert<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> Arc<T> {
     let value = Arc::new(value);
     if let Some(context) = context() {

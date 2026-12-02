@@ -1580,6 +1580,78 @@ pub(crate) fn packed_numeric_ids(
     }
     Ok(Some(packed))
 }
+/// The most dictionary entries times rows [`resident_filter_values`] will test: a unique-valued
+/// attribute's dictionary is cheaper to skip than to scan, and its document block is one read.
+const DICTIONARY_SCAN_BUDGET: u64 = 1 << 18;
+/// The values of `rows` for a filterable attribute, taken from its value dictionary when that
+/// and the filter file's directory are already decoded in the cache (an earlier or concurrent filter
+/// step loaded them): nothing is read or decoded here, so it never costs more than the document
+/// block it replaces. A row under the null entry has no value, which is what a missing attribute
+/// is (writes never store nulls). `None` when the dictionary is not resident, is too large to scan,
+/// or does not give every row exactly one entry; the caller then reads the document object.
+fn resident_filter_values(
+    segment: &Segment,
+    attribute: &str,
+    rows: &RoaringBitmap,
+) -> Option<Vec<(u32, Value)>> {
+    let file = segment.files.get("filters")?;
+    let dir: Arc<Directory> = read_cache::peek(&file.key)?;
+    let col = dir.columns.get(attribute).filter(|c| c.vector.is_none())?;
+    let values: Arc<Vec<(Value, RoaringBitmap)>> =
+        read_cache::peek(&format!("{}:{attribute}", file.key))?;
+    if (values.len() as u64).saturating_mul(rows.len()) > DICTIONARY_SCAN_BUDGET
+        || col.blocks.len() != 1
+    {
+        return None;
+    }
+    let mut found = Vec::with_capacity(rows.len() as usize);
+    let mut seen = 0u64;
+    for (value, set) in values.iter() {
+        for row in rows {
+            if set.contains(row) {
+                seen += 1;
+                if !value.is_null() {
+                    found.push((row, value.clone()));
+                }
+            }
+        }
+    }
+    // Each row sits under exactly one value; anything else is not a dictionary to trust.
+    (seen == rows.len()).then(|| {
+        found.sort_by_key(|(row, _)| *row);
+        found
+    })
+}
+/// Put each row's ID into `docs` when a consecutive-ID segment computes it or its ID index is
+/// already decoded in the cache. Returns whether it did.
+fn resident_ids(
+    segment: &Segment,
+    rows: &RoaringBitmap,
+    docs: &mut BTreeMap<u32, Document>,
+) -> bool {
+    let id_of: Box<dyn Fn(u32) -> Option<Id>> = if let Some(first) = segment.consecutive_ids_from {
+        Box::new(move |row| Some(Id::Uint(first + u64::from(row))))
+    } else {
+        let Some(file) = segment.files.get("ids") else {
+            return false;
+        };
+        let Some(index) = read_cache::peek::<IdIndex>(&format!("validated:{}", file.key)) else {
+            return false;
+        };
+        Box::new(move |row| index.ids.get(row as usize).cloned())
+    };
+    let Some(ids): Option<Vec<Value>> = rows
+        .iter()
+        .map(|row| serde_json::to_value(id_of(row)?).ok())
+        .collect()
+    else {
+        return false;
+    };
+    for (doc, id) in docs.values_mut().zip(ids) {
+        doc.insert("id".into(), id);
+    }
+    true
+}
 /// Rows for hydrating search winners. Verified staged row-to-ID maps supply IDs for
 /// every projection; absent or unhealthy maps retain the ordinary document-column fallback.
 pub(crate) async fn hydrated_rows(
@@ -1606,6 +1678,18 @@ pub(crate) async fn projected_rows_with(
     columns: Option<&std::collections::BTreeSet<String>>,
     bypass: bool,
 ) -> Result<BTreeMap<u32, Document>, ApiError> {
+    projected_rows_from(store, segment, rows, columns, bypass, true).await
+}
+/// [`projected_rows_with`]; `use_filters` false reads every column from the document object (the
+/// general path that tests compare the filter-dictionary path against).
+pub(crate) async fn projected_rows_from(
+    store: &Storage,
+    segment: &Segment,
+    rows: &RoaringBitmap,
+    columns: Option<&std::collections::BTreeSet<String>>,
+    bypass: bool,
+    use_filters: bool,
+) -> Result<BTreeMap<u32, Document>, ApiError> {
     if rows.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -1624,6 +1708,33 @@ pub(crate) async fn projected_rows_with(
         if columns.is_some_and(|c| c.iter().all(|name| name == "id")) {
             return Ok(docs);
         }
+    }
+    // Returned attributes that the filter step already decoded come from its value dictionaries,
+    // and then the document object is read only for what remains.
+    let mut filled: Vec<&str> = Vec::new();
+    if use_filters
+        && !bypass
+        && let Some(wanted) = columns
+    {
+        for name in wanted.iter().filter(|name| *name != "id") {
+            if let Some(found) = resident_filter_values(segment, name, rows) {
+                for (row, value) in found {
+                    docs.get_mut(&row)
+                        .expect("every row has a document")
+                        .insert(name.clone(), value);
+                }
+                filled.push(name);
+            }
+        }
+    }
+    let have_ids = have_ids || (!filled.is_empty() && resident_ids(segment, rows, &mut docs));
+    if have_ids
+        && columns.is_some_and(|c| {
+            c.iter()
+                .all(|name| name == "id" || filled.contains(&&**name))
+        })
+    {
+        return Ok(docs);
     }
     let docs_file = segment.files.get("docs").ok_or_else(corrupt)?;
     let docs_key = &docs_file.key;
@@ -1648,7 +1759,7 @@ pub(crate) async fn projected_rows_with(
                 if *name == "id" {
                     !have_ids
                 } else {
-                    columns.is_none_or(|c| c.contains(*name))
+                    columns.is_none_or(|c| c.contains(*name)) && !filled.contains(&name.as_str())
                 }
             })
             .map(|(name, col)| async move {

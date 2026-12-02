@@ -1187,3 +1187,287 @@ async fn speculative_leaf_reads_never_duplicate_and_tail_shadowing_keeps_results
     assert_eq!(tailed, indexed);
     assert!(engine.shutdown(Duration::from_secs(5)).await);
 }
+
+fn mixed(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+/// Row `id` of the filter-hydration tests: every attribute type, each missing for some rows.
+fn typed_row(id: u64, version: u64) -> Value {
+    let h = |salt: u64| mixed(id ^ salt.wrapping_mul(0x2545f4914f6cdd1d) ^ (version << 56));
+    let mut row =
+        serde_json::json!({"id": id, "vector": vector(id as u32 + 1000 * version as u32)});
+    let map = row.as_object_mut().unwrap();
+    if h(1) % 5 != 0 {
+        map.insert("u".into(), Value::from(h(2) % 7));
+    }
+    if h(3) % 5 != 0 {
+        map.insert("s".into(), Value::from(format!("name-{}", h(4) % 9)));
+    }
+    if h(5) % 5 != 0 {
+        map.insert(
+            "f".into(),
+            serde_json::json!([0.5, 1.0, -2.25, 1e300][h(6) as usize % 4]),
+        );
+    }
+    if h(7) % 5 != 0 {
+        map.insert("b".into(), Value::from(h(8) % 2 == 0));
+    }
+    if h(9) % 5 != 0 {
+        let tags: Vec<_> = (0..1 + h(10) % 3)
+            .map(|i| format!("t{}", (h(11) + i) % 4))
+            .collect();
+        map.insert("tags".into(), serde_json::json!(tags));
+    }
+    if h(12) % 5 != 0 {
+        map.insert(
+            "d".into(),
+            Value::from(format!("2026-01-0{}T00:00:00.000000000Z", 1 + h(13) % 9)),
+        );
+    }
+    if h(14) % 2 == 0 {
+        map.insert("plain".into(), Value::from(format!("p{}", h(15) % 5)));
+    }
+    row
+}
+const TYPED_SCHEMA: &str = r#"{"u":{"type":"uint","filterable":true},"s":{"type":"string","filterable":true},
+    "f":{"type":"float","filterable":true},"b":{"type":"bool","filterable":true},
+    "tags":{"type":"[]string","filterable":true},"d":{"type":"datetime","filterable":true},
+    "plain":{"type":"string","filterable":false}}"#;
+
+/// Returned attributes the filter step decoded come from its dictionaries without opening the
+/// document object, and give exactly the document path's values: every type, missing values,
+/// arrays, any returned set, and any row subset (seeded random draws).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filter_dictionaries_hydrate_exactly_what_the_document_path_reads() {
+    let backend = Arc::new(Delayed::default());
+    let store = Storage::from_backend(backend.clone(), Path::default(), false, false)
+        .await
+        .unwrap();
+    let writer = crate::Engine::with_config(
+        store.clone(),
+        crate::EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        },
+    );
+    let rows: Vec<_> = (0..700).map(|id| typed_row(id, 0)).collect();
+    writer
+        .write(
+            "typed",
+            serde_json::from_value(serde_json::json!({
+                "schema": serde_json::from_str::<Value>(TYPED_SCHEMA).unwrap(),
+                "distance_metric":"cosine_distance", "upsert_rows": rows,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    writer.index_namespace("typed", true).await.unwrap();
+    let (_, manifest) = bf_wal::Wal::new(store.clone(), "typed")
+        .unwrap()
+        .latest_manifest()
+        .await
+        .unwrap()
+        .unwrap();
+    let segment = &manifest.segments[0];
+    let docs_key = Path::from(segment.files["docs"].key.as_str());
+    let context =
+        read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(64 << 20, 1)));
+    let names = ["id", "u", "s", "f", "b", "tags", "d", "plain", "vector"];
+    let (mut from_filters, mut checked) = (0, 0);
+    for case in 0..300u64 {
+        let h = |salt: u64| mixed(case.wrapping_mul(1_000_003) ^ salt);
+        let wanted: std::collections::BTreeSet<String> = names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| h(*i as u64) % 2 == 0)
+            .map(|(_, n)| n.to_string())
+            .collect();
+        let picked = RoaringBitmap::from_iter(
+            (0..1 + h(99) % 20).map(|i| (mixed(h(100) ^ i) % u64::from(segment.row_count)) as u32),
+        );
+        // Warm every dictionary like a filter on each attribute would, in half the cases.
+        let warm = case % 2 == 0;
+        let cold_context =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(64 << 20, 1)));
+        let context = if warm { context.clone() } else { cold_context };
+        if warm {
+            for filter in [
+                serde_json::json!(["u", "Gte", 0]),
+                serde_json::json!(["s", "Gte", ""]),
+                serde_json::json!(["f", "Gte", -1e301]),
+                serde_json::json!(["b", "NotEq", true]),
+                serde_json::json!(["tags", "Contains", "t0"]),
+                serde_json::json!(["d", "Gte", "2000-01-01T00:00:00Z"]),
+            ] {
+                let filter: Filter = serde_json::from_value(filter).unwrap();
+                read_cache::scope(
+                    context.clone(),
+                    filter_live(&store, segment, &filter, &manifest.schema),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        backend.reads.lock().unwrap().clear();
+        let fast = read_cache::scope(
+            context.clone(),
+            projected_rows_from(&store, segment, &picked, Some(&wanted), false, true),
+        )
+        .await
+        .unwrap();
+        let docs_reads = backend
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| *p == docs_key)
+            .count();
+        let general = read_cache::scope(
+            context,
+            projected_rows_from(&store, segment, &picked, Some(&wanted), false, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fast, general, "case {case}: {wanted:?} rows {picked:?}");
+        let covered = wanted.iter().all(|n| n != "plain" && n != "vector");
+        if warm && covered && !wanted.is_empty() {
+            assert_eq!(
+                docs_reads, 0,
+                "case {case}: {wanted:?} still read the document object"
+            );
+            from_filters += 1;
+        }
+        checked += 1;
+    }
+    assert!(from_filters > 10 && checked == 300);
+}
+
+/// Through the engine: filtered ANN and scalar queries return the values the oracle holds, a WAL
+/// tail's newer version (and its delete) overrides the segment's, and a non-filterable attribute
+/// beside filterable ones is still returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_queries_return_dictionary_values_and_tail_overrides() {
+    let store = Storage::from_backend(
+        Arc::new(object_store::memory::InMemory::new()),
+        Path::default(),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let engine = crate::Engine::with_config(
+        store,
+        crate::EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        },
+    );
+    let mut oracle: BTreeMap<u64, Value> = BTreeMap::new();
+    let rows: Vec<_> = (0..400).map(|id| typed_row(id, 0)).collect();
+    for r in &rows {
+        oracle.insert(r["id"].as_u64().unwrap(), r.clone());
+    }
+    engine
+        .write(
+            "typed",
+            serde_json::from_value(serde_json::json!({
+                "schema": serde_json::from_str::<Value>(TYPED_SCHEMA).unwrap(),
+                "distance_metric":"cosine_distance", "upsert_rows": rows,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    engine.index_namespace("typed", true).await.unwrap();
+    // The tail: new versions of some rows (values change, some vanish) and deletes.
+    let newer: Vec<_> = (0..400).step_by(7).map(|id| typed_row(id, 1)).collect();
+    for r in &newer {
+        oracle.insert(r["id"].as_u64().unwrap(), r.clone());
+    }
+    let gone: Vec<u64> = (3..400).step_by(11).filter(|id| id % 7 != 0).collect();
+    for id in &gone {
+        oracle.remove(id);
+    }
+    engine
+        .write(
+            "typed",
+            serde_json::from_value(serde_json::json!({"upsert_rows": newer, "deletes": gone}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let same = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    };
+    let sets: [&[&str]; 5] = [
+        &["u"],
+        &["u", "s", "tags"],
+        &["f", "b", "d"],
+        &["s", "plain"],
+        &["u", "s", "f", "b", "tags", "d", "plain"],
+    ];
+    let filters = [
+        serde_json::json!(["u", "Gte", 0]),
+        serde_json::json!(["s", "In", ["name-1", "name-2", "name-3"]]),
+        serde_json::json!(["Or", [["u", "Lt", 3], ["b", "Eq", true]]]),
+    ];
+    let mut returned = 0;
+    for (n, filter) in filters.iter().enumerate() {
+        for attrs in sets {
+            for ann in [true, false] {
+                for _ in 0..2 {
+                    let mut body = serde_json::json!({
+                        "filters": filter, "top_k": 12, "include_attributes": attrs,
+                    });
+                    if ann {
+                        body["rank_by"] =
+                            serde_json::json!(["vector", "ANN", vector(5 + n as u32)]);
+                    } else {
+                        body["rank_by"] = serde_json::json!(["id", "asc"]);
+                    }
+                    let got =
+                        Box::pin(engine.query("typed", serde_json::from_value(body).unwrap()))
+                            .await
+                            .unwrap()
+                            .result
+                            .rows
+                            .unwrap();
+                    assert!(!got.is_empty());
+                    for row in got {
+                        let id = row["id"].as_u64().unwrap();
+                        let expect = oracle
+                            .get(&id)
+                            .unwrap_or_else(|| panic!("deleted row {id} returned"));
+                        for (k, v) in row
+                            .iter()
+                            .filter(|(k, _)| *k != "id" && !k.starts_with('$'))
+                        {
+                            assert!(attrs.contains(&k.as_str()), "unrequested {k}");
+                            assert!(
+                                expect.get(k).is_some_and(|e| same(e, v)),
+                                "row {id} {k}: {v} vs {:?}",
+                                expect.get(k)
+                            );
+                        }
+                        for k in attrs {
+                            assert_eq!(
+                                row.contains_key(*k),
+                                expect.get(*k).is_some(),
+                                "row {id} {k}"
+                            );
+                        }
+                        returned += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(returned > 100);
+}
