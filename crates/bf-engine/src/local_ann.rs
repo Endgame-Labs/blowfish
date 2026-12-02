@@ -1181,17 +1181,17 @@ impl Manager {
                     files,
                 });
             }
-            // Tails go first: they only speed up the rerank, while a code stage is what makes a
-            // tier fast at all. A tier's code stage and tail share a timestamp once a read has
-            // touched both, so age alone would pick between them by hash order, and evicting the
-            // code stage first would leave a tail that serves nothing but holds capacity. A code
-            // stage is only chosen when no tail is left.
+            // Least recently used first, and on a tie the tail: a tier's code stage and tail share
+            // a timestamp once a read has touched both, so age alone would pick between them by
+            // hash order, and evicting the code stage first would leave a tail that serves nothing
+            // but holds capacity. A hot tier's tail is not evicted ahead of a cold tier's code
+            // stage (its tail would not be recopied while the tier stays settled).
             let oldest = state
                 .ready
                 .iter()
                 // A live stage holds no lease: evicting it frees nothing.
                 .filter(|(_, (_, stage))| !stage.shared)
-                .min_by_key(|(k, (used, _))| (!k.ends_with(EXACT), *used))
+                .min_by_key(|(k, (used, _))| (*used, !k.ends_with(EXACT)))
                 .map(|(k, _)| k.clone())?;
             let (_, evicted) = state.ready.remove(&oldest)?;
             evicted.bad.store(true, Ordering::Relaxed);
