@@ -25462,3 +25462,57 @@ Runs at `ef` 125 and `top_k` 100: O 10,212; 10,189; 10,211; 10,182; 10,142; 10,2
 **Not quite passed:** 1.075 times against the 1.08 bar at `ef` 125 and `top_k` 100 (the server's CPU per query is 7.7 percent lower, 0.923 times). There is no regression at `ef` 64. What is left of the rerank after this is the copy out of the block cache (`memmove`, 5 percent at `top_k` 100, outside `bf-vector`), the per-row CRC32 (5 percent), and the page touches on the mapped rows. The remaining decode cost was removed; the rest is the storage layer's copy and the integrity check, which G36 declined to weaken.
 
 Cleanup: the M4 run directory (fixture, store, binary, samples) is deleted and nothing of mine runs there; 25 GB was fetched to the Mac from the measurement bucket with presigned URLs (about $2.3, as in G36); no EC2; no bucket writes; `.scratch/g54` removed.
+
+
+## Round C60: a cold 10M ANN is served from routing and codes about 4 s after the first query, while they are still being written to disk
+
+**Answer: the 14.2 s of the code stage was the `fsync` of 1.6 GB to a 125 MB/s gp3 volume, not S3. The stager now publishes a live stage as soon as every range has landed, been checksummed, and had its source identities rechecked, and makes the files durable in the background; the durable stage then replaces it. Time to the fast path falls from 13.8 to 15.2 s to 3.8 to 4.3 s (3.5 to 3.7x) with no new setting, the 15-minute mean at 16 clients is no worse (115.8 against 120.1 ms), and 1-client cold p50 falls from 179 to 192 ms to 86 to 112 ms.**
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04, 8 vCPU, gp3 root at 125 MB/s), us-west-2, about 1.5 hours (about 0.5 US dollar); instance, key pair, security group, and volume deleted (the old untagged X1 key pair remains); nothing written to the bucket. The retained C5 10M layout was read only. `T` is v0.1.120 plus phase timers, `N` is this branch. Harness `bench/c60/` (C59's plus `timeline.py --keep-logs`); raw data `bench/c60/data/summaries.jsonl`.
+
+### Step 1: where the 14.2 s go (message `c60-measure`)
+
+Idle cold start, two runs (`BF_TRACE_STAGES=1`), v0.1.120 plus timers:
+
+| Step | Time |
+|---|---|
+| directory and pages | 0.09 s |
+| S3 transfer of 1.61 GB into the page cache (16 lanes) | 2.5 s (about 650 MB/s) |
+| CRC and encode (lane-summed) | 1.1 s, about 0.1 s of wall time |
+| write syscalls (lane-summed) | 0.6 s |
+| **`fsync` of the files** | **11.0 to 11.3 s** |
+| identity recheck, seal | 0.05 to 0.3 s |
+
+Models: serving from RAM while persisting reaches the fast path after the transfer, about 2.7 s (5.3x); serving each range as it lands is bound by the same 2.5 s transfer, so it can add about 1.5 s on top and needs partial-coverage state in the read path, and 48-probe queries touch ranges spread over the whole 1.6 GB, so "needed ranges first" has little to order. Not built. The 15-minute mean was modeled at about 1.02 to 1.03x (about 12 s of a 900 s window), under the 1.05x bar, but the time to fast path cleared its 1.2x bar, so step 2 went ahead.
+
+### The change
+
+`build` fetches the code stage (`fetch_many`: transfer, per-piece CRC, identity recheck after the last range lands), then publishes a **live stage**: a `shared` stage over cloned handles to the same files, holding no lease, never evicted, and never deleting the directory. `sync_many` (set length, `fsync`), the record, and the seal then run as before, and the sealed stage replaces the live one under one lock (a failed or cancelled build withdraws it). The bytes are only in the page cache until then: a crash leaves no completion record and the next start deletes the directory and downloads again. Nothing partial is ever published (the whole tier lands first), and `StagedFile::read` still checks every block's CRC on every read, so bytes whose checksum has not been recorded never verify. The temporary memory is the kernel's dirty page cache (about 1.6 GB here), bounded by its dirty limits and by the existing staging lease; a host with a low dirty limit just throttles the transfer toward today's speed.
+
+### Measurements
+
+**Time to the fast path, idle cold start:** `N` 4.0 and 3.8 s (fetch 3.3 to 3.6 s); `T` 14.4 and 13.8 s. The durable stage is still sealed at about 14.5 to 15.2 s, and the tails at 178 to 191 s (`T`: 171 to 205 s).
+
+**15 minutes of steady 16-client load from a cold start** (`timeline.py --window --mode steady --cap 900`):
+
+| Run | Mean ms | Queries | Fast path at | Tails at |
+|---|---|---|---|---|
+| `T` run 1 | 125.9 | 53,456 | 14.7 s | 388 s |
+| `T` run 2 | 114.2 | 59,344 | 15.2 s | 373 s |
+| `N` run 1 | 121.0 | 54,224 | 4.3 s | 418 s |
+| `N` run 2 | 110.5 | 60,672 | 3.8 s | 354 s |
+
+`T` averaged 120.1 ms and `N` 115.8 ms (1.04x; run-to-run spread is about 12 ms, so no regression and no claimed gain on the mean). The first 30 s (about 4 percent of queries) is where it moves: round p50s `T` 764, 726, 695, 639 ms against `N` 817, 574, 626, 677 ms in the first rounds, then 348 and 238 against 617 and 582 once `N` has switched to codes; the 4 s gain shows only in the first few rounds.
+
+**1 client, cold** (32 queries per run, three interleaved pairs; includes the code copy):
+
+| | p50 ms | p90 ms |
+|---|---|---|
+| `T` | 192, 179, 189 | 254, 215, 252 |
+| `N` | 112, 101, 86 | 222, 245, 205 |
+
+### Also fixed (C59b re-review lows)
+
+Eviction in `reserve` takes tails before any code stage; a tail copy that finishes after its code stage was evicted is dropped instead of installed; a tier whose tails wait for another tier's copy is parked (`deferred`), so its queries take no pending marker and run no re-plan. Tests cover each, plus the live stage (serves verified bytes while the persist is held, has no completion record, cannot be evicted, is withdrawn when the persist fails, and is replaced by the durable stage) and an unlanded checksum (a read of a block whose checksum is not recorded errors).
+
+Not changed: a panic in `build_exact` still leaves the exact slot held (pre-existing).

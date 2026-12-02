@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A cold 10M ANN query is served from its routing and codes about 4 s after the first query instead of 14 s, because the stager serves the verified bytes from the page cache while they are written to disk.** The 14 s was the `fsync` of 1.6 GB to a 125 MB/s volume (the S3 transfer is about 3 s). The tier is published once every range has landed, been checksummed, and its source identities were rechecked; each read still verifies every block, and the durable stage replaces the live one when it is synced. A crash before then leaves no completion record, so the next start downloads again. 1-client cold p50 falls from 179-192 to 86-112 ms, and the 15-minute mean at 16 clients is no worse (115.8 against 120.1 ms). Details are in [Round C60](docs/benchmarks.md).
+- Capacity eviction takes exact-vector tails before any code stage, a tail finished after its code stage was evicted is dropped, and a tier waiting for the tail slot no longer re-plans on every query.
+
 ## [0.1.120] - 2026-12-02
 
 ### Changed
