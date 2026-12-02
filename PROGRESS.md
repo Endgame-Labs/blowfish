@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-02
+
+- **v0.1.117: deletes by ID read row IDs, not documents (W14).** A plain `deletes: [ids]` write only needs liveness: the WAL records IDs, and BM25 statistics and filter indexes are rebuilt from segments and live masks. Hydration was 45 to 60 percent of delete time; now 2.3 to 3.1 times the IDs per second at 10k and 100k per batch (local 1M rows). Conditional deletes and requests with a filter keep loading rows. An independent review found that a consecutive ID run ending at `u64::MAX` skipped its last ID in the new range lookup; fixed, with tests for that and for concurrent deletes meeting in-flight upserts and patches. Also this morning: FL5 and FL6 fixed four flaky tests (all test bugs); C56 found no duplicate in-flight reads on cold paths at scale (notes only); W15 found Hamerly bounds would skip about 1 percent of flush k-means rows (notes only; half the time is the final assignment pass).
+
 ## 2026-12-01
 
 - **v0.1.116: CAL1 merged; G53 notes.** CAL1 measured the warm graph effort controller: it settles in 46 s on a 1M x 768 fixture and stays under 1 percent of CPU once settled, so it was never the 230 to 310 percent T10 saw (that was the uncovered-segment IVF inside each replay plan, fixed in v0.1.115). Replay now keeps its IVF and 2x-IVF answers per banked query for one snapshot (compact rows, 8 MiB cap per namespace and attribute, charged to the warm budget, freed when the replay ends) and measures cost on one sample in eight once the trial has a block: settle 66 to 29 s, walk after a swap 20 to 4.4 s, accepted efforts unchanged. A graph that can never reach IVF parity is retired and retried every 30 to 40 minutes (bounded, about 5 to 10 percent of a core). An independent review found a cost-stride bug that could drop a serving graph and an unbounded cache, both fixed in CAL1b. G53: x86 VNNI and VPOPCNTDQ kernels are exact but speed the walk only 1.04 to 1.18 times (it is memory-bound at scale), so they were not kept.

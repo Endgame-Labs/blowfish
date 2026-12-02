@@ -8,6 +8,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **A cold query run on a node with a disk cache uses about 10 percent less CPU (19 percent with 4 KB blocks), because the disk tier writes its blocks more cheaply.** On a cold 10M ANN over S3 with 16 clients on 8 vCPUs, one flat directory of block files made every cache spill queue on a single directory lock, each block took a temp file, four writes, and a rename, and the stager's f16 packing ran one word at a time. Blocks now live in 256 shard directories, are written with one vectored write and no rename, and the stager packs four words per step; staged bytes are identical and query results do not change. CPU per query went from 282 to 255 ms and p50 from 695 to 658 ms in the default configuration (1 client: 742 to 702 ms, p50 unchanged). The disk cache changes layout: existing cache files are removed at startup and refill on use, so a restart after the upgrade starts with a cold disk tier (the ANN stage is separate and stays).
 
+## [0.1.117] - 2026-12-02
+
+### Changed
+
+- **Deleting rows by ID is 2.3 to 3.1 times faster.** A plain `deletes: [ids]` write (no `delete_condition`, no filter in the same request) used to read the whole document of every row it deleted. It only needs to know which IDs are live, so it now reads row IDs alone, and it no longer copies the namespace's shadowed set for each commit. Responses, deleted IDs, BM25 scores, filter results, and the WAL record are identical. On a local 1M-row namespace, IDs per second at 10k per batch went from 215k to 499k with one writer and from 256k to 789k with eight; at 100k per batch, from 374k to 1.0M.
+
 ## [0.1.116] - 2026-12-01
 
 ### Changed
@@ -841,7 +847,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.116...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.117...HEAD
+[0.1.117]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.117
 [0.1.116]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.116
 [0.1.115]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.115
 [0.1.114]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.114

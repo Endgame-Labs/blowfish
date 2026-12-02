@@ -409,6 +409,11 @@ pub(crate) fn prepare(
             validate_document_size(doc, &state.schema)?;
         }
     }
+    let deleted_before_response = request.delete_by_filter.is_none().then(|| {
+        let mut ids = deleted.clone();
+        ids.sort();
+        ids
+    });
     response.rows_affected = upserted.len() + patched.len() + deleted.len();
     response.rows_upserted = (!upserted.is_empty()).then_some(upserted.len());
     response.rows_patched = (!patched.is_empty()).then_some(patched.len());
@@ -431,6 +436,12 @@ pub(crate) fn prepare(
     let stage = std::time::Instant::now();
     let now = Utc::now();
     let deletes = resolved_deletes.unwrap_or_else(|| {
+        if let Some(ids) = deleted_before_response {
+            // Without a `delete_by_filter` no row is deleted and then written back, so the rows
+            // missing from the result are exactly the ones this write deleted: no need to walk
+            // every row of the evaluation state.
+            return ids;
+        }
         current
             .docs
             .keys()

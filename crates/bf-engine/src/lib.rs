@@ -206,13 +206,21 @@ pub(crate) fn shared(docs: BTreeMap<Id, Document>) -> BTreeMap<Id, Arc<Document>
 impl NamespaceState {
     /// Everything but the tail documents, which writes pick out by ID.
     pub(crate) fn without_docs(&self) -> Self {
+        self.skeleton(self.shadowed.clone())
+    }
+    /// [`Self::without_docs`] for evaluating a write: a write never reads the shadowed set (it
+    /// only grows it), and copying it would cost every commit the size of the whole tail.
+    pub(crate) fn for_write(&self) -> Self {
+        self.skeleton(BTreeSet::new())
+    }
+    fn skeleton(&self, shadowed: BTreeSet<Id>) -> Self {
         Self {
             seq: self.seq,
             exists: self.exists,
             schema: self.schema.clone(),
             metric: self.metric,
             docs: BTreeMap::new(),
-            shadowed: self.shadowed.clone(),
+            shadowed,
             marks: BTreeMap::new(),
             entries: self.entries.clone(),
             segments: self.segments.clone(),
