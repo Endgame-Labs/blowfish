@@ -25294,3 +25294,67 @@ Crash safety of the no-rename write: a block file can only be read after `commit
 **Pacing the stager, measured as a bound.** Turning staging off entirely for the run (temporary switch, production configuration, 16 clients, candidate binary) gave 577 / 664 ms p50 / p90 and 212 ms of CPU per query, against 638 / 740 and 254 with it on. Any pacing that holds the stager back while cold queries run can win at most that: against the unmodified baseline (695 ms, 282 ms) it is 1.20x on p50 and 1.33x on CPU per query, which together with the spill change just reaches the round's line. It moves the work, not removes it: the tier still has to be copied at about 2.9 ms of CPU per MB, so under steady traffic that never pauses, a stager that waits for quiet would never stage, and the staged tier is what makes later queries fast (C5). A real policy needs a starvation floor, and which floor is Kyle's call, so none is built.
 
 **Not built, and the call is Kyle's** (each changes cache semantics, not just cost): spilling a block to disk only when memory evicts it, or on its second touch, so a cold pass writes nothing it never reads again (removes most of the 39 ms; costs restart warmth and a first-touch re-fetch for a repeated read); and pausing or throttling the stager while queries are in flight (removes most of the 26 ms and the p50 interference, delays staging under steady load). The no-disk row bounds what both could win: 171 ms against 254 ms of CPU, and 518 against 638 ms p50.
+
+## Round C58: the background stager yields to cold reads, and blocks spill to disk on their second fetch
+
+**Answer: with no new setting, the ANN stager now runs one range read at a time while a query is reading, and a block is written to the disk tier on its second fetch instead of its first. Together they take cold 10M ANN at 16 clients from 697 to 620 ms p50 (1.12x) and from 289 to 239 ms of CPU per query (1.21x), with 1-client p50 unchanged (231 to 224 ms) and CPU 1.35x lower. Staging under steady 16-client load finishes in 335 s against 171 s unloaded (1.96x). The stager's pacing alone is worth 1.03x to 1.06x p50 and 1.12x CPU; the second-fetch spill is what carries p50 over the 1.08x line.**
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04, 8 vCPU) in us-west-2, about 1.6 hours (under 1 US dollar); instance, key pair, and security group deleted, no volume left, nothing written to the bucket. Release `blowfish-scale-server` built from v0.1.118 (baseline `A`) and from this branch; the retained C5 10M layout read only, production cache settings (256 KiB blocks, 32-block coalescing), 48 probes, caches dropped before every round, 96 queries at 16 clients and 32 at 1. Harness: `bench/c58/` (`measure.py` is C57's plus a restart arm that seeds N queries and waits for the stage; `timeline.py` records the stager's progress from `blowfish_ann_staging_total`; `ab3.sh` interleaves any number of arms; raw summaries in `bench/c58/data/summaries.jsonl`).
+
+### What the stager does, unthrottled
+
+The full tier is about 171 s of staging, not a few seconds: routing, codes, and exact vectors reach "ready" at 170 s and the companions pack follows 1 s later. Load does not slow the old stager at all (it is network-bound, and a cold query takes little of the link):
+
+| Time to fully staged | No load | Steady, 16 clients | Bursty, 16 clients (5 s on, 5 s off) |
+|---|---|---|---|
+| v0.1.118 | 171 s | 169 s | 177 s |
+| Paced stager | 168 s | 335 s (1.96x) | 187 s |
+
+During the old stager's 165 s under steady load, the 164 rounds of 16 queries had a p50 of 643 ms; once the stage is ready the same rounds have a p50 of 112 ms (both binaries, six rounds, caches dropped each round, stage kept), so staging still pays for itself within a few minutes of traffic.
+
+### The design
+
+1. **A foreground activity mark in `bf-storage`** (`cache.rs`). Every query-driven object-store fetch takes a slot that marks the cache busy until it finishes, and for 250 ms after the last one (a cold query pauses between waves of reads to decode and score; that gap must not look idle). A cancelled wait clears its own mark.
+2. **The stager's reads (`read_direct`, used only by `local_ann`) check the mark.** When the cache is idle, a read goes straight through, so an unloaded stager is as fast as before (168 against 171 s). When it is busy, background reads take one shared slot, so they go one at a time instead of four. That is the floor: under steady load staging takes 1.96x as long (measured; one read at a time is a quarter of the stager's four, but it came out at about half the rate), and it always finishes. There is no setting.
+3. **Spill on the second fetch** (`cache.rs`). A block that is fetched for the first time is kept in memory only; the disk write happens when the same block is fetched again, which means it was evicted from memory (or dropped) and then wanted again. A fixed 4 MiB pair of Bloom filters (swapped when the newer one holds 1.6 million blocks, about 1 percent false positives, which only spill a block one fetch early) remembers what was fetched once. A restart forgets the filters, which loses nothing: blocks already on disk stay.
+
+### Measurements (paired on one instance, interleaved)
+
+16 clients, three interleaved reps of each arm. Temporary switches (not kept) gave the bounds; `B` is the pacing alone, `E` pacing plus the second-fetch spill (an earlier exact version of the same rule), `C` no staging, `D` no spills, `F` neither:
+
+| Arm | p50 / p90 ms | CPU per query | vs A p50 / CPU |
+|---|---|---|---|
+| A v0.1.118 | 681 / 779 | 285 ms | |
+| B paced stager | 614 / 705 | 252 ms | 1.11x / 1.13x |
+| C paced, staging off (bound) | 608 / 681 | 235 ms | 1.12x / 1.21x |
+| E paced + second-fetch spill | 592 / 680 | 234 ms | 1.15x / 1.22x |
+| D paced, spills off (bound) | 543 / 613 | 198 ms | 1.25x / 1.44x |
+| F paced, staging and spills off | 523 / 574 | 177 ms | 1.30x / 1.61x |
+
+Over more reps the margins settle lower: `B` against `A` over 13 interleaved pairs was 1.03x p50 and 1.12x CPU (643 against 664 ms, 252 against 282 ms), so the pacing alone does not reach the 1.08x line on p50. Pacing is within 17 ms of CPU of the staging-off bound (252 against 235), so what is left of the stager's cost is small. A longer duty cycle (holding the slot for as long as each read took, a quarter of the unthrottled rate) gave the same p50 and CPU as one at a time, so it was not kept.
+
+**Shipped configuration against baseline (the confirmation run, six interleaved pairs at 16 clients, three at 1), final binary:**
+
+| | Clients | p50 / p90 ms (A, new) | CPU per query (A, new) | Gain |
+|---|---|---|---|---|
+| cold 10M ANN | 16 | 697 / 769, 620 / 694 | 289, 239 ms | 1.12x p50, 1.21x CPU |
+| cold 10M ANN | 1 | 231 / 294, 224 / 272 | 816, 606 ms | p50 no worse, 1.35x CPU |
+
+Pass line: p50 at 16 clients 1.08x (met, 1.12x), CPU 1.12x (met, 1.21x), 1-client p50 no worse (met), staging under steady load within 5x of unloaded (met, 1.96x). The per-pair p50 gains at 16 clients ranged from 1.06x to 1.18x.
+
+### Restart warmth, the condition for the second-fetch spill
+
+Method (`bench/c58/measure.py --arm restart`): seed 20 distinct queries into a fresh disk tier, stop the server, then restart the process before each of 12 later queries and time that one query.
+
+| Restart case | Spill on first fetch | Spill on second fetch |
+|---|---|---|
+| Stage complete (seed waits for it) | 60 and 62 ms p50 | 58 and 71 ms (final binary: 68) |
+| Restart 10 s after the seed, stage unfinished | 321 and 232 ms p50 (mean 288, 221) | 270 and 218 ms (final: 251 and 210) |
+
+After a complete stage, restart queries come from the stage and the spills do not matter. When the stage is unfinished (a stage that was not complete at shutdown is discarded), queries depend on the disk tier, and the second-fetch rule is no worse: the seed queries share enough blocks that the shared ones are on disk either way. Limit: the workload is ANN only. A BM25 or filtered workload that reads a block once before a restart would find it cold afterwards; I did not measure one, and it is the cost this rule trades for the 13 to 18 ms of CPU per query. Steady traffic that keeps the same blocks in demand is unaffected.
+
+### Admission as one decision (the advisor's addition)
+
+Both switches off (F) is 1.61x CPU against A here, so the two writes together are the largest single cost left (about 108 ms of 285). A rule with no setting captures part of it: the paced stager and the second-fetch spill reach 1.21x. Dropping every spill (D) would reach 1.44x but loses all warmth for blocks that are repeated only once, which is the case the restart test above guards against. A stricter rule (third fetch, or a per-namespace history of cold traffic) was not built: it would trade more restart warmth for the remaining spills, and the restart numbers above are the evidence I have that the second-fetch rule is safe, not the next one. The admission decision stays in two places (the stager's busy mark and the spill filter) because they gate different resources: the stager copies a whole tier once and is worth finishing; a spill is one block that may never be read again.
+
+Known limits: the 250 ms busy window is a constant, not a measured optimum; a restart while staging is unfinished discards the partial stage, and under steady load that window is now about twice as long (335 against 171 s); and the CPU numbers include the trailing spill work, as in C57. A process with no disk tier has no stager and no spills, so nothing changes for it.

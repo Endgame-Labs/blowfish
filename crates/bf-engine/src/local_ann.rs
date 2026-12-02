@@ -1990,16 +1990,17 @@ impl Manager {
             .mode(0o600)
             .open(path)
             .await?;
+        // Direct reads, like `download_many`: a staging copy is background work, so it is paced
+        // behind queries and never marks the cache busy itself.
         let reader = store
             .range_reader_with_length(&source.key, source.size, true)
-            .map_err(io::Error::other)?
-            .bypass_cache();
+            .map_err(io::Error::other)?;
         let ranges: Vec<_> = (0..len)
             .step_by(PIECE as usize)
             .map(|start| start..(start + PIECE).min(len))
             .collect();
         let mut reads =
-            futures::stream::iter(ranges.into_iter().map(|r| reader.read(r))).buffered(4);
+            futures::stream::iter(ranges.into_iter().map(|r| reader.read_direct(r))).buffered(4);
         let mut crc = Vec::with_capacity(len.div_ceil(BLOCK as u64) as usize);
         while let Some(bytes) = reads.try_next().await.map_err(io::Error::other)? {
             file.write_all(&bytes).await?;

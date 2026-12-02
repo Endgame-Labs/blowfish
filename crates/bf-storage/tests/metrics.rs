@@ -107,6 +107,22 @@ async fn facade_reports_bytes_hits_evictions_errors_and_lifetimes() {
     let reader = store
         .range_reader_with_length("object", 256, false)
         .unwrap();
+    // A block spills to disk on its second fetch, so fetch every block once and empty the
+    // caches before the run below: the filter of fetched blocks survives the drop.
+    reader.read(0..256).await.unwrap();
+    store.flush_cache().await;
+    store.drop_caches();
+    store.flush_cache().await;
+    let disk_evictions_before =
+        capture.number("blowfish_cache_evictions_total", &[("tier", "disk")]);
+    let requests = |c: &Capture| {
+        c.number(
+            "blowfish_object_store_requests_total",
+            &[("op", "get_range"), ("status", "ok")],
+        )
+    };
+    let requests_before = requests(&capture);
+    let bytes_before = capture.number("blowfish_object_store_bytes_total", &[("op", "get_range")]);
     let stats = CacheStats::default();
     reader.read_with_stats(0..64, &stats).await.unwrap();
     store.flush_cache().await;
@@ -128,7 +144,8 @@ async fn facade_reports_bytes_hits_evictions_errors_and_lifetimes() {
     store.flush_cache().await;
     assert!(capture.number("blowfish_cache_evictions_total", &[("tier", "memory")]) >= 3.0);
     assert_eq!(
-        capture.number("blowfish_cache_evictions_total", &[("tier", "disk")]),
+        capture.number("blowfish_cache_evictions_total", &[("tier", "disk")])
+            - disk_evictions_before,
         2.0
     );
     assert!(capture.number("blowfish_cache_bytes", &[("tier", "memory")]) <= 64.0);
@@ -136,15 +153,9 @@ async fn facade_reports_bytes_hits_evictions_errors_and_lifetimes() {
         capture.number("blowfish_cache_bytes", &[("tier", "disk")]),
         160.0
     );
+    assert_eq!(requests(&capture) - requests_before, 2.0);
     assert_eq!(
-        capture.number(
-            "blowfish_object_store_requests_total",
-            &[("op", "get_range"), ("status", "ok")]
-        ),
-        2.0
-    );
-    assert_eq!(
-        capture.number("blowfish_object_store_bytes_total", &[("op", "get_range")]),
+        capture.number("blowfish_object_store_bytes_total", &[("op", "get_range")]) - bytes_before,
         256.0
     );
     assert!(store.get("missing").await.is_err());
