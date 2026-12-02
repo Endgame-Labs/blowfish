@@ -25172,3 +25172,35 @@ The counters (`blowfish_exact_reads_total{kind}`) classified every missing exact
 BM25 reads through aligned blocks, where equal reads already share one request by key, so a contained read cannot occur there. Wasted GETs and bytes per query are therefore 0, and the added latency is 0 ms.
 
 What was built and not kept: an in-flight interval index per object (a `BTreeMap` of `(start, end)` per object inside the planning lock), joining a read that sits inside a strictly larger in-flight read and slicing its result (a failure of the larger read makes the joiner fetch for itself; only strictly larger reads are joined, so waits cannot form a cycle; the joiner caches a copy of its own range). It passed its tests (same bytes, the repeat is a cache hit, failure of the container retries), but it adds a scan to every reservation for a gain measured at zero, so it is reverted (one way per thing). The implementation stays in git history at commit 08aabf6 for the day a workload shows contained reads. Its counters were reverted with it; `bench/c56/measure.py` measures contained reads again (worth it above about 2 percent of exact GETs).
+
+## Round W15: Hamerly bounds in a segment flush's k-means (measured, not built)
+
+Sol's idea: keep each row's winning center and a lower bound on its runner-up, and skip rows whose winner provably cannot change. The brief set a stop rule: if
+assignment is under 40 percent of clustering, report and stop.
+
+### Method
+
+Local on the 8-vCPU VM (AMD EPYC 9354P, AVX512-BF16, so the BF16 screening path was active), release build, `nice -n 10`. Input: the first 134,000 rows of the NQ
+fixture (1,024-dimension f16, cosine), which is one W13-sized segment: k = 368 (`ceil(sqrt(rows))`), a sample of 11,744 rows (32 per cluster), 8 iterations, single-level
+(`rows < two_level_threshold`). A temporary trace in `train` (removed; not committed) timed each iteration and simulated Hamerly's test with f64 bounds: after the centers
+move, `u += drift[winner]`, `l -= max drift`, skip when `u <= l` (plain), or after recomputing one exact distance `u` (tight). The harness is `crates/bf-vector/examples/w15_cluster.rs`.
+
+### Results
+
+| Part of one flush's clustering | Time, ms | Share |
+| --- | ---: | ---: |
+| Sample and normalize 11,744 rows | 35 | 5 percent |
+| `train` assignment (8 iterations, 27 to 39 ms each, 248 total) | 248 | 37 percent |
+| `train` centroid sums and update (4.8 to 7.2 ms each) | 47 | 7 percent |
+| Final assignment of all 134,000 rows | 335 | 50 percent |
+| Total | about 665 | |
+
+Rows a Hamerly test would skip, of 11,744, by iteration 2 to 8 (plain / tight): 0/0, 0/0 (iterations 1 and 2), 10/35, 3/24, 98/254, 23/56, 379/598, 44/53. At most 5 percent in the best
+iteration and about 1 percent on average. Every skip the simulation made matched the exact assignment (0 mismatches). A whole-build run (`build_packed`, 134,000 rows) took 1.57 to 1.61 s.
+
+### Verdict
+
+Assignment inside `train` is 37 percent of clustering, under the 40 percent line, so I stopped. The skip rate would have ended the idea anyway: with only 32 sample rows per
+cluster and 8 iterations, the centers still move by about as much as the gap between the closest two, so the bounds almost never hold in 1,024 dimensions. The largest share is the
+final assignment of every row (50 percent), which Hamerly cannot help (one pass, no bounds to carry). Even a perfect skip of all of `train`'s assignment would save at most 0.25 s of a
+4.3 s flush (6 percent). Nothing in `bf-vector` changed except the example.
