@@ -25501,3 +25501,60 @@ Decision: stop at the measure step per the brief. The implementation (dictionary
 hydration in `segment::projected_rows_from`, with a seeded-random equivalence test against the
 document path and an engine test with tail overrides) is in git history at commit 288fa25 (merged as notes only) and is not
 recommended for merge on this evidence.
+
+## Round C62: hybrid RRF queries hydrate only the final winners (measure step; stopped)
+
+Measured 2026-12-02 on this VM (load average about 16), release build, local in-memory store that
+counts ranged GETs and bytes and sleeps a fixed time per ranged GET (0 and 25 ms), a fresh cache
+before every query (`drop_caches`), 20,000 rows in four segments, 16-d f32 cosine vectors, `title`
+(4 words) and `text` (60 words) both BM25-indexed, 15 distinct queries per cell. The query is the SDK
+shape: `queries` of one ANN and one BM25 subquery, each with its own `top_k` and
+`include_attributes: ["title", "text"]`, fused with `rerank_by: ["RRF"]` and a final `limit`.
+The harness is in git history at the commit before the removal, as `hybrid_hydrate_tests.rs`
+(`hybrid_hydrate_measure`, ignored).
+
+How the API shapes it (`docs/research/turbopuffer-api.md`, and `query.rs`): attributes are requested
+**per subquery**. A request with `queries` rejects top-level `include_attributes`, `exclude_attributes`,
+`top_k`, and `filters`; only `rerank_by`, `limit`, and `offset` sit at the top. RRF drops each row's
+`$dist` and merges the rows of every subquery that returned the ID, so the fused row carries the union
+of the subqueries' projections. Today each subquery hydrates its own `top_k` rows, so a hybrid query
+hydrates up to `2 * sub_top_k` rows for `limit` answers.
+
+Delay 25 ms per GET (p50 / p90 ms, GETs and `docs.bfc` GETs per query, MB per query):
+
+| limit / sub top_k | Today (title and text) | IDs-only floor | Floor saving | GETs, today / floor | MB, today / floor |
+|---|---:|---:|---:|---:|---:|
+| 10 / 10 | 116.9 / 119.3 | 85.3 / 88.6 | 27 percent | 61.5 (39.9 docs) / 32.5 (8.0 docs) | 7.31 / 5.30 |
+| 10 / 20 | 114.3 / 118.5 | 85.0 / 88.4 | 26 percent | 56.9 (36.4) / 32.5 (8.0) | 7.30 / 5.32 |
+| 100 / 100 | 97.0 / 101.9 | 87.4 / 91.2 | 10 percent | 43.4 (22.9) / 32.5 (8.0) | 7.46 / 5.35 |
+| 100 / 200 | 91.2 / 97.4 | 87.6 / 89.4 | 4 percent | 36.5 (16.0) / 32.5 (8.0) | 7.46 / 5.35 |
+
+The floor is the same query returning IDs only: it is a path that fuses first and hydrates nothing, so
+it is an upper bound on any saving. At 0 ms (CPU only) the floor is 4.6 to 5.7 ms against 12.3 to 16.8 ms
+today.
+
+Findings:
+
+- **Document hydration is already one round trip after scoring, not an overlap.** At limit 10 the gap
+  between today and the floor is 30 ms, one 25 ms GET plus decode. Hydrating only the winners still
+  needs that round trip, because the winners are known only after fusion (an ID-only subquery cannot
+  start the document read early, and a speculative read of every candidate is today's path). So the
+  real saving is the floor minus one document round trip: about 0 to 6 percent at limit 10, and nothing
+  at limit 100, where the hydrated blocks are the same blocks (`limit` 100 touches almost every block
+  its candidates did).
+- **What it does save is bytes and GETs**, not latency: about 20 to 28 percent of bytes
+  (7.3 to 5.3 MB) and 25 to 50 percent of GETs per query at the floor, less once the winners' own reads are
+  added back (24.5 doc GETs and 2.7 MB of `docs.bfc` for 10 winners with warm index files, in a rough
+  proxy; the proxy's filter path is more expensive than a direct row read, so its latency is not used).
+- **Staged cold (C59) was not reproduced**, since it needs the EC2 10M layout. There the document read
+  is also after scoring, so the same argument holds.
+- The comment in `indexed.rs` ("RRF clauses can project different fields on overlapping candidates")
+  is a real hazard for any change: candidates from several subqueries share one document map keyed by
+  ID, so the later subquery's hydrated columns replace the earlier one's for an overlapping ID. A
+  deferred-hydration path would have to reproduce or deliberately replace that behavior, and a subquery
+  with `filters` needs the filter columns on its candidates, because the evaluator re-applies filters to
+  the candidate documents.
+
+Decision: stop at the measure step per the brief (saving under 15 percent of p50, and no path to 1.2x).
+No engine code changes. If bytes or GETs per hybrid query ever matter more than p50 (egress cost, a
+request-rate quota), revisit this with the numbers above.
