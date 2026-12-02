@@ -25172,3 +25172,41 @@ The counters (`blowfish_exact_reads_total{kind}`) classified every missing exact
 BM25 reads through aligned blocks, where equal reads already share one request by key, so a contained read cannot occur there. Wasted GETs and bytes per query are therefore 0, and the added latency is 0 ms.
 
 What was built and not kept: an in-flight interval index per object (a `BTreeMap` of `(start, end)` per object inside the planning lock), joining a read that sits inside a strictly larger in-flight read and slicing its result (a failure of the larger read makes the joiner fetch for itself; only strictly larger reads are joined, so waits cannot form a cycle; the joiner caches a copy of its own range). It passed its tests (same bytes, the repeat is a cache hit, failure of the container retries), but it adds a scan to every reservation for a gain measured at zero, so it is reverted (one way per thing). The implementation stays in git history at commit 08aabf6 for the day a workload shows contained reads. Its counters were reverted with it; `bench/c56/measure.py` measures contained reads again (worth it above about 2 percent of exact GETs).
+
+## Round W14: deleting by ID reads row IDs, not documents (shipped; 2.3 to 3.1 times at 10k and 100k per batch)
+
+Question (Sol): does `deletes: [ids]` need the old document? Answer: **no. Only whether the ID is live.** `for_writes` hydrated every deleted row in full
+(vector, text, and attributes), and each commit also copied the namespace's whole shadowed set twice. Nothing downstream reads the old values:
+
+| Consumer | Needs |
+| --- | --- |
+| WAL record (`WriteBatch.deletes: Vec<Id>`) | IDs only |
+| BM25 corpus statistics, attribute and filter indexes | nothing at write time (the indexer rebuilds them from segments and live masks) |
+| `rows_affected`, `rows_deleted`, `deleted_ids` | liveness |
+| In-flight group order (`apply_filtered`) | liveness (an overlay upsert makes the ID live, an overlay delete removes it) |
+| `delete_condition` | the full document (unchanged path) |
+| A request that also has `delete_by_filter` or `patch_by_filter` | the full document (its filters run over every loaded row) |
+
+**Fix** (`snapshot.rs`, `write.rs`, `segment.rs`, `lib.rs`): plain deletes go in a `live_only` set. Each segment answers it from the ID list and live mask
+(`segment::row_ids`), and a live row becomes a stub entry that shares one empty document. A row another request in the group reads in full is hydrated as before.
+`prepare` takes the deleted IDs from its own delete list instead of walking every row of the evaluation state when there is no `delete_by_filter`.
+`NamespaceState::for_write` leaves out the shadowed set, which a write never reads. The consecutive-ID lookup visits only the IDs inside its segment's range.
+No format change. Added `crates/bf-engine/tests/delete_by_id.rs`: 40 rounds of random concurrent plain deletes, upserts, double deletes, and re-upserts over indexed segments and a tail,
+run against a twin that adds an always-true `delete_condition` (the old full-hydration path); responses, deleted IDs, `rows_affected`, full dumps, BM25 scores (bit for bit), and three
+filters match after every round and again after indexing. Disabling the stubs makes it fail.
+
+**Measurement** (`crates/bf-engine/examples/w14_delete.rs`; 1M rows, 32-d f16 ANN vector, a BM25 text field, `bucket`, `group`, and `n`; 5 indexed segments; local file store; engine level, so HTTP parsing is excluded;
+`nice -n 10` on the shared VM; fresh copy per run, 5 paired runs, median; v0.1.116 against this change; IDs 100,000 and up; 20k IDs for 1k batches, 100k otherwise). Every run deleted exactly the same count with the same `rows_affected`.
+
+| Batch | Writers | Before IDs/s | After IDs/s | Speedup | `for_writes` s |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 | 1 | 90,658 | 209,931 | 2.32x | 0.088 -> 0.006 |
+| 1,000 | 8 | 142,396 | 374,365 | 2.63x | 0.077 -> 0.007 |
+| 10,000 | 1 | 214,547 | 499,360 | 2.33x | 0.233 -> 0.035 |
+| 10,000 | 8 | 255,801 | 789,010 | 3.08x | 0.187 -> 0.031 |
+| 100,000 | 1 | 373,688 | 1,003,450 | 2.69x | 0.178 -> 0.040 |
+| 100,000 | 8 | 396,564 | 1,068,201 | 2.69x | 0.172 -> 0.038 |
+
+Before the change `for_writes` (hydration) was 45 to 60 percent of the engine time per batch; the rest was replay, `prepare`, and the WAL append. The first cut, a stub holding only the `id`,
+saved little: building 100k stub documents through serde took 70 ms, more than reading them. RV2's 22 minutes for 4M IDs was S3 (one request per 200k IDs); this gain is CPU and memory
+per ID and should carry over, but the S3 round trips were not re-measured here.

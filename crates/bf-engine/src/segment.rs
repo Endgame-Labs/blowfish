@@ -1411,6 +1411,28 @@ pub(crate) async fn ids(store: &Storage, segment: &Segment) -> Result<Arc<IdInde
         index,
     ))
 }
+/// The IDs of the given rows of a segment, in row order.
+pub(crate) async fn row_ids(
+    store: &Storage,
+    segment: &Segment,
+    rows: &RoaringBitmap,
+) -> Result<Vec<Id>, ApiError> {
+    if let Some(first) = segment.consecutive_ids_from {
+        return rows
+            .iter()
+            .map(|row| {
+                if row >= segment.row_count {
+                    return Err(corrupt());
+                }
+                Ok(Id::Uint(first + u64::from(row)))
+            })
+            .collect();
+    }
+    let ids = ids(store, segment).await?;
+    rows.iter()
+        .map(|row| ids.get(row as usize).cloned().ok_or_else(corrupt))
+        .collect()
+}
 pub(crate) async fn lookup_many(
     store: &Storage,
     segment: &Segment,
@@ -1419,16 +1441,22 @@ pub(crate) async fn lookup_many(
     if wanted.is_empty() {
         return Ok(RoaringBitmap::new());
     }
-    // A consecutive run holds an ID at row `id - first`: no filter or ID list to read.
+    // A consecutive run holds an ID at row `id - first`: no filter or ID list to read, and only
+    // the IDs inside its range are visited (a wide ID set is not walked once per segment).
     if let Some(first) = segment.consecutive_ids_from {
+        // Inclusive last ID: a run may end at `u64::MAX`, where `first + row_count` overflows.
+        let Some(last) = u64::from(segment.row_count)
+            .checked_sub(1)
+            .and_then(|span| first.checked_add(span))
+        else {
+            return Ok(RoaringBitmap::new());
+        };
         return Ok(wanted
-            .iter()
+            .range(Id::Uint(first)..=Id::Uint(last))
             .filter_map(|id| match id {
-                Id::Uint(n) => n.checked_sub(first),
+                Id::Uint(n) => Some((n - first) as u32),
                 Id::String(_) => None,
             })
-            .filter(|row| *row < u64::from(segment.row_count))
-            .map(|row| row as u32)
             .collect());
     }
     // The small filter first: most segments hold none of the wanted IDs, and then their (large)

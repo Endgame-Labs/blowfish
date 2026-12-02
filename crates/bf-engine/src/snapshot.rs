@@ -1273,22 +1273,34 @@ async fn segment_candidates(
 }
 
 /// Documents of the rows a write hydrates in one segment: the named IDs that are live there,
-/// plus the filter matches (already row ordinals).
+/// plus the filter matches (already row ordinals). IDs in `live_only` (unconditional deletes, which
+/// need to know a row exists but never read its values) come back as a list of IDs, found from the
+/// ID list alone, unless a full document was also requested for them.
 async fn segment_documents(
     store: &Storage,
     seg: &bf_wal::Segment,
     named: &BTreeSet<Id>,
+    live_only: &BTreeSet<Id>,
     matched: Option<&RoaringBitmap>,
-) -> Result<std::collections::BTreeMap<Id, Document>, ApiError> {
+) -> Result<(std::collections::BTreeMap<Id, Document>, Vec<Id>), ApiError> {
     let mut rows = RoaringBitmap::new();
-    if !named.is_empty() {
+    let mut stubs = RoaringBitmap::new();
+    if !named.is_empty() || !live_only.is_empty() {
         let live = segment::live(store, seg).await?;
-        rows = segment::lookup_many(store, seg, named).await? & live;
+        rows = segment::lookup_many(store, seg, named).await? & &live;
+        stubs = segment::lookup_many(store, seg, live_only).await? & live;
     }
     if let Some(matched) = matched {
         rows |= matched;
     }
-    hydrate_rows(store, seg, &rows).await
+    stubs -= &rows;
+    let docs = hydrate_rows(store, seg, &rows).await?;
+    let stubs = if stubs.is_empty() {
+        Vec::new()
+    } else {
+        segment::row_ids(store, seg, &stubs).await?
+    };
+    Ok((docs, stubs))
 }
 
 /// Row ordinals per hydration task (2,048, a multiple of the 256-row column block), and the rows below
@@ -1409,8 +1421,12 @@ async fn for_writes_inner(
     pending: &[Pending<Operation, Result<WriteResponse, ApiError>>],
     overlay: &[std::sync::Arc<bf_wal::WalEntry>],
 ) -> Result<ForWrites, ApiError> {
+    let mut stage = std::time::Instant::now();
     let mut wanted = BTreeSet::new();
     let mut hydrate = BTreeSet::new();
+    // Unconditional deletes: only whether the row is live matters (a delete record carries IDs,
+    // and `rows_affected` counts live rows), so these load an ID stub rather than the document.
+    let mut live_only = BTreeSet::new();
     let mut filters: Vec<&Filter> = vec![];
     for p in pending {
         let Operation::Write(req, _, _activity, ..) = &p.request else {
@@ -1486,7 +1502,16 @@ async fn for_writes_inner(
                 }
             }
         }
-        hydrate.extend(req.deletes.iter().flatten().cloned());
+        // A request that also filters evaluates its filters over every loaded row, so its deletes
+        // load whole documents (a stub would be judged on attributes it lacks).
+        if req.delete_condition.is_some()
+            || req.delete_by_filter.is_some()
+            || req.patch_by_filter.is_some()
+        {
+            hydrate.extend(req.deletes.iter().flatten().cloned());
+        } else {
+            live_only.extend(req.deletes.iter().flatten().cloned());
+        }
         wanted.extend(req.deletes.iter().flatten().cloned());
     }
     let mut found = None;
@@ -1521,7 +1546,7 @@ async fn for_writes_inner(
                         }
                     }
                     return Ok(ForWrites {
-                        state: state.without_docs(),
+                        state: state.for_write(),
                         resolved_deletes: Some(ids.into_iter().collect()),
                     });
                 }
@@ -1539,7 +1564,7 @@ async fn for_writes_inner(
     if state.schema.get("id").and_then(|s| s.data_type.as_ref())
         == Some(&AttributeType::Scalar(ScalarType::Uuid))
     {
-        for ids in [&mut wanted, &mut hydrate] {
+        for ids in [&mut wanted, &mut hydrate, &mut live_only] {
             *ids = std::mem::take(ids)
                 .into_iter()
                 .map(|id| match id {
@@ -1551,8 +1576,12 @@ async fn for_writes_inner(
                 .collect();
         }
     }
+    crate::record_stage(
+        "for_writes_collect",
+        std::mem::replace(&mut stage, std::time::Instant::now()),
+    );
     // A write reads only the rows it names: tail rows by ID here, segment rows below.
-    let mut full = state.without_docs();
+    let mut full = state.for_write();
     for id in &wanted {
         if let Some(doc) = state.docs.get(id) {
             full.docs.insert(id.clone(), doc.clone());
@@ -1562,8 +1591,10 @@ async fn for_writes_inner(
         .difference(&state.shadowed)
         .cloned()
         .collect::<BTreeSet<_>>();
+    // A row some write in the group reads in full is not also a stub.
+    live_only.retain(|id| !state.shadowed.contains(id) && !hydrate.contains(id));
     let found_rows = found.as_ref().map(|c| c.rows.as_slice());
-    if !hydrate.is_empty() || found_rows.is_some() {
+    if !hydrate.is_empty() || !live_only.is_empty() || found_rows.is_some() {
         // Named rows are found by ID; filter matches already carry their segment and ordinal.
         let mut loaded = Vec::new();
         for (wave, base) in state
@@ -1574,13 +1605,31 @@ async fn for_writes_inner(
             let mut jobs = Vec::with_capacity(wave.len());
             for (i, seg) in wave.iter().enumerate() {
                 let matched = found_rows.map(|rows| &rows[base + i]);
-                jobs.push(segment_documents(store, seg, &hydrate, matched));
+                jobs.push(segment_documents(store, seg, &hydrate, &live_only, matched));
             }
             loaded.extend(futures::future::try_join_all(jobs).await?);
         }
-        for docs in loaded {
+        crate::record_stage(
+            "for_writes_segments",
+            std::mem::replace(&mut stage, std::time::Instant::now()),
+        );
+        // Stubs share one empty document: a delete asks only whether a row is there.
+        let empty = std::sync::Arc::new(Document::new());
+        let mut stubs = Vec::new();
+        for (docs, ids) in loaded {
             full.docs.extend(crate::shared(docs));
+            stubs.extend(ids);
         }
+        if full.docs.is_empty() {
+            full.docs = stubs.into_iter().map(|id| (id, empty.clone())).collect();
+        } else {
+            full.docs
+                .extend(stubs.into_iter().map(|id| (id, empty.clone())));
+        }
+        crate::record_stage(
+            "for_writes_install",
+            std::mem::replace(&mut stage, std::time::Instant::now()),
+        );
     }
     // Groups that are staged but not yet committed come first in the log: a write must see their
     // effect on the rows it names (and their schema), without applying every in-flight document.
@@ -1589,9 +1638,14 @@ async fn for_writes_inner(
             full.apply_filtered(batch, &wanted);
         }
     }
-    for doc in full.docs.values_mut() {
+    crate::record_stage(
+        "for_writes_overlay",
+        std::mem::replace(&mut stage, std::time::Instant::now()),
+    );
+    for doc in full.docs.values_mut().filter(|doc| !doc.is_empty()) {
         std::sync::Arc::make_mut(doc).retain(|name, _| state.schema.contains_key(name));
     }
+    crate::record_stage("for_writes_retain", stage);
     Ok(ForWrites {
         state: full,
         resolved_deletes: None,
