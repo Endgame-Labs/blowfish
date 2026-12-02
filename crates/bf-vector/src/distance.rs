@@ -157,6 +157,9 @@ impl CosineQuery<'_> {
 /// `dot_f32(a, decode(b))` for little-endian `f16` bytes `b` without the decode buffer, or
 /// `None` if any stored element is infinite or NaN. `b.len()` must be `2 * a.len()`.
 fn dot_f32_f16_le(a: &[f32], b: &[u8]) -> Option<f32> {
+    if b.len() != 2 * a.len() {
+        return None;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is mandatory on aarch64; every load stays inside a complete block.
@@ -214,7 +217,9 @@ unsafe fn dot_f16_neon(a: &[f32], b: &[u8]) -> Option<f32> {
                     "fcvtl {lo:v}.4s, {x:v}.4h",
                     "fcvtl2 {hi:v}.4s, {x:v}.8h",
                     x = in(vreg) raw,
-                    lo = lateout(vreg) lo,
+                    // `out`, not `lateout`: `lo` is written before `fcvtl2` reads `x` again,
+                    // so it must not share a register with `x`.
+                    lo = out(vreg) lo,
                     hi = lateout(vreg) hi,
                     options(pure, nomem, nostack, preserves_flags)
                 );
