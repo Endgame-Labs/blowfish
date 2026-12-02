@@ -37,6 +37,7 @@ mod tail;
 #[cfg(test)]
 mod tail_benchmark;
 mod text_upgrade;
+mod uncovered;
 mod wal_probe;
 pub use ids_path::IdsAnswer;
 pub use indexer::EngineConfig;

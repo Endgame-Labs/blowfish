@@ -17,12 +17,14 @@ import numpy as np
 import encodings.idna  # noqa: F401  (imported before any fork: a lazy import in a forked child deadlocks)
 import socket
 socket.getaddrinfo('127.0.0.1', 80)
+mp.set_start_method("fork")  # macOS defaults to spawn, which re-runs this module-level script
 
 run, port, pid, label, k, seconds, rate = sys.argv[1:8]
 run, port, pid, k, seconds, rate = pathlib.Path(run), int(port), int(pid), int(k), float(seconds), float(rate)
 perf_s = int(sys.argv[8]) if len(sys.argv) > 8 else 0
 data = run / "data"
 PERF = os.environ.get("T10_PERF_BIN", "/usr/lib/linux-tools/6.8.0-149-generic/perf")
+HAVE_PERF = os.path.exists(PERF)  # macOS has no perf: instruction counters are then left out
 CLIENTS = int(os.environ.get("T10_CLIENTS", "16"))
 Q = np.load(data / "queries.npy")
 TRUTH = np.load(data / "truth.npy")
@@ -32,6 +34,11 @@ bodies = [json.dumps({"rank_by": ["vector", "ANN", q.tolist()], "top_k": k, "inc
 
 
 def cpu():
+    if not os.path.exists(f"/proc/{pid}/stat"):  # macOS: cumulative user + system time from ps
+        t = subprocess.check_output(["ps", "-o", "time=", "-p", str(pid)], text=True).strip()
+        days, _, t = t.rpartition("-")
+        secs = [float(x) for x in t.split(":")]
+        return sum(x * m for x, m in zip(reversed(secs), (1, 60, 3600))) + (float(days) * 86400 if days else 0)
     f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
     return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
 
@@ -191,10 +198,11 @@ def phases():
 
 ph0 = phases()
 stat_file = run / f"{label}.stat"
-stat = subprocess.Popen([PERF, "stat", "-x,", "-e", "instructions,cycles", "-p", str(pid), "-o", str(stat_file),
+stat = HAVE_PERF and subprocess.Popen([PERF, "stat", "-x,", "-e", "instructions,cycles", "-p", str(pid), "-o", str(stat_file),
                          "--", "sleep", str(seconds)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 res = burst(seconds)
-stat.wait()
+if stat:
+    stat.wait()
 ph1 = phases()
 elapsed, dcpu = time.monotonic() - t0, cpu() - c0
 stop.set(), stop_flag.set()
@@ -207,7 +215,7 @@ for r in res:
 n = len(lat)
 hit = sum(len(set(ids[:k]) & set(map(int, TRUTH[qi][:k]))) for qi, ids in got.items()) / (k * len(got)) if k <= 10 else None
 counters = {}
-for line in stat_file.read_text().splitlines():
+for line in (stat_file.read_text().splitlines() if HAVE_PERF else []):
     f = line.split(",")
     if len(f) > 2 and f[0].isdigit():
         counters[f[2].split(":")[0]] = int(f[0])

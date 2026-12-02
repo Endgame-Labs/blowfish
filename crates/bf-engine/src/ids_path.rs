@@ -207,21 +207,15 @@ impl Engine {
             async move {
                 let started = warm_graph::thread_cpu();
                 let result = async {
-                    let mut covered = (sets.len() > 1).then(|| vec![false; state.segments.len()]);
+                    let mut covered = vec![false; state.segments.len()];
                     let mut found: Vec<(IdRef, f32)> = Vec::new();
                     let mut parts = Vec::with_capacity(sets.len());
                     for set in sets {
                         let at = lineage::place_memoized(&self.0.store, state, set)
                             .await
                             .ok()??;
-                        match covered.as_mut() {
-                            Some(covered) => {
-                                for i in at.positions() {
-                                    covered[i] = true;
-                                }
-                            }
-                            None if !at.covers_all(state.segments.len()) => return None,
-                            None => {}
+                        for i in at.positions() {
+                            covered[i] = true;
                         }
                         let mask = crate::ann::tier_mask(&self.0.store, state, set, &at)
                             .await
@@ -278,10 +272,49 @@ impl Engine {
                             }
                         }
                     }
-                    if covered.is_some_and(|covered| covered.iter().any(|c| !c)) {
-                        return None;
+                    // Segments no tier covers (the indexer's recent flushes) are scored exactly from
+                    // resident blocks; any other uncovered segment declines.
+                    let outside: Vec<&bf_wal::Segment> = state
+                        .segments
+                        .iter()
+                        .zip(&covered)
+                        .filter(|(_, c)| !**c)
+                        .map(|(s, _)| s)
+                        .collect();
+                    let scanned = !outside.is_empty();
+                    if scanned {
+                        if !outside
+                            .iter()
+                            .all(|s| crate::uncovered::small(s, attribute))
+                        {
+                            return None;
+                        }
+                        let context =
+                            crate::read_cache::ReadContext::new(self.0.read_cache.clone());
+                        let extra = crate::read_cache::scope(
+                            context,
+                            crate::uncovered::ids(
+                                &self.0.store,
+                                state,
+                                &outside,
+                                attribute,
+                                vector,
+                                k,
+                            ),
+                        )
+                        .await
+                        .ok()??;
+                        let text = found.iter().any(|(id, _)| matches!(id, IdRef::Str(_)));
+                        for (id, distance) in extra {
+                            let id = if text {
+                                IdRef::from_id_text(&id)
+                            } else {
+                                IdRef::from_id(&id)?
+                            };
+                            found.push((id, distance));
+                        }
                     }
-                    if sets.len() > 1 {
+                    if sets.len() > 1 || scanned {
                         // The general path keys candidates by ID, so an ID in two tiers declines.
                         found.sort_unstable_by(|a, b| {
                             f64::from(a.1)

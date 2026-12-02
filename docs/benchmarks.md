@@ -24995,3 +24995,53 @@ the control at both probe counts (the closest, 12 probes with 3 cells, loses 0.0
 shifts more rows in pass 2 (14.0% up to 21.3%) but pass 2 does not recover the loss: it only searches near the first-pass leaf, so a row
 whose first-pass leaf was far off stays wrong. Doubling pass 2 to 160 neighbors at 6 probes recovers only 0.0003 of the 0.0014 and
 costs 4 s, so a wider pass 2 is not a way back. Constants unchanged; no code kept, no CHANGELOG line.
+
+## Round T11: small uncovered index segments scored from resident blocks (shipped)
+
+Round T10 found about half of warm vector query CPU in the IVF rescoring of the small index segments that no recluster tier covers. This round answers why they exist and
+removes the cost.
+
+**Why they exist (policy, not lag).** The indexer flushes the WAL tail every `index_age` (5 s) into a small segment, and compaction merges them by size tier. Auto-recluster
+builds a delta tier over the rows outside the tiers only once they reach `max(4 percent of the base, 25 percent of the delta)` (`auto_recluster::next_tier`), so on a 1M base
+the namespace sits below 40k uncovered rows by design, and below 25 percent of the delta after each delta. Measured from the stores' manifests (`t11_manifest.py`) on the M4:
+with 5,000 fresh rows written in steady batches before the arms, 6 to 10 uncovered segments held 5.5k to 8.2k rows (T10: 9 to 13 segments, 4.6k to 6.3k rows, so its fixture was
+typical); 50 upserts/s added about 2k rows in 40 s; 500 rows/s added about 20k rows in 40 s (3 to 7 segments of 2.5k to 11.8k rows). Folding sooner (option a) cannot reach
+zero uncovered rows: a delta leaves up to 25 percent of itself (and everything written while it builds) uncovered, and each delta rebuild builds a warm delta graph. Lowering
+the thresholds only multiplies delta and graph builds (about 20 builds to grow a delta from 5k to 500k rows at 1.25 times per step), so the per-row query cost stays. That
+option was not built.
+
+**Fix (option b).** `uncovered.rs`: a segment of at most 16,384 rows that no tier covers (and at most 131,072 rows in all) is prepared once and kept in the decoded cache, keyed
+by its index object: stored-precision vectors, the eight-bit codes and error bounds of `tail.rs`'s certified screen, squared norms, and the live mask. A query scores the rows
+against the running `k`th distance (a row whose lower bound exceeds it is skipped) and computes the exact distance of the rest with the kernel the IVF rerank uses. It is exact over
+those rows, so recall can only rise where the IVF shortlist missed. Larger uncovered segments still go through the directory plan. The scan is used by `from_tiers` and by the
+typed ID path, which no longer declines when the tier does not cover every segment (`Placement::covers_all` is gone). Shadowed (tail) IDs are dropped from `k` plus slack winners,
+as the directory path does, and the scan declines to the IVF plan when they eat the pool. Cosine only (as the warm graph); filtered queries keep the IVF plan. No new setting. The
+cost is one read and conversion per segment after it is flushed or compacted (the block then stays in the decoded cache, about 2.4 KB per 768-d f16 row).
+
+**Measurement.** Apple M4 mini (10 cores, 16 GB), release builds of main e3fa128 (`base`) and this tree (`new`), `file://` store cloned (APFS) from one prepared state: T10's synthetic
+1,000,000 x 768 f16 cosine fixture (`t10_fixture.py`), tier installed (32 slabs), then 10 batches of 500 fresh rows 6 s apart (`t11_prelude.py`). Each server heated with one
+light client until the graph was built and the effort controller settled (ef equal to the trial ef on three polls running, 12 to 14 minutes; heating with the 8 measuring
+clients starved the graph build), then arms of 40 s with 8 clients (`t10_drive.py`, `top_k` 10, IDs only), in order: no writes, 50 upserts/s, no writes, 500 rows/s (10 rows per request),
+no writes. The same index state at the start of both. The M4 is shared and the arms are sequential per binary, so swings of 1.5x between identical no-write arms occurred
+in the baseline (2,096, 3,393, and 2,003 q/s); the effect below is far outside that.
+
+| Arm | base q/s | new q/s | ratio | base CPU per query | new CPU per query | overlap with preceding no-write (base / new) | recall@10 vs exact (base / new) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| no writes (5.5k to 6k uncovered rows) | 2,096 | 10,956 | 5.2x | 3,836 us | 598 us | | 0.9949 / 0.9948 |
+| 50 upserts/s (2,005 and 2,051 rows reached) | 1,470 | 6,708 | 4.6x | 5,491 us | 928 us | 0.9984 / 0.9984 | 0.9934 / 0.9933 |
+| no writes | 3,393 | 9,225 | 2.7x | 2,574 us | 724 us | | 0.9934 / 0.9936 |
+| 500 rows/s (20,510 and 20,510 rows reached) | 1,776 | 3,757 | 2.1x | 4,651 us | 1,875 us | 0.9828 / 0.9828 | 0.9770 / 0.9767 |
+| no writes (about 25k uncovered rows) | 2,003 | 5,237 | 2.6x | 4,140 us | 1,348 us | | 0.9768 / 0.9767 |
+
+Pass bar (1.4 times q/s under 50 upserts/s at equal recall, no regression without writes): met at 4.6 times, with the same overlap (0.9984) and recall. Without writes the new
+build is faster in every arm, as the baseline paid the IVF rescoring there too. Recall at 500 rows/s is lower than at 50/s in both builds because fresh rows legitimately enter
+the true top 10 (the overlap column is the quality check). With no uncovered segments the new path is not entered (a tier-only namespace runs the code it ran before).
+
+**Background cost of option (a)** was not measured, as it was not built; the tier build on this fixture took 38 s for 1M rows, and every delta also needs a warm delta graph. Option
+(b) adds no background work: the prepared block is built by the first query that sees a new segment (a read of the segment's index object and a pass over its rows).
+
+**Tests.** `uncovered::tests`: the screened scan equals the brute force over live rows for f16, f32, and i8 storage (clustered rows, a duplicate vector, a zero vector, a live
+mask); declines on a zero, wrong-dimension, or non-finite query; an engine test with a cosine tier and small segments checks exact winners, a deleted row, and an overwritten
+row; the ID scan agrees with the general answer. Tools: `t11_prelude.py`, `t11_manifest.py`; `t10_drive.py` now runs on macOS (no `perf`, `ps` for CPU, `fork`).
+
+Review fixes (Round T11b): the memory cap is now estimated from each segment's `row_count`, its stored type, and dimensions before anything is read or built, so a scan that cannot fit declines at once and inserts nothing into the decoded cache. The screen's lower bound is one shared function (`Screen::lower_bound` and `excludes`) used by the tail and the scan. Concurrent cold queries share one build (single flight). A short read (rows read not equal to `row_count`) declines with a warning. The live bitmap is borrowed from the cache instead of cloned. Tests now check that the screen skips rows, that a too-small slack fails, that a too-large scan never builds blocks, and that the ID scan matches the IVF answer where IVF is exact. No speed measurement was rerun: the hot loop is the same arithmetic, and the only added per-query work is a sum over a handful of manifest entries.
