@@ -10,7 +10,10 @@ pub use diagnostics::{BackendMeasurement, BackendStats};
 pub use format::BUCKET_FORMAT_VERSION;
 mod observed;
 use bytes::Bytes;
-pub use cache::{CacheConfig, CacheStats, CacheStatsSnapshot, RangeReader};
+pub use cache::{
+    CacheConfig, CacheStats, CacheStatsSnapshot, ExactJoinCounters, RangeReader,
+    exact_join_counters,
+};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, path::Path};

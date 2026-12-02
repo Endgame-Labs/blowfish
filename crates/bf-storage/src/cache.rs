@@ -417,6 +417,95 @@ impl Flight {
 #[derive(Default)]
 struct Planning {
     flights: HashMap<BlockKey, Weak<Flight>>,
+    /// In-flight exact ranges per object (keyed by the exact key of `0..0`), ordered by
+    /// `(start, end)`, so a read that falls inside one can join it instead of fetching again.
+    exact: HashMap<BlockKey, BTreeMap<(u64, u64), Weak<Flight>>>,
+}
+impl Planning {
+    fn prune(&mut self) {
+        self.flights.retain(|_, weak| weak.strong_count() > 0);
+        self.exact.retain(|_, ranges| {
+            ranges.retain(|_, weak| weak.strong_count() > 0);
+            !ranges.is_empty()
+        });
+    }
+    /// The in-flight exact read of `object` that holds `want` and is strictly larger, if any,
+    /// with its start; otherwise whether some other in-flight read overlaps `want`. Only a
+    /// strictly larger read is joined, so waits always go from a smaller range to a larger one
+    /// and cannot form a cycle. The scan looks at the nearest few reads starting at or before
+    /// the end of `want`: in-flight reads are bounded by the caller's merge size.
+    fn containing(&self, object: &BlockKey, want: &Range<u64>) -> Joinable {
+        const SCAN: usize = 256;
+        let Some(ranges) = self.exact.get(object) else {
+            return Joinable::None;
+        };
+        let mut overlap = false;
+        for (&(start, end), weak) in ranges.range(..(want.end, 0)).rev().take(SCAN) {
+            if end <= want.start {
+                continue;
+            }
+            if start <= want.start && end >= want.end && end - start > want.end - want.start {
+                if let Some(flight) = weak.upgrade() {
+                    return Joinable::Contained(flight, start);
+                }
+            } else if weak.strong_count() > 0 {
+                overlap = true;
+            }
+        }
+        if overlap {
+            Joinable::Overlaps
+        } else {
+            Joinable::None
+        }
+    }
+}
+enum Joinable {
+    Contained(Arc<Flight>, u64),
+    Overlaps,
+    None,
+}
+
+/// Store-wide counts of exact-range reads, for measuring how many fall inside a read that is
+/// already in flight (see [`exact_join_counters`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExactJoinCounters {
+    /// Merged exact-range GETs issued.
+    pub gets: u64,
+    /// Bytes those GETs asked for.
+    pub get_bytes: u64,
+    /// Ranges that fell inside a larger in-flight read of the same object.
+    pub contained: u64,
+    /// Bytes of those ranges.
+    pub contained_bytes: u64,
+    /// Ranges that partly overlapped an in-flight read (and were not contained in one).
+    pub overlapping: u64,
+    /// Bytes of those ranges.
+    pub overlapping_bytes: u64,
+}
+static EXACT_COUNTERS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// A snapshot of the store-wide [`ExactJoinCounters`].
+pub fn exact_join_counters() -> ExactJoinCounters {
+    let c = |i: usize| EXACT_COUNTERS[i].load(Ordering::Relaxed);
+    ExactJoinCounters {
+        gets: c(0),
+        get_bytes: c(1),
+        contained: c(2),
+        contained_bytes: c(3),
+        overlapping: c(4),
+        overlapping_bytes: c(5),
+    }
+}
+fn count_exact(slot: usize, by: u64) {
+    EXACT_COUNTERS[slot].fetch_add(by, Ordering::Relaxed);
+    let name = [
+        "gets",
+        "get_bytes",
+        "contained",
+        "contained_bytes",
+        "overlapping",
+        "overlapping_bytes",
+    ][slot];
+    metrics::counter!("blowfish_exact_reads_total", "kind" => name).increment(by);
 }
 
 pub(crate) struct RangeCache {
@@ -920,11 +1009,13 @@ impl RangeReader {
             .into_iter()
             .partition(|&i| self.is_blocks_resident(spans[i].clone()));
         let mut pending = Vec::<(usize, Arc<Flight>)>::new();
+        let mut joined = Vec::<(usize, Arc<Flight>, u64)>::new();
         if !unresolved.is_empty() {
             // Serialize only the reservation of missing ranges, as block reads do: the re-check
             // under the lock closes races with fetches that finished since the lookup.
             let mut planning = cache.planning.lock().await;
-            planning.flights.retain(|_, weak| weak.strong_count() > 0);
+            planning.prune();
+            let object = self.exact_key(&(0..0));
             let mut missing = Vec::new();
             for i in unresolved {
                 let key = self.exact_key(&spans[i]);
@@ -937,9 +1028,24 @@ impl RangeReader {
                 stats.record(Tier::Miss, weight);
                 if let Some(flight) = planning.flights.get(&key).and_then(Weak::upgrade) {
                     pending.push((i, flight));
-                } else {
-                    missing.push(i);
+                    continue;
                 }
+                match planning.containing(&object, &spans[i]) {
+                    Joinable::Contained(flight, start) => {
+                        count_exact(2, 1);
+                        count_exact(3, weight);
+                        if exact_join_enabled() {
+                            joined.push((i, flight, start));
+                            continue;
+                        }
+                    }
+                    Joinable::Overlaps => {
+                        count_exact(4, 1);
+                        count_exact(5, weight);
+                    }
+                    Joinable::None => {}
+                }
+                missing.push(i);
             }
             // `missing` is in start order (the map's key order). Merge, then fetch each group.
             let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -962,6 +1068,11 @@ impl RangeReader {
                 let reader = self.clone();
                 let group_spans: Vec<Range<u64>> =
                     group.iter().map(|&i| spans[i].clone()).collect();
+                count_exact(0, 1);
+                count_exact(
+                    1,
+                    group_spans.iter().map(|r| r.end).max().unwrap_or(0) - group_spans[0].start,
+                );
                 let fetch =
                     Group::new(async move { reader.fetch_exact_group(group_spans).await }.boxed());
                 for (position, &i) in group.iter().enumerate() {
@@ -972,6 +1083,11 @@ impl RangeReader {
                     planning
                         .flights
                         .insert(self.exact_key(&spans[i]), Arc::downgrade(&flight));
+                    planning
+                        .exact
+                        .entry(object.clone())
+                        .or_default()
+                        .insert((spans[i].start, spans[i].end), Arc::downgrade(&flight));
                     pending.push((i, flight));
                 }
             }
@@ -992,12 +1108,23 @@ impl RangeReader {
                     self.read_batch_with_stats(&from_blocks, stats).await
                 }
             },
-            futures::future::try_join_all(pending.into_iter().map(|(i, flight)| async move {
-                let bytes = flight.wait().await?;
-                Ok::<_, Error>((i, bytes))
-            })),
+            futures::future::try_join(
+                futures::future::try_join_all(pending.into_iter().map(|(i, flight)| async move {
+                    let bytes = flight.wait().await?;
+                    Ok::<_, Error>((i, bytes))
+                })),
+                futures::future::try_join_all(joined.into_iter().map(|(i, flight, start)| {
+                    let span = spans[i].clone();
+                    async move {
+                        let bytes = self.join_exact(flight, start, span).await?;
+                        Ok::<_, Error>((i, bytes))
+                    }
+                })),
+            ),
         )
         .await?;
+        let (fetched, joined) = fetched;
+        let fetched = fetched.into_iter().chain(joined);
         for (i, bytes) in resident.into_iter().zip(resident_bytes) {
             pieces[i] = Some(bytes);
         }
@@ -1016,6 +1143,35 @@ impl RangeReader {
                 }
             })
             .collect())
+    }
+    /// A range that falls inside a larger in-flight exact read: wait for that read and slice
+    /// the result. If the larger read fails, fetch the range alone.
+    async fn join_exact(
+        &self,
+        flight: Arc<Flight>,
+        start: u64,
+        span: Range<u64>,
+    ) -> Result<Bytes, Error> {
+        let cache = &self.storage.0.cache;
+        let Ok(whole) = flight.wait().await else {
+            let pieces = self
+                .fetch_exact_group(vec![span])
+                .await
+                .map_err(Error::from_shared)?;
+            return Ok(pieces[0].clone());
+        };
+        let piece = whole.slice((span.start - start) as usize..(span.end - start) as usize);
+        if !self.admit {
+            return Ok(piece);
+        }
+        // The cache keeps a copy, so that a repeat of this range hits and the small range does
+        // not pin the larger read's buffer.
+        let piece = Bytes::copy_from_slice(&piece);
+        let key = self.exact_key(&span);
+        if cache.memory.get(&key).is_none() {
+            cache.insert_memory(key, piece.clone());
+        }
+        Ok(piece)
     }
     /// One merged read covering `spans` (sorted by start), cut into the pieces it was asked
     /// for, which are cached and spilled like blocks.
@@ -1178,7 +1334,7 @@ impl RangeReader {
         // whole store, and warm queries issue dozens of batches each.
         if !unresolved.is_empty() {
             let mut planning = cache.planning.lock().await;
-            planning.flights.retain(|_, weak| weak.strong_count() > 0);
+            planning.prune();
             let mut pending = Vec::<(u64, Arc<Flight>)>::new();
             let mut missing = Vec::new();
             for (index, weight) in unresolved {
@@ -1822,4 +1978,10 @@ mod group_tests {
         assert!(matches!(polled, Poll::Ready(Err(_))));
         assert_eq!(polls.load(Ordering::SeqCst), 2, "never polled again");
     }
+}
+
+/// Joining an in-flight larger read is on unless `BF_EXACT_JOIN=0` (for A/B measurement).
+fn exact_join_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BF_EXACT_JOIN").map_or(true, |v| v != "0"))
 }

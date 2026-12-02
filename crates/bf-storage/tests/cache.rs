@@ -907,3 +907,75 @@ fn walk(dir: &std::path::Path) -> Vec<(String, u64)> {
     }
     out
 }
+
+#[tokio::test]
+async fn an_exact_read_inside_an_in_flight_larger_read_joins_it() {
+    let (store, backend, data) = setup(CacheConfig {
+        memory_bytes: 1 << 20,
+        ..config()
+    })
+    .await;
+    let reader = store.range_reader("object").await.unwrap();
+    backend.ranges.lock().unwrap().clear();
+    backend.delay.store(true, Ordering::SeqCst);
+    let (ready, reserved) = tokio::sync::oneshot::channel();
+    let (stats_a, stats_b) = (CacheStats::default(), CacheStats::default());
+    let big = reader.read_exact_batch_notifying(&[300..500], 0, 1 << 20, &stats_a, ready);
+    let inner = async {
+        reserved.await.unwrap();
+        // Strictly inside, sharing the start, sharing the end, and one that only overlaps.
+        reader
+            .read_exact_batch_with_stats(
+                &[350..380, 300..310, 490..500, 480..520],
+                0,
+                1 << 20,
+                &stats_b,
+            )
+            .await
+    };
+    let (a, b) = tokio::join!(big, inner);
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a[0], data.slice(300..500));
+    assert_eq!(b[0], data.slice(350..380));
+    assert_eq!(b[1], data.slice(300..310));
+    assert_eq!(b[2], data.slice(490..500));
+    assert_eq!(b[3], data.slice(480..520));
+    let mut fetched = ranges(&backend);
+    fetched.sort_by_key(|r| r.start);
+    assert_eq!(fetched, vec![300..500, 480..520]);
+    // The joined ranges are cached on their own: a repeat is a hit and fetches nothing.
+    let again = CacheStats::default();
+    let got = reader
+        .read_exact_batch_with_stats(&[350..380, 300..310, 490..500], 0, 1 << 20, &again)
+        .await
+        .unwrap();
+    assert_eq!(got[0], data.slice(350..380));
+    assert_eq!(again.snapshot().missed_bytes, 0);
+    assert_eq!(ranges(&backend).len(), 2);
+}
+
+#[tokio::test]
+async fn a_joined_read_whose_container_fails_fetches_for_itself() {
+    let (store, backend, data) = setup(CacheConfig {
+        memory_bytes: 1 << 20,
+        ..config()
+    })
+    .await;
+    let reader = store.range_reader("object").await.unwrap();
+    backend.ranges.lock().unwrap().clear();
+    backend.delay.store(true, Ordering::SeqCst);
+    backend.fail.store(true, Ordering::SeqCst);
+    let (ready, reserved) = tokio::sync::oneshot::channel();
+    let stats = CacheStats::default();
+    let big = reader.read_exact_batch_notifying(&[300..500], 0, 1 << 20, &stats, ready);
+    let inner = async {
+        reserved.await.unwrap();
+        reader
+            .read_exact_batch_with_stats(&[350..380], 0, 1 << 20, &stats)
+            .await
+    };
+    let (a, b) = tokio::join!(big, inner);
+    assert!(a.is_err(), "the container's own reader sees the failure");
+    assert_eq!(b.unwrap()[0], data.slice(350..380));
+    assert_eq!(ranges(&backend), vec![300..500, 350..380]);
+}
