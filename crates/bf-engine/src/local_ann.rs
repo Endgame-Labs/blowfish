@@ -36,6 +36,8 @@ const PACK_FLUSH: usize = 4 << 20;
 const BLOCK: usize = codec::BLOCK;
 const PIECE: u64 = 8 << 20;
 const DOWNLOADS: usize = 4;
+/// Concurrent range reads while copying a tier's routing and codes, which a query waits for.
+const URGENT_DOWNLOADS: usize = 16;
 const RETRY: Duration = Duration::from_secs(60);
 
 struct StagedFile {
@@ -2253,7 +2255,7 @@ impl Manager {
             },
         ))
         // Preserve per-file order while overlapping bounded GETs and encoding work.
-        .buffered(DOWNLOADS);
+        .buffered(if paced { DOWNLOADS } else { URGENT_DOWNLOADS });
         while let Some((key, file, start, data, ends, crc)) = reads.try_next().await? {
             let target = files.get_mut(&key).expect("opened stage source");
             let offset = if let Some(index) = &mut target.encoded {
@@ -3210,21 +3212,6 @@ mod tests {
         .await
         .unwrap()
     }
-    /// The code stage as soon as it is published, while the tier's later phases may still run.
-    async fn code_stage(manager: &Arc<Manager>, scope: &str, set: &SlabSet) -> Arc<Stage> {
-        let key = format!("{scope}stage:{}", set.dir.key);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some((_, stage)) = manager.state.lock().unwrap().ready.get(&key) {
-                    return stage.clone();
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .unwrap()
-    }
-
     async fn publish(store: &Storage, set: &SlabSet, deleted: bool, generation: u64) {
         let manifest = bf_wal::Manifest {
             format_version: bf_wal::MANIFEST_FORMAT_VERSION,

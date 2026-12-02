@@ -138,6 +138,12 @@ def scrape_counters():
             re.match(r'blowfish_object_store_requests_total\{.*status="ok".*op="(\w+)".*\}\s+([0-9.e+-]+)', line)
         if m:
             out["req_" + m[1]] = float(m[2])
+        m = re.match(r'blowfish_object_store_hedges_total\{.*\}\s+([0-9.e+-]+)', line)
+        if m:
+            out["hedges"] = float(m[1])
+        m = re.match(r'blowfish_ann_speculative_rows_total\{outcome="(\w+)"\}\s+([0-9.e+-]+)', line)
+        if m:
+            out["spec_" + m[1]] = float(m[2])
         m = re.match(r'blowfish_object_store_bytes_total\{.*op="(\w+)".*\}\s+([0-9.e+-]+)', line)
         if m:
             out["bytes_" + m[1]] = float(m[2])

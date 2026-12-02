@@ -32,6 +32,7 @@ def main():
     p.add_argument("--memory-gib", type=float, default=4); p.add_argument("--probes", type=int, default=48)
     p.add_argument("--block-size", type=int, default=262144); p.add_argument("--coalesce", type=int, default=32)
     p.add_argument("--post-rounds", type=int, default=0, help="after staging settles, run this many 16-client rounds (stage kept, caches dropped)")
+    p.add_argument("--window", action="store_true", help="steady mode: keep sending rounds for the whole --cap seconds, even after the stage settles")
     p.add_argument("--env", action="append", default=[]); p.add_argument("--work", type=Path, default=Path("work-t"))
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
@@ -57,7 +58,7 @@ def main():
         m.http("POST", f"/v2/namespaces/{a.namespace}/query", items[-1]["request"])  # starts staging
         i = 0
         while time.monotonic() - t0 < a.cap:
-            if seen.get("exact", 0) >= 1:
+            if seen.get("exact", 0) >= 1 and not a.window:
                 break
             if a.mode == "none":
                 time.sleep(0.5); continue
@@ -83,6 +84,11 @@ def main():
     first = lambda k: next((e["t"] for e in events if e["staging"].get(k, 0) >= 1), None)
     res = {"mode": a.mode, "env": a.env, "ready_s": first("ready"), "companions_s": first("companions"), "exact_s": first("exact"),
            "elapsed_s": total, "post": post, "rounds": rounds, "events": events}
+    a.out.write_text(json.dumps(res))
+    allms = [x for r in rounds for x in r["ms"]]
+    if allms:
+        res["mean_ms"] = sum(allms) / len(allms); res["queries"] = len(allms)
+        print("window mean ms", round(res["mean_ms"], 1), "queries", len(allms))
     a.out.write_text(json.dumps(res))
     print(json.dumps({k: res[k] for k in ("mode", "ready_s", "companions_s", "exact_s", "elapsed_s")}),
           "rounds", len(rounds), "round p50s", [round(r["ms"][len(r["ms"]) // 2]) for r in rounds][:20])
