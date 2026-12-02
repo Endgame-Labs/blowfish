@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -43,6 +43,7 @@ const DOWNLOADS: usize = 4;
 const URGENT_DOWNLOADS: usize = 16;
 const RETRY: Duration = Duration::from_secs(60);
 
+#[derive(Clone)]
 struct StagedFile {
     /// Shared by every companion of a pack, each at its own `offset`.
     file: Arc<File>,
@@ -244,10 +245,13 @@ struct Stage {
     bad: AtomicBool,
     _lease: Lease,
     durable: bool,
+    /// A live stage serves files whose directory another stage still owns while they persist: it
+    /// holds no lease, is never evicted for capacity, and never deletes the directory.
+    shared: bool,
 }
 impl Drop for Stage {
     fn drop(&mut self) {
-        if !self.durable || self.bad.load(Ordering::Relaxed) {
+        if !self.shared && (!self.durable || self.bad.load(Ordering::Relaxed)) {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
@@ -329,6 +333,9 @@ struct State {
     cancelled: HashSet<String>,
     /// Tiers whose companion phase has finished (or had nothing to add) in this process.
     settled: HashSet<String>,
+    /// Tiers whose code stage and companions are done but whose tails wait for another tier's
+    /// tail copy to finish: a query skips them while that copy runs, instead of re-planning.
+    deferred: HashSet<String>,
     hints: HashMap<String, Hint>,
     /// Bounded, scoped checkpoint hints survive query-cache eviction with the stages.
     checkpoints: VecDeque<(String, Checkpoint)>,
@@ -477,6 +484,10 @@ pub(crate) struct Manager {
     _lock: File,
     candidates: Mutex<Vec<PathBuf>>,
     recovered: tokio::sync::OnceCell<()>,
+    /// Tests hold a tier's persistence here, to observe the live stage between publication and
+    /// durability.
+    #[cfg(test)]
+    persist_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     stop: Arc<crate::stop::Stop>,
 }
 impl Drop for Manager {
@@ -703,6 +714,8 @@ impl Manager {
             _lock: lock,
             candidates: Mutex::new(candidates.into_iter().map(|(p, _)| p).collect()),
             recovered: tokio::sync::OnceCell::new(),
+            #[cfg(test)]
+            persist_hold: Mutex::default(),
             stop,
         }))
     }
@@ -840,6 +853,7 @@ impl Manager {
             bad: AtomicBool::new(false),
             _lease: lease,
             durable: false,
+            shared: false,
         };
         // Entries of a pack share one local file, so each file is opened and measured once,
         // and must be exactly as long as its furthest section ends.
@@ -1003,7 +1017,7 @@ impl Manager {
             .iter()
             .find_map(|(k, checkpoint)| (k == &key).then_some(*checkpoint))
     }
-    fn install(state: &mut State, key: String, scope: &str, stage: Stage) {
+    fn install(state: &mut State, key: String, scope: &str, stage: Stage) -> Arc<Stage> {
         let stage = Arc::new(stage);
         for object in stage.files.keys() {
             state
@@ -1013,7 +1027,25 @@ impl Manager {
                 .push(Arc::downgrade(&stage));
         }
         state.clock += 1;
-        state.ready.insert(key, (state.clock, stage));
+        state.ready.insert(key, (state.clock, stage.clone()));
+        stage
+    }
+    /// Stop serving `live`, if it is still the tier's published stage. Returns whether it was.
+    fn unpublish(state: &mut State, key: &str, live: &Arc<Stage>) -> bool {
+        if !state
+            .ready
+            .get(key)
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, live))
+        {
+            return false;
+        }
+        state.ready.remove(key);
+        let weak = Arc::downgrade(live);
+        state.files.retain(|_, stages| {
+            stages.retain(|value| !Weak::ptr_eq(value, &weak));
+            !stages.is_empty()
+        });
+        true
     }
     pub(crate) fn remove_namespace(&self, scope: &str, ns: &str) {
         self.note_checkpoint(scope, ns, None);
@@ -1149,10 +1181,17 @@ impl Manager {
                     files,
                 });
             }
+            // Tails go first: they only speed up the rerank, while a code stage is what makes a
+            // tier fast at all. A tier's code stage and tail share a timestamp once a read has
+            // touched both, so age alone would pick between them by hash order, and evicting the
+            // code stage first would leave a tail that serves nothing but holds capacity. A code
+            // stage is only chosen when no tail is left.
             let oldest = state
                 .ready
                 .iter()
-                .min_by_key(|(_, (used, _))| *used)
+                // A live stage holds no lease: evicting it frees nothing.
+                .filter(|(_, (_, stage))| !stage.shared)
+                .min_by_key(|(k, (used, _))| (!k.ends_with(EXACT), *used))
                 .map(|(k, _)| k.clone())?;
             let (_, evicted) = state.ready.remove(&oldest)?;
             evicted.bad.store(true, Ordering::Relaxed);
@@ -1286,7 +1325,9 @@ impl Manager {
                 .prestaged
                 .get(&key)
                 .is_some_and(|p| !p.active.load(Ordering::Acquire));
+            let deferred = main && state.deferred.contains(&key);
             let go = !(main && state.settled.contains(&key))
+                && !(deferred && !state.exact_pending.is_empty())
                 && state.pending.is_empty()
                 && !state.exact_pending.contains(&ekey)
                 && !uncommitted
@@ -1295,6 +1336,7 @@ impl Manager {
                     .get(retry)
                     .is_some_and(|at| at.elapsed() < RETRY);
             if go {
+                state.deferred.remove(&key);
                 state.pending.insert(key.clone());
                 pre = state.prestaged.remove(&key);
             }
@@ -1319,6 +1361,8 @@ impl Manager {
                     state.pending.remove(&key);
                     if exact_present {
                         state.settled.insert(key);
+                    } else {
+                        Self::defer(&mut state, key);
                     }
                     return;
                 }
@@ -1354,24 +1398,34 @@ impl Manager {
         let extras = extras();
         tokio::spawn(async move {
             // Phase one: routing, codes, and any exact vectors. Queries use it at once.
+            // Once its files have landed, the tier is served by a live stage while this task
+            // makes them durable; the durable stage then replaces it.
+            let mut live = None;
             let result = manager
                 .stop
-                .run(manager.build(&store, &scope, &set, lease, extras, pre))
+                .run(manager.build(&store, &scope, &set, lease, extras, pre, &mut live))
                 .await;
             let job = {
                 let mut state = manager.state.lock().expect("ANN staging lock");
                 let cancelled = state.cancelled.contains(&key);
                 let mut doomed = None;
+                // The live stage stops serving whatever the outcome; a durable stage replaces it
+                // only when it is still the one published.
+                let served = live
+                    .as_ref()
+                    .map(|live| Self::unpublish(&mut state, &key, live));
                 let job = match result {
-                    Some(Ok((stage, _))) if cancelled => {
+                    Some(Ok((stage, _))) if cancelled || served == Some(false) => {
                         stage.bad.store(true, Ordering::Relaxed);
                         doomed = Some(stage);
                         None
                     }
                     Some(Ok((stage, job))) => {
                         Self::install(&mut state, key.clone(), &scope, stage);
-                        metrics::counter!("blowfish_ann_staging_total", "outcome" => "ready")
-                            .increment(1);
+                        if live.is_none() {
+                            metrics::counter!("blowfish_ann_staging_total", "outcome" => "ready")
+                                .increment(1);
+                        }
                         Some(job)
                     }
                     Some(Err(error)) => {
@@ -1397,6 +1451,13 @@ impl Manager {
             let Some(job) = job else { return };
             manager.finish_tier(&store, &scope, &set, key, job).await;
         });
+    }
+    /// Mark a tier whose tails wait for the one exact slot (bounded, like `settled`).
+    fn defer(state: &mut State, key: String) {
+        if state.deferred.len() >= 1024 {
+            state.deferred.clear();
+        }
+        state.deferred.insert(key);
     }
     fn empty_lease(self: &Arc<Self>) -> Lease {
         Lease {
@@ -1473,12 +1534,12 @@ impl Manager {
             let mut state = self.state.lock().expect("ANN staging lock");
             state.pending.remove(&key);
             let cancelled = state.cancelled.remove(&key);
-            let start = ok
-                && !cancelled
-                && state.exact_pending.is_empty()
-                && state.ready.contains_key(&key);
+            let alive = ok && !cancelled && state.ready.contains_key(&key);
+            let start = alive && state.exact_pending.is_empty();
             if start {
                 state.exact_pending.insert(ekey.clone());
+            } else if alive {
+                Self::defer(&mut state, key.clone());
             }
             start
         };
@@ -1489,10 +1550,32 @@ impl Manager {
             .stop
             .run(self.build_exact(store, scope, set, &key))
             .await;
+        self.conclude_exact(scope, key, ekey, ckey, exact);
+    }
+    /// Install (or drop) the result of a tail copy, and release the tier's exact slot.
+    fn conclude_exact(
+        &self,
+        scope: &str,
+        key: String,
+        ekey: String,
+        ckey: String,
+        exact: Option<io::Result<Option<Stage>>>,
+    ) {
         let mut state = self.state.lock().expect("ANN staging lock");
         state.exact_pending.remove(&ekey);
         let cancelled = state.cancelled.remove(&ekey);
+        // The tails were copied from the code stage, which capacity pressure can evict while the
+        // slow copy runs. A tail without its code stage serves nothing and holds capacity: drop it.
+        let code_alive = state
+            .ready
+            .get(&key)
+            .is_some_and(|(_, s)| !s.bad.load(Ordering::Relaxed));
         match exact {
+            Some(Ok(Some(stage))) if !cancelled && !code_alive => {
+                stage.bad.store(true, Ordering::Relaxed);
+                drop(state);
+                drop(stage);
+            }
             Some(Ok(stage)) if !cancelled => {
                 if let Some(stage) = stage {
                     Self::install(&mut state, ekey, scope, stage);
@@ -1607,6 +1690,7 @@ impl Manager {
             bad: AtomicBool::new(false),
             _lease: lease,
             durable: false,
+            shared: false,
         };
         stage.files = self
             .download_many(
@@ -1762,6 +1846,7 @@ impl Manager {
         lease.files += files;
         true
     }
+    #[allow(clippy::too_many_arguments)] // `live` is an out-slot the caller needs even when this fails
     async fn build(
         self: &Arc<Self>,
         store: &Storage,
@@ -1770,11 +1855,13 @@ impl Manager {
         lease: Lease,
         extras: Vec<Extra>,
         pre: Option<Arc<PreInner>>,
+        live: &mut Option<Arc<Stage>>,
     ) -> io::Result<(Stage, Option<(Lease, Vec<Extra>)>)> {
         // Without a prestage the stage is published in two phases: routing and codes first, at
         // once and unpaced, then the exact-vector tails as a second stage. A prestage already
         // holds the bytes locally, so its stage is built whole.
         let two_phase = pre.is_none();
+        let t0 = Instant::now();
         // A prestage's directory becomes this stage's: from here the stage owns its deletion.
         let path = match &pre {
             Some(pre) => {
@@ -1793,6 +1880,7 @@ impl Manager {
             bad: AtomicBool::new(false),
             _lease: lease,
             durable: false,
+            shared: false,
         };
         let directory = self
             .download(
@@ -1933,10 +2021,29 @@ impl Manager {
                 .map_err(|e| io::Error::other(format!("prestage: {e}")))?;
             stage.files.extend(reused);
         }
-        stage.files.extend(
-            self.download_many(store, &sources_to_copy, &stage.path, true, !two_phase, None)
-                .await?,
-        );
+        let t_pre = t0.elapsed();
+        let fetched = self
+            .fetch_many(store, &sources_to_copy, &stage.path, true, !two_phase, None)
+            .await?;
+        let t_fetch = t0.elapsed();
+        if two_phase {
+            // Every range has landed, checksummed, from sources that kept their identities, so
+            // the tier serves now, from the page cache. Making the bytes durable takes as long as
+            // the volume needs to write them (11 s for 1.6 GB at 125 MB/s), and nothing waits
+            // for it: a crash before it ends leaves no completion record, and the next start
+            // downloads again.
+            *live = self.publish_live(scope, set, &stage, &fetched);
+            #[cfg(test)]
+            {
+                let hold = self.persist_hold.lock().expect("hold").clone();
+                if let Some(hold) = hold {
+                    let _ = hold.acquire().await.map_err(io::Error::other)?;
+                }
+            }
+        }
+        Self::sync_many(&fetched).await?;
+        stage.files.extend(fetched);
+        let t_many = t0.elapsed();
         let sources: HashMap<_, _> = std::iter::once(&set.dir)
             .chain(set.pages.iter())
             .chain(set.slabs.iter().flat_map(|s| s.files.values()))
@@ -1968,6 +2075,7 @@ impl Manager {
         .buffer_unordered(32)
         .try_collect::<Vec<_>>()
         .await?;
+        let t_ident = t0.elapsed();
         let mut files = BTreeMap::new();
         let mut keys: Vec<_> = stage.files.keys().collect();
         keys.sort_unstable();
@@ -2091,9 +2199,55 @@ impl Manager {
             );
         }
         let descriptors = stage.files.len();
+        let t_prep = t0.elapsed();
         self.seal(&mut stage, &record, actual, descriptors)?;
+        if crate::ann::trace_stages() {
+            eprintln!(
+                "C60_BUILD two_phase={two_phase} dir_pages_ms={} fetch_ms={} sync_ms={} identity_ms={} \
+                 record_ms={} seal_ms={} total_ms={}",
+                t_pre.as_millis(),
+                (t_fetch - t_pre).as_millis(),
+                (t_many - t_fetch).as_millis(),
+                (t_ident - t_many).as_millis(),
+                (t_prep - t_ident).as_millis(),
+                (t0.elapsed() - t_prep).as_millis(),
+                t0.elapsed().as_millis(),
+            );
+        }
         let job = (!companions.is_empty()).then_some((comp_lease, companions));
         Ok((stage, job))
+    }
+    /// Publish a stage that serves the files fetched so far while its owner makes them durable.
+    /// Returns `None` when the tier was removed meanwhile, or already has a code stage.
+    fn publish_live(
+        self: &Arc<Self>,
+        scope: &str,
+        set: &SlabSet,
+        stage: &Stage,
+        fetched: &HashMap<String, StagedFile>,
+    ) -> Option<Arc<Stage>> {
+        let key = stage_key(scope, &set.dir.key, false);
+        let files = stage
+            .files
+            .iter()
+            .chain(fetched)
+            .map(|(k, f)| (k.clone(), f.clone()))
+            .collect();
+        let live = Stage {
+            path: stage.path.clone(),
+            files,
+            bad: AtomicBool::new(false),
+            _lease: self.empty_lease(),
+            durable: true,
+            shared: true,
+        };
+        let mut state = self.state.lock().expect("ANN staging lock");
+        if state.cancelled.contains(&key) || state.ready.contains_key(&key) {
+            return None;
+        }
+        let live = Self::install(&mut state, key, scope, live);
+        metrics::counter!("blowfish_ann_staging_total", "outcome" => "ready").increment(1);
+        Some(live)
     }
     /// Write the completion record, publish the stage directory under its digest, and
     /// shrink the reservation to the bytes and descriptors actually used.
@@ -2153,6 +2307,7 @@ impl Manager {
             bad: AtomicBool::new(false),
             _lease: lease,
             durable: false,
+            shared: false,
         };
         let pack = Arc::new(
             OpenOptions::new()
@@ -2243,7 +2398,48 @@ impl Manager {
 
     /// One range pool spans every slab. A slot includes its positional write and CRC,
     /// bounding payload memory to DOWNLOADS * PIECE without per-slab queues of bytes.
+    /// Fetch, checksum, and sync `sources` into files under `path`.
     async fn download_many(
+        &self,
+        store: &Storage,
+        sources: &[(SegmentFile, u64, u64)],
+        path: &Path,
+        compress: bool,
+        paced: bool,
+        cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> io::Result<HashMap<String, StagedFile>> {
+        let files = self
+            .fetch_many(store, sources, path, compress, paced, cancel)
+            .await?;
+        Self::sync_many(&files).await?;
+        Ok(files)
+    }
+    /// Make fetched files durable. XFS can retain speculative allocation beyond EOF on an open
+    /// streamed file, and truncating to the current length releases it, keeping the physical
+    /// footprint within the stage's reservation.
+    async fn sync_many(files: &HashMap<String, StagedFile>) -> io::Result<()> {
+        let syncing: Vec<_> = files
+            .values()
+            .map(|file| (file.file.clone(), file.stored_len()))
+            .collect();
+        futures::stream::iter(syncing.into_iter().map(|(handle, len)| async move {
+            tokio::task::spawn_blocking(move || {
+                handle.set_len(len)?;
+                handle.sync_all()
+            })
+            .await
+            .map_err(io::Error::other)?
+        }))
+        .buffer_unordered(32)
+        .try_collect::<Vec<_>>()
+        .await?;
+        Ok(())
+    }
+    /// Fetch and checksum `sources` into files under `path`, with every range written (to the
+    /// page cache at least) and every source's identity rechecked, but not yet synced. The
+    /// caller either syncs them (`sync_many`) before relying on them across a crash, or serves
+    /// them from the page cache while they persist.
+    async fn fetch_many(
         &self,
         store: &Storage,
         sources: &[(SegmentFile, u64, u64)],
@@ -2254,6 +2450,13 @@ impl Manager {
     ) -> io::Result<HashMap<String, StagedFile>> {
         let mut files = HashMap::new();
         let mut jobs = Vec::new();
+        let started = Instant::now();
+        // Lane-summed microseconds per step, for `BF_TRACE_STAGES` (diagnostics only).
+        let (t_read, t_crc, t_write) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
         // HEADs and file creation hold no payload memory.
         // Own descriptors before constructing futures, keeping the spawned build Send.
         let sources = sources.to_vec();
@@ -2310,21 +2513,27 @@ impl Manager {
                 },
             );
         }
+        let opened_at = started.elapsed();
+        let (r_read, r_crc) = (t_read.clone(), t_crc.clone());
         let mut reads = futures::stream::iter(jobs.into_iter().map(
             |(key, reader, file, base, compress, range, paced)| {
                 let cancel = cancel.clone();
+                let (t_read, t_crc) = (r_read.clone(), r_crc.clone());
                 async move {
                     if cancel.as_ref().is_some_and(|cancelled| cancelled()) {
                         return Err(io::Error::other("ANN staging cancelled"));
                     }
                     let span = base + range.start..base + range.end;
+                    let began = Instant::now();
                     let bytes = if paced {
                         reader.read_direct(span).await
                     } else {
                         reader.read_direct_urgent(span).await
                     }
                     .map_err(io::Error::other)?;
+                    t_read.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                     tokio::task::spawn_blocking(move || {
+                        let began = Instant::now();
                         let mut data = Vec::with_capacity(bytes.len());
                         let mut ends = Vec::new();
                         let mut crc = Vec::new();
@@ -2338,6 +2547,7 @@ impl Manager {
                             data.extend(block);
                             ends.push(data.len() as u32);
                         }
+                        t_crc.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                         (key, file, range.start, data, ends, crc)
                     })
                     .await
@@ -2362,12 +2572,15 @@ impl Manager {
             } else {
                 start
             };
+            let began = Instant::now();
             tokio::task::spawn_blocking(move || file.write_all_at(&data, offset))
                 .await
                 .map_err(io::Error::other)??;
+            t_write.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             let first = start as usize / BLOCK;
             target.crc[first..first + crc.len()].copy_from_slice(&crc);
         }
+        let streamed_at = started.elapsed();
         // Routing and code objects usually contain no compressible blocks. Keep their
         // existing zero-copy read path, and omit an index that would save no bytes.
         for file in files.values_mut() {
@@ -2375,30 +2588,15 @@ impl Manager {
                 file.encoded = None;
             }
         }
-        // No range task remains when files are synced and their identities rechecked.
-        let syncing = files
+        // Every range has landed and been checksummed. The identities are rechecked now: a source
+        // replaced while its pieces were read would otherwise leave one file of mixed versions.
+        let checking = files
             .iter()
-            .map(|(key, file)| {
-                (
-                    key.clone(),
-                    file.identity.clone(),
-                    file.file.clone(),
-                    file.stored_len(),
-                )
-            })
+            .map(|(key, file)| (key.clone(), file.identity.clone()))
             .collect::<Vec<_>>();
-        futures::stream::iter(syncing.into_iter().map(|(key, identity, handle, len)| {
+        futures::stream::iter(checking.into_iter().map(|(key, identity)| {
             let store = store.clone();
             async move {
-                tokio::task::spawn_blocking(move || {
-                    // XFS can retain speculative allocation beyond EOF on an open
-                    // streamed file. Even truncating to the current length releases it,
-                    // keeping the physical footprint within the stage's reservation.
-                    handle.set_len(len)?;
-                    handle.sync_all()
-                })
-                .await
-                .map_err(io::Error::other)??;
                 let after = store
                     .object_identity(&key)
                     .await
@@ -2412,6 +2610,19 @@ impl Manager {
         .buffer_unordered(32)
         .try_collect::<Vec<_>>()
         .await?;
+        if crate::ann::trace_stages() {
+            let bytes: u64 = files.values().map(StagedFile::stored_len).sum();
+            eprintln!(
+                "C60_FETCH paced={paced} bytes={bytes} open_ms={} stream_ms={} recheck_ms={} \
+                 lane_read_ms={} lane_crc_ms={} lane_write_ms={}",
+                opened_at.as_millis(),
+                (streamed_at - opened_at).as_millis(),
+                (started.elapsed() - streamed_at).as_millis(),
+                t_read.load(Ordering::Relaxed) / 1000,
+                t_crc.load(Ordering::Relaxed) / 1000,
+                t_write.load(Ordering::Relaxed) / 1000,
+            );
+        }
         Ok(files)
     }
     async fn download(
@@ -3707,7 +3918,12 @@ mod tests {
             assert!(state.pending.is_empty());
             assert_eq!(state.exact_pending.len(), 1);
             assert!(state.exact_pending.contains(&busy));
+            // The tier is parked: the tails wait for the slot, not for a re-plan per query.
+            assert!(state.deferred.contains(&code));
         }
+        // A query while the slot is busy takes no marker and spawns nothing.
+        manager.observe(&store, "b\0", &set, 32, 16, &Vec::new);
+        assert!(manager.state.lock().unwrap().pending.is_empty());
         // The slot frees: the next query starts the tails.
         manager.state.lock().unwrap().exact_pending.remove(&busy);
         manager.observe(&store, "b\0", &set, 32, 16, &Vec::new);
@@ -3718,6 +3934,224 @@ mod tests {
         })
         .await
         .expect("the tails are staged once the slot is free");
+    }
+
+    /// Capacity pressure evicts a tier's exact tails before any code stage, even when the two
+    /// carry the same age: a code stage evicted first would orphan a tail holding capacity.
+    #[tokio::test]
+    async fn eviction_takes_tails_before_code_stages() {
+        for _ in 0..8 {
+            let work = scratch();
+            let (store, set, _, _) = fixture(43).await;
+            let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+            manager.observe(&store, "", &set, 32, 16, &Vec::new);
+            let _code = ready(&manager, "", &set).await;
+            let (ckey, ekey) = (
+                stage_key("", &set.dir.key, false),
+                exact_key("", &set.dir.key),
+            );
+            {
+                let mut state = manager.state.lock().unwrap();
+                assert!(state.ready.contains_key(&ekey));
+                let clock = state.clock;
+                for (used, _) in state.ready.values_mut() {
+                    *used = clock;
+                }
+            }
+            let used = manager.state.lock().unwrap().used;
+            let lease = manager
+                .reserve(manager.capacity - used + 1, 1)
+                .expect("evicting the tails makes room");
+            let state = manager.state.lock().unwrap();
+            assert!(state.ready.contains_key(&ckey), "the code stage stays");
+            assert!(!state.ready.contains_key(&ekey), "the tails go first");
+            drop(state);
+            drop(lease);
+        }
+    }
+
+    /// A tail copy that finishes after capacity pressure evicted its code stage is dropped, not
+    /// installed: it could never serve a read and would hold capacity.
+    #[tokio::test]
+    async fn a_tail_finished_after_its_code_stage_was_evicted_is_not_installed() {
+        let work = scratch();
+        let (store, set, _, _) = fixture(44).await;
+        let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+        let busy = exact_key("a\0", "ns/a/segments/directory-0");
+        manager
+            .state
+            .lock()
+            .unwrap()
+            .exact_pending
+            .insert(busy.clone());
+        manager.observe(&store, "", &set, 32, 16, &Vec::new);
+        let code = stage_key("", &set.dir.key, false);
+        let (ckey, ekey) = (
+            stage_key("", &set.dir.key, true),
+            exact_key("", &set.dir.key),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while {
+                let state = manager.state.lock().unwrap();
+                !state.ready.contains_key(&code) || !state.pending.is_empty()
+            } {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("code stage");
+        manager.state.lock().unwrap().exact_pending.remove(&busy);
+        let tails = manager
+            .build_exact(&store, "", &set, &code)
+            .await
+            .unwrap()
+            .unwrap();
+        let path = tails.path.clone();
+        let before = manager.state.lock().unwrap().used;
+        // The code stage is evicted while the copy "runs".
+        let evicted = {
+            let mut state = manager.state.lock().unwrap();
+            let (_, evicted) = state.ready.remove(&code).unwrap();
+            evicted.bad.store(true, Ordering::Relaxed);
+            state.exact_pending.insert(ekey.clone());
+            evicted
+        };
+        drop(evicted);
+        manager.conclude_exact("", code, ekey.clone(), ckey, Some(Ok(Some(tails))));
+        let state = manager.state.lock().unwrap();
+        assert!(!state.ready.contains_key(&ekey));
+        assert!(state.exact_pending.is_empty());
+        drop(state);
+        assert!(!path.exists(), "the orphan tail's files are removed");
+        assert!(manager.state.lock().unwrap().used < before);
+    }
+
+    /// The tier serves verified bytes while its stage is still being made durable, and a stage that
+    /// is not yet durable has no completion record, so a crash then just downloads again.
+    #[tokio::test]
+    async fn a_live_stage_serves_verified_bytes_while_it_persists_and_is_then_replaced() {
+        let work = scratch();
+        let (store, set, ann, end) = fixture(45).await;
+        let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        *manager.persist_hold.lock().unwrap() = Some(hold.clone());
+        manager.observe(&store, "", &set, 32, 16, &Vec::new);
+        let code = stage_key("", &set.dir.key, false);
+        let live = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some((_, stage)) = manager.state.lock().unwrap().ready.get(&code) {
+                    return stage.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the live stage is published before persistence ends");
+        assert!(live.shared);
+        assert!(
+            !live.path.join("complete").exists(),
+            "no completion record yet"
+        );
+        assert!(!manager.state.lock().unwrap().pending.is_empty());
+        let key = &set.slabs[0].files["annv2:vector"].key;
+        let ranges = [0..37, BLOCK as u64 - 7..BLOCK as u64 + 23, end - 5..end];
+        let actual = manager
+            .read(key, key, &ranges)
+            .expect("served while persisting");
+        for (bytes, range) in actual.iter().zip(&ranges) {
+            assert_eq!(&bytes[..], &ann[range.start as usize..range.end as usize]);
+        }
+        // Capacity pressure cannot evict it: it holds no lease, so that would free nothing.
+        let _ = manager.reserve(manager.capacity, 1);
+        assert!(manager.state.lock().unwrap().ready.contains_key(&code));
+        // Persistence ends: the durable stage replaces it, serving the same bytes.
+        hold.add_permits(1);
+        let durable = ready(&manager, "", &set).await;
+        assert!(!durable.shared && durable.durable);
+        assert!(durable.path.join("complete").exists());
+        assert!(!Arc::ptr_eq(&durable, &live));
+        let after = manager.read(key, key, &ranges).unwrap();
+        assert_eq!(actual, after);
+        // The old stage is still readable by whoever holds it, and removes nothing when dropped.
+        drop(live);
+        assert!(durable.path.join("complete").exists());
+    }
+
+    /// Bytes written but not yet checksummed (a range still landing) never verify, so a read can
+    /// never return them. Whole tiers are published only after every range has landed.
+    #[tokio::test]
+    async fn a_range_that_has_not_landed_in_the_checksums_is_never_returned() {
+        let work = scratch();
+        let path = work.path().join("partial");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let data = vec![0x5a_u8; BLOCK * 2];
+        file.write_all_at(&data, 0).unwrap();
+        let mut staged = StagedFile {
+            file: Arc::new(file),
+            offset: 0,
+            base: 0,
+            len: data.len() as u64,
+            // The second block's checksum has not been recorded yet.
+            crc: vec![crc32fast::hash(&data[..BLOCK]), 0],
+            encoded: None,
+            identity: None,
+            source: None,
+        };
+        assert_eq!(
+            &staged
+                .read(std::slice::from_ref(&(0..BLOCK as u64)))
+                .unwrap()[0][..],
+            &data[..BLOCK]
+        );
+        assert!(
+            staged
+                .read(std::slice::from_ref(&(BLOCK as u64..2 * BLOCK as u64)))
+                .is_err()
+        );
+        assert!(
+            staged
+                .read(std::slice::from_ref(&(BLOCK as u64 - 1..BLOCK as u64 + 1)))
+                .is_err()
+        );
+        staged.crc[1] = crc32fast::hash(&data[BLOCK..]);
+        assert!(
+            staged
+                .read(std::slice::from_ref(&(BLOCK as u64..2 * BLOCK as u64)))
+                .is_ok()
+        );
+    }
+
+    /// A live stage whose build fails (the source changed, or the disk refused) stops serving.
+    #[tokio::test]
+    async fn a_failed_persist_withdraws_the_live_stage() {
+        let work = scratch();
+        let (store, set, _, _) = fixture(46).await;
+        let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        *manager.persist_hold.lock().unwrap() = Some(hold.clone());
+        manager.observe(&store, "", &set, 32, 16, &Vec::new);
+        let code = stage_key("", &set.dir.key, false);
+        while !manager.state.lock().unwrap().ready.contains_key(&code) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Closing the semaphore makes the held persistence fail, as a disk error would.
+        hold.close();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !idle(&manager) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the task ends");
+        let state = manager.state.lock().unwrap();
+        assert!(!state.ready.contains_key(&code));
+        assert!(state.files.is_empty());
+        assert!(state.failed.contains_key(&code));
     }
 
     #[tokio::test]

@@ -35,8 +35,11 @@ def main():
     p.add_argument("--window", action="store_true", help="steady mode: keep sending rounds for the whole --cap seconds, even after the stage settles")
     p.add_argument("--env", action="append", default=[]); p.add_argument("--work", type=Path, default=Path("work-t"))
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--keep-logs", type=Path, default=None, help="copy server.log into this directory")
     a = p.parse_args()
-    a.arm, a.strace, a.no_disk, a.keep_logs, a.metrics, a.proc = "timeline", False, False, None, False, False
+    a.arm, a.strace, a.no_disk, a.metrics, a.proc = "timeline", False, False, False, False
+    if a.keep_logs:
+        a.keep_logs.mkdir(parents=True, exist_ok=True)
     items = json.loads(a.workload.read_text())
     srv = m.Server(a, a.work, "t")
     t0 = time.monotonic()
