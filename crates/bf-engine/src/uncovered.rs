@@ -12,7 +12,7 @@
 //! the IVF rerank uses, so the answer is exact over these rows.
 use crate::{
     NamespaceState, read_cache, segment,
-    tail::{SCREEN_MAX_DIMS, SCREEN_SLACK, Screen},
+    tail::{SCREEN_MAX_DIMS, Screen},
 };
 use bf_storage::Storage;
 use bf_types::{ApiError, DistanceMetric, Document, Id};
@@ -31,6 +31,10 @@ pub(crate) const MAX_TOTAL_ROWS: u64 = 131_072;
 
 /// Whether this segment is one the resident scan answers for `attribute`.
 pub(crate) fn small(segment: &bf_wal::Segment, attribute: &str) -> bool {
+    #[cfg(test)]
+    if DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     segment.row_count > 0
         && segment.row_count <= MAX_SEGMENT_ROWS
         && segment.files.contains_key(&format!("annv2:{attribute}"))
@@ -152,16 +156,72 @@ pub(crate) struct Part {
     live: Option<Arc<RoaringBitmap>>,
 }
 
+/// The bytes a segment's prepared block will hold, from its row count and the stored type of the
+/// attribute (raw vectors plus one code byte per coordinate). Falls back to the query's dimension
+/// at four bytes when an older segment records no schema.
+fn estimate(seg: &bf_wal::Segment, attribute: &str, query_dims: usize) -> u64 {
+    let (dims, width) = seg
+        .schema
+        .get(attribute)
+        .and_then(segment::dense_type)
+        .map_or((query_dims, 4), |(d, kind)| (d, kind.width()));
+    u64::from(seg.row_count) * dims as u64 * (width as u64 + 1)
+}
+
+/// Builds in flight, so concurrent cold queries share the first one's block.
+type Flight = Arc<tokio::sync::OnceCell<Arc<Prepared>>>;
+static FLIGHTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Flight>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Read one segment's rows and prepare them (unusable when the segment cannot be scanned here).
+async fn build(
+    store: &Storage,
+    seg: &bf_wal::Segment,
+    file: &bf_wal::SegmentFile,
+) -> Result<Prepared, ApiError> {
+    let index = segment::vector_index(store, file).await?;
+    if index.metric() != Metric::CosineDistance || index.len() as u64 != u64::from(seg.row_count) {
+        return Ok(Prepared::unusable());
+    }
+    let all: RoaringBitmap = index.row_ids().into_iter().collect();
+    let (rows, raw) = index
+        .read_packed_rows(&all)
+        .await
+        .map_err(segment::index_error)?;
+    if rows.len() as u64 != u64::from(seg.row_count) {
+        tracing::warn!(
+            segment = %seg.id,
+            expected = seg.row_count,
+            read = rows.len(),
+            "resident scan declined: the segment's index holds a different row count"
+        );
+        return Ok(Prepared::unusable());
+    }
+    Ok(prepare(index.vector_type(), index.dims(), rows, raw).unwrap_or_else(Prepared::unusable))
+}
+
 /// The prepared block of every segment (from the cache, or built from the segment's index object
 /// now), or `None` when the plan cannot be answered from here: a segment that cannot be prepared,
-/// or blocks that would not stay resident in the decoded cache.
+/// or blocks that would not stay resident in the decoded cache. The size is estimated from the
+/// manifest first, so a scan that cannot fit reads and builds nothing.
 pub(crate) async fn load(
     store: &Storage,
     segments: &[&bf_wal::Segment],
     attribute: &str,
+    query_dims: usize,
 ) -> Result<Option<Vec<Part>>, ApiError> {
     if segments.is_empty()
         || segments.iter().map(|s| u64::from(s.row_count)).sum::<u64>() > MAX_TOTAL_ROWS
+    {
+        return Ok(None);
+    }
+    // A scan whose blocks the cache would evict between queries would rebuild them every time.
+    let cap = read_cache::capacity() / 8;
+    if segments
+        .iter()
+        .map(|s| estimate(s, attribute, query_dims))
+        .sum::<u64>()
+        > cap
     {
         return Ok(None);
     }
@@ -175,22 +235,25 @@ pub(crate) async fn load(
         let prepared = match read_cache::get::<Prepared>(&key, 0) {
             Some(prepared) => prepared,
             None => {
-                let index = segment::vector_index(store, file).await?;
-                let built = if index.metric() == Metric::CosineDistance
-                    && index.len() as u64 == u64::from(seg.row_count)
-                {
-                    let all: RoaringBitmap = index.row_ids().into_iter().collect();
-                    let (rows, raw) = index
-                        .read_packed_rows(&all)
-                        .await
-                        .map_err(segment::index_error)?;
-                    prepare(index.vector_type(), index.dims(), rows, raw)
-                } else {
-                    None
-                };
-                let built = built.unwrap_or_else(Prepared::unusable);
-                let bytes = built.bytes();
-                read_cache::insert(&key, bytes, built)
+                let flight = FLIGHTS
+                    .lock()
+                    .expect("flights lock")
+                    .entry(key.clone())
+                    .or_default()
+                    .clone();
+                let result = flight
+                    .get_or_try_init(|| async {
+                        let built = build(store, seg, file).await?;
+                        let bytes = built.bytes();
+                        Ok::<_, ApiError>(read_cache::insert(&key, bytes, built))
+                    })
+                    .await;
+                let mut flights = FLIGHTS.lock().expect("flights lock");
+                if flights.get(&key).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+                    flights.remove(&key);
+                }
+                drop(flights);
+                result?.clone()
             }
         };
         if !prepared.usable {
@@ -200,12 +263,11 @@ pub(crate) async fn load(
         let live = if seg.live_generation == 0 {
             None
         } else {
-            Some(Arc::new(segment::live(store, seg).await?))
+            Some(segment::live_shared(store, seg).await?)
         };
         parts.push(Part { prepared, live });
     }
-    // A scan whose blocks the cache would evict between queries would rebuild them every time.
-    if total > read_cache::capacity() / 8 {
+    if total > cap {
         return Ok(None);
     }
     Ok(Some(parts))
@@ -256,17 +318,14 @@ pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<(f32, u
             if m.screened
                 && heap.len() == k
                 && let (Some(q), Some(worst)) = (&screen, heap.peek())
-                && f64::from(worst.0) < 2.0
             {
-                let approx = q.scale
-                    * m.scale
-                    * f64::from(bf_vector::warm_graph::dot_i8(
-                        &q.codes,
-                        &p.codes[i * dims..(i + 1) * dims],
-                    ));
-                let bound = (q.error * m.norm + (q.norm + q.error) * m.error) * 1.001;
-                let lower = 1. - (approx + bound) / (q.norm * m.norm) - SCREEN_SLACK;
-                if lower > f64::from(worst.0) {
+                if q.excludes(
+                    &p.codes[i * dims..(i + 1) * dims],
+                    m.scale,
+                    m.norm,
+                    m.error,
+                    f64::from(worst.0),
+                ) {
                     continue;
                 }
             }
@@ -318,7 +377,7 @@ pub(crate) async fn answer(
         return Ok(None);
     }
     let segments: Vec<&bf_wal::Segment> = view.segments.iter().collect();
-    let Some(parts) = load(store, &segments, attribute).await? else {
+    let Some(parts) = load(store, &segments, attribute, vector.len()).await? else {
         return Ok(None);
     };
     let slack = slack(state, k);
@@ -361,7 +420,7 @@ pub(crate) async fn ids(
     if state.metric != DistanceMetric::CosineDistance {
         return Ok(None);
     }
-    let Some(parts) = load(store, segments, attribute).await? else {
+    let Some(parts) = load(store, segments, attribute, vector.len()).await? else {
         return Ok(None);
     };
     let slack = slack(state, k);
@@ -388,6 +447,11 @@ pub(crate) async fn ids(
     }
     Ok(Some(found))
 }
+
+/// Makes [`small`] answer false, so a test can get the IVF plan's answer (hold `TEST_LOCK`).
+#[cfg(test)]
+pub(crate) static DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Scans answered from resident blocks (tests check that the plan uses them).
 #[cfg(test)]
@@ -510,6 +574,52 @@ mod tests {
         }
     }
 
+    /// Orders the tests that read or flip process-wide state (`SCANS`, `DISABLED`).
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn separated(dims: usize) -> (Vec<Part>, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let vectors: Vec<Vec<f32>> = (0..400).map(|i| floats(i + 1, dims)).collect();
+        let (a, sa) = block(VectorType::F32, dims, &vectors);
+        let parts = vec![Part {
+            prepared: Arc::new(a),
+            live: None,
+        }];
+        (parts, sa, vectors)
+    }
+
+    #[test]
+    fn the_screen_skips_rows() {
+        let (parts, _, _) = separated(48);
+        let before = crate::tail::SCREENED_OUT.load(std::sync::atomic::Ordering::Relaxed);
+        for q in 0..10u64 {
+            top(&parts, &floats(5_000 + q, 48), 1).expect("scored");
+        }
+        let skipped = crate::tail::SCREENED_OUT.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(skipped > 400, "skipped only {skipped} of 4000 rows");
+    }
+
+    #[test]
+    fn a_slack_that_is_too_small_gives_wrong_answers() {
+        let (parts, stored, _) = separated(48);
+        let wrong = |slack: Option<f64>| {
+            crate::tail::SLACK_OVERRIDE.with(|s| s.set(slack));
+            let mut wrong = 0;
+            for q in 0..40u64 {
+                let query = floats(5_000 + q, 48);
+                let got = top(&parts, &query, 5).expect("scored");
+                let mut got: Vec<_> = got;
+                got.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                if got != brute(&[&stored], &[None], &query, 5) {
+                    wrong += 1;
+                }
+            }
+            crate::tail::SLACK_OVERRIDE.with(|s| s.set(None));
+            wrong
+        };
+        assert_eq!(wrong(None), 0);
+        assert!(wrong(Some(-1.0)) > 0, "the test cannot tell a broken slack");
+    }
+
     #[test]
     fn a_query_the_scan_cannot_score_declines() {
         let (p, _) = block(VectorType::F32, 8, &[floats(1, 8), floats(2, 8)]);
@@ -601,6 +711,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn small_uncovered_segments_are_scored_exactly_and_hide_deleted_and_shadowed_rows() {
         use std::sync::atomic::Ordering::Relaxed;
+        let _lock = TEST_LOCK.lock().await;
         let engine = namespace().await;
         let scans = SCANS.load(Relaxed);
         // A fresh row is its own nearest neighbor, at distance zero.
@@ -655,7 +766,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_id_scan_agrees_with_the_general_answer() {
+    async fn the_id_scan_agrees_with_the_ivf_answer_where_ivf_is_exact() {
+        let _lock = TEST_LOCK.lock().await;
         let engine = namespace().await;
         let handle = engine.0.namespaces.load().get("t").cloned().unwrap();
         let state = handle.state.load();
@@ -667,22 +779,79 @@ mod tests {
         assert_eq!(outside.len(), 2);
         let query = engine_vector(4222);
         let context = crate::read_cache::ReadContext::new(engine.0.read_cache.clone());
+        // `top_k` of 300 is the rows of both segments: the scan returns every row, nearest first.
         let found = crate::read_cache::scope(
             context,
-            ids(&engine.0.store, &state, &outside, "vector", &query, 5),
+            ids(&engine.0.store, &state, &outside, "vector", &query, 300),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(found.len(), 5);
+        assert_eq!(found.len(), 300);
         assert_eq!(found[0].0, bf_types::Id::Uint(4222));
         assert!(found.windows(2).all(|w| w[0].1 <= w[1].1));
-        let general = ask(&engine, query, 5).await;
-        for (id, distance) in &found {
-            let bf_types::Id::Uint(n) = id else { panic!() };
-            if let Some(g) = general.iter().find(|g| g.0 == *n) {
-                assert!((g.1 - f64::from(*distance)).abs() < 1e-6);
-            }
+        // The IVF plan (scan off) reads every row of segments this small, so it is exact over
+        // them: the fresh rows of its answer are a prefix of the scan's.
+        DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let general = ask(&engine, query, 1000).await;
+        DISABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let fresh: Vec<&(u64, f64)> = general.iter().filter(|g| g.0 >= 4000).collect();
+        assert!(fresh.len() >= 50, "only {} fresh rows", fresh.len());
+        for (g, (id, distance)) in fresh.iter().zip(&found) {
+            assert_eq!(bf_types::Id::Uint(g.0), *id);
+            assert!(
+                (g.1 - f64::from(*distance)).abs() < 1e-6,
+                "{g:?} {distance}"
+            );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scan_that_cannot_fit_the_cache_builds_nothing_and_declines() {
+        let _lock = TEST_LOCK.lock().await;
+        let engine = namespace().await;
+        let handle = engine.0.namespaces.load().get("t").cloned().unwrap();
+        let state = handle.state.load();
+        let outside: Vec<&bf_wal::Segment> = state
+            .segments
+            .iter()
+            .filter(|s| s.row_count == 150)
+            .collect();
+        let keys: Vec<String> = outside
+            .iter()
+            .map(|s| format!("prepared:{}", s.files["annv2:vector"].key))
+            .collect();
+        let query = engine_vector(4222);
+        let run = |budget: u64| {
+            let cache = Arc::new(crate::read_cache::DecodedCache::new(budget, 1));
+            let context = crate::read_cache::ReadContext::new(cache);
+            let (engine, state, outside, query, keys) = (&engine, &state, &outside, &query, &keys);
+            crate::read_cache::scope(context, async move {
+                let found = ids(&engine.0.store, state, outside, "vector", query, 5)
+                    .await
+                    .unwrap();
+                let cached = keys
+                    .iter()
+                    .filter(|k| crate::read_cache::get::<Prepared>(k, 0).is_some())
+                    .count();
+                (found, cached)
+            })
+        };
+        // 300 rows x 32 dims x at least 3 bytes is far more than an eighth of this budget.
+        let scans = SCANS.load(std::sync::atomic::Ordering::Relaxed);
+        let (found, cached) = run(100_000).await;
+        assert!(found.is_none());
+        assert_eq!(cached, 0, "a declined scan inserted blocks into the cache");
+        assert_eq!(SCANS.load(std::sync::atomic::Ordering::Relaxed), scans);
+        assert!(FLIGHTS.lock().unwrap().is_empty());
+        // The same segments fit a normal budget.
+        let (found, cached) = run(64 << 20).await;
+        assert_eq!(found.unwrap().len(), 5);
+        assert_eq!(cached, 2);
+        // The IVF plan answers a namespace the scan declines (the query works on any budget).
+        DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let rows = ask(&engine, query, 5).await;
+        DISABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(rows[0].0, 4222);
     }
 }
