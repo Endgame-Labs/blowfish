@@ -25358,3 +25358,38 @@ After a complete stage, restart queries come from the stage and the spills do no
 Both switches off (F) is 1.61x CPU against A here, so the two writes together are the largest single cost left (about 108 ms of 285). A rule with no setting captures part of it: the paced stager and the second-fetch spill reach 1.21x. Dropping every spill (D) would reach 1.44x but loses all warmth for blocks that are repeated only once, which is the case the restart test above guards against. A stricter rule (third fetch, or a per-namespace history of cold traffic) was not built: it would trade more restart warmth for the remaining spills, and the restart numbers above are the evidence I have that the second-fetch rule is safe, not the next one. The admission decision stays in two places (the stager's busy mark and the spill filter) because they gate different resources: the stager copies a whole tier once and is worth finishing; a spill is one block that may never be read again.
 
 Known limits: the 250 ms busy window is a constant, not a measured optimum; a restart while staging is unfinished discards the partial stage, and under steady load that window is now about twice as long (335 against 171 s); and the CPU numbers include the trailing spill work, as in C57. A process with no disk tier has no stager and no spills, so nothing changes for it.
+
+## Round G54: exact rerank scores f16 bytes directly, with no decode buffer (M4): 1.075 times q/s at `ef` 125 and `top_k` 100 (bar 1.08), no change at `ef` 64, identical answers
+
+**Question (Neon):** the warm graph's exact rerank decodes each stored f16 row into a `Vec<f32>` (`extend_f16`, a memset first) and then dots it with the query. Score the f16 bytes directly instead, with one pass and no buffer. Pass: 1.08 times q/s at `ef` 125 and `top_k` 100 (16 clients, paired, warm), no regression at `ef` 64 and `top_k` 10, identical answers.
+
+**Setup:** the Apple M4 (shared Mac mini), full BEIR NQ (2,681,468 rows, 1,024-d f16 cosine) from the frozen v0.1.19 fixture, release build of v0.1.119 (`5ad9b28` on top of it), the graph promoted the ordinary way (900 s), IDs only, `native_drive` with 16 connections, 10 seconds per arm after a serial quality pass over 1,000 queries. `ef` was pinned by a temporary file the server re-read every 250 ms, and the two arms ran on **one promoted server** through a second temporary switch file (neither hook is in the tree), so both used one graph (G35). Order O N N O, three times per configuration (six runs per arm). O is the decode path, N the direct path.
+
+### 1. Measure (macOS `sample`, 8 s at 1 ms, busy samples only, old path)
+
+| `ef`, `top_k` | `extend_f16` | `memset` | `memmove` (every caller, so an upper bound) | rerank closure with its inlined dot |
+|---|---:|---:|---:|---:|
+| 64, 10 | 0.6% | 0.4% | 3.1% | 3.5% |
+| 125, 100 | 2.5% | 2.4% | 6.3% | 11.0% |
+
+Decode plus its memset is 1.0 percent at `ef` 64 (4 percent at most with every `memmove`) and 4.9 percent at `ef` 125 and `top_k` 100 (up to 11 percent with every `memmove`), so the `top_k` 100 case was worth building. The walk (`candidates_with_norms` plus the SQ8 dot) is 41 to 73 percent of busy samples, and the per-row CRC32 is 4 to 5 percent at `top_k` 100.
+
+### 2. What changed
+
+`CosineQuery::distance_f16_le(bytes, norm)` computes the cosine distance straight from the stored little-endian f16 bytes. On aarch64 a NEON kernel (`dot_f16_neon`) loads eight f16 values, widens them exactly with `FCVTL`/`FCVTL2`, and accumulates in the same sixteen f32 lanes with a separate multiply and add as `cosine_sums_neon`, reduces the lanes in the same order, and adds the odd tail as scalars. Every widening is exact and the order is unchanged, so the result is bit-identical to the decoded path. The same pass flags an infinite or NaN element (the exponent bits all ones). The function returns `None`, and the caller takes the old decoded path, for a non-finite element, a wrong length, a zero or non-finite norm or dot, and on every other architecture (x86 keeps the blocked decode: without F16C the scalar widening is slower than it, and no x86 kernel was built). `rerank_with_norms` tries it first for a prepared cosine query over f16 and decodes only when it declines, so errors and the scalar fallbacks are unchanged. The per-row CRC check is unchanged.
+
+Tests: on random vectors at dimensions 1 to 70 and 95 to 1,536 (including every odd tail), at three magnitudes, the direct distance equals `CosineQuery::distance` over the decoded vector bit for bit, and so does the dot for the NEON kernel against `dot_f32` (run on the M4); a portable lane reference agrees as well; non-finite elements at the start, a block edge, and the tail all decline, and subnormals and the largest finite f16 do not.
+
+### 3. Results (median of six runs per arm; O decode, N direct)
+
+| `ef` | `top_k` | O q/s | N q/s | ratio | O CPU per query | N CPU per query | p50 O / N (ms) | recall@10 |
+|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| 64 | 10 | 19,269 | 19,258 | **0.999** | 472 us | 473 us | 0.72 / 0.72 | 0.9691 |
+| 125 | 10 | 16,251 | 16,548 | **1.018** | 564 us | 553 us | 0.83 / 0.82 | 0.9808 |
+| 125 | 100 | 10,200 | 10,970 | **1.075** | 896 us | 827 us | 1.34 / 1.25 | 0.9594 |
+
+Runs at `ef` 125 and `top_k` 100: O 10,212; 10,189; 10,211; 10,182; 10,142; 10,216, and N 10,961; 10,937; 10,993; 10,945; 10,996; 10,978 (every N run is above every O run). **Identical answers:** the SHA-256 of the 1,000 quality-pass responses (IDs) is the same in both arms for every configuration, and a second check over 400 queries per configuration that hashes the whole response including every `$dist` is identical with the switch off and on at `ef` 64 and `top_k` 10 (4,000 rows), `ef` 125 and `top_k` 10 (4,000 rows), and `ef` 125 and `top_k` 100 (40,000 rows).
+
+**Not quite passed:** 1.075 times against the 1.08 bar at `ef` 125 and `top_k` 100 (the server's CPU per query is 7.7 percent lower, 0.923 times). There is no regression at `ef` 64. What is left of the rerank after this is the copy out of the block cache (`memmove`, 5 percent at `top_k` 100, outside `bf-vector`), the per-row CRC32 (5 percent), and the page touches on the mapped rows. The remaining decode cost was removed; the rest is the storage layer's copy and the integrity check, which G36 declined to weaken.
+
+Cleanup: the M4 run directory (fixture, store, binary, samples) is deleted and nothing of mine runs there; 25 GB was fetched to the Mac from the measurement bucket with presigned URLs (about $2.3, as in G36); no EC2; no bucket writes; `.scratch/g54` removed.

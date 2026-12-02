@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **On Apple silicon and other ARM servers, a warm vector query's exact rerank reads stored f16 vectors directly instead of decoding them into a buffer first.** A NEON kernel widens and multiplies in the same order as before, so distances are bit-identical. On the warm NQ benchmark (2.68M x 1024, an M4, 16 clients), top_k 100 queries went from 10,200 to 10,970 per second (1.075 times) with 7.7 percent less server CPU per query; top_k 10 is unchanged to 1.02 times. x86 keeps the existing path.
+
 ## [0.1.119] - 2026-12-02
 
 ### Changed
