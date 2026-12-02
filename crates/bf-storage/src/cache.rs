@@ -431,11 +431,64 @@ pub(crate) struct RangeCache {
     /// Foreground cold reads in flight, which background provisioning yields to.
     foreground: Foreground,
     /// One slot for background provisioning reads while a foreground read is active.
-    background: Semaphore,
+    background: Arc<Semaphore>,
     prefetches: Arc<Semaphore>,
     pub(crate) hedge: crate::hedge::Hedger,
     /// Disk writes started behind reads and not yet finished.
     spills: Arc<Spills>,
+    /// Blocks fetched once so far, so that only a second fetch spills.
+    seen: Mutex<SeenBlocks>,
+}
+/// Remembers which blocks were fetched recently, in two Bloom filters that swap when the newer
+/// one fills: a fixed 2 MiB per filter, with about 1 percent false positives (a false positive
+/// only spills a block one fetch early). A restart forgets it, which costs nothing: the blocks
+/// already on disk stay there.
+struct SeenBlocks {
+    newer: Vec<u64>,
+    older: Vec<u64>,
+    inserted: usize,
+}
+impl SeenBlocks {
+    const WORDS: usize = 1 << 18;
+    const BITS: u64 = (Self::WORDS as u64) * 64;
+    /// Keys per filter before the filters swap (about 10 bits per key).
+    const CAPACITY: usize = 1_600_000;
+    fn new() -> Self {
+        Self {
+            newer: vec![0; Self::WORDS],
+            older: vec![0; Self::WORDS],
+            inserted: 0,
+        }
+    }
+    fn bits(name: &str) -> [u64; 4] {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut hasher);
+        let h = hasher.finish();
+        let (a, b) = (h & 0xffff_ffff, (h >> 32) | 1);
+        [0, 1, 2, 3].map(|i| a.wrapping_add(b.wrapping_mul(i)) % Self::BITS)
+    }
+    fn has(words: &[u64], bits: &[u64; 4]) -> bool {
+        bits.iter()
+            .all(|&b| words[(b / 64) as usize] >> (b % 64) & 1 == 1)
+    }
+    /// Whether `name` was fetched before; records this fetch either way.
+    fn touch(&mut self, name: &str) -> bool {
+        let bits = Self::bits(name);
+        let seen = Self::has(&self.newer, &bits) || Self::has(&self.older, &bits);
+        if !seen {
+            if self.inserted >= Self::CAPACITY {
+                std::mem::swap(&mut self.newer, &mut self.older);
+                self.newer.fill(0);
+                self.inserted = 0;
+            }
+            for b in bits {
+                self.newer[(b / 64) as usize] |= 1 << (b % 64);
+            }
+            self.inserted += 1;
+        }
+        seen
+    }
 }
 /// How long after its last read finishes the foreground still counts as busy. A cold query
 /// pauses between its waves of reads to decode and score, and that gap must not look idle.
@@ -567,7 +620,7 @@ impl RangeCache {
         Ok(Self {
             fetches: Semaphore::new(config.fetch_concurrency),
             foreground: Foreground::default(),
-            background: Semaphore::new(1),
+            background: Arc::new(Semaphore::new(1)),
             prefetches: Arc::new(Semaphore::new(config.prefetch_concurrency)),
             hedge: crate::hedge::Hedger::new(
                 std::env::var("BF_HEDGE_BUDGET")
@@ -576,6 +629,7 @@ impl RangeCache {
                     .unwrap_or(config.hedge_budget),
             ),
             spills: Arc::default(),
+            seen: Mutex::new(SeenBlocks::new()),
             mapped: std::sync::OnceLock::new(),
             config,
             memory,
@@ -698,27 +752,11 @@ impl RangeCache {
     /// read awaited cost about a millisecond per 4 KB block, which made a cold 2 MB read take
     /// half a second after the network transfer had finished.
     fn spill_to_disk(&self, mut spill: Vec<(String, Bytes)>) {
-        // C58 EXPERIMENT (temporary): BF_C58_SPILL=off | second
-        match std::env::var("BF_C58_SPILL").as_deref() {
-            Ok("off") => return,
-            Ok("second") => {
-                use std::hash::{Hash, Hasher};
-                static GHOST: std::sync::OnceLock<moka::sync::Cache<u64, ()>> =
-                    std::sync::OnceLock::new();
-                let ghost = GHOST.get_or_init(|| moka::sync::Cache::new(8_000_000));
-                spill.retain(|(name, _)| {
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    name.hash(&mut h);
-                    let k = h.finish();
-                    if ghost.contains_key(&k) {
-                        true
-                    } else {
-                        ghost.insert(k, ());
-                        false
-                    }
-                });
-            }
-            _ => {}
+        // A block earns its disk write on its second fetch: a cold pass that never reads a
+        // block again writes nothing for it.
+        {
+            let mut seen = self.seen.lock().expect("seen-block filter lock");
+            spill.retain(|(name, _)| seen.touch(name));
         }
         let Some(disk) = self.disk.clone().filter(|_| !spill.is_empty()) else {
             return;
@@ -884,7 +922,8 @@ impl RangeReader {
             Some(
                 cache
                     .background
-                    .acquire()
+                    .clone()
+                    .acquire_owned()
                     .await
                     .expect("cache semaphore stays open"),
             )
@@ -1959,5 +1998,38 @@ mod foreground_tests {
         let _ = waiter.await;
         drop(held);
         assert_eq!(cache.foreground.inflight.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::SeenBlocks;
+
+    #[test]
+    fn a_block_is_new_once_and_seen_after() {
+        let mut seen = SeenBlocks::new();
+        assert!(!seen.touch("a"));
+        assert!(seen.touch("a"));
+        assert!(!seen.touch("b"));
+        assert!(seen.touch("b"));
+    }
+
+    #[test]
+    fn a_block_is_forgotten_after_two_swaps_and_the_false_positive_rate_is_low() {
+        let mut seen = SeenBlocks::new();
+        assert!(!seen.touch("first"));
+        let false_positives = (0..SeenBlocks::CAPACITY)
+            .filter(|i| seen.touch(&format!("fill-{i}")))
+            .count();
+        assert!(
+            false_positives < SeenBlocks::CAPACITY / 25,
+            "{false_positives}"
+        );
+        // One swap: the older filter still remembers it.
+        assert!(seen.touch("first"));
+        for i in 0..2 * SeenBlocks::CAPACITY {
+            seen.touch(&format!("later-{i}"));
+        }
+        assert!(!seen.touch("first"));
     }
 }

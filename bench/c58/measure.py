@@ -202,6 +202,7 @@ def main():
     p.add_argument("--stage-wait", type=float, default=30, help="restart arm: seconds the seed run waits for staging")
     p.add_argument("--metrics", action="store_true", help="record object-store request counts and mean latency per query")
     p.add_argument("--proc", action="store_true", help="record CPU ticks, page faults, and context switches per query")
+    p.add_argument("--seed-queries", type=int, default=1, help="restart arm: queries the seed run sends (no cache drops) before it waits for staging")
     p.add_argument("--clients", type=int, default=16, help="conc arm: concurrent queries per round")
     p.add_argument("--perf", type=Path, help="conc arm: write a perf record of the server's measured rounds here")
     p.add_argument("--block-size", type=int, default=4000, help="cache block size (production default 262144)")
@@ -230,8 +231,16 @@ def main():
             # Seed a disk cache and ANN stage, then restart the process over it before every query.
             shutil.rmtree(a.work, ignore_errors=True)
             srv = Server(a, a.work, "seed")
-            one(a, srv, items[-1])
-            time.sleep(a.stage_wait)
+            seed, items = items[: a.seed_queries], items[a.seed_queries:]
+            for it in seed or [items[-1]]:
+                one(a, srv, it)
+            # Wait for the ANN stage to settle (the companions pack), up to --stage-wait seconds.
+            t_end = time.time() + a.stage_wait
+            while time.time() < t_end:
+                if 'outcome="companions"' in http("GET", "/metrics").decode():
+                    break
+                time.sleep(1)
+            time.sleep(3)
             srv.stop()
             for i, item in enumerate(items):
                 srv = Server(a, a.work, f"{i}")

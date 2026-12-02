@@ -1087,7 +1087,7 @@ impl Manager {
         leaves: u64,
         extras: &dyn Fn() -> Vec<Extra>,
     ) {
-        if self.stop.stopping() || std::env::var("BF_C58_NOSTAGE").is_ok() {
+        if self.stop.stopping() {
             return;
         }
         let key = stage_key(scope, &set.dir.key, false);

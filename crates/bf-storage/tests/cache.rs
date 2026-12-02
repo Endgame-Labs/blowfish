@@ -355,6 +355,8 @@ async fn disk_reopens_evicts_and_isolates_backend_namespaces() {
     let reader = store
         .range_reader_with_length("object", data.len() as u64, false)
         .unwrap();
+    // A block spills on its second fetch (memory is off, so the second read fetches again).
+    reader.read(0..192).await.unwrap();
     reader.read(0..192).await.unwrap(); // Three 104-byte files; only two fit.
     store.flush_cache().await;
     assert!(
@@ -428,6 +430,7 @@ async fn corrupt_disk_blocks_fall_back_to_source() {
         .range_reader_with_length("object", data.len() as u64, false)
         .unwrap();
     reader.read(0..64).await.unwrap();
+    reader.read(0..64).await.unwrap(); // the second fetch spills
     store.flush_cache().await;
     let subdir = std::fs::read_dir(dir.path())
         .unwrap()
@@ -448,7 +451,31 @@ async fn corrupt_disk_blocks_fall_back_to_source() {
     corrupt[45] ^= 1;
     std::fs::write(file, corrupt).unwrap();
     assert_eq!(reader.read(0..64).await.unwrap(), data.slice(0..64));
-    assert_eq!(ranges(&backend), vec![0..64, 0..64]);
+    assert_eq!(ranges(&backend), vec![0..64, 0..64, 0..64]);
+}
+#[tokio::test]
+async fn a_block_spills_to_disk_on_its_second_fetch_not_its_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CacheConfig {
+        disk_dir: Some(dir.path().to_owned()),
+        disk_bytes: 4096,
+        memory_bytes: 0,
+        namespace: Some("second-fetch".into()),
+        ..config()
+    };
+    let (store, _backend, data) = setup(cfg).await;
+    let reader = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    let stats = CacheStats::default();
+    reader.read_with_stats(0..64, &stats).await.unwrap();
+    store.flush_cache().await;
+    assert_eq!(stats.snapshot().disk_bytes, 0);
+    reader.read_with_stats(0..64, &stats).await.unwrap(); // fetched again, and spilled now
+    store.flush_cache().await;
+    assert_eq!(stats.snapshot().disk_bytes, 0);
+    reader.read_with_stats(0..64, &stats).await.unwrap();
+    assert_eq!(stats.snapshot().disk_bytes, 64);
 }
 #[tokio::test]
 async fn headers_whole_objects_and_mutable_reads() {

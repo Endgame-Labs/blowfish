@@ -31,6 +31,7 @@ def main():
     p.add_argument("--burst-on", type=float, default=5); p.add_argument("--burst-off", type=float, default=5)
     p.add_argument("--memory-gib", type=float, default=4); p.add_argument("--probes", type=int, default=48)
     p.add_argument("--block-size", type=int, default=262144); p.add_argument("--coalesce", type=int, default=32)
+    p.add_argument("--post-rounds", type=int, default=0, help="after staging settles, run this many 16-client rounds (stage kept, caches dropped)")
     p.add_argument("--env", action="append", default=[]); p.add_argument("--work", type=Path, default=Path("work-t"))
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
@@ -71,12 +72,17 @@ def main():
             ts = time.monotonic(); r = m.conc_round(a, srv, batch)
             rounds.append({"t": ts - t0, "ms": sorted(r["ms"])})
         total = time.monotonic() - t0
+        post = []
+        if seen.get("companions", 0) >= 1:
+            for k in range(a.post_rounds):
+                batch = [items[(i + k * a.clients + j) % len(items)] for j in range(a.clients)]
+                post.append(sorted(m.conc_round(a, srv, batch)["ms"]))
     finally:
         done.set(); th.join(); srv.stop()
         import shutil; shutil.rmtree(a.work, ignore_errors=True)
     first = lambda k: next((e["t"] for e in events if e["staging"].get(k, 0) >= 1), None)
     res = {"mode": a.mode, "env": a.env, "ready_s": first("ready"), "companions_s": first("companions"),
-           "elapsed_s": total, "rounds": rounds, "events": events}
+           "elapsed_s": total, "post": post, "rounds": rounds, "events": events}
     a.out.write_text(json.dumps(res))
     print(json.dumps({k: res[k] for k in ("mode", "ready_s", "companions_s", "elapsed_s")}),
           "rounds", len(rounds), "round p50s", [round(r["ms"][len(r["ms"]) // 2]) for r in rounds][:20])
