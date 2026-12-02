@@ -909,7 +909,6 @@ fn walk(dir: &std::path::Path) -> Vec<(String, u64)> {
 }
 
 #[tokio::test]
-#[allow(clippy::single_range_in_vec_init)]
 async fn an_exact_read_inside_an_in_flight_larger_read_joins_it() {
     let (store, backend, data) = setup(CacheConfig {
         memory_bytes: 1 << 20,
@@ -956,7 +955,6 @@ async fn an_exact_read_inside_an_in_flight_larger_read_joins_it() {
 }
 
 #[tokio::test]
-#[allow(clippy::single_range_in_vec_init)]
 async fn a_joined_read_whose_container_fails_fetches_for_itself() {
     let (store, backend, data) = setup(CacheConfig {
         memory_bytes: 1 << 20,
