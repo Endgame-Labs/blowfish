@@ -1647,6 +1647,12 @@ impl Storage {
     }
 }
 
+/// Joining an in-flight larger read is on unless `BF_EXACT_JOIN=0` (for A/B measurement).
+fn exact_join_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BF_EXACT_JOIN").map_or(true, |v| v != "0"))
+}
+
 #[cfg(test)]
 mod group_tests {
     use super::*;
@@ -1978,10 +1984,4 @@ mod group_tests {
         assert!(matches!(polled, Poll::Ready(Err(_))));
         assert_eq!(polls.load(Ordering::SeqCst), 2, "never polled again");
     }
-}
-
-/// Joining an in-flight larger read is on unless `BF_EXACT_JOIN=0` (for A/B measurement).
-fn exact_join_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BF_EXACT_JOIN").map_or(true, |v| v != "0"))
 }
