@@ -160,6 +160,10 @@ async fn restarting_an_upgraded_namespace_reads_no_ann_rows_in_the_background() 
         index_interval: Duration::from_millis(10),
         retention: Duration::ZERO,
         recall_sample_rate: 1.0,
+        // The sampler's first comparison waits one interval after a start, so a restart does not
+        // compare exhaustively with its first queries. Stated here so the check below does not
+        // depend on the default.
+        recall_sample_interval: Duration::from_secs(3600),
         ..Default::default()
     };
     counted.ann_bytes.store(0, Ordering::Relaxed);
@@ -178,7 +182,7 @@ async fn restarting_an_upgraded_namespace_reads_no_ann_rows_in_the_background() 
     // Restart with background indexing, upgrades, and GC on, and every query sampled for
     // recall. Idle, nothing reads an ANN object: discovery, the upgrade survey, recluster
     // checks, and GC (due every second here) all run meanwhile.
-    let restarted = Engine::with_config(open(&counted).await, config);
+    let restarted = Engine::with_config(open(&counted).await, config.clone());
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(restarted.cached_namespaces().await, vec!["t".to_string()]);
     assert_eq!(counted.ann_bytes.load(Ordering::Relaxed), 0);
@@ -190,4 +194,30 @@ async fn restarting_an_upgraded_namespace_reads_no_ann_rows_in_the_background() 
     let sampled = counted.ann_bytes.load(Ordering::Relaxed);
     assert!(sampled <= plain, "{sampled} > {plain}");
     assert!(restarted.shutdown(Duration::from_secs(5)).await);
+
+    // Control: the check above only means something if the sampler reads when it is allowed to.
+    // With no interval to wait, the same queries are compared exhaustively, which reads every
+    // row of the index (tens of MB here, against a few hundred KB for the queries themselves).
+    counted.ann_bytes.store(0, Ordering::Relaxed);
+    let eager = Engine::with_config(
+        open(&counted).await,
+        EngineConfig {
+            recall_sample_interval: Duration::ZERO,
+            ..config
+        },
+    );
+    ann_queries(&eager).await;
+    let mut compared = counted.ann_bytes.load(Ordering::Relaxed);
+    for _ in 0..50 {
+        if compared > plain * 10 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        compared = counted.ann_bytes.load(Ordering::Relaxed);
+    }
+    assert!(
+        compared > plain * 10,
+        "an immediate sampler read {compared} bytes against {plain} unsampled: the control never sampled"
+    );
+    assert!(eager.shutdown(Duration::from_secs(5)).await);
 }
