@@ -1770,6 +1770,9 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                 // `include_attributes: false` and a query that only names no attribute are the same.
                 let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":false});
                 assert_eq!(typed(body.clone()).await.unwrap(), general(body).await);
+                // `vector_encoding` only shapes returned vectors, and an ID-only answer has none.
+                let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"vector_encoding":"base64"});
+                assert_eq!(typed(body.clone()).await.unwrap(), general(body).await);
                 // Shapes the typed path must not take.
                 for body in [
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":257}),
@@ -1784,7 +1787,6 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                     json!({"rank_by":["vector","ANN",vec![0.;16]],"top_k":10}),
                     json!({"rank_by":["vector","ANN",vec![1.;3]],"top_k":10}),
                     json!({"rank_by":["id","asc"],"top_k":10}),
-                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"vector_encoding":"base64"}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"limit":10}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"distance_metric":"cosine_distance"}),
                 ] {

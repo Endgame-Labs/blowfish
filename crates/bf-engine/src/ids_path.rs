@@ -7,7 +7,7 @@
 use crate::{Engine, NamespaceState, lineage, query_worker, storage_error, warm_graph};
 use bf_types::{
     ApiError, Consistency, DistanceMetric, IdRef, IncludeAttributes, QueryPerformance,
-    QueryRequest, RankBy, VectorEncoding,
+    QueryRequest, RankBy,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -65,7 +65,7 @@ fn plain_shape(request: &QueryRequest) -> Option<(&str, &[f32], usize)> {
         && request.rerank_by.is_none()
         && request.distance_metric.is_none()
         && request.extra.is_empty()
-        && request.vector_encoding == VectorEncoding::Float
+        // `vector_encoding` names how returned vectors are encoded, and an ID-only answer returns none.
         && matches!(request.consistency, Consistency::Strong))
     .then_some((attribute.as_str(), vector.as_slice(), k))
 }
