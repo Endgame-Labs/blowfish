@@ -134,6 +134,116 @@ impl<'a> CosineQuery<'a> {
     }
 }
 
+impl CosineQuery<'_> {
+    /// Cosine distance to one stored little-endian `f16` vector, computed straight from its bytes
+    /// with no decoded copy. Returns exactly the bits of [`CosineQuery::distance`] over the
+    /// decoded `f32` values (the same widening, the same sixteen-lane accumulation, the same
+    /// tail), or `None` when the stored vector has a non-finite element, a length other than
+    /// the query's, or when any wider fallback of the decoded path would apply (a zero or
+    /// non-finite norm or dot). The caller then decodes and takes the ordinary path.
+    pub fn distance_f16_le(&self, bytes: &[u8], norm: CosineNorm) -> Option<f32> {
+        if bytes.len() != self.vector.len() * 2 {
+            return None;
+        }
+        let ab = dot_f32_f16_le(self.vector, bytes)?;
+        let (aa, bb, ab) = (self.norm.0 as f64, norm.0 as f64, ab as f64);
+        if !aa.is_finite() || !bb.is_finite() || !ab.is_finite() || aa == 0. || bb == 0. {
+            return None;
+        }
+        Some((1. - ab / (aa.sqrt() * bb.sqrt())).clamp(0., 2.) as f32)
+    }
+}
+
+/// `dot_f32(a, decode(b))` for little-endian `f16` bytes `b` without the decode buffer, or
+/// `None` if any stored element is infinite or NaN. `b.len()` must be `2 * a.len()`.
+fn dot_f32_f16_le(a: &[f32], b: &[u8]) -> Option<f32> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; every load stays inside a complete block.
+        unsafe { dot_f16_neon(a, b) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // No portable fused kernel beats the blocked decode (software f16 widening is slow
+        // without F16C), so other targets decline and keep the decoded path.
+        let _ = (a, b);
+        None
+    }
+}
+
+#[cfg(test)]
+fn dot_f16_lanes(a: &[f32], b: &[u8]) -> Option<f32> {
+    let mut acc = [0f32; 16];
+    let mut bad = 0u16;
+    let (ca, ra) = a.as_chunks::<16>();
+    for (x, y) in ca.iter().zip(b.as_chunks::<32>().0) {
+        for i in 0..16 {
+            let bits = u16::from_le_bytes([y[2 * i], y[2 * i + 1]]);
+            bad |= u16::from((bits & 0x7c00) == 0x7c00);
+            acc[i] += x[i] * f16::from_bits(bits).to_f32();
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (x, y) in ra.iter().zip(b[ca.len() * 32..].as_chunks::<2>().0) {
+        let bits = u16::from_le_bytes([y[0], y[1]]);
+        bad |= u16::from((bits & 0x7c00) == 0x7c00);
+        sum += x * f16::from_bits(bits).to_f32();
+    }
+    (bad == 0).then_some(sum)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f16_neon(a: &[f32], b: &[u8]) -> Option<f32> {
+    use std::arch::aarch64::*;
+    use std::arch::asm;
+    let n = a.len();
+    let end = n / 16 * 16;
+    let mut acc = [vdupq_n_f32(0.); 4];
+    let mut bad = vdupq_n_u16(0);
+    // SAFETY: b holds 2 * n bytes, so each 16-byte load at 2 * offset stays inside a block of
+    // sixteen elements, and each four-lane f32 load of a stays below end.
+    unsafe {
+        let exp = vdupq_n_u16(0x7c00);
+        for offset in (0..end).step_by(16) {
+            for h in 0..2 {
+                let raw = vld1q_u16(b.as_ptr().add(2 * (offset + 8 * h)).cast());
+                // FCVTL widens exactly, so each lane equals half::f16::to_f32.
+                let (lo, hi): (float32x4_t, float32x4_t);
+                asm!(
+                    "fcvtl {lo:v}.4s, {x:v}.4h",
+                    "fcvtl2 {hi:v}.4s, {x:v}.8h",
+                    x = in(vreg) raw,
+                    lo = lateout(vreg) lo,
+                    hi = lateout(vreg) hi,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+                bad = vorrq_u16(bad, vceqq_u16(vandq_u16(raw, exp), exp));
+                let x0 = vld1q_f32(a.as_ptr().add(offset + h * 8));
+                let x1 = vld1q_f32(a.as_ptr().add(offset + h * 8 + 4));
+                // Separate multiply and add keep the established rounding order.
+                acc[2 * h] = vaddq_f32(acc[2 * h], vmulq_f32(x0, lo));
+                acc[2 * h + 1] = vaddq_f32(acc[2 * h + 1], vmulq_f32(x1, hi));
+            }
+        }
+    }
+    let mut bad_any = vmaxvq_u16(bad) != 0;
+    let mut lanes = [0f32; 16];
+    // SAFETY: the array holds four full vectors.
+    unsafe {
+        for (j, value) in acc.into_iter().enumerate() {
+            vst1q_f32(lanes.as_mut_ptr().add(j * 4), value);
+        }
+    }
+    let mut sum = lanes.iter().sum::<f32>();
+    for i in end..n {
+        let bits = u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+        bad_any |= (bits & 0x7c00) == 0x7c00;
+        sum += a[i] * f16::from_bits(bits).to_f32();
+    }
+    (!bad_any).then_some(sum)
+}
+
 fn scalar_cosine(a: &[f32], b: &[f32]) -> f32 {
     let aa: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum();
     let bb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum();
@@ -750,5 +860,95 @@ mod neon_cosine_tests {
             );
             assert_eq!(dot_f32(&a, &b).to_bits(), expected.2.to_bits());
         }
+    }
+}
+
+#[cfg(test)]
+mod f16_direct_tests {
+    use super::*;
+
+    fn lcg(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((*state >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 4.0
+    }
+
+    fn encode(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| f16::from_f32(*x).to_le_bytes())
+            .collect()
+    }
+
+    fn decode(b: &[u8]) -> Vec<f32> {
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16::from_le_bytes(*c).to_f32())
+            .collect()
+    }
+
+    #[test]
+    fn direct_f16_distance_is_bit_identical_to_decode_then_distance() {
+        let mut s = 7u64;
+        let dims = (1..=70).chain([
+            95, 127, 128, 129, 255, 256, 257, 384, 768, 1023, 1024, 1025, 1280, 1536,
+        ]);
+        for d in dims {
+            for scale in [1e-6f32, 1.0, 1e3] {
+                let q: Vec<f32> = (0..d).map(|_| lcg(&mut s) * scale).collect();
+                let raw: Vec<f32> = (0..d).map(|_| lcg(&mut s) * scale).collect();
+                let bytes = encode(&raw);
+                let dec = decode(&bytes);
+                if dec.iter().any(|x| !x.is_finite()) {
+                    continue;
+                }
+                let query = CosineQuery::new(&q).unwrap();
+                let norm = CosineNorm::new(&dec).unwrap();
+                let want = query.distance(&dec, norm);
+                let got = query.distance_f16_le(&bytes, norm);
+                if let Some(got) = got {
+                    assert_eq!(got.to_bits(), want.to_bits(), "dims {d} scale {scale}");
+                }
+                let _ = want;
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(
+                    dot_f32_f16_le(&q, &bytes).map(f32::to_bits),
+                    Some(dot_f32(&q, &dec).to_bits()),
+                    "dot dims {d}"
+                );
+                assert_eq!(
+                    dot_f16_lanes(&q, &bytes).map(f32::to_bits),
+                    Some(dot_f32(&q, &dec).to_bits())
+                );
+                // The scale 1e-6 case may underflow norms to zero; only then may it decline.
+                #[cfg(target_arch = "aarch64")]
+                if got.is_none() {
+                    assert!(scale != 1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_or_misshapen_stored_vectors_decline() {
+        let q = vec![0.5f32; 40];
+        let query = CosineQuery::new(&q).unwrap();
+        let norm = CosineNorm::new(&q).unwrap();
+        for at in [0usize, 15, 16, 39] {
+            for bits in [0x7c00u16, 0xfc00, 0x7e00, 0x7c01] {
+                let mut bytes = encode(&q);
+                bytes[2 * at..2 * at + 2].copy_from_slice(&bits.to_le_bytes());
+                assert!(query.distance_f16_le(&bytes, norm).is_none());
+            }
+        }
+        assert!(query.distance_f16_le(&encode(&q)[..78], norm).is_none());
+        // Subnormals and the largest finite value stay on the fast path.
+        let mut bytes = encode(&q);
+        bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&0x7bffu16.to_le_bytes());
+        assert!(dot_f16_lanes(&q, &bytes).is_some());
+        #[cfg(target_arch = "aarch64")]
+        assert!(dot_f32_f16_le(&q, &bytes).is_some());
     }
 }
