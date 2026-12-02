@@ -2164,6 +2164,12 @@ pub(crate) async fn search(
             }
         }
     }
+    let speculated: Vec<(usize, u32)> = speculative
+        .iter()
+        .flat_map(|(i, rows)| rows.iter().map(move |r| (*i, r)))
+        .collect();
+    metrics::counter!("blowfish_ann_speculative_rows_total", "outcome" => "issued")
+        .increment(speculated.len() as u64);
     let mut by_segment: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
     for (i, c) in pool {
         by_segment
@@ -2237,6 +2243,19 @@ pub(crate) async fn search(
     crate::ann::stage(t0, "rerank vectors");
     winners.extend(reranked?.into_iter().flatten());
     crate::ann::stage(t0, "rerank");
+    if !speculated.is_empty() {
+        // How many advisory document reads the final top k used: the rest were wasted.
+        let mut top: Vec<&(f32, usize, u32)> = winners.iter().collect();
+        top.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let used = top
+            .iter()
+            .take(k)
+            .filter_map(|(_, i, row)| to_real(*i, *row))
+            .filter(|w| speculated.contains(w))
+            .count();
+        metrics::counter!("blowfish_ann_speculative_rows_total", "outcome" => "used")
+            .increment(used as u64);
+    }
     // Beside other tiers, only this tier's rows in the global top k are hydrated (with every row
     // tied with the k-th distance, as below).
     if let Some(seat) = joint {

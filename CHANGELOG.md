@@ -6,6 +6,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
+- **A cold 10M ANN query on a node with a disk cache is served from staged routing and codes after about 15 s instead of 340 s, because the stager now publishes them as soon as they are verified and copies the exact vectors afterwards.** Until the vector tails land (as a second stage, still paced behind queries), the rerank reads the exact vectors from object storage, and the answer is the same bit for bit. On a cold 10M ANN over S3 with 16 steady clients on 8 vCPUs, the mean latency over the first 15 minutes falls from 174 to 119 ms (1.46x), and 1-client cold p50 is unchanged. A restart before the vectors finish now keeps the routing and codes stage (restart p50 228 to 125 ms), where it used to discard everything. Details are in [Round C59](docs/benchmarks.md).
+
 - **On Apple silicon and other ARM servers, a warm vector query's exact rerank reads stored f16 vectors directly instead of decoding them into a buffer first.** A NEON kernel widens and multiplies in the same order as before, so distances are bit-identical. On the warm NQ benchmark (2.68M x 1024, an M4, 16 clients), top_k 100 queries went from 10,200 to 10,970 per second (1.075 times) with 7.7 percent less server CPU per query; top_k 10 is unchanged to 1.02 times. x86 keeps the existing path.
 
 ## [0.1.119] - 2026-12-02

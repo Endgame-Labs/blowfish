@@ -912,6 +912,22 @@ impl RangeReader {
         &self,
         range: Range<u64>,
     ) -> Result<(Bytes, crate::ObjectIdentity), Error> {
+        self.read_direct_inner(range, true).await
+    }
+    /// [`RangeReader::read_direct`] that never yields to queries: for provisioning the bytes
+    /// a query is about to need (an ANN tier's routing and codes), where the copy is the
+    /// foreground's own fastest path. It still shares the store-wide fetch limit.
+    pub async fn read_direct_urgent(&self, range: Range<u64>) -> Result<Bytes, Error> {
+        if range.is_empty() && range.start <= range.end && range.end <= self.len() {
+            return Ok(Bytes::new());
+        }
+        Ok(self.read_direct_inner(range, false).await?.0)
+    }
+    async fn read_direct_inner(
+        &self,
+        range: Range<u64>,
+        paced: bool,
+    ) -> Result<(Bytes, crate::ObjectIdentity), Error> {
         use object_store::{GetOptions, GetRange, ObjectStore};
         if range.start >= range.end || range.end > self.len() {
             return Err(Error::Config("invalid object range"));
@@ -920,7 +936,7 @@ impl RangeReader {
         // Yield to queries: while a foreground read is active, background provisioning reads
         // go one at a time (a quarter of its usual four), so it still finishes under steady
         // load. With no query reading, it runs at full speed.
-        let _paced = if cache.foreground.busy() {
+        let _paced = if paced && cache.foreground.busy() {
             Some(
                 cache
                     .background
