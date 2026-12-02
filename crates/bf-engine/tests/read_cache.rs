@@ -366,6 +366,10 @@ async fn store(backend: Arc<Counting>) -> Storage {
             block_size: 1024,
             max_coalesce_blocks: 256,
             fetch_concurrency: 512,
+            // A duplicate request for a read that outlasts the hedging floor would be one more
+            // read in a gated round, and under load a round's reads can wait that long for each
+            // other.
+            hedge_budget: 0.0,
             ..Default::default()
         },
     )
@@ -399,7 +403,18 @@ async fn cold_ann_has_three_read_stages_no_heads_and_warm_queries_hit_cache() {
         .await
         .unwrap();
     writer.index_namespace("stages", true).await.unwrap();
-    let engine = Engine::with_config(store(backend.clone()).await, config());
+    // Speculation issues the same reads ahead of the query, concurrently with it, so which task
+    // reaches the cache first (and how a read counts) would depend on scheduling. Each query below
+    // is held to explicit read rounds instead of a timing window, so a stalled CPU cannot split a
+    // round: a round's reads all start before any of them returns, and a dependent read can
+    // only come from a later round.
+    let engine = Engine::with_config(
+        store(backend.clone()).await,
+        EngineConfig {
+            search_speculation: false,
+            ..config()
+        },
+    );
     engine.schema("stages").await.unwrap();
     backend.reset_waves();
     backend.heads.store(0, Ordering::SeqCst);
@@ -408,7 +423,18 @@ async fn cold_ann_has_three_read_stages_no_heads_and_warm_queries_hit_cache() {
     let request =
         serde_json::from_value(json!({"rank_by":["vector","ANN",docs[0]["vector"]],"top_k":10}))
             .unwrap();
-    let cold = engine.query("stages", request).await.unwrap();
+    // The directory, the leaf scan (two reads), and the rerank: three sequential rounds. The
+    // timeout only detects a blocked or changed plan.
+    let rounds = Arc::new(ReadRounds::new(&[1, 2, 1]));
+    *backend.read_rounds.lock().unwrap() = Some(rounds.clone());
+    let cold =
+        tokio::time::timeout(Duration::from_secs(120), engine.query("stages", request)).await;
+    rounds.release();
+    *backend.read_rounds.lock().unwrap() = None;
+    let cold = cold
+        .expect("cold ANN query could not issue a complete read round")
+        .unwrap();
+    rounds.assert_finished();
     assert_eq!(cold.result.rows.as_ref().unwrap().len(), 10);
     assert_eq!(backend.heads.load(Ordering::SeqCst), 0);
     assert_eq!(backend.waves.load(Ordering::SeqCst), 3);
@@ -440,13 +466,29 @@ async fn cold_ann_has_three_read_stages_no_heads_and_warm_queries_hit_cache() {
         .unwrap();
     assert_eq!(warm.result.rows, response.result.rows);
     assert!(diagnostics.backend.is_empty(), "{diagnostics:?}");
-    // A fresh engine and storage handle also keep the text metadata stage together.
-    let engine = Engine::with_config(store(backend.clone()).await, config());
+    // A fresh engine and storage handle also keep the text metadata stage together: four reads
+    // in the first round, then one.
+    let engine = Engine::with_config(
+        store(backend.clone()).await,
+        EngineConfig {
+            search_speculation: false,
+            ..config()
+        },
+    );
     backend.reset_waves();
     let request =
         serde_json::from_value(json!({"rank_by":["text","BM25","search engine term1"],"top_k":10}))
             .unwrap();
-    let cold = engine.query("stages", request).await.unwrap();
+    let rounds = Arc::new(ReadRounds::new(&[4, 1]));
+    *backend.read_rounds.lock().unwrap() = Some(rounds.clone());
+    let cold =
+        tokio::time::timeout(Duration::from_secs(120), engine.query("stages", request)).await;
+    rounds.release();
+    *backend.read_rounds.lock().unwrap() = None;
+    let cold = cold
+        .expect("cold BM25 query could not issue a complete read round")
+        .unwrap();
+    rounds.assert_finished();
     assert_eq!(cold.result.rows.as_ref().unwrap().len(), 10);
     assert!(backend.waves.load(Ordering::SeqCst) <= 3);
     let reads = backend.ranges.lock().unwrap().len();
