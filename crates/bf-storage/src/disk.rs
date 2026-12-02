@@ -1,5 +1,10 @@
 //! Disposable, checksummed, file-per-block LRU storage. All calls run on blocking workers.
 //!
+//! A block is written in place (no temporary file or rename), so a reader can meet a partial file
+//! after a crash or while an evicted name is re-filled. Such a file never verifies: a read takes
+//! exactly the header plus the expected length and checks the magic and a CRC of the payload, and a
+//! file that fails is a miss.
+//!
 //! Blocks live in 256 shard directories named by the first two hex digits of the block name, so
 //! concurrent creates and unlinks lock different directory inodes (one flat directory made every
 //! spill queue on a single `i_rwsem`: C57 measured that lock and the rename at about a quarter of
@@ -166,12 +171,14 @@ impl Disk {
                     if is_block_name(&block_name) && shard(&block_name) == name && meta.is_file() {
                         files.push((meta.modified()?, block_name, meta.len()));
                     } else if meta.is_file() {
-                        fs::remove_file(block.path())?; // a stray temp file or misplaced file
+                        // A stray or misplaced file: the cache is disposable, so a file that
+                        // cannot be removed is skipped rather than failing startup.
+                        let _ = fs::remove_file(block.path());
                     }
                 }
             } else if name.ends_with(".tmp") || is_block_name(&name) {
                 // The flat layout of earlier versions: the cache is disposable, so drop it.
-                fs::remove_file(entry.path())?;
+                let _ = fs::remove_file(entry.path());
             }
         }
         files.sort();
