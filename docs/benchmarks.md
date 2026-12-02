@@ -25172,3 +25172,51 @@ The counters (`blowfish_exact_reads_total{kind}`) classified every missing exact
 BM25 reads through aligned blocks, where equal reads already share one request by key, so a contained read cannot occur there. Wasted GETs and bytes per query are therefore 0, and the added latency is 0 ms.
 
 What was built and not kept: an in-flight interval index per object (a `BTreeMap` of `(start, end)` per object inside the planning lock), joining a read that sits inside a strictly larger in-flight read and slicing its result (a failure of the larger read makes the joiner fetch for itself; only strictly larger reads are joined, so waits cannot form a cycle; the joiner caches a copy of its own range). It passed its tests (same bytes, the repeat is a cache hit, failure of the container retries), but it adds a scan to every reservation for a gain measured at zero, so it is reverted (one way per thing). The implementation stays in git history at commit 08aabf6 for the day a workload shows contained reads. Its counters were reverted with it; `bench/c56/measure.py` measures contained reads again (worth it above about 2 percent of exact GETs).
+
+## Round C57: where cold query CPU goes under concurrency (the disk tier, not TLS), and a partial cut
+
+**Answer: on a cold 10M ANN over S3, the largest cost is the local disk tier (cache spills plus background ANN staging), not TLS or checksums. It adds about 80 to 100 ms of CPU to a 170 ms query when 16 run at once. A cheaper spill and a faster stage encode take 10 percent off CPU and 6 percent off p50 in the production configuration (19 and 19 percent in the harness configuration). That misses the round's 1.3x and 1.2x line, so the remaining cost is reported rather than hidden.**
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04, 8 vCPU) in us-west-2, about 40 minutes (about 0.3 US dollars); instance, key pair, and security group deleted. Release `blowfish-scale-server` of v0.1.116, the retained C5 10M layout read only, 48 probes, caches dropped before every round, a distinct query per client (96 queries at 16 clients, 32 at 1). Harness: `bench/c57/measure.py` (C56's, plus process CPU ticks per query, a CPU total that includes the trailing spill work, `--perf`, `--block-size`, `--coalesce`, and `--no-disk`) and `bench/c57/ab.sh`. Raw summaries: `bench/c57/data/summaries.jsonl`. Three configurations: **harness** (4,000-byte blocks, 512-block coalescing, as C50 to C56), **production** (256 KiB blocks, 32-block coalescing: the defaults), and **no disk** (no disk tier, so no spills and no ANN staging).
+
+### Step 1: profile
+
+| 10M ANN, cold | Clients | p50 / p90 ms | CPU per query | GETs / MB per query |
+|---|---|---|---|---|
+| harness | 16 | 800 / 974 | 325 ms | 208 / 36 |
+| production | 16 | 694 / 757 | 271 ms | 192 / 40 |
+| no disk | 16 | 541 / 602 | 171 ms | 200 / 26 |
+| harness | 1 | 224 / 278 | 961 ms | 422 / 86 |
+| production | 1 | 199 / 254 | 728 ms | 409 / 102 |
+| no disk | 1 | 214 / 259 | 474 ms | 441 / 43 |
+
+CPU is the server process's user plus system time over the round, divided by the queries in it. Sixteen queries share 8 vCPUs: 171 ms of CPU times 16 over 8 is 342 ms of CPU time per round, which is most of the no-disk p50 of 541 ms. Admission control cannot remove it.
+
+**Top three costs.**
+
+1. **The disk tier writes: +100 ms per query in production (37 percent of 271), +154 ms in the harness configuration (47 percent).** A first-query background stager copies the tier to local disk at about 190 MB/s (0.55 core, and 4 percent of all samples in `local_ann_codec::encode`), and every fetched block is also spilled to its own file. In the harness-configuration perf, `openat` was 10 percent of samples, `rename` 9.2, `write` 6.7, and `unlink` 2.8; `rwsem_down_write_slowpath` (9.7) plus `osq_lock` (4.1) and `rwsem_spin_on_owner` (3.5) show a single directory inode lock: every block was a flat file named by a SHA-256 digest in one directory, written to a temp name with four `write` calls and renamed. Kernel page-fault and page-zeroing time doubles with the tier (12.8 against 6.4 percent of samples).
+2. **Network and TLS, the no-disk floor: about 25 percent of 171 ms.** Kernel receive 10 percent, TLS crypto 8 (aws-lc AES-GCM decrypt is 2.3 of it), hyper and `object_store` 6.5. It scales with bytes: about 6.7 ms of CPU per MB fetched at 16 clients. TLS session reuse is not the issue: the pool is warm.
+3. **Allocator, libc copies, and cache bookkeeping: about 17 percent plus 12 percent async runtime, moka, and hashing**, with JSON decode (the segment and manifest structs) at 6.7. CRC is 2 percent, fastscan and rerank scoring 3.7, roaring and decode 3.2: none is worth a round alone.
+
+**1 client against 16:** CPU per query is 2.8 times higher at 1 client (474 against 171 ms, no disk), and it is not contention. A lone query fetches 441 GETs and 43 MB; a query inside a 16-wide round fetches 200 GETs and 26 MB, because the 16 distinct queries share routing and header blocks. CPU per MB is 11 against 6.7 ms. Apart from the one directory lock above, no lock or cache thrash shows in the profile (about 0.6 percent in C25, unchanged).
+
+Decomposing the production configuration with temporary switches (not kept) for no staging and no spills, 16 clients, p50 / CPU per query: both on 638 / 254 ms, no staging 577 / 212, no spills 526 / 199, neither 518 / 173. Staging is about 26 ms, spills about 39, and the two together cost 16 more than their sum.
+
+### Step 2: what shipped
+
+1. **A cheaper disk-tier spill** (`bf-storage/src/disk.rs`): 256 shard directories (the first two hex digits of the block name), one vectored write for the header and the value, and no temp file or rename (the file is not visible to readers until `commit`, and a file a crash left short fails the length and checksum test in `read_block`). Files in the old flat layout, and strays, are removed at open: the cache is disposable, and old files cannot be adopted into the new layout. The directory-lock and rename share of samples fell from 8.8 to 3.5 percent.
+2. **A faster stage encode** (`bf-engine/src/local_ann_codec.rs`): four f16 words per step instead of one; a test compares it with the previous per-word packing on random data, and the existing round-trip tests pass. Staged bytes are identical.
+
+Query results do not change: nothing here is on the scoring path, and the stage and cache bytes are bit for bit the same.
+
+Paired on one instance, interleaved baseline (A) and candidate (B), production configuration:
+
+| | Clients | p50 / p90 ms (A, B) | CPU per query (A, B) | Gain |
+|---|---|---|---|---|
+| production | 16, 3 pairs | 695 / 787, 658 / 733 | 282, 255 ms | 1.10x CPU, 1.06x p50 |
+| production | 1, 2 pairs | 183 / 217, 182 / 224 | 742, 702 ms | 1.06x CPU, p50 no worse |
+| harness | 16 | 807 / 844, 678 / 796 | 317, 266 ms | 1.19x CPU, 1.19x p50 |
+
+The pass line (1.3x CPU and 1.2x p50 at 16 clients, p50 at 1 client no worse) is **not met** in the production configuration; the 1-client p50 is unchanged. What remains after the change is the generic cost of writing about 30 MB per query through the page cache (page zeroing, copies, wakeups; no single frame above 4 percent) and the stager's network and CPU while queries run.
+
+**Not built, and the call is Kyle's** (each changes cache semantics, not just cost): spilling a block to disk only when memory evicts it, or on its second touch, so a cold pass writes nothing it never reads again (removes most of the 39 ms; costs restart warmth and a first-touch re-fetch for a repeated read); and pausing or throttling the stager while queries are in flight (removes most of the 26 ms and the p50 interference, delays staging under steady load). The no-disk row bounds what both could win: 171 ms against 254 ms of CPU, and 518 against 638 ms p50.
