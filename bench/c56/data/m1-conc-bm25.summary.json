@@ -1,0 +1,1 @@
+{"arm": "conc", "clients": 16, "n": 96, "p50": 253.8698830001067, "p90": 291.5013459999045, "env": ["BF_EXACT_JOIN=0"], "per_query": {"bytes_get": 12118.3125, "bytes_get_range": 1280279.90625, "bytes_list": 0.0, "req_get": 0.0625, "req_get_range": 44.9375, "req_list": 0.11458333333333333}}
