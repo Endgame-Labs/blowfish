@@ -318,16 +318,15 @@ pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<(f32, u
             if m.screened
                 && heap.len() == k
                 && let (Some(q), Some(worst)) = (&screen, heap.peek())
-            {
-                if q.excludes(
+                && q.excludes(
                     &p.codes[i * dims..(i + 1) * dims],
                     m.scale,
                     m.norm,
                     m.error,
                     f64::from(worst.0),
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
             p.decode(i, &mut values);
             let distance = if m.screened {
