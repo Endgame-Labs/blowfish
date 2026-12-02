@@ -190,6 +190,7 @@ impl Fixture {
             bad: AtomicBool::new(false),
             _lease: manager.reserve(0, 0).unwrap(),
             durable: false,
+            shared: false,
         };
         Manager::install(
             &mut manager.state.lock().unwrap(),
