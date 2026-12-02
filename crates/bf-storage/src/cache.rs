@@ -440,7 +440,7 @@ pub(crate) struct RangeCache {
     seen: Mutex<SeenBlocks>,
 }
 /// Remembers which blocks were fetched recently, in two Bloom filters that swap when the newer
-/// one fills: a fixed 2 MiB per filter, with about 1 percent false positives (a false positive
+/// one fills: a fixed 2 MiB per filter, with about 1 percent false positives each (about 2 percent across both) (a false positive
 /// only spills a block one fetch early). A restart forgets it, which costs nothing: the blocks
 /// already on disk stay there.
 struct SeenBlocks {
@@ -566,6 +566,8 @@ impl RangeCache {
         slot
     }
     /// Empty the memory and disk tiers and the object-length cache (bench cold-cache runs).
+    /// The filter of fetched blocks is kept, so after a drop a block fetched before it spills on
+    /// its next fetch: a bench cold run writes more to the disk tier than a real cold start.
     pub(crate) fn drop_all(&self) {
         if let Some(mapped) = self.mapped.get() {
             mapped.clear();
