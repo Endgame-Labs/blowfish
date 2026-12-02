@@ -25210,3 +25210,35 @@ filters match after every round and again after indexing. Disabling the stubs ma
 Before the change `for_writes` (hydration) was 45 to 60 percent of the engine time per batch; the rest was replay, `prepare`, and the WAL append. The first cut, a stub holding only the `id`,
 saved little: building 100k stub documents through serde took 70 ms, more than reading them. RV2's 22 minutes for 4M IDs was S3 (one request per 200k IDs); this gain is CPU and memory
 per ID and should carry over, but the S3 round trips were not re-measured here.
+
+## Round W15: Hamerly bounds in a segment flush's k-means (measured, not built)
+
+Sol's idea: keep each row's winning center and a lower bound on its runner-up, and skip rows whose winner provably cannot change. The brief set a stop rule: if
+assignment is under 40 percent of clustering, report and stop.
+
+### Method
+
+Local on the 8-vCPU VM (AMD EPYC 9354P, AVX512-BF16, so the BF16 screening path was active), release build, `nice -n 10`. Input: the first 134,000 rows of the NQ
+fixture (1,024-dimension f16, cosine), which is one W13-sized segment: k = 368 (`ceil(sqrt(rows))`), a sample of 11,744 rows (32 per cluster), 8 iterations, single-level
+(`rows < two_level_threshold`). A temporary trace in `train` (removed; not committed) timed each iteration and simulated Hamerly's test with f64 bounds: after the centers
+move, `u += drift[winner]`, `l -= max drift`, skip when `u <= l` (plain), or after recomputing one exact distance `u` (tight). The harness is `crates/bf-vector/examples/w15_cluster.rs`.
+
+### Results
+
+| Part of one flush's clustering | Time, ms | Share |
+| --- | ---: | ---: |
+| Sample and normalize 11,744 rows | 35 | 5 percent |
+| `train` assignment (8 iterations, 27 to 39 ms each, 248 total) | 248 | 37 percent |
+| `train` centroid sums and update (4.8 to 7.2 ms each) | 47 | 7 percent |
+| Final assignment of all 134,000 rows | 335 | 50 percent |
+| Total | about 665 | |
+
+Rows a Hamerly test would skip, of 11,744, by iteration 2 to 8 (plain / tight): 0/0, 0/0 (iterations 1 and 2), 10/35, 3/24, 98/254, 23/56, 379/598, 44/53. At most 5 percent in the best
+iteration and about 1 percent on average. Every skip the simulation made matched the exact assignment (0 mismatches). A whole-build run (`build_packed`, 134,000 rows) took 1.57 to 1.61 s.
+
+### Verdict
+
+Assignment inside `train` is 37 percent of clustering, under the 40 percent line, so I stopped. The skip rate would have ended the idea anyway: with only 32 sample rows per
+cluster and 8 iterations, the centers still move by about as much as the gap between the closest two, so the bounds almost never hold in 1,024 dimensions. The largest share is the
+final assignment of every row (50 percent), which Hamerly cannot help (one pass, no bounds to carry). Even a perfect skip of all of `train`'s assignment would save at most 0.25 s of a
+4.3 s flush (6 percent). Nothing in `bf-vector` changed except the example.
