@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.120] - 2026-12-02
+
 ### Changed
 
 - **A cold 10M ANN query on a node with a disk cache is served from staged routing and codes after about 15 s instead of 340 s, because the stager now publishes them as soon as they are verified and copies the exact vectors afterwards.** Until the vector tails land (as a second stage, still paced behind queries), the rerank reads the exact vectors from object storage, and the answer is the same bit for bit. On a cold 10M ANN over S3 with 16 steady clients on 8 vCPUs, the mean latency over the first 15 minutes falls from 174 to 119 ms (1.46x), and 1-client cold p50 is unchanged. A restart before the vectors finish now keeps the routing and codes stage (restart p50 228 to 125 ms), where it used to discard everything. Details are in [Round C59](docs/benchmarks.md).
@@ -865,7 +867,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.119...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.120...HEAD
+[0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120
 [0.1.119]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.119
 [0.1.118]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.118
 [0.1.117]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.117
