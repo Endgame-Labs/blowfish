@@ -1444,9 +1444,15 @@ pub(crate) async fn lookup_many(
     // A consecutive run holds an ID at row `id - first`: no filter or ID list to read, and only
     // the IDs inside its range are visited (a wide ID set is not walked once per segment).
     if let Some(first) = segment.consecutive_ids_from {
-        let end = first.saturating_add(u64::from(segment.row_count));
+        // Inclusive last ID: a run may end at `u64::MAX`, where `first + row_count` overflows.
+        let Some(last) = u64::from(segment.row_count)
+            .checked_sub(1)
+            .and_then(|span| first.checked_add(span))
+        else {
+            return Ok(RoaringBitmap::new());
+        };
         return Ok(wanted
-            .range(Id::Uint(first)..Id::Uint(end))
+            .range(Id::Uint(first)..=Id::Uint(last))
             .filter_map(|id| match id {
                 Id::Uint(n) => Some((n - first) as u32),
                 Id::String(_) => None,

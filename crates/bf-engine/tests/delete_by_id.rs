@@ -270,3 +270,69 @@ async fn deletes_see_in_flight_writes() {
     .await;
     assert_eq!(left, json!([]), "{r}");
 }
+
+/// A consecutive ID run that ends at `u64::MAX`: its last ID is deletable (its exclusive end
+/// would overflow).
+#[tokio::test]
+async fn deletes_reach_the_largest_id() {
+    let e = engine().await;
+    let rows: Vec<_> = (u64::MAX - 2..=u64::MAX)
+        .map(|id| json!({"id":id,"n":1}))
+        .collect();
+    write(&e, json!({"upsert_rows":rows}), false).await;
+    e.index_namespace("t", true).await.unwrap();
+    let r = write(&e, json!({"deletes":[u64::MAX]}), false).await;
+    assert_eq!(r["rows_affected"], json!(1), "{r}");
+    let left = query(&e, json!({"rank_by":["id","asc"],"top_k":10})).await;
+    assert_eq!(left.as_array().unwrap().len(), 2, "{left}");
+}
+
+/// Concurrent requests that name the same IDs land in one write group, so plain deletes meet
+/// in-flight upserts and patches of those IDs. Whatever order the group applies them in, each
+/// ID's end state must agree with the responses.
+#[tokio::test]
+async fn concurrent_deletes_agree_with_in_flight_writes() {
+    for round in 0..20u64 {
+        let e = engine().await;
+        let rows: Vec<_> = (0..40).map(|id| row(id, 0)).collect();
+        write(&e, json!({"upsert_rows":rows}), false).await;
+        if round % 2 == 0 {
+            e.index_namespace("t", true).await.unwrap();
+        }
+        let (del, up, patch, del50) = tokio::join!(
+            write(&e, json!({"deletes":[1, 2, 3]}), false),
+            write(&e, json!({"upsert_rows":[row(2, 5), row(50, 0)]}), false),
+            write(&e, json!({"patch_rows":[{"id":3,"n":7}]}), false),
+            write(&e, json!({"deletes":[50]}), false),
+        );
+        let ids = |q: Value| async {
+            let rows = query(&e, q).await;
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r["id"].as_u64().unwrap(), r["n"].clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let live =
+            ids(json!({"rank_by":["id","asc"],"top_k":100,"include_attributes":["n"]})).await;
+        let label = format!("round {round}: {del} {up} {patch} {del50}");
+        assert!(!live.contains_key(&1), "{label}");
+        assert!(sorted_ids(&del, "deleted_ids").contains(&1), "{label}");
+        // 2 was live before either write, so the delete always finds it; it survives only as
+        // the upsert's new version (the upsert came second).
+        assert!(sorted_ids(&del, "deleted_ids").contains(&2), "{label}");
+        if let Some(n) = live.get(&2) {
+            assert_eq!(*n, row(2, 5)["n"], "{label}");
+        }
+        // 3: patch then delete, or delete then a patch that finds nothing: gone either way.
+        assert!(!live.contains_key(&3), "{label}");
+        // 50 exists only through the upsert: it survives exactly when the delete found nothing.
+        let found = del50["rows_affected"] == json!(1);
+        assert_eq!(live.contains_key(&50), !found, "{label}");
+        assert_eq!(
+            live.len(),
+            40 - 3 + usize::from(live.contains_key(&2)) + usize::from(live.contains_key(&50)),
+            "{label}"
+        );
+    }
+}
