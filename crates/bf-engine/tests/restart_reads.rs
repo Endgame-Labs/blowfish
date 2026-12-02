@@ -148,7 +148,15 @@ async fn restarting_an_upgraded_namespace_reads_no_ann_rows_in_the_background() 
     assert!(writer.shutdown(Duration::from_secs(5)).await);
 
     // What the queries below read on their own, in a fresh process with sampling off.
+    //
+    // Cold-search speculation is off in both engines. It issues the scan's exact-range reads
+    // ahead of the query, so a read of a sub-range of a larger read that is still in flight can
+    // be issued as its own request (the cache keys exact ranges, so it cannot join the larger
+    // flight): the same bytes, fetched once more, depending only on which task reached the cache
+    // first. That moved the byte count by a few hundred under load (362,640 against 362,250),
+    // and this test compares byte counts exactly.
     let config = EngineConfig {
+        search_speculation: false,
         index_interval: Duration::from_millis(10),
         retention: Duration::ZERO,
         recall_sample_rate: 1.0,

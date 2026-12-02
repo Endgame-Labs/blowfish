@@ -152,6 +152,32 @@ mod tests {
     use super::*;
     use axum::routing::{get, post};
 
+    /// POST the query route on an open keep-alive connection and return the response body.
+    async fn raw_query(connection: &mut tokio::io::BufReader<TcpStream>) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        connection
+            .write_all(
+                b"POST /v2/namespaces/test/query HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(connection.read_line(&mut line).await.unwrap(), 0);
+            let line = line.trim_end().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; length.expect("a content-length response")];
+        connection.read_exact(&mut body).await.unwrap();
+        String::from_utf8(body).unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn connections_have_distinct_reactors_and_shutdown_drains() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -189,34 +215,25 @@ mod tests {
             },
             2,
         ));
-        let clients = [reqwest::Client::new(), reqwest::Client::new()];
+        // Connection ownership is the property under test, so hold each connection ourselves:
+        // an HTTP client's pool may open a second socket when a request follows the previous
+        // response closely (the connection returns to the pool a moment after its body ends),
+        // and a new socket is legitimately owned by the next reactor in the rotation.
+        let mut connections = Vec::new();
+        for _ in 0..2 {
+            connections.push(tokio::io::BufReader::new(
+                TcpStream::connect(address).await.unwrap(),
+            ));
+        }
         let mut names = Vec::new();
-        for client in &clients {
-            names.push(
-                client
-                    .post(format!("http://{address}/v2/namespaces/test/query"))
-                    .send()
-                    .await
-                    .unwrap()
-                    .text()
-                    .await
-                    .unwrap(),
-            );
+        for connection in &mut connections {
+            names.push(raw_query(connection).await);
         }
         assert_eq!(names, ["bf-http-0", "bf-http-1"]);
-        for (client, expected) in clients.iter().zip(names) {
-            assert_eq!(
-                client
-                    .post(format!("http://{address}/v2/namespaces/test/query"))
-                    .send()
-                    .await
-                    .unwrap()
-                    .text()
-                    .await
-                    .unwrap(),
-                expected
-            );
+        for (connection, expected) in connections.iter_mut().zip(names) {
+            assert_eq!(raw_query(connection).await, expected);
         }
+        let clients = [reqwest::Client::new()];
         assert_eq!(
             clients[0]
                 .get(format!("http://{address}/write"))
