@@ -25122,3 +25122,32 @@ Tests: `replay_ivf_answers_are_kept_per_snapshot_and_reduced_to_ids_and_distance
 (v0.1.115): see the done message for the count.
 
 Costs: no EC2 and no bucket writes. The 1M x 768 store (4.8 GB) was built on the M4 and deleted with the run directory. Harness scripts were run from `.scratch` (not committed): a poller of the status and metrics endpoints, a 16-client slice loop around `native_drive`, and a cycle script.
+
+## Round G53: x86 kernels for the warm graph walk (killed: below the 1.3 times bar, kernels not kept)
+
+The question: on x86-64, release builds target baseline SSE2, so does the warm graph's `dot_i8` (NumKong's portable path) and the one-bit Hamming (`popcnt` only) leave
+speed on the table? Candidates: an AVX2 widen-and-`madd` dot, an AVX-512 VNNI dot (`VPDPBUSD` on `a xor 0x80`, with the bias removed by a second `VPDPBUSD` of `b` against ones),
+and an AVX-512 VPOPCNTDQ Hamming. All were checked bit-identical to a scalar sum (every width 1 to 130, extremes including -128, random rows at 64 to 4,096 dims). Measured on
+this VM (AMD EPYC with AVX-512 VNNI and VPOPCNTDQ, shared with other jobs, so noisy); no EC2 instance was started, because the result here is far from the bar.
+
+Microbenchmark, ns per row (best of 20), `cargo test -p bf-vector --release dot_microbench -- --ignored --nocapture`:
+
+| Kernel | 768 d, 512 rows (L2) | 768 d, 65,536 rows (DRAM) | 1,024 d, 512 rows | 1,024 d, 65,536 rows |
+| --- | ---: | ---: | ---: | ---: |
+| NumKong `i8::dot` (current) | 14.7 | 28.7 | 26.5 | 39.7 |
+| AVX-512 VNNI | 11.9 | 29.2 | 18.0 | 43.3 |
+| AVX2 widen + `madd` (an earlier cut, 8,192 rows) | 28.6 (vs 24.1) | | 36.0 (vs 29.7) | |
+
+The AVX2 kernel lost to NumKong, so it was dropped. VNNI is 1.2 to 1.5 times faster when the rows are cache-resident and no faster when they stream from memory.
+
+Hamming (ns per row): 12 words 8.78 (`popcnt`, current) to 6.04 (VPOPCNTDQ); 16 words 10.89 to 5.60.
+
+In-process walk, 300,000 clustered 768-d rows from the T10 generator, 4 threads, 5 s per round, 3 rounds, same binary with the kernel chosen by a temporary switch (removed). The graphs are separate parallel builds, so recall differs slightly:
+
+| Config | old q/s (median) | new q/s (median) | ratio | recall old / new |
+| --- | ---: | ---: | ---: | ---: |
+| ef 80, k 10, count 30 | 8,486 | 10,051 | 1.18 | 0.9990 / 0.9985 |
+| ef 256, k 100, count 150 | 2,090 | 2,175 | 1.04 | 0.8894 / 0.8891 |
+
+Verdict: the best case is 1.18 times on a 300K graph (and the old arm's rounds varied from 7,749 to 9,149), so the 1.3 times bar is not met. The walk at 1M rows and up is
+dominated by cache misses on the rows, where the microbenchmark shows no dot-kernel gain. The kernels were exact but are not kept (one way per thing; the coordinator killed the round), and `CHANGELOG.md` is untouched. NumKong already uses SIMD on x86, which is why the gap is small. Only Hamming had a large per-call gain (1.5 to 1.9 times), and it is a minor share of the walk. To retry, the kernels were `_mm512_dpbusd_epi32` on `a xor 0x80` with a ones-vector `dpbusd` for the bias, and `_mm512_popcnt_epi64` with masked tail loads.
