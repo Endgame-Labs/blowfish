@@ -1,13 +1,14 @@
 #!/bin/bash
-# Round C56 A/B driver. Usage: ab.sh LABEL BINARY ARM RUNS WORKLOAD(ann|bm25) [extra measure.py args]
-# Needs B (bucket) and R (region) in the environment, and measure.py + workloads in ~/out.
-# BF_EXACT_JOIN=0 in the environment (pass it as --env BF_EXACT_JOIN=0) turns the join off.
-L=$1; BIN=$2; ARM=$3; RUNS=$4; WL=$5; shift 5
+# Round C57 paired driver, run on the benchmark host. Needs B (bucket) and R (region) in the environment,
+# measure.py and ann-strong.json (bench/scale/data) in ~/out, and two binaries: baseline and candidate.
+# Usage: ab.sh BASELINE CANDIDATE   (production cache settings; 3 pairs at 16 clients, 2 at 1 client)
 cd ~/out
-if [ "$WL" = bm25 ]; then
-  URL=s3://$B/tmp/msmarco-1m-v021/store; NS=msmarco; W=bm25-msmarco.json
-else
-  URL=s3://$B/tmp/c5/10m; NS=wikipedia-10m; W=ann-strong.json
-fi
-python3 measure.py --binary $BIN --url $URL --region $R --namespace $NS --workload $W --arm $ARM --runs $RUNS \
-  --work ~/work-$L --out ~/out/$L-$ARM-$WL.json "$@" > ~/out/$L-$ARM-$WL.log 2>&1
+one() { # TAG BIN CLIENTS RUNS [extra measure.py args]
+  tag=$1; bin=$2; clients=$3; runs=$4; shift 4
+  python3 measure.py --binary "$bin" --url "s3://$B/tmp/c5/10m" --region "$R" --namespace wikipedia-10m \
+    --workload ann-strong.json --arm conc --runs "$runs" --clients "$clients" --work ~/work-m \
+    --out ~/out/$tag-c$clients.json "$@" > ~/out/$tag-c$clients.log 2>&1
+}
+P="--block-size 262144 --coalesce 32"   # the production defaults; omit for the harness's 4000-byte blocks
+for r in 1 2 3; do one A$r "$1" 16 96 $P; one B$r "$2" 16 96 $P; done
+for r in 1 2; do one A$r "$1" 1 32 $P; one B$r "$2" 1 32 $P; done
