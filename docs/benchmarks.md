@@ -25516,3 +25516,42 @@ Models: serving from RAM while persisting reaches the fast path after the transf
 Eviction in `reserve` takes tails before any code stage; a tail copy that finishes after its code stage was evicted is dropped instead of installed; a tier whose tails wait for another tier's copy is parked (`deferred`), so its queries take no pending marker and run no re-plan. Tests cover each, plus the live stage (serves verified bytes while the persist is held, has no completion record, cannot be evicted, is withdrawn when the persist fails, and is replaced by the durable stage) and an unlanded checksum (a read of a block whose checksum is not recorded errors).
 
 Not changed: a panic in `build_exact` still leaves the exact slot held (pre-existing).
+
+## Round C61: return filtered scalars from the filter index (measure step; stopped)
+
+Measured 2026-12-02 on this VM, debug-free `cargo test` harness, local in-memory store with a
+25 ms sleep per ranged GET, a fresh `Storage` and `Engine` per query (no shared cache), 20,000
+rows in four segments, 16-d f32 vectors, `aa` a filterable `uint` (50 values), `plain` a
+non-filterable 384-character string, filtered ANN (`aa < 25`, top 10), 15 queries per cell.
+Baseline is the same binary with the new path switched off.
+
+| Returned attributes | Baseline p50 / p90, ms | Candidate p50 / p90, ms | GETs per query, base / cand | Bytes per query, base / cand |
+|---|---:|---:|---:|---:|
+| IDs only | 198.1 / 221.4 | 201.3 / 212.3 | 33.3 / 25.5 | 6.12 / 5.00 MB |
+| `aa` (filtered, eligible) | 201.2 / 214.3 | 191.7 / 200.5 | 33.5 / 25.6 | 6.12 / 5.01 MB |
+| `plain` (ineligible) | 220.8 / 249.3 | 231.5 / 245.3 | 69.5 / 58.1 | 10.97 / 9.94 MB |
+
+What the `.bfx` holds: every filterable column (and `id`) is one JSON dictionary of exact
+`Value`s with a row bitmap each, built from the same documents as `docs.bfc`. So it is exact for
+every type (floats by bit pattern, arrays as whole values, datetimes as stored). A row under the
+null entry has no value, which is a missing attribute, since writes never store nulls. Not
+eligible: non-filterable attributes (no dictionary), vectors, and dictionaries not already
+decoded in the cache.
+
+Findings:
+
+- An eligible attribute already costs nothing over IDs only (201 vs 198 ms), because the filtered
+  path reads the filter attribute's document blocks for every candidate row anyway, and they
+  overlap the ANN scan. The new path removes those reads (GETs down 23 percent, bytes down 18
+  percent, for every filtered query, returning the attribute or not), but they were off the
+  critical path: p50 moves by 0 to 5 percent, below the 15 percent bar and far below 1.2x.
+- Returned attributes that are not filtered (`title`, `text` in C23, `plain` here) are the
+  expensive part (+20 to +30 ms), and this idea cannot reach them.
+- The staged C23 regime was not reproduced (EC2 only). There the document read is the critical
+  path for any returned attribute, so an eligible query could gain more, but only for queries that
+  return exactly the attributes they filter on.
+
+Decision: stop at the measure step per the brief. The implementation (dictionary-resident
+hydration in `segment::projected_rows_from`, with a seeded-random equivalence test against the
+document path and an engine test with tail overrides) is in git history at commit 288fa25 (merged as notes only) and is not
+recommended for merge on this evidence.
