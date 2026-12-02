@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.115] - 2026-12-01
+
 ### Changed
 
 - **A warm vector query no longer rescores the small index segments that no recluster tier covers through the IVF plan, which cost about half of its CPU under steady writes.** A namespace with a tier and steady writes holds a handful of segments (hundreds to thousands of rows each) the indexer flushed since the tier was built, until a delta tier takes them in at 4 percent of the base. Each query read, checksummed, converted, and scored essentially all of their rows. They are now prepared once (vectors, eight-bit screen codes, norms) and kept in the decoded cache, and a query scores them exactly with the tail's certified screen; the typed ID-only path no longer declines when a tier does not cover every segment. On a 1M x 768 cosine namespace with about 6k uncovered rows (Apple M4), 8 clients: 10,956 versus 2,096 q/s with no writes, 6,708 versus 1,470 q/s under 50 upserts/s, and 3,757 versus 1,776 q/s under 500 rows/s, at the same recall and overlap. Cosine, unfiltered queries; larger uncovered segments still use the IVF plan. No new setting.
@@ -829,7 +831,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.114...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.115...HEAD
+[0.1.115]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.115
 [0.1.114]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.114
 [0.1.113]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.113
 [0.1.112]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.112
