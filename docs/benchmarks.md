@@ -25046,7 +25046,7 @@ row; the ID scan agrees with the general answer. Tools: `t11_prelude.py`, `t11_m
 
 Review fixes (Round T11b): the memory cap is now estimated from each segment's `row_count`, its stored type, and dimensions before anything is read or built, so a scan that cannot fit declines at once and inserts nothing into the decoded cache. The screen's lower bound is one shared function (`Screen::lower_bound` and `excludes`) used by the tail and the scan. Concurrent cold queries share one build (single flight). A short read (rows read not equal to `row_count`) declines with a warning. The live bitmap is borrowed from the cache instead of cloned. Tests now check that the screen skips rows, that a too-small slack fails, that a too-large scan never builds blocks, and that the ID scan matches the IVF answer where IVF is exact. No speed measurement was rerun: the hot loop is the same arithmetic, and the only added per-query work is a sum over a handful of manifest entries.
 
-## Round G53: x86 kernels for the warm graph walk (measured on the local AMD EPYC, not shipped: below the 1.3 times bar)
+## Round G53: x86 kernels for the warm graph walk (killed: below the 1.3 times bar, kernels not kept)
 
 The question: on x86-64, release builds target baseline SSE2, so does the warm graph's `dot_i8` (NumKong's portable path) and the one-bit Hamming (`popcnt` only) leave
 speed on the table? Candidates: an AVX2 widen-and-`madd` dot, an AVX-512 VNNI dot (`VPDPBUSD` on `a xor 0x80`, with the bias removed by a second `VPDPBUSD` of `b` against ones),
@@ -25073,4 +25073,4 @@ In-process walk, 300,000 clustered 768-d rows from the T10 generator, 4 threads,
 | ef 256, k 100, count 150 | 2,090 | 2,175 | 1.04 | 0.8894 / 0.8891 |
 
 Verdict: the best case is 1.18 times on a 300K graph (and the old arm's rounds varied from 7,749 to 9,149), so the 1.3 times bar is not met. The walk at 1M rows and up is
-dominated by cache misses on the rows, where the microbenchmark shows no dot-kernel gain. The kernels are correct and kept on the branch for Kyle to decide; `CHANGELOG.md` is untouched.
+dominated by cache misses on the rows, where the microbenchmark shows no dot-kernel gain. The kernels were exact but are not kept (one way per thing; the coordinator killed the round), and `CHANGELOG.md` is untouched. NumKong already uses SIMD on x86, which is why the gap is small. Only Hamming had a large per-call gain (1.5 to 1.9 times), and it is a minor share of the walk. To retry, the kernels were `_mm512_dpbusd_epi32` on `a xor 0x80` with a ones-vector `dpbusd` for the bias, and `_mm512_popcnt_epi64` with masked tail loads.

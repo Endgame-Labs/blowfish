@@ -47,30 +47,13 @@ pub(super) fn hamming(a: &[u64], b: &[u64]) -> u16 {
         // SAFETY: NEON is baseline on aarch64, and every load stays inside the slices.
         unsafe { hamming_neon(a, b) }
     }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("popcnt") {
+        // SAFETY: the feature was detected on this CPU.
+        return unsafe { hamming_popcnt(a, b) };
+    }
     #[cfg(not(target_arch = "aarch64"))]
-    (hamming_kernel())(a, b)
-}
-#[cfg(not(target_arch = "aarch64"))]
-type Kernel = fn(&[u64], &[u64]) -> u16;
-/// The x86-64 kernel, chosen once: AVX-512 VPOPCNTDQ, else `popcnt`, else the portable loop.
-#[cfg(not(target_arch = "aarch64"))]
-pub(super) fn hamming_kernel() -> Kernel {
-    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
-    *KERNEL.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512vpopcntdq")
-            {
-                // SAFETY (inside the closure): selected once after runtime detection.
-                return |a, b| unsafe { hamming_vpopcnt(a, b) };
-            }
-            if std::is_x86_feature_detected!("popcnt") {
-                return |a, b| unsafe { hamming_popcnt(a, b) };
-            }
-        }
-        hamming_generic
-    })
+    hamming_generic(a, b)
 }
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn hamming_generic(a: &[u64], b: &[u64]) -> u16 {
@@ -83,37 +66,6 @@ fn hamming_generic(a: &[u64], b: &[u64]) -> u16 {
 #[target_feature(enable = "popcnt")]
 unsafe fn hamming_popcnt(a: &[u64], b: &[u64]) -> u16 {
     hamming_generic(a, b)
-}
-/// AVX-512 VPOPCNTDQ: xor and popcount eight words per instruction; a masked load handles the tail.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vpopcntdq")]
-unsafe fn hamming_vpopcnt(a: &[u64], b: &[u64]) -> u16 {
-    use std::arch::x86_64::*;
-    debug_assert_eq!(a.len(), b.len());
-    // SAFETY: full loads stay inside both slices, the tail load is masked to the remainder, and
-    // the caller detected the features. Each 64-bit lane counts at most 4,096 bits, so it never overflows.
-    unsafe {
-        let (pa, pb) = (a.as_ptr(), b.as_ptr());
-        let mut sum = _mm512_setzero_si512();
-        let mut i = 0;
-        while i + 8 <= a.len() {
-            let x = _mm512_xor_si512(
-                _mm512_loadu_si512(pa.add(i).cast()),
-                _mm512_loadu_si512(pb.add(i).cast()),
-            );
-            sum = _mm512_add_epi64(sum, _mm512_popcnt_epi64(x));
-            i += 8;
-        }
-        if i < a.len() {
-            let mask = (1u8 << (a.len() - i)) - 1;
-            let x = _mm512_xor_si512(
-                _mm512_maskz_loadu_epi64(mask, pa.add(i).cast()),
-                _mm512_maskz_loadu_epi64(mask, pb.add(i).cast()),
-            );
-            sum = _mm512_add_epi64(sum, _mm512_popcnt_epi64(x));
-        }
-        _mm512_reduce_add_epi64(sum) as u16
-    }
 }
 #[cfg(target_arch = "aarch64")]
 unsafe fn hamming_neon(a: &[u64], b: &[u64]) -> u16 {
@@ -247,70 +199,6 @@ mod tests {
             assert_eq!(hamming(&a, &b), hamming_generic(&a, &b), "len {len}");
         }
         assert_eq!(hamming(&[u64::MAX; 64], &[0; 64]), 4096);
-    }
-    type Named = (&'static str, fn(&[u64], &[u64]) -> u16);
-    #[allow(unused_mut)] // nothing is pushed on aarch64
-    fn kernels() -> Vec<Named> {
-        let mut all: Vec<Named> = vec![("generic", hamming_generic)];
-        #[cfg(not(target_arch = "aarch64"))]
-        all.push(("dispatched", hamming_kernel()));
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("popcnt") {
-                // SAFETY: popcnt was detected.
-                all.push(("popcnt", |a, b| unsafe { hamming_popcnt(a, b) }));
-            }
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512vpopcntdq")
-            {
-                // SAFETY: the features were detected.
-                all.push(("vpopcnt", |a, b| unsafe { hamming_vpopcnt(a, b) }));
-            }
-        }
-        all
-    }
-    #[test]
-    fn every_hamming_kernel_matches_the_scalar_count() {
-        let mut seed = 11u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for (name, kernel) in kernels() {
-            for len in 0..=64 {
-                let a = (0..len).map(|_| next()).collect::<Vec<_>>();
-                let b = (0..len).map(|_| next()).collect::<Vec<_>>();
-                assert_eq!(kernel(&a, &b), hamming_generic(&a, &b), "{name} len {len}");
-            }
-            assert_eq!(kernel(&[u64::MAX; 64], &[0; 64]), 4096, "{name}");
-            assert_eq!(kernel(&[7; 64], &[7; 64]), 0, "{name}");
-        }
-    }
-    /// `cargo test -p bf-vector --release hamming_microbench -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn hamming_microbench() {
-        for words in [12usize, 16] {
-            let rows = 65536;
-            let data: Vec<u64> = (0..rows * words)
-                .map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-                .collect();
-            let q = &data[..words];
-            for (name, kernel) in kernels() {
-                let mut best = f64::MAX;
-                let mut check = 0u64;
-                for _ in 0..20 {
-                    let t = std::time::Instant::now();
-                    for row in data.chunks_exact(words) {
-                        check += u64::from(std::hint::black_box(kernel)(q, row));
-                    }
-                    best = best.min(t.elapsed().as_secs_f64() / rows as f64 * 1e9);
-                }
-                println!("hamming words={words} {name:<10} {best:7.2} ns/row (check {check})");
-            }
-        }
     }
     #[test]
     fn hamming_distance_tracks_cosine_on_centered_codes() {
