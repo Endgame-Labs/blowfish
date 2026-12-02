@@ -13,15 +13,28 @@ pub(super) fn encode(raw: &[u8]) -> Vec<u8> {
     }
     let mut out = Vec::with_capacity(raw.len() / 16 * 15);
     for group in raw.as_chunks::<16>().0 {
-        let mut packed = 0u128;
-        for (j, word) in group.as_chunks::<2>().0.iter().enumerate() {
-            let x = u16::from_le_bytes([word[0], word[1]]);
-            let x = (x & 0x3fff) | ((x >> 1) & 0x4000);
-            packed |= u128::from(x) << (j * 15);
-        }
+        let lo = pack4(u64::from_le_bytes(
+            group[..8].try_into().expect("eight bytes"),
+        ));
+        let hi = pack4(u64::from_le_bytes(
+            group[8..].try_into().expect("eight bytes"),
+        ));
+        let packed = u128::from(lo) | (u128::from(hi) << 60);
         out.extend_from_slice(&packed.to_le_bytes()[..15]);
     }
     out
+}
+
+/// Pack the four 16-bit words of `v` into 60 bits: each word keeps its low 14 bits and its sign
+/// (bit 15 moves to bit 14), and drops the zero high exponent bit. Four lanes at once, where the
+/// per-word loop this replaced showed at 4 percent of a cold query run's CPU (C57).
+#[inline]
+fn pack4(v: u64) -> u64 {
+    let v = (v & 0x3fff_3fff_3fff_3fff) | ((v >> 1) & 0x4000_4000_4000_4000);
+    (v & 0x7fff)
+        | ((v >> 1) & (0x7fff << 15))
+        | ((v >> 2) & (0x7fff << 30))
+        | ((v >> 3) & (0x7fff << 45))
 }
 
 /// Stored length without allocating or packing, for capacity admission before writing.
@@ -84,6 +97,43 @@ pub(super) fn validate(ends: &[u32], len: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The word-at-a-time packing this module started with, as the reference.
+    fn encode_reference(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for group in raw.as_chunks::<16>().0 {
+            let mut packed = 0u128;
+            for (j, word) in group.as_chunks::<2>().0.iter().enumerate() {
+                let x = u16::from_le_bytes([word[0], word[1]]);
+                let x = (x & 0x3fff) | ((x >> 1) & 0x4000);
+                packed |= u128::from(x) << (j * 15);
+            }
+            out.extend_from_slice(&packed.to_le_bytes()[..15]);
+        }
+        out
+    }
+
+    #[test]
+    fn packing_matches_the_word_at_a_time_reference() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..2000 {
+            let raw: Vec<u8> = (0..BLOCK)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 24) as u8
+                })
+                // Clear every high exponent bit (bit 6 of each word's high byte), so it packs.
+                .enumerate()
+                .map(|(i, b)| if i % 2 == 1 { b & !0x40 } else { b })
+                .collect();
+            let encoded = encode(&raw);
+            assert_eq!(encoded.len(), raw.len() / 16 * 15);
+            assert_eq!(encoded, encode_reference(&raw));
+            assert_eq!(decode(&encoded, raw.len()).unwrap(), raw);
+        }
+    }
 
     #[test]
     fn every_f16_pattern_round_trips_including_signed_zero_and_nan_payloads() {

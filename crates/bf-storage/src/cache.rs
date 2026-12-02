@@ -647,7 +647,7 @@ impl RangeCache {
             let _pending = _pending;
             let disk = disk;
             // Hold the index lock only to reserve and to publish, one block at a time: file
-            // creation, writes, and renames run outside it, so the next read wave's lookups never
+            // creation and writes run outside it, so the next read wave's lookups never
             // queue behind a fill, and in-flight bytes never pass the budget. A full or damaged
             // cache never makes source-of-truth reads fail.
             for (name, value) in spill {
