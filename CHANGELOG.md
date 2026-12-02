@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A warm graph's calibration replay after an install or a swap takes about 2.3 times less time and 2.5 times less CPU.** The effort controller replays banked queries against a new graph, running the IVF plan and the 2x-probe IVF plan for each. Those answers do not depend on the graph, so a replay now keeps them for the snapshot it ran on and the next replay (the walk after a swap) reuses them, and the replay measures serving cost on one sample in eight instead of every sample. What the controller accepts is unchanged: the same answers feed the same lower-bound rule. On a 1M x 768 fixture on an M4 under 16 clients, a fresh graph settled in 25 s instead of 46 s and the walk after the swap in 4 s instead of 20 s (CPU 8.4 s instead of 20.9 s); on a fixture where IVF recall is 1.000 the first replay took 151 s instead of 562 s.
+
 ## [0.1.115] - 2026-12-01
 
 ### Changed

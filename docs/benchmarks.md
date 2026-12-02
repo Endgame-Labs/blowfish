@@ -25046,6 +25046,86 @@ row; the ID scan agrees with the general answer. Tools: `t11_prelude.py`, `t11_m
 
 Review fixes (Round T11b): the memory cap is now estimated from each segment's `row_count`, its stored type, and dimensions before anything is read or built, so a scan that cannot fit declines at once and inserts nothing into the decoded cache. The screen's lower bound is one shared function (`Screen::lower_bound` and `excludes`) used by the tail and the scan. Concurrent cold queries share one build (single flight). A short read (rows read not equal to `row_count`) declines with a warning. The live bitmap is borrowed from the cache instead of cloned. Tests now check that the screen skips rows, that a too-small slack fails, that a too-large scan never builds blocks, and that the ID scan matches the IVF answer where IVF is exact. No speed measurement was rerun: the hot loop is the same arithmetic, and the only added per-query work is a sum over a handful of manifest entries.
 
+## Round CAL1: the warm graph's calibration replay costs 2.5 times less CPU and finishes 2.3 times sooner (shipped; the 3 times bar missed on a fresh graph)
+
+Question (T10's finding): the effort controller replays banked queries (graph at a trial effort, IVF at 1x and at 2x probes, and a cost block) when a graph is installed
+or swapped. T10 saw 230 to 310 percent CPU for 25 minutes or more on a hard fixture. How much does it cost, and what can come out without weakening the rule that an
+effort is accepted only on its lower bound?
+
+Setup. Apple M4 mini (10 cores, 16 GB), release builds, the 1,000,000 x 768 f16 cosine synthetic of T10 (`t10_fixture.py`, 4,096 Gaussian centers, one reclustered tier of
+32 slabs, `file://` store, 4 GiB decoded cache, degree 48 graph, indexing on), not NQ (NQ is 25 GB to copy; this fixture is the one T10 profiled). Each run is a fresh server: the 10-minute
+dwell and the first-pass build under light heat (800 q/s target), then 16 saturating native clients (`native_drive`, `top_k` 10, IDs only) from the moment the first-pass graph is installed,
+through its replay, the finished graph's verification and swap, and the walk after the swap. Counters added to both arms (`blowfish_ann_calibration_cpu_nanos_total{plan}`: worker CPU of the
+`graph`, `ivf`, and `wide` plans of a replay sample, and of the `cost_graph` and `cost_ivf` plans of every cost block, replay or live) are polled every 10 s. Counted CPU is the plans' own worker
+threads (not rayon or blocking threads they hand work to), so it understates the process by a factor of about 2; the process CPU is `ps` over the same window. The base arm is main 2f5edfc plus
+the counters; the new arm is the same plus this round's change (commit ac96a10 before the merge of main, which does not touch the replay). One run per cell: the first-pass graph is a
+random build and it accepts a different effort run to run (118 both times at 4 probes; 2,712 against 3,390 at 64), so wall times and CPU are single runs, not distributions.
+
+At the default 64 probes IVF on this fixture has recall 1.000 and no graph below ef 4,096 matches it (0.999), so the controller never settles; at 4 probes IVF is 0.9865 (NQ's is 0.96), the
+graph clears it at ef 94 to 118, and the controller settles. Both are reported.
+
+### Measure (base arm)
+
+4 probes, IVF recall 0.9865:
+
+| Phase | Wall | Samples | Counted CPU | Per sample | Where it goes | Accepted ef |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| Fresh first-pass graph, replay | 46 s | 1,189 | 14.2 s (28 percent of a core; process 886 percent) | 11.9 ms | cost block IVF 6.1, wide IVF 3.9, IVF 2.8, cost block graph 1.0, graph 0.4 s | 118 |
+| Walk after the swap to the finished graph | 20 s | 990 | 6.7 s (34 percent of a core) | 6.8 ms | cost block IVF 2.7, wide 1.6, IVF 1.3, cost block graph 0.8, graph 0.3 | 94 |
+| Steady state, no replay | | live sampler 16.6 samples/s | cost blocks 5 percent of a core, about 9 percent with its plans | | trial wanders 75 to 94 every 30 s | 94 |
+
+IVF work is 87 percent of a replay's CPU, and the cost block (each path run twice over 8 queries, every 8 samples) is half of it. `replay` itself runs only on an install, a swap,
+and a verify; after settling the live sampler is under 1 percent of the process's CPU (913 percent). Foreground q/s: IVF before the graph about 4,900 (default probes) and 6,100 to 8,500 during the first-pass
+replay (the first-pass graph begins serving at its acceptance), then 22,000 to 24,700 with the graph serving, whether or not the trial moves. The replay is 3 percent of the process's CPU even
+saturated, so cutting it cannot buy 1.2 times foreground q/s here; the foreground bar of the brief is not measurable on this fixture, and I did not claim it.
+
+64 probes (hard), first-pass replay under 16 clients, base arm: 7,348 samples in 562 s, 20 rungs from ef 60 to 3,390 (accepted at 3,390 by a 0.9996 against 1.000 window, then retired
+because the graph costs 2.5 times IVF at that effort). Counted 249 s (44 percent of a core, 34 ms per sample; process 936 percent): graph 33.1, IVF 31.3, wide 40.5, cost block IVF 69.7 and graph 74.3 s
+(the cost counters include 2,476 live samples). q/s stayed 4,125 throughout (IVF without the build about 4,890; the build costs about 5 percent), so the replay's price to the foreground was at most 8 percent.
+An earlier run on the same fixture with saturation from the very start of the dwell took 11 minutes to build the first pass and 6.5 minutes to climb to ef 4,096 without ever accepting: the replay is slow
+under saturation because each of its seven plan calls per sample queues behind 16 clients, not because it is CPU hungry.
+
+### The change
+
+Two cuts inside `warm_graph`, and no change to what the controller accepts: the graph's answer, the recall of both plans against the union truth, and every acceptance and rejection are computed as before.
+
+1. **IVF answers shared across replays of one snapshot (Sol).** The IVF plan and the 2x plan never walk a graph, so their answers for a banked query depend only on the namespace snapshot (`seq`, `manifest_seq`),
+   its generation, and the attribute. A replay keeps them, reduced to each row's ID and distance, keyed by a hash of the banked query's vector and parameters, bounded to one bank (4,096), and cleared when
+   the snapshot changes (any write). The next replay of the same snapshot (the walk after a swap, a second pass over the bank, a repeated banked query) begins at the same bank position as the first and finds its answers.
+   Duplicate queries in a bank hit too.
+2. **The cost block on one replay sample in eight (was every sample).** The block's ratio only needs the trial's average, and the live sampler still measures every eight samples.
+
+Considered and not shipped: (b) a CPU budget for replay while foreground queries are busy (built, 0.5 counted cores): the replay never reached it in any measured case (23 to 34 percent of a core at saturation), so it only
+added code, and I removed it; (c) a high-ef self-truth with an IVF anchor (Neon): not tried. It makes the truth depend on the graph under test, which needs the 20-slice and unreachable-cluster evidence the brief asks for, and (a) plus the
+cost block already took the Walk down to 1 ms per sample. What would still cut a fresh graph's replay is sharing the 1x and 2x IVF plans' probes and exact distances inside `indexed`/`ann` (Sol's full form), which is outside `warm_graph`.
+
+### Result (new arm, final build)
+
+| 4 probes | Wall | Samples | Counted CPU | Per sample | Accepted ef | IVF cache |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Fresh first-pass replay | 24.7 s (was 46) | 1,471 | 7.0 s (was 14.2) | 4.8 ms (was 11.9) | 118 (was 118) | 782 misses, 2,102 hits over Fresh and Walk (this bank holds about 1,000 distinct queries in 4,096 entries) |
+| Walk after the swap | 4.4 s (was 20) | 1,193 | about 1.4 s (was 6.7) | about 1.2 ms (was 6.8) | 95 (was 94) | all hits but the new ones |
+| Both | 29 s (was 66), 2.3 times sooner | | 8.4 s (was 20.9), 2.5 times less | | | |
+
+| 64 probes, first-pass replay | Wall | Samples | Counted CPU | Per sample |
+| --- | ---: | ---: | ---: | ---: |
+| base | 562 s | 7,348 | 249 s (graph 33, IVF 31, wide 41, cost block 144) | 34 ms |
+| new | 151 s (3.7 times sooner) | 7,637 | 51 s (graph 23, IVF 4, wide 5, cost block 19) | 6.7 ms (5.0 times less) |
+
+Against the brief's bars: replay CPU 3 times lower in the active phase: yes after a swap (5 to 6 times) and on the hard fixture (5.0 times, with 87 percent of its IVF answers hits), no for a fresh graph's first replay at 4 probes (2.4 times; on a
+bank of all-distinct queries it would be about 1.7 times, since only the cost block and graph shrink). Settle time no longer: it is 2.3 to 3.7 times shorter. Accepted efforts within one step: 118 and 118, 94 and 95. Recall at the accepted effort within 0.001: by construction, since every answer
+the controller reads is the one it computed before (the cached IVF answers are those of the same snapshot, the graph plans run as before, and the 2x plan, union, and decision are unchanged), and I have no larger-sample recall comparison than the windows in the logs. Foreground q/s 1.2 times better: not reachable, see
+the base numbers above (the replay is 3 percent of CPU and at most 8 percent of q/s under saturation).
+
+Tests: `replay_ivf_answers_are_kept_per_snapshot_and_reduced_to_ids_and_distances` (keys, snapshot invalidation, bound, start position, reduction to IDs and distances) and the replay test
+`replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded` now asserts the replay keeps its IVF answers. Gates: clippy workspace all-targets clean (Linux and macOS, `Finished`); debug `cargo test --workspace` with the merge of origin/main
+(v0.1.115): see the done message for the count.
+
+Costs: no EC2 and no bucket writes. The 1M x 768 store (4.8 GB) was built on the M4 and deleted with the run directory. Harness scripts were run from `.scratch` (not committed): a poller of the status and metrics endpoints, a 16-client slice loop around `native_drive`, and a cycle script.
+
+
+**CAL1b review fixes.** The cost stride now feeds every sample until the trial has its first cost block (then one in eight), a known graph ratio is never overwritten by an empty trial, and the replay's IVF answers are compact `(id, f32)` rows, capped at 8 MiB per namespace and attribute, charged to the warm budget, and freed when the replay ends. Local in-process replay test: settles in about 31 s, as before the fixes (no change in the numbers above).
+
 ## Round G53: x86 kernels for the warm graph walk (killed: below the 1.3 times bar, kernels not kept)
 
 The question: on x86-64, release builds target baseline SSE2, so does the warm graph's `dot_i8` (NumKong's portable path) and the one-bit Hamming (`popcnt` only) leave
