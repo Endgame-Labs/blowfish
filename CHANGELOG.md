@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Deleting rows by ID is 2.3 to 3.1 times faster.** A plain `deletes: [ids]` write (no `delete_condition`, no filter in the same request) used to read the whole document of every row it deleted. It only needs to know which IDs are live, so it now reads row IDs alone, and it no longer copies the namespace's shadowed set for each commit. Responses, deleted IDs, BM25 scores, filter results, and the WAL record are identical. On a local 1M-row namespace, IDs per second at 10k per batch went from 215k to 499k with one writer and from 256k to 789k with eight; at 100k per batch, from 374k to 1.0M.
+
 ## [0.1.116] - 2026-12-01
 
 ### Changed

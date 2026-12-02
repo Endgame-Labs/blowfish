@@ -25154,3 +25154,41 @@ In-process walk, 300,000 clustered 768-d rows from the T10 generator, 4 threads,
 
 Verdict: the best case is 1.18 times on a 300K graph (and the old arm's rounds varied from 7,749 to 9,149), so the 1.3 times bar is not met. The walk at 1M rows and up is
 dominated by cache misses on the rows, where the microbenchmark shows no dot-kernel gain. The kernels were exact but are not kept (one way per thing; the coordinator killed the round), and `CHANGELOG.md` is untouched. NumKong already uses SIMD on x86, which is why the gap is small. Only Hamming had a large per-call gain (1.5 to 1.9 times), and it is a minor share of the walk. To retry, the kernels were `_mm512_dpbusd_epi32` on `a xor 0x80` with a ones-vector `dpbusd` for the bias, and `_mm512_popcnt_epi64` with masked tail loads.
+
+## Round W14: deleting by ID reads row IDs, not documents (shipped; 2.3 to 3.1 times at 10k and 100k per batch)
+
+Question (Sol): does `deletes: [ids]` need the old document? Answer: **no. Only whether the ID is live.** `for_writes` hydrated every deleted row in full
+(vector, text, and attributes), and each commit also copied the namespace's whole shadowed set twice. Nothing downstream reads the old values:
+
+| Consumer | Needs |
+| --- | --- |
+| WAL record (`WriteBatch.deletes: Vec<Id>`) | IDs only |
+| BM25 corpus statistics, attribute and filter indexes | nothing at write time (the indexer rebuilds them from segments and live masks) |
+| `rows_affected`, `rows_deleted`, `deleted_ids` | liveness |
+| In-flight group order (`apply_filtered`) | liveness (an overlay upsert makes the ID live, an overlay delete removes it) |
+| `delete_condition` | the full document (unchanged path) |
+| A request that also has `delete_by_filter` or `patch_by_filter` | the full document (its filters run over every loaded row) |
+
+**Fix** (`snapshot.rs`, `write.rs`, `segment.rs`, `lib.rs`): plain deletes go in a `live_only` set. Each segment answers it from the ID list and live mask
+(`segment::row_ids`), and a live row becomes a stub entry that shares one empty document. A row another request in the group reads in full is hydrated as before.
+`prepare` takes the deleted IDs from its own delete list instead of walking every row of the evaluation state when there is no `delete_by_filter`.
+`NamespaceState::for_write` leaves out the shadowed set, which a write never reads. The consecutive-ID lookup visits only the IDs inside its segment's range.
+No format change. Added `crates/bf-engine/tests/delete_by_id.rs`: 40 rounds of random concurrent plain deletes, upserts, double deletes, and re-upserts over indexed segments and a tail,
+run against a twin that adds an always-true `delete_condition` (the old full-hydration path); responses, deleted IDs, `rows_affected`, full dumps, BM25 scores (bit for bit), and three
+filters match after every round and again after indexing. Disabling the stubs makes it fail.
+
+**Measurement** (`crates/bf-engine/examples/w14_delete.rs`; 1M rows, 32-d f16 ANN vector, a BM25 text field, `bucket`, `group`, and `n`; 5 indexed segments; local file store; engine level, so HTTP parsing is excluded;
+`nice -n 10` on the shared VM; fresh copy per run, 5 paired runs, median; v0.1.116 against this change; IDs 100,000 and up; 20k IDs for 1k batches, 100k otherwise). Every run deleted exactly the same count with the same `rows_affected`.
+
+| Batch | Writers | Before IDs/s | After IDs/s | Speedup | `for_writes` s |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 | 1 | 90,658 | 209,931 | 2.32x | 0.088 -> 0.006 |
+| 1,000 | 8 | 142,396 | 374,365 | 2.63x | 0.077 -> 0.007 |
+| 10,000 | 1 | 214,547 | 499,360 | 2.33x | 0.233 -> 0.035 |
+| 10,000 | 8 | 255,801 | 789,010 | 3.08x | 0.187 -> 0.031 |
+| 100,000 | 1 | 373,688 | 1,003,450 | 2.69x | 0.178 -> 0.040 |
+| 100,000 | 8 | 396,564 | 1,068,201 | 2.69x | 0.172 -> 0.038 |
+
+Before the change `for_writes` (hydration) was 45 to 60 percent of the engine time per batch; the rest was replay, `prepare`, and the WAL append. The first cut, a stub holding only the `id`,
+saved little: building 100k stub documents through serde took 70 ms, more than reading them. RV2's 22 minutes for 4M IDs was S3 (one request per 200k IDs); this gain is CPU and memory
+per ID and should carry over, but the S3 round trips were not re-measured here.
