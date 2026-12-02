@@ -13,6 +13,8 @@ mod ids_path;
 mod indexed;
 mod indexer;
 #[cfg(test)]
+mod hybrid_hydrate_tests;
+#[cfg(test)]
 mod ingest_benchmark;
 mod lineage;
 mod local_ann;
