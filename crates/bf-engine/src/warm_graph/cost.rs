@@ -138,6 +138,7 @@ pub(crate) async fn measure(
             else {
                 return;
             };
+            calibration_cpu("cost_graph", seconds);
             if !trial.used_graph() {
                 return;
             }
@@ -153,6 +154,7 @@ pub(crate) async fn measure(
             else {
                 return;
             };
+            calibration_cpu("cost_ivf", seconds);
             ivf_cpu += seconds;
         }
     }
