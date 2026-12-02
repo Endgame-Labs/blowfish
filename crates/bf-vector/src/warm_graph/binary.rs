@@ -50,6 +50,7 @@ pub(super) fn hamming(a: &[u64], b: &[u64]) -> u16 {
     #[cfg(not(target_arch = "aarch64"))]
     (hamming_kernel())(a, b)
 }
+#[cfg(not(target_arch = "aarch64"))]
 type Kernel = fn(&[u64], &[u64]) -> u16;
 /// The x86-64 kernel, chosen once: AVX-512 VPOPCNTDQ, else `popcnt`, else the portable loop.
 #[cfg(not(target_arch = "aarch64"))]
@@ -248,6 +249,7 @@ mod tests {
         assert_eq!(hamming(&[u64::MAX; 64], &[0; 64]), 4096);
     }
     type Named = (&'static str, fn(&[u64], &[u64]) -> u16);
+    #[allow(unused_mut)] // nothing is pushed on aarch64
     fn kernels() -> Vec<Named> {
         let mut all: Vec<Named> = vec![("generic", hamming_generic)];
         #[cfg(not(target_arch = "aarch64"))]

@@ -237,6 +237,7 @@ mod tests {
     }
     type Named = (&'static str, fn(&[i8], &[i8]) -> i32);
     /// Every kernel this CPU can run, by name, so each one is checked, not just the dispatched one.
+    #[allow(unused_mut)] // nothing is pushed on aarch64
     fn kernels() -> Vec<Named> {
         let mut all: Vec<Named> = vec![("portable", dot_portable), ("dispatched", dot_kernel())];
         #[cfg(target_arch = "x86_64")]
