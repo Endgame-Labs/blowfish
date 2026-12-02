@@ -26,18 +26,44 @@ pub(crate) struct Vector {
     screen: Option<Screen>,
 }
 /// The most coordinates a screened vector may have: `bf_vector::warm_graph::dot_i8` sums `i32`.
-const SCREEN_MAX_DIMS: usize = 4096;
+pub(crate) const SCREEN_MAX_DIMS: usize = 4096;
 /// A float vector as `scale * codes`, with its real norm and the norm of the quantization error.
 /// Both are bounds, rounded up, so the lower bound on a distance below is never too high.
-struct Screen {
-    codes: Vec<i8>,
-    scale: f64,
-    norm: f64,
-    error: f64,
+pub(crate) struct Screen {
+    pub(crate) codes: Vec<i8>,
+    pub(crate) scale: f64,
+    pub(crate) norm: f64,
+    pub(crate) error: f64,
 }
 impl Screen {
+    /// A value no greater than the cosine distance between this vector and another with the
+    /// given codes, scale, and bounds (see [`Scorer::lower_bound`] for the derivation). The one
+    /// formula behind every screen: the unindexed tail and the resident scan of small segments.
+    pub(crate) fn lower_bound(&self, codes: &[i8], scale: f64, norm: f64, error: f64) -> f64 {
+        let approx =
+            self.scale * scale * f64::from(bf_vector::warm_graph::dot_i8(&self.codes, codes));
+        let bound = (self.error * norm + (self.norm + self.error) * error) * 1.001;
+        1. - (approx + bound) / (self.norm * norm) - screen_slack()
+    }
+    /// Whether the screen proves a vector is farther than `worst` (the current `k`th distance), so
+    /// it could not enter the top `k`. Vectors at exactly `worst` are never excluded.
+    pub(crate) fn excludes(
+        &self,
+        codes: &[i8],
+        scale: f64,
+        norm: f64,
+        error: f64,
+        worst: f64,
+    ) -> bool {
+        let out = worst < 2.0 && self.lower_bound(codes, scale, norm, error) > worst;
+        #[cfg(test)]
+        if out {
+            SCREENED_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        out
+    }
     /// `None` unless every coordinate is finite and some coordinate is nonzero.
-    fn new(values: &[f32]) -> Option<Self> {
+    pub(crate) fn new(values: &[f32]) -> Option<Self> {
         if values.is_empty() || values.len() > SCREEN_MAX_DIMS {
             return None;
         }
@@ -118,15 +144,24 @@ pub(crate) struct Scorer<'a> {
 /// How far below its true value, in cosine distance, a screen's bound may sit for reasons the
 /// bound itself does not cover: the exact kernel accumulates its dot product and norms in `f32`
 /// (relative error under 1e-4 at the supported sizes, and in practice about 1e-6).
-const SCREEN_SLACK: f64 = 2e-4;
+pub(crate) const SCREEN_SLACK: f64 = 2e-4;
+/// The slack a screen applies (a test can override it for its thread, to show that the slack matters).
+fn screen_slack() -> f64 {
+    #[cfg(test)]
+    if let Some(slack) = SLACK_OVERRIDE.with(std::cell::Cell::get) {
+        return slack;
+    }
+    SCREEN_SLACK
+}
 #[cfg(test)]
 thread_local! {
+    pub(crate) static SLACK_OVERRIDE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     /// Makes this thread's [`Scorer::new`] build a scorer without the screen.
     static NO_SCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// Rows a screen skipped (tests check that it skips, not only that it is right).
 #[cfg(test)]
-static SCREENED_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SCREENED_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 impl<'a> Scorer<'a> {
     pub(crate) fn new(metric: DistanceMetric, query: &'a [f32]) -> Self {
         Self::build(metric, query, true)
@@ -158,26 +193,25 @@ impl<'a> Scorer<'a> {
     /// or vector has no screen. With `q'` and `p'` the decoded codes and `|.|` the real norms,
     /// `q.p - q'.p' = (q - q').p + q'.(p - p')` is at most `|q - q'||p| + |q'||p - p'|` (Cauchy-
     /// Schwarz), so `1 - (q'.p' + bound) / (|q||p|)` is a lower bound on the cosine distance.
+    #[cfg(test)]
     fn lower_bound(&self, p: &Vector) -> Option<f64> {
         let (q, v) = (self.screen.as_ref()?, p.screen.as_ref()?);
         if p.values.len() != self.query.len() || !p.valid || p.zero {
             return None;
         }
-        let approx =
-            q.scale * v.scale * f64::from(bf_vector::warm_graph::dot_i8(&q.codes, &v.codes));
-        let bound = (q.error * v.norm + (q.norm + q.error) * v.error) * 1.001;
-        Some(1. - (approx + bound) / (q.norm * v.norm) - SCREEN_SLACK)
+        Some(q.lower_bound(&v.codes, v.scale, v.norm, v.error))
     }
     /// `resident(p)`, or `None` when the screen proves it is greater than `worst`, so a row at
     /// that distance could not enter a top `k` whose current worst distance is `worst`. Rows at
     /// exactly `worst` are always scored, so ties are untouched.
     pub(crate) fn resident_below(&self, p: &Vector, worst: Option<f64>) -> Option<f64> {
         if let Some(worst) = worst
-            && worst < 2.0
-            && self.lower_bound(p).is_some_and(|bound| bound > worst)
+            && let (Some(q), Some(v)) = (self.screen.as_ref(), p.screen.as_ref())
+            && p.values.len() == self.query.len()
+            && p.valid
+            && !p.zero
+            && q.excludes(&v.codes, v.scale, v.norm, v.error, worst)
         {
-            #[cfg(test)]
-            SCREENED_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
         Some(self.resident(p))

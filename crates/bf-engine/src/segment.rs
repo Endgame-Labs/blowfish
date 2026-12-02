@@ -1326,6 +1326,17 @@ pub(crate) async fn live(store: &Storage, segment: &Segment) -> Result<RoaringBi
     }
     Ok((*live).clone())
 }
+/// The live rows of a segment that has a live generation, shared with the cache (no copy).
+pub(crate) async fn live_shared(
+    store: &Storage,
+    segment: &Segment,
+) -> Result<Arc<RoaringBitmap>, ApiError> {
+    let live: Arc<RoaringBitmap> = get_value(store, &segment.live).await?;
+    if live.max().is_some_and(|row| row >= segment.row_count) {
+        return Err(corrupt());
+    }
+    Ok(live)
+}
 pub(crate) async fn set_live(
     store: &Storage,
     ns: &str,

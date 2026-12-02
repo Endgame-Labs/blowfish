@@ -386,51 +386,92 @@ fn from_tiers<'a>(
         {
             return Ok(None);
         }
-        let rest = uncovered.then(|| {
+        // Small segments (the indexer's recent flushes) are scored exactly from resident blocks;
+        // larger ones through the namespace directory's IVF plan.
+        let exact = allowed.is_none() && state.metric == DistanceMetric::CosineDistance;
+        let view_of = |keep: &dyn Fn(&bf_wal::Segment) -> bool| {
             let mut view = state.without_docs();
             view.segments = state
                 .segments
                 .iter()
                 .zip(&covered)
-                .filter(|(_, c)| !**c)
+                .filter(|(s, c)| !**c && keep(s))
                 .map(|(s, _)| s.clone())
                 .collect::<Vec<_>>()
                 .into();
+            view
+        };
+        let rest = uncovered.then(|| {
+            let scanned = exact.then(|| view_of(&|s| crate::uncovered::small(s, attribute)));
+            let mut all = view_of(&|_| true);
             async move {
-                let file =
-                    crate::upgrade::directory_file(&state.ann_dirs, attribute).map(|(f, _)| f);
-                if file.is_some()
-                    && let Some(found) = from_directory(
-                        store,
-                        &view,
-                        q,
-                        attribute,
-                        vector,
-                        config,
-                        k,
-                        columns,
-                        file,
-                        Layout::Segments,
-                        &[],
-                    )
-                    .await?
-                {
-                    return Ok(Some(found));
+                let mut small = None;
+                if let Some(view) = scanned.as_ref().filter(|v| !v.segments.is_empty()) {
+                    small =
+                        crate::uncovered::answer(store, state, view, attribute, vector, k, columns)
+                            .await?;
+                    if small.is_some() {
+                        // The directory plan only answers for what the scan did not.
+                        all.segments = all
+                            .segments
+                            .iter()
+                            .filter(|s| !crate::uncovered::small(s, attribute))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .into();
+                    }
                 }
-                from_directory(
-                    store,
-                    &view,
-                    q,
-                    attribute,
-                    vector,
-                    config,
-                    k,
-                    columns,
-                    None,
-                    Layout::Segments,
-                    &[],
-                )
-                .await
+                let big = if all.segments.is_empty() {
+                    None
+                } else {
+                    let file =
+                        crate::upgrade::directory_file(&state.ann_dirs, attribute).map(|(f, _)| f);
+                    let mut found = None;
+                    if file.is_some() {
+                        found = from_directory(
+                            store,
+                            &all,
+                            q,
+                            attribute,
+                            vector,
+                            config,
+                            k,
+                            columns,
+                            file,
+                            Layout::Segments,
+                            &[],
+                        )
+                        .await?;
+                    }
+                    if found.is_none() {
+                        found = from_directory(
+                            store,
+                            &all,
+                            q,
+                            attribute,
+                            vector,
+                            config,
+                            k,
+                            columns,
+                            None,
+                            Layout::Segments,
+                            &[],
+                        )
+                        .await?;
+                    }
+                    if found.is_none() {
+                        return Ok(None);
+                    }
+                    found
+                };
+                Ok(match (small, big) {
+                    (Some(mut a), Some(b)) => {
+                        a.0.extend(b.0);
+                        a.1.extend(b.1);
+                        Some(a)
+                    }
+                    (a, b) => a.or(b),
+                })
             }
             .boxed()
         });
