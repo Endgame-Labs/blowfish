@@ -17,6 +17,7 @@ import numpy as np
 import encodings.idna  # noqa: F401  (imported before any fork: a lazy import in a forked child deadlocks)
 import socket
 socket.getaddrinfo('127.0.0.1', 80)
+mp.set_start_method("fork")  # macOS defaults to spawn, which re-runs this module-level script
 
 run, port, pid, label, k, seconds, rate = sys.argv[1:8]
 run, port, pid, k, seconds, rate = pathlib.Path(run), int(port), int(pid), int(k), float(seconds), float(rate)
