@@ -895,8 +895,10 @@ mod tests {
             .await
             .unwrap();
         let before = remote.starts.lock().unwrap().len();
-        // The next arrival is within a tick of the start just made.
-        probe.state.lock().unwrap().last_start = Some(tokio::time::Instant::now());
+        // The last start is far enough ahead that the next arrival must wait for the tick however
+        // slowly the timer task is first polled (a wall-clock tick could pass before then).
+        probe.state.lock().unwrap().last_start =
+            Some(tokio::time::Instant::now() + Duration::from_secs(3600));
         let timer = {
             let (remote, probe) = (remote.clone(), probe.clone());
             tokio::spawn(async move { probe.exists_on_tick("wal/1", || remote.head()).await })
@@ -913,10 +915,13 @@ mod tests {
             async move { probe.exists_on_tick("wal/1", || remote.head()).await }
         }))));
         let started = later.clone();
+        let clock = probe.clone();
         *probe.before_abandon.lock().unwrap() = Some(Box::new(move || {
             let mut slot = started.lock().unwrap();
             if let Some(mut query) = slot.take() {
-                std::thread::sleep(TICK * 2);
+                // The tick has passed, by the test's own clock.
+                clock.state.lock().unwrap().last_start =
+                    Some(tokio::time::Instant::now() - TICK * 2);
                 let waker = std::task::Waker::noop();
                 let mut cx = std::task::Context::from_waker(waker);
                 assert!(query.as_mut().poll(&mut cx).is_pending());
