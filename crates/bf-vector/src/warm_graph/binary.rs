@@ -50,10 +50,11 @@ pub(super) fn hamming(a: &[u64], b: &[u64]) -> u16 {
     #[cfg(not(target_arch = "aarch64"))]
     (hamming_kernel())(a, b)
 }
+type Kernel = fn(&[u64], &[u64]) -> u16;
 /// The x86-64 kernel, chosen once: AVX-512 VPOPCNTDQ, else `popcnt`, else the portable loop.
 #[cfg(not(target_arch = "aarch64"))]
-pub(super) fn hamming_kernel() -> fn(&[u64], &[u64]) -> u16 {
-    static KERNEL: std::sync::OnceLock<fn(&[u64], &[u64]) -> u16> = std::sync::OnceLock::new();
+pub(super) fn hamming_kernel() -> Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
     *KERNEL.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
@@ -246,9 +247,9 @@ mod tests {
         }
         assert_eq!(hamming(&[u64::MAX; 64], &[0; 64]), 4096);
     }
-    fn kernels() -> Vec<(&'static str, fn(&[u64], &[u64]) -> u16)> {
-        let mut all: Vec<(&'static str, fn(&[u64], &[u64]) -> u16)> =
-            vec![("generic", hamming_generic)];
+    type Named = (&'static str, fn(&[u64], &[u64]) -> u16);
+    fn kernels() -> Vec<Named> {
+        let mut all: Vec<Named> = vec![("generic", hamming_generic)];
         #[cfg(not(target_arch = "aarch64"))]
         all.push(("dispatched", hamming_kernel()));
         #[cfg(target_arch = "x86_64")]

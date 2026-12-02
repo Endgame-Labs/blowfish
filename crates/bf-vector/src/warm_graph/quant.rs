@@ -63,10 +63,10 @@ unsafe fn dot_vnni(a: &[i8], b: &[i8]) -> i32 {
         let mut sums = _mm512_setzero_si512();
         let mut i = 0;
         while i + 128 <= a.len() {
-            for lane in 0..2 {
+            for (lane, dot) in dots.iter_mut().enumerate() {
                 let x = _mm512_xor_si512(_mm512_loadu_si512(pa.add(i + lane * 64).cast()), bias);
                 let y = _mm512_loadu_si512(pb.add(i + lane * 64).cast());
-                dots[lane] = _mm512_dpbusd_epi32(dots[lane], x, y);
+                *dot = _mm512_dpbusd_epi32(*dot, x, y);
                 sums = _mm512_dpbusd_epi32(sums, ones, y);
             }
             i += 128;
@@ -235,10 +235,10 @@ mod tests {
             assert_eq!(dot(&a, &a), i32::from(value).pow(2) * 4096);
         }
     }
+    type Named = (&'static str, fn(&[i8], &[i8]) -> i32);
     /// Every kernel this CPU can run, by name, so each one is checked, not just the dispatched one.
-    fn kernels() -> Vec<(&'static str, fn(&[i8], &[i8]) -> i32)> {
-        let mut all: Vec<(&'static str, fn(&[i8], &[i8]) -> i32)> =
-            vec![("portable", dot_portable), ("dispatched", dot_kernel())];
+    fn kernels() -> Vec<Named> {
+        let mut all: Vec<Named> = vec![("portable", dot_portable), ("dispatched", dot_kernel())];
         #[cfg(target_arch = "x86_64")]
         {
             if std::is_x86_feature_detected!("avx512f")
