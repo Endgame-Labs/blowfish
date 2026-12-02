@@ -25154,3 +25154,21 @@ In-process walk, 300,000 clustered 768-d rows from the T10 generator, 4 threads,
 
 Verdict: the best case is 1.18 times on a 300K graph (and the old arm's rounds varied from 7,749 to 9,149), so the 1.3 times bar is not met. The walk at 1M rows and up is
 dominated by cache misses on the rows, where the microbenchmark shows no dot-kernel gain. The kernels were exact but are not kept (one way per thing; the coordinator killed the round), and `CHANGELOG.md` is untouched. NumKong already uses SIMD on x86, which is why the gap is small. Only Hamming had a large per-call gain (1.5 to 1.9 times), and it is a minor share of the walk. To retry, the kernels were `_mm512_dpbusd_epi32` on `a xor 0x80` with a ones-vector `dpbusd` for the bias, and `_mm512_popcnt_epi64` with masked tail loads.
+
+## Round C56: does a read inside an in-flight read refetch the same bytes? (no: zero of them on a cold 10M ANN or 1M BM25, so nothing ships)
+
+**Answer: on the real cold workloads no read falls inside, or partly overlaps, an in-flight read of the same object.** Contained reads are 0 of about 111 exact-range GETs per query, so the "under 2 percent" kill line is passed with no margin needed, and the round stopped at the measurement as the brief said. FL5's 2.5 percent (one extra few-hundred-byte GET) was a property of its small local test with jittered speculation, not of the cold path at scale.
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04) in us-west-2, about 27 minutes (about 0.25 US dollars); instance, key pair, and security group deleted; nothing written to the bucket. A release `blowfish-scale-server` of v0.1.116 plus counters in the range cache, the retained C5 10M layout (read only, 48 probes, strong consistency) and the 1M MS MARCO fixture (read only). Harness: `bench/c56/measure.py` (C54's, with a `conc` arm: drop caches, then send N distinct queries at once, N = `--clients`, and report the store-wide counter deltas per query) and `bench/c56/ab.sh`. Raw summaries: `bench/c56/data/`.
+
+The counters (`blowfish_exact_reads_total{kind}`) classified every missing exact range, under the cache's planning lock, against the in-flight exact reads of the same object: contained (inside a strictly larger one), overlapping (partly inside one, and not contained), and cross-path (an exact range whose blocks are all in flight as block reads, or a block inside an in-flight exact read).
+
+| Workload | p50 / p90 ms | Exact GETs per query | All range GETs per query | Contained | Overlapping | Cross-path |
+|---|---|---|---|---|---|---|
+| 10M ANN, 16 clients, 96 queries | 740 / 882 | 111.4 | 202.0 | 0 | 0 | 0 |
+| 10M ANN, 1 client, 32 queries | 214 / 270 | 124.5 | 440.8 | 0 | 0 | 0 |
+| 1M BM25, 16 clients, 96 queries | 254 / 292 | 0 (block path only) | 44.9 | 0 | 0 | 0 |
+
+BM25 reads through aligned blocks, where equal reads already share one request by key, so a contained read cannot occur there. Wasted GETs and bytes per query are therefore 0, and the added latency is 0 ms.
+
+What was built and not kept: an in-flight interval index per object (a `BTreeMap` of `(start, end)` per object inside the planning lock), joining a read that sits inside a strictly larger in-flight read and slicing its result (a failure of the larger read makes the joiner fetch for itself; only strictly larger reads are joined, so waits cannot form a cycle; the joiner caches a copy of its own range). It passed its tests (same bytes, the repeat is a cache hit, failure of the container retries), but it adds a scan to every reservation for a gain measured at zero, so it is reverted (one way per thing). The implementation stays in git history at commit 08aabf6 for the day a workload shows contained reads. The condition to look for is the counter `blowfish_exact_reads_total{kind="contained"}` above about 2 percent of `exact_gets`.
