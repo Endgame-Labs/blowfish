@@ -25358,3 +25358,72 @@ After a complete stage, restart queries come from the stage and the spills do no
 Both switches off (F) is 1.61x CPU against A here, so the two writes together are the largest single cost left (about 108 ms of 285). A rule with no setting captures part of it: the paced stager and the second-fetch spill reach 1.21x. Dropping every spill (D) would reach 1.44x but loses all warmth for blocks that are repeated only once, which is the case the restart test above guards against. A stricter rule (third fetch, or a per-namespace history of cold traffic) was not built: it would trade more restart warmth for the remaining spills, and the restart numbers above are the evidence I have that the second-fetch rule is safe, not the next one. The admission decision stays in two places (the stager's busy mark and the spill filter) because they gate different resources: the stager copies a whole tier once and is worth finishing; a spill is one block that may never be read again.
 
 Known limits: the 250 ms busy window is a constant, not a measured optimum; a restart while staging is unfinished discards the partial stage, and under steady load that window is now about twice as long (335 against 171 s); and the CPU numbers include the trailing spill work, as in C57. A process with no disk tier has no stager and no spills, so nothing changes for it.
+
+## Round C59: a cold 10M ANN is served from staged routing and codes in about 15 s, before the exact vectors finish downloading
+
+**Answer: the stager now publishes routing and codes as soon as they are on disk and verified, and copies the exact-vector tails afterwards as a second stage. Queries use the codes at once and fetch the exact vectors for the rerank from object storage until the tails land, and the rerank is the same exact rerank, bit for bit. From a cold start the fast path arrives in 14.5 to 14.7 s instead of 340 to 356 s under steady 16-client load, and the mean latency over the first 15 minutes of steady 16-client load falls from 174 ms to 119 ms (1.46x). 1-client cold p50 is unchanged (225 to 233 ms against 224 to 236 ms). No new setting.**
+
+Setup: one on-demand c6in.2xlarge (Ubuntu 24.04, 8 vCPU, a gp3 root volume at its default 125 MB/s) in us-west-2, about 2.2 hours (about 1 US dollar); instance, key pair, security group, and volume deleted (the old untagged X1 key pair is still there), nothing written to the bucket. Release `blowfish-scale-server` from v0.1.119 (`A`) and from this branch (`N`), the retained C5 10M layout read only, production cache settings (256 KiB blocks, 32-block coalescing), 48 probes. Harness: `bench/c59/` (C58's, plus `timeline.py --window`, which keeps sending 16-client rounds from a cold start for 900 s whatever the stage is doing, and `measure.py --wait-stage`). Raw summaries: `bench/c59/data/summaries.jsonl`.
+
+### Step 1: is it worth building? (message `c59-measure`)
+
+An experiment (an environment switch that skipped the exact-vector admission, since removed) staged only routing and codes. Measured rounds began after that stage was published; 96 queries at 16 clients, caches dropped each round, four interleaved pairs on one instance:
+
+| | p50 ms | p90 ms | CPU per query |
+|---|---|---|---|
+| v0.1.119, cold path with the stager running | 662, 622, 618, 621 (mean 631) | about 730 | about 243 ms |
+| Codes staged, exact vectors remote | 192, 177, 187, 174 (mean 183) | about 270 | about 79 ms |
+
+3.4x on p50 and 3.1x on CPU against a 1.5x bar, so the switch was built. Fully staged is about 112 ms, so this phase gets most of the gain.
+
+### The design
+
+1. **Phase one (`build`)**: the directory, pages, and the code prefix of every slab object (routing and codes; about 1.6 GB for 10M) are copied and published as the tier's stage. These reads are not paced behind queries (a query is waiting for exactly these bytes), and run 16 ranges at a time instead of 4 (`read_direct_urgent` in `bf-storage`; the lanes made 1.3 s of difference here, because the copy is bound by this instance's 125 MB/s volume, not the network). A tier whose slab bytes were already written locally by a recluster still builds whole, in one phase, since nothing is left to download.
+2. **Companions** (column directories and ID maps) follow as before.
+3. **Phase two (`build_exact`)**: the bytes after each object's code prefix up to its last vector are copied, paced exactly as C58 made it, into a stage of their own (key suffix `#exact`, records marked `exact`). It is built from the already published code stage: the directory comes from the stage's own disk copy, and each tail must come from the object whose identity the code stage recorded. Nothing is evicted to admit it, objects are admitted smallest first, and one that does not fit the reservation simply stays remote.
+4. **Reads join the stages.** `State.files` maps an object to all of its stages. A read, `covers` (the planner's check for a local rerank), and `prefetch` split each range across the object's pieces (a prefix, then a tail) and read each piece through the same CRC-checked path; a range that no piece wholly serves is not local, and is read from object storage like any other miss. A local rerank is chosen only once the pieces cover its whole vector extent, so until then the rerank is remote, exactly as it is today for a tier whose vectors did not fit.
+
+Crash and restart: a stage is renamed to its digest only after every block is written, synced, and its object identity rechecked, so a partial copy has no completion record and is deleted at the next start. A restart that interrupts phase two keeps the code stage and restarts only the tails; it no longer discards the whole stage. After restart, a tier with a code stage but no tails stages the tails on its first query. An adopted code stage that already holds its vectors (written by an older version, or by a recluster) finds nothing to add and settles.
+
+### Measurements
+
+**Mean latency over the first 15 minutes of steady 16-client load from a cold start** (`timeline.py --window --mode steady --cap 900`; every round drops the block caches and keeps the stage; per-query mean, as the closed loop sends more rounds once queries are quick):
+
+| Run | Mean ms | Queries | Mean 0-30 s | 30-360 s | 360-900 s | p99 | Fast path at |
+|---|---|---|---|---|---|---|---|
+| v0.1.119, run 1 | 178.7 | 43,232 | 668 | 690 | 110 | 806 | 356 s |
+| v0.1.119, run 2 | 169.6 | 45,264 | 649 | 621 | 103 | 770 | 341 s |
+| this branch, run 1 | 121.0 | 58,048 | 364 | 179 | 97 | 316 | 14.7 s |
+| this branch, run 2 (final binary) | 117.2 | 58,240 | 340 | 175 | 95 | 299 | 14.5 s |
+
+v0.1.119 averaged 174.2 ms and this branch 119.1 ms: **1.46x** against a 1.3x bar. The fast path (routing and codes published) arrives in about 15 s against 30 s allowed; the exact tails are staged at about 370 to 383 s (v0.1.119 finished its single stage at 341 to 356 s under the same load), so the whole tier takes about the same time and the fast path comes 325 s sooner. On an idle instance the code stage is published at 15.1 to 16.3 s (v0.1.119: 200 s) and the tails at 240 s (this volume writes about 100 MB/s; a node with faster storage than gp3 at 125 MB/s publishes sooner). Once everything is staged the steady rounds are 95 ms, against 103 to 110 ms for v0.1.119 (more of the second stage's reads are local than one stage's).
+
+**1 client, cold** (32 queries, three interleaved pairs; the run includes the code copy):
+
+| | p50 ms | p90 ms |
+|---|---|---|
+| v0.1.119 | 225, 236, 229 | 449, 423, 289 |
+| this branch | 224, 233, 225 | 294, 301, 331 |
+
+**Restart before the exact stage finished** (`measure.py --arm restart`: one seed query, wait 25 s, then a fresh process for each of 8 queries): v0.1.119 discards the unfinished stage, p50 228 ms; this branch adopts the code stage, p50 125 ms.
+
+### Neon's hedge and speculation measurement
+
+At 16 clients (cold path, v0.1.119 binary, 4 interleaved runs per arm): hedges issued are 11.5 to 13.0 percent of primary GETs (20.9 of about 195 per query), and the same at 1 client (15.2 to 16.4 percent), so the share is the configured allowance (15 percent) being spent, not a CPU queue pushing GET latency past the 60 ms floor: it falls with load. Turning hedging off (`BF_HEDGE_BUDGET=0`) is the upper bound on what a load-aware rule could win:
+
+| 16 clients | p50 / p90 ms | CPU per query | GETs per query | GET MB per query |
+|---|---|---|---|---|
+| cold path, hedging on | 652 / 737 | 245 ms | 197 | 33.6 |
+| cold path, hedging off | 575 / 721 | 220 ms | 194 | 33.4 |
+| codes staged (this branch), hedging on | 172 / 215 | 83 ms | 57 | 2.8 |
+| codes staged, hedging off | 171 / 245 | 82 ms | 57 | 3.1 |
+
+Hedges are 5.0 to 7.5 percent of GETs when the codes are staged, and the duplicate bytes are under 2 percent of bytes (bytes per query do not move with hedging off). The bound is 1.13x p50 and 1.11x CPU on the cold path, with no p90 gain, and nothing once codes are staged, which is where a cold tier now spends all but the first 15 s. **Not shipped**: the best case is a small win on the 15 s window that no longer matters, at a p90 cost, so a load-aware rule is not worth its complexity.
+
+Advisory speculation (new counters `blowfish_ann_speculative_rows_total`, outcome `issued` and `used`): while vectors are remote (a cold stage or codes only), each query issues speculative document reads for 28 to 34 rows and the final top k uses 10 to 11 of them, so about 65 to 70 percent of speculative rows are discarded; they are small document-column reads, not vector bytes, and the total GET bytes per query in codes-staged mode is 2.8 MB. Speculation turns off once the exact vectors are local.
+
+### Known limits
+
+- The fast path's 15 s is bound by the time to write 1.6 GB to this instance's 125 MB/s gp3 volume (idle: 15.1 s; the S3 read itself overlaps it); a faster disk publishes sooner.
+- Until the tails land, a tier's vector reads are S3 GETs, so under load p50 is 175 to 180 ms rather than 95 ms.
+- Peak disk is unchanged (the tails are the same bytes the single stage held), but two stages carry two descriptors per slab object while both exist.

@@ -107,7 +107,11 @@ def proc_stats(pid):
     out = {"utime": int(f[11]), "stime": int(f[12]), "minflt": int(f[7]), "majflt": int(f[9])}
     vol = invol = 0
     for t in Path(f"/proc/{pid}/task").iterdir():
-        for line in (t / "status").read_text().splitlines():
+        try:
+            lines = (t / "status").read_text().splitlines()
+        except FileNotFoundError:  # the thread exited between listing and reading
+            continue
+        for line in lines:
             if line.startswith("voluntary_ctxt_switches"):
                 vol += int(line.split()[1])
             elif line.startswith("nonvoluntary_ctxt_switches"):
