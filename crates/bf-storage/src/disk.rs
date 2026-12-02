@@ -1,10 +1,15 @@
 //! Disposable, checksummed, file-per-block LRU storage. All calls run on blocking workers.
+//!
+//! Blocks live in 256 shard directories named by the first two hex digits of the block name, so
+//! concurrent creates and unlinks lock different directory inodes (one flat directory made every
+//! spill queue on a single `i_rwsem`: C57 measured that lock and the rename at about a quarter of
+//! the server's CPU on a cold 16-client query run).
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -12,6 +17,19 @@ use std::{
 /// Magic (8 bytes) followed by a CRC-32 of the payload and four reserved bytes.
 const HEADER: usize = 16;
 const MAGIC: &[u8; 8] = b"BFCACHE2";
+
+/// Number of hex digits of a block name that pick its shard directory.
+const SHARD_DIGITS: usize = 2;
+
+/// The shard directory name of a block (its first two hex digits).
+fn shard(name: &str) -> &str {
+    &name[..SHARD_DIGITS]
+}
+
+/// Whether `name` is a block name: a 64-digit lowercase hex digest (what [`digest`] returns).
+fn is_block_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 pub(crate) fn digest(input: impl AsRef<[u8]>) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -61,7 +79,6 @@ pub(crate) struct Disk {
 pub(crate) struct Reservation {
     name: String,
     size: u64,
-    tmp: PathBuf,
     path: PathBuf,
     done: bool,
     abandoned: Arc<Mutex<Vec<(String, u64)>>>,
@@ -69,12 +86,10 @@ pub(crate) struct Reservation {
 
 impl Drop for Reservation {
     /// An uncommitted reservation gives its bytes and name back (at the next index call) and
-    /// removes its temp file, and its renamed file if `write` finished: the name is reserved, so
-    /// no published entry can own that path, and an untracked file would hold disk the budget no
-    /// longer counts.
+    /// removes its file, written or partly written: the name is reserved, so no published entry
+    /// can own that path, and an untracked file would hold disk the budget no longer counts.
     fn drop(&mut self) {
         if !self.done {
-            let _ = fs::remove_file(&self.tmp);
             let _ = fs::remove_file(&self.path);
             self.abandoned
                 .lock()
@@ -85,20 +100,30 @@ impl Drop for Reservation {
 }
 
 impl Reservation {
-    /// Create, fill, and rename the file. A reader can only find the block after `commit`, and the
-    /// rename is atomic, so nobody sees a partial file.
+    /// Create the file and write the header and value with one vectored write. A reader can only
+    /// find the block after `commit`, and a file left half-written by a crash fails the length
+    /// and checksum test in [`read_block`], so there is no temp file or rename: C57 measured
+    /// those (and four small writes per block) as most of a spill's CPU.
     pub(crate) fn write(&self, value: &Bytes) -> io::Result<()> {
         let result = (|| {
-            let mut file = File::create(&self.tmp)?;
-            file.write_all(MAGIC)?;
-            file.write_all(&crc32fast::hash(value).to_le_bytes())?;
-            file.write_all(&[0u8; 4])?;
-            file.write_all(value)?;
-            file.flush()?;
-            fs::rename(&self.tmp, &self.path)
+            let mut header = [0u8; HEADER];
+            header[..8].copy_from_slice(MAGIC);
+            header[8..12].copy_from_slice(&crc32fast::hash(value).to_le_bytes());
+            let mut file = File::create(&self.path)?;
+            let mut parts = [IoSlice::new(&header), IoSlice::new(value)];
+            let mut parts: &mut [IoSlice<'_>] = &mut parts;
+            while !parts.is_empty() {
+                match file.write_vectored(parts) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => IoSlice::advance_slices(&mut parts, n),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&self.tmp);
+            let _ = fs::remove_file(&self.path);
         }
         result
     }
@@ -108,6 +133,9 @@ impl Disk {
     pub(crate) fn open(dir: &Path, namespace: &str, budget: u64) -> io::Result<Self> {
         let dir = dir.join(digest(namespace));
         fs::create_dir_all(&dir)?;
+        for shard in 0..(1u32 << (4 * SHARD_DIGITS)) {
+            fs::create_dir_all(dir.join(format!("{shard:02x}")))?;
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -130,13 +158,20 @@ impl Disk {
         for entry in fs::read_dir(&disk.dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".tmp") {
-                fs::remove_file(entry.path())?;
-            } else if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                let meta = entry.metadata()?;
-                if meta.is_file() {
-                    files.push((meta.modified()?, name, meta.len()));
+            if entry.file_type()?.is_dir() {
+                for block in fs::read_dir(entry.path())? {
+                    let block = block?;
+                    let block_name = block.file_name().to_string_lossy().into_owned();
+                    let meta = block.metadata()?;
+                    if is_block_name(&block_name) && shard(&block_name) == name && meta.is_file() {
+                        files.push((meta.modified()?, block_name, meta.len()));
+                    } else if meta.is_file() {
+                        fs::remove_file(block.path())?; // a stray temp file or misplaced file
+                    }
                 }
+            } else if name.ends_with(".tmp") || is_block_name(&name) {
+                // The flat layout of earlier versions: the cache is disposable, so drop it.
+                fs::remove_file(entry.path())?;
             }
         }
         files.sort();
@@ -146,6 +181,11 @@ impl Disk {
         disk.evict(0)?;
         disk.publish_bytes();
         Ok(disk)
+    }
+
+    /// Where a block's file lives: `<dir>/<first two digits>/<name>`.
+    fn path_of(&self, name: &str) -> PathBuf {
+        self.dir.join(shard(name)).join(name)
     }
 
     fn publish_bytes(&mut self) {
@@ -176,7 +216,7 @@ impl Disk {
     }
 
     fn remove(&mut self, name: &str) -> io::Result<()> {
-        match fs::remove_file(self.dir.join(name)) {
+        match fs::remove_file(self.path_of(name)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -210,7 +250,7 @@ impl Disk {
 
     /// Path of a tracked block, without touching the file.
     pub(crate) fn locate(&self, name: &str) -> Option<PathBuf> {
-        self.entries.contains_key(name).then(|| self.dir.join(name))
+        self.entries.contains_key(name).then(|| self.path_of(name))
     }
 
     /// Record a successful read (LRU touch) or drop a block that failed verification.
@@ -252,8 +292,7 @@ impl Disk {
         Some(Reservation {
             name: name.to_owned(),
             size,
-            tmp: self.dir.join(format!("{name}.tmp")),
-            path: self.dir.join(name),
+            path: self.path_of(name),
             done: false,
             abandoned: self.abandoned.clone(),
         })
@@ -371,13 +410,15 @@ mod tests {
             assert_eq!(read_block(&path, 4000).unwrap(), block(i));
         }
         assert_eq!(disk.bytes, total as u64 * (HEADER as u64 + 4000));
-        assert!(
-            fs::read_dir(&disk.dir).unwrap().all(|e| !e
+        let files = |d: &Disk| {
+            fs::read_dir(&d.dir)
                 .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".tmp"))
-        );
+                .map(|s| s.unwrap().path())
+                .filter(|p| p.is_dir())
+                .flat_map(|p| fs::read_dir(p).unwrap())
+                .count()
+        };
+        assert_eq!(files(&disk), total, "one file per block, no leftovers");
     }
 
     #[test]
@@ -471,15 +512,15 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_reservation_gives_back_its_bytes_name_and_temp_file() {
+    fn a_dropped_reservation_gives_back_its_bytes_name_and_file() {
         let dir = tmp();
         let mut disk = open(dir.path(), 1 << 20);
         let name = digest("d");
         let r = disk.reserve(&name, 100).unwrap();
-        let tmp_path = r.tmp.clone();
-        fs::write(&tmp_path, b"partial").unwrap();
+        let path = r.path.clone();
+        fs::write(&path, b"partial").unwrap();
         drop(r);
-        assert!(!tmp_path.exists());
+        assert!(!path.exists());
         let again = disk.reserve(&name, 100).expect("name is free again");
         assert_eq!(
             disk.bytes,
@@ -492,25 +533,33 @@ mod tests {
     }
 
     #[test]
-    fn open_removes_stray_tmp_and_tracks_renamed_but_uncommitted_files() {
+    fn open_adopts_written_files_drops_legacy_and_stray_ones_and_rejects_partial_blocks() {
         let dir = tmp();
         let (a, b) = (digest("a"), digest("b"));
+        let legacy;
         {
             let mut disk = open(dir.path(), 1 << 20);
             let ra = disk.reserve(&a, 100).unwrap();
-            ra.write(&Bytes::from(vec![1u8; 100])).unwrap(); // renamed, never committed
+            ra.write(&Bytes::from(vec![1u8; 100])).unwrap(); // written, never committed
             let rb = disk.reserve(&b, 100).unwrap();
-            let stray = rb.tmp.clone();
-            fs::write(&stray, b"half").unwrap();
+            fs::write(&rb.path, b"half").unwrap(); // a crash left a short file
+            // The flat layout of earlier versions, and a temp file of that layout.
+            legacy = disk.dir.join(digest("old"));
+            fs::write(&legacy, b"old").unwrap();
+            fs::write(disk.dir.join(format!("{}.tmp", digest("old2"))), b"x").unwrap();
+            fs::write(disk.dir.join(shard(&a)).join("stray.tmp"), b"x").unwrap();
             std::mem::forget(rb);
             std::mem::forget(ra);
         }
-        let disk = open(dir.path(), 1 << 20);
-        let path = disk.locate(&a).expect("a complete renamed file is adopted");
+        let mut disk = open(dir.path(), 1 << 20);
+        assert!(!legacy.exists());
+        assert!(!disk.dir.join(shard(&a)).join("stray.tmp").exists());
+        let path = disk.locate(&a).expect("a complete file is adopted");
         assert_eq!(read_block(&path, 100).unwrap(), Bytes::from(vec![1u8; 100]));
-        assert!(disk.locate(&b).is_none());
-        assert_eq!(disk.bytes, HEADER as u64 + 100);
-        assert!(!disk.dir.join(format!("{b}.tmp")).exists());
+        let path = disk.locate(&b).expect("a short file is tracked by size");
+        assert!(read_block(&path, 100).is_none(), "but it never verifies");
+        disk.finish_read(&b, false);
+        assert!(disk.locate(&b).is_none() && !path.exists());
     }
 
     #[test]

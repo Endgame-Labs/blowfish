@@ -435,10 +435,14 @@ async fn corrupt_disk_blocks_fall_back_to_source() {
         .unwrap()
         .unwrap()
         .path();
+    // Blocks live one level down, in shard directories.
     let file = std::fs::read_dir(subdir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .find(|p| p.file_name().unwrap() != "lock")
+        .filter(|p| p.is_dir())
+        .flat_map(|d| std::fs::read_dir(d).unwrap())
+        .map(|e| e.unwrap().path())
+        .next()
         .unwrap();
     let mut corrupt = std::fs::read(&file).unwrap();
     corrupt[45] ^= 1;
