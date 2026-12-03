@@ -58,8 +58,20 @@ impl Stop {
 
     /// Run `job` as a background job: `None` if shutdown began first, or began while it ran (it
     /// is then dropped at its next await point).
+    ///
+    /// (This body is repeated in [`Stop::run_registered`] rather than shared: `run` wraps big
+    /// state machines, and a nested call would hold each one twice, which overflowed the default
+    /// test stack in the recluster tests.)
     pub(crate) async fn run<F: Future>(self: &Arc<Self>, job: F) -> Option<F::Output> {
-        self.run_registered(self.track(), job).await
+        let _running = self.track();
+        if self.stopping() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = self.stopped() => None,
+            out = job => Some(out),
+        }
     }
 
     /// Like [`Stop::run`], for a job already counted by `running` (from [`Stop::track`]). Count a
