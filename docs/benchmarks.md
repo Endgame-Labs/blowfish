@@ -25942,16 +25942,16 @@ it is under `exact_fetch_rows`, so it fetches and ranks those rows exactly (2.5 
 
 **What it probes.** 100 queries per filter, one at a time, warm. "Probed" is the clusters the plan picks. "Allowed per cluster" is allowed
 rows divided by probed clusters. "Need" is how many of the nearest probed clusters (in distance order) hold today's final top 10, an
-oracle count that no query can know in advance. `scan` is the scan stage alone.
+oracle count that no query can know in advance. Scan ms is the scan stage alone (the difference of two cumulative stage times).
 
 | Filter | Path | Clusters probed (of 4,985) | Allowed per cluster | Need p50 / p90 / max | Allowed rows scanned, probed vs need p50 | Scan ms (p50) | Recall@10 of the 100 |
 |---|---|---|---|---|---|---|---|
-| len_bucket < 50 (50%) | IVF | 852 | 101 | 29 / 238 / 658 | 85,692 vs 3,854 | 3.2 | 0.998 |
-| lang = de (20%) | IVF | 1,867 | 107 | 50 / 307 / 966 | 200,000 vs 3,448 | 3.4 | 1.000 |
+| len_bucket < 50 (50%) | IVF | 852 | 101 | 29 / 238 / 658 | 85,692 vs 3,854 | 1.9 | 0.998 |
+| lang = de (20%) | IVF | 1,867 | 107 | 50 / 307 / 966 | 200,000 vs 3,448 | 2.9 | 1.000 |
 | bucket < 50 (5.1%) | IVF | 4,371 | 11.7 | 44 / 441 / 1,271 | 51,035 vs 511 | 5.4 | 1.000 |
 | bucket < 10 (1.1%) | IVF | 2,854 | 3.9 | 87 / 415 / 1,227 | 11,057 vs 328 | 3.2 | 1.000 |
-| bucket = 7 (0.1%) | exact fetch of 988 rows | none | none | none | 988 | 0.9 | 0.999 |
-| lang = de and bucket < 50 (1.0%) | IVF | 1,035 | 10.0 | 59 / 216 / 669 | 10,314 vs 559 | 2.4 | 1.000 |
+| bucket = 7 (0.1%) | exact fetch of 988 rows | none | none | none | 988 | 0.8 | 0.999 |
+| lang = de and bucket < 50 (1.0%) | IVF | 1,035 | 10.0 | 59 / 216 / 669 | 10,314 vs 559 | 2.1 | 1.000 |
 
 **Why the default overprobes.** `pick_clusters` (`crates/bf-engine/src/ann_dir.rs`) fixes the probe count before it scans anything:
 the base budget times `filtered_probe_scale`, about `1 / selectivity` plus a survivor-variance margin, capped at the cluster count. For
@@ -25988,9 +25988,8 @@ speed rule that changes answers on some queries, which this round excluded. It m
 `bucket < 50` (against today's 1.000) at 901 q/s. This is the open design question for Kyle: whether to accept a rule that trades up to 0.01 recall
 at the selective filters for about 4 times the throughput, or none.
 
-**Against Qdrant and OpenSearch (NB1 numbers).** Qdrant's filterable HNSW costs about `ef` graph hops whatever the filter, plus a switch to
-an exact scan through the payload index when the filter is tiny, which is why its q/s grows as the filter narrows (4,191 at 5 percent,
-8,126 at 0.1 percent) and it needs no per-cluster budget. OpenSearch with `filtered_exact_search_threshold` scans every allowed row exactly
+**Against Qdrant and OpenSearch (NB1 numbers).** Qdrant's filterable HNSW costs about `ef` graph hops whatever the filter, and its q/s grows as the filter narrows (4,191 at 5 percent,
+8,126 at 0.1 percent), with no per-cluster budget to size. OpenSearch with `filtered_exact_search_threshold` scans every allowed row exactly
 below the threshold: that is the same shape as blowfish's default (all allowed rows' codes, all clusters), and it measured 366 q/s at 5 percent
 (blowfish default 228, strong) and 1,431 at 1 percent, with recall 1.000 on both, so blowfish's default is an exact-scan strategy with a
 slower scan, not a broken one. Neither engine gets its speed from a lower bound that blowfish lacks.
