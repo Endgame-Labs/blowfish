@@ -682,9 +682,10 @@ async fn subtract_shadowed(
     terms: &QueryTerms,
     stats: &mut NamespaceStats,
 ) -> Result<BTreeMap<String, roaring::RoaringBitmap>, ApiError> {
+    let shadowed = &state.shadowed;
     let removed = futures::future::try_join_all(state.segments.iter().map(|seg| async move {
         let (rows, live) = tokio::try_join!(
-            segment::lookup_many(store, seg, &state.shadowed),
+            segment::lookup_many(store, seg, shadowed),
             segment::live(store, seg),
         )?;
         let rows = rows & live;

@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Bulk ingest with indexing off is 1.87 times faster, and 1.13 times faster end to end at 16 clients, because a commit no longer copies the whole unindexed tail.** Publishing a write used to deep-copy the namespace's unindexed rows (the document, mark, and shadow maps) and then drop the old copy: 14 ms per 5,000-row commit at 100,000 rows in the tail, 70 ms at 700,000, with the commit's lock held the whole time, which capped writers at about 25K rows per second whatever the CPU. The tail is now held in persistent maps, so a commit shares the earlier rows (replay at 800,000 rows falls from 70 to 2.4 ms), and the commit's byte count comes from the vector strings' lengths instead of serializing the entry a second time (45 to 4 ms). On the W16 load (800,000 rows, 5,000-row bodies of 1,024-dimension f16, 16 clients) ingest alone goes from 22.9K to 43.0K rows per second with write p90 0.41 times, and end to end from 27.4K to 31.0K rows per second with p90 unchanged and 1.16 times the peak memory. Documents and query results are identical. No setting and no format change. See Round W17 in `docs/benchmarks.md`.
+
 ### Fixed
 
 - **Under a 12 GiB memory limit or less, queries on a large namespace ran on the plain reader instead of the compiled tier, because the tier (0.9 GB for 2.68M 1,024-dimension rows) was held to three eighths of the decoded cache and refused.** The compiled tier now has its own pool, the whole decoded budget (a quarter of the limit), and its exact-vector cache takes what is left beside the codes. On 2.68M NQ rows at 16 clients, 8 GiB goes from about 300 q/s to 1,489, and 4 GiB from 279 to 1,488, the same as with 24 GiB (1,482), with the same top 10 for 1,000 queries. Details are in [Round MC1](docs/benchmarks.md).

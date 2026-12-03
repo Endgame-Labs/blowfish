@@ -98,6 +98,10 @@ impl WalEntry {
         let (json, version) = self.to_json()?;
         encode_payload(&json, version)
     }
+    /// The length of `serde_json::to_vec(self)`, counted without building it.
+    pub fn json_len(&self) -> u64 {
+        packed::json_len(self)
+    }
     /// The entry's JSON and the encoding version that reads it back: f16 vectors are packed
     /// when the entry is too large to stay inline and every one of them packs exactly.
     fn to_json(&self) -> Result<(Vec<u8>, u8), Error> {
@@ -141,19 +145,7 @@ static DECODERS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLo
 });
 /// The length `serde_json::to_vec(entry)` would have, without building it.
 fn json_len(entry: &WalEntry) -> u64 {
-    struct Count(u64);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len() as u64;
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, entry).expect("WAL serializes");
-    count.0
+    entry.json_len()
 }
 /// A replayed entry with its serialized size, counted once where it was decoded.
 #[derive(Debug, Clone)]
