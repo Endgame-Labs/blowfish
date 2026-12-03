@@ -25702,3 +25702,39 @@ Advisor idea: C58's pacing (background staging reads one at a time while any for
 | unpaced, pair 2 | 97 s | 152 / 199 | 138 | 143.3 |
 
 Unpaced, the tails land in 99 s instead of 172 s (means), but query latency does not move: p50 from 30 to 200 s is 161.7 against 162.9 ms, and the 15-minute mean is 152.8 against 154.2 ms, inside the plus or minus 12 percent spread between pairs. The premise did not reproduce: under load, v0.1.121's tails landed in 154 to 189 s, not 386 s, and on this instance a fully staged query (148 ms) is barely faster than a codes-staged one. Nothing was built, and the temporary switch was not kept.
+
+## Round SC1: a sole writer answers strong queries without the WAL probe (strong 1-client p50 falls from about 10 ms to about 3 ms, level with eventual)
+
+**Question.** PL1 found warm vector p50 flat at about 10 ms across probe counts, and a 16-client rate of 966 q/s against Qdrant's 4,441. The suspect was the strong-consistency WAL probe: an S3 `HEAD` of the next WAL slot (about 8 ms in-region) before every strong query (`Engine::fresh_state` and `snapshot_hinted`).
+
+**What already existed.** Two things the brief asked about are already in the engine:
+
+- *Probe sharing* (`wal_probe.rs`): at most one probe per namespace is in flight on a cheap store, a joiner waits for the next round, and on a slow store probes start on a tick. Every probe starts after every query it serves arrived, so it is correct under several writers.
+- *Overlap*: a query with a resident checkpoint searches concurrently with the probe, so a strong query costs the larger of the two, not their sum.
+
+So a multi-writer strong query costs one `HEAD` time at least. A probe must start after the query arrives, so sharing cannot go below it, and 16 clients cannot exceed 16 / 8 ms = 2,000 q/s with an 8 ms `HEAD`. Locally, with 8 ms injected on `HEAD` and `GET`, today's multi-writer strong gives 1,268 q/s and eventual gives 2,047, so "2 times today" is out of reach (the ceiling is 1.6 times). Nothing was added for multi-writer.
+
+**What was built.** A single-writer server skips the probe. `Storage::is_sole_writer()` is true when the store runs in single-writer mode, is writable, and its heartbeat is still being refreshed. The contract (DESIGN §5.6) is that exactly one process writes the prefix, and other processes are `--read-only` replicas. Such a server's state is the whole log, because every WAL slot is appended by its commit worker, which applies the slot to the state before it acknowledges the write. The skip applies only while the state was committed or refreshed in the last 5 seconds (`SOLE_WRITER_TRUST`). Every path that leaves a committed slot unapplied pushes that clock back a minute, so the next query catches up from the log as it did before. A query older than the window takes the ordinary probe once, which refreshes the clock. Read-only replicas, and servers in multi-writer mode, are unchanged.
+
+**Local, 100K 64-d cosine ANN, 8 ms on every `HEAD` and `GET`** (`crates/bf-engine/examples/sc1_probe.rs`, same answers in every arm):
+
+| Arm | 1-client p50 ms | 16-client q/s |
+|---|---:|---:|
+| strong, multi-writer (today) | 9.6 | 1,268 |
+| strong, single-writer, today | 9.6 | 1,428 |
+| eventual | 4.6 | 2,047 |
+| strong, single-writer, probe skipped | 2.1 | 2,974 |
+
+**EC2, one m7gd.2xlarge (Graviton3, us-west-2), real S3 in the same region, 1M 128-d cosine ANN rows, 12 s per cell, two rounds, same binary** (the mode selects the path, so the multi-writer row is today's behavior):
+
+| Arm | 1-client p50 / p90 ms | 16-client q/s |
+|---|---|---:|
+| strong, multi-writer (today) | 10.10 / 13.60 and 9.85 / 12.56 | 1,485 and 1,581 |
+| strong, single-writer, probe skipped | 2.90 / 3.09 and 2.96 / 3.16 | 1,758 and 1,790 |
+| eventual | 2.82 / 2.99 and 2.77 / 2.94 | 1,771 and 1,804 |
+
+At 1M rows the search itself is the limit at 16 clients (eventual 1,771 to 1,804 q/s), and the skip reaches it (1,758 to 1,790). Instance time was about 20 minutes, terminated, with no leftover bucket prefix, key pair, or security group.
+
+**Tests** (`crates/bf-engine/tests/sole_writer.rs`): a sole writer issues no WAL `HEAD` across 38 write-then-query pairs and reads each of its writes; two multi-writer engines each see the other's acknowledged writes and still probe; a read-only replica of a sole writer still probes and sees every write; and four readers racing a writer never see a state older than the last acknowledged write, in both modes.
+
+**Gaps.** The window expiry and the unapplied-slot recovery are argued from the code, not exercised by a test (the first needs a 5 s wait, the second a fault in the replay). Multi-writer strong stays at one `HEAD` time per query.
