@@ -515,6 +515,7 @@ impl Engine {
             self.0.config.max_unindexed_bytes,
         );
         !tier(&state, &self.0.config, false, &protected, bulk).is_empty()
+            || needs_rebuild(&state)
             || needs_text_upgrade(&state)
             || crate::slab_rows::needs(&state.ann_tiers)
             || crate::vector_locator::needs_retirement(&state, &protected)
@@ -642,9 +643,9 @@ impl Engine {
                 self.prime(ns).await;
             }
         }
-        if !quiet {
-            self.consider_recluster(ns).await;
-        }
+        // Local decisions only (a build starts or retries only when its own clock says so), and
+        // a namespace with no tier yet looks idle to the WAL probe: its build still has to start.
+        self.consider_recluster(ns).await;
         let pending = !sweep.upgraded.lock().is_ok_and(|u| u.contains(ns));
         // Segments this process built from an empty namespace are in the current layout.
         if pending && fresh && worked {
@@ -924,21 +925,7 @@ impl Engine {
                 return Ok(false);
             }
             let row_maps = crate::slab_rows::needs(&state.ann_tiers) || missing_map.is_some();
-            let will_rebuild = state.segments.iter().any(|seg| {
-                state
-                    .schema
-                    .keys()
-                    .chain(seg.schema.keys())
-                    .any(|name| !segment::seg_text_matches(seg, &state.schema, name))
-                    || seg.schema.iter().any(|(name, old)| {
-                        state.schema.get(name).is_none_or(|new| {
-                            old.filterable != new.filterable
-                                || old.fuzzy != new.fuzzy
-                                || old.regex != new.regex
-                                || old.glob != new.glob
-                        })
-                    })
-            });
+            let will_rebuild = needs_rebuild(&state);
             let will_compact = tier(&state, &self.0.config, force, &protected, bulk(&state));
             let upgrade = needs_text_upgrade(&state)
                 || (row_maps || crate::vector_locator::needs_retirement(&state, &protected))
@@ -983,21 +970,7 @@ impl Engine {
         // A recluster build waits between slabs while this runs.
         let _indexing = crate::auto_recluster::indexing();
         let mut state = state;
-        let rebuild = state.segments.iter().any(|seg| {
-            state
-                .schema
-                .keys()
-                .chain(seg.schema.keys())
-                .any(|name| !segment::seg_text_matches(seg, &state.schema, name))
-                || seg.schema.iter().any(|(name, old)| {
-                    state.schema.get(name).is_none_or(|new| {
-                        old.filterable != new.filterable
-                            || old.fuzzy != new.fuzzy
-                            || old.regex != new.regex
-                            || old.glob != new.glob
-                    })
-                })
-        });
+        let rebuild = needs_rebuild(&state);
         // A chunked statistics object is updated by streaming it (see `text::merge_text_stats`),
         // so the per-term map never enters memory. A rebuild, which recomputes every statistic,
         // and the legacy whole-object format load it completely.
@@ -1745,6 +1718,25 @@ fn bulk_wait(state: &NamespaceState, config: &EngineConfig, tail_age: Duration) 
             .signed_duration_since(state.updated_at)
             .to_std()
             .is_ok_and(|since| since < Duration::from_secs(1))
+}
+/// Whether a segment's indexes no longer match the namespace schema (a text or filter setting
+/// changed, or an index format moved on), so a pass rebuilds its segments.
+fn needs_rebuild(state: &NamespaceState) -> bool {
+    state.segments.iter().any(|seg| {
+        state
+            .schema
+            .keys()
+            .chain(seg.schema.keys())
+            .any(|name| !segment::seg_text_matches(seg, &state.schema, name))
+            || seg.schema.iter().any(|(name, old)| {
+                state.schema.get(name).is_none_or(|new| {
+                    old.filterable != new.filterable
+                        || old.fuzzy != new.fuzzy
+                        || old.regex != new.regex
+                        || old.glob != new.glob
+                })
+            })
+    })
 }
 fn needs_text_upgrade(state: &NamespaceState) -> bool {
     state.segments.iter().any(|seg| {
