@@ -7,6 +7,7 @@ use bf_vector::{
     warm_graph::{HotCancellation, HotGraph, HotGraphBuilder, HotScratch},
 };
 use bf_wal::{SlabSet, Wal};
+use futures::StreamExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -15,7 +16,18 @@ use std::{
     },
     time::{Duration, Instant},
 };
+/// How long a tier must have been queried before its graph is built, unless the work it has cost
+/// already says to build sooner (see [`SPEND_SHARE`]).
 const DWELL: Duration = Duration::from_secs(600);
+/// The shortest dwell, however hot the tier: a burst shorter than this never starts a build.
+const MIN_DWELL: Duration = Duration::from_secs(60);
+/// A tier whose queries have already cost this share of its build's estimated CPU (a row costs
+/// 0.001 s) has earned the graph without waiting out [`DWELL`] (Round F2). The wait protects against
+/// building for a burst, and a burst that has spent a quarter of the build is already most of the way
+/// to paying for it; the forecast gate still has to clear. A 1,000,000-row tier under 800 queries a
+/// second of 2.4 ms each spends that in about 2 minutes instead of 10, and a quiet tier still waits the
+/// full dwell.
+const SPEND_SHARE: f64 = 0.25;
 const IDLE: Duration = Duration::from_secs(1800);
 const RETRY: Duration = Duration::from_secs(1800);
 /// How soon a tier that found the one build slot busy (or a recluster running) asks again. Not a
@@ -447,6 +459,8 @@ struct Heat {
     last: Instant,
     rate: f64,
     ivf_seconds: f64,
+    /// CPU seconds the tier's queries have cost since `first` (reset with it).
+    spent: f64,
     /// The effort this tier's graph last served at, or its replaced tier's: the first effort a
     /// new graph for the same vectors tries (Round G40).
     effort: Option<usize>,
@@ -464,12 +478,19 @@ impl Heat {
             last: now,
             rate: 0.,
             ivf_seconds: 0.,
+            spent: 0.,
             effort: None,
             retry: now,
             rebuild: false,
             building: None,
             ready: None,
         }
+    }
+    /// Whether the tier has been queried long enough to build: the whole dwell, or at least
+    /// [`MIN_DWELL`] and queries that have cost [`SPEND_SHARE`] of the build's `estimate` (CPU seconds).
+    fn dwelled(&self, now: Instant, estimate: f64) -> bool {
+        let age = now.duration_since(self.first);
+        age >= DWELL || (age >= MIN_DWELL && self.spent >= estimate * SPEND_SHARE)
     }
     fn rate_at(&self, now: Instant) -> f64 {
         self.rate * (-now.saturating_duration_since(self.last).as_secs_f64() / 900.).exp()
@@ -480,7 +501,9 @@ impl Heat {
         let dt = now.duration_since(self.last).as_secs_f64();
         if dt > 60. {
             self.first = now;
+            self.spent = 0.;
         }
+        self.spent += seconds;
         self.rate = self.rate_at(now) + 1. / 900.;
         self.ivf_seconds = if self.ivf_seconds == 0. {
             seconds
@@ -496,6 +519,7 @@ struct Inherited {
     last: Instant,
     rate: f64,
     ivf_seconds: f64,
+    spent: f64,
     effort: Option<usize>,
 }
 /// Engine/backend ownership is implicit in this private cache. Scoped engines get separate caches.
@@ -1057,6 +1081,7 @@ impl Cache {
                             last: h.last,
                             rate: h.rate,
                             ivf_seconds: h.ivf_seconds,
+                            spent: h.spent,
                             effort: h.effort,
                         },
                     ),
@@ -1286,9 +1311,17 @@ impl Cache {
             else {
                 break 'eligible None;
             };
-            if q.filters.is_some()
-                || q.total().unwrap_or(10) == 0
-                || q.total().unwrap_or(10).saturating_add(q.offset) > MAX_K
+            // A filtered query is demand too (Round F2): a ready graph answers it by the code scan
+            // or the post-filtered walk, so a namespace that is only ever queried with filters
+            // earns its graph like any other. The bank keeps its vector without the filter.
+            let wanted = q.total().unwrap_or(10).saturating_add(q.offset);
+            if q.total().unwrap_or(10) == 0
+                || wanted
+                    > if q.filters.is_some() {
+                        SCAN_MAX_K
+                    } else {
+                        MAX_K
+                    }
                 || vector.iter().all(|x| *x == 0.)
                 || state.metric != DistanceMetric::CosineDistance
             {
@@ -1334,6 +1367,7 @@ impl Cache {
                         heat.last = old.last;
                         heat.rate = old.rate;
                         heat.ivf_seconds = old.ivf_seconds;
+                        heat.spent = old.spent;
                         heat.effort = old.effort;
                     }
                     entries.insert(key.owned(), heat);
@@ -1348,17 +1382,17 @@ impl Cache {
                     h.ivf_seconds
                 };
                 h.observe(now, baseline);
+                // Initial scheduling is an estimate. Installation and calibration use the
+                // actual measured construction cost and namespace query costs below.
+                let estimate = set.rows() as f64 * 0.001;
                 if (h.ready.is_some() && !h.rebuild)
                     || h.building.is_some()
                     || now < h.retry
-                    || now.duration_since(h.first) < DWELL
+                    || !h.dwelled(now, estimate)
                 {
                     continue;
                 }
-                // Initial scheduling is an estimate. Installation and calibration use the
-                // actual measured construction cost and namespace query costs below.
                 let forecast = h.rate * 86400. * h.ivf_seconds * 0.5;
-                let estimate = set.rows() as f64 * 0.001;
                 if forecast >= 2. * estimate {
                     let c = HotCancellation::default();
                     h.building = Some(c.clone());
@@ -2145,6 +2179,10 @@ struct Built {
     _slot: BuildSlot,
     _running: crate::stop::Running,
 }
+/// The most leaf-cluster reads in flight while a graph's source is read, and the most bytes they
+/// hold between them (the window is the smaller of this count and the bytes over the widest cluster).
+const SOURCE_READ_AHEAD: usize = 16;
+const SOURCE_READ_BYTES: usize = 32 << 20;
 async fn read_source(
     engine: &Engine,
     set: &SlabSet,
@@ -2184,34 +2222,49 @@ async fn read_source(
                 "warm graph source unavailable or cancelled",
             ));
         }
-        for cluster in 0..source.cluster_count() {
+        // One ranged read per leaf cluster (about 400 KB at 1,024 dimensions), and a tier has
+        // thousands of them: read serially from object storage, each waited out its own round
+        // trip (182 s of wall for 14 s of CPU on 1M rows, Round F2). A window of reads is in
+        // flight at once instead, in order (`buffered`), so the builder still sees the clusters
+        // in the same order; the window shrinks with the largest cluster to bound the bytes held.
+        let clusters = source.cluster_count();
+        let widest = (0..clusters)
+            .map(|cluster| source.cluster_rows(cluster))
+            .max()
+            .unwrap_or(0);
+        if widest.saturating_mul(dims * 2) > 64 << 20 {
+            return Err(ApiError::new(
+                503,
+                "warm graph source unavailable or cancelled",
+            ));
+        }
+        let window = (SOURCE_READ_BYTES / widest.saturating_mul(dims * 2).max(1))
+            .clamp(1, SOURCE_READ_AHEAD);
+        let mut reads = futures::stream::iter(0..clusters)
+            .map(|cluster| source.read_cluster_rows(cluster))
+            .buffered(window);
+        let mut cluster = 0u32;
+        while let Some(read) = reads.next().await {
             if cancel.cancelled() || engine.0.stop.stopping() {
                 return Err(ApiError::new(
                     503,
                     "warm graph source unavailable or cancelled",
                 ));
             }
-            if source.cluster_rows(cluster).saturating_mul(dims * 2) > 64 << 20 {
-                return Err(ApiError::new(
-                    503,
-                    "warm graph source unavailable or cancelled",
-                ));
-            }
-            let (ids, packed) = source
-                .read_cluster_rows(cluster)
-                .await
-                .map_err(segment::index_error)?;
+            let (ids, packed) = read.map_err(segment::index_error)?;
             locations.extend(
                 ids.iter()
                     .enumerate()
-                    .map(|(ordinal, &row)| (row, [slab_id as u32, cluster as u32, ordinal as u32])),
+                    .map(|(ordinal, &row)| (row, [slab_id as u32, cluster, ordinal as u32])),
             );
+            cluster += 1;
             builder
                 .append(&ids, &packed, &|| {
                     cancel.cancelled() || engine.0.stop.stopping()
                 })
                 .map_err(segment::index_error)?;
         }
+        drop(reads);
         let context = read_cache::ReadContext {
             admit: false,
             ..read_cache::ReadContext::new(engine.0.read_cache.clone())
