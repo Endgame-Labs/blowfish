@@ -26175,3 +26175,93 @@ No engine here loads the whole collection before its first answer.
 2. **Memory caps:** throughput drops from 966 to 277 q/s at 8 GiB and stays there at 4 GiB, and it needs about 10 GiB of cgroup unconstrained here.
 3. **Warm BM25:** 10 ms p50 versus 1.7 ms for OpenSearch and 1.2 ms for Qdrant.
 4. **Upsert:** 112 ms p50 against 2 to 25 ms for the local-disk engines (a design cost; the p90 of 285 ms is worth a look).
+
+## Round MT1: 10,000 tenants, indexing that keeps up and memory that stays small (EC2)
+
+NB3 loaded 10,000 namespaces (987,288 rows, a Zipf-like mix: 100 tenants of 2,000 to 3,000 rows, 900 of 300 to 540, and 9,000 of 20 to 60) into one m7gd.2xlarge on real S3, and found three things: segments covered only 259K of the rows after 40 minutes (about 8K rows per minute), RSS was 7.3 GB after the load, and the long-tail p90 was 63 ms against 11 ms at p50. This round measured why, fixed the causes with no new setting, and confirmed on EC2.
+
+### Step 1: reproduce and find the causes
+
+A file store hides the problem (all 199,452 rows of a 2,000-tenant copy were indexed 100 s after the load, with 318 MB of RSS), because the cost is object-store round trips. So the first tool is a store that delays every request: `bf-storage` has a non-default cargo feature, `bench-latency`, that reads `BF_BENCH_STORE_LATENCY_MS` for a `file://` store (it is not in release builds, and it is not a setting). With 25 ms per request, on this VM, with NB3's harness (`bench/tenants/` on branch `wt/nb3`) over synthetic vectors of NB3's shape (2,000 tenants in the same 1:9:90 mix: 20 of 2,000 to 3,000 rows, 180 of 300 to 540, 1,800 of 20 to 60):
+
+| | rows indexed | note |
+|---|---:|---|
+| v0.1.121, 25 ms per request | 30,000 of 199,452 after 6.5 minutes | 55 rows/s, a flat 48 requests/s |
+| this round's build, same setup | all 199,452, 50 s after the load ended | RSS 547 MB |
+
+**Indexing throughput.** `index_loop` visited one namespace at a time and awaited everything for it: `adopt_early` (once), `index_namespace`, `consider_recluster`, the vector-layout survey, and, every 60 s, `collect_garbage`. A pass for a 20-to-60-row namespace is about two dozen dependent round trips (the latest manifest, the claim publication, the lease, the segment, ANN, and statistics uploads, and the final publication), so the sweep did one request at a time. It was not a per-namespace minimum batch (`index_rows` 1,000, 8 MiB, or 5 s of age, so a small tenant waits 5 s, once) and not the ANN build (30 rows is microseconds): the cost is waiting. The idle namespaces were not free either: any namespace whose state was older than `index_age` fell through to `catch_up_prefix`, a LIST, and the 60 s GC pass (LIST, manifest read, catch-up) ran on every namespace inline, so at 10,000 tenants the GC alone is over 1,000 s of sequential waiting per 60 s.
+
+**Where the RSS goes.** Not the per-namespace tables: at 14K of 199K rows indexed the heap was 1.43 GB with a 16 MB cache, which is the unindexed tail, about 7.7 KB per row resident (a 1,024-d vector held as f32 in a `Document`, the text, and the id maps; keeping tail vectors as f16 would halve it, a separate change). NB3's 7.3 GB was mostly the 730K rows still waiting in the WAL tail. After indexing, the per-namespace floor is small (see the EC2 table). The second finding was larger than expected and is below: index passes were filling the block cache.
+
+**What the long-tail p90 is.** NB3's long-tail mix is 80 percent hot and 20 percent spread over 9,900 tenants, so about 20 percent of tail queries are a tenant's first touch (9,900 first touches among 50,000 tail queries in 20 minutes), and the tail p90 sits near the first-touch p50. On an indexed tiny namespace a first touch is a chain of three dependent round trips (the WAL probe, the ANN cluster read, and the rerank vector read, traced with `BF_TRACE_STAGES`: 26 + 27 + 27 ms at 25 ms per request, 85 ms), against one for a repeat (the probe, answered from cache). On EC2 it was 79 ms (p50) for a first touch and 10.8 ms for a repeat.
+
+**Do tiny namespaces need an index at all?** They are served from the tail in microseconds, so correctness never needed one; the index is what the 7.7 KB per row tail is evicted into. With indexing no longer lagging, the resident tail disappears quickly, and I did not add a compact-file serving path.
+
+### Changes (no new setting)
+
+All in `bf-engine`'s indexer unless noted.
+
+- **Concurrent per-namespace passes.** A namespace's work runs in its own task, at most one at a time per namespace (so its publications stay in order), bounded by `pass_concurrency`: the store's connection budget (`fetch_concurrency`, 512 by default) divided by the 8 requests a pass can have in flight at its peak, so a full set of passes fills the connection pool and cannot exceed it (64 by default). CPU stays bounded by the shared build pool. Memory is bounded by a byte budget: a pass takes its tail's bytes (at most half of `max_unindexed_bytes`) from a budget of `max_unindexed_bytes`, so one large namespace builds under the same memory bound a lone pass always had, and many small ones run beside it. The budget counts the build's working set; the block caches have their own budgets, and passes no longer fill them (below).
+- **Work first.** Namespaces with known local work (tail rows, a backlog, a compaction, an upgrade, a waiting recluster build) and a namespace's first read from the store go first.
+- **An idle namespace costs one HEAD, not a pass.** The rest are checked for another writer in rotation at 100 checks a second in total (at most 15 cents an hour of S3 requests), each a HEAD of the next WAL slot (the probe a strong query uses); only a hit runs a pass. A node with up to 500 namespaces still checks each one every `index_age`. Before this, each idle namespace was a whole pass of requests (a measured 570 LISTs a second at 100 visits a second, 10 requests per visit) per sweep.
+- **Garbage collection is paced.** A round (and the look for namespaces other nodes created) starts every half retention, and its namespaces are collected over the round, instead of every namespace every 60 s inline.
+- **The vector-layout survey** runs 4 at a time and is skipped for namespaces this process builds from empty (their segments are already in the current layout).
+- **Index passes read without admitting** (`ReadContext.admit` false). A pass reads each segment once, to merge it or fold in its statistics, and then retires or rewrites it, so nothing it reads is worth a place in the block caches. Admitting them put 2 GB of one-pass blocks in the memory tier at 10,000 tenants, which was most of the RSS after indexing (3.96 GB, against 1.04 GB without).
+- **Small namespaces are primed after their first pass.** One nearest-neighbor query (and one text query for full-text attributes) on a namespace of at most 1,024 rows, run in a priming context: its reads write the **disk** block cache only (`RangeReader::warm_disk`: no memory admission, no promotion, no second-fetch rule) and no decoded value is kept, so priming does not grow the process. A first query then costs one round trip, like a repeat. It needs a disk cache (without one, nothing is primed) and stops at an eighth of its budget. An earlier version that primed into memory made the tail p90 15.6 ms but left 6.2 GB of RSS after indexing, which is why this goes to disk.
+- **Metrics:** `blowfish_indexer_visits_total{class}` (index, poll, collect) and `blowfish_indexer_passes_total`.
+
+### EC2 confirmation
+
+One on-demand m7gd.2xlarge (Graviton3, 8 vCPUs, 32 GB, local NVMe), Ubuntu 24.04, us-west-2, a private prefix in an S3 bucket in the same region, NB3's dataset and harness (`bench/tenants/` on branch `wt/nb3`, 10,000 tenants, 987,288 rows, 1,024-d f16 cosine plus text). The server ran on CPUs 0 to 5 with the NVMe block cache (`--cache-disk-dir`), the harness on CPUs 6 and 7, closed loop with 4 clients, as in NB3's `run.sh` (without its 24 GiB cgroup cap: the box has 32 GB and RSS never passed 8 GB, the baseline's peak at 7.98 GB). The baseline is main at 760d57f (v0.1.121, the build NB3 measured) built on the same box, so the pairs are on one instance.
+
+| | Pass line | NB3 (v0.1.121, 20 minutes of traffic) | Baseline on this box (v0.1.121, 5 minutes of traffic) | MT1 (20 minutes of traffic) |
+|---|---|---|---|---|
+| All 10,000 tenants indexed, after the load ends | within 15 minutes | 259K of 987K rows after 40 minutes | 17,474 rows 45 s after the load, 49,832 after 5 minutes | **140 s** (all 987,288 rows in segments) |
+| RSS after load and indexing | at most 3.65 GB | 7.3 GB after the load, 6.1 GB after 40 minutes | 7.3 GB after the load (7.9 GB at the end of the traffic) | **1.02 GB** (3.5 GB at the load's end, while indexing ran) |
+| Long-tail p50 / p90 | p90 at most 25 ms | 11.2 / 63.1 ms | 11.4 / 21.0 ms | **10.2 / 14.1 ms** (76,453 tail queries) |
+| Hot p50 / p90 | | 12.2 / 28.9 ms | 24.7 / 31.5 ms | 10.2 / 14.4 ms |
+| Throughput, 4 clients, closed loop | | 210 q/s | 176 q/s | 320 q/s |
+| recall@10, hot and tail | | 1.00, 1.00 | | 1.00, 1.00 |
+| New tenant 10,001 (40 rows): create and fill, then first query | | 0.10 s | | 0.12 s, then 11.8 ms |
+| New tenant 10,002 (2,500 rows) | | | | 0.52 s, then 24.6 ms |
+
+The baseline's 5-minute tail p90 (21 ms) is low because at that point it still serves nearly every tenant from the in-memory WAL tail; each tenant its sweep has indexed since then costs a first touch three round trips, which is what NB3's 20-minute run saw (63 ms). The baseline's hot p50 is higher than NB3's for the same reason it is busy: its indexer is building the 100 largest tenants while the traffic runs.
+
+The load itself takes the same 90 s (91.1 s against 93.9 s). MT1's RSS after 20 minutes of traffic was 6.05 GB: queries fill the memory block cache (a quarter of the machine's memory by default), as they always did; the pass line is RSS after load and indexing. Peak RSS during the load and indexing was 3.5 GB, at the load's last tenant.
+
+How the number moved, one change at a time (each a full 10,000-tenant run on the same box; the tail is from the traffic phase of that run):
+
+| Build | Drained after the load | RSS after indexing | Tail p50 / p90 |
+|---|---:|---:|---:|
+| Concurrent passes only | 216 s | 3.96 GB | 71.9 / 112.6 ms (300 s run) |
+| plus passes that read without admitting | 206 s | 1.04 GB | not run |
+| plus HEAD polls and paced GC, priming into memory | 135 s | 6.2 GB | 10.4 / 15.6 ms |
+| plus priming into the disk cache only (this round) | 140 s | 1.02 GB | 10.2 / 14.1 ms |
+
+Object-store requests for the load and the indexing of the 10,000 tenants: about 680,000 in all (179,689 PUTs, 138,276 LISTs, 192,365 not-found GETs for WAL probes, 99,631 ranged GETs and 40,000 GETs (the priming reads included), and 27,665 HEADs), about 68 per tenant. After that an idle node makes one HEAD per namespace per rotation, 100 a second at most.
+
+### No regression on a single namespace
+
+The same box, one namespace loaded with the W13 harness's loader (`write_admission.py`, 100 bodies of 5,000 rows, 500,000 rows of the NB3 vectors, 1,024-d f16 cosine, the final strong `Count` equal to the rows sent), then 800 warm top-10 ANN queries (the first 200 discarded). Arms alternate.
+
+| Clients | Arm | Runs | Load, s (mean) | Rows/s | Peak RSS, GB (mean) | Warm p50 / p90, ms (medians) |
+|---:|---|---:|---:|---:|---:|---:|
+| 4 | v0.1.121 | 2 | 15.7 | 31,800 | 2.38 | 13.2 / 59.5 |
+| 4 | MT1 | 2 | 15.3 | 32,700 | 2.41 | 12.1 / 59.5 |
+| 16 | v0.1.121 | 6 | 12.1 | 41,400 | 3.97 | 12.8 / 57.9 |
+| 16 | MT1 | 6 | 12.1 | 41,400 | 3.78 | 12.0 / 60.2 |
+
+Single loads vary by about 15 percent here (16 clients: 10.9 to 13.1 s on the baseline, 10.6 to 15.0 s on MT1), so the 16-client rows are six runs each, and they match. Every run's final `Count` was 500,000.
+
+Top-10 lists were compared across arms for the first 100 queries: overlap was 0.944 to 0.951 between a baseline and a candidate run, and 0.941 between two baseline runs, so the difference between builds is the run-to-run difference that segment boundaries cause (W13 saw the same). The NQ warm benchmark itself was not re-run (it needs the 2.68M-row fixture); the warm query row above is the stand-in, and nothing this round changes the query path except the disk-only priming flag, which is off for every query that is not a priming one.
+
+### Notes
+
+- The unindexed tail holds about 7.7 KB per row because vectors sit as f32 in a `Document` (about 1.43 GB for 185K rows at the first measurement). Keeping tail vectors as f16 would halve it. That mattered here only while the indexer lagged, and is not part of this round.
+- While a tail is young, a namespace is "busy" and the indexer tries it every tick; each attempt before the tail is due costs a LIST (about 27 LISTs per tenant over the whole load). A due-check ahead of the attempt would cut that, with no effect on the results. Not done.
+- A node without a disk cache primes nothing (a first query is cold, as before); a deployment with one gets the 14 ms tail. Priming is once per process and namespace, so a restarted node primes only what it indexes after the restart.
+- `blowfish_indexer_visits_total{class}` and `blowfish_indexer_passes_total` are new metrics.
+
+### Cost
+
+One on-demand m7gd.2xlarge from 04:13 to 06:28 UTC on 2026-12-03 (2.2 hours, about $1.20 at $0.54 an hour) plus 60 GB of gp3, and about $9 of S3 requests (five 10,000-tenant runs at roughly 680,000 requests each, mostly PUTs and LISTs); the `tmp/mt1/` prefix is deleted. The instance, key pair, and security group are terminated and deleted.
