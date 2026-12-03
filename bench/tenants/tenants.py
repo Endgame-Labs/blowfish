@@ -73,7 +73,7 @@ def pid_of(a) -> list[int]:
     if a.container:
         out = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Pid}}", a.container], text=True)
         return [int(out)]
-    return [int(x) for x in a.pid.split(",")] if a.pid else []
+    return [os.getpid() if x == "self" else int(x) for x in a.pid.split(",")] if a.pid else []
 
 
 def descendants(pid: int) -> list[int]:
@@ -121,7 +121,7 @@ def make_engine(a):
     if a.engine == "http":
         from engines import HttpEngine
 
-        return HttpEngine(a.url, a.key)
+        return HttpEngine(a.url, a.key, a.opts.get("metrics", ""), int(a.opts.get("settle_cap", 2400)))
     import engines
 
     return getattr(engines, a.engine_class[a.engine])(a)
@@ -171,10 +171,10 @@ def phase_load(a, data, eng):
     eng.setup()
     with ThreadPoolExecutor(a.workers) as ex:
         list(ex.map(one, order))
-    eng.settle()
+    settle = eng.settle()
     rows = sum(data.sizes[t] for t in range(N))
     emit(a, {"phase": "load", "loaded": done[0], "rows": rows, "seconds": round(time.monotonic() - t0, 1),
-             "samples": samples, "failure": err or None})
+             "samples": samples, "failure": err or None, "settle": settle})
 
 
 def phase_snap(a, data, eng):
@@ -198,7 +198,12 @@ def client(a, p, P, deadline, q):
     seen = set()
     rec = {}
     errors = {}
+    gap = (P / a.rate) if a.rate else 0.0  # seconds between this client's queries
+    nxt = time.monotonic()
     while time.monotonic() < deadline:
+        if gap:
+            nxt += gap
+            time.sleep(max(0.0, nxt - time.monotonic()))
         t, hot = pick(rng, a.tenants, p, P)
         qi = rng.randrange(len(data.q))
         kind = "bm25" if (eng.bm25 and rng.random() < 0.15) else "vec"
@@ -246,7 +251,7 @@ def phase_traffic(a, data, eng):
     hot = [x[0] for k, v in merged.items() if k.startswith("hot|") for x in v]
     tail = [x[0] for k, v in merged.items() if k.startswith("tail") for x in v]
     total = sum(len(v) for v in merged.values())
-    emit(a, {"phase": "traffic", "seconds": round(wall), "queries": total, "qps": round(total / wall, 1),
+    emit(a, {"phase": "traffic", "offered_qps": a.rate or "closed-loop", "seconds": round(wall), "queries": total, "qps": round(total / wall, 1),
              "errors": errors, "hot_all": summarize(hot), "tail_all": summarize(tail), "by_class": out,
              **(snapshot(a) if (a.pid or a.container) else {}),
              **({"client_" + k: v for k, v in inproc.items()} if inproc["rss_mb"] else {})})
@@ -340,6 +345,7 @@ def main():
     ap.add_argument("--phases", default="load,snap,traffic,recall,newtenant,delete")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--clients", type=int, default=4)
+    ap.add_argument("--rate", type=float, default=0, help="offered load in queries per second across all clients (0: closed loop)")
     ap.add_argument("--recall-n", type=int, default=200)
     ap.add_argument("--url", default="http://127.0.0.1:18100")
     ap.add_argument("--key", default="")

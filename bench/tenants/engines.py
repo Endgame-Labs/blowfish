@@ -25,7 +25,9 @@ class HttpEngine:
 
     bm25 = True
 
-    def __init__(self, url, key=""):
+    def __init__(self, url, key="", metrics="", settle_cap=2400):
+        self.settle_cap = settle_cap
+        self.metrics = metrics
         self.u = urlparse(url)
         self.key = key
         self.local = threading.local()
@@ -68,7 +70,28 @@ class HttpEngine:
         pass
 
     def settle(self):
-        pass
+        cap_s = self.settle_cap
+        """blowfish only (--opt metrics=URL): wait until segment building is idle for 60 s."""
+        if not self.metrics:
+            return None
+        import re
+        import urllib.request
+
+        def read():
+            t = urllib.request.urlopen(self.metrics, timeout=30).read().decode()
+            g = lambda n: sum(float(m) for m in re.findall(rf"^{n}(?:{{[^}}]*}})? ([0-9.e+]+)$", t, re.M))
+            return g("blowfish_segment_build_rows_total"), g("blowfish_recluster_running")
+
+        t0 = time.monotonic()
+        last, still = None, 0
+        while time.monotonic() - t0 < cap_s:
+            rows, running = read()
+            still = still + 1 if (rows == last and running == 0) else 0
+            last = rows
+            if still >= 6:
+                break
+            time.sleep(10)
+        return {"settle_s": round(time.monotonic() - t0), "segment_rows_built": last}
 
     def create_fill(self, name, base_id, vecs, texts, batch=1000):
         v32 = np.asarray(vecs, dtype="<f4")
@@ -383,7 +406,7 @@ class OpenSearchEngine:
                     "vector": {"type": "knn_vector", "dimension": 1024, "data_type": "float",
                                "method": {"name": "hnsw", "engine": "faiss", "space_type": "cosinesimil",
                                           "parameters": {"m": 16, "ef_construction": 100,
-                                                         "encoder": {"name": "sq", "parameters": {"type": "fp16"}}}}}}}}
+                                                         "encoder": {"name": "sq", "parameters": {"bits": 16}}}}}}}}
 
     def setup(self):
         self.rest.call("PUT", "/_cluster/settings", json.dumps(
@@ -466,3 +489,136 @@ class OpenSearchSingleEngine(OpenSearchEngine):
     def delete(self, name):
         body = json.dumps({"query": {"term": {"tenant_id": name}}}).encode()
         self.rest.call("POST", f"/{self.IDX}/_delete_by_query?routing={name}&refresh=true&conflicts=proceed", body)
+
+
+class ParadeSingleEngine:
+    """ParadeDB (Postgres with pgvector and pg_search), the recommended shared-table model: one `docs` table with a
+    `tenant_id` column and btree index, a halfvec HNSW index (m 16, ef_construction 64, iterative scan
+    relaxed_order), and a pg_search BM25 index. `--url` is the libpq DSN. Indexes are built in settle()."""
+
+    bm25 = True
+    SHARED = True
+
+    def __init__(self, a):
+        import psycopg
+
+        self.psycopg = psycopg
+        self.dsn = a.url
+        self.local = threading.local()
+        self.ef = int(a.opts.get("ef", 100))
+
+    def _c(self):
+        c = getattr(self.local, "c", None)
+        if c is None:
+            from pgvector.psycopg import register_vector
+
+            c = self.local.c = self.psycopg.connect(self.dsn, autocommit=True)
+            register_vector(c)
+            c.execute(f"SET hnsw.ef_search = {self.ef}")
+            c.execute("SET hnsw.iterative_scan = relaxed_order")
+        return c
+
+    def setup(self):
+        c = self._c()
+        c.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
+        c.execute("DROP TABLE IF EXISTS docs")
+        c.execute("CREATE TABLE docs (id bigint PRIMARY KEY, tenant_id text NOT NULL, embedding halfvec(1024), text text)")
+        c.execute("CREATE INDEX docs_tenant ON docs (tenant_id)")
+
+    def settle(self):
+        c = self._c()
+        c.execute("SET maintenance_work_mem = '4GB'")
+        c.execute("SET max_parallel_maintenance_workers = 6")
+        c.execute("CREATE INDEX docs_hnsw ON docs USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)")
+        c.execute("CREATE INDEX docs_bm25 ON docs USING bm25 (id, text, tenant_id) WITH (key_field = 'id')")
+        c.execute("ANALYZE docs")
+
+    def create_fill(self, name, base_id, vecs, texts):
+        from pgvector import HalfVector
+
+        c = self._c()
+        v = np.asarray(vecs, dtype=np.float16)
+        with c.cursor() as cur:
+            with cur.copy("COPY docs (id, tenant_id, embedding, text) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["int8", "text", "halfvec", "text"])
+                for i in range(len(v)):
+                    cp.write_row((base_id + i, name, HalfVector(v[i].astype(np.float32)), texts[i]))
+
+    def query(self, name, qvec, qtext, kind, k):
+        c = self._c()
+        t = time.perf_counter()
+        if kind == "bm25":
+            c.execute("SELECT id FROM docs WHERE text ||| %s AND tenant_id = %s ORDER BY pdb.score(id) DESC LIMIT %s",
+                      (qtext, name, k)).fetchall()
+        else:
+            from pgvector import HalfVector
+
+            c.execute("SELECT id FROM docs WHERE tenant_id = %s ORDER BY embedding <=> %s LIMIT %s",
+                      (name, HalfVector(np.asarray(qvec, dtype=np.float32)), k)).fetchall()
+        return (time.perf_counter() - t) * 1000, None
+
+    def query_ids(self, name, qvec, k):
+        from pgvector import HalfVector
+
+        c = self._c()
+        t = time.perf_counter()
+        rows = c.execute("SELECT id FROM docs WHERE tenant_id = %s ORDER BY embedding <=> %s LIMIT %s",
+                         (name, HalfVector(np.asarray(qvec, dtype=np.float32)), k)).fetchall()
+        return [r[0] for r in rows], (time.perf_counter() - t) * 1000
+
+    def delete(self, name):
+        self._c().execute("DELETE FROM docs WHERE tenant_id = %s", (name,))
+
+
+class ParadeEngine(ParadeSingleEngine):
+    """ParadeDB, the naive model: one table per tenant, each with its own HNSW and BM25 index. Needs a raised
+    `max_locks_per_transaction`; expect catalog and file-count pressure."""
+
+    SHARED = False
+
+    def setup(self):
+        c = self._c()
+        c.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
+
+    def settle(self):
+        self._c().execute("ANALYZE")
+
+    def create_fill(self, name, base_id, vecs, texts):
+        from pgvector import HalfVector
+
+        c = self._c()
+        c.execute(f'CREATE TABLE "{name}" (id bigint PRIMARY KEY, embedding halfvec(1024), text text)')
+        v = np.asarray(vecs, dtype=np.float16)
+        with c.cursor() as cur:
+            with cur.copy(f'COPY "{name}" (id, embedding, text) FROM STDIN WITH (FORMAT BINARY)') as cp:
+                cp.set_types(["int8", "halfvec", "text"])
+                for i in range(len(v)):
+                    cp.write_row((base_id + i, HalfVector(v[i].astype(np.float32)), texts[i]))
+        c.execute(f'CREATE INDEX ON "{name}" USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)')
+        c.execute(f'CREATE INDEX ON "{name}" USING bm25 (id, text) WITH (key_field = \'id\')')
+
+    def query(self, name, qvec, qtext, kind, k):
+        c = self._c()
+        t = time.perf_counter()
+        if kind == "bm25":
+            c.execute(f'SELECT id FROM "{name}" WHERE text ||| %s ORDER BY pdb.score(id) DESC LIMIT %s', (qtext, k)).fetchall()
+        else:
+            from pgvector import HalfVector
+
+            c.execute(f'SELECT id FROM "{name}" ORDER BY embedding <=> %s LIMIT %s',
+                      (HalfVector(np.asarray(qvec, dtype=np.float32)), k)).fetchall()
+        return (time.perf_counter() - t) * 1000, None
+
+    def query_ids(self, name, qvec, k):
+        from pgvector import HalfVector
+
+        c = self._c()
+        t = time.perf_counter()
+        rows = c.execute(f'SELECT id FROM "{name}" ORDER BY embedding <=> %s LIMIT %s',
+                         (HalfVector(np.asarray(qvec, dtype=np.float32)), k)).fetchall()
+        return [r[0] for r in rows], (time.perf_counter() - t) * 1000
+
+    def delete(self, name):
+        self._c().execute(f'DROP TABLE "{name}"')
