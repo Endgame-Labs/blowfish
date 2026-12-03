@@ -75,8 +75,11 @@ fn rows(rng: &mut Rng, ids: std::ops::Range<u64>) -> Vec<Value> {
             let mut row = json!({"id": id, "title": words(rng, 1, 3), "text": words(rng, 4, 14),
                 "n": id % 5, "vector": vector(rng)});
             // `p` has a few hundred values, and no value at all on every seventh row (read as 0).
+            // `q` is signed, so its term clips the negative values to 0 (`Max` is required around a
+            // signed attribute), and the missing ones read as 0.
             if id % 7 != 0 {
                 row["p"] = json!((id * 37) % 389);
+                row["q"] = json!((id % 8) as i64 - 3);
             }
             row
         })
@@ -115,13 +118,18 @@ fn text_rank(rng: &mut Rng, boost: bool) -> Value {
         6 | 7 => {
             // A boost: both fields plus a weighted attribute (the staged round bounds it by the
             // attribute's largest value).
-            let attribute = *rng.pick(&["p", "p", "n"]);
+            let attribute = *rng.pick(&["p", "p", "n", "q"]);
             let w = *rng.pick(&[0.05, 0.5, 3.0]);
+            let value = if attribute == "q" {
+                json!(["Max", [["Attribute", "q"]]])
+            } else {
+                json!(["Attribute", attribute])
+            };
             json!([
                 "Sum",
                 [
                     ["Sum", [bm25("title", &text), bm25("text", &other)]],
-                    ["Product", w, ["Attribute", attribute]]
+                    ["Product", w, value]
                 ]
             ])
         }
@@ -195,7 +203,8 @@ async fn namespace(rng: &mut Rng, schedule: SumSchedule, plain_first: usize) -> 
             "text": {"type": "string", "full_text_search": text_fts},
             "vector": {"type": "[4]f32", "ann": {"distance_metric": "cosine_distance"}},
             "n": {"type": "uint"},
-            "p": {"type": "uint"}})
+            "p": {"type": "uint"},
+            "q": {"type": "int"}})
     };
     for (i, start) in [0u64, 220, 440, 660, 880].into_iter().enumerate() {
         let mut body = json!({"schema": schema(i >= plain_first),

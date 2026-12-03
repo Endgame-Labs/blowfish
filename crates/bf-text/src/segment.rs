@@ -1450,6 +1450,10 @@ pub struct SegmentReader {
     /// Directly addressable frequencies of the dense terms this reader has seen often (memory-only).
     dense: std::sync::RwLock<BTreeMap<u64, Arc<DenseFrequencies>>>,
     dense_select: std::sync::Mutex<DenseSelection>,
+    /// Handles of the terms looked up before, so a repeated term skips the dictionary: a query
+    /// looks each of its terms up in every segment several times (a list search, then masked
+    /// scores of the rows it found). Reset when it holds `MEMO_TERMS`.
+    term_ids: std::sync::Mutex<std::collections::HashMap<Box<str>, Option<u64>>>,
 }
 
 fn check_block(
@@ -1779,6 +1783,7 @@ impl SegmentReader {
                 },
                 dense: Default::default(),
                 dense_select: Default::default(),
+                term_ids: Default::default(),
                 saturation: Default::default(),
                 bounds_dirty: Default::default(),
             });
@@ -1811,6 +1816,7 @@ impl SegmentReader {
                 subwords: Default::default(),
                 dense: Default::default(),
                 dense_select: Default::default(),
+                term_ids: Default::default(),
                 saturation: Default::default(),
                 bounds_dirty: Default::default(),
             });
@@ -1878,6 +1884,7 @@ impl SegmentReader {
             subwords: Default::default(),
             dense: Default::default(),
             dense_select: Default::default(),
+            term_ids: Default::default(),
             saturation: Default::default(),
             bounds_dirty: Default::default(),
         })
@@ -2287,6 +2294,7 @@ impl SegmentReader {
             },
             dense: Default::default(),
             dense_select: Default::default(),
+            term_ids: Default::default(),
             saturation: Default::default(),
             bounds_dirty: Default::default(),
         })
@@ -2462,6 +2470,24 @@ impl SegmentReader {
     }
     /// Dictionary handles of exact terms, reading only the chunks that hold them.
     async fn lookup(&self, texts: &[&str]) -> io::Result<Vec<Option<u64>>> {
+        let known: Vec<Option<Option<u64>>> = {
+            let memo = self.term_ids.lock().unwrap();
+            texts.iter().map(|t| memo.get(*t).copied()).collect()
+        };
+        if known.iter().all(Option::is_some) {
+            return Ok(known.into_iter().flatten().collect());
+        }
+        let found = self.lookup_dictionary(texts).await?;
+        let mut memo = self.term_ids.lock().unwrap();
+        if memo.len() + texts.len() > MEMO_TERMS {
+            memo.clear();
+        }
+        for (text, id) in texts.iter().zip(&found) {
+            memo.insert((*text).into(), *id);
+        }
+        Ok(found)
+    }
+    async fn lookup_dictionary(&self, texts: &[&str]) -> io::Result<Vec<Option<u64>>> {
         match &self.dictionary {
             Dictionary::Whole(map) => Ok(texts.iter().map(|t| map.get(t)).collect()),
             Dictionary::Chunked { entries, .. } => {
@@ -3065,6 +3091,8 @@ impl SegmentReader {
         } else {
             0
         });
+        let mut small_best =
+            crate::scratch::Windows::take(if row_bounds.is_empty() { 0 } else { windows });
         for term in &mut terms {
             let mut best = crate::scratch::Windows::take(windows);
             if let Some(dense) = &term.dense {
@@ -3105,7 +3133,11 @@ impl SegmentReader {
                         let score =
                             term.weight
                                 .score_cached(tf, lengths[row as usize], &saturation);
-                        row_bounds.add(row, score);
+                        let total = row_bounds.add(row, score);
+                        // A row's total only grows as terms add to it, so the largest total
+                        // seen in a window is the largest final total there.
+                        small_best[row as usize / BLOCK] =
+                            small_best[row as usize / BLOCK].max(f64::from(total));
                         best[row as usize / BLOCK] =
                             best[row as usize / BLOCK].max(f64::from(score));
                     }
@@ -3184,17 +3216,8 @@ impl SegmentReader {
         let dense_bounds = bounds.clone();
         // Known sparse terms must co-occur at a row, rather than at unrelated
         // maxima in the same window. This tightens the bound before any dense read.
-        if !row_bounds.is_empty() {
-            // Only touched rows can be nonzero: fold those instead of every row.
-            let mut maxima = crate::scratch::Windows::take(windows);
-            for &row in row_bounds.touched() {
-                let w = row as usize / BLOCK;
-                maxima[w] = maxima[w].max(f64::from(row_bounds[row as usize]));
-            }
-            for &row in row_bounds.touched() {
-                let w = row as usize / BLOCK;
-                bounds[w] += std::mem::take(&mut maxima[w]);
-            }
+        for (bound, &best) in bounds.iter_mut().zip(small_best.iter()) {
+            *bound += best;
         }
         if bounds_only || want_bounds {
             metrics.window_bounds = bounds
