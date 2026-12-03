@@ -227,6 +227,11 @@ impl WarmTier {
             seen.0.store(2, Ordering::Relaxed);
             return None;
         }
+        // The compiled view is expensive to build: build it only if the cache would keep it
+        // (hot entries that do not leave room, such as a hybrid query's text readers, win).
+        if !read_cache::admits(reservation) {
+            return None;
+        }
         let codes = match CompiledTier::new(directory) {
             Ok(codes) => codes,
             Err(_) => {

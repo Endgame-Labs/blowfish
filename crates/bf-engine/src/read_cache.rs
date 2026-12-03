@@ -333,6 +333,10 @@ impl PredicateColumns {
         drop(previous);
     }
 }
+/// A large complete view (a warm ANN tier, say) may displace only entries that were not used in
+/// this many cache accesses. A hot working set that does not fit beside it (the text readers of
+/// a hybrid query) would otherwise evict it and be evicted by it on every query, losing both.
+const RECENT_ACCESSES: u64 = 1024;
 impl DecodedCache {
     /// `budget` bytes in all: three eighths for the general LRU, a quarter for clusters,
     /// a sixth for resident WAL vectors, an eighth for text counts, and a twelfth shared by columns and predicates.
@@ -475,6 +479,29 @@ impl DecodedCache {
         // Large values drop outside the lock, as in `install`.
         drop(retired);
     }
+    /// A complete view larger than a quarter of the budget.
+    fn is_large(&self, bytes: u64) -> bool {
+        bytes > self.budget / 4
+    }
+    /// Whether a complete view of `bytes` would be admitted now: it fits beside the entries used
+    /// within the last `RECENT_ACCESSES` accesses. Callers build an expensive view only when it
+    /// would be kept.
+    pub(crate) fn admits(&self, bytes: u64) -> bool {
+        if bytes > self.budget || self.budget == 0 {
+            return false;
+        }
+        if !self.is_large(bytes) {
+            return true;
+        }
+        let entries = self.entries.lock().expect("decoded cache lock");
+        let stale: u64 = entries
+            .values
+            .values()
+            .filter(|v| v.used + RECENT_ACCESSES < entries.clock)
+            .map(|v| v.bytes)
+            .sum();
+        entries.bytes - stale + bytes <= self.budget
+    }
     fn install<T: Any + Send + Sync>(
         &self,
         key: &str,
@@ -503,13 +530,21 @@ impl DecodedCache {
             entries.bytes -= old.bytes;
             retired.push(old);
         }
+        // A large complete view never displaces an entry used lately (see `RECENT_ACCESSES`):
+        // it is not admitted at all if the stale entries cannot make room.
+        let recent_from = (once && self.is_large(bytes)).then(|| entries.clock);
         while entries.bytes > self.budget - bytes {
             let oldest = entries
                 .values
                 .iter()
+                .filter(|(_, v)| recent_from.is_none_or(|clock| v.used + RECENT_ACCESSES < clock))
                 .min_by_key(|(_, v)| v.used)
-                .map(|(k, _)| k.clone())
-                .expect("nonempty over-budget cache");
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else {
+                drop(entries);
+                drop(retired);
+                return value;
+            };
             let old = entries.values.remove(&oldest).expect("LRU entry");
             entries.bytes -= old.bytes;
             retired.push(old);
@@ -720,11 +755,16 @@ pub(crate) fn insert<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> A
 pub(crate) fn capacity() -> u64 {
     context().map_or(0, |c| c.cache.budget)
 }
+/// Whether `insert_once` would admit a view of `bytes` now (see `DecodedCache::admits`); false
+/// outside a query context.
+pub(crate) fn admits(bytes: u64) -> bool {
+    context().is_some_and(|c| c.cache.admits(bytes))
+}
 /// Reserve a complete resident view atomically. Concurrent cold queries share one winner,
 /// and the rejected candidate is dropped after releasing the cache lock.
 pub(crate) fn insert_once<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> Option<Arc<T>> {
     let context = context()?;
-    if bytes > context.cache.budget || context.cache.budget == 0 {
+    if !context.cache.admits(bytes) {
         return None;
     }
     Some(context.cache.install(key, bytes, Arc::new(value), true))
@@ -875,6 +915,41 @@ mod tests {
         cache.recharge::<u64>("grown", ptr, budget + 1);
         assert_eq!(cache.entries.lock().unwrap().bytes, 40);
         drop(old);
+    }
+    #[test]
+    fn a_large_view_displaces_only_entries_nobody_used_lately() {
+        // The general pool is 3/8 of 1 MiB: 393,216 bytes; a view over a quarter of it is large.
+        let cache = DecodedCache::new(1 << 20, 1);
+        let budget = cache.budget;
+        let big = budget / 2;
+        assert!(cache.is_large(big) && !cache.is_large(budget / 8));
+        let a = cache.install("a", budget / 4, Arc::new(1u64), false);
+        let b = cache.install("b", budget / 4, Arc::new(2u64), false);
+        let _hot = cache.install("hot", 10, Arc::new(3u64), false);
+        // `a` and `b` were used a moment ago, so the large view does not fit beside them: it is
+        // refused, both up front and by the install itself, and nothing is evicted.
+        assert!(!cache.admits(big));
+        let refused = cache.install("big", big, Arc::new(4u64), true);
+        assert_eq!(*refused, 4);
+        assert!(cache.get::<u64>("big").is_none());
+        assert!(cache.get::<u64>("a").is_some() && cache.get::<u64>("b").is_some());
+        // An entry that is not large still evicts the least recently used, as before.
+        cache.install("small", budget / 8, Arc::new(5u64), false);
+        assert!(cache.get::<u64>("small").is_some());
+        // After a long run of other accesses, `a` and `b` are stale and the view displaces them.
+        for _ in 0..2 * RECENT_ACCESSES {
+            assert!(cache.get::<u64>("hot").is_some());
+        }
+        assert!(cache.admits(big));
+        let kept = cache.install("big", big, Arc::new(4u64), true);
+        assert_eq!(*kept, 4);
+        assert!(cache.get::<u64>("big").is_some());
+        assert!(
+            cache.get::<u64>("hot").is_some(),
+            "a recently used entry stays"
+        );
+        assert!(cache.entries.lock().unwrap().bytes <= budget);
+        drop((a, b));
     }
     #[test]
     fn atomic_resident_admission_shares_one_bounded_generation() {
