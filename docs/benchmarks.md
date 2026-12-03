@@ -26924,3 +26924,27 @@ That is 6.5 times less source read, 1.9 times sooner for the first pass, and 1.7
 **The gap list against Qdrant, for a follow-up round** (graph on, eventual, 16 clients; q/s as a share of Qdrant's NB1 number): `len_bucket < 50` 64 percent, `lang = de` 17 percent (**the weakest**), `bucket < 50` 43 percent, `bucket < 10` 55 percent, `bucket = 7` 94 percent, `lang = de and bucket < 50` 82 percent, from the final-binary run (which makes `bucket = 7` and `lang = de and bucket < 50` the two within reach of Qdrant's number). What the filtered walk does on `lang = de`: 20 percent of the rows is above the 1-in-8 share (12.5 percent) that the code scan serves, so the query takes the post-filtered walk (`walk_beam`: a beam of `40 x k x rows / allowed`, here 2,000, wider than the 363 the graph calibrated for). The filter is correlated with the vectors, so for the 80 percent of queries whose nearest rows are in another language, fewer than `k` of the 2,000 beam rows pass, the walk returns `None`, and the query runs the default-probe IVF path on top of the wasted walk (p50 6.3 ms but p90 28.6 ms, 305 q/s, recall 0.983 against IVF's 1.000). Ideas for the follow-up: stop the walk at once when the first beam shows too few survivors, and send those queries to a code scan of the 200,000 allowed rows (the scan's cap is 1 in 8 of the graph, so its limit would have to move to about 1 in 4 for this filter) instead of the IVF probes; or seed the walk from the nearest allowed cluster centers.
 
 Cost: two m7gd.2xlarge boxes, 57 and 42 minutes (about $0.75 in all). The instances, volumes, key pairs, security groups, and S3 prefix are deleted.
+
+## Round IP1: the ID-only path follows the general path's freshness rules
+
+`Engine::query_ids` used to take only `consistency: strong`, and it always probed for the next WAL slot. It now mirrors
+`snapshot_hinted`: an eventual query is served from the state while the state is younger than `max_staleness_seconds`
+and than half the retention window, and its tail is within the eventual scan cap, with no probe (otherwise it declines,
+and the general path refreshes); a strong query on a trusted sole writer (`sole_writer_current`) skips the probe; any
+other strong query probes as before. A staleness bound outside 1 to 3600 declines, so the general path reports the error.
+The tests compare the typed and general bodies byte for byte for strong, eventual, and eventual with a bound, on a
+normal store and on a single-writer store (the ignored `ip1_measure_typed_ids_consistency` test is the measurement).
+
+Measured in process (release build, 2,500-row 16-d fixture with a promoted graph on `memory://`, `top_k` 10, shared 4-core
+VM, so the numbers are noisy and show direction only; with an in-memory store a probe costs almost nothing, so a real
+bucket gains more on the strong and sole-writer rows):
+
+| Case | 1-client p50 | 16-client q/s |
+|---|---|---|
+| Eventual, general path (before) | 167 to 855 µs | 10,000 to 11,000 |
+| Eventual, typed path (after) | 59 to 63 µs | 28,000 to 68,000 |
+| Strong, typed path with probe | 60 µs | 57,000 |
+| Strong, typed path on a sole writer | 60 µs | 42,000 to 59,000 |
+
+Eventual queries gain 3 to 14 times at 1 client and 3 to 6 times at 16 clients. Strong queries on a sole writer were
+within noise of the probing path here, because the probe is a cached in-memory check on `memory://`.

@@ -4,12 +4,19 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.123] - 2026-12-03
+
 ### Changed
 
 - **Bulk ingest with indexing off is 1.87 times faster, and 1.13 times faster end to end at 16 clients, because a commit no longer copies the whole unindexed tail.** Publishing a write used to deep-copy the namespace's unindexed rows (the document, mark, and shadow maps) and then drop the old copy: 14 ms per 5,000-row commit at 100,000 rows in the tail, 70 ms at 700,000, with the commit's lock held the whole time, which capped writers at about 25K rows per second whatever the CPU. The tail is now held in persistent maps, so a commit shares the earlier rows (replay at 800,000 rows falls from 70 to 2.4 ms), and the commit's byte count comes from the vector strings' lengths instead of serializing the entry a second time (45 to 4 ms). On the W16 load (800,000 rows, 5,000-row bodies of 1,024-dimension f16, 16 clients) ingest alone goes from 22.9K to 43.0K rows per second with write p90 0.41 times, and end to end from 27.4K to 31.0K rows per second with p90 unchanged and 1.16 times the peak memory. Documents and query results are identical. No setting and no format change. See Round W17 in `docs/benchmarks.md`.
 - **BM25 over two fields and hybrid (BM25 plus vector, RRF) queries are 4 to 10 times faster at 16 clients on a namespace of a few dozen segments (BEIR NQ, 2.68M rows: BM25 78 against 19.9 q/s and hybrid 47.3 against 8.7 q/s with NB2's parameters, 9.6 and 10.1 times when paired), because the decoded cache no longer evicts the text readers on every query and a `Sum` over several segments is decided once.** A text reader was charged a flat 17 MB for window maxima it holds only as they grow, so 50 readers overflowed the cache and each query rebuilt their dense-term arrays; the warm ANN tier and the readers then evicted each other in a hybrid query, and each segment proved and hydrated its own top 10. Readers are now charged their real size, a large view displaces only entries unused for 1,024 accesses, and one decision across all segments accepts against the global kth score and hydrates only the winners. Answers (ids, order, and score bits) are identical, checked against the exhaustive path by a random-request test.
 - **A namespace that is queried only with filters now gets its warm graph, and a hot one gets it in about 8 minutes instead of 16 (or never).** Filtered vector queries (up to `top_k` 100) now count as heat, and the 10-minute heat dwell ends early (never under 60 s) once a tier's queries have cost a quarter of its build's estimated CPU. On 1M multilingual 1,024-d vectors, filtered queries at 16 clients ran 4 to 64 times faster than the same server before it had a graph (for example 1,830 against 38 q/s at a 5 percent filter), with recall unchanged to within 0.02. Quiet namespaces wait the full 10 minutes as before. No new setting.
 - **The warm graph's source read is 6.5 times faster (181 s to 28 s for 1M rows), so a graph is built 1.7 times sooner (384 s to 232 s) and serves about 150 s earlier.** The build read each leaf cluster from object storage one round trip at a time; it now keeps up to 16 reads in flight, in order, with the bytes in flight capped at 32 MiB. The graph is the same.
+- Eventual-consistency ID-only vector queries are now answered from the resident warm graph with no WAL probe, as the general path answers them (about 3 times faster at 1 client on a local fixture), and strong queries on a trusted single writer skip the probe too.
+
+### Fixed
+
+- **`blowfish serve` no longer panics on SIGTERM against S3 with "A Tokio 1.x context was found, but it is being shutdown".** Shutdown dropped the I/O runtime while blocking threads that drive yielded queries (and reactor threads whose requests had timers and sockets registered on their own runtimes) were still polling it, which only shows when a request waits on the network or timers, as S3 requests do. Shutdown now stops accepting, drains requests for the grace period, drops the connections of any that remain and joins the reactor threads, cancels yielded queries, and waits for every blocking thread that drives one before the runtime is dropped. If one is still running (a long CPU-bound step), the process exits without shutting the runtime down. Acknowledged writes are in the WAL before they are acknowledged, so none are lost.
 
 ### Fixed
 
@@ -891,7 +898,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.122...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.123...HEAD
+[0.1.123]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.123
 [0.1.122]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.122
 [0.1.121]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.121
 [0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120

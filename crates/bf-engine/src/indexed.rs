@@ -478,31 +478,37 @@ async fn prepare(
                 .acquire_owned()
                 .await
                 .map_err(segment::index_error)?;
-            let runtime = tokio::runtime::Handle::current();
             let cpu = context.cpu_nanos.clone();
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let mut state = (*base).clone();
-                state.segments.push(segment);
-                runtime.block_on(crate::warm_graph::measure_cpu(
-                    cpu,
-                    crate::read_cache::scope(
-                        context,
-                        prepare_one(
-                            &store,
-                            &state,
-                            &q,
-                            &config,
-                            force_exact,
-                            narrow_columns,
-                            threshold.as_deref(),
-                            None,
+            // Counted and stoppable, on the shared runtime (never a reactor's own, which a
+            // query first polled inline would otherwise capture).
+            crate::query_worker::block_on_guarded(
+                crate::query_worker::shared_runtime(),
+                async move {
+                    let _permit = permit;
+                    let mut state = (*base).clone();
+                    state.segments.push(segment);
+                    crate::warm_graph::measure_cpu(
+                        cpu,
+                        crate::read_cache::scope(
+                            context,
+                            prepare_one(
+                                &store,
+                                &state,
+                                &q,
+                                &config,
+                                force_exact,
+                                narrow_columns,
+                                threshold.as_deref(),
+                                None,
+                            ),
                         ),
-                    ),
-                ))
-            })
+                    )
+                    .await
+                },
+            )
             .await
             .map_err(segment::index_error)?
+            .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
         }
     }))
     .buffer_unordered(config.search_concurrency.max(1));
@@ -1716,53 +1722,58 @@ async fn parallel_round(
         .acquire_owned()
         .await
         .map_err(segment::index_error)?;
-    let handle = tokio::runtime::Handle::current();
-    let (segments, skeleton, q) = (segments.clone(), skeleton.clone(), q.clone());
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let mut clauses = vec![];
-        if let Some(rank) = &q.rank_by {
-            text_clauses(rank, &mut clauses);
-        }
-        let plan = sum_clauses(&skeleton, &q, &clauses);
-        let threads = std::thread::available_parallelism()
-            .map_or(2, |n| n.get())
-            .min(segments.len())
-            .max(1);
-        let mut slots: Vec<Option<Result<Option<sum_text::Candidates>, ApiError>>> =
-            (0..segments.len()).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|t| {
-                    let (segments, skeleton, plan) = (&segments, &skeleton, &plan);
-                    let (handle, context) = (handle.clone(), context.clone());
-                    scope.spawn(move || {
-                        let mine: Vec<usize> = (t..segments.len()).step_by(threads).collect();
-                        let work =
-                            futures::future::join_all(mine.iter().map(|&i| {
-                                segments[i].candidates(skeleton, plan, list, k, streams)
-                            }));
-                        let done = handle.block_on(crate::warm_graph::measure_cpu(
-                            context.cpu_nanos.clone(),
-                            crate::read_cache::scope(context.clone(), work),
-                        ));
-                        mine.into_iter().zip(done).collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            for worker in workers {
-                for (i, result) in worker.join().expect("round thread") {
-                    slots[i] = Some(result);
+    // One counted, stoppable blocking thread per share of the segments, on the shared runtime
+    // (never a reactor's own, which a query first polled inline would otherwise capture): their
+    // I/O overlaps within a thread, their CPU across threads.
+    let _permit = permit;
+    let runtime = crate::query_worker::shared_runtime();
+    let threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(segments.len())
+        .max(1);
+    let q = std::sync::Arc::new(q.clone());
+    let shares: Vec<_> = (0..threads)
+        .map(|t| {
+            let (segments, skeleton, q, context) = (
+                segments.clone(),
+                skeleton.clone(),
+                q.clone(),
+                context.clone(),
+            );
+            crate::query_worker::block_on_guarded(runtime.clone(), async move {
+                let mut clauses = vec![];
+                if let Some(rank) = &q.rank_by {
+                    text_clauses(rank, &mut clauses);
                 }
-            }
-        });
-        slots
-            .into_iter()
-            .map(|slot| slot.expect("every segment ran"))
-            .collect::<Result<Vec<_>, _>>()
-    })
-    .await
-    .map_err(segment::index_error)?
+                let plan = sum_clauses(&skeleton, &q, &clauses);
+                let mine: Vec<usize> = (t..segments.len()).step_by(threads).collect();
+                let work = futures::future::join_all(
+                    mine.iter()
+                        .map(|&i| segments[i].candidates(&skeleton, &plan, list, k, streams)),
+                );
+                let done = crate::warm_graph::measure_cpu(
+                    context.cpu_nanos.clone(),
+                    crate::read_cache::scope(context.clone(), work),
+                )
+                .await;
+                mine.into_iter().zip(done).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut slots: Vec<Option<Result<Option<sum_text::Candidates>, ApiError>>> =
+        (0..segments.len()).map(|_| None).collect();
+    for share in futures::future::join_all(shares).await {
+        let share = share
+            .map_err(segment::index_error)?
+            .ok_or_else(|| ApiError::new(503, "server is shutting down"))?;
+        for (i, result) in share {
+            slots[i] = Some(result);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every segment ran"))
+        .collect::<Result<Vec<_>, _>>()
 }
 async fn prepare_scalar(
     store: &Storage,

@@ -2460,13 +2460,16 @@ impl Engine {
                 let source_started = thread_cpu();
                 let source_wall_started = Instant::now();
                 let source = read_source(&engine, &source_set, &source_attribute, dims, count, &c);
-                let Source { builder, sources, locations } = runtime.block_on(async {
+                let Source { builder, sources, locations } = {
+                    let _counted = crate::query_worker::BlockingGuard::new();
+                    runtime.block_on(async {
                     tokio::select! {
                         biased;
                         () = stop.stopped() => Err(ApiError::new(503, "warm graph build cancelled")),
                         source = source => source,
                     }
-                })?;
+                    })?
+                };
                 let source_cpu = (thread_cpu() - source_started).max(0.);
                 let source_wall = source_wall_started.elapsed().as_secs_f64();
                 let finish_started = Instant::now();

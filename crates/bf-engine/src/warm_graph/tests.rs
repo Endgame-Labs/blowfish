@@ -1592,12 +1592,23 @@ async fn typed_fixture_models(
     staged: bool,
     models: bool,
 ) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
+    typed_fixture_writer(uuids, strings, staged, models, false).await
+}
+/// [`typed_fixture_models`] with `single_writer` choosing the store's single-writer mode.
+async fn typed_fixture_writer(
+    uuids: bool,
+    strings: bool,
+    staged: bool,
+    models: bool,
+    single_writer: bool,
+) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.scratch")
         .join(format!("g18-ids-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let store = Storage::open(&StorageConfig {
         url: "memory://".into(),
+        single_writer,
         cache: CacheConfig {
             memory_bytes: 32 << 20,
             disk_bytes: if staged { 256 << 20 } else { 0 },
@@ -1773,6 +1784,19 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                 // `vector_encoding` only shapes returned vectors, and an ID-only answer has none.
                 let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"vector_encoding":"base64"});
                 assert_eq!(typed(body.clone()).await.unwrap(), general(body).await);
+                // Eventual queries within their staleness bound (the default, and an explicit one)
+                // are served with no probe, byte for byte as the general path answers them.
+                for i in [0, 400, 2499] {
+                    for consistency in [
+                        json!({"level":"eventual"}),
+                        json!({"level":"eventual","max_staleness_seconds":60}),
+                        json!({"level":"strong"}),
+                    ] {
+                        let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":25,"consistency":consistency});
+                        let got = typed(body.clone()).await.expect("the typed path serves it");
+                        assert_eq!(got, general(body).await, "consistency {consistency} query {i}");
+                    }
+                }
                 // Shapes the typed path must not take.
                 for body in [
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":257}),
@@ -1782,7 +1806,8 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":["group"]}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":true}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"filters":["group","Eq",1]}),
-                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"consistency":{"level":"eventual"}}),
+                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"consistency":{"level":"eventual","max_staleness_seconds":0}}),
+                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"consistency":{"level":"eventual","max_staleness_seconds":3601}}),
                     json!({"rank_by":["vector","kNN",queries[5]],"top_k":10,"filters":["group","Eq",1]}),
                     json!({"rank_by":["vector","ANN",vec![0.;16]],"top_k":10}),
                     json!({"rank_by":["vector","ANN",vec![1.;3]],"top_k":10}),
@@ -1814,6 +1839,127 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
     e.delete_namespace("hot").await.unwrap();
     drop(held);
     assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+/// Round IP1: on a trusted sole writer the typed path answers strong and eventual queries with
+/// no WAL probe, byte for byte as the general path (which skips the probe there too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_ids_path_trusts_a_sole_writer_like_the_general_path() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture_writer(false, false, false, false, true).await;
+    let io = tokio::runtime::Handle::current();
+    let engine = e.clone();
+    let queries = vectors.clone();
+    let reactor = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::query_worker::on_query_reactor(io, async move {
+                for consistency in [
+                    json!({"level":"strong"}),
+                    json!({"level":"eventual"}),
+                    json!({"level":"eventual","max_staleness_seconds":5}),
+                ] {
+                    for i in [1, 700, 2000] {
+                        let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":30,"consistency":consistency});
+                        let request: QueryRequest = serde_json::from_value(body).unwrap();
+                        let mut general = engine.query("hot", request.clone()).await.unwrap();
+                        general.performance.server_total_ms = 0;
+                        general.performance.query_execution_ms = 0;
+                        // The strong general query verified the state, so it is trusted now.
+                        let state = engine.0.namespaces.load().get("hot").unwrap().state.load();
+                        assert!(engine.sole_writer_current(&state));
+                        let mut answer = engine.query_ids("hot", &request).await.unwrap().expect("typed path serves it");
+                        answer.performance.server_total_ms = 0;
+                        answer.performance.query_execution_ms = 0;
+                        // The general path reports its own cache counters; the rows and the rest agree.
+                        general.performance.cache_hit_ratio = answer.performance.cache_hit_ratio;
+                        general.performance.cache_temperature =
+                            answer.performance.cache_temperature.clone();
+                        let mut out = Vec::new();
+                        assert!(answer.write_json(&mut out));
+                        assert_eq!(out, serde_json::to_vec(&general).unwrap(), "{consistency} query {i}");
+                    }
+                }
+            }))
+    });
+    reactor.await.unwrap();
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+/// Round IP1 measurement (run with `--ignored --nocapture`): 1-client p50 and 16-client q/s of the
+/// typed path, strong and eventual, on an in-memory store with and without the single-writer trust.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement"]
+async fn ip1_measure_typed_ids_consistency() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    for single in [false, true] {
+        let (e, vectors, held, _cleanup) =
+            typed_fixture_writer(false, false, false, false, single).await;
+        // A strong general query verifies the state (the sole writer's trust starts there).
+        let warm: QueryRequest =
+            serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[0]],"top_k":10}))
+                .unwrap();
+        e.query("hot", warm).await.unwrap();
+        for (level, general) in [
+            ("strong", false),
+            ("eventual", false),
+            ("eventual (general path, before)", true),
+        ] {
+            let level_name = level;
+            let level = level.split(' ').next().unwrap();
+            let run = |clients: usize, per: usize| {
+                let (e, vectors) = (e.clone(), vectors.clone());
+                async move {
+                    let io = tokio::runtime::Handle::current();
+                    let started = Instant::now();
+                    let threads: Vec<_> = (0..clients)
+                        .map(|c| {
+                            let (e, vectors, io) = (e.clone(), vectors.clone(), io.clone());
+                            tokio::task::spawn_blocking(move || {
+                                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
+                                    crate::query_worker::on_query_reactor(io, async move {
+                                        let mut times = Vec::with_capacity(per);
+                                        for q in 0..per {
+                                            let body = json!({"rank_by":["vector","ANN",vectors[(c * 131 + q) % vectors.len()]],"top_k":10,"consistency":{"level":level}});
+                                            let request: QueryRequest = serde_json::from_value(body).unwrap();
+                                            let t = Instant::now();
+                                            if general {
+                                                e.query("hot", request).await.unwrap();
+                                            } else {
+                                                assert!(e.query_ids("hot", &request).await.unwrap().is_some());
+                                            }
+                                            times.push(t.elapsed());
+                                        }
+                                        times
+                                    }),
+                                )
+                            })
+                        })
+                        .collect();
+                    let mut all = Vec::new();
+                    for t in threads {
+                        all.extend(t.await.unwrap());
+                    }
+                    all.sort();
+                    (
+                        all[all.len() / 2],
+                        all.len() as f64 / started.elapsed().as_secs_f64(),
+                    )
+                }
+            };
+            run(1, 300).await;
+            let (p50, _) = run(1, 3000).await;
+            let (_, qps) = run(16, 1500).await;
+            println!(
+                "IP1 single_writer={single} {level_name}: 1-client p50 {p50:?}, 16-client {qps:.0} q/s"
+            );
+        }
+        e.delete_namespace("hot").await.unwrap();
+        drop(held);
+        assert!(e.shutdown(Duration::from_secs(5)).await);
+    }
 }
 /// Round MF1: a server with models configured serves a plain numeric-vector query from the typed
 /// path, byte for byte as a server without models does, and declines (so the model path runs)

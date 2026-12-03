@@ -34,6 +34,86 @@ pub async fn on_query_reactor<F: Future>(runtime: tokio::runtime::Handle, future
     future.await
 }
 
+static BLOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn stopping() -> &'static tokio::sync::watch::Sender<bool> {
+    static STOP: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+    STOP.get_or_init(|| tokio::sync::watch::channel(false).0)
+}
+
+/// Counts one blocking thread that drives a query future with `Handle::block_on`. Such a thread
+/// polls the runtime's I/O and timer drivers, and panics ("A Tokio 1.x context was found, but it
+/// is being shutdown") if the runtime begins to shut down underneath it. Hold the guard for the
+/// thread's whole run so [`drain_blocking`] can wait for it before the runtime is dropped.
+pub(crate) struct BlockingGuard;
+impl BlockingGuard {
+    pub(crate) fn new() -> Self {
+        BLOCKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for BlockingGuard {
+    fn drop(&mut self) {
+        BLOCKING.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Begin stopping query work: every yielded query running on a blocking thread is cancelled at
+/// its next await point. Call [`drain_blocking`] next, and drop the runtime only after it.
+pub fn stop_queries() {
+    stopping().send_replace(true);
+}
+
+/// Re-arm the stop switch for a new serve in the same process (tests and embedders). Call it
+/// before serving, never while another serve is shutting down.
+pub fn reset_stop_queries() {
+    stopping().send_replace(false);
+}
+
+/// Drive `future` to completion with `Handle::block_on` on a blocking thread that
+/// [`drain_blocking`] counts, and that gives up at its next await point once [`stop_queries`]
+/// has been called. Yields `None` when the stop switch ended it, or when it was already set.
+/// Every blocking thread that polls the runtime's drivers must go through here (or `run_io`).
+pub(crate) fn block_on_guarded<F>(
+    runtime: tokio::runtime::Handle,
+    future: F,
+) -> tokio::task::JoinHandle<Option<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut stop = stopping().subscribe();
+    let guard = BlockingGuard::new();
+    let worker_runtime = runtime.clone();
+    runtime.spawn_blocking(move || {
+        let _guard = guard;
+        if *stop.borrow() {
+            return None;
+        }
+        worker_runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => None,
+                value = future => Some(value),
+            }
+        })
+    })
+}
+
+/// Wait up to `grace` for the blocking threads that drive queries to finish. Returns whether all
+/// did. A thread that is still running (a long CPU-bound step) is the caller's to abandon by
+/// exiting the process instead of shutting the runtime down.
+pub async fn drain_blocking(grace: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    while BLOCKING.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    true
+}
+
 /// Background work belongs to the shared runtime, including work created by a first query.
 pub(crate) fn shared_runtime() -> tokio::runtime::Handle {
     IO_RUNTIME
@@ -99,7 +179,9 @@ where
     let runtime = shared_runtime();
     let worker_runtime = runtime.clone();
     let (send, receive) = oneshot::channel();
+    let guard = BlockingGuard::new();
     pool.spawn_fifo(move || {
+        let _guard = guard;
         if send.is_closed() {
             return;
         }
@@ -146,7 +228,6 @@ where
     let runtime = IO_RUNTIME
         .with(|slot| slot.borrow().clone())
         .unwrap_or(runtime);
-    let worker_runtime = runtime.clone();
     // Dropping a blocking JoinHandle detaches its task. Abort the async plan when the
     // caller stops awaiting, so it releases its permits and pending I/O at its next await.
     struct Cancel(futures::future::AbortHandle);
@@ -157,12 +238,14 @@ where
     }
     let (abort, registration) = futures::future::AbortHandle::new_pair();
     let _cancel = Cancel(abort);
-    let future = futures::future::Abortable::new(future, registration);
-    runtime
-        .spawn_blocking(move || worker_runtime.block_on(future))
-        .await
-        .map_err(crate::segment::index_error)?
-        .map_err(crate::segment::index_error)
+    block_on_guarded(
+        runtime,
+        futures::future::Abortable::new(future, registration),
+    )
+    .await
+    .map_err(crate::segment::index_error)?
+    .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
+    .map_err(crate::segment::index_error)
 }
 
 #[cfg(test)]
@@ -499,5 +582,109 @@ mod tests {
             "the plan kept its permit after its caller was dropped"
         );
         assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
+
+    /// A query first polled inline on a reactor hands its worker-pool step to a blocking thread
+    /// (`ann_dir::on_worker`, and the segment fan-out in `indexed.rs`). That thread must not
+    /// capture the reactor's own runtime: a reactor whose drain failed drops (or leaks) that
+    /// runtime, and a slow read finishing afterwards would poll its dead timer driver and panic.
+    /// The step here parks on a gate, outlives the reactor's runtime, and finishes with a timer.
+    #[test]
+    fn worker_step_started_inline_on_a_reactor_survives_the_reactor_runtime() {
+        let panics = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let previous = std::panic::take_hook();
+        std::panic::set_hook({
+            let panics = panics.clone();
+            Box::new(move |info| {
+                panics.lock().unwrap().push(info.to_string());
+                previous(info);
+            })
+        });
+        let shared = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = shared.block_on(async {
+            let store = bf_storage::Storage::from_backend(
+                Arc::new(object_store::memory::InMemory::new()),
+                object_store::path::Path::default(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            crate::Engine::with_config(
+                store,
+                crate::EngineConfig {
+                    indexing: false,
+                    ..Default::default()
+                },
+            )
+        });
+        let context = crate::read_cache::ReadContext::new(engine.0.read_cache.clone());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let parked = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let handle = shared.handle().clone();
+        let reactor = std::thread::spawn({
+            let (gate, parked, finished) = (gate.clone(), parked.clone(), finished.clone());
+            move || {
+                let reactor = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                reactor.block_on(on_query_reactor(handle, async move {
+                    let step = crate::read_cache::scope(
+                        context,
+                        crate::ann_dir::on_worker(async move {
+                            let wait = gate.notified();
+                            parked.fetch_add(1, Ordering::SeqCst);
+                            wait.await;
+                            // The response arrives over the network: it needs a timer driver.
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            finished.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                    );
+                    // Poll inline until the step is parked on its blocking thread, then abandon
+                    // it, as a reactor does to the requests it drops past the grace period.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), step).await;
+                }));
+                // The reactor's runtime goes away under the still-parked step.
+                drop(reactor);
+            }
+        });
+        let began = std::time::Instant::now();
+        while parked.load(Ordering::SeqCst) == 0 {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(20),
+                "the worker step never started (fan_out declined?)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Release shortly after the reactor's runtime starts to drop.
+        let releaser = std::thread::spawn({
+            let gate = gate.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                gate.notify_waiters();
+            }
+        });
+        reactor.join().unwrap();
+        releaser.join().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while finished.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::panic::take_hook();
+        shared.shutdown_timeout(std::time::Duration::from_secs(1));
+        let panics = panics.lock().unwrap().clone();
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            1,
+            "the step never finished"
+        );
+        assert!(panics.is_empty(), "a worker step panicked: {panics:#?}");
     }
 }
