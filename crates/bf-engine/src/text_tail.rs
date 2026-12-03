@@ -99,7 +99,7 @@ impl Analyzer {
 
     /// Analyze each WAL row once for statistics and ranking. Capture the cache
     /// before entering Rayon: task-local read contexts do not follow CPU jobs.
-    pub fn gather(&self, docs: &BTreeMap<bf_types::Id, Arc<Document>>) -> PreparedTail {
+    pub fn gather(&self, docs: &imbl::OrdMap<bf_types::Id, Arc<Document>>) -> PreparedTail {
         let docs: Vec<_> = docs.values().collect();
         let analyze = |doc: &&Arc<Document>| (Arc::as_ptr(doc) as usize, self.tail(doc));
         let rows = if docs.len() >= 512 && crate::fan_out() {
@@ -296,7 +296,7 @@ mod tests {
             let context = read_cache::ReadContext::new(cache);
             read_cache::scope(context.clone(), async {
                 let analyzer = Analyzer::new(&schema);
-                let mut docs: BTreeMap<_, _> = (0..1024)
+                let mut docs: imbl::OrdMap<_, _> = (0..1024)
                     .map(|id| {
                         (
                             bf_types::Id::Uint(id),
@@ -396,6 +396,127 @@ mod tests {
                 }
             }).await;
         }
+    }
+
+    /// Queries borrow the unindexed tail: none may copy it (`docs_btree` counts its calls), and
+    /// `W17B_TAIL_ROWS=500000 cargo test --release -- --ignored tail_query_latency --nocapture`
+    /// times scalar, BM25, and sparse queries against a large tail.
+    async fn tail_namespace(rows: u64) -> (Engine, Storage, EngineConfig) {
+        let store = Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            max_segment_rows: 200,
+            ..Default::default()
+        };
+        let engine = Engine::with_config(store.clone(), config.clone());
+        engine
+            .write(
+                "t",
+                serde_json::from_value(json!({
+                    "schema":{"text":{"type":"string","full_text_search":true}},
+                    "upsert_rows":(0..400).map(|id|json!({"id":id,"group":id%3,"text":"red blue"})).collect::<Vec<_>>()
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        engine.index_namespace("t", true).await.unwrap();
+        for start in (400..400 + rows).step_by(5000) {
+            let end = (start + 5000).min(400 + rows);
+            engine
+                .write(
+                    "t",
+                    serde_json::from_value(json!({
+                        "upsert_rows":(start..end).map(|id|json!({"id":id,"group":id%3,"text":"red fox"})).collect::<Vec<_>>()
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        (engine, store, config)
+    }
+
+    fn tail_queries() -> Vec<QueryRequest> {
+        [
+            json!({"rank_by":["id","desc"],"filters":["group","Eq",1],"top_k":10}),
+            json!({"rank_by":["text","BM25","red fox"],"top_k":10}),
+            json!({"rank_by":["id","asc"],"top_k":10,"filters":["group","Eq",2]}),
+        ]
+        .into_iter()
+        .map(|b| serde_json::from_value(b).unwrap())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn queries_never_copy_the_tail() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (engine, store, config) = tail_namespace(3000).await;
+        let (state, _) = engine.snapshot("t", &Consistency::Strong).await.unwrap();
+        assert!(state.docs.len() >= 3000);
+        let before = crate::TAIL_COPIES.load(Relaxed);
+        for request in tail_queries() {
+            indexed::execute(&store, &state, &request, &config, false)
+                .await
+                .unwrap();
+        }
+        // An upsert that reads rows (a conditional write) takes the write path too.
+        engine
+            .write(
+                "t",
+                serde_json::from_value(json!({"patch_rows":[{"id":500,"group":9}]})).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::TAIL_COPIES.load(Relaxed),
+            before,
+            "a query or write copied the tail"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "timing run: set W17B_TAIL_ROWS"]
+    async fn tail_query_latency() {
+        let rows: u64 = std::env::var("W17B_TAIL_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500_000);
+        let (engine, store, config) = tail_namespace(rows).await;
+        let (state, _) = engine.snapshot("t", &Consistency::Strong).await.unwrap();
+        for (i, request) in tail_queries().into_iter().enumerate() {
+            let mut times = vec![];
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                indexed::execute(&store, &state, &request, &config, false)
+                    .await
+                    .unwrap();
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "W17B_LATENCY rows={rows} query={i} median_ms={:.1}",
+                times[3]
+            );
+        }
+        let t = std::time::Instant::now();
+        engine
+            .write(
+                "t",
+                serde_json::from_value(json!({"patch_rows":[{"id":500,"group":9}]})).unwrap(),
+            )
+            .await
+            .unwrap();
+        println!(
+            "W17B_LATENCY rows={rows} patch_write_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
     }
 
     #[tokio::test]

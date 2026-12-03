@@ -689,7 +689,7 @@ static SHADOW_MASKS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 /// The newest resolved snapshot per tier and set of immutable segments: its shadowed IDs and the
 /// rows left. While the tail only grows, the next snapshot resolves just the IDs added since.
-type ShadowLatest = (TierMask, Arc<BTreeSet<Id>>, Arc<RoaringBitmap>);
+type ShadowLatest = (TierMask, imbl::OrdSet<Id>, Arc<RoaringBitmap>);
 static SHADOW_LATEST: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, ShadowLatest>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -775,14 +775,7 @@ pub(crate) async fn graph_mask(
                 .get(&base)
                 .is_none_or(|(_, ids, _)| ids.len() <= state.shadowed.len())
             {
-                latest.insert(
-                    base,
-                    (
-                        mask.cloned(),
-                        Arc::new(state.shadowed_btree()),
-                        live.clone(),
-                    ),
-                );
+                latest.insert(base, (mask.cloned(), state.shadowed.clone(), live.clone()));
             }
             Ok::<_, ApiError>(live)
         })
@@ -797,22 +790,22 @@ async fn shadow_free_rows(
     set: &bf_wal::SlabSet,
     at: &crate::lineage::Placement,
     mask: Option<&Arc<RoaringBitmap>>,
-    previous: Option<(Arc<BTreeSet<Id>>, Arc<RoaringBitmap>)>,
+    previous: Option<(imbl::OrdSet<Id>, Arc<RoaringBitmap>)>,
 ) -> Result<Arc<RoaringBitmap>, ApiError> {
     use crate::lineage::Place;
-    let added: BTreeSet<Id>;
+    let added: imbl::OrdSet<Id>;
     let wanted = match &previous {
         Some((ids, _)) => {
             added = state
                 .shadowed
                 .iter()
-                .filter(|id| !ids.contains(id))
+                .filter(|id| !ids.contains(*id))
                 .cloned()
                 .collect();
             &added
         }
         None => {
-            added = state.shadowed_btree();
+            added = state.shadowed.clone();
             &added
         }
     };

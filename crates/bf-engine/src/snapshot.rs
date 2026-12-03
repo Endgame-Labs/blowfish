@@ -1221,7 +1221,7 @@ pub(crate) async fn allowed_with(
         if let Some(rows) = prepared {
             live -= rows;
         } else {
-            live -= segment::lookup_many(store, seg, &state.shadowed_btree()).await?;
+            live -= segment::lookup_many(store, seg, &state.shadowed).await?;
         }
     }
     Ok(live)
@@ -1589,8 +1589,8 @@ async fn for_writes_inner(
         }
     }
     let hydrate = hydrate
-        .difference(&state.shadowed_btree())
-        .cloned()
+        .into_iter()
+        .filter(|id| !state.shadowed.contains(id))
         .collect::<BTreeSet<_>>();
     // A row some write in the group reads in full is not also a stub.
     live_only.retain(|id| !state.shadowed.contains(id) && !hydrate.contains(id));
@@ -1670,7 +1670,7 @@ async fn statistics_inner(
     let mut stats = (*state.stats).clone();
     if !state.shadowed.is_empty() {
         for seg in &state.segments {
-            let rows = segment::lookup_many(store, seg, &state.shadowed_btree()).await?
+            let rows = segment::lookup_many(store, seg, &state.shadowed).await?
                 & segment::live(store, seg).await?;
             let old = crate::statistics::rows(store, seg, &rows, &state.schema, false).await?;
             stats.rows = stats.rows.saturating_sub(old.rows);

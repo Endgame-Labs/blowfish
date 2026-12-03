@@ -1790,8 +1790,8 @@ async fn prepare_scalar(
         eprintln!("STAGE bm25 tail tokenization {} us", token_time.as_micros());
         eprintln!("STAGE bm25 tail scoring {} us", score_time.as_micros());
     }
-    crate::sparse::tail_scores(q.rank_by.as_ref(), &state.docs_btree(), &mut out);
-    crate::pattern::tail_scores(q.rank_by.as_ref(), &state.docs_btree(), &mut out)?;
+    crate::sparse::tail_scores(q.rank_by.as_ref(), &state.docs, &mut out);
+    crate::pattern::tail_scores(q.rank_by.as_ref(), &state.docs, &mut out)?;
     Ok(out)
 }
 

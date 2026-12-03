@@ -68,7 +68,7 @@ use bf_wal::{GroupCommit, Pending, Wal, WalEntry, WriteBatch};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
     time::Instant,
 };
@@ -229,18 +229,19 @@ impl<K: Ord + Clone, V: Clone> OrdMapExt<K, V> for imbl::OrdMap<K, V> {
         }
     }
 }
+/// Counts whole-tail copies in test builds: a query must borrow the tail, never copy it.
+#[cfg(test)]
+pub(crate) static TAIL_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 impl NamespaceState {
-    /// The tail documents as an ordinary map, for the consumers that walk every one of them
-    /// anyway (the copy is a small part of that walk).
+    /// The tail documents as an ordinary map, for the indexer, which walks every one of them
+    /// anyway (the copy is a small part of that walk). Queries and writes borrow `docs` instead.
     pub(crate) fn docs_btree(&self) -> BTreeMap<Id, Arc<Document>> {
+        #[cfg(test)]
+        TAIL_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.docs
             .iter()
             .map(|(id, doc)| (id.clone(), doc.clone()))
             .collect()
-    }
-    /// The shadowed IDs as an ordinary set, for the consumers that visit each of them.
-    pub(crate) fn shadowed_btree(&self) -> BTreeSet<Id> {
-        self.shadowed.iter().cloned().collect()
     }
     /// Everything but the tail documents, which writes pick out by ID.
     pub(crate) fn without_docs(&self) -> Self {
@@ -341,8 +342,7 @@ impl NamespaceState {
         }
     }
     fn replay(&mut self, seq: u64, entry: &WalEntry) {
-        let bytes = serde_json::to_vec(entry).expect("WAL serializes").len() as u64;
-        self.replay_sized(seq, entry.clone(), bytes);
+        self.replay_sized(seq, entry.clone(), serialized_size(entry));
     }
     /// `replay` for an entry whose serialized size is already known; its documents move into
     /// the state, so nothing is copied and the entry's own memory is not freed afterward.
@@ -390,6 +390,11 @@ impl NamespaceState {
             return false;
         }
         let marks = std::mem::take(&mut self.marks);
+        let dead_marks: Vec<Id> = marks
+            .iter()
+            .filter(|(_, m)| **m <= through)
+            .map(|(id, _)| id.clone())
+            .collect();
         self.docs
             .retain(|id, _| marks.get(id).is_some_and(|m| *m > through));
         let dropped: Vec<Id> = self
@@ -401,7 +406,10 @@ impl NamespaceState {
         for id in dropped {
             self.shadowed.remove(&id);
         }
-        self.marks = marks.into_iter().filter(|(_, m)| *m > through).collect();
+        self.marks = marks;
+        for id in dead_marks {
+            self.marks.remove(&id);
+        }
         self.entries.retain(|e| e.seq > through);
         self.tail_bytes = self.entries.iter().map(|e| e.bytes).sum();
         self.tail_since = self.entries.first().map(|e| e.at);
