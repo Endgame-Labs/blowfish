@@ -191,3 +191,26 @@ async fn queries_that_start_after_an_acknowledged_write_always_see_it() {
         }
     }
 }
+
+/// Past the trust window one query probes (and renews the window); the next ones do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_trust_window_lapses_and_one_probe_renews_it() {
+    let backend = Arc::new(Counting::default());
+    let writer = engine(&backend, false, true).await;
+    put(&writer, 1).await;
+    writer.index_namespace("n", true).await.unwrap();
+    assert_eq!(newest(&writer).await, 1);
+    tokio::time::sleep(std::time::Duration::from_millis(5300)).await;
+    let before = backend.wal_heads.load(Ordering::SeqCst);
+    assert_eq!(newest(&writer).await, 1);
+    let probed = backend.wal_heads.load(Ordering::SeqCst);
+    assert!(probed > before, "a lapsed window probes");
+    for _ in 0..10 {
+        assert_eq!(newest(&writer).await, 1);
+    }
+    assert_eq!(
+        backend.wal_heads.load(Ordering::SeqCst),
+        probed,
+        "and is renewed"
+    );
+}

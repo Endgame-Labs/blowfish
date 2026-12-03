@@ -164,6 +164,10 @@ pub(crate) struct NamespaceState {
     pub updated_at: DateTime<Utc>,
     pub refreshed: Instant,
     pub checkpoint_refreshed: Instant,
+    /// When this process last knew the state was the whole WAL by its own doing: a commit it
+    /// applied, or a strong catch-up that ended at the log's head. Only a sole writer acts on
+    /// it (see `Engine::sole_writer_current`). `None` after any commit that was not applied.
+    pub sole_verified: Option<Instant>,
 }
 impl Default for NamespaceState {
     fn default() -> Self {
@@ -194,6 +198,7 @@ impl Default for NamespaceState {
             updated_at: Utc::now(),
             refreshed: Instant::now(),
             checkpoint_refreshed: Instant::now(),
+            sole_verified: None,
         }
     }
 }
@@ -241,6 +246,7 @@ impl NamespaceState {
             updated_at: self.updated_at,
             refreshed: self.refreshed,
             checkpoint_refreshed: self.checkpoint_refreshed,
+            sole_verified: self.sole_verified,
         }
     }
     fn apply(&mut self, b: &WriteBatch, seq: u64) {
@@ -833,10 +839,10 @@ impl Engine {
             // Metadata polling must see remote index publications even without a new write.
             // Finished checkpoints retain the ordinary strong-read fast path.
             && !(refresh_pending_checkpoint && (state.tail_bytes > 0 || !state.docs.is_empty()));
-        let unchanged = if matches!(consistency, Consistency::Strong)
+        let skipped = matches!(consistency, Consistency::Strong)
             && checkpoint_valid
-            && self.sole_writer_current(&state)
-        {
+            && self.sole_writer_current(&state);
+        let unchanged = if skipped {
             true
         } else if matches!(consistency, Consistency::Strong) && checkpoint_valid {
             let observed = (state.seq, state.manifest_seq);
@@ -870,6 +876,10 @@ impl Engine {
             )
             .await?;
         }
+        if matches!(consistency, Consistency::Strong) && !skipped {
+            // A strong catch-up read the log to its head, or a probe found no newer slot.
+            state.sole_verified = Some(Instant::now());
+        }
         if !state.exists {
             self.0.hot_graph.delete(ns);
             if let Some(manager) = &self.0.read_cache.staging {
@@ -893,17 +903,19 @@ impl Engine {
         Ok((state.clone(), warm))
     }
     /// Whether `state` is the whole log without asking the bucket: this process is the prefix's
-    /// sole writer (see `Storage::is_sole_writer`), the state was caught up or committed within
-    /// [`SOLE_WRITER_TRUST`], and its checkpoint is still valid. A sole writer appends every
-    /// WAL slot through the commit worker, which applies the slot to the state before the write
-    /// is acknowledged, so no acknowledged write can be missing from the state. Every path that
-    /// leaves a committed slot unapplied (a failed replay, a lost slot) pushes `refreshed` a
-    /// minute back, which this window does not trust, so the next query catches up from the log
-    /// like any other.
+    /// sole writer (see `Storage::is_sole_writer`), the state was verified within
+    /// [`SOLE_WRITER_TRUST`] (a commit applied, or a strong catch-up that ended at the head),
+    /// and its checkpoint is still valid. A sole writer appends every WAL slot through the
+    /// commit worker, which applies the slot to the state before the write is acknowledged, so
+    /// no acknowledged write can be missing from the state. A commit that was not applied (a
+    /// failed replay) clears `sole_verified`, so the next query catches up from the log like any
+    /// other; a state that was never verified (a load that failed partway) has none either.
     fn sole_writer_current(&self, state: &NamespaceState) -> bool {
         state.exists
             && state.seq > 0
-            && state.refreshed.elapsed() < SOLE_WRITER_TRUST
+            && state
+                .sole_verified
+                .is_some_and(|at| at.elapsed() < SOLE_WRITER_TRUST)
             && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0)
             && self.0.store.is_sole_writer()
     }
@@ -1721,11 +1733,11 @@ fn record_stage(stage: &'static str, since: Instant) {
 async fn catch_up(wal: &Wal, state: &mut NamespaceState, store: &Storage) -> Result<(), ApiError> {
     snapshot::catch_up(wal, state, None, store).await
 }
-/// The original one-group-at-a-time commit: validate, append, and replay under the state lock.
-/// Deletes, copies, and filter writes use it, after the pipeline has drained.
 /// How long a sole writer's state counts as the whole log without asking the bucket. A query
 /// older than this takes the ordinary probe once, which refreshes the state's clock.
 const SOLE_WRITER_TRUST: std::time::Duration = std::time::Duration::from_secs(5);
+/// The original one-group-at-a-time commit: validate, append, and replay under the state lock.
+/// Deletes, copies, and filter writes use it, after the pipeline has drained.
 async fn commit_sync(
     wal: &Wal,
     state: &Published<NamespaceState>,
@@ -1824,10 +1836,16 @@ async fn commit_sync(
                 let seq = current.seq + 1;
                 let stage = Instant::now();
                 if let Err(e) = branch::replay(store, wal, seq, &entry, &mut current).await {
+                    // Committed but not applied locally: force a catch-up from the log.
+                    current.sole_verified = None;
+                    current.refreshed = Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(60))
+                        .unwrap_or(current.refreshed);
                     break Err(e);
                 }
                 record_stage("replay", stage);
                 current.refreshed = Instant::now();
+                current.sole_verified = Some(Instant::now());
                 break Ok(results);
             }
             Err(e) => break Err(log_error(e)),
@@ -1954,6 +1972,7 @@ async fn commit_front(
                             Ok(()) => {
                                 record_stage("replay", stage);
                                 current.refreshed = Instant::now();
+                                current.sole_verified = Some(Instant::now());
                                 drop(current);
                                 for (p, result) in front.pending.into_iter().zip(front.results) {
                                     let result = result.map(|mut r| {
@@ -1967,6 +1986,7 @@ async fn commit_front(
                             }
                             Err(e) => {
                                 // Committed but not applied locally: resync from the log.
+                                current.sole_verified = None;
                                 current.refreshed = Instant::now()
                                     .checked_sub(std::time::Duration::from_secs(60))
                                     .unwrap_or(current.refreshed);
@@ -1986,6 +2006,7 @@ async fn commit_front(
     {
         // Force a catch-up before the next group is evaluated.
         let mut current = state.lock().await;
+        current.sole_verified = None;
         current.refreshed = Instant::now()
             .checked_sub(std::time::Duration::from_secs(60))
             .unwrap_or(current.refreshed);
