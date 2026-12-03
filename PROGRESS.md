@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-03
+
+- **v0.1.122: a single writer answers strong queries without the per-query WAL probe (SC1).** A server in single-writer mode trusts its in-memory state for 5 seconds after a commit or refresh, so a strong query skips the bucket round trip; strong 1-client p50 falls by about 8 ms in-region and matches eventual. An append error drops the trust, in case the slot landed. Read-only replicas and multi-writer servers still probe. Checked with `tests/sole_writer.rs` and the full suite (954 passed).
+
 ## 2026-12-02
 
 - **v0.1.121: a cold ANN tier is fast in about 4 s (C60).** C59's 14.5 s was the fsync of 1.6 GB to a 125 MB/s volume; the S3 transfer is about 2.5 s at about 650 MB/s. The stager now publishes a live stage over the same files once every range has landed, been checksummed, and had its source identity rechecked, serves it from the page cache, and swaps in the sealed stage when it is durable; a failed fsync or seal withdraws the live stage, and a restart never adopts an unsealed directory. Cold 10M ANN on c6in.2xlarge: time to the fast path 13.8 to 15.2 s down to 3.8 to 4.3 s; 1-client cold p50 about 185 to about 100 ms; 15-minute mean at 16 clients 120 to 116 ms. C59b's low findings fixed (tails evicted before their code stage on a tie, no orphan tail, deferred tiers parked). Review fix: eviction is least recently used first, so a hot tier's tail is not evicted for a cold tier's code stage. Also measured and not kept today: C61 (filtered scalars from filter dictionaries, 0 to 5 percent) and C62 (hybrid RRF hydration after fusion, 0 to 6 percent).

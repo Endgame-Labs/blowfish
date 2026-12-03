@@ -25703,6 +25703,220 @@ Advisor idea: C58's pacing (background staging reads one at a time while any for
 
 Unpaced, the tails land in 99 s instead of 172 s (means), but query latency does not move: p50 from 30 to 200 s is 161.7 against 162.9 ms, and the 15-minute mean is 152.8 against 154.2 ms, inside the plus or minus 12 percent spread between pairs. The premise did not reproduce: under load, v0.1.121's tails landed in 154 to 189 s, not 386 s, and on this instance a fully staged query (148 ms) is barely faster than a codes-staged one. Nothing was built, and the temporary switch was not kept.
 
+## Round NB2: hybrid search, BM25 plus vector with RRF, on BEIR NQ (v0.1.121)
+
+How good and how fast is hybrid retrieval inside one engine, and how does it compare with the alternatives? The
+harness is `bench/hybrid/` (README there); raw JSON lines are in `bench/hybrid/results/`.
+
+**Data.** BEIR NQ: 2,681,468 passages (`title`, `text`, and a Cohere embed-english-v3 vector, 1,024 dimensions), 3,452
+test queries, 4,201 qrels. Query shapes, each at limit 10:
+
+- **bm25:** BM25 over `title` and `text`.
+- **vector:** cosine ANN.
+- **hybrid:** BM25 and vector, 50 candidates from each, fused with RRF (k = 60). blowfish and turbopuffer run one
+  `multi_query` request with `rerank_by` RRF. OpenSearch uses its `hybrid` query with a score-ranker RRF search
+  pipeline, ParadeDB the documented RRF CTE in SQL, LanceDB its hybrid query with the RRF reranker, and Qdrant a
+  `prefetch` of a dense and a BM25 sparse query fused by RRF.
+- **boost:** BM25 plus `0.05 * popularity`, where `popularity` is a deterministic uint from 0 to 99. Only engines that
+  can express it: blowfish and turbopuffer (`Sum` and `Product`), OpenSearch (`function_score`), ParadeDB (`ORDER BY
+  pdb.score(id) + 0.05 * popularity`), and Qdrant (a formula query over the top 100 BM25 candidates, so a rerank of the
+  head). LanceDB has no numeric boost.
+
+**Metrics.** nDCG@10 and recall@100 against the qrels over all 3,452 queries (one pass at limit 100, whose first ten
+rows are the limit-10 answer; hybrid takes 50 candidates per leg, and recall@100 for hybrid comes from a second pass
+with 100 per leg); 1-client p50 and p90 over 1,000 queries after one warm-up pass, timed by the client; q/s at 16 client
+processes over 2,000 queries after one discarded warm-up pass; peak RSS of the engine. Every query is run twice:
+returning `id` only, and returning `title` and `text` too (the "hydrated" columns).
+
+**Hardware.** One m7gd.2xlarge (8 Graviton3 vCPUs, 32 GiB, local NVMe) in us-west-2. Each engine runs alone, pinned to
+CPUs 0 to 5 with a 24 GiB memory cap; the clients run on CPUs 6 and 7. Python clients, one keep-alive connection per
+client process, bodies encoded before the clock starts. Hosted turbopuffer is reachable only from another machine, so
+its client time includes an internet round trip; I also report its server-reported time.
+
+**Setup of each engine**, all at the vendor's documented recommended settings:
+
+- **blowfish v0.1.121** (release build, defaults): an S3 bucket in the same region with a local NVMe disk cache; loaded in
+  176 s (15,000 rows/s), then one automatic recluster of about 3 minutes. Peak RSS is the engine's resident set.
+- **OpenSearch 3.10.1**, Docker: 12 GiB heap, one shard and no replica, Faiss HNSW (m 16, ef_construction 100, 16-bit
+  scalar quantization, cosine, ef_search 100), standard analyzer, `knn.algo_param.index_thread_qty` 6, refresh disabled
+  while loading, then force-merged to one segment. Bulk load 26 minutes and merge 13 minutes. The RRF pipeline is the
+  `score-ranker-processor`.
+- **ParadeDB** (latest image: Postgres 18.7, `pg_search` 0.27.1, `pgvector` 0.8.6), Docker: `shared_buffers` 8 GB,
+  `effective_cache_size` 20 GB, `work_mem` 64 MB, `maintenance_work_mem` 8 GB, six parallel maintenance workers, JIT off,
+  `halfvec` HNSW (m 16, ef_construction 64, `hnsw.ef_search` 100), a BM25 index on `title` and `text`. Binary COPY 75 s,
+  BM25 index 24 s, HNSW 7 minutes.
+- **Qdrant 1.20.0**, Docker: HNSW m 16 and ef_construct 100, `hnsw_ef` 100, float32 vectors in RAM, a payload index on
+  `popularity`, and server-side BM25 (`Qdrant/bm25` inference) over one sparse vector of `title text`. Qdrant has no
+  per-field BM25.
+- **LanceDB 0.42.1**, in process (no HTTP hop; the client threads share its CPUs): native full-text indexes on `title`
+  and `text`, IVF-PQ (1,600 partitions, 128 sub-vectors, cosine) searched with 40 probes and a refine factor of 10
+  (exact recall@10 0.888) and, for vector and hybrid, again with 100 probes and a refine factor of 20 (0.946, close to
+  the 0.96 to 0.98 of the others). I did not sweep further.
+- **turbopuffer (hosted, gcp-us-central1)**, 200,000-row subset only, because of cost (below).
+
+### Results: full corpus (2,681,468 rows)
+One row per engine and shape. p50 and p90 are single-client client-side times at limit 10 returning `id`. `lancedb` is 40 probes and a refine factor of 10; `lancedb-p100-r20` is 100 probes and 20, at about the recall of the others.
+
+#### BM25 over title and text
+
+| Engine | nDCG@10 | recall@100 | p50 ms | p90 ms | q/s, 16 clients | Peak RSS GiB | Hydrated p50 / p90 ms | Hydrated q/s |
+|---|---|---|---|---|---|---|---|---|
+| blowfish | 0.3026 | 0.7287 | 15.3 | 24.7 | 86.0 | 5.69 | 15.6 / 25.5 | 85.8 |
+| opensearch | 0.3034 | 0.7279 | 4.7 | 7.7 | 1,160.7 | 19.95 | 4.6 / 7.7 | 1,188.5 |
+| paradedb | 0.3034 | 0.7279 | 40.8 | 57.2 | 49.0 | 11.48 | 40.8 / 57.0 | 49.1 |
+| qdrant | 0.3008 | 0.7545 | 3.6 | 4.0 | 1,486.6 | 11.98 | 3.7 / 4.2 | 1,428.4 |
+| lancedb | 0.2681 | 0.7398 | 4.4 | 8.5 | 1,013.3 | 0.66 | 5.0 / 9.3 | 830.5 |
+
+#### Vector (cosine ANN)
+
+| Engine | nDCG@10 | recall@100 | p50 ms | p90 ms | q/s, 16 clients | Peak RSS GiB | Hydrated p50 / p90 ms | Hydrated q/s |
+|---|---|---|---|---|---|---|---|---|
+| blowfish | 0.6067 | 0.9330 | 9.7 | 14.7 | 1,229.3 | 6.50 | 11.0 / 17.0 | 1,211.7 |
+| opensearch | 0.6037 | 0.9336 | 2.3 | 2.6 | 2,419.7 | 19.95 | 2.3 / 2.6 | 2,375.0 |
+| paradedb | 0.5994 | 0.9292 | 2.7 | 3.5 | 1,087.1 | 16.36 | 2.7 / 3.5 | 1,124.7 |
+| qdrant | 0.6079 | 0.9399 | 2.3 | 2.5 | 2,096.4 | 12.06 | 2.5 / 2.6 | 2,003.4 |
+| lancedb | 0.5863 | 0.8854 | 6.2 | 6.5 | 427.9 | 1.07 | 6.7 / 7.1 | 397.8 |
+| lancedb-p100-r20 | 0.6020 | 0.9215 | 9.1 | 9.5 | 241.8 | 0.70 | 9.5 / 9.9 | 234.1 |
+
+#### Hybrid: BM25 and vector, 50 candidates each, RRF k = 60
+
+| Engine | nDCG@10 | recall@100 | p50 ms | p90 ms | q/s, 16 clients | Peak RSS GiB | Hydrated p50 / p90 ms | Hydrated q/s |
+|---|---|---|---|---|---|---|---|---|
+| blowfish | 0.5174 | 0.9444 | 66.4 | 93.1 | 23.6 | 5.21 | 66.4 / 95.3 | 23.3 |
+| opensearch | 0.5086 | 0.9435 | 17.6 | 28.7 | 307.1 | 19.95 | 18.4 / 29.4 | 299.9 |
+| paradedb | 0.5061 | 0.9423 | 44.3 | 60.5 | 45.5 | 16.48 | 44.3 / 60.5 | 45.2 |
+| qdrant | 0.5028 | 0.9513 | 5.8 | 6.3 | 905.7 | 12.40 | 6.3 / 6.8 | 849.9 |
+| lancedb | 0.4854 | 0.9330 | 12.1 | 14.0 | 165.1 | 1.18 | 13.7 / 15.6 | 139.8 |
+| lancedb-p100-r20 | 0.4911 | 0.9403 | 19.2 | 21.0 | 99.9 | 1.26 | 20.6 / 22.5 | 89.9 |
+
+#### BM25 plus 0.05 x popularity
+
+| Engine | nDCG@10 | recall@100 | p50 ms | p90 ms | q/s, 16 clients | Peak RSS GiB | Hydrated p50 / p90 ms | Hydrated q/s |
+|---|---|---|---|---|---|---|---|---|
+| blowfish | 0.2943 | 0.7213 | 19.9 | 31.7 | 63.6 | 5.66 | 19.2 / 30.9 | 63.4 |
+| opensearch | 0.2694 | 0.6878 | 273.7 | 404.6 | 21.5 | 19.95 | 274.3 / 408.5 | 21.4 |
+| paradedb | 0.2796 | 0.7211 | 1,878.2 | 1,987.5 | 3.1 | - | 1,962.5 / 2,082.5 | 3.0 |
+| qdrant | 0.2787 | 0.7545 | 3.8 | 4.3 | 1,365.4 | 12.41 | 4.0 / 4.5 | 1,298.4 |
+
+### Results: 200,000-row subset, blowfish and hosted turbopuffer
+The first 200,000 corpus rows (they contain every qrel-judged passage). nDCG@10 and recall@100 are over the first 300 queries, p50 and p90 over 100, q/s over 160 (16 clients, no warm-up pass), to stay inside the cost budget; blowfish ran the identical queries. turbopuffer latency is client time, with the server-reported time in parentheses.
+
+#### BM25 over title and text
+
+| Engine | nDCG@10 | recall@100 | p50 ms | p90 ms | q/s, 16 clients | Peak RSS GiB | Hydrated p50 / p90 ms | Hydrated q/s |
+|---|---|---|---|---|---|---|---|---|
+| blowfish-sub200k | 0.3971 | 0.8706 | 11.1 (server 10.0) | 21.1 (server 20.0) | 845.4 | 5.23 | 10.6 / 19.8 | 959.5 |
+| turbopuffer-sub200k | 0.3986 | 0.8706 | 136.7 (server 82.0) | 151.3 (server 94.1) | 96.3 | - | 137.1 / 151.3 | 102.4 |
+
+#### Vector (cosine ANN)
+
+| Engine | nDCG@10 | recall@100 | p50 ms | p90 ms | q/s, 16 clients | Peak RSS GiB | Hydrated p50 / p90 ms | Hydrated q/s |
+|---|---|---|---|---|---|---|---|---|
+| blowfish-sub200k | 0.7286 | 0.9783 | 10.2 (server 9.0) | 20.5 (server 20.0) | 998.5 | 6.23 | 10.9 / 22.1 | 1,126.4 |
+| turbopuffer-sub200k | 0.7261 | 0.9650 | 72.3 (server 18.0) | 76.7 (server 21.0) | 179.3 | - | 72.3 / 78.0 | 170.0 |
+
+#### Hybrid: BM25 and vector, 50 candidates each, RRF k = 60
+
+| Engine | nDCG@10 | recall@100 | p50 ms | p90 ms | q/s, 16 clients | Peak RSS GiB | Hydrated p50 / p90 ms | Hydrated q/s |
+|---|---|---|---|---|---|---|---|---|
+| blowfish-sub200k | 0.6125 | 0.9883 | 11.4 (server 11.0) | 16.0 (server 15.3) | 335.1 | 5.90 | 10.7 / 19.7 | 607.2 |
+| turbopuffer-sub200k | 0.6110 | 0.9850 | 140.5 (server 86.0) | 154.5 (server 100.1) | 91.2 | - | 138.5 / 156.0 | 89.8 |
+
+#### BM25 plus 0.05 x popularity
+
+| Engine | nDCG@10 | recall@100 | p50 ms | p90 ms | q/s, 16 clients | Peak RSS GiB | Hydrated p50 / p90 ms | Hydrated q/s |
+|---|---|---|---|---|---|---|---|---|
+| blowfish-sub200k | 0.3887 | 0.8500 | 10.2 (server 9.0) | 13.4 (server 13.0) | 1,075.4 | 5.63 | 11.1 / 14.6 | 410.3 |
+| turbopuffer-sub200k | 0.3888 | 0.8533 | 139.3 (server 84.5) | 153.8 (server 97.0) | 96.1 | - | 142.9 / 164.7 | 94.5 |
+
+### Where blowfish loses (full corpus, id only)
+
+| Shape | blowfish p50 / q/s | Best other engine p50 / q/s | Gap |
+|---|---|---|---|
+| bm25 | 15.3 ms / 86 | Qdrant 3.6 ms / 1,487 (OpenSearch 4.7 ms / 1,161) | 4.3x on p50, 17x on q/s |
+| vector | 9.7 ms / 1,229 | OpenSearch 2.3 ms / 2,420 (Qdrant 2.3 ms / 2,096) | 4.2x on p50, 2.0x on q/s |
+| hybrid | 66.4 ms / 23.6 | Qdrant 5.8 ms / 906 (OpenSearch 17.6 ms / 307, LanceDB 19.2 ms / 100) | 11x on p50, 38x on q/s |
+
+blowfish beats ParadeDB on BM25 and hybrid and beats OpenSearch and ParadeDB on the numeric boost, and it has the
+smallest memory footprint among the servers, but it loses the three headline shapes to Qdrant and OpenSearch on warm
+latency and throughput by a wide margin. Diagnoses, from the measurements above and the engine source:
+
+- **Hybrid is the sum of its legs plus fusion, run one after the other.** `query.rs` runs the subqueries of a
+  `multi_query` in a loop. At limit 50, BM25 alone takes 25.7 ms and the vector leg 18.1 ms (single client, id only),
+  which is 43.8 ms; the request takes 68 ms, so about 24 ms goes to fusion and the rest of the request. Running the
+  legs in parallel and fusing on ids alone would cut about a third before touching either leg. At 200,000 rows
+  the same request is 11.4 ms, so the cost is in how the legs scale with the corpus.
+- **BM25 cost per query is the main gap.** At 16 clients on six cores, 86 q/s is about 70 ms of CPU per query, against
+  about 4 to 5 ms for Qdrant and OpenSearch (1,487 and 1,161 q/s). One client sees 15 ms because the query fans out over
+  the cores. NQ queries are natural questions, so most contain stop words ("who is hosting e live from the red carpet"),
+  and an OR query over them matches a large share of the corpus. Lucene-style engines skip most of those postings with
+  block-max pruning; blowfish appears to score far more of them. Top 50 costs 1.6x as much as top 10 (25.7 against
+  16.2 ms), which points the same way: the cost is in finding the cutoff, not in the heap.
+- **Vector at 9.7 ms against 2.3 ms** is a warm-latency gap against HNSW kept in RAM. blowfish's IVF with RaBitQ and a
+  rerank reads from a disk cache by design, and its q/s is half of OpenSearch's. Recall is the same (exact recall@10
+  0.9604 for blowfish, 0.9628 for OpenSearch, 0.9635 for ParadeDB, 0.9756 for Qdrant).
+- **Limit scaling.** Vector at limit 100 is 21.0 ms for blowfish, which is what the 100-candidate hybrid pass pays.
+
+Where blowfish wins or ties:
+
+- **The numeric boost against full-corpus scoring.** blowfish scores BM25 plus `0.05 * popularity` at 19.9 ms p50 and 64
+  q/s, close to plain BM25 (15.3 ms). OpenSearch's `function_score` takes 273.7 ms (21.5 q/s) because it scores every
+  match, and ParadeDB, which cannot push the expression into its index, takes 1,878 ms (3.1 q/s on 300 queries).
+  Qdrant's 3.8 ms is not comparable: its formula query only rescores the 100 BM25 candidates a prefetch returned, so its
+  recall@100 is exactly that of BM25 alone, and a boosted document outside the BM25 head can never surface.
+- **Memory.** 5 to 6.5 GiB resident, against 20 GiB for OpenSearch (heap 12 GiB plus native), 11 to 16 GiB for ParadeDB, and 12 GiB for
+  Qdrant with float32 vectors in RAM. Only LanceDB, which reads through the page cache, shows less.
+- **Ingest.** 15,000 rows/s with indexing and a recluster that finishes in 3 minutes, against 26 minutes of bulk load
+  and 13 of force-merge for OpenSearch, and 10 to 20 minutes of upload plus 40 minutes of HNSW build for Qdrant.
+- **turbopuffer**, on the 200,000-row subset: the same nDCG@10 and recall, and hybrid at 11.4 ms against 140.5 ms client
+  time (86 ms server time). turbopuffer's namespace kept 18,001 unindexed rows that it scanned on every query for the
+  whole run, which adds to its BM25 and hybrid time, and its vector p50 is 72 ms client time. The client time includes
+  an internet round trip from another machine, so the fair comparison is its server time: 86 ms against 11 ms for
+  blowfish.
+
+### Quality
+
+nDCG@10 for BM25 is 0.303 on blowfish, OpenSearch, and ParadeDB (0.3026, 0.3034, and 0.3034), so the three BM25
+implementations rank alike on this data (the published Elasticsearch BM25 figure for NQ is 0.329 with its own analyzer).
+Dense retrieval is far stronger (0.60 to 0.61 for blowfish and the HNSW engines), and **RRF with a BM25 leg this weak
+lowers nDCG@10 below the dense leg alone** (0.50 to 0.52 against 0.60 to 0.61), while it raises recall@100 from 0.93 and 0.94 to about 0.95.
+Hybrid helps recall and hurts the top ten on NQ with these retrievers. A weighted RRF that favors the vector leg, which
+blowfish and turbopuffer support (`weights`), would be the thing to try next.
+
+### Hydration
+
+Returning `title` and `text` at limit 10 changes little: the hydrated p50 is within about 2 ms of the id-only p50 for
+every engine except ParadeDB's seconds-long boost query, and q/s is within 20 percent (the largest drops are LanceDB's
+BM25 and hybrid, at 18 and 15 percent). Ten rows of about 1 KB are
+small next to the search cost.
+
+### Notes and caveats
+
+- **turbopuffer cost.** Hosted queries are billed by namespace size (a 1.28 GB floor per query), so the full corpus
+  was out of the 10 US dollar budget. I ran a 200,000-row subset (the first 200,000 corpus rows, which contain every
+  qrel-judged passage; the remaining 2.48M rows are distractors it does not have), 300 queries for quality, 100 for
+  latency, 160 for throughput, and compared blowfish on the same subset and the same queries. Because the corpus is
+  13 times smaller, nDCG@10 is higher for both. The estimate is about 5,000 billed queries of 1.28 GB each plus about 1 GB of
+  writes, which I put at 7 US dollars from the public rules; the account's invoice is the authority. The namespace is
+  deleted.
+- **Qdrant.** My first Qdrant run measured it while its dense HNSW graph was still being built, which the sparse index
+  hides (the collection reports "indexed" as soon as the BM25 index exists), so its first results (250 ms for vector,
+  a brute-force scan) were wrong and are discarded. The numbers here come from a rebuilt collection with float32
+  vectors, measured once its status was green. I did not repeat the float16 variant the earlier NQ harness uses.
+- **ParadeDB boost** runs 300 queries for quality, 100 for latency, and 160 for throughput, because a query takes 2 s.
+  Its peak RSS is also not reported for that shape.
+- **RSS** is the sum of resident pages of the engine's processes. For Qdrant and ParadeDB it is the container's cgroup
+  anonymous, shared-memory, and file-mapped pages, so `shared_buffers` counts once; ParadeDB's was taken on a second run over a
+  reloaded database (bm25, vector, and hybrid only), because summing `VmRSS` over its backends counted `shared_buffers`
+  once per backend. LanceDB reads through the page cache, so its RSS (about 1 GiB) leaves out cached file pages.
+- **LanceDB** at 40 probes and refine 10 has exact recall@10 0.888, below the 0.96 to 0.98 of the others, so I re-ran
+  vector and hybrid at 100 probes and refine 20 (0.946); that run is the fairer one. Its two full-text indexes use its own
+  tokenizer (BM25 nDCG@10 0.268), and its RSS leaves out the page cache it reads through.
+- **Not matched across engines:** analyzers (each engine's default; Qdrant and LanceDB use their own tokenizers), the
+  fields BM25 covers (Qdrant indexes `title text` as one field), and the ANN effort (a fixed ef of 100 for the HNSW
+  engines, blowfish's default probes).
+- **Instance.** One m7gd.2xlarge for about 5.2 hours, roughly 3 US dollars on demand. The S3 prefix and the instance are deleted.
+
 ## NB1: filtered vector search across selectivity
 
 *One question: how do recall and speed hold up as a metadata filter narrows a 1M-vector corpus from 50 percent of the
@@ -26259,3 +26473,75 @@ checking since they use that cache).
 
 **Cost:** one `m7gd.2xlarge` for about 3 hours (about $1.60 with the root volume). Raw results are in
 `bench/players/results/mc1/nq.jsonl`.
+
+## Round SC1: a sole writer answers strong queries without the WAL probe (strong 1-client p50 falls from about 10 ms to about 3 ms, level with eventual)
+
+**Question.** PL1 found warm vector p50 flat at about 10 ms across probe counts, and a 16-client rate of 966 q/s against Qdrant's 4,441. The suspect was the strong-consistency WAL probe: an S3 `HEAD` of the next WAL slot (about 8 ms in-region) before every strong query (`Engine::fresh_state` and `snapshot_hinted`).
+
+**What already existed.** Two things the brief asked about are already in the engine:
+
+- *Probe sharing* (`wal_probe.rs`): at most one probe per namespace is in flight on a cheap store, a joiner waits for the next round, and on a slow store probes start on a tick. Every probe starts after every query it serves arrived, so it is correct under several writers.
+- *Overlap*: a query with a resident checkpoint searches concurrently with the probe, so a strong query costs the larger of the two, not their sum.
+
+So a multi-writer strong query costs one `HEAD` time at least. A probe must start after the query arrives, so sharing cannot go below it, and 16 clients cannot exceed 16 / 8 ms = 2,000 q/s with an 8 ms `HEAD`. Locally, with 8 ms injected on `HEAD` and `GET`, today's multi-writer strong gives 1,268 q/s and eventual gives 2,047, so "2 times today" is out of reach (the ceiling is 1.6 times). Nothing was added for multi-writer.
+
+**What was built.** A single-writer server skips the probe. `Storage::is_sole_writer()` is true when the store runs in single-writer mode, is writable, and its heartbeat is still being refreshed. The contract (DESIGN §5.6) is that exactly one process writes the prefix, and other processes are `--read-only` replicas. Such a server's state is the whole log, because every WAL slot is appended by its commit worker, which applies the slot to the state before it acknowledges the write. The skip applies only while the state was verified in the last 5 seconds (`SOLE_WRITER_TRUST`): a commit this process applied, or a strong catch-up or probe that found no newer slot (`NamespaceState::sole_verified`). A commit that was not applied clears it, and a state whose first load failed partway never had one, so the next query reads the log as it did before. A query older than the window takes the ordinary probe once, which renews it. Read-only replicas, and servers in multi-writer mode, are unchanged.
+
+**Local, 100K 64-d cosine ANN, 8 ms on every `HEAD` and `GET`** (`crates/bf-engine/examples/sc1_probe.rs`, same answers in every arm):
+
+| Arm | 1-client p50 ms | 16-client q/s |
+|---|---:|---:|
+| strong, multi-writer (today) | 9.6 | 1,268 |
+| strong, single-writer, today | 9.6 | 1,428 |
+| eventual | 4.6 | 2,047 |
+| strong, single-writer, probe skipped | 2.1 | 2,974 |
+
+**EC2, one m7gd.2xlarge (Graviton3, us-west-2), real S3 in the same region, 1M 128-d cosine ANN rows, 12 s per cell, two rounds, same binary** (the mode selects the path, so the multi-writer row is today's behavior):
+
+| Arm | 1-client p50 / p90 ms | 16-client q/s |
+|---|---|---:|
+| strong, multi-writer (today) | 10.10 / 13.60 and 9.85 / 12.56 | 1,485 and 1,581 |
+| strong, single-writer, probe skipped | 2.90 / 3.09 and 2.96 / 3.16 | 1,758 and 1,790 |
+| eventual | 2.82 / 2.99 and 2.77 / 2.94 | 1,771 and 1,804 |
+
+At 1M rows the search itself is the limit at 16 clients (eventual 1,771 to 1,804 q/s), and the skip reaches it (1,758 to 1,790). Instance time was about 20 minutes, terminated, with no leftover bucket prefix, key pair, or security group.
+
+**Tests** (`crates/bf-engine/tests/sole_writer.rs`): a sole writer issues no WAL `HEAD` across 38 write-then-query pairs and reads each of its writes; two multi-writer engines each see the other's acknowledged writes and still probe; a read-only replica of a sole writer still probes and sees every write; four readers racing a writer never see a state older than the last acknowledged write, in both modes; and a lapsed window costs one probe, which renews it.
+
+**Gaps.** The unapplied-slot recovery is argued from the code, not exercised by a test (it needs a fault in the replay). The EC2 binary predates the `sole_verified` field (it used the state's refresh clock, which a failed first load could leave looking fresh); the hot path is the same. Multi-writer strong stays at one `HEAD` time per query.
+
+## G55: NEON for the RaBitQ query-table build, transpose, and batched dots (measure only; stopped at step 1)
+
+Round G55 (2026-12-03) asked whether NEON versions of the query-side RaBitQ kernels would lift warm IVF q/s on Graviton.
+I measured on an Apple M4 (gizmo) and on one on-demand `c7g.xlarge` (Graviton3, Neoverse V1, Ubuntu 24.04, about 12
+minutes, terminated, bucket prefix and run directories deleted). Everything is a micro-benchmark of the kernel in
+isolation at 1,024 dimensions; the harnesses were ignored tests in `bf-vector` (`g55_bench`, `g55_fast_bench`, and `g55_scan`), kept in this
+branch's history (commit `a80accd`) but not in the tree.
+
+| Kernel (1,024 dims) | Scalar today | NEON | M4 | Graviton3 |
+| --- | --- | --- | ---: | ---: |
+| `PlaneQuery::reset` (quantize, transpose, sums) | scalar | NEON, bit-identical | 2.3 to 3.1 us to 1.0 to 1.2 us | 5.5 us to 2.4 us |
+| `dots`, one row at a time (what ships) | 35 ns/row (M4), 113 ns/row (G3) | `signed_dot_neon` | 14 ns/row | 41 ns/row |
+| `dots`, two rows per pass, plane loads shared | | prototype | 13 ns/row | 30 ns/row |
+| `dots`, four rows per pass, byte-combined planes | | prototype | 15.6 ns/row | 33 ns/row |
+| `Tables::block_sums` (fast scan) | 45 ns/row (M4), 131 ns/row (G3) | `block_sums_neon` (ships) | 3.2 ns/row | 8.0 ns/row |
+| `FastQuery::reset` / `new` / `build_fine` | auto-vectorized | none needed | 3.1 / 2.1 / 2.3 us | 4.8 / 4.9 / 6.8 us |
+
+Findings:
+- `reset` is 2.2 times faster with NEON, but it runs once per probed cluster (or section) and costs about 2 to 5 us on
+  Graviton. At 48 probes that is about 0.1 to 0.25 ms of a query that burns about 6 ms of CPU: at most 2 to 4 percent
+  before the gain, so under 2 percent after it.
+- The shipped one-row `dots` and `block_sums` NEON kernels are already near the M4's issue limit: 26 vector ops per 128
+  bits (about 208 per row) at 4 ops per cycle is 12 ns, against 14 measured. Sharing plane loads across rows does not
+  help on the M4 (loads are not the limit). On Graviton3 two rows per pass is 1.2 to 1.4 times faster than the shipped
+  kernel, but `dots` is 13 percent of a warm query, so the best case is about 3 percent end to end.
+- Both big kernels run at the same speed over 256 MB of codes as over an L2-sized buffer (33 against 30 to 35 ns/row,
+  and 8.1 against 8.0 ns/row), so they are compute-bound on Graviton3 too, not memory-bound.
+- Summing the gains (reset, batched dots, nothing found for `block_sums`) gives at most about 1.05 times on the IVF path,
+  under the round's 1.1 times bar. No kernel code was merged: the bit-identical NEON `reset` (tests passed on both machines) is too small to be worth a second SIMD path, and the batched `dots` is slower on the M4.
+- One warm query across cores (synthetic 100k by 1,024 IVF index, 48 probes, scan stage only, rayon over probe batches):
+  on the c7g (4 cores) 1 client went from 0.45 ms serial to 0.32 ms with 2 parts and 0.25 ms with 4. With 16 clients
+  serial scan gave 7,941 q/s and the 4-way split 5,093 q/s (a 36 percent loss). On the M4 (10 cores) the scan is so short
+  (0.17 ms) that splitting gains nothing at 1 client and loses 38 percent at 16. Per-task overhead dominates at this
+  size, and a split adds CPU work, so it would only help at 1 client when a query's scan is several milliseconds, at
+  the price of throughput under load. A real warm NQ index was not used; it needs the PL1 setup.

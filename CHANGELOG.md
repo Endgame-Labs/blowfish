@@ -8,6 +8,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **Under a 12 GiB memory limit or less, queries on a large namespace ran on the plain reader instead of the compiled tier, because the tier (0.9 GB for 2.68M 1,024-dimension rows) was held to three eighths of the decoded cache and refused.** The compiled tier now has its own pool, the whole decoded budget (a quarter of the limit), and its exact-vector cache takes what is left beside the codes. On 2.68M NQ rows at 16 clients, 8 GiB goes from 294 q/s to 1,155 and 947, and 4 GiB from 264 to 742 to 1,262, with unconstrained at 1,207 (up from 1,144 on average) and the same top 10 for 1,000 queries. Details are in [Round MC1](docs/benchmarks.md).
 
+## [0.1.122] - 2026-12-03
+
+### Changed
+
+- A single-writer server answers strong-consistency queries from its in-memory state, with no request to the bucket, while that state was committed or refreshed in the last 5 seconds. Strong 1-client p50 falls by one bucket round trip (about 8 ms in-region) and is within noise of eventual. Read-only replicas and multi-writer servers still probe the WAL on every strong query.
+
 ## [0.1.121] - 2026-12-02
 
 ### Changed
@@ -878,7 +884,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.121...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.122...HEAD
+[0.1.122]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.122
 [0.1.121]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.121
 [0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120
 [0.1.119]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.119
