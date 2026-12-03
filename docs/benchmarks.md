@@ -26778,6 +26778,33 @@ Timing: `tail_query_latency` (ignored; `W17B_TAIL_ROWS=500000`), a 500,000-row t
 
 The BM25 query is still dominated by tokenizing the tail, which is inherent. Sanity run of the W17 ingest-alone load (800,000 rows, 16 clients, same harness, one run, load average about 24): 35,652 rows per second, write p50 1,967 ms and p90 2,481 ms, `commit.replay` 5 ms, count 800,000. That is in line with W17's 40 to 48K once the loaded VM is allowed for.
 
+## Round ST1: small namespaces answer from the resident exact scan
+
+**Setup.** In process (`crates/bf-engine/examples/st1_tenants.rs`), a local file store in single-writer mode (so SC1's trust applies, no probe), 600 tenants of 20 to 5,000 rows (log-uniform, four clusters each), 1,024-dimension f16, cosine. One client, six rounds with the first as warm-up (about 880 hot, 1,255 mid, and 865 tail queries measured). The VM's load average was 25 to 33 during the runs, so wall times are noisy; CPU per query (process CPU over the measured queries) is the steady number.
+
+**Where the time went (baseline, main 455e310).** Hot tenants (1,000+ rows) cost 8.2 ms of CPU per query, tail tenants (under 100 rows) 0.94 ms. `BF_TRACE_STAGES` puts the time in scan, rerank, and hydrate, the IVF plan, and not in snapshot, plan, or rank. So the hypothesis held (the kill line did not apply). A tierless namespace never reached `uncovered::answer`.
+
+**The change.** `ann::search` now sends an unfiltered query on a namespace with no tier for the attribute, and with every segment small (`uncovered::small`), to `uncovered::answer`. A segment's block is built on its second query (`SEEN`, bounded at one key per 64 KiB of the cache budget), and the first query takes the IVF plan. Blocks are charged to `DecodedCache` as before. No setting.
+
+| Class | CPU per query before | after | p50 ms after | recall@10 |
+|---|---|---|---|---|
+| hot, 1,000+ rows | 8.23 | 1.57 | 1.15 | 1.0000 |
+| mid, 100 to 999 | not measured alone | 0.52 | 0.47 | 1.0000 (all classes) |
+| tail, under 100 | 0.94 | 0.31 | 0.21 | 1.0000 (all classes) |
+
+Hot p50 wall before: 2.77 ms on a quiet minute and 5.6 ms under load (all classes in one run), so 2.4 to 5 times faster; the CPU ratio is 5.2.
+
+**RSS (misses the 15 percent line).** The hot set is resident now, at about 3 KB per row (raw f16 plus eight-bit codes): a hot-only run goes from 765 MB to about 2.9 GB, and an all-class run from 570 MB to 1.7 GB. Tail tenants add almost nothing (76 to 111 MB). The growth is bounded by the decoded cache's budget, so a server with a smaller budget holds fewer tenants and sends the rest to the IVF plan. Dropping the codes would save a third and cost the screen.
+
+**Single large namespace.** Not re-measured: the route needs no tier and every segment at most 16,384 rows, so a warm NQ-like namespace (tiers, or large segments) never takes it. Its cost there is one pass over the segment list.
+
+**Disk-cache seed on upload (measure only).** On main today the upload paths (`Storage::create`, `create_unique`) touch neither the range cache nor the disk cache, and the indexer does not prime after a flush. So a newly flushed segment's first query reads from the bucket, not from disk. Read from the code; not timed against a live bucket. MT1's priming pass, on `wt/mt1`, is what covers small segments.
+
+**Not done.** The ID-only HTTP shortcut (`query_ids`) still needs a tier and its graph, so tierless namespaces take the general path.
+
+
+**Cost of the second touch.** A segment's second query builds its block by reading the segment's index object, so that one query reads more from the cache or the bucket than a plain IVF query does; later queries are memory hits. The cold-ANN read-stage test now issues that admitting query before it checks the warm one, and the document-migration tests compare rows but not the scanned-row count (the first query takes the IVF plan, later ones the scan; the scan now reports the rows it scored).
+
 ## Round F2: the warm graph never promoted in NB1, because filtered queries gave it no heat and the dwell outlasted the run (EC2): now it serves about 8 minutes after the first query
 
 *Question:* round F1 found that NB1's blowfish rows all ran IVF probes (`graph_expected=false`). Why was the warm graph never promoted, what does it take to get it serving, and how much faster is NB1 once it does? Measured on 2026-12-03 on one m7gd.2xlarge (us-west-2, Ubuntu 24.04, about 1 instance-hour, about $0.45), at main f7417df (v0.1.121) for the causes and the baseline, and at the fix for the rest. NB1's data and harness (`bench/filtered/`), 1,000,000 multilingual vectors, S3 in the same region, the namespace reclustered (32 slabs), eventual consistency (to leave SC1's per-query check out), default probes (`BLOWFISH_ANN_NPROBE` unset), the server on CPUs 0 to 5 and the clients on 6 and 7. New in the harness: `heat.py` (a steady query load that polls `/_blowfish/v1/status` for the graph), `truth_all.py` (exact unfiltered truth), and `--filters all` in `measure.py`. Raw results: `bench/filtered/results-f2.jsonl`.

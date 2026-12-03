@@ -197,18 +197,68 @@ async fn build(
         );
         return Ok(Prepared::unusable());
     }
-    Ok(prepare(index.vector_type(), index.dims(), rows, raw).unwrap_or_else(Prepared::unusable))
+    // The screen's CPU work runs on the query worker pool, not on this async task's thread.
+    let (kind, dims) = (index.vector_type(), index.dims());
+    let (send, receive) = tokio::sync::oneshot::channel();
+    crate::query_worker::workers().spawn_fifo(move || {
+        let _ = send.send(prepare(kind, dims, rows, raw));
+    });
+    let prepared = receive
+        .await
+        .map_err(|_| ApiError::new(500, "query worker stopped"))?;
+    Ok(prepared.unwrap_or_else(Prepared::unusable))
+}
+
+/// Keys of blocks touched once and not yet admitted (see [`load`]'s `second_touch`): two
+/// generations, so a key ages out after one to two generations of newer first touches instead of
+/// the whole set being wiped when it fills.
+#[derive(Default)]
+struct Seen {
+    young: std::collections::HashSet<String>,
+    old: std::collections::HashSet<String>,
+}
+static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether this is the second touch of `key`. The first records it and returns false. Each
+/// generation holds at most one key per 64 KiB of the cache budget (more than the cache could
+/// keep resident); when the young one fills it becomes the old one and the previous old one is
+/// dropped, so a flood of cold namespaces cannot grow the set without bound.
+fn second_touch(key: &str) -> bool {
+    let mut seen = SEEN.lock().expect("seen lock");
+    if seen.young.remove(key) | seen.old.remove(key) {
+        return true;
+    }
+    if seen.young.len() as u64 >= (read_cache::capacity() >> 16).max(1) {
+        let young = std::mem::take(&mut seen.young);
+        seen.old = young;
+    }
+    seen.young.insert(key.to_owned());
+    false
+}
+
+/// Concurrent block builds allowed at once (reading and preparing up to a segment's rows each).
+fn build_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+        tokio::sync::Semaphore::new(
+            (crate::query_worker::workers().current_num_threads() / 2).max(1),
+        )
+    });
+    &PERMITS
 }
 
 /// The prepared block of every segment (from the cache, or built from the segment's index object
 /// now), or `None` when the plan cannot be answered from here: a segment that cannot be prepared,
 /// or blocks that would not stay resident in the decoded cache. The size is estimated from the
-/// manifest first, so a scan that cannot fit reads and builds nothing.
+/// manifest first, so a scan that cannot fit reads and builds nothing. With `second_touch`, a block
+/// not yet resident is built only when its segment was asked for before (the first query answers
+/// `None` and takes the IVF plan), so namespaces queried once never occupy the cache.
 pub(crate) async fn load(
     store: &Storage,
     segments: &[&bf_wal::Segment],
     attribute: &str,
     query_dims: usize,
+    second_touch_only: bool,
 ) -> Result<Option<Vec<Part>>, ApiError> {
     if segments.is_empty()
         || segments.iter().map(|s| u64::from(s.row_count)).sum::<u64>() > MAX_TOTAL_ROWS
@@ -225,6 +275,22 @@ pub(crate) async fn load(
     {
         return Ok(None);
     }
+    // Speculative, reference, and non-admitting runs are not touches: they use only blocks that
+    // are already resident, record nothing, and build nothing.
+    let real = read_cache::real_touch();
+    if second_touch_only && real {
+        // Every segment not yet resident is touched (no short circuit), and the scan waits until
+        // all of them have been asked for before.
+        let missing: Vec<String> = segments
+            .iter()
+            .filter_map(|s| s.files.get(&format!("annv2:{attribute}")))
+            .map(|f| format!("prepared:{}", f.key))
+            .filter(|key| read_cache::get::<Prepared>(key, 0).is_none())
+            .collect();
+        if missing.iter().filter(|key| !second_touch(key)).count() > 0 {
+            return Ok(None);
+        }
+    }
     let mut parts = Vec::with_capacity(segments.len());
     let mut total = 0u64;
     for seg in segments {
@@ -234,6 +300,7 @@ pub(crate) async fn load(
         let key = format!("prepared:{}", file.key);
         let prepared = match read_cache::get::<Prepared>(&key, 0) {
             Some(prepared) => prepared,
+            None if !real => return Ok(None),
             None => {
                 let flight = FLIGHTS
                     .lock()
@@ -243,6 +310,10 @@ pub(crate) async fn load(
                     .clone();
                 let result = flight
                     .get_or_try_init(|| async {
+                        let _permit = build_permits()
+                            .acquire()
+                            .await
+                            .map_err(|_| ApiError::new(500, "block build stopped"))?;
                         let built = build(store, seg, file).await?;
                         let bytes = built.bytes();
                         Ok::<_, ApiError>(read_cache::insert(&key, bytes, built))
@@ -273,6 +344,9 @@ pub(crate) async fn load(
     Ok(Some(parts))
 }
 
+/// A scan winner: `(distance, part, row)`.
+type Winner = (f32, usize, u32);
+
 /// A hit ordered by distance, then segment, then row (the order `ann_dir::hydrate` ties by).
 struct Hit(f32, u32, u32);
 impl PartialEq for Hit {
@@ -297,7 +371,14 @@ impl Ord for Hit {
 
 /// The exact nearest `k` live rows over `parts`, as `(distance, part, row)`. `None` when the
 /// query cannot be scored here (a different dimension, a zero or non-finite vector).
-pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<(f32, usize, u32)>> {
+#[cfg(test)]
+pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<Winner>> {
+    top_counted(parts, query, k).map(|(winners, _)| winners)
+}
+
+/// [`top`], and how many rows it scored exactly (the rest were screened out).
+fn top_counted(parts: &[Part], query: &[f32], k: usize) -> Option<(Vec<Winner>, u64)> {
+    let mut scored = 0u64;
     let dims = parts.first()?.prepared.dims;
     if query.len() != dims || k == 0 || query.iter().all(|x| *x == 0.0) {
         return None;
@@ -328,6 +409,7 @@ pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<(f32, u
             {
                 continue;
             }
+            scored += 1;
             p.decode(i, &mut values);
             let distance = if m.screened {
                 cosine.distance(&values, m.squared)
@@ -343,11 +425,21 @@ pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<(f32, u
             }
         }
     }
-    Some(
+    Some((
         heap.into_iter()
             .map(|Hit(d, part, row)| (d, part as usize, row))
             .collect(),
-    )
+        scored,
+    ))
+}
+
+/// Report the rows a scan scored to the query's diagnostics, as the IVF plan does.
+fn record(scored: u64) {
+    if let Some(context) = read_cache::context() {
+        context
+            .ann_rows
+            .fetch_add(scored, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// How many extra winners to take so that dropping the IDs the unindexed tail shadows still
@@ -363,6 +455,7 @@ fn slack(state: &NamespaceState, k: usize) -> usize {
 /// The scan for a general query: the nearest `k` rows of `view`'s segments with their documents,
 /// or `None` when the caller must use the IVF plan instead. `view` holds exactly the segments
 /// to scan.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn answer(
     store: &Storage,
     state: &NamespaceState,
@@ -371,18 +464,20 @@ pub(crate) async fn answer(
     vector: &[f32],
     k: usize,
     columns: &BTreeSet<String>,
+    second_touch: bool,
 ) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
     if state.metric != DistanceMetric::CosineDistance {
         return Ok(None);
     }
     let segments: Vec<&bf_wal::Segment> = view.segments.iter().collect();
-    let Some(parts) = load(store, &segments, attribute, vector.len()).await? else {
+    let Some(parts) = load(store, &segments, attribute, vector.len(), second_touch).await? else {
         return Ok(None);
     };
     let slack = slack(state, k);
-    let Some(winners) = top(&parts, vector, k + slack) else {
+    let Some((winners, scored)) = top_counted(&parts, vector, k + slack) else {
         return Ok(None);
     };
+    record(scored);
     #[cfg(test)]
     SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pooled = winners.len();
@@ -419,13 +514,14 @@ pub(crate) async fn ids(
     if state.metric != DistanceMetric::CosineDistance {
         return Ok(None);
     }
-    let Some(parts) = load(store, segments, attribute, vector.len()).await? else {
+    let Some(parts) = load(store, segments, attribute, vector.len(), false).await? else {
         return Ok(None);
     };
     let slack = slack(state, k);
-    let Some(mut winners) = top(&parts, vector, k + slack) else {
+    let Some((mut winners, scored)) = top_counted(&parts, vector, k + slack) else {
         return Ok(None);
     };
+    record(scored);
     #[cfg(test)]
     SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pooled = winners.len();
@@ -451,6 +547,10 @@ pub(crate) async fn ids(
 #[cfg(test)]
 pub(crate) static DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Orders the tests that read or flip process-wide state (`SCANS`, `DISABLED`).
+#[cfg(test)]
+pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Scans answered from resident blocks (tests check that the plan uses them).
 #[cfg(test)]
@@ -572,9 +672,6 @@ mod tests {
             }
         }
     }
-
-    /// Orders the tests that read or flip process-wide state (`SCANS`, `DISABLED`).
-    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn separated(dims: usize) -> (Vec<Part>, Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let vectors: Vec<Vec<f32>> = (0..400).map(|i| floats(i + 1, dims)).collect();
@@ -852,5 +949,188 @@ mod tests {
         let rows = ask(&engine, query, 5).await;
         DISABLED.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(rows[0].0, 4222);
+    }
+
+    /// A tierless cosine namespace of two small segments (Round ST1).
+    async fn tierless() -> crate::Engine {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let engine = crate::Engine::with_config(
+            store,
+            crate::EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                ..Default::default()
+            },
+        );
+        for (from, to) in [(0, 300), (300, 450)] {
+            let docs: Vec<_> = (from..to)
+                .map(|n| serde_json::json!({"id": n, "vector": engine_vector(n)}))
+                .collect();
+            let request: bf_types::WriteRequest = serde_json::from_value(serde_json::json!({
+                "distance_metric": "cosine_distance", "upsert_rows": docs
+            }))
+            .unwrap();
+            engine.write("t", request).await.unwrap();
+            engine.index_namespace("t", true).await.unwrap();
+        }
+        engine
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tierless_small_namespace_is_scanned_from_its_second_query() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _lock = TEST_LOCK.lock().await;
+        let engine = tierless().await;
+        let handle = engine.0.namespaces.load().get("t").cloned().unwrap();
+        assert!(handle.state.load().ann_tiers.get("vector").is_none());
+        let query = engine_vector(77);
+        let scans = SCANS.load(Relaxed);
+        let first = ask(&engine, query.clone(), 10).await;
+        assert_eq!(SCANS.load(Relaxed), scans, "the first touch admits nothing");
+        let second = ask(&engine, query.clone(), 10).await;
+        assert!(SCANS.load(Relaxed) > scans, "the second touch scans");
+        assert_eq!(first[0].0, 77);
+        assert_eq!(
+            first.iter().map(|r| r.0).collect::<Vec<_>>(),
+            second.iter().map(|r| r.0).collect::<Vec<_>>()
+        );
+    }
+
+    /// Sorted `(id, distance, vector)` rows of a query that includes the vector attribute.
+    async fn ask_with_vectors(
+        engine: &crate::Engine,
+        vector: Vec<f32>,
+        k: usize,
+    ) -> Vec<(u64, f64, Vec<f64>)> {
+        let request: bf_types::QueryRequest = serde_json::from_value(serde_json::json!({
+            "rank_by": ["vector", "ANN", vector], "top_k": k, "include_attributes": ["vector"]
+        }))
+        .unwrap();
+        let rows = engine
+            .query("t", request)
+            .await
+            .unwrap()
+            .result
+            .rows
+            .unwrap();
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row["id"].as_u64().unwrap(),
+                    row["$dist"].as_f64().unwrap(),
+                    row["vector"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_f64().unwrap())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cold_open_with_speculation_builds_on_the_second_real_query_only() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _lock = TEST_LOCK.lock().await;
+        let writer = tierless().await;
+        // A new engine on the same store has the namespace non-resident: its first query is a
+        // cold open, which speculates (on by default) before the real plan runs.
+        let engine = crate::Engine::with_config(
+            writer.0.store.clone(),
+            crate::EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                ..Default::default()
+            },
+        );
+        assert!(engine.0.config.search_speculation);
+        let query = engine_vector(77);
+        let scans = SCANS.load(Relaxed);
+        let first = ask(&engine, query.clone(), 10).await;
+        assert_eq!(
+            SCANS.load(Relaxed),
+            scans,
+            "the cold open's speculation is not a touch"
+        );
+        let second = ask(&engine, query.clone(), 10).await;
+        assert!(
+            SCANS.load(Relaxed) > scans,
+            "the second real query builds and scans"
+        );
+        assert_eq!(
+            first.iter().map(|r| r.0).collect::<Vec<_>>(),
+            second.iter().map(|r| r.0).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scan_agrees_with_ivf_through_tail_upserts_deletes_and_attributes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _lock = TEST_LOCK.lock().await;
+        let engine = tierless().await;
+        let query = engine_vector(77);
+        ask_with_vectors(&engine, query.clone(), 10).await;
+        let scans = SCANS.load(Relaxed);
+        let built = ask_with_vectors(&engine, query.clone(), 10).await;
+        assert!(SCANS.load(Relaxed) > scans);
+        // Unindexed WAL tail: a new row at the query's own vector, an overwritten row, a delete.
+        let write: bf_types::WriteRequest = serde_json::from_value(serde_json::json!({
+            "upsert_rows": [
+                {"id": 9000, "vector": engine_vector(77)},
+                {"id": 78, "vector": engine_vector(5000)},
+            ],
+            "deletes": [79],
+        }))
+        .unwrap();
+        engine.write("t", write).await.unwrap();
+        let scans = SCANS.load(Relaxed);
+        let scanned = ask_with_vectors(&engine, query.clone(), 20).await;
+        assert!(
+            SCANS.load(Relaxed) > scans,
+            "the scan still answers with a tail"
+        );
+        DISABLED.store(true, Relaxed);
+        let ivf = ask_with_vectors(&engine, query, 20).await;
+        DISABLED.store(false, Relaxed);
+        assert!(scanned.iter().any(|r| r.0 == 9000));
+        assert!(scanned.iter().all(|r| r.0 != 79));
+        assert_eq!(built[0].0, 77);
+        assert_eq!(scanned.len(), ivf.len());
+        for (a, b) in scanned.iter().zip(&ivf) {
+            assert!((a.1 - b.1).abs() < 1e-5, "{a:?} {b:?}");
+            if a.0 == b.0 {
+                assert_eq!(a.2, b.2, "attribute values differ for {}", a.0);
+            }
+        }
+        let ids = |rows: &[(u64, f64, Vec<f64>)]| {
+            let mut ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(&scanned), ids(&ivf));
+    }
+
+    #[tokio::test]
+    async fn first_touches_age_out_in_generations_instead_of_being_wiped() {
+        let _lock = TEST_LOCK.lock().await;
+        let _ = std::sync::LazyLock::force(&SEEN);
+        let mut seen = SEEN.lock().unwrap();
+        *seen = Seen::default();
+        drop(seen);
+        // Outside a query the cache budget is zero, so each generation holds one key.
+        assert!(!second_touch("a"));
+        assert!(!second_touch("b"), "b rotates a to the old generation");
+        assert!(second_touch("a"), "a survives one rotation");
+        assert!(!second_touch("c"));
+        assert!(!second_touch("d"));
+        assert!(!second_touch("e"));
+        assert!(!second_touch("b"), "b aged out after two rotations");
+        *SEEN.lock().unwrap() = Seen::default();
     }
 }
