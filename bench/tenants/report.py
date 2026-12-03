@@ -23,7 +23,7 @@ for tag, p in rows.items():
     fail = g(ld, "failure", default=None)
     ft = [v for k, v in g(tr, "by_class", default={}).items() if k.startswith("tail_first|vec")]
     print("| {} | {} | {} | {} | {} | {} | {}/{} | {}/{} | {} | {} | {}/{} | {} | {} | {} |".format(
-        tag, g(ld, "loaded"), g(ld, "seconds"),
+        tag, g(ld, "loaded"), (g(ld, "samples", default=[{}])[-1].get("elapsed_s", g(ld, "seconds")) if ld else "-"),
         ("at %s tenants: %s" % (fail["at_tenants"], fail["error"][:60])) if fail else "none",
         round(g(sn, "rss_mb", default=0) / 1024, 1) if sn else "-", g(sn, "open_fds"),
         g(tr, "hot_all", "p50_ms"), g(tr, "hot_all", "p90_ms"), g(tr, "tail_all", "p50_ms"), g(tr, "tail_all", "p90_ms"),

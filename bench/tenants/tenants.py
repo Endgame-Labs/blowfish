@@ -287,14 +287,17 @@ def phase_newtenant(a, data, eng):
     out = {}
     for name, n in (("small_40_rows", 40), ("large_2500_rows", 2500)):
         t = a.tenants + (1 if n == 40 else 2) - 1
-        base, v, tx = extra_rows(data, 5, n)
+        base, v, tx = extra_rows(data, 5 if n == 40 else 6, n)
         nm = tname(t)
         t0 = time.monotonic()
-        eng.create_fill(nm, base, np.asarray(v), tx)
-        t1 = time.monotonic()
-        ms, _ = eng.query(nm, data.q[0], data.qtexts[0], "vec", 10)
-        out[name] = {"tenant": t + 1, "create_fill_s": round(t1 - t0, 2), "first_query_ms": round(ms, 1),
-                     "fill_plus_first_query_s": round(time.monotonic() - t0, 2)}
+        try:
+            eng.create_fill(nm, base, np.asarray(v), tx)
+            t1 = time.monotonic()
+            ms, _ = eng.query(nm, data.q[0], data.qtexts[0], "vec", 10)
+            out[name] = {"tenant": t + 1, "create_fill_s": round(t1 - t0, 2), "first_query_ms": round(ms, 1),
+                         "fill_plus_first_query_s": round(time.monotonic() - t0, 2)}
+        except Exception as e:  # noqa: BLE001
+            out[name] = {"tenant": t + 1, "error": str(e)[:300]}
     emit(a, {"phase": "newtenant", **out})
 
 

@@ -344,8 +344,14 @@ class S3VectorsEngine:
 
     def create_fill(self, name, base_id, vecs, texts, batch=500):
         c = self._c()
-        st, out, _ = c.call("CreateIndex", {"vectorBucketName": self.bucket, "indexName": name, "dataType": "float32",
-                                            "dimension": 1024, "distanceMetric": "cosine"})
+        delay = 1.0
+        for attempt in range(12):
+            st, out, _ = c.call("CreateIndex", {"vectorBucketName": self.bucket, "indexName": name,
+                                                "dataType": "float32", "dimension": 1024, "distanceMetric": "cosine"})
+            if st == 200 or st not in (429, 500, 503) or attempt == 11:
+                break
+            time.sleep(delay)
+            delay = min(20, delay * 1.7)
         if st != 200:
             raise RuntimeError(f"CreateIndex {st}: {out}")
         v = np.asarray(vecs, dtype=np.float32)
@@ -379,8 +385,14 @@ class S3VectorsEngine:
         return [int(x["key"]) for x in out["vectors"]], dt * 1000
 
     def delete(self, name):
-        st, out, _ = self._c().call("DeleteIndex", {"vectorBucketName": self.bucket, "indexName": name})
-        if st != 200:
+        delay = 1.0
+        for attempt in range(12):
+            st, out, _ = self._c().call("DeleteIndex", {"vectorBucketName": self.bucket, "indexName": name})
+            if st == 200 or st == 404 or st not in (429, 500, 503) or attempt == 11:
+                break
+            time.sleep(delay)
+            delay = min(20, delay * 1.7)
+        if st not in (200, 404):
             raise RuntimeError(f"DeleteIndex {st}: {str(out)[:200]}")
 
 
