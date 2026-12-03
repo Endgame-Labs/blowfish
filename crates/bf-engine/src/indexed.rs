@@ -1592,7 +1592,9 @@ async fn sum_finish(
         }
     }
     let mut n = sum_text::first_list(k, plan.loose());
-    if segments.len() > 1 && plan.shares() {
+    // Whether rounds are staged (see `SharedRound`): the same for every round of the query.
+    let staged = segments.len() > 1 && plan.shares() && sum_text::first_shared_list(k).is_some();
+    if staged {
         n = sum_text::first_shared_list(k);
     }
     let mut round = 0;
@@ -1601,7 +1603,7 @@ async fn sum_finish(
         // A two-clause `Sum` over several segments runs as a staged round: the segments share one
         // floor per clause, so each prunes against the namespace's best rows, not its own (see
         // `SharedRound`).
-        let shared = segments.len() > 1 && list != sum_text::ALL_MATCHES && plan.shares();
+        let shared = staged && list != sum_text::ALL_MATCHES;
         if shared {
             sum_text::STAGED_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

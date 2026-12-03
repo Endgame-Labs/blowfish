@@ -201,14 +201,16 @@ pub(crate) fn first_list(k: usize, loose: bool) -> Option<usize> {
 /// First list length of a staged round (see `SharedRound`): the smallest length on the ladder that
 /// lists `MIN_LIST` rows per row wanted, or `None` when that is past `MAX_LIST`. A deeper cheap list
 /// lowers the floor the expensive clause must be searched with, and the cheap clause costs a fraction
-/// of the expensive one; measured on NQ (2.68M rows, `title` and `text`), 1,024 at limit 10 and 4,096
+/// of the expensive one (past `MAX_LIST / MIN_LIST` rows wanted no list is that deep, and the query
+/// keeps the unstaged ladder: measured on NQ at limit 100 and 1,000, a staged round that fails costs
+/// up to 2.6 times the ladder it replaces); measured on NQ (2.68M rows, `title` and `text`), 1,024 at limit 10 and 4,096
 /// at limit 50 was the shortest that proved most queries in one round.
 pub(crate) fn first_shared_list(k: usize) -> Option<usize> {
     let mut n = MIN_LIST;
     while n < k.saturating_mul(MIN_LIST) && n < MAX_LIST {
         n *= 4;
     }
-    (1..=MAX_LIST).contains(&k).then_some(n)
+    (k >= 1 && k.saturating_mul(MIN_LIST) <= MAX_LIST).then_some(n)
 }
 
 /// The list length that asks for every matching row: the last round before the full scorer.
@@ -980,8 +982,11 @@ async fn masked_scores(
 /// so the expensive clause need only list rows scoring at least the largest floor `c` with
 /// `bound(cheap floor, c) < L`: any row below it, and outside the cheap list, totals under `L`.
 /// The expensive clause is then searched with that floor in force from the start. What no list
-/// holds is bounded as in any round, so the answer is accepted by the same test (and a round that
-/// fails to prove it grows its lists, as before).
+/// holds is bounded as in any round, so the answer is accepted by the same test. A round that
+/// fails to prove it takes the next step of the ladder, which starts higher than the unstaged one:
+/// the first list is 1,024 rows at limit 10 (the ladder's 64 and 256 are skipped) and `MAX_LIST`
+/// from limit 17, so a failed round there goes straight to every matching row. Past 64 rows wanted
+/// (`MAX_LIST / MIN_LIST`) no round is staged.
 pub(crate) struct SharedRound {
     cheap: usize,
     dear: usize,
@@ -2084,5 +2089,18 @@ mod tests {
         assert_eq!(next_list(STREAM_LIST, true), Some(ALL_MATCHES));
         assert_eq!(next_list(4096, false), Some(ALL_MATCHES));
         assert_eq!(next_list(ALL_MATCHES, false), None);
+    }
+
+    #[test]
+    fn staged_rounds_start_at_the_ladder_rung_that_lists_min_list_rows_per_row_wanted() {
+        assert_eq!(first_shared_list(0), None);
+        assert_eq!(first_shared_list(10), Some(1024));
+        assert_eq!(first_shared_list(16), Some(1024));
+        assert_eq!(first_shared_list(17), Some(MAX_LIST));
+        assert_eq!(first_shared_list(50), Some(MAX_LIST));
+        assert_eq!(first_shared_list(MAX_LIST / MIN_LIST), Some(MAX_LIST));
+        // Past that no list is deep enough: the unstaged ladder runs.
+        assert_eq!(first_shared_list(MAX_LIST / MIN_LIST + 1), None);
+        assert_eq!(first_shared_list(1000), None);
     }
 }
