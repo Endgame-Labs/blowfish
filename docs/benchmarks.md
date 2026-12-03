@@ -26197,7 +26197,7 @@ The PL1 harness has the same shape: it restarts the server for each probe settin
 | Filters only (the six NB1 filters, rotating; the user NB1 never served) | 70 s | 470 s |
 | Unfiltered, about 800 q/s (usable at 960 s before) | 120 s | 480 s |
 
-Times are seconds after the first query (the polls are 10 seconds apart). Both are inside the 10-minute bar, and the second pass's finished graph was swapped in at about 500 s in the filtered run. Queries during the build take the IVF path, so a filtered-only user's p50 is 50 to 67 ms until the graph serves, then 2 to 6 ms.
+Times are seconds after the first query (the polls are 10 seconds apart), before the faster source read below (which cuts them to 390 and 340 s). Both are inside the 10-minute bar, and the second pass's finished graph was swapped in at about 500 s in the filtered run. Queries during the build take the IVF path, so a filtered-only user's p50 is 50 to 67 ms until the graph serves, then 2 to 6 ms.
 
 **NB1's filters with the graph serving** (eventual consistency, default probes, recall@10 over the 500 queries, p50 over one client, q/s over 16 clients). "Before" is the same server with no graph (restarted, no heat). Qdrant's q/s is NB1's at recall of at least 0.95.
 
@@ -26221,4 +26221,15 @@ The unpatched binary, promoted by unfiltered heat, measured within 3 percent of 
 
 Tests: `a_tier_whose_queries_cost_a_quarter_of_its_build_dwells_only_the_minimum` and `filtered_queries_count_as_heat` (in `warm_graph/tests.rs`); the 70 warm graph tests pass.
 
-Cost: one m7gd.2xlarge for 57 minutes (about $0.45). The instance, volume, key pair, security group, and S3 prefix are deleted.
+**Second ask: the 182-second source read.** It was I/O wait, as suspected. `read_source` (`warm_graph.rs`) opens each slab with `bypass_cache()` and reads its leaf clusters one at a time, each a ranged read of about 400 KB, so a 1M-row tier (about 5,000 clusters) paid 5,000 serial object-store round trips of about 36 ms (14 s of CPU in all). The staged and cached copies are not used: `bypass_cache` is deliberate (a build must not evict the serving cache), and the exact vectors are read from the object store. The fix is cheap: the reads run a window at a time (16 in flight, fewer when the widest cluster is large, so the in-flight bytes stay under 32 MiB), in order (`StreamExt::buffered`), so the builder sees the same clusters in the same order, and a cancelled build drops the reads in flight. Paired on one m7gd.2xlarge (same data, same box, unfiltered load of 4 clients, the dwell fix in both binaries; `old` is the commit before the change):
+
+| | Source read | First pass built | Full build | Graph usable (s after first query) |
+|---|---|---|---|---|
+| before (one run) | 180.5 s | 317.6 s | 384.1 s | 490 |
+| after (two runs) | 28.1 and 27.4 s | 165.5 and 169.8 s | 231.9 and 238.5 s | 340 and 340 |
+
+That is 6.5 times less source read, 1.9 times sooner for the first pass, and 1.7 times sooner for the full build. The pass-1 Vamana build (133 to 138 s) and the second pass (66 to 69 s) are unchanged and are what is left; of the 28 s source read, 12.5 s is CPU (the encode). A filtered-only user (the rotating mix, same box, the final binary) had the graph usable at 390 s. With the final binary, recall and 16-client q/s match the table above (unfiltered 2,898, then 1,398, 333, 1,819, 2,993, 7,660, and 3,301 q/s in the table's order; recall within 0.002; `results-f2.jsonl`, tag `f2-final-source-fix`), so the graph's answers did not change.
+
+**The gap list against Qdrant, for a follow-up round** (graph on, eventual, 16 clients; q/s as a share of Qdrant's NB1 number): `len_bucket < 50` 64 percent, `lang = de` 17 percent (**the weakest**), `bucket < 50` 43 percent, `bucket < 10` 55 percent, `bucket = 7` 94 percent, `lang = de and bucket < 50` 82 percent, from the final-binary run (which makes `bucket = 7` and `lang = de and bucket < 50` the two within reach of Qdrant's number). What the filtered walk does on `lang = de`: 20 percent of the rows is above the 1-in-8 share (12.5 percent) that the code scan serves, so the query takes the post-filtered walk (`walk_beam`: a beam of `40 x k x rows / allowed`, here 2,000, wider than the 363 the graph calibrated for). The filter is correlated with the vectors, so for the 80 percent of queries whose nearest rows are in another language, fewer than `k` of the 2,000 beam rows pass, the walk returns `None`, and the query runs the default-probe IVF path on top of the wasted walk (p50 6.3 ms but p90 28.6 ms, 305 q/s, recall 0.983 against IVF's 1.000). Ideas for the follow-up: stop the walk at once when the first beam shows too few survivors, and send those queries to a code scan of the 200,000 allowed rows (the scan's cap is 1 in 8 of the graph, so its limit would have to move to about 1 in 4 for this filter) instead of the IVF probes; or seed the walk from the nearest allowed cluster centers.
+
+Cost: two m7gd.2xlarge boxes, 57 and 42 minutes (about $0.75 in all). The instances, volumes, key pairs, security groups, and S3 prefix are deleted.

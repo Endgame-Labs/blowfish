@@ -7,6 +7,7 @@ use bf_vector::{
     warm_graph::{HotCancellation, HotGraph, HotGraphBuilder, HotScratch},
 };
 use bf_wal::{SlabSet, Wal};
+use futures::StreamExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -2178,6 +2179,10 @@ struct Built {
     _slot: BuildSlot,
     _running: crate::stop::Running,
 }
+/// The most leaf-cluster reads in flight while a graph's source is read, and the most bytes they
+/// hold between them (the window is the smaller of this count and the bytes over the widest cluster).
+const SOURCE_READ_AHEAD: usize = 16;
+const SOURCE_READ_BYTES: usize = 32 << 20;
 async fn read_source(
     engine: &Engine,
     set: &SlabSet,
@@ -2217,34 +2222,49 @@ async fn read_source(
                 "warm graph source unavailable or cancelled",
             ));
         }
-        for cluster in 0..source.cluster_count() {
+        // One ranged read per leaf cluster (about 400 KB at 1,024 dimensions), and a tier has
+        // thousands of them: read serially from object storage, each waited out its own round
+        // trip (182 s of wall for 14 s of CPU on 1M rows, Round F2). A window of reads is in
+        // flight at once instead, in order (`buffered`), so the builder still sees the clusters
+        // in the same order; the window shrinks with the largest cluster to bound the bytes held.
+        let clusters = source.cluster_count();
+        let widest = (0..clusters)
+            .map(|cluster| source.cluster_rows(cluster))
+            .max()
+            .unwrap_or(0);
+        if widest.saturating_mul(dims * 2) > 64 << 20 {
+            return Err(ApiError::new(
+                503,
+                "warm graph source unavailable or cancelled",
+            ));
+        }
+        let window = (SOURCE_READ_BYTES / widest.saturating_mul(dims * 2).max(1))
+            .clamp(1, SOURCE_READ_AHEAD);
+        let mut reads = futures::stream::iter(0..clusters)
+            .map(|cluster| source.read_cluster_rows(cluster))
+            .buffered(window);
+        let mut cluster = 0u32;
+        while let Some(read) = reads.next().await {
             if cancel.cancelled() || engine.0.stop.stopping() {
                 return Err(ApiError::new(
                     503,
                     "warm graph source unavailable or cancelled",
                 ));
             }
-            if source.cluster_rows(cluster).saturating_mul(dims * 2) > 64 << 20 {
-                return Err(ApiError::new(
-                    503,
-                    "warm graph source unavailable or cancelled",
-                ));
-            }
-            let (ids, packed) = source
-                .read_cluster_rows(cluster)
-                .await
-                .map_err(segment::index_error)?;
+            let (ids, packed) = read.map_err(segment::index_error)?;
             locations.extend(
                 ids.iter()
                     .enumerate()
-                    .map(|(ordinal, &row)| (row, [slab_id as u32, cluster as u32, ordinal as u32])),
+                    .map(|(ordinal, &row)| (row, [slab_id as u32, cluster, ordinal as u32])),
             );
+            cluster += 1;
             builder
                 .append(&ids, &packed, &|| {
                     cancel.cancelled() || engine.0.stop.stopping()
                 })
                 .map_err(segment::index_error)?;
         }
+        drop(reads);
         let context = read_cache::ReadContext {
             admit: false,
             ..read_cache::ReadContext::new(engine.0.read_cache.clone())
