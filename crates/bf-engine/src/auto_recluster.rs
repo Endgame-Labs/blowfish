@@ -882,8 +882,8 @@ pub(crate) fn building() -> bool {
     BASE_RUNNING.load(Ordering::Acquire) || DELTA_RUNNING.load(Ordering::Acquire)
 }
 
-/// Memory a slab build may use: the budget after the block cache, the decoded cache, the
-/// unindexed limit, and a segment build if one is running, as rows of a slab; `None` below the floor.
+/// Memory a slab build may use: the budget after the block cache, the decoded cache, the views
+/// resident beside it (a compiled tier), the unindexed limit, and a segment build if one is running, as rows of a slab; `None` below the floor.
 pub(crate) fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
     let config = &engine.0.config;
     let (cache, _) = engine.0.store.cache_limits();
@@ -895,6 +895,7 @@ pub(crate) fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
     let available = bf_alloc::memory_limit_bytes()
         .saturating_sub(cache)
         .saturating_sub(config.decoded_cache_bytes)
+        .saturating_sub(engine.0.read_cache.view_bytes())
         .saturating_sub(config.max_unindexed_bytes)
         .saturating_sub(crate::warm_graph::reserved_bytes())
         .saturating_sub(in_flight);

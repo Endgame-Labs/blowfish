@@ -1,0 +1,8 @@
+[project]
+name = "bf-tenants"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["numpy", "pyarrow", "orjson", "requests"]
+
+[dependency-groups]
+others = ["qdrant-client", "lancedb>=0.41", "boto3", "opensearch-py", "psycopg[binary]", "pgvector", "tantivy"]

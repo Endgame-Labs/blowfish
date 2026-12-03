@@ -165,16 +165,21 @@ pub(crate) fn inline_plan(
 impl WarmTier {
     /// `for_tier` for a query's own run. A speculative run (see `snapshot::SearchSpec`) may use a
     /// tier that already exists, but is never a sighting: it leaves the admission count alone.
-    pub fn for_query(key: &str, directory: Arc<Directory>, speculative: bool) -> Option<Arc<Self>> {
+    pub fn for_query(
+        attribute: &str,
+        key: &str,
+        directory: Arc<Directory>,
+        speculative: bool,
+    ) -> Option<Arc<Self>> {
         if speculative {
             read_cache::get_view::<Self>(key)
         } else {
-            Self::for_tier(key, directory)
+            Self::for_tier(attribute, key, directory)
         }
     }
     /// A first query uses only the normal cold path. A second query can reserve a compiled
     /// view if its complete code working set and exact-vector cache fit the decoded budget.
-    pub fn for_tier(key: &str, directory: Arc<Directory>) -> Option<Arc<Self>> {
+    pub fn for_tier(attribute: &str, key: &str, directory: Arc<Directory>) -> Option<Arc<Self>> {
         if let Some(warm) = read_cache::get_view::<Self>(key) {
             return Some(warm);
         }
@@ -231,6 +236,11 @@ impl WarmTier {
             seen.0.store(2, Ordering::Relaxed);
             return None;
         }
+        // The compiled view is expensive to build: build it only if the cache would keep it
+        // (hot entries that do not leave room, such as a hybrid query's text readers, win).
+        if !read_cache::admits_view(attribute, key, reservation) {
+            return None;
+        }
         let codes = match CompiledTier::new(directory) {
             Ok(codes) => codes,
             Err(_) => {
@@ -266,6 +276,7 @@ impl WarmTier {
             trimming: AtomicBool::new(false),
         });
         read_cache::insert_view(
+            attribute,
             key,
             reservation,
             Self {
@@ -644,7 +655,9 @@ mod tests {
                     read_cache::scope(context, async move {
                         // Model eviction of the large tier while its small admission marker stays.
                         read_cache::insert_once(&reactor_key, 64, Seen(AtomicU8::new(1))).unwrap();
-                        assert!(WarmTier::for_tier(&reactor_key, reactor_directory).is_none());
+                        assert!(
+                            WarmTier::for_tier("vector", &reactor_key, reactor_directory).is_none()
+                        );
                         assert!(read_cache::get_view::<WarmTier>(&reactor_key).is_none());
                     }),
                 ));
@@ -653,7 +666,7 @@ mod tests {
         .unwrap();
         read_cache::scope(read_cache::ReadContext::new(cache), async move {
             // The shared path can still rebuild that same admissible generation.
-            assert!(WarmTier::for_tier(&key, directory).is_some());
+            assert!(WarmTier::for_tier("vector", &key, directory).is_some());
         })
         .await;
     }
@@ -803,7 +816,9 @@ mod tests {
             read_cache::ReadContext::new(tiny.0.read_cache.clone()).speculative(),
             async move {
                 for _ in 0..3 {
-                    assert!(WarmTier::for_query(&spec_key, directory.clone(), true).is_none());
+                    assert!(
+                        WarmTier::for_query("vector", &spec_key, directory.clone(), true).is_none()
+                    );
                 }
                 assert!(read_cache::get::<Seen>(&spec_key, 0).is_none());
             },

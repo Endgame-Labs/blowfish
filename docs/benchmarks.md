@@ -25703,6 +25703,82 @@ Advisor idea: C58's pacing (background staging reads one at a time while any for
 
 Unpaced, the tails land in 99 s instead of 172 s (means), but query latency does not move: p50 from 30 to 200 s is 161.7 against 162.9 ms, and the 15-minute mean is 152.8 against 154.2 ms, inside the plus or minus 12 percent spread between pairs. The premise did not reproduce: under load, v0.1.121's tails landed in 154 to 189 s, not 386 s, and on this instance a fully staged query (148 ms) is barely faster than a codes-staged one. Nothing was built, and the temporary switch was not kept.
 
+
+## Round NB3: 10,000 tenants on one node (EC2): blowfish hosts all 10,000 and answers a 40-row tenant in 11 ms, but its indexer lags and it is the slowest self-hosted engine per query
+
+**Question.** Can one 8-vCPU node host 10,000 isolated customer tenants, most idle and 1 percent hot, and what does it cost in RAM, latency, and operations?
+
+**Data.** The first 1,000,000 rows of BEIR NQ (Cohere embed-english-v3, 1,024-d f16 cosine) with a short `text` field (title plus the first 160 characters), split over 10,000 tenants with a seeded size mix: 100 tenants of 2,000 to 3,000 rows, 900 of 300 to 540, and 9,000 of 20 to 60. That is 987,288 rows. The brief's ranges (2,000 to 5,000 and 300 to 600) total 1.1M rows and the source shard has 1.0M, so I trimmed the two upper bounds. Tenants 0 to 99 are the large tier and are the hot tenants.
+
+**Traffic.** 20 minutes, 30 queries per second offered to every engine (4 client processes, each paced to 7.5 per second), 80 percent to the 100 hot tenants and 20 percent spread over the other 9,900. 85 percent of queries are a vector top-10 and 15 percent are BM25 top-10 where the engine has BM25 (Qdrant and S3 Vectors do not). Latency is client time; `recall@10` is against an exact brute-force top 10 inside the tenant (100 hot and 100 tail queries). Tail tenants are split into first touch and repeat in the raw JSON.
+
+**Setup.** Engines ran one at a time on one m7gd.2xlarge (8 Graviton3 vCPUs, 32 GB, local NVMe, us-west-2), engine pinned to CPUs 0 to 5 and capped at 24 GiB, clients on CPUs 6 and 7. turbopuffer (gcp-us-central1) ran from a separate machine over the internet, so its client time includes the round trip; its server-reported time is in the next section.
+
+- **blowfish** v0.1.121, release build, defaults, on a real S3 bucket, with the NVMe disk cache. One namespace per tenant.
+- **turbopuffer** hosted, one namespace per tenant under a test prefix, all deleted afterwards.
+- **Qdrant** 1.20.0 in Docker, HNSW m 16 and ef_construct 100, f16 vectors, `hnsw_ef` 64. First a collection per tenant, then Qdrant's recommended single collection with a `tenant_id` keyword index with `is_tenant`, `m` 0 and `payload_m` 16.
+- **LanceDB** in-process Python, a table per tenant, a native full-text index on `text`, and no ANN index (every table is far under the size where IVF-PQ pays off, so vector search is an exact flat scan). On local NVMe and on S3.
+- **OpenSearch** 3.x in Docker, 12 GB heap, Faiss HNSW (m 16, ef_construction 100, `ef_search` 100) with fp16 scalar quantization, 1 s refresh. The recommended model is one 6-shard index with routing by tenant and a `tenant_id` filter inside the k-NN query; the naive model is an index per tenant (1 shard, no replicas, `max_shards_per_node` raised to 30,000).
+- **ParadeDB** (Postgres with pgvector 0.8.6 and pg_search 0.27) in Docker, `shared_buffers` 8 GB, `work_mem` 64 MB, `maintenance_work_mem` 4 GB, 6 parallel workers, halfvec HNSW (m 16, ef_construction 64, `ef_search` 100, `hnsw.iterative_scan = relaxed_order`), BM25 through `pg_search`. The shared model is one table with a `tenant_id` btree; the naive model is a table per tenant, each with its own HNSW and BM25 index.
+- **S3 Vectors** one index per tenant in a vector bucket, vectors only. I measured 2,000 tenants, not 10,000: the documented limit is 10,000 indexes per bucket, so a 10,001st tenant cannot exist, and `CreateIndex` and `DeleteIndex` are throttled hard (see below). I did not run the full 10,000.
+
+**Isolation is not the same across rows.** One namespace, collection, index, table, or S3 Vectors index per tenant gives each tenant its own data files, so a bad query cannot return another tenant's rows and deleting a tenant is deleting one object (or prefix). The shared rows (Qdrant `is_tenant`, OpenSearch routing, ParadeDB `tenant_id`) keep every tenant in the same files and rely on a filter the application must always send; a missed filter leaks data, and deleting a tenant is a delete-by-filter. Qdrant's `is_tenant` and OpenSearch routing co-locate a tenant's data, which keeps them fast, but neither is a security boundary.
+
+### Results
+
+| Engine and isolation model | Isolation | Tenants loaded | Load | Idle RSS | Open fds | Hot p50 / p90 (ms) | Tail p50 / p90 (ms) | recall@10 hot / tail | New tenant, 40 rows | Delete one tenant |
+|---|---|---|---|---|---|---|---|---|---|---|
+| blowfish, namespace per tenant | separate namespaces, own S3 prefixes | 10,000 | 78 s | 6.9 GB | 97 | 21.77 / 29.57 | 11.23 / 55.03 | 1.0 / 1.0 | 0.1 s | 0.18 s |
+| turbopuffer, namespace per tenant | separate namespaces | 10,000 | 527 s | n/a | n/a | 69.22 / 88.08 | 73.01 / 94.63 | 1.0 / 1.0 | 0.55 s | 0.425 s |
+| Qdrant, one collection plus `tenant_id` (`is_tenant`) | shared collection, filter-enforced | 10,000 | 465 s | 29.7 GB | 0 | 1.43 / 1.65 | 1.27 / 1.49 | 1.0 / 0.999 | 0.02 s | 0.013 s |
+| Qdrant, collection per tenant | separate collections | 1,941 (failed at 1,941) | 47 s | 1.5 GB | 446 | - | - | - | - | - |
+| LanceDB local, table per tenant | separate tables on disk | 10,000 | 22 s | 4.2 GB | 15 | 3.17 / 3.44 | 2.27 / 3.38 | 1.0 / 1.0 | 0.03 s | 0.001 s |
+| LanceDB on S3, table per tenant | separate tables in S3 | 10,000 | 258 s | 3.8 GB | 29 | 93.07 / 162.8 | 116.55 / 253.52 | 1.0 / 1.0 | 0.37 s | 0.162 s |
+| OpenSearch, one index, routing by tenant | shared index, filter-enforced | 10,000 | 469 s | 15.1 GB | 1,068 | 2.87 / 3.55 | 2.45 / 3.75 | 0.93 / 1.0 | 0.06 s | 0.146 s |
+| OpenSearch, index per tenant | separate indexes | 10,000 | 1,934 s | 14.2 GB | 30,986 | 2.44 / 3.07 | 2.43 / 3.46 | 1.0 / 1.0 | 0.71 s | 0.245 s |
+| ParadeDB, one table plus `tenant_id` | shared table, filter-enforced | 10,000 | 29 s, plus 192 s of index builds | 10.0 GB | 712 | 9.49 / 30.77 | 0.59 / 30.51 | 0.997 / 1.0 | 0.07 s | 0.003 s |
+| ParadeDB, table per tenant | separate tables | 10,000 | 256 s | 15.4 GB | 4,783 | 1.93 / 2.61 | 2.02 / 3.22 | 0.998 / 1.0 | 0.01 s | 0.011 s |
+| S3 Vectors, index per tenant (2,000 tenants) | separate indexes | 2,000 | 213 s | n/a | n/a | 59.29 / 63.27 | 65.37 / 118.61 | 0.997 / 0.997 | 0.29 s | 0.029 s |
+
+Notes on the table:
+
+- **RSS** is the sum of RSS over the engine's processes with everything loaded and idle, so it double-counts shared and memory-mapped pages: Qdrant's 29.7 GB counts its mmapped f16 vectors (it peaked at 42.9 GB mid-load under the 24 GiB container cap, which counts page cache), and Postgres counts `shared_buffers` once per backend (ParadeDB per-table peaked at 80 GB of summed RSS during load, 15.4 GB idle). The hosted turbopuffer has none to report. LanceDB's RSS is the loading process, which also holds its table handles.
+- **Hot** is the 100 largest tenants, **tail** the other 9,900. The table is the paced 30 queries per second run for every engine. blowfish's closed-loop run (4 clients, no pacing) held 210 queries per second with 12.2 / 28.9 ms hot and 11.2 / 63.1 ms tail; turbopuffer's closed-loop run (internet-limited) held 37 per second with 95 / 120 ms hot and 98 / 127 ms tail, which was inflated by my own concurrent data upload, so the table uses the paced run.
+- **blowfish load** is 78 s for all 10,000 tenants. It then needs a long time to index them (below). The paced run waited 5 minutes after the load before measuring, the closed-loop run waited 40 minutes; the first had 54,000 rows in segments when measuring and the second 259,000.
+- **ParadeDB shared** needs 192 s of HNSW and BM25 builds after the load; its hot vector queries (9 ms) are an HNSW scan with a tenant filter, while tail tenants are served by the btree and an exact sort (0.5 ms). Its BM25 is 31 ms hot, because the `tenant_id` filter is applied after the BM25 index returns.
+- **New tenant** is the time to create and fill tenant 10,001 (40 rows); the 2,500-row tenant 10,002 took blowfish 0.43 s, turbopuffer 17.1 s, Qdrant shared 1.2 s, Qdrant per-collection (not measured), LanceDB local 0.07 s, OpenSearch 2.6 s (shared) and 3.1 s (per index), ParadeDB 4.2 s (shared) and 1.0 s (per table), and S3 Vectors 1.6 s. S3 Vectors was measured at tenant 2,001; at 10,001 it would exceed its documented per-bucket index limit.
+- **Delete** is one medium tenant (about 400 rows). Shared-table engines delete by filter and then return an empty result rather than a missing-tenant error.
+- **Failures.** Qdrant with a collection per tenant aborted at 1,941 collections (the process died with a fatal runtime error at only 1.5 GB RSS, so it was not memory; I did not diagnose it further). Everything else loaded all 10,000 tenants with no errors. OpenSearch per index needed 31,000 open files and 32 minutes to load. S3 Vectors `CreateIndex` returned 503 with 16 writers and `DeleteIndex` ran at about 8 per second (deleting 10,000 indexes took 21 minutes); with 8 writers it created about 9 indexes per second.
+
+blowfish's server-side time (the `performance.server_total_ms` field) matches its client time within a millisecond. turbopuffer's server-reported time for the same queries is 13 to 18 ms p50 (hot vector 14 / 20 ms p50 / p90, tail first-touch 18 / 27 ms); the other 55 ms is the internet round trip from this VM.
+
+blowfish's resource curve while loading (RSS and open files at the nth tenant loaded; RSS counts the whole server process):
+
+| Tenants loaded | 100 | 1,000 | 2,500 | 5,000 | 7,500 | 10,000 | idle after load | end of traffic |
+|---|---|---|---|---|---|---|---|---|
+| blowfish, paced run | 0.2 GB / 198 fds | 0.9 GB / 88 fds | 1.8 GB / 87 fds | 3.5 GB / 85 fds | 5.3 GB / 302 fds | 7.2 GB / 109 fds | 6.9 GB / 97 fds | 7.2 GB / 50 fds |
+| blowfish, closed-loop run | 0.2 GB / 90 fds | 0.9 GB / 81 fds | 1.8 GB / 87 fds | 3.5 GB / 345 fds | 5.3 GB / 260 fds | 7.1 GB / 83 fds | 6.0 GB / 53 fds | 7.4 GB / 44 fds |
+| Qdrant, one collection | 0.4 GB | 2.7 GB | 11.7 GB | 42.9 GB | 6.5 GB | 29.6 GB | 29.7 GB | 3.5 GB |
+| LanceDB local | 0.8 GB / 16 fds | 1.5 GB / 20 fds | 2.0 GB / 17 fds | 2.9 GB / 25 fds | 3.5 GB / 20 fds | 4.2 GB / 15 fds | 4.2 GB / 15 fds | 4.1 GB / 25 fds |
+| OpenSearch, one index | 12.7 GB / 1,048 fds | 13.2 GB / 1,122 fds | 13.6 GB / 1,195 fds | 14.4 GB / 1,186 fds | 15.6 GB / 1,149 fds | 15.1 GB / 1,093 fds | 15.1 GB / 1,068 fds | 18.0 GB / 1,051 fds |
+| OpenSearch, index per tenant | 12.7 GB / 1,317 fds | 13.0 GB / 4,055 fds | 13.2 GB / 8,516 fds | 13.6 GB / 16,039 fds | 13.9 GB / 23,524 fds | 14.2 GB / 31,002 fds | 14.2 GB / 30,986 fds | 15.1 GB / 30,989 fds |
+| ParadeDB, one table | 1.3 GB / 1,483 fds | 2.1 GB / 1,498 fds | 3.2 GB / 1,530 fds | 5.3 GB / 1,519 fds | 7.5 GB / 1,558 fds | 9.8 GB / 1,588 fds | 10.0 GB / 712 fds | 10.1 GB / 695 fds |
+
+blowfish's RSS grows linearly at about 0.7 MB per tenant, which is the unindexed WAL tails held in memory plus per-namespace state, and open files stay near 100. Every 30 seconds of RSS and fds for the later runs are in `bench/tenants/results/nb3-rss-samples.jsonl`.
+
+### Who wins and why
+
+For raw query latency at this scale the local engines win: Qdrant with one collection (1.4 ms), ParadeDB per table (1.9 ms), OpenSearch (2.4 to 2.9 ms), and LanceDB local (3 ms) answer in single-digit milliseconds because every tenant is small enough to scan or walk in memory, and they hold the data in RAM. blowfish is the slowest self-hosted engine per query (hot vector p50 21.8 ms, tail p50 11.2 ms) but it is the only one that hosts 10,000 isolated tenants with a flat footprint, 97 open files, 6.9 GB of RSS, no per-tenant tuning, a tenant created in 0.1 s, and the data in S3 where an idle tenant costs nothing; LanceDB on S3 has the same property but answers in 93 ms hot and 117 ms tail, and S3 Vectors in about 60 ms with no text search. Against turbopuffer on the same model, blowfish answers at 11 to 22 ms where turbopuffer's server alone takes 14 to 18 ms, and the internet round trip puts its client time at 69 to 73 ms. Operations differ most: the per-tenant models of OpenSearch (31,000 open files, 32 minutes to load) and Qdrant (aborted at 1,941) are not viable at 10,000 tenants on one node, while ParadeDB per table (4,783 files, 15 GB) survived. If isolation by filter is acceptable, the shared Qdrant and OpenSearch layouts are the fastest and simplest, and they cost 15 to 30 GB of RAM.
+
+### Where blowfish loses
+
+1. **Per-query floor of about 10 ms, whatever the tenant size.** A repeat query to a 20 to 60-row tenant takes 11 ms p50 (10 ms server-side), against 0.5 to 2.5 ms on Qdrant, ParadeDB, OpenSearch, and LanceDB: a gap of about 4 to 20 times. Hot tenants (2,000 to 3,000 rows) take 23 ms for a vector query and 12 ms for BM25, so the vector path adds another 11 ms. My best diagnosis is a per-query consistency check against S3 (the default strong read), which costs about 10 ms in-region, plus an exhaustive scan of the unindexed tail for hot tenants; I did not profile it. Needs a fix round: measure a query with eventual consistency and `perf` on a hot tenant.
+2. **The indexer sweeps namespaces one at a time.** With 10,000 namespaces, the background indexer had built segments for 259,000 of 987,288 rows after 40 minutes (about 8,000 rows per minute, 7 percent CPU), so most tenants are served from the WAL tail and the p90 shows it (tail p90 55 to 63 ms against p50 11 ms, and first-touch tail vector p50 46 ms in the closed-loop run, the first time the tenant was queried after the load). The sweep in `crates/bf-engine/src/indexer.rs` walks every namespace in turn, with an `index_namespace` call and a reindex check per namespace on a 250 ms tick. It should work in parallel across namespaces and skip those with no new writes.
+3. **First-touch tail queries are slow when tails are unindexed**: 46 ms p50 and 115 ms p90 in the closed-loop run.
+
+### Cost and cleanup
+
+EC2 m7gd.2xlarge on demand for about 8 hours, roughly 4 US dollars. turbopuffer: about 4 US dollars of writes (987,288 rows at f16 logical bytes with the batch discount, loaded once) plus a few cents of queries, under the 10 US dollar budget. A first paced blowfish run was discarded because the previous run's end-of-run S3 cleanup raced with it and deleted its objects (my harness error, not a blowfish bug); its 5-minute-settle rerun is the one reported. The instance, key pair, security group, S3 prefix, the S3 Vectors bucket and its indexes, and all turbopuffer namespaces with the test prefix were deleted and checked. Raw results are in `bench/tenants/results/`.
 ## Round NB2: hybrid search, BM25 plus vector with RRF, on BEIR NQ (v0.1.121)
 
 How good and how fast is hybrid retrieval inside one engine, and how does it compare with the alternatives? The
@@ -26552,6 +26628,156 @@ cache and would need checking first.
 **Cost:** one `m7gd.2xlarge` for about 4 hours (about $2.10 with the root volume). Raw results are in
 `bench/players/results/mc1/nq.jsonl`.
 
+## Round H1: BM25 and hybrid (BM25 plus vector, RRF) on BEIR NQ 2.68M, local: the decoded cache was evicting the text readers on every query
+
+NB2 (m7gd.2xlarge, S3 strong) found two losses on BEIR NQ with `title` and `text` full-text and 1,024-dimension f16 vectors, id only,
+limit 10: BM25 at 86 q/s with 16 clients (about 70 CPU-ms per query), and hybrid (50 BM25 plus 50 vector candidates, RRF) at 66.4 ms
+p50 and 23.6 q/s, which was more than both legs run one after the other. I reproduced both locally and fixed them without changing
+any answer.
+
+### Setup
+
+Main at `760d57f` (v0.1.121) for the baseline; the full NQ corpus (2,681,468 rows) loaded with NB2's loader (`title` and `text`
+full-text, `vector` `[1024]f16` cosine, `popularity`) into a file store of 25 text segments. The release server runs pinned to CPUs 0 to 5
+in a 10 GiB cgroup (`bench/nq/serve.sh`, default sizing, so a 2.5 GiB decoded cache and a general pool of 0.94 GiB), the client
+processes on CPUs 6 and 7, and the queries are NB2's (`bench/hybrid/measure.py` and a CPU-per-query client over the same requests).
+The shared VM carried a load average of 12 to 33 from other workers' builds for the whole round, so wall times are inflated and
+noisy. The comparisons that hold up are the paired ones (same harness, same hour) and **server CPU-ms per query** (`utime + stime`
+of the server from `/proc` over repeated warm passes). Answers were identical in every run (nDCG@10 and recall are equal to the digit between
+the baseline and the fix).
+
+### Step 1: where the cost was
+
+| Cause | Measured share |
+|---|---|
+| **Text readers evicted and rebuilt each query.** `SegmentReader::resident_bytes()` charged every reader a flat `Saturation::BYTES` (about 17 MB of worst-case window-maxima cache), so each of the 50 text readers cost 20 to 27 MB (real: 10 MB base, 1 to 3 MB memo early on). That is 1.3 GB against a 0.94 GiB general pool, so the readers cycled out of the LRU: 46 reader opens and 113 dense-term array builds per query. A build decodes a whole posting list and sorts a frontier per window. | `DenseFrequencies::frontiers` plus its sorts 31 percent of BM25 CPU (27 percent children), open and docs-directory decode 8 percent more; BM25 limit 10 cost 361 to 501 CPU-ms |
+| **The warm ANN tier and the text readers evicted each other (hybrid only).** The compiled tier is one general-pool entry of 937 MB (`ann-dir3`). Beside the readers it does not fit (1.8 GB against 0.94 GiB, and against 1.5 GiB at a 4 GiB decoded cache), so a hybrid query alternated: the tier's admission evicted the readers, and their reads evicted the tier (185 tier evictions in 240 queries). Vector alone and BM25 alone never compete. | at NB2's sizing, hybrid cost 311 to 510 CPU-ms against legs of 215 to 236 (2.2 times their sum); at the default sizing both legs thrashed, so the sum was already inflated |
+| **A multi-segment `Sum` was proved and hydrated once per segment.** `prepare` fans out one `prepare_one` per segment, so each segment had to beat its own bound: 51 percent failed at list length 64 and re-ran at 256, which cost 46 percent of the search time (round 0 52 percent). Each segment also hydrated its own 10 winners (all scalar columns, since `text_ids_only` is false for a `Sum`). | the per-segment searches were 80 percent of BM25 CPU; hydration 12 percent (`decode_column` 9) of hybrid CPU |
+| Corpus statistics (`global_stats`), RRF fusion, tokenization | below 0.05 percent in both profiles |
+| Hybrid legs | run concurrently (`try_join_all`); inside `queries` the vector leg takes the same ANN path as alone when the tier stays resident |
+
+Block-max pruning itself works: the remaining scoring loops are 40 percent of BM25 CPU (`DenseFrequencies::get`, saturation, window
+spans) on NQ's long natural-language queries.
+
+### Step 2: what changed
+
+1. **Charge a reader by its real size** (`bf-text`). `resident_bytes()` carries the 139 KB saturation table; the window maxima are
+   charged through the posting memo's hook as they grow (`SegmentReader::report_bounds`, lock-free unless a search remembered new
+   maxima). A unit test holds the memo's charge to `Saturation::bound_bytes()` after every search and the reader's resident charge
+   under 4 MB (it was 17 MB over).
+2. **A large resident view never displaces recently used entries** (`bf-engine/read_cache.rs`, `warm_ann.rs`). A complete view
+   over a quarter of the pool (the warm tier) may evict only entries unused for the last 1,024 cache accesses, and the tier is built
+   only when `DecodedCache::admits` says the cache would keep it. Hot readers that do not fit beside it win; a stale tier (after a
+   recluster) is still displaced. No setting.
+3. **One decision for a multi-segment `Sum`** (`bf-engine/indexed.rs`). `prepare` opens every segment once and `sum_finish` accepts
+   against the global kth total (every row outside a list is bounded by its own segment's bound, which a global floor beats far
+   more often), then hydrates only the global winners. Each round's per-segment `candidates` fan out over threads when the query
+   runs alone (`fan_out()` true) and are driven together on the query's own thread when many queries run at once (round H1b below
+   replaced the first draft's rayon pool and sequential loop). Of 60 hybrid legs at
+   limit 50, 51 are accepted at list length 64 (before, about half the segments grew).
+
+Not tried (optional, per the coordinator): the advisor ideas (geometric window-batch ramp, low-IDF scalar-ceiling deferral, scoring
+shared titles once), because the profile after the fixes is dominated by what remains of window scoring and no longer by rebuilds.
+
+### Results
+
+Paired, default sizing, same harness and hour (`measure.py`: 200 quality queries, 400 latency queries, 1,000 throughput queries,
+16 clients, VM load about 30):
+
+| Shape | Baseline p50 / p90 ms | Baseline q/s | Fixed p50 / p90 ms | Fixed q/s | q/s ratio |
+|---|---:|---:|---:|---:|---:|
+| BM25 (`title` and `text`) | 216.5 / 351.9 | 8.0 | 25.4 / 52.7 | 77.1 | 9.6 |
+| vector | 7.4 / 17.8 | 324.7 | 7.8 / 18.8 | 433.3 | within noise |
+| hybrid (50 + 50, RRF) | 222.2 / 306.3 | 3.8 | 58.7 / 107.0 | 38.4 | 10.1 |
+
+NB2's full harness parameters (300 quality, 1,000 latency, 2,000 throughput queries) on the fixed build, against the baseline's
+first run of the same parameters earlier in the round (load 12 to 20 then, about 30 now):
+
+| Shape | Baseline p50 / p90 ms | Baseline q/s | Fixed p50 / p90 ms | Fixed q/s | q/s ratio |
+|---|---:|---:|---:|---:|---:|
+| BM25 | 81.0 / 112.7 | 19.9 | 23.6 / 44.5 | 78.0 | 3.9 |
+| vector | 5.0 / 11.6 | 440.7 | 8.4 / 18.3 | 400.3 | within noise |
+| hybrid | 213 / 315 | 8.7 | 48.7 / 92.1 | 47.3 | 5.4 |
+
+The baseline degrades with the number of distinct queries (the reader working set grows), so its throughput depends on the query
+count; the fixed build does not. Server CPU-ms per query (warm, 60 to 100 distinct queries, three to six passes):
+
+| Shape | Baseline, default | Fixed, default | Baseline, 4 GiB decoded cache | Fixed, 4 GiB decoded cache |
+|---|---:|---:|---:|---:|
+| BM25, limit 10 | 501 | 47 to 58 | 118 | 41 |
+| BM25, limit 50 | 762 | 44 to 75 | 230 | 52 to 57 |
+| vector, limit 50 | 6.7 | 5 to 6 | 6.0 | 6 to 8 |
+| hybrid (50 + 50) | 734 | 61 to 101 | 510 | 64 to 75 |
+
+(The 4 GiB column is NB2's sizing, `BF_DECODED_CACHE_BYTES=4294967296`, an existing setting.) A hybrid query now costs 1.1 to 1.2 times
+the sum of its legs at both sizings (it was 2.2 times at 4 GiB; at the default both legs thrashed).
+
+Checks:
+
+- **Answers.** `tests/h1_text_property.rs` runs 240 sequential and 288 concurrent random requests (single and two-field BM25, `Max`,
+  weights, filters, offsets, and hybrid `queries` with RRF) over five segments plus a WAL tail with patches and deletes, and compares the
+  rows, order, and score bits of the indexed path with `query_exhaustive`: identical. The existing `sum_text` suite (7 tests, including the
+  fallback) passes.
+- **1M MS MARCO BM25, warm** (`tmp/msmarco-1m-v021/`, the checked-in 1,000 queries, `concurrent_bm25` checking IDs and score bits,
+  2 Rayon workers, A/B/B/A, three arms per binary): server CPU-ms per query 4.71 against 4.72 at 1 client and 2.54 against 2.70 at
+  16 clients; 16-client q/s medians 1,242 against 1,208 (arms ranged 986 to 1,800 at load 22 to 33). No change within the noise; worth one
+  quiet-host confirmation.
+- **Warm vector** (NQ, vector only, fresh server, 300 quality and the default throughput run): baseline 5.4 / 17.0 ms at 248 q/s and
+  4.5 / 15.7 ms at 741 q/s, fixed 4.9 / 13.0 ms at 934 q/s and 4.3 / 12.2 ms at 901 q/s; recall@10 identical (0.7892).
+
+Pass criteria, as far as this host can show them:
+
+| Criterion | Result |
+|---|---|
+| BM25 16-client q/s at least 2 times | 3.9 times (NB2 parameters), 9.6 times (paired) |
+| Hybrid 16-client q/s at least 3 times | 5.4 times (NB2 parameters), 10.1 times (paired) |
+| Hybrid 1-client p50 at most 1.2 times the slower leg at limit 50 | **not shown here**: 1.3 to 1.5 times (26 to 28 ms against 18 to 25 ms) on a host with load about 30; the hybrid's CPU is 1.1 to 1.2 times the sum of its legs, which sets the floor when the cores are contended. Needs the quiet EC2 host |
+| No regression: 1M MS MARCO BM25, warm vector | none beyond noise (above) |
+
+### Round H1b: review fixes
+
+An independent review found no answer-changing bug and asked for speed fixes under load:
+
+1. **Overlapped I/O in both schedules.** The non-parallel schedule awaited each segment in turn; it now drives every segment with
+   `try_join_all`, so a cold store costs about one round trip per round, not one per segment.
+2. **No rayon pool, no nested `block_on`.** The parallel schedule (`parallel_round`) takes one worker permit and one blocking thread,
+   which starts scoped threads (at most one per CPU); each takes a share of the segments and drives them together, so I/O overlaps
+   inside a thread and CPU across threads. The global rayon pool (indexer, recluster) is untouched. The rounds run on a state
+   skeleton (`for_write()`: schema, layout, and corpus statistics, not the WAL tail), so the tail is no longer copied per query.
+3. **A segment that cannot prove its rows.** The bound is global: every row outside the lists is bounded by its own segment's bound,
+   so a segment without a bound has no safe per-segment fallback (scoring only it would still need the other segments' totals under
+   every clause and bonus). The global fallback stays, but a parallel query now hands back to the old per-segment fan-out (one worker
+   thread per segment) instead of hydrating every segment on one thread.
+4. **Warm tier admission** (`read_cache.rs`, minimal): a refused view is remembered with the cache clock, and a retry of the same
+   size or larger is answered from the memo until the recent window has moved a quarter of its length, so a refused tier no longer
+   scans every entry under the cache lock on each query. The H1 vector-only runs (NQ, default sizing, fresh server) are the
+   evidence that the tier builds: 5 to 6 server CPU-ms per query and 934 q/s, which is only possible with the tier (the
+   vector path without it costs 15 to 20 CPU-ms). Not re-run at NQ scale in this round: the NQ store was deleted after H1, and
+   rebuilding or copying it at load average 25 to 30 would not have given a usable measurement. A unit test holds the arithmetic
+   (937 MB tier, 1 GiB pool, 40 MB of small entries: admitted).
+
+Tests: `h1_text_property.rs` now forces each schedule through `EngineConfig::sum_schedule` (`SumSchedule::{Auto, Parallel,
+Sequential}`) and asserts from the round counters in `sum_outcomes()` which one ran (and that the other did not), over uniform
+segments and over a namespace where the first two of five segments have no text index for `text`; each run compares rows, order,
+and score bits with `query_exhaustive`. `sum_round_overlap.rs` runs a 25-segment, two-field `Sum` against a store with 20 ms per
+read: both schedules show 103 reads in flight at once and finish in 119 ms (parallel) and 151 ms (sequential), where one read at a time
+would take 2,300 ms (115 reads).
+
+Throughput, in process on an in-memory store (`examples/sum_rounds_bench.rs`, 25 segments of 6,000 rows, 200 distinct two-field
+`Sum` queries, A/B/B/A at load average 25 to 31): 16-client q/s old 833 and 1,345, new 1,365 and 1,274; 1-client p50 old 11.3 and 7.5 ms,
+new 9.6 and 8.4 ms. Within noise; the H1 numbers hold.
+
+### Known behavior and limits
+
+- **After a text burst, a vector-only workload re-admits the warm tier only after the readers have gone unused for 1,024 accesses**
+  (about 100 vector queries). Until then it takes the normal ANN path (15 to 20 CPU-ms instead of 5 to 6 at NQ scale). The warm vector
+  benchmark runs vector queries alone, so the tier is admitted at the start and stays.
+- **The pool can still be too small for both.** At the default 2.5 GiB decoded cache the tier (937 MB) plus 50 readers (about 0.9 GB)
+  exceed the 0.94 GiB general pool, so the hybrid's vector leg runs without the tier (hybrid 67 to 101 CPU-ms against 64 to 75 when
+  both fit at 4 GiB). Sizing the decoded cache for the working set is the remedy; no setting was added.
+- `Saturation`'s bound cache is charged at its map entries plus 64 bytes each, not at allocator overhead; a memo report is a step of
+  1 MiB or an eighth, so the charge can trail the true size by that step.
+
 ## Round SC1: a sole writer answers strong queries without the WAL probe (strong 1-client p50 falls from about 10 ms to about 3 ms, level with eventual)
 
 **Question.** PL1 found warm vector p50 flat at about 10 ms across probe counts, and a 16-client rate of 966 q/s against Qdrant's 4,441. The suspect was the strong-consistency WAL probe: an S3 `HEAD` of the next WAL slot (about 8 ms in-region) before every strong query (`Engine::fresh_state` and `snapshot_hinted`).
@@ -26591,7 +26817,7 @@ At 1M rows the search itself is the limit at 16 clients (eventual 1,771 to 1,804
 ## G55: NEON for the RaBitQ query-table build, transpose, and batched dots (measure only; stopped at step 1)
 
 Round G55 (2026-12-03) asked whether NEON versions of the query-side RaBitQ kernels would lift warm IVF q/s on Graviton.
-I measured on an Apple M4 (gizmo) and on one on-demand `c7g.xlarge` (Graviton3, Neoverse V1, Ubuntu 24.04, about 12
+I measured on an Apple M4 Mac mini and on one on-demand `c7g.xlarge` (Graviton3, Neoverse V1, Ubuntu 24.04, about 12
 minutes, terminated, bucket prefix and run directories deleted). Everything is a micro-benchmark of the kernel in
 isolation at 1,024 dimensions; the harnesses were ignored tests in `bf-vector` (`g55_bench`, `g55_fast_bench`, and `g55_scan`), kept in this
 branch's history (commit `a80accd`) but not in the tree.
@@ -26639,3 +26865,62 @@ Timing: `tail_query_latency` (ignored; `W17B_TAIL_ROWS=500000`), a 500,000-row t
 | patch write (reads a row) | 170.4 | 1.6 |
 
 The BM25 query is still dominated by tokenizing the tail, which is inherent. Sanity run of the W17 ingest-alone load (800,000 rows, 16 clients, same harness, one run, load average about 24): 35,652 rows per second, write p50 1,967 ms and p90 2,481 ms, `commit.replay` 5 ms, count 800,000. That is in line with W17's 40 to 48K once the loaded VM is allowed for.
+
+## Round F2: the warm graph never promoted in NB1, because filtered queries gave it no heat and the dwell outlasted the run (EC2): now it serves about 8 minutes after the first query
+
+*Question:* round F1 found that NB1's blowfish rows all ran IVF probes (`graph_expected=false`). Why was the warm graph never promoted, what does it take to get it serving, and how much faster is NB1 once it does? Measured on 2026-12-03 on one m7gd.2xlarge (us-west-2, Ubuntu 24.04, about 1 instance-hour, about $0.45), at main f7417df (v0.1.121) for the causes and the baseline, and at the fix for the rest. NB1's data and harness (`bench/filtered/`), 1,000,000 multilingual vectors, S3 in the same region, the namespace reclustered (32 slabs), eventual consistency (to leave SC1's per-query check out), default probes (`BLOWFISH_ANN_NPROBE` unset), the server on CPUs 0 to 5 and the clients on 6 and 7. New in the harness: `heat.py` (a steady query load that polls `/_blowfish/v1/status` for the graph), `truth_all.py` (exact unfiltered truth), and `--filters all` in `measure.py`. Raw results: `bench/filtered/results-f2.jsonl`.
+
+**Why the graph never promoted.** Three things, all in `crates/bf-engine/src/warm_graph.rs`. Row count, tier kind, the memory budget, and the forecast gate were not in the way (the reclustered 32-slab tier qualified, the build reserved 1.5 GB of 24, and the forecast cleared its threshold about 100 times over).
+1. **Filtered queries gave no heat.** `Cache::observe` returned at once for any query with `filters`, so a namespace queried only with filters never got a heat entry. NB1 queries only with filters. Measured: four clients rotating the six filters sent 15,000 queries in 60 seconds, and `hot_graphs.nb1.graphs` stayed `[]`.
+2. **The 10-minute dwell.** A tier waited `DWELL` (600 s of steady queries) before its build started, which is longer than a benchmark's whole pass over one filter.
+3. **The build, under query load.** Once started, the first Vamana pass took 313 s (182 s of it reading the source codes, 14 s CPU), the full build 377 s wall and 384 CPU seconds (the forecast's estimate is 1,000), and the calibration replay 33 s. A new user who queries unfiltered at about 800 q/s therefore waited **16 minutes** (first query, then the build at 600 s, the first-pass graph accepted at 946 s, and `usable` at about 960 s). A user who only filters waited forever.
+
+The PL1 harness has the same shape: it restarts the server for each probe setting and measures a few minutes, so the dwell never passes. I did not measure PL1's NQ separately.
+
+**What changed.** No new setting.
+- A filtered vector query now counts as heat when `k` is at most 100 (what the code scan serves). Its vector goes into the bank without the filter, so the calibration replay is unfiltered, as before.
+- The dwell is the shortest of 600 s and the time a tier's queries take to cost a quarter of its build's estimated CPU (0.001 s per row, so 250 CPU seconds at 1M rows), and never under 60 s. Quiet tiers wait the 10 minutes as before (20 queries a second at 2.4 ms each spends a quarter in 83 minutes, so the full dwell applies); a hot one on a big namespace builds in about 2 minutes. The forecast gate, the build slot, the memory budget, and the one-build-at-a-time rule are untouched.
+
+**Time to the fast path, with the fix** (same box, four clients, closed loop, from a restarted server):
+
+| Load | Build under way by | Graph usable at |
+|---|---|---|
+| Filters only (the six NB1 filters, rotating; the user NB1 never served) | 70 s | 470 s |
+| Unfiltered, about 800 q/s (usable at 960 s before) | 120 s | 480 s |
+
+Times are seconds after the first query (the polls are 10 seconds apart), before the faster source read below (which cuts them to 390 and 340 s). Both are inside the 10-minute bar, and the second pass's finished graph was swapped in at about 500 s in the filtered run. Queries during the build take the IVF path, so a filtered-only user's p50 is 50 to 67 ms until the graph serves, then 2 to 6 ms.
+
+**NB1's filters with the graph serving** (eventual consistency, default probes, recall@10 over the 500 queries, p50 over one client, q/s over 16 clients). "Before" is the same server with no graph (restarted, no heat). Qdrant's q/s is NB1's at recall of at least 0.95.
+
+| Filter | Before: recall | Before: p50 ms | Before: q/s | After: recall | After: p50 ms | After: q/s | After over before | Qdrant q/s |
+|---|---|---|---|---|---|---|---|---|
+| none | | | | 0.995 | 1.8 | 3,025 | | |
+| len_bucket < 50 (50%) | 0.998 | 14.0 | 156 | 0.997 | 3.1 | 1,378 | 8.8 times | 2,169 |
+| lang = de (20%) | 1.000 | 25.6 | 72 | 0.983 | 6.3 | 305 | 4.2 times | 1,978 |
+| bucket < 50 (5.1%) | 1.000 | 52.8 | 38 | 1.000 | 2.0 | 1,830 | 48 times | 4,191 |
+| bucket < 10 (1.1%) | 1.000 | 39.2 | 46 | 1.000 | 1.7 | 2,946 | 64 times | 5,461 |
+| bucket = 7 (0.1%) | 1.000 | 3.2 | 494 | 1.000 | 1.0 | 6,126 | 12 times | 8,126 |
+| lang = de and bucket < 50 (1.0%) | 1.000 | 15.5 | 135 | 1.000 | 1.7 | 3,123 | 23 times | 4,040 |
+
+The unpatched binary, promoted by unfiltered heat, measured within 3 percent of these on the six filters, and 2,687 q/s unfiltered, 11 percent under 3,025 (`results-f2.jsonl`, tag `f2-graph-heat-unfiltered`), so the graph's speed does not depend on which queries heated it.
+
+**Against the pass bars.**
+- Serves within 10 minutes of indexing finishing under steady load: **met** (about 8 minutes, filtered or unfiltered).
+- Filtered q/s at 16 clients at recall 0.95 reaching Qdrant's NB1 number on 3 of 6 filters: **not met** (none; the closest are `lang = de and bucket < 50` at 77 percent and `bucket = 7` at 75 percent). Reaching 2 times today's: **met on all six** against the default server, 4.2 to 64 times. Against NB1's hand-tuned blowfish rows (nprobe 4 or 8, strong consistency) the gain is smaller (1.4, 2.0, 7, 5.6, and 4.3 times on five filters), and **`lang = de` is slower than the tuned IVF row** (305 against 1,298 q/s at recall 0.98): the filter selects 20 percent, so it goes to the post-filtered walk (above 12.5 percent), and the 80 percent of queries whose language differs find fewer than ten allowed rows in the beam and fall back to the default-probe IVF after the wasted walk (p90 28.6 ms). That is the next thing to fix, not done here.
+- No regression on cold paths: the change does not touch them (it is the heat bookkeeping and one dwell rule); unfiltered speed on the same box was 2,687 and 3,025 q/s in the two runs.
+- M4: the change is scheduling only, so I ran the one M4 job as the warm graph's unit tests, not a q/s comparison: `cargo test --release -p bf-engine --lib warm_graph` on the M4 passes (70 passed, 1 ignored). The full debug workspace tests are in the done message.
+
+Tests: `a_tier_whose_queries_cost_a_quarter_of_its_build_dwells_only_the_minimum` and `filtered_queries_count_as_heat` (in `warm_graph/tests.rs`); the 70 warm graph tests pass.
+
+**Second ask: the 182-second source read.** It was I/O wait, as suspected. `read_source` (`warm_graph.rs`) opens each slab with `bypass_cache()` and reads its leaf clusters one at a time, each a ranged read of about 400 KB, so a 1M-row tier (about 5,000 clusters) paid 5,000 serial object-store round trips of about 36 ms (14 s of CPU in all). The staged and cached copies are not used: `bypass_cache` is deliberate (a build must not evict the serving cache), and the exact vectors are read from the object store. The fix is cheap: the reads run a window at a time (16 in flight, fewer when the widest cluster is large, so the in-flight bytes stay under 32 MiB), in order (`StreamExt::buffered`), so the builder sees the same clusters in the same order, and a cancelled build drops the reads in flight. Paired on one m7gd.2xlarge (same data, same box, unfiltered load of 4 clients, the dwell fix in both binaries; `old` is the commit before the change):
+
+| | Source read | First pass built | Full build | Graph usable (s after first query) |
+|---|---|---|---|---|
+| before (one run) | 180.5 s | 317.6 s | 384.1 s | 490 |
+| after (two runs) | 28.1 and 27.4 s | 165.5 and 169.8 s | 231.9 and 238.5 s | 340 and 340 |
+
+That is 6.5 times less source read, 1.9 times sooner for the first pass, and 1.7 times sooner for the full build. The pass-1 Vamana build (133 to 138 s) and the second pass (66 to 69 s) are unchanged and are what is left; of the 28 s source read, 12.5 s is CPU (the encode). A filtered-only user (the rotating mix, same box, the final binary) had the graph usable at 390 s. With the final binary, recall and 16-client q/s match the table above (unfiltered 2,898, then 1,398, 333, 1,819, 2,993, 7,660, and 3,301 q/s in the table's order; recall within 0.002; `results-f2.jsonl`, tag `f2-final-source-fix`), so the graph's answers did not change.
+
+**The gap list against Qdrant, for a follow-up round** (graph on, eventual, 16 clients; q/s as a share of Qdrant's NB1 number): `len_bucket < 50` 64 percent, `lang = de` 17 percent (**the weakest**), `bucket < 50` 43 percent, `bucket < 10` 55 percent, `bucket = 7` 94 percent, `lang = de and bucket < 50` 82 percent, from the final-binary run (which makes `bucket = 7` and `lang = de and bucket < 50` the two within reach of Qdrant's number). What the filtered walk does on `lang = de`: 20 percent of the rows is above the 1-in-8 share (12.5 percent) that the code scan serves, so the query takes the post-filtered walk (`walk_beam`: a beam of `40 x k x rows / allowed`, here 2,000, wider than the 363 the graph calibrated for). The filter is correlated with the vectors, so for the 80 percent of queries whose nearest rows are in another language, fewer than `k` of the 2,000 beam rows pass, the walk returns `None`, and the query runs the default-probe IVF path on top of the wasted walk (p50 6.3 ms but p90 28.6 ms, 305 q/s, recall 0.983 against IVF's 1.000). Ideas for the follow-up: stop the walk at once when the first beam shows too few survivors, and send those queries to a code scan of the 200,000 allowed rows (the scan's cap is 1 in 8 of the graph, so its limit would have to move to about 1 in 4 for this filter) instead of the IVF probes; or seed the walk from the nearest allowed cluster centers.
+
+Cost: two m7gd.2xlarge boxes, 57 and 42 minutes (about $0.75 in all). The instances, volumes, key pairs, security groups, and S3 prefix are deleted.

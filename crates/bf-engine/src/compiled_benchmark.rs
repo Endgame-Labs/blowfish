@@ -123,7 +123,7 @@ async fn compiled_kernel_profile() -> Result<(), Box<dyn std::error::Error>> {
     let key = &state.ann_tiers["vector"][0].dir.key;
     let warm: Arc<WarmTier> = read_cache::scope(
         read_cache::ReadContext::new(engine.0.read_cache.clone()),
-        async { read_cache::get(key, 0) },
+        async { read_cache::get_view(key) },
     )
     .await
     .ok_or("compiled tier was not admitted")?;

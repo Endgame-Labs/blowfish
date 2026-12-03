@@ -1037,7 +1037,12 @@ async fn from_slabs(
             let speculative = crate::read_cache::context().is_some_and(|c| c.speculative);
             let warm = warm_eligible
                 .then(|| {
-                    crate::warm_ann::WarmTier::for_query(&set.dir.key, dir.clone(), speculative)
+                    crate::warm_ann::WarmTier::for_query(
+                        attribute,
+                        &set.dir.key,
+                        dir.clone(),
+                        speculative,
+                    )
                 })
                 .flatten();
             if warm_eligible && !speculative && warm.is_none() {
