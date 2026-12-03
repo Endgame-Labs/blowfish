@@ -250,6 +250,10 @@ async fn each_schedule_matches_the_exhaustive_path() {
             after.sequential_rounds, before.sequential_rounds,
             "the parallel schedule ran a sequential round ({label})"
         );
+        assert!(
+            after.staged_rounds > before.staged_rounds,
+            "the parallel schedule ran no staged round ({label})"
+        );
 
         let e = namespace(&mut rng, SumSchedule::Sequential, plain_first).await;
         let before = sum_outcomes();
@@ -262,6 +266,10 @@ async fn each_schedule_matches_the_exhaustive_path() {
         assert_eq!(
             after.parallel_rounds, before.parallel_rounds,
             "the sequential schedule ran a parallel round ({label})"
+        );
+        assert!(
+            after.staged_rounds > before.staged_rounds,
+            "the sequential schedule ran no staged round ({label})"
         );
     }
 }

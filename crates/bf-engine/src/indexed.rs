@@ -1602,6 +1602,9 @@ async fn sum_finish(
         // floor per clause, so each prunes against the namespace's best rows, not its own (see
         // `SharedRound`).
         let shared = segments.len() > 1 && list != sum_text::ALL_MATCHES && plan.shares();
+        if shared {
+            sum_text::STAGED_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let rounds = if parallel && segments.len() > 1 {
             sum_text::PARALLEL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             parallel_round(

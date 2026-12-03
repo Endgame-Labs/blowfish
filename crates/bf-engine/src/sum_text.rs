@@ -40,12 +40,15 @@ pub struct SumOutcomes {
     pub parallel_rounds: u64,
     /// Rounds of a multi-segment `Sum` whose segments were driven together on one thread.
     pub sequential_rounds: u64,
+    /// Rounds that ran as a staged round (see `SharedRound`), whichever schedule drove them.
+    pub staged_rounds: u64,
 }
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static GROWN: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PARALLEL_ROUNDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SEQUENTIAL_ROUNDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGED_ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// Counts of `Sum` queries accepted at the first list length, accepted after growing, and sent
 /// to the full scorer, for benchmarks that report how often the bound holds.
 pub fn sum_outcomes() -> SumOutcomes {
@@ -55,6 +58,7 @@ pub fn sum_outcomes() -> SumOutcomes {
         fallback: FALLBACK.load(Ordering::Relaxed),
         parallel_rounds: PARALLEL_ROUNDS.load(Ordering::Relaxed),
         sequential_rounds: SEQUENTIAL_ROUNDS.load(Ordering::Relaxed),
+        staged_rounds: STAGED_ROUNDS.load(Ordering::Relaxed),
     }
 }
 /// Record one query's outcome: `Some(round)` for the round (0 first) that accepted, `None` for
