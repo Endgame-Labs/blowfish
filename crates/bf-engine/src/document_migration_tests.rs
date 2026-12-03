@@ -52,7 +52,10 @@ fn queries() -> Vec<QueryRequest> {
         json!({"rank_by":["text","BM25","fish"],"include_attributes":["vector","text"],"top_k":10})
     ].into_iter().map(|v|serde_json::from_value(v).unwrap()).collect()
 }
-async fn answers(engine: &Engine) -> Vec<(Vec<u8>, u64)> {
+/// The wire bytes of each query's rows. The scanned-row count is checked for being nonzero but
+/// not compared: a tierless small namespace's first query takes the IVF plan and its later ones
+/// the resident scan (Round ST1), which score different row counts for the same rows.
+async fn answers(engine: &Engine) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     for (i, query) in queries().into_iter().enumerate() {
         let (answer, diagnostic) = engine.query_with_diagnostics("t", query).await.unwrap();
@@ -60,10 +63,7 @@ async fn answers(engine: &Engine) -> Vec<(Vec<u8>, u64)> {
             assert_eq!(diagnostic.document_scan_rows, 0);
             assert!(diagnostic.ann_rows_scanned > 0 && diagnostic.ann_rows_scanned < 6000);
         }
-        found.push((
-            serde_json::to_vec(&answer.result.rows).unwrap(),
-            diagnostic.ann_rows_scanned,
-        ));
+        found.push(serde_json::to_vec(&answer.result.rows).unwrap());
     }
     found
 }

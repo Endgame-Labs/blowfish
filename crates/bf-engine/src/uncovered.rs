@@ -256,11 +256,7 @@ pub(crate) async fn load(
             .map(|f| format!("prepared:{}", f.key))
             .filter(|key| read_cache::get::<Prepared>(key, 0).is_none())
             .collect();
-        if !missing.is_empty()
-            && !missing
-                .iter()
-                .fold(true, |all, key| second_touch(key) && all)
-        {
+        if missing.iter().filter(|key| !second_touch(key)).count() > 0 {
             return Ok(None);
         }
     }
@@ -312,6 +308,9 @@ pub(crate) async fn load(
     Ok(Some(parts))
 }
 
+/// A scan winner: `(distance, part, row)`.
+type Winner = (f32, usize, u32);
+
 /// A hit ordered by distance, then segment, then row (the order `ann_dir::hydrate` ties by).
 struct Hit(f32, u32, u32);
 impl PartialEq for Hit {
@@ -336,7 +335,14 @@ impl Ord for Hit {
 
 /// The exact nearest `k` live rows over `parts`, as `(distance, part, row)`. `None` when the
 /// query cannot be scored here (a different dimension, a zero or non-finite vector).
-pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<(f32, usize, u32)>> {
+#[cfg(test)]
+pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<Winner>> {
+    top_counted(parts, query, k).map(|(winners, _)| winners)
+}
+
+/// [`top`], and how many rows it scored exactly (the rest were screened out).
+fn top_counted(parts: &[Part], query: &[f32], k: usize) -> Option<(Vec<Winner>, u64)> {
+    let mut scored = 0u64;
     let dims = parts.first()?.prepared.dims;
     if query.len() != dims || k == 0 || query.iter().all(|x| *x == 0.0) {
         return None;
@@ -367,6 +373,7 @@ pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<(f32, u
             {
                 continue;
             }
+            scored += 1;
             p.decode(i, &mut values);
             let distance = if m.screened {
                 cosine.distance(&values, m.squared)
@@ -382,11 +389,21 @@ pub(crate) fn top(parts: &[Part], query: &[f32], k: usize) -> Option<Vec<(f32, u
             }
         }
     }
-    Some(
+    Some((
         heap.into_iter()
             .map(|Hit(d, part, row)| (d, part as usize, row))
             .collect(),
-    )
+        scored,
+    ))
+}
+
+/// Report the rows a scan scored to the query's diagnostics, as the IVF plan does.
+fn record(scored: u64) {
+    if let Some(context) = read_cache::context() {
+        context
+            .ann_rows
+            .fetch_add(scored, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// How many extra winners to take so that dropping the IDs the unindexed tail shadows still
@@ -402,6 +419,7 @@ fn slack(state: &NamespaceState, k: usize) -> usize {
 /// The scan for a general query: the nearest `k` rows of `view`'s segments with their documents,
 /// or `None` when the caller must use the IVF plan instead. `view` holds exactly the segments
 /// to scan.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn answer(
     store: &Storage,
     state: &NamespaceState,
@@ -420,9 +438,10 @@ pub(crate) async fn answer(
         return Ok(None);
     };
     let slack = slack(state, k);
-    let Some(winners) = top(&parts, vector, k + slack) else {
+    let Some((winners, scored)) = top_counted(&parts, vector, k + slack) else {
         return Ok(None);
     };
+    record(scored);
     #[cfg(test)]
     SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pooled = winners.len();
@@ -463,9 +482,10 @@ pub(crate) async fn ids(
         return Ok(None);
     };
     let slack = slack(state, k);
-    let Some(mut winners) = top(&parts, vector, k + slack) else {
+    let Some((mut winners, scored)) = top_counted(&parts, vector, k + slack) else {
         return Ok(None);
     };
+    record(scored);
     #[cfg(test)]
     SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pooled = winners.len();

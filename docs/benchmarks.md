@@ -26576,3 +26576,5 @@ Hot p50 wall before: 2.77 ms on a quiet minute and 5.6 ms under load (all classe
 
 **Not done.** The ID-only HTTP shortcut (`query_ids`) still needs a tier and its graph, so tierless namespaces take the general path.
 
+
+**Cost of the second touch.** A segment's second query builds its block by reading the segment's index object, so that one query reads more from the cache or the bucket than a plain IVF query does; later queries are memory hits. The cold-ANN read-stage test now issues that admitting query before it checks the warm one, and the document-migration tests compare rows but not the scanned-row count (the first query takes the IVF plan, later ones the scan; the scan now reports the rows it scored).
