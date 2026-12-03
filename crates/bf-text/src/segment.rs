@@ -413,6 +413,9 @@ const RECORD_HEADER: usize = 8;
 const BLOCK_META: usize = 52;
 /// Decoded term records kept per reader before the memo is reset.
 const MEMO_TERMS: usize = 16384;
+/// Term handles a reader remembers (see `term_ids`): a query looks up a few dozen terms, and 1,024
+/// entries are about 64 KiB per reader, small enough that the reader's charge ignores them.
+const LOOKUP_MEMO: usize = 1024;
 const TAIL: u64 = 64 * 1024;
 /// Windows whose posting blocks a prefetching search reads in its first batch.
 const FIRST_WINDOWS: usize = 24;
@@ -1452,7 +1455,7 @@ pub struct SegmentReader {
     dense_select: std::sync::Mutex<DenseSelection>,
     /// Handles of the terms looked up before, so a repeated term skips the dictionary: a query
     /// looks each of its terms up in every segment several times (a list search, then masked
-    /// scores of the rows it found). Reset when it holds `MEMO_TERMS`.
+    /// scores of the rows it found). Reset when it holds `LOOKUP_MEMO` terms.
     term_ids: std::sync::Mutex<std::collections::HashMap<Box<str>, Option<u64>>>,
 }
 
@@ -2479,7 +2482,7 @@ impl SegmentReader {
         }
         let found = self.lookup_dictionary(texts).await?;
         let mut memo = self.term_ids.lock().unwrap();
-        if memo.len() + texts.len() > MEMO_TERMS {
+        if memo.len() + texts.len() > LOOKUP_MEMO {
             memo.clear();
         }
         for (text, id) in texts.iter().zip(&found) {
