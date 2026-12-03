@@ -320,4 +320,48 @@ async fn each_schedule_matches_the_exhaustive_path() {
             "the sequential schedule ran no staged round ({label})"
         );
     }
+    long_dictionary_boost().await;
+}
+
+/// A boost over an attribute whose dictionary is longer than the staged round reads whole (more
+/// than 4,096 values in a segment) takes each row's value from the column, and still answers like
+/// the exhaustive path. (It runs inside the one test above: the round counters are process-wide.)
+async fn long_dictionary_boost() {
+    let mut rng = Rng(0xC2B2_AE3D_27D4_EB4F);
+    let e = node(SumSchedule::Parallel).await;
+    for start in [0u64, 4_500] {
+        let rows: Vec<Value> = (start..start + 4_500)
+            .map(|id| {
+                json!({"id": id, "title": words(&mut rng, 1, 3), "text": words(&mut rng, 4, 14),
+                    "big": (id * 7_919) % 100_003})
+            })
+            .collect();
+        write(
+            &e,
+            json!({"schema": {"title": {"type": "string", "full_text_search": true},
+                "text": {"type": "string", "full_text_search": true}, "big": {"type": "uint"}},
+                "upsert_rows": rows}),
+        )
+        .await;
+        e.index_namespace("t", true).await.unwrap();
+    }
+    let before = sum_outcomes();
+    for _ in 0..30 {
+        let text = query_text(&mut rng);
+        let weight = *rng.pick(&[0.0001, 0.0003]);
+        let q: QueryRequest = serde_json::from_value(json!({
+            "rank_by": ["Sum", [["Sum", [bm25("title", &text), bm25("text", &text)]],
+                ["Product", weight, ["Attribute", "big"]]]],
+            "top_k": *rng.pick(&[1u64, 10, 50]), "include_attributes": ["id"]}))
+        .unwrap();
+        assert_eq!(
+            shown(&e.query("t", q.clone()).await.unwrap()),
+            exhaustive(&e, &q).await,
+            "{q:?}"
+        );
+    }
+    assert!(
+        sum_outcomes().staged_rounds > before.staged_rounds,
+        "no boost ran a staged round"
+    );
 }
