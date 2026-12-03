@@ -425,7 +425,9 @@ async fn prepare(
                 .map_err(segment::index_error)?;
             let runtime = tokio::runtime::Handle::current();
             let cpu = context.cpu_nanos.clone();
+            let guard = crate::query_worker::BlockingGuard::new();
             tokio::task::spawn_blocking(move || {
+                let _guard = guard;
                 let _permit = permit;
                 let mut state = (*base).clone();
                 state.segments.push(segment);

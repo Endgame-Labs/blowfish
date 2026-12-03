@@ -347,7 +347,9 @@ pub(crate) async fn on_worker<T: Send + 'static>(
     // thread (every tier of a namespace with a delta) used to cost the query nothing, so the cost
     // model saw IVF at a tenth of its real price and called a graph that saves most of it a loss.
     let cpu = context.cpu_nanos.clone();
+    let guard = crate::query_worker::BlockingGuard::new();
     tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let _permit = permit;
         runtime.block_on(crate::warm_graph::measure_cpu(
             cpu,

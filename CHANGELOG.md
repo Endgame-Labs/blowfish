@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **`blowfish serve` no longer panics on SIGTERM against S3 with "A Tokio 1.x context was found, but it is being shutdown".** Shutdown dropped the I/O runtime while blocking threads that drive yielded queries (and reactor threads whose requests had timers and sockets registered on their own runtimes) were still polling it, which only shows when a request waits on the network or timers, as S3 requests do. Shutdown now stops accepting, drains requests for the grace period, drops the connections of any that remain and joins the reactor threads, cancels yielded queries, and waits for every blocking thread that drives one before the runtime is dropped. If one is still running (a long CPU-bound step), the process exits without shutting the runtime down. Acknowledged writes are in the WAL before they are acknowledged, so none are lost.
+
 ## [0.1.121] - 2026-12-02
 
 ### Changed

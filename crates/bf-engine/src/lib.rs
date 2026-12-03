@@ -1,5 +1,5 @@
 //! Immutable segment indexes with a WAL overlay and an exhaustive reference evaluator.
-pub use query_worker::on_query_reactor;
+pub use query_worker::{drain_blocking, on_query_reactor, stop_queries};
 mod adopt;
 mod ann;
 mod ann_dir;

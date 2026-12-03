@@ -34,6 +34,50 @@ pub async fn on_query_reactor<F: Future>(runtime: tokio::runtime::Handle, future
     future.await
 }
 
+static BLOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn stopping() -> &'static tokio::sync::watch::Sender<bool> {
+    static STOP: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+    STOP.get_or_init(|| tokio::sync::watch::channel(false).0)
+}
+
+/// Counts one blocking thread that drives a query future with `Handle::block_on`. Such a thread
+/// polls the runtime's I/O and timer drivers, and panics ("A Tokio 1.x context was found, but it
+/// is being shutdown") if the runtime begins to shut down underneath it. Hold the guard for the
+/// thread's whole run so [`drain_blocking`] can wait for it before the runtime is dropped.
+pub(crate) struct BlockingGuard;
+impl BlockingGuard {
+    pub(crate) fn new() -> Self {
+        BLOCKING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for BlockingGuard {
+    fn drop(&mut self) {
+        BLOCKING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Begin stopping query work: every yielded query running on a blocking thread is cancelled at
+/// its next await point. Call [`drain_blocking`] next, and drop the runtime only after it.
+pub fn stop_queries() {
+    stopping().send_replace(true);
+}
+
+/// Wait up to `grace` for the blocking threads that drive queries to finish. Returns whether all
+/// did. A thread that is still running (a long CPU-bound step) is the caller's to abandon by
+/// exiting the process instead of shutting the runtime down.
+pub async fn drain_blocking(grace: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    while BLOCKING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    true
+}
+
 /// Background work belongs to the shared runtime, including work created by a first query.
 pub(crate) fn shared_runtime() -> tokio::runtime::Handle {
     IO_RUNTIME
@@ -99,7 +143,9 @@ where
     let runtime = shared_runtime();
     let worker_runtime = runtime.clone();
     let (send, receive) = oneshot::channel();
+    let guard = BlockingGuard::new();
     pool.spawn_fifo(move || {
+        let _guard = guard;
         if send.is_closed() {
             return;
         }
@@ -157,12 +203,27 @@ where
     }
     let (abort, registration) = futures::future::AbortHandle::new_pair();
     let _cancel = Cancel(abort);
-    let future = futures::future::Abortable::new(future, registration);
+    let mut stop = stopping().subscribe();
+    let future = futures::future::Abortable::new(
+        async move {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => None,
+                value = future => Some(value),
+            }
+        },
+        registration,
+    );
+    let guard = BlockingGuard::new();
     runtime
-        .spawn_blocking(move || worker_runtime.block_on(future))
+        .spawn_blocking(move || {
+            let _guard = guard;
+            worker_runtime.block_on(future)
+        })
         .await
         .map_err(crate::segment::index_error)?
-        .map_err(crate::segment::index_error)
+        .map_err(crate::segment::index_error)?
+        .ok_or_else(|| ApiError::new(503, "server is shutting down"))
 }
 
 #[cfg(test)]
