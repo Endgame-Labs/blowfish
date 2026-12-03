@@ -39,7 +39,7 @@ pub(crate) struct RawParts {
 
 /// Append the f16 form of little-endian f32 `src`, which must be exactly representable.
 fn append_f16_exact(src: &[u8], dst: &mut Vec<u8>) -> bool {
-    if src.is_empty() || src.len() % 4 != 0 {
+    if src.is_empty() || !src.len().is_multiple_of(4) {
         return false;
     }
     let mut f = [0f32; CHUNK];
@@ -392,7 +392,7 @@ mod tests {
         let original = entry_with(|_, d| if d % 2 == 0 { 0.5 } else { 1.0 }, true);
         let bytes = original.encode().unwrap();
         assert_eq!(bytes[0], RAW_FORMAT_VERSION);
-        let raw_len: usize = ROWS * DIM * 2 * 10 / 11 + ROWS * DIM * 2 / 11 * 0;
+        let raw_len: usize = ROWS * DIM * 2;
         assert!(bytes.len() < raw_len / 4, "{} not compressed", bytes.len());
         same(&WalEntry::decode(&bytes).unwrap(), &original);
     }

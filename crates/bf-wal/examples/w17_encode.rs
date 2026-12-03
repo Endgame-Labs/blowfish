@@ -144,10 +144,9 @@ fn breakdown(entry: &WalEntry) {
     ] {
         for level in [-3, -1, 1, 3] {
             let mut out = vec![];
-            let t = ms(&format!("zstd {level:>2} on {name}"), || {
+            ms(&format!("zstd {level:>2} on {name}"), || {
                 out = zstd::bulk::compress(data, level).unwrap();
             });
-            let _ = t;
             println!(
                 "  -> {} -> {} bytes, ratio {:.3}",
                 data.len(),
