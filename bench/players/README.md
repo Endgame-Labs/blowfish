@@ -43,3 +43,10 @@ seconds between runs, because single-writer mode keeps its lease for 30. Results
 shapes (400 latency and 1,000 throughput queries, 16 clients, ids only), and keeps `memory.events` and the cgroup's `memory.stat`.
 A server killed for memory shows up as a refused connection and an empty `memory.stat`; check `journalctl -k` for the kill.
 The vector bars use `mc1_run.sh` on the same store. Results are in `docs/benchmarks.md`, "Round MC1b".
+
+## MC1d: the memory-cap branch after the MC1c fixes
+
+`mc1_run.sh` writes under `~/results/${MC_ROUND:-mc1}`. `mc1d_hybrid.sh LABEL MEM_GIB` is `mc1b_hybrid.sh` with results in `~/results/mc1d`.
+`mc1d_tierfirst.sh LABEL MEM_GIB` warms the vector tier, then starts the hybrid load without a restart, sampling the cgroup and the tier counters
+(`blowfish_warm_tier_builds_total`) every 2 seconds. `mc1d_twons.sh LABEL MEM_GIB` queries two namespaces (`nq` and `nq2`, loaded separately:
+a copy of the objects shares the first namespace's tier) at once. Results are in `docs/benchmarks.md`, "Round MC1d".

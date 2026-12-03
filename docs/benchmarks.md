@@ -26758,6 +26758,99 @@ bar depends on it (see item 1). The MC1b table above describes the earlier desig
 half-share threshold above, which the unit tests exercise with entries sized in the same proportions but which has not seen the real
 readers; the coordinator should decide whether to spend the 2 hours of EC2 on it.
 
+## Round MC1d: the memory-cap branch re-measured on EC2 after the MC1c fixes (Graviton3)
+
+MC1c changed the tier's drop rule and did not run on hardware. This round re-ran MC1b's bars on the branch (MC1c plus origin/main at
+v0.1.125) against origin/main (v0.1.125), paired on one box. **Everything passes except the tier-first and cold-start hybrid cases at
+4 GiB, which passed the speed bar but rebuilt the tier about four times a second (1,416 and 1,498 builds in seven minutes). A cooldown of
+16,384 view lookups after a drop (MC1b's rule, which MC1c had deleted) takes that to one build, and the same hybrid load runs faster.**
+
+**Box and method:** one on-demand `m7gd.2xlarge` (about 2 hours 15 minutes), MC1b's harness unchanged (`bench/players/mc1_run.sh` and
+`mc1d_hybrid.sh`, which is `mc1b_hybrid.sh` with the results in `~/results/mc1d`): systemd scope with `MemoryMax`, no swap, engine on CPUs
+0 to 5, clients on 6 and 7, S3 in the same region in single-writer mode, a cold NVMe disk cache for each run, the NB2 store (`title` and
+`text` full-text, `[1024]f16` cosine `vector`, `popularity`; 2,681,468 rows, reclustered to 32 slabs; loaded fresh). Both builds are release
+builds with `target-cpu=neoverse-v1`. **main** is `1abbad2` (v0.1.125) and **the branch** is `wt/mc1` merged with it, plus one counter
+(`blowfish_warm_tier_builds_total`, in `warm_ann.rs`, added so builds can be counted). **The fix** is the branch plus the cooldown below.
+Raw results are in `bench/players/results/mc1d/`.
+
+### Vector q/s at 16 clients (bars: 0.8 times unconstrained at 8 GiB, 0.6 times at 4 GiB, identical answers)
+
+| Cap | main | the branch | Branch 1-client p50 / p90 ms | Branch anon / cgroup peak | `oom_kill` |
+| --- | ---: | ---: | --- | --- | ---: |
+| 24 GiB | 1,485 (this box, last) | 1,028 (first run) / 1,565 (repeat) | 4.2 / 5.1; 3.2 / 3.5 | 6.0 / 12.0 GiB; 5.1 / 7.0 GiB | 0 |
+| 8 GiB | 267 | 1,366 | 3.5 / 3.8 | 4.7 / 5.2 GiB | 0 |
+| 4 GiB | 268 | 1,438 | 3.5 / 3.8 | 3.3 / 4.0 GiB (the cap) | 0 |
+
+- **Pass:** 8 GiB is 0.87 times and 4 GiB 0.92 times the branch's repeat unconstrained run (1,565), and 0.92 and 0.97 times main's
+  unconstrained 1,485. The first 24 GiB run (1,028) was a cold outlier (the box's first run after the load; its 16-client number was low
+  while its latency was 4.2 ms), so I repeated it. Spread between runs here is about 5 percent apart from that run.
+- **Identical answers:** the top-10 digest of the first 1,000 queries is `6df0223c…` on every run (main at 24, 8, and 4 GiB; the branch at 24,
+  8, and 4 GiB).
+- Main at 8 and 4 GiB runs the plain reader (267 q/s), as in MC1.
+
+### BM25 and hybrid (bar: within noise of main at 4 GiB, no OOM)
+
+| Run | BM25 p50 / p90 ms | BM25 q/s | Hybrid p50 / p90 ms | Hybrid q/s | nDCG@10 hybrid | `oom_kill`, anon at end | Tier builds |
+| --- | --- | ---: | --- | ---: | ---: | --- | ---: |
+| 4 GiB main | 50.1 / 71.4 | 41.3 | 72.4 / 102.8 | 22.8 | 0.5180 | 0, 3.6 GiB | 0 |
+| 4 GiB branch, cold start | 48.9 / 71.9 | 41.9 | 71.4 / 103.1 | 22.2 | 0.5180 | 0, 3.3 GiB | **1,416** |
+| 8 GiB main | 18.7 / 31.3 | 118.2 | 35.4 / 55.2 | 51.5 | 0.5180 | 0, 5.3 GiB | 0 |
+| 8 GiB branch | 16.8 / 28.6 | 129.4 | 25.0 / 42.6 | 64.3 | 0.5180 | 0, 6.4 GiB | 1 |
+
+- **4 GiB: no OOM, within noise of main** (BM25 41.9 against 41.3, hybrid 22.2 against 22.8). But the tier was built, dropped, and built again
+  1,416 times (`blowfish_warm_tier_builds_total`, against one in MC1b's cooldown design).
+- **8 GiB hybrid (new): the branch is 25 percent faster than main** (64.3 against 51.5 q/s, p50 25.0 against 35.4 ms), because the tier and the
+  text readers both stay resident (one build, no drop, no OOM); main runs the vector leg on the plain reader.
+
+### The tier-first case at 4 GiB
+
+Start the server in 4 GiB, warm the vector tier with the 3,452 quality queries (tier built, exact-vector cache full at 409 MB of 413 MB), then
+start the hybrid load without a restart. `bench/players/mc1d_tierfirst.sh` samples the cgroup and the counters every 2 seconds.
+
+| Run | When the tier drops | Peak anon | `oom_kill` | Tier builds | Hybrid p50 / p90 ms | Hybrid q/s |
+| --- | --- | --- | ---: | ---: | --- | ---: |
+| MC1c rules (the branch) | 2 seconds into the hybrid load, then rebuilt about 4 times a second | 3.8 GiB (cap 4.0) | 0 | **1,498** | 74.5 / 103.9 | 21.2 |
+| with the cooldown (the fix) | 4 seconds in, and not rebuilt | 3.8 GiB | 0 | 1 | 68.8 / 96.7 | **28.6** |
+
+- **Not OOM-killed either way**, and the tier drops as soon as the readers arrive (the half-share threshold fires, so MC1c's drop rule
+  works on real readers). The problem was after the drop.
+- **Why it rebuilt:** admission asks whether the tier fits beside the general entries used in the last 1,024 accesses (the bytes in use); the
+  drop asks whether the entries the tier denied reach half the general share (the bytes denied). A tier that fits beside the first and not the
+  second is admitted again the moment it is dropped. MC1c's note ("the recency window is the hysteresis") does not hold: a window of 1,024
+  accesses is under a second of hybrid traffic. Each build allocates and fills about 0.4 GB of codes, so the churn costs a quarter of
+  hybrid throughput against the fix (21.2 against 28.6 q/s), and 7 percent against main's plain reader (22.8). nDCG@10 in the two tier-first
+  runs is 0.5167 against 0.5180 elsewhere: the early queries ran on the warm tier, not the plain reader, and the two differ in a few answers.
+- **The fix** (`read_cache.rs`): `drop_views` records the view clock, and `reserve_view` admits no view for `VIEW_COOLDOWN` (16 times the
+  window, as in MC1b) view lookups after it. `clear` resets it. Test: `the_general_pool_and_the_view_pool_share_one_allowance` now
+  checks that a dropped pool stays closed through the cooldown and admits after it. It is one rule again where MC1c had a window and no
+  cooldown, and the reviewer should decide whether to keep it or find a hysteresis that also covers the vector-only case.
+- Not measured with the fix: the cold-start BM25 plus hybrid run (`hfix4`) and the vector bars; the cooldown only follows a drop, and the
+  vector runs never drop (one build each).
+
+### Two namespaces on the same attribute at 8 GiB
+
+A genuine second namespace: `nq2` was loaded fresh with the same loader (a first attempt copied `nq`'s objects in S3, and the copy shared `nq`'s
+tier, one build for both, so those runs are discarded). Two measure processes, one per namespace, ran the 3,452 quality queries at once to warm
+both, then 8 clients each for throughput (8 GiB cgroup, the branch and the fix).
+
+| Run | q/s, `nq` + `nq2` (8 clients each) | Combined | Tier builds | Anon at end | `oom_kill` |
+| --- | --- | ---: | ---: | --- | ---: |
+| the branch | 669 + 692 | 1,361 | 2 | 6.1 GiB | 0 |
+| the fix | 720 + 697 | 1,417 | 2 | 6.1 GiB | 0 |
+
+- **Both tiers stay resident and neither is rebuilt:** the build counter is 2 after the warm-up and still 2 after the throughput pass, in both
+  runs. Combined throughput is about 0.9 times one namespace alone at 8 GiB (1,366 to 1,566 q/s), on a box whose clients now share CPUs 6 and
+  7 across two processes. Cgroup peak is the cap (page cache), with no kill.
+
+### Not done
+
+- The fix's cold-start hybrid at 4 GiB (the tier-first run is the same drop path) and its vector bars were not re-run (I ran out of time
+  budget after the second-namespace load).
+- Whether the drop (not just the rebuild) is needed for a vector-only workload that shares the box with hybrid readers was not tested.
+
+**Cost:** one `m7gd.2xlarge` for about 2 hours 15 minutes (about $1.30 with the root volume), terminated, with its key pair and security
+group deleted and its S3 prefix emptied.
+
 ## Round H1: BM25 and hybrid (BM25 plus vector, RRF) on BEIR NQ 2.68M, local: the decoded cache was evicting the text readers on every query
 
 NB2 (m7gd.2xlarge, S3 strong) found two losses on BEIR NQ with `title` and `text` full-text and 1,024-dimension f16 vectors, id only,

@@ -1,0 +1,2 @@
+hybrid {'ndcg10': 0.5167, 'recall10_qrels': 0.7322, 'recall100_qrels': 0.9375, 'queries': 3452}
+hybrid id {'p50': 68.8, 'p90': 96.7, 'p99': 128.1, 'mean': 70.6, 'server_p50': 68.0, 'server_p90': 96.0} 28.6

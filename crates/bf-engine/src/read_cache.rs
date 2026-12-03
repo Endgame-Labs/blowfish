@@ -26,6 +26,9 @@ struct Entries {
     /// of a view of that family at least that large is refused again, without scanning, until the
     /// recent window has moved a quarter of its length (older entries then count as stale).
     refused: Option<(u64, u64, String)>,
+    /// The view clock when the pool last dropped its views for the general entries that
+    /// needed their room: no view is admitted again for [`VIEW_COOLDOWN`] view lookups.
+    dropped_at: Option<u64>,
     /// Views being built, by family: the reservation's id and bytes. One build per family.
     pending: HashMap<String, (u64, u64)>,
     next_reservation: u64,
@@ -426,6 +429,11 @@ impl PredicateColumns {
 /// this many cache accesses. A hot working set that does not fit beside it (the text readers of
 /// a hybrid query) would otherwise evict it and be evicted by it on every query, losing both.
 const RECENT_ACCESSES: u64 = 1024;
+/// After the views are dropped for entries that need their room, no view is admitted for this
+/// many view lookups. Admission looks at the bytes in use, the drop at the bytes denied, and a
+/// tier that fits beside the first and not the second is rebuilt as soon as it is dropped (about
+/// four builds a second at 4 GiB beside a hybrid query's text readers, measured in round MC1d).
+const VIEW_COOLDOWN: u64 = 16 * RECENT_ACCESSES;
 impl DecodedCache {
     /// `budget` bytes in all: three eighths for the general LRU, a quarter for clusters,
     /// a sixth for resident WAL vectors, an eighth for text counts, and a twelfth shared by columns and predicates.
@@ -518,6 +526,7 @@ impl DecodedCache {
         let views = std::mem::take(&mut v.values);
         v.bytes = 0;
         v.refused = None;
+        v.dropped_at = None;
         drop(v);
         // Each view's reservation releases its charge when the last query holding it is done.
         drop(views);
@@ -569,8 +578,8 @@ impl DecodedCache {
         self.view_budget.saturating_sub(self.recent_general_bytes())
     }
     /// Release every view from the pool (queries that hold one keep it, and its charge, until
-    /// they finish). No cooldown follows: `reserve_view` refuses a view while the entries that
-    /// made the pool drop it are still in use, and that recency window is the hysteresis.
+    /// they finish). A cooldown follows (`VIEW_COOLDOWN`): `reserve_view` would otherwise admit
+    /// the tier again at once, beside the entries it was dropped for.
     fn drop_views(&self) {
         let mut views = self.views.lock().expect("decoded view lock");
         if views.values.is_empty() {
@@ -579,6 +588,7 @@ impl DecodedCache {
         let dropped = std::mem::take(&mut views.values);
         views.bytes = 0;
         views.refused = None;
+        views.dropped_at = Some(views.clock);
         drop(views);
         drop(dropped);
     }
@@ -715,6 +725,12 @@ impl DecodedCache {
         let recent = self.recent_general_bytes();
         let mut views = self.views.lock().expect("decoded view lock");
         if views.pending.contains_key(&family) {
+            return None;
+        }
+        if views
+            .dropped_at
+            .is_some_and(|at| views.clock < at + VIEW_COOLDOWN)
+        {
             return None;
         }
         if is_large(budget, bytes) {
@@ -1592,11 +1608,25 @@ mod tests {
             cache.install(&format!("s{i}"), general / 4, Arc::new(i as u64), false);
         }
         assert!(cache.entries.lock().unwrap().bytes > budget - tier);
-        // It is not rebuilt while those entries are in use (that recency window is the
-        // hysteresis: no separate cooldown), and is once they are gone.
+        // It is not rebuilt while those entries are in use, nor for a cooldown after them.
         assert!(!admits(&cache, "t", "t1", tier));
         cache.clear();
         assert!(admits(&cache, "t", "t1", tier));
+        // A pool that dropped its views admits none until the cooldown has passed, however
+        // little the general entries need by then.
+        let cache = DecodedCache::new(1 << 20, 1);
+        let kept = put(&cache, "t", "t1", tier, 9).unwrap();
+        for i in 0..16 {
+            cache.install(&format!("s{i}"), general / 4, Arc::new(i as u64), false);
+        }
+        drop(kept);
+        cache.entries.lock().unwrap().values.clear();
+        cache.entries.lock().unwrap().bytes = 0;
+        assert!(!admits(&cache, "t", "t1", tier), "no cooldown");
+        for _ in 0..VIEW_COOLDOWN {
+            has(&cache, "t1");
+        }
+        assert!(admits(&cache, "t", "t1", tier), "still refused after it");
     }
     #[test]
     fn a_vector_only_workload_does_not_drop_its_own_tier() {

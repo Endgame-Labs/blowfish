@@ -1,0 +1,1 @@
+{"queries": 1000, "sha256": "6df0223ce87e4722a9bfd6a96e3452bd493fd53ffb6cc6b75cb04fdf70f2b210"}

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # One memory-cap run on the MC1 box. Usage: mc1_run.sh LABEL MEM_GIB [extra BLOWFISH_* env as VAR=val ...]
-# Writes ~/results/mc1/<label>/{metrics-warm.txt,metrics-end.txt,mem-*.txt,measure.txt} and appends to ~/results/mc1/nq.jsonl
+# Writes ~/results/${MC_ROUND:-mc1}/<label>/{metrics-warm.txt,metrics-end.txt,mem-*.txt,measure.txt} and appends to ~/results/${MC_ROUND:-mc1}/nq.jsonl
 set -uo pipefail
 source ~/.pl_env; export PATH=$HOME/.local/bin:$PATH
 label=$1; mem=$2; shift 2
 P="$HOME/src/bench/players"; N="$HOME/src/bench/nq"; D=/mnt/nvme/data
-O=$HOME/results/mc1/$label; mkdir -p "$O"
+O=$HOME/results/${MC_ROUND:-mc1}/$label; mkdir -p "$O"
 export NQ_QUALITY_K=10 BLOWFISH_ANN_NPROBE=${BLOWFISH_ANN_NPROBE:-48}
 for kv in "$@"; do export "$kv"; done
 "$P/bf_serve.sh" stop; sleep 35; sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
@@ -18,7 +18,7 @@ snap() { # tag
     echo "== cgroup"; cat $CG/memory.current $CG/memory.peak 2>/dev/null; grep -E '^(anon|file|file_mapped|shmem|slab|kernel|active_file|inactive_file) ' $CG/memory.stat
     echo "== events"; cat $CG/memory.events 2>/dev/null; } > "$O/mem-$1.txt"
 }
-meas() { ( cd "$N" && NQ_ENGINE=blowfish taskset -c 6,7 uv run --group others python -I measure.py $D --base-url http://127.0.0.1:18100 --namespace nq --tag "$label-$1" --cpus 6,7 --parts "$2" --out "$HOME/results/mc1/nq.jsonl" 2>&1 | tail -1 ); }
+meas() { ( cd "$N" && NQ_ENGINE=blowfish taskset -c 6,7 uv run --group others python -I measure.py $D --base-url http://127.0.0.1:18100 --namespace nq --tag "$label-$1" --cpus 6,7 --parts "$2" --out "$HOME/results/${MC_ROUND:-mc1}/nq.jsonl" 2>&1 | tail -1 ); }
 snap start
 meas warmup quality | tee "$O/quality.txt"
 snap afterquality

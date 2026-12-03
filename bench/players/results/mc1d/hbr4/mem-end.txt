@@ -1,0 +1,13 @@
+== cgroup
+4278173696
+4295847936
+anon 3522084864
+file 487673856
+== events
+low 0
+high 0
+max 234673
+oom 0
+oom_kill 0
+oom_group_kill 0
+sock_throttled 284025

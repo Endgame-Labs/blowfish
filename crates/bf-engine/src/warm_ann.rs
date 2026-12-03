@@ -261,6 +261,7 @@ impl WarmTier {
                 return None;
             }
         };
+        metrics::counter!("blowfish_warm_tier_builds_total").increment(1);
         let stats = Arc::new(Stats::new(vector_budget));
         let (ordinary_bytes, bulk_bytes) =
             (Arc::new(AtomicI64::new(0)), Arc::new(AtomicI64::new(0)));
