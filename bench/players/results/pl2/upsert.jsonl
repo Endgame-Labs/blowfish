@@ -1,0 +1,1 @@
+{"engine": "blowfish", "tag": "blowfish", "writes": 300, "rows_per_batch": 68, "json_kb": 665, "p50_ms": 101.8, "p90_ms": 133.5, "p99_ms": 238.6, "first_ms": 146.6, "mean_ms": 108.5}
