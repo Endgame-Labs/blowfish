@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 mod cache;
+#[cfg(feature = "bench-latency")]
 mod delay;
 mod diagnostics;
 mod disk;
@@ -188,6 +189,11 @@ impl Storage {
             config.disk_dir.clone().filter(|_| config.disk_bytes > 0),
         )
     }
+    /// The simultaneous object-store reads this store allows: its connection budget (see
+    /// `CacheConfig::fetch_concurrency`). Background work sizes its own parallelism from it.
+    pub fn fetch_concurrency(&self) -> usize {
+        self.0.cache.config.fetch_concurrency
+    }
     /// Stable, opaque identity of the backend and root prefix for durable local caches.
     /// Scoped views share this identity, and must additionally separate their relative keys.
     pub fn cache_identity(&self) -> Option<String> {
@@ -224,14 +230,17 @@ impl Storage {
         let url = url::Url::parse(&config.url).map_err(|_| Error::Config("invalid storage URL"))?;
         let mut namespace = config.url.clone();
         let mut local = None;
-        // Benchmarks only (undocumented, no setting): `BF_BENCH_STORE_LATENCY_MS` delays every
-        // request to a `file://` store, to stand in for S3 on a local disk. It also turns off the
-        // local fast paths (mapped reads), which an object store does not have.
+        // Benchmarks only, in builds with the `bench-latency` feature: `BF_BENCH_STORE_LATENCY_MS`
+        // delays every request to a `file://` store, to stand in for S3 on a local disk. It also
+        // turns off the local fast paths (mapped reads), which an object store does not have.
+        #[cfg(feature = "bench-latency")]
         let latency = std::env::var("BF_BENCH_STORE_LATENCY_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
             .map(Duration::from_millis);
+        #[cfg(not(feature = "bench-latency"))]
+        let latency: Option<Duration> = None;
         let (backend, prefix): (Arc<dyn ObjectStore>, Path) = match url.scheme() {
             "file" => {
                 let path = url
@@ -241,17 +250,19 @@ impl Storage {
                 let disk = tokio::task::spawn_blocking(move || local::Local::open(path, read_only))
                     .await
                     .map_err(|_| Error::Config("local open task failed"))??;
-                if let Some(delay) = latency {
-                    (
+                match latency {
+                    #[cfg(feature = "bench-latency")]
+                    Some(delay) => (
                         Arc::new(delay::Delayed {
                             inner: Arc::new(disk.backend.clone()),
                             delay,
                         }),
                         Path::default(),
-                    )
-                } else {
-                    local = Some(disk.clone());
-                    (Arc::new(disk.backend.clone()), Path::default())
+                    ),
+                    _ => {
+                        local = Some(disk.clone());
+                        (Arc::new(disk.backend.clone()), Path::default())
+                    }
                 }
             }
             "s3" => {
@@ -315,6 +326,7 @@ impl Storage {
         if cache.namespace.is_none() {
             cache.namespace = Some(namespace);
         }
+        let mapped_reads = local.is_some();
         let store = Self::from_backend_with_local(
             backend,
             prefix,
@@ -324,7 +336,7 @@ impl Storage {
             local,
         )
         .await?;
-        if cfg!(unix) && url.scheme() == "file" && latency.is_none() {
+        if cfg!(unix) && url.scheme() == "file" && mapped_reads {
             let root = url
                 .to_file_path()
                 .map_err(|_| Error::Config("invalid file URL"))?;
