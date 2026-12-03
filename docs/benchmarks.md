@@ -27472,3 +27472,345 @@ Rerank cost per query at shortlist 30, 48, 64, 96, and 128: about 40, 62, 82, 12
 **Decision.** Stopped at step 1. No engine change, no setting, no CHANGELOG line. `RERANK = 30` stays. The only code kept is the `rk1_sweep` example. The step 2 paired HTTP measurement was not run because there was no candidate to pair.
 
 Cost: one m7gd.2xlarge on demand for 24 minutes (about $0.20). The instance, volume, key pair, and security group are deleted, and nothing was left in the bucket.
+## Round H2: BM25 and hybrid on BEIR NQ 2.68M, local: a staged round for a two-field `Sum` takes BM25 at limit 10 to about half the CPU
+
+H1 left BM25 at limit 10 at 41 to 58 CPU-ms per query and hybrid at 61 to 101, against 4 to 5 CPU-ms per BM25 query for OpenSearch and Qdrant. H2 profiles what remains and cuts it without changing any answer or format.
+
+### Setup
+
+Step 1 was taken on main at `1bb673d` (v0.1.122); the results below are against v0.1.125. The NQ corpus (2,681,468 rows) was rebuilt from the Hugging Face parquet with `bench/hybrid/load.py` (`title` and `text` full-text, 1,024-dimension f16 `vector`, `popularity`): **21 text segments, so 42 readers** (not 25). The release server runs pinned to CPUs 0 to 5 in a 12 GiB cgroup (`bench/nq/serve.sh`, default sizing), the client on CPUs 6 and 7, 100 distinct NB2 queries, id only. The VM carried a load average of 12 to 25 from other workers, so wall-clock CPU-ms is noisy (a pass varies by 10 to 15 percent). The stable measures are the **cycles and instructions per query** from `perf stat -p` over a pass (instructions repeat to 1 percent), and every comparison is paired: same harness, same hour, a baseline server and a new server started in turn. Each run records a SHA-256 of the ordered ids and `$dist` values of all 100 answers; the baseline and the new build agree in every shape.
+
+### Step 1: where the CPU goes (baseline, limit 10)
+
+Counters inside the segment search, per search call (one reader, one clause):
+
+| Measure | Value |
+|---|---|
+| Calls per query | about 51: 42 list searches (21 segments, 2 clauses), plus masked rescores of the union and of the winners |
+| Mean cost of a list call | 0.68 ms; **setup 30 percent, window loop 69 percent**; the masked calls cost 0.06 ms each, so **95 percent of CPU is the list searches** |
+| Title against text | a `title` call 0.18 ms, a `text` call 1.05 ms: **86 percent of list-search CPU is the `text` clause** |
+| Windows per call | 660 with a positive bound, **250 scored** (38 percent), 7.5 candidate rows per scored window |
+| Inside setup | lookup, term loads, and memo about 45 us; **the per-term window passes about 260 us**, of which the exact bound pass over a "small" term (up to 4,096 postings, about 5.7 per call, 34 us each) is about 195 us; spans 20 us; ordering the windows 40 us |
+| Rounds | at limit 10, every query is decided in round 0 at list length 64; at limit 50, 24 percent need round 1 |
+| perf (dwarf, 16 clients) | everything inlines into one closure (60 percent self); the lines are flat: score lookup about 13 percent, candidate masks and the competitive-row tests about 15 percent, sorts 2.5 percent |
+
+Two facts shaped the fix. First, the windows that a search scores are the windows whose bound reaches the floor: after the fix the count of scored windows equals the count of windows above the final floor (160,589 scored, 162,149 above it), so only a higher floor or a tighter bound reduces the loop. Second, a per-segment list of 64 prunes against that segment's own 64th score, about the 1,300th best of the namespace.
+
+### Step 2: what changed
+
+1. **A shared floor across segments** (`bf-text`, `SearchThreshold::merged`). Segments offer each score they keep, once, to one top-`n` heap, and prune against its `n`th score: the floor of one reader over the whole namespace. The results stay exact. A row a reader leaves out scores at most the final floor, which is what the bound needs.
+2. **A staged round for a two-clause `Sum`** (`bf-engine`, `SharedRound`, `SegmentSum::shared_round`). Alone, the shared floor made BM25 only 1.2 times cheaper, because a namespace-wide list of 64 cannot prove the answer (59 percent of queries at limit 10, 1 percent at limit 50): the bound is the sum of the clauses' global cutoffs. The round now runs in four stages, each ending at a barrier every segment reaches:
+   1. the cheap clause (the shorter field, `title`) is listed above its shared floor, 1,024 rows at limit 10 and 4,096 at limit 50;
+   2. the expensive clause (`text`) is scored for exactly those rows, which gives exact totals for real rows, so their `k`th total `L` is a lower bound for the `k`th total of the whole query;
+   3. the expensive clause is searched with a floor `c` fixed from the start: the largest with `bound(cheap cutoff, c) < L`. A row in no cheap list scores below the cheap cutoff under that clause, and a row below `c` under the expensive one, so it totals under `L` and cannot reach the top `k`;
+   4. the cheap clause is scored for the expensive clause's other rows, and the usual acceptance test (`k`th total strictly above the bound) runs.
+   The expensive clause is 86 percent of the cost, and it now runs with a floor the lower bound makes high: **scored windows fall from about 160 to about 21 per call**, and `text` calls fall from 1.05 to 0.36 ms. Every query at both limits is decided in round 0.
+3. **No segment clone per query** (`bf-engine`, `sum_text::open`). `SegmentSum` kept a clone of its `bf_wal::Segment`, which copies the segment's schema and file table; it was 7 percent of CPU at 16 clients. It keeps the segment's index in the state instead.
+4. Smaller: a merged threshold's readers return their hits unsorted (the round does not need them ordered); the parallel schedule shares one `fan_out` helper.
+
+No setting was added. The first list length is derived from the existing ladder (`MIN_LIST` times 4 per rung): the smallest rung that lists `MIN_LIST` rows per row wanted. The expensive clause's list is `MAX_LIST`, because its floor comes from the lower bound and a shorter list would raise the floor past it.
+
+### Results
+
+Final numbers come from the branch after merging origin/main (`1abbad2`, v0.1.125, which is also the baseline), paired in the same hour on a quieter host (load average about 6). 100 NQ queries, id only, server CPU-ms from `/proc`, cycles and instructions from `perf stat` (millions per query), q/s from the client. Ranges are the warm passes. (An earlier paired run against v0.1.122 at load 12 to 25 gave 1.8 to 2.0 times for BM25 and 1.6 to 1.7 times for hybrid; the host was busier and the later main also brought the shared-runtime fan-out.)
+
+| Shape | Clients | Baseline CPU-ms | New CPU-ms | Baseline Mcycles | New Mcycles | Baseline Minst | New Minst | Baseline q/s | New q/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BM25, limit 10 | 16 | 30.3 to 33.9 | 15.5 to 16.5 | 106 to 115 | 47.6 to 50.8 | 138.7 | 62.9 | 151 to 164 | 301 to 330 |
+| BM25, limit 10 | 1 | 33.1 to 35.6 | 17.4 to 17.6 | 114 to 117 | 50.7 to 51.2 | 139.7 | 63.5 | 61 to 63 | 148 to 166 |
+| BM25, limit 50 | 16 | 42.9 to 45.1 | 21.5 to 22.4 | 140 to 153 | 70.7 to 75.1 | 192.6 | 98.0 | 109 to 120 | 230 to 238 |
+| BM25, limit 50 | 1 | 46.3 to 46.9 | 25.7 to 29.3 | 157 | 78.1 to 78.8 | 194.0 | 96.0 to 96.3 | 46 to 47 | 81 to 95 |
+| hybrid (50 + 50, RRF) | 16 | 54.4 to 57.3 | 27.4 to 28.7 | 180 to 183 | 90.8 to 97.3 | 220.3 | 123.8 | 89 to 98 | 175 to 188 |
+| hybrid | 1 | 64.8 to 65.9 | 47.6 to 50.1 | 195 to 197 | 120 to 124 | 228.2 to 229.5 | 129.7 | 38 to 39 | 58 to 62 |
+
+Ratios at 16 clients (baseline over new): BM25 limit 10 **2.0 to 2.1 times** in CPU-ms, 2.2 times in cycles and instructions, 2.0 to 2.2 times in q/s; BM25 limit 50 2.0 times in CPU-ms and cycles, 2.0 in instructions, 2.0 in q/s; hybrid **1.9 to 2.0 times** in CPU-ms, 1.9 to 2.0 in cycles, **1.8 in instructions**, 1.9 to 2.0 in q/s. At 1 client BM25 limit 10 gains 1.9 to 2.0 times, limit 50 1.6 to 1.8, and hybrid 1.3 to 1.4 (the vector leg and the fan-out threads of each round are a larger share of one query's CPU).
+
+| Criterion | Result |
+|---|---|
+| BM25 limit 10 at least 2 times fewer CPU-ms | **met**: 2.0 to 2.1 times in CPU-ms at 16 clients (2.2 times in cycles and instructions) |
+| Hybrid at least 2 times fewer CPU-ms | **met at the edge, not by instructions**: 1.9 to 2.0 times in CPU-ms and cycles at 16 clients, 1.8 times in instructions; the earlier noisier pair gave 1.6 to 1.7 times |
+| q/s rises to match at 16 clients | BM25 about 2 times at both limits; hybrid 1.9 to 2.0 times |
+| No regression, 1M MS MARCO warm BM25 | none (below) |
+
+Answers: the digests of all 100 answers (ids and distances) are equal to the baseline's in every shape and client count. `tests/h1_text_property.rs` (240 sequential and 288 concurrent random requests over five segments plus a WAL tail, both schedules, the two-field `Sum` included, compared with `query_exhaustive` for rows, order, and score bits) passes and now also asserts that both schedules ran staged rounds (`sum_outcomes().staged_rounds`), as do the `sum_text` suite (7 tests), `sum_round_overlap`, and a new `bf-text` test (`merged_threshold_floor_bounds_every_row_it_leaves_out`: three segments, three orders and a concurrent run, `n` of 10, 100, and 1,000: every row above the floor is returned, the floor never passes the `n`th best score, and the best `n` of the union are the best `n` rows).
+
+**1M MS MARCO, warm BM25** (`tmp/msmarco-1m-v021/`, the 1,000 queries, `concurrent_bm25` validating ids and score bits, 2 Rayon workers, new, baseline, baseline, new): all 1,000 answers validate in every run. Server CPU per 1,000 queries at 16 clients: baseline 2.2 to 2.5 s, new 2.0 to 2.3 s; at 1 client baseline 3.5 to 3.7 s, new 3.2 to 3.8 s. This is the plain single-field path, which the change does not touch (a merged threshold is used only by a staged round), so the spread is noise.
+
+### The segment count lever (the coordinator asked after `h2-measure`)
+
+Would fewer, larger text segments cost less CPU (a compaction policy instead of kernel work)? I rebuilt NQ as a text-only namespace (`title` and `text`, no vectors; 41 s to load) three times with `BF_MAX_SEGMENT_ROWS` of 161,000 (the default for this host), 450,000, and 1,400,000, let compaction settle, and ran the same 100 queries against each with both builds (the main build at v0.1.125 and this branch). The 1,400,000 store needed a 26 GiB cgroup to compact (12 GiB was OOM-killed); the live layouts were 19, 7, and 2 text segments. Millions of instructions per query at 16 clients (CPU-ms in brackets, 1-client instructions agree):
+
+| Text segments | main, limit 10 | new, limit 10 | main, limit 50 | new, limit 50 |
+|---:|---:|---:|---:|---:|
+| 19 | 130.9 (30.4 to 33.5) | 60.5 (15.1 to 17.7) | 188.0 (41.0 to 44.5) | 95.8 (25.2) |
+| 7 | 109.6 (28.7 to 31.1) | 57.4 (14.0 to 15.4) | 205.7 (48.6 to 52.7) | 91.0 (23.5 to 24.7) |
+| 2 | 188.8 (53.8 to 63.3) | 70.2 (27.4 to 27.8) | 373.1 (109 to 115) | 126.9 (42.3 to 43.4) |
+
+**Fewer, larger segments do not halve the CPU.** Seven segments are 16 percent cheaper than 19 on main at limit 10 and 5 percent cheaper on the new build (at limit 50 main is 9 percent dearer); two segments are 44 percent dearer on main and 16 percent dearer on the new build. The cost is mostly per window and per posting, and a larger segment has longer bound arrays and a larger `lengths` array to miss in, so the fixed per-call cost that a smaller segment count saves is paid back. The answers are identical across all three layouts (the same digests of ids and distances for 100 queries at both limits, in every run), as they must be. The compaction policy is not the lever; the staged round is.
+
+### What did not work
+
+- **The shared floor alone**: 1.2 times (141 to 117 Minst at limit 10). A first list of 64 proves 59 percent of queries at limit 10 and 1 percent at limit 50; a first list of 256 to 1,024 recovers most of it. Splitting the work by clause is what pays.
+- **Fewer "small" terms** (the exact per-row bound pass only for terms of up to 1, 2, 8, or 16 blocks instead of 32): worse, 185, 157, 121, and 95 Minst against 77. The exact co-occurrence bound is worth its pass. Up to 64 blocks was within noise (78.5 Minst), 128 worse.
+- **Skipping the exact pass for terms whose ceilings sum under the known floor**: no change (68 against 68 Minst at limit 10, 109 against 107 at limit 50): the ceiling `k1 + 1` times the weight is too loose for more than one term to qualify. Reverted.
+- **A floor that follows the expensive clause's own `k`th score less the cheap cutoff** (valid for a weighted sum): no change in instructions at either limit, so the lower bound from the cheap rows is already the better one. Reverted.
+- **Restricting the exact small-term pass to the windows that reach a known floor** (a coarse bound per window from the block bounds, or from each posting's own frequency with the block's shortest length): 96 percent, then 28 percent of the windows still reach the floor, because a bound that reads no per-row length is too loose; the coarse pass cost as much as it saved (66 against 63 Minst). Reverted. The exact pass scores about 150,000 postings per query (3,800 per call), about 45 ns each, which is memory latency (`lengths[row]` over a working set of 21 segments that does not stay cached).
+- **Gathering each block's lengths in a loop of its own** so the cache misses overlap: no change (64.3 against 63.9 Minst, cycles within 4 percent). Reverted.
+- **A deeper or shallower first list**: 4,096 at limit 10 costs 92 Minst against 77 for 1,024 (the cheap clause is no longer cheap), and a shorter expensive list (256) costs 107 (the floor rises past the lower bound and the proof fails).
+
+### What remains (the profile after the fix, limit 10, 16 clients)
+
+About 70 percent of CPU is still the segment searches (a list call averages 0.35 ms: for a call that does not take the small-term shortcut, about 340 us is setup and 90 us the window loop). **The exact bound pass over the "small" terms is about 195 us of a list call** (5.7 terms at 34 us), now more than the scoring loop, and the next target: each posting needs `lengths[row]`, a saturation table lookup, and a random write to the row-bound array, which probably costs two cache misses. Per-term score tables cached beside the decoded postings, or a sorted merge of the small terms instead of random row-bound writes, might halve it (not tried). After that: the 21 `open`s and drops of a `Sum` plan (9 percent before the segment-clone fix, about 3 percent now), the three plan builds per query (`FtsParams` is deserialized from JSON each time, 2 percent), and the masked rescores (12 percent at limit 50). Segment consolidation or a posting layout change was not needed and not tried.
+
+### Known behavior and limits
+
+- The staged round applies to a rank that is exactly two text clauses combined by a monotone expression, over more than one segment, with no bonus, row-wise term, `Dist`, or `Decay`; every other `Sum` keeps the earlier rounds, and so does a query that wants more than 64 rows (limit above 64, `MAX_LIST / MIN_LIST`). The first list is 1,024 rows at limit 10 to 16 and 4,096 from limit 17, which skips the unstaged ladder's 64 and 256 rungs at limit 10. When a staged round cannot prove its answer at limit 10 to 16 the lists grow once (1,024 to 4,096), and from limit 17 a failed round goes straight to scoring every matching row (round H2b below measured what that costs).
+- A staged round has four stages that end at barriers across all segments. On a cold store each stage that reads (the cheap clause's lists, the expensive clause's scores of those rows, the expensive clause's lists, the cheap clause's scores of the rest) waits for the slowest segment; the earlier round also ran its lists and its rescoring one after the other per segment. Round H2b measured cold-store latency: no worse than main's (below).
+- The cost of the cheap clause grows with its list (1,024 at limit 10 and 4,096 at limit 50 were the shortest that proved most queries), so a corpus whose two fields cost about the same gains less.
+
+### Round H2b: the review's fixes, and cold-store latency
+
+The independent review found the bound sound and the answers exact, and asked for these.
+
+1. **A hang when a segment's thread panics.** The four stages ended at plain `tokio::sync::Barrier`s, so a segment that panicked (or was cancelled) left the others waiting forever, holding the query's blocking threads and permit (before H2 the query got a `JoinError`). The barriers are now `Rendezvous` counters that a failing round opens early: a segment that returns an error, panics, or is dropped fails the round (a drop guard does it), and every other segment returns the first error from its next barrier. The shares also run on blocking threads, so a share queued behind a full blocking pool would have held the started ones at a barrier: a round now fails with a 503 when its threads have not all started within 10 seconds (`START_GRACE`: a thread starts within microseconds unless the pool is full, and it stays full only while queries hold it, so waiting longer holds work for nothing). New test `tests/h2b_share_panic.rs` (the `test-hooks` feature, no runtime setting): one segment of every staged round panics after its first barrier, and the query returns an error in well under a second under both schedules, then answers normally; with the guard disabled the same test hangs. The engine retries a failed search once, so the hook stays set for the query.
+2. **`dear_floor` constants.** The search ceiling `1e12` is the top of `MIDPOINT_RANGE` (no BM25 score gets near it), and the 40 bisection steps are `f32::MANTISSA_DIGITS` (24): halving `[ok, 2 ok]` reaches adjacent floats in that many steps, and `ok` always has a bound under the lower bound, so stopping early is exact.
+3. **The plan built twice.** The round's plan is built once for the round (to choose the cheap clause) and once per share, because a plan borrows its clauses from the request and a share runs on its own thread; sharing it would need the plan to own its request. Not changed.
+4. **The ladder.** The first staged list is 1,024 at limit 10 to 16 and `MAX_LIST` from limit 17, so a failed round skips the unstaged ladder's early rungs. I found no failing round at limit 10, 20, 50, or 64 (450 NQ queries at limits 10 and 100, plus designed ones: stop words, disjoint fields, a rare term against a common one, long queries). At limit 100 and 1,000 some do fail, and there the change was slower: warm median of one query, paired on the same m7gd.2xlarge against main, S3 in us-west-2, at limit 1,000: a 12-word question 51 ms on main and 125 ms staged, `the` against `of` 32 against 80 to 88 ms, a rare text term 19 against 29 to 57 ms (up to 2.6 times). The cause is that `first_shared_list` documented "none past `MAX_LIST`" but returned a list for every limit up to 4,096, and past 64 rows wanted no list is `MIN_LIST` rows per row wanted. It now returns `None` there (`MAX_LIST / MIN_LIST`, derived from the existing constants), and a query that wants more than 64 rows keeps the unstaged ladder. After the change the same cases at limits 100 and 1,000 equal main's (the 12-word question 49 and 51 ms against 50 and 52; `the` against `of` 31 and 31 against 32 and 32), at limits 20 to 64 they are the same or faster, and every answer (ids) is identical to main's. Limit 10 to 64 stays staged, which is where H2 measured the gain.
+5. **Cold store latency.** One m7gd.2xlarge (8 vCPUs, 32 GiB), the NQ 2.68M store (`title`, `text`, `vector`, `popularity`; 19 text segments, reclustered) in S3 in the same region, both builds on the same host, each server started fresh with an empty disk cache and `--read-only`. Each run sends the first 100 NQ test queries one after another over one connection (limit 10, ids only; hybrid is a 50-row BM25 leg and a 50-row vector leg fused with RRF), then the same 100 again (warm). Order per shape: main, H2b, H2b, main, repeated three times (six runs per build and shape). Milliseconds, client wall time; the median of the runs, with the range in brackets.
+
+   | Shape | Build | First query | Cold p50 | Cold p90 | Warm p50 | Warm p90 |
+   |---|---|---:|---:|---:|---:|---:|
+   | BM25 | main (v0.1.125) | 643 (357 to 1,480) | 75.1 (67.9 to 79.8) | 202 (163 to 246) | 11.4 (10.1 to 18.4) | 14.8 (12.8 to 30.9) |
+   | BM25 | H2b | 590 (499 to 831) | 69.3 (64.9 to 74.8) | 223 (184 to 273) | 10.8 (9.5 to 12.6) | 12.9 (12.1 to 16.6) |
+   | hybrid | main | 661 (487 to 957) | 155 (130 to 199) | 333 (235 to 397) | 20.4 (18.8 to 20.8) | 30.5 (28.4 to 32.7) |
+   | hybrid | H2b | 760 (633 to 1,324) | 146 (136 to 160) | 294 (257 to 359) | 11.8 (11.3 to 12.7) | 22.9 (21.8 to 23.6) |
+
+   **The bar is met: the cold p50 is 8 percent lower than main's for BM25 and 6 percent lower for hybrid** (the bar was no more than 10 percent worse), so no stage was collapsed. The barriers add the slowest segment of each stage, but the staged round reads far less (the expensive clause scores about 21 windows per segment instead of about 160), which pays that back. The BM25 cold p90 is 10 percent higher than main's, inside the spread of the runs (H2b 184 to 273, main 163 to 246); hybrid's is 12 percent lower. The first query of a fresh process varies from 360 to 1,480 ms in both builds (the snapshot, the manifest, and the first reads dominate it). Warm hybrid is 1.7 times faster at one client. Not measured: cold latency at 16 clients, or from another region.
+
+Instance: one m7gd.2xlarge on demand, about 0.7 hours (about $0.30), terminated; the key pair, security group, and S3 prefix were deleted. The store was built locally (`bench/hybrid/load.py`, 197 s) and copied to S3, and `bench/hybrid/cold_latency.py` is the client.
+
+
+## Round PL2: blowfish's rows in the players tables, re-measured on v0.1.125 (EC2): the warm graph serves, eventual queries are level with Qdrant, and strong queries still pay about 10 ms
+
+PL1 and its follow-ups (NB1, NB2, and NB3) measured blowfish v0.1.121 with the default strong consistency and without a warm graph.
+Six fixes landed since (SC1, H1, F2, F3, MT1, and ST1). This round re-measures only blowfish's rows, on the same box type, with the
+same harnesses, and sets the new numbers beside the other engines' PL1, NB1, NB2, and NB3 numbers. I did not re-run any other engine,
+so every comparison below is against a number from an earlier day. Raw results are in `bench/players/results/pl2/`, and the scripts
+(`pl2_nq.sh`, `pl2_nb1.sh`, `pl2_bm25.sh`, `pl2_hybrid.sh`, `pl2_nb3.sh`, `pl2_caps.sh`, and `pl2_perf.sh`) are in `bench/players/`.
+
+**Box and build.** One on-demand `m7gd.2xlarge` (8 Graviton3 vCPUs, 32 GB, local NVMe), Ubuntu 24.04 arm64, us-west-2, about 3.3
+instance-hours (about $2). blowfish v0.1.125 (main at `1abbad2`), a release build with `target-cpu=neoverse-v1`, defaults, an S3 bucket in
+the same region, and a local NVMe disk cache. The server is pinned to CPUs 0 to 5 in a 24 GiB cgroup (swap off), and the Python clients to
+CPUs 6 and 7. Defaults include the storage mode: `multi_writer`, so a strong query checks the bucket for newer writes. I did not run the
+`--single-writer` mode that SC1 added.
+
+**Per row: store, consistency, graph, and cache.** "Graph" is whether the in-memory graph answered the queries, and how I know.
+
+| Row | Store | Consistency | Graph served? Evidence | Cache state |
+| --- | --- | --- | --- | --- |
+| NQ, IVF arms | S3, same region | eventual and strong | No. `/_blowfish/v1/status` showed no graph and `answered` 0 after each run | Fresh server, OS page cache dropped, NVMe cache kept; the quality pass warms it |
+| NQ, graph arms | S3, same region | eventual and strong | Yes. Status showed `calibration.usable: true` and `answered` rising by 11,473 and 11,847 over the two runs (a run is about 11,450 queries), so every query, strong ones included, went through the graph | As above, plus 13 minutes of heat traffic |
+| NB1 filters | S3 | eventual (two rounds) and strong (one) | Yes. `usable: true` (`ef` 363); `answered` rose by 63,204 across the 63,000 measured queries | Fresh server, OS cache dropped, NVMe cache kept, 7 minutes of six-filter heat |
+| BM25, MS MARCO 1M | S3 | strong and eventual | Not applicable (text index; status shows no graph) | Fresh server, OS cache dropped, NVMe cache kept; pass 1 warms, pass 2 is reported |
+| Hybrid (NB2) | S3 | strong and eventual | No. After 611 to 716 s of load the graph had not built (`answered` 0), so the vector leg ran on the IVF path | As BM25 |
+| NB3, 10,000 tenants | S3 | strong (NB3's harness default) | Not applicable (tenants of 20 to 3,000 rows) | Empty NVMe cache at the start |
+| Upsert | S3 | not applicable | Not applicable | Fresh server |
+| Memory caps | S3 | strong and eventual | No (a restart at each cap, no heat) | Page cache and NVMe cache emptied at each restart |
+
+### 1. Warm vector ANN on BEIR NQ (2,681,468 vectors, 1,024-d f16, cosine)
+
+Recall@10 is against the exact top 10, every query at limit 10. Latency is one client over 1,000 warm queries, and q/s at 1, 4, and 16
+clients. The graph's `ef` is calibrated by the server against the IVF path's recall at the configured probe count, so I set the target
+recall with `BLOWFISH_ANN_NPROBE` (48, 96, and 256) and let each server build its own graph. The graph took 445 to 528 s to build, and
+became usable about 13 minutes after the first query under four closed-loop clients (780 s at 48 probes; I did not record the other two).
+
+| Engine, setting | Consistency | Recall@10 | p50 / p90 / p99 ms | q/s at 1 / 4 / 16 clients |
+| --- | --- | ---: | --- | --- |
+| **blowfish v0.1.125, graph (48 probes, `ef` 94)** | eventual | 0.963 | 1.4 / 1.9 / 2.6 | 676 / 2,261 / 3,521 |
+| blowfish v0.1.125, graph (48 probes) | strong | 0.963 | 10.9 / 22.3 / 43.4 | 84 / 347 / 1,219 |
+| blowfish v0.1.125, IVF (48 probes) | eventual | 0.951 | 3.4 / 3.8 / 4.4 | 291 / 1,093 / 1,469 |
+| blowfish v0.1.125, IVF (48 probes) | strong | 0.951 | 9.9 / 13.8 / 29.7 | 89 / 341 / 1,162 |
+| blowfish v0.1.121 (PL1), IVF, 48 probes | strong | 0.950 | 10.0 / 14.3 / 30.0 | 84 / 375 / 966 |
+| Qdrant 1.20.0, `ef` 64 (PL1) | n/a | 0.947 | 1.0 / 1.2 / 1.4 | 933 / 3,144 / 4,441 |
+| OpenSearch 3.10.1, `ef_search` 64 (PL1) | n/a | 0.951 | 2.3 / 2.5 / 2.8 | 486 / 1,763 / 2,833 |
+| pgvector (ParadeDB), `ef_search` 64 (PL1) | n/a | 0.946 | 2.1 / 2.8 / 3.5 | 416 / 1,393 / 1,377 |
+| **blowfish v0.1.125, graph (96 probes, `ef` 118)** | eventual | 0.968 | 1.4 / 2.1 / 3.0 | 615 / 1,993 / 3,597 |
+| blowfish v0.1.125, graph (96 probes) | strong | 0.968 | 10.8 / 20.2 / 35.0 | 83 / 313 / 1,003 |
+| blowfish v0.1.125, IVF (96 probes) | eventual | 0.973 | 4.8 / 5.0 / 5.3 | 203 / 770 / 1,119 |
+| blowfish v0.1.125, IVF (96 probes) | strong | 0.973 | 9.8 / 14.4 / 32.6 | 82 / 317 / 742 |
+| blowfish v0.1.121 (PL1), IVF, 96 probes | strong | 0.973 | 9.9 / 15.1 / 28.3 | 87 / 369 / 832 |
+| Qdrant, `ef` 128 (PL1) | n/a | 0.968 | 1.5 / 1.8 / 2.0 | 644 / 2,299 / 3,126 |
+| OpenSearch, `ef_search` 128 (PL1) | n/a | 0.969 | 2.5 / 2.9 / 3.2 | 422 / 1,639 / 2,355 |
+| pgvector (ParadeDB), `ef_search` 128 (PL1) | n/a | 0.967 | 3.5 / 4.7 / 5.4 | 258 / 897 / 919 |
+| **blowfish v0.1.125, graph (256 probes, `ef` 888)** | eventual | 0.990 | 3.7 / 4.6 / 5.9 | 268 / 974 / 1,466 |
+| blowfish v0.1.125, graph (256 probes) | strong | 0.993 | 10.7 / 18.4 / 42.9 | 82 / 302 / 1,131 |
+
+0.99 is reachable: the graph at 256 probes reaches 0.990. No other engine reached 0.99 in PL1's sweeps (the highest were 0.987 for
+pgvector and 0.986 for OpenSearch, at `ef_search` 512), and I did not measure any of them at this setting today, so there is no
+same-recall row to put beside it. The graph's recall is slightly below the IVF recall it was calibrated to match at 96 probes
+(0.968 against 0.973), because the calibration targets a paired sample of 160 queries, not the full set.
+
+**Read.** PL1's 10 ms was not a missing graph. It was the strong-consistency check of the bucket on every query: the same IVF path answers in 3.4 ms with
+eventual consistency, and the graph brings that to 1.4 ms. With eventual consistency blowfish is now 1.4 times Qdrant's p50 at recall 0.95
+(1.4 against 1.0 ms) and at 79 percent of its throughput at 16 clients (3,521 against 4,441 q/s); at recall 0.97 it is ahead of Qdrant on p50 (1.4 against 1.5 ms)
+and on throughput (3,597 against 3,126 q/s). That is 7.1 times lower p50 and 3.6 times the q/s of PL1's number at 0.95. With strong consistency on a multi-writer store the p50 is still about 10.8 ms
+with or without the graph, because the bucket probe costs about 9 ms and the graph saves only the 1 to 2 ms of compute. The graph does not
+help the strong p90 (22 ms) or the strong throughput at 16 clients (1,219 q/s, against 1,162 q/s for IVF). At 256 probes the graph walks at `ef` 888 and is no faster than IVF at 96 probes (1,466 q/s).
+
+### 2. NB1 filtered vector search (1M multilingual vectors)
+
+blowfish at the default probe count, eventual consistency, graph on (after the six-filter heat), two rounds each (both shown), then strong
+(one round). The other engines are NB1's numbers at their first setting reaching recall 0.95 (NB1). Old blowfish q/s are NB1's (strong, no graph, best
+probe count that reached 0.95) and F3's (eventual, graph on).
+
+| Filter | blowfish PL2 eventual: recall | p50 / p90 ms | q/s (r1 / r2) | blowfish PL2 strong: p50 / p90 ms | q/s | blowfish NB1 q/s | blowfish F3 q/s | Qdrant (NB1) p50 ms, q/s | best other (NB1) |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: | --- | --- |
+| len_bucket < 50 (50%) | 0.997 | 2.7 / 3.5 | 1,329 / 1,548 | 14.5 / 200.6 | 762 | 1,005 | 1,310 | 2.5, 2,169 | Qdrant |
+| lang = de (20%, correlated) | 0.998 | 2.6 / 2.8 | 1,439 / 1,388 | 11.0 / 53.7 | 493 | 1,298 | 1,237 | 2.7, 1,978 | Qdrant |
+| bucket < 50 (5.1%) | 1.000 | 1.3 / 1.4 | 2,764 / 2,798 | 11.4 / 15.3 | 1,178 | 901 | 2,283 | 1.2, 4,191 | Qdrant |
+| bucket < 10 (1.1%) | 1.000 | 1.0 / 1.1 | 5,201 / 5,045 | 13.4 / 78.3 | 868 | 418 | 3,899 | 0.9, 5,461 | Qdrant |
+| bucket = 7 (0.1%) | 1.000 | 0.7 / 0.7 | 8,644 / 8,293 | 12.5 / 18.5 | 983 | 1,089 | 6,226 | 0.6, 8,126 | Qdrant (8,126; OpenSearch 4,362) |
+| lang = de and bucket < 50 (1.0%) | 1.000 | 1.0 / 1.1 | 5,295 / 5,282 | 10.8 / 13.9 | 1,195 | 718 | 3,886 | 1.4, 4,040 | Qdrant |
+| none (unfiltered, 500 queries) | 0.997 | 1.5 / 1.8 | 3,329 / 3,336 | 10.7 / 21.1 | 1,313 | | 2,609 | not measured in NB1 | |
+
+Eventual with the graph: blowfish is at 61 to 71 percent of Qdrant's q/s on the three broadest filters (`len_bucket < 50` 1,329 to 1,548 against 2,169;
+`lang = de` 1,388 to 1,439 against 1,978; `bucket < 50` 2,764 to 2,798 against 4,191), at 92 to 95 percent on `bucket < 10`, and ahead on the two narrowest
+(`bucket = 7`: 8,293 to 8,644 against 8,126; `lang = de and bucket < 50`: 5,282 to 5,295 against 4,040). The p50 is within 1.1 times of Qdrant's on every filter.
+It is above F3's figures on all six filters, by 1.0 to 1.4 times (`bucket < 10` 1.3 times, `bucket = 7` 1.4 times, and `lang = de and bucket < 50` 1.4 times; the F3 numbers are the median of six rounds on a different server, so a few percent is noise). Recall is 0.997 or better everywhere. Strong consistency costs 10.7 to 14.5 ms at p50, and q/s are 12 to 35 percent of Qdrant's (the first strong round for `len_bucket < 50` has a p90 of 200 ms, which one round
+cannot explain; I did not repeat it). The harness's first attempt failed for want of `truth_all.npy` and was rerun; the graph status
+file holds both attempts.
+
+### 3. BM25 and hybrid
+
+**BM25 on 1M MS MARCO passages** (PL1's harness: 1,000 dev queries, top 10, one warm-up pass, 16 clients; overlap@10 against the exact BM25 and MRR@10 on 238 queries).
+Pass 2 is reported; pass 1 was within 10 percent except strong p90 (19.1 against 39.7 ms) and strong q/s (1,205 against 1,040).
+
+| Engine | Consistency | p50 / p90 ms | q/s at 16 clients | Overlap@10 | MRR@10 |
+| --- | --- | --- | ---: | ---: | ---: |
+| **blowfish v0.1.125** | eventual | 1.2 / 1.6 | 2,868 | 0.914 | 0.117 |
+| blowfish v0.1.125 | strong | 13.2 / 39.7 (pass 1: 11.2 / 19.1) | 1,040 (pass 1: 1,205) | 0.914 | 0.117 |
+| blowfish v0.1.121 (PL1) | strong | 10.1 / 13.1 | 1,103 | 0.914 | 0.117 |
+| OpenSearch (PL1) | n/a | 1.7 / 2.8 | 3,078 | 0.906 | 0.118 |
+| Qdrant server-side `qdrant/bm25` (PL1) | n/a | 1.2 / 1.3 | 3,437 | 0.493 | 0.138 |
+| ParadeDB `pg_search` (PL1) | n/a | 10.6 / 11.3 | 906 | 0.906 | 0.118 |
+| LanceDB full-text search (PL1) | n/a | 2.9 / 4.0 | 558 | 0.514 | 0.141 |
+
+Loaded in 23 s. blowfish's eventual BM25 is level with Qdrant's p50 (1.2 ms) and at 83 percent of its q/s (2,868 against 3,437), and ahead of OpenSearch on p50. Ranking quality did not move.
+
+**Hybrid (NB2's harness)** on BEIR NQ 2,681,468 rows, loaded in 181 s, one fresh server, strong then eventual. Latency is `id` only; p50 and p90 are one client, q/s 16 clients.
+nDCG@10 and recall@100 are against the qrels (hybrid's recall@100 from the 100-per-leg pass, as in NB2).
+
+| Shape | Engine | nDCG@10 | recall@100 | p50 / p90 ms | q/s at 16 | Peak RSS GiB |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| BM25 | **blowfish v0.1.125, eventual** | 0.3026 | 0.7287 | 8.1 / 12.8 | 219 | 12.5 |
+| BM25 | blowfish v0.1.125, strong | 0.3026 | 0.7287 | 11.3 / 18.0 | 230 | 4.0 |
+| BM25 | blowfish v0.1.121 (NB2), strong | 0.3026 | 0.7287 | 15.3 / 24.7 | 86 | 5.7 |
+| BM25 | OpenSearch / Qdrant (NB2) | 0.3034 / 0.3008 | 0.7279 / 0.7545 | 4.7 / 7.7 and 3.6 / 4.0 | 1,161 and 1,487 | 20.0 and 12.0 |
+| Vector | **blowfish v0.1.125, eventual (IVF, no graph)** | 0.6074 | 0.9345 | 4.4 / 4.9 | 1,248 | 12.9 |
+| Vector | blowfish v0.1.125, strong | 0.6074 | 0.9345 | 11.1 / 19.9 | 1,040 | 11.9 |
+| Vector | blowfish v0.1.121 (NB2), strong | 0.6067 | 0.9330 | 9.7 / 14.7 | 1,229 | 6.5 |
+| Vector | OpenSearch / Qdrant (NB2) | 0.6037 / 0.6079 | 0.9336 / 0.9399 | 2.3 / 2.6 and 2.3 / 2.5 | 2,420 and 2,096 | 20.0 and 12.1 |
+| Hybrid | **blowfish v0.1.125, eventual** | 0.5180 | 0.9437 | 25.6 / 37.2 | 78 | 12.6 |
+| Hybrid | blowfish v0.1.125, strong | 0.5180 | 0.9437 | 26.4 / 41.8 | 81 | 12.5 |
+| Hybrid | blowfish v0.1.121 (NB2), strong | 0.5174 | 0.9444 | 66.4 / 93.1 | 23.6 | 5.2 |
+| Hybrid | OpenSearch / Qdrant / ParadeDB (NB2) | 0.5086 / 0.5028 / 0.5061 | 0.9435 / 0.9513 / 0.9423 | 17.6 / 28.7, 5.8 / 6.3, 44.3 / 60.5 | 307, 906, 45.5 | 20.0, 12.4, 16.5 |
+| Boost (BM25 + 0.05 x popularity) | **blowfish v0.1.125, eventual** | 0.2943 | 0.7213 | 12.7 / 17.8 | 123 | 12.5 |
+| Boost | blowfish v0.1.125, strong | 0.2943 | 0.7213 | 14.0 / 21.8 | 121 | 12.4 |
+| Boost | blowfish v0.1.121 (NB2), strong | 0.2943 | 0.7213 | 19.9 / 31.7 | 63.6 | 5.7 |
+| Boost | Qdrant / OpenSearch (NB2) | 0.2787 / 0.2694 | 0.7545 / 0.6878 | 3.8 / 4.3 and 273.7 / 404.6 | 1,365 and 21.5 | 12.4, 20.0 |
+
+Hydrated queries (returning `title` and `text`) were within 5 percent of the `id`-only p50 and q/s on every shape (in `results/pl2/pl2-hybrid.jsonl`; one p90 differed by 24 percent, noise).
+Quality did not move on any shape. Peak RSS is the server's resident set on one long-lived server per consistency level, so it carries what the earlier shapes loaded: 4.0 GiB after BM25 alone, and 12 to 13 GiB
+after the vector shapes (the eventual run's BM25 row therefore shows 12.5). NB2's 5 to 6.5 GiB figures are not comparable to these, and I did not investigate the difference. The hybrid runs did not build the
+graph: at 25 to 80 queries per second the heat did not reach the build threshold in 10 to 12 minutes, so the vector leg ran on IVF.
+
+**Profile of the BM25 path** (`perf record`, 25 s, eventual, 16 clients on NQ BM25, `results/pl2/pl2-perf-bm25.txt`): 58 percent of all CPU samples are in one function,
+`bf_text::segment::SegmentReader::search_unreported` (the posting-list scoring loop, inlined), across the four query workers and the async runtime; `Postings::window` is next at 1.5 percent.
+The hybrid profile is the same loop (26 percent in the same function in its sample, with the rest spread thin). NQ's queries are full questions, so most terms are common words with long
+posting lists; with `H1`'s cache fixes in, the cost left is scoring those lists. That, and not I/O or the cache, is what sets the 219 q/s.
+
+### 4. NB3: 10,000 tenants on one node
+
+NB3's paced run on blowfish: 30 queries per second for 20 minutes (80 percent to the 100 hot tenants, 85 percent vector and 15 percent BM25), a 5-minute settle cap after the load,
+the same 987,288 rows over 10,000 namespaces. NB3's harness queries with the default strong consistency. The other engines' numbers are NB3's.
+
+| Measure | blowfish v0.1.125 (PL2) | blowfish v0.1.121 (NB3) | Best other engine (NB3) |
+| --- | --- | --- | --- |
+| Tenants loaded | 10,000 | 10,000 | all but Qdrant per collection |
+| Load time | 152 s | 78 s | LanceDB local 22 s; Qdrant shared 465 s |
+| Indexed after load | all 988,268 rows built 170 s after the load ended | 54,079 rows at 5 min; 258,617 at 40 min | n/a |
+| Idle RSS | 1.06 GB | 6.9 GB | LanceDB 4.2 GB, Qdrant per collection 1.5 GB (failed) |
+| RSS at end of traffic | 3.98 GB | 7.2 GB | |
+| Open files | 40 | 50 | |
+| Hot p50 / p90 ms | 11.9 / 24.3 (p99 195) | 21.8 / 29.6 | Qdrant shared 1.43 / 1.65 |
+| Tail p50 / p90 ms | 11.9 / 23.3 (p99 76) | 11.2 / 55.0 | ParadeDB shared 0.59 / 30.5; Qdrant shared 1.27 / 1.49 |
+| Hot vector / hot BM25 p50 ms | 11.9 / 12.0 | n/a (vector adds 11 ms over BM25) | |
+| recall@10 hot / tail | 1.0 / 1.0 | 1.0 / 1.0 | |
+| New tenant, 40 rows (create, fill, and first query) | 0.25 s (first query 12 ms) | 0.1 s | Qdrant shared 0.02 s |
+| New tenant, 2,500 rows | 0.73 s | 0.43 s | |
+| Delete one tenant | 0.20 to 0.31 s | 0.18 s | ParadeDB shared 0.003 s |
+
+MT1's goal is met: the indexer built every row within about three minutes of the end of the load, where it had built 5 percent (54,079 rows) in five minutes, and idle memory is a sixth of NB3's. Per-query latency is now flat across tiers (about 12 ms for hot, tail, vector, and BM25 alike), which fits a fixed
+cost per query and not a compute cost: it is the strong-consistency bucket check again, which no engine here pays. Load is twice as slow (152 against 78 s), probably because the indexer now runs concurrently with the load; I did not test that.
+
+### 5. Upsert latency
+
+300 sequential writes of 68 rows (1,024-d vector, about 50 words of text, and a category; the harness's JSON body is 665 KB, not the 512 KB in the brief), timed to the durable acknowledgement: the write-ahead-log object in S3.
+
+| Engine | p50 / p90 / p99 ms | Acknowledgement |
+| --- | --- | --- |
+| blowfish v0.1.125 (PL2) | 101.8 / 133.5 / 238.6 | WAL object durable in S3 |
+| blowfish v0.1.121 (PL1) | 111.9 / 285.2 / 410.9 | the same |
+| OpenSearch (PL1) | 25.0 / 33.7 / 50.9 | translog fsync per request |
+| Qdrant (PL1) | 9.5 / 10.2 / 11.4 | WAL and segment, `wait=true` |
+| ParadeDB (PL1) | 424.0 / 457.9 / 467.9 | autocommit INSERT with the indexes maintained |
+| LanceDB (PL1) | 2.2 / 2.4 / 2.6 | local file, no fsync |
+
+The p90 fell from 285 to 134 ms and p99 from 411 to 239 ms; the p50 moved by 10 percent. This is one run on one day. It is a design cost, the S3 round trip, not a fault.
+
+### 6. Memory caps, before MC1
+
+PL1's method on current main: a restart at each cap with the OS page cache and blowfish's disk cache emptied, 48 probes, 16 clients, no heat (so IVF, not the graph).
+The cgroup peak includes page cache. The 24 GiB row is the IVF run of section 1 (its disk cache was kept). "Before MC1": the memory-cap fix is still in review.
+
+| Engine | 24 GiB | 16 GiB | 8 GiB | 4 GiB |
+| --- | --- | --- | --- | --- |
+| blowfish v0.1.125, strong | 1,162 q/s, p50 9.9 ms | 1,127 q/s, 10.5 ms | 280 q/s, 10.8 ms | 278 q/s, 11.0 ms |
+| blowfish v0.1.125, eventual | 1,469 q/s, 3.4 ms | 1,446 q/s, 3.5 ms | 283 q/s, 8.1 ms | 281 q/s, 8.4 ms |
+| blowfish v0.1.121 (PL1), strong | 966 q/s, 10.0 ms | 954 q/s, 10.2 ms | 277 q/s, 10.3 ms | 271 q/s, 11.1 ms |
+| Qdrant (PL1) | 4,441 q/s, 1.0 ms | 4,883 q/s, 0.9 ms | 4,836 q/s, 1.0 ms | 450 q/s, 42.1 ms |
+| OpenSearch `on_disk` (PL1) | 2,373 q/s, 2.4 ms | 1,884 q/s, 3.0 ms | 282 q/s, 13.8 ms | 426 q/s, 13.8 ms |
+| pgvector (ParadeDB) (PL1) | 1,377 q/s, 2.1 ms | 1,066 q/s, 2.0 ms | 322 q/s, 4.6 ms | 88 q/s, 60.1 ms |
+| LanceDB (PL1) | 172 q/s, 29.2 ms | 171 q/s | 172 q/s | 170 q/s |
+
+cgroup peak (MiB) of the strong-then-eventual pair: 8,200 at 16 GiB, 7,593 at 8 GiB, and 4,097 at 4 GiB; no kernel OOM kill and the server stayed up at every cap. Nothing changed from PL1 at 8 and 4 GiB: the same cliff, to about 280 q/s,
+from a 1,100 to 1,450 q/s plateau, and the same flat curve below it. Consistency does not matter there (strong and eventual both give about 280 q/s); the p50 does (eventual's 8 ms against strong's 11 ms). The cliff is between 16 and 8 GiB, and the peak at 16 GiB
+(8.2 GiB) says the working set is about 8 GiB, so at 8 GiB, which also has to hold the process, it no longer fits.
+
+### Gaps against the best engine
+
+A row is a gap if blowfish's q/s is below half of the best engine's, or its p50 is above twice. Ranked by how far below, with the likely cause. "Best" is from the earlier round named.
+
+| Rank | Row | blowfish v0.1.125 | Best other engine | Likely cause |
+| --- | --- | --- | --- | --- |
+| 1 | Hybrid, NQ (eventual or strong) | 25.6 to 26.4 ms p50, 78 to 81 q/s | Qdrant 5.8 ms, 906 q/s (NB2): 4.4 times the p50, 9 percent of the q/s | The BM25 scoring loop is most of the CPU (above), run once per leg of every query on NQ's long, common-word questions; the vector leg is IVF because the graph never built under hybrid's low query rate |
+| 2 | Boost, NQ | 12.7 ms, 123 q/s (eventual) | Qdrant 3.8 ms, 1,365 q/s (NB2): 3.3 times, 9 percent | The same BM25 loop, plus a popularity lookup per candidate |
+| 3 | BM25, NQ | 8.1 ms, 219 q/s (eventual); 11.3 ms, 230 q/s (strong) | Qdrant 3.6 ms, 1,487 q/s (NB2): 2.3 times, 15 percent | The same loop; the 2.5 to 3 times gain from H1 (86 q/s before) is real but leaves the scoring cost |
+| 4 | Memory cap, 8 GiB | 280 q/s | Qdrant 4,836 q/s (PL1): 6 percent | The working set (about 8 GiB of cgroup) does not fit; MC1 targets it |
+| 5 | Upsert | 101.8 ms p50 | LanceDB 2.2 ms, Qdrant 9.5 ms, OpenSearch 25 ms (PL1): 4 to 46 times | An S3 PUT per acknowledged write; the design |
+| 6 | Every strong-consistency row (the default on a multi-writer store) | NQ vector 10.9 ms, 1,219 q/s; NB1 filters 10.8 to 14.5 ms, 12 to 35 percent of Qdrant's q/s; MS MARCO BM25 11.2 to 13.2 ms, 1,040 to 1,205 q/s; NB3 hot 11.9 ms | Qdrant 1.0 ms, 4,441 q/s (NQ); 1.2 ms, 3,437 q/s (BM25); 1.43 ms (NB3 hot): 8 to 11 times the p50 | A bucket check on every query (about 9 ms in-region). `--single-writer` (SC1) skips it; I did not measure it here, and the shipped default stays multi-writer |
+| 7 | Memory caps, 4 GiB | 278 q/s | Qdrant 450 q/s (PL1): 62 percent, so not a gap | |
+
+Not gaps any more: NQ vector with eventual consistency (1.4 times Qdrant's p50 and 79 percent of its q/s at recall 0.95; ahead at 0.97), every NB1 filter with eventual consistency (lowest
+q/s share 61 percent of Qdrant's, p50 within 1.1 times), and BM25 on MS MARCO with eventual consistency (1.2 ms, 83 percent of Qdrant's q/s). Ranks 4 and 5 are unchanged since PL1.
+
+### What I did not do
+
+- I did not re-measure any other engine, so every cross-engine comparison above is against an earlier day's number (PL1, NB1, NB2, or NB3), and noise between days is not controlled. The same-day pairs are blowfish against itself.
+- I did not run `--single-writer`, so the size of the strong-consistency probe is inferred from eventual against strong on one server (3.4 against 9.9 ms for IVF, 1.4 against 10.9 ms for the graph), not measured by turning it off.
+- The graph's recall was matched to 0.95, 0.97, and 0.99 through the probe count it calibrates against, one server and one graph per setting; each setting's graph is built from scratch, so the `ef` differs by run. I did not repeat a setting.
+- NB1 has two eventual rounds and one strong round. NB3 has no closed-loop run and no eventual-consistency arm; the memory-cap runs have no graph arm.
+- Hybrid and memory-cap runs have no heated graph. I did not heat the hybrid server for longer than 12 minutes.
+- The 12 to 13 GiB RSS on the hybrid server (against 5 to 6.5 GiB in NB2) was not investigated (see the note under the table).
+
+Cost: one m7gd.2xlarge on demand for about 3.3 hours (about $2). The instance, key pair, security group, and S3 prefix `tmp/pl2` are deleted.

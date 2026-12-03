@@ -6,6 +6,10 @@
 //! totals at most the expression at the clauses' cutoffs. A row-wise term is bounded by a static
 //! upper bound and evaluated exactly for the listed rows only.
 //!
+//! A `Sum` of two clauses over several segments runs staged rounds instead (`SharedRound`): the
+//! segments share one floor per clause and a lower bound for the `k`th total, so the expensive
+//! clause is searched only above the floor that bound allows. The acceptance test below is the same.
+//!
 //! Each segment returns every clause's best `n` rows. The union of those rows is scored exactly
 //! under every clause (a search masked to just the union), and the answer is accepted when the
 //! `k`th union total is strictly above the sum of every clause's `n`th score: a row outside all of
@@ -36,12 +40,15 @@ pub struct SumOutcomes {
     pub parallel_rounds: u64,
     /// Rounds of a multi-segment `Sum` whose segments were driven together on one thread.
     pub sequential_rounds: u64,
+    /// Rounds that ran as a staged round (see `SharedRound`), whichever schedule drove them.
+    pub staged_rounds: u64,
 }
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static GROWN: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PARALLEL_ROUNDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SEQUENTIAL_ROUNDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGED_ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// Counts of `Sum` queries accepted at the first list length, accepted after growing, and sent
 /// to the full scorer, for benchmarks that report how often the bound holds.
 pub fn sum_outcomes() -> SumOutcomes {
@@ -51,6 +58,7 @@ pub fn sum_outcomes() -> SumOutcomes {
         fallback: FALLBACK.load(Ordering::Relaxed),
         parallel_rounds: PARALLEL_ROUNDS.load(Ordering::Relaxed),
         sequential_rounds: SEQUENTIAL_ROUNDS.load(Ordering::Relaxed),
+        staged_rounds: STAGED_ROUNDS.load(Ordering::Relaxed),
     }
 }
 /// Record one query's outcome: `Some(round)` for the round (0 first) that accepted, `None` for
@@ -188,6 +196,21 @@ const LOOSE_LIST: usize = 256;
 pub(crate) fn first_list(k: usize, loose: bool) -> Option<usize> {
     let start = if loose { LOOSE_LIST } else { MIN_LIST };
     (1..=MAX_LIST).contains(&k).then(|| k.max(start))
+}
+
+/// First list length of a staged round (see `SharedRound`): the smallest length on the ladder that
+/// lists `MIN_LIST` rows per row wanted, or `None` when that is past `MAX_LIST`. A deeper cheap list
+/// lowers the floor the expensive clause must be searched with, and the cheap clause costs a fraction
+/// of the expensive one (past `MAX_LIST / MIN_LIST` rows wanted no list is that deep, and the query
+/// keeps the unstaged ladder: measured on NQ at limit 100 and 1,000, a staged round that fails costs
+/// up to 2.6 times the ladder it replaces); measured on NQ (2.68M rows, `title` and `text`), 1,024 at limit 10 and 4,096
+/// at limit 50 was the shortest that proved most queries in one round.
+pub(crate) fn first_shared_list(k: usize) -> Option<usize> {
+    let mut n = MIN_LIST;
+    while n < k.saturating_mul(MIN_LIST) && n < MAX_LIST {
+        n *= 4;
+    }
+    (k >= 1 && k.saturating_mul(MIN_LIST) <= MAX_LIST).then_some(n)
 }
 
 /// The list length that asks for every matching row: the last round before the full scorer.
@@ -613,6 +636,17 @@ impl SumPlan<'_> {
         }
         go(&self.expr, text, bonus, doc)
     }
+    /// True when a round can share one floor per clause across segments (`SharedRound`): plain
+    /// text clauses combined by the expression, with no bonus classes, row-wise terms, `Dist`, or
+    /// `Decay`, and no value for a row that matches nothing.
+    pub(crate) fn shares(&self) -> bool {
+        self.bonuses.is_empty()
+            && self.docs.is_empty()
+            && !self.decreasing
+            && self.dist.is_none()
+            && self.clauses.len() == 2
+            && self.total(&|_| 0.0, &[], &|_| 0.0) <= 0.0
+    }
     /// True when the strict bound is usually loose: a `Saturate` over text compresses scores, and a
     /// row-wise term adds its whole upper bound to every row outside the lists.
     pub(crate) fn loose(&self) -> bool {
@@ -659,7 +693,9 @@ pub(crate) struct Class {
 /// predicates they match (one class when there are none), and one text index per clause.
 pub(crate) struct SegmentSum {
     store: Storage,
-    seg: bf_wal::Segment,
+    /// Position in the state's segment list (the segment itself is borrowed from the state when a
+    /// rare path needs it, since cloning one copies its schema and file table).
+    index: usize,
     pub classes: Vec<Class>,
     pub readers: Vec<Arc<bf_text::SegmentReader>>,
     /// Row order is ID order (proven by a validated ID list), needed to pick the lowest-ID rows
@@ -675,6 +711,7 @@ pub(crate) async fn open(
     store: &Storage,
     state: &NamespaceState,
     q: &QueryRequest,
+    index: usize,
     seg: &bf_wal::Segment,
     plan: &SumPlan<'_>,
 ) -> Result<Option<SegmentSum>, ApiError> {
@@ -762,7 +799,7 @@ pub(crate) async fn open(
     }
     Ok(Some(SegmentSum {
         store: store.clone(),
-        seg: seg.clone(),
+        index,
         classes,
         readers,
         id_ordered,
@@ -913,6 +950,257 @@ fn draw(
             }));
         }
         rows.extend(hits.into_iter().map(|r| (r, score)));
+    }
+}
+
+/// A clause's exact scores for exactly `rows` (nothing for an empty set).
+async fn masked_scores(
+    clause: &Clause<'_>,
+    reader: &Arc<bf_text::SegmentReader>,
+    rows: &RoaringBitmap,
+) -> Result<Vec<bf_text::SearchHit>, ApiError> {
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    reader
+        .search_prefetched(
+            &clause.query,
+            clause.stats,
+            &clause.cfg,
+            rows.len() as usize,
+            Some(rows),
+        )
+        .await
+        .map_err(segment::index_error)
+}
+
+/// The state of one staged round of a two-clause `Sum` over several segments. The cheaper clause
+/// (the one over the shorter fields) is listed first, against a floor every segment shares (the
+/// `list`th best score of the namespace). The expensive clause is scored for those rows, which gives
+/// exact totals for real rows, so their `k`th is a lower bound `L` for the `k`th total of the
+/// whole query. A row that no list holds scores below the cheap clause's floor under that clause,
+/// so the expensive clause need only list rows scoring at least the largest floor `c` with
+/// `bound(cheap floor, c) < L`: any row below it, and outside the cheap list, totals under `L`.
+/// The expensive clause is then searched with that floor in force from the start. What no list
+/// holds is bounded as in any round, so the answer is accepted by the same test. A round that
+/// fails to prove it takes the next step of the ladder, which starts higher than the unstaged one:
+/// the first list is 1,024 rows at limit 10 (the ladder's 64 and 256 are skipped) and `MAX_LIST`
+/// from limit 17, so a failed round there goes straight to every matching row. Past 64 rows wanted
+/// (`MAX_LIST / MIN_LIST`) no round is staged.
+pub(crate) struct SharedRound {
+    cheap: usize,
+    dear: usize,
+    k: usize,
+    /// One threshold per clause, indexed by clause.
+    floors: Vec<bf_text::SearchThreshold>,
+    /// Totals of rows with exact scores under both clauses: the tail's, then each segment's cheap
+    /// list's.
+    totals: std::sync::Mutex<Vec<f64>>,
+    /// The expensive clause's starting floor, set once the totals are in.
+    started: std::sync::Once,
+    stages: [Rendezvous; 3],
+    /// Every share of the round's segments has started (the shares run on blocking threads, and a
+    /// share queued behind a full pool would leave the started ones waiting at a barrier).
+    starts: Rendezvous,
+    /// The first error any segment of the round hit. Once set, every barrier opens with it, so no
+    /// segment waits for one that is gone (it failed, panicked, or was cancelled).
+    failure: std::sync::Mutex<Option<ApiError>>,
+}
+
+/// How long a staged round waits for all of its threads to start. A blocking thread starts within
+/// microseconds unless the pool is full, and a pool stays full only while queries hold it, so a
+/// round that has waited this long is shed (503) rather than held.
+const START_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A hook for tests: while set, the first segment of every staged round to pass its first barrier
+/// panics (the engine retries a failed search once, so a single panic would not fail a query).
+#[cfg(feature = "test-hooks")]
+pub static PANIC_IN_STAGED_ROUND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A barrier for `parties` arrivals that a failing round can open early: the plain
+/// `tokio::sync::Barrier` waits forever for a party that panicked or never started.
+pub(crate) struct Rendezvous {
+    parties: usize,
+    arrived: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl Rendezvous {
+    pub(crate) fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Count one arrival and wake the waiters when it is the last.
+    pub(crate) fn arrive(&self) -> usize {
+        use std::sync::atomic::Ordering::AcqRel;
+        let before = self.arrived.fetch_add(1, AcqRel);
+        if before + 1 >= self.parties {
+            self.notify.notify_waiters();
+        }
+        before
+    }
+
+    /// Wake every waiter (to look at the failure again).
+    fn wake(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// Wait until every party has arrived, or until `failed` returns an error.
+    pub(crate) async fn wait_full(
+        &self,
+        failed: impl Fn() -> Option<ApiError>,
+    ) -> Result<(), ApiError> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Registered before the checks, so a wake between them and the await is not lost.
+            notified.as_mut().enable();
+            if let Some(e) = failed() {
+                return Err(e);
+            }
+            if self.arrived.load(std::sync::atomic::Ordering::Acquire) >= self.parties {
+                return Ok(());
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Fails its round when dropped before `finish`: a segment's future that panics or is cancelled
+/// unwinds through this, which opens every barrier the other segments wait at.
+struct RoundGuard<'a> {
+    round: &'a SharedRound,
+    finished: bool,
+}
+
+impl Drop for RoundGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.round
+                .fail(ApiError::new(500, "a staged text round was interrupted"));
+        }
+    }
+}
+
+impl SharedRound {
+    /// A round over `segments` segments driven by `shares` threads with lists of `list` rows, for a query that needs `k`
+    /// rows; `tail` holds the totals of rows scored outside the segments.
+    pub(crate) fn new(
+        plan: &SumPlan<'_>,
+        segments: usize,
+        shares: usize,
+        list: usize,
+        k: usize,
+        tail: Vec<f64>,
+    ) -> Self {
+        debug_assert_eq!(plan.clauses.len(), 2);
+        let cheap = usize::from(
+            plan.clauses[1].stats.average_doc_length < plan.clauses[0].stats.average_doc_length,
+        );
+        Self {
+            cheap,
+            dear: 1 - cheap,
+            k,
+            // The expensive clause's list is as long as lists get: its floor is set by the lower
+            // bound, and a list shorter than the rows above that floor would raise the floor past it.
+            floors: (0..2)
+                .map(|i| bf_text::SearchThreshold::merged(if i == cheap { list } else { MAX_LIST }))
+                .collect(),
+            totals: std::sync::Mutex::new(tail),
+            started: std::sync::Once::new(),
+            stages: std::array::from_fn(|_| Rendezvous::new(segments)),
+            starts: Rendezvous::new(shares),
+            failure: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Fail the round with `error` (the first one stays) and open every barrier.
+    pub(crate) fn fail(&self, error: ApiError) {
+        self.failure
+            .lock()
+            .expect("failure lock")
+            .get_or_insert(error);
+        for stage in &self.stages {
+            stage.wake();
+        }
+    }
+
+    /// The error that failed the round, if one did.
+    pub(crate) fn failed(&self) -> Option<ApiError> {
+        self.failure.lock().expect("failure lock").clone()
+    }
+
+    /// A share of the round's segments has started.
+    pub(crate) fn share_started(&self) {
+        self.starts.arrive();
+    }
+
+    /// Wait for every share to start, and fail the round when one has not within `START_GRACE`
+    /// (a share is queued behind a full blocking pool, and waiting would hold the others and the
+    /// query's permit for as long as the pool stays full).
+    pub(crate) async fn watch_starts(&self) {
+        let started = self.starts.wait_full(|| self.failed());
+        if tokio::time::timeout(START_GRACE, started).await.is_err() {
+            let mut e = ApiError::new(
+                503,
+                "server is busy: no thread free for a staged text round",
+            );
+            e.retry_after_ms = Some(START_GRACE.as_millis() as u64);
+            self.fail(e);
+        }
+    }
+
+    /// Arrive at barrier `stage` and wait for every segment, or for the round to fail.
+    /// Returns this segment's place in the order of arrival.
+    async fn barrier(&self, stage: usize) -> Result<usize, ApiError> {
+        let place = self.stages[stage].arrive();
+        self.stages[stage].wait_full(|| self.failed()).await?;
+        Ok(place)
+    }
+
+    /// Start the expensive clause's floor, once, from the totals of every cheap list.
+    fn dear_floor(&self, plan: &SumPlan<'_>, cheap_cut: f32) {
+        self.started.call_once(|| {
+            let mut totals = self.totals.lock().expect("totals lock").clone();
+            let Some(lower) = kth_total(&mut totals, self.k) else {
+                return;
+            };
+            let bound = |c: f32| {
+                let mut cutoffs = [0f32; 2];
+                (cutoffs[self.cheap], cutoffs[self.dear]) = (cheap_cut, c);
+                plan.bound(&cutoffs, &[], &[])
+            };
+            if bound(0.0) >= lower {
+                return;
+            }
+            // The largest f32 floor whose bound stays below the lower bound (the bound never falls
+            // as the floor rises).
+            let (mut ok, mut over) = (0f32, 1f32);
+            // No floor needs to pass the top of `MIDPOINT_RANGE`: BM25 scores sit far below it.
+            while bound(over) < lower && f64::from(over) < *MIDPOINT_RANGE.end() {
+                (ok, over) = (over, over * 2.0);
+            }
+            // Halving `[ok, 2 ok]` reaches adjacent `f32`s in `MANTISSA_DIGITS` steps (the loop ends
+            // sooner when it does); `[0, 1]` is then pinned to 2^-24, below any floor that prunes.
+            // `ok` always has a bound under `lower`, so stopping anywhere stays exact.
+            for _ in 0..f32::MANTISSA_DIGITS {
+                let mid = ok + (over - ok) / 2.0;
+                if mid <= ok || mid >= over {
+                    break;
+                }
+                if bound(mid) < lower {
+                    ok = mid;
+                } else {
+                    over = mid;
+                }
+            }
+            self.floors[self.dear].raise(ok);
+        });
     }
 }
 
@@ -1375,7 +1663,13 @@ impl SegmentSum {
         let docs = if unread.is_empty() {
             Default::default()
         } else {
-            segment::projected_rows(&self.store, &self.seg, &unread, Some(&columns)).await?
+            segment::projected_rows(
+                &self.store,
+                &state.segments[self.index],
+                &unread,
+                Some(&columns),
+            )
+            .await?
         };
         let mut out = HashMap::with_capacity(rows.len() as usize);
         for row in rows {
@@ -1397,10 +1691,126 @@ impl SegmentSum {
         Ok(out)
     }
 
+    /// This segment's part of a staged round over every segment (see `SharedRound`). The segments
+    /// of a round run together, and each stage ends at a barrier that every segment reaches. A
+    /// segment that fails, panics, or is cancelled fails the round, which opens every barrier, so
+    /// the others return an error instead of waiting.
+    pub(crate) async fn shared_round(
+        &self,
+        plan: &SumPlan<'_>,
+        round: &SharedRound,
+    ) -> Result<Candidates, ApiError> {
+        let mut guard = RoundGuard {
+            round,
+            finished: false,
+        };
+        let result = match round.failed() {
+            Some(e) => Err(e),
+            None => self.shared_stages(plan, round).await,
+        };
+        if let Err(e) = &result {
+            round.fail(e.clone());
+        }
+        guard.finished = true;
+        result
+    }
+
+    async fn shared_stages(
+        &self,
+        plan: &SumPlan<'_>,
+        round: &SharedRound,
+    ) -> Result<Candidates, ApiError> {
+        let class = &self.classes[0];
+        let (a, b) = (round.cheap, round.dear);
+        let (clause_a, clause_b) = (&plan.clauses[a], &plan.clauses[b]);
+        let (reader_a, reader_b) = (&self.readers[a], &self.readers[b]);
+        // Stage 1: the cheap clause's rows above its namespace-wide floor.
+        let listed = reader_a
+            .search_prefetched_shared(
+                &clause_a.query,
+                clause_a.stats,
+                &clause_a.cfg,
+                Some(&class.rows),
+                &round.floors[a],
+            )
+            .await
+            .map_err(segment::index_error)?;
+        let _place = round.barrier(0).await?;
+        #[cfg(feature = "test-hooks")]
+        if _place == 0 && PANIC_IN_STAGED_ROUND.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("test hook: a segment panicked in a staged round");
+        }
+        let mut hits_a = listed;
+        let cut_a = round.floors[a].floor();
+        hits_a.retain(|h| h.score >= cut_a);
+        let rows_a: RoaringBitmap = hits_a.iter().map(|h| h.row).collect();
+        // Stage 2: the expensive clause's exact score for those rows, so their totals are known
+        // (each is a real row, so the `k`th of them is a lower bound for the `k`th total).
+        let scored = masked_scores(clause_b, reader_b, &rows_a).await?;
+        let (sa, sb_a) = (
+            Scores::new(hits_a, reader_a.num_docs()),
+            Scores::new(scored, reader_b.num_docs()),
+        );
+        let total = |sa: &Scores, sb: &Scores, row: u32| {
+            plan.total(
+                &|i| f64::from(if i == a { sa.get(row) } else { sb.get(row) }),
+                &[],
+                &|_| 0.0,
+            )
+        };
+        round
+            .totals
+            .lock()
+            .expect("totals lock")
+            .extend(rows_a.iter().map(|row| total(&sa, &sb_a, row)));
+        round.barrier(1).await?;
+        // Stage 3: the expensive clause above the floor the lower bound allows.
+        round.dear_floor(plan, cut_a);
+        let listed = reader_b
+            .search_prefetched_shared(
+                &clause_b.query,
+                clause_b.stats,
+                &clause_b.cfg,
+                Some(&class.rows),
+                &round.floors[b],
+            )
+            .await
+            .map_err(segment::index_error)?;
+        round.barrier(2).await?;
+        let mut hits_b = listed;
+        let cut_b = round.floors[b].floor();
+        hits_b.retain(|h| h.score >= cut_b);
+        // Stage 4: the cheap clause's exact score for the expensive clause's other rows.
+        let rows_b: RoaringBitmap = hits_b.iter().map(|h| h.row).collect();
+        let only_b = &rows_b - &rows_a;
+        let extra = masked_scores(clause_a, reader_a, &only_b).await?;
+        let (sa_b, sb) = (
+            Scores::new(extra, reader_a.num_docs()),
+            Scores::new(hits_b, reader_b.num_docs()),
+        );
+        let rows: Vec<(u32, f64)> = rows_a
+            .iter()
+            .map(|row| (row, total(&sa, &sb_a, row)))
+            .chain(only_b.iter().map(|row| (row, total(&sa_b, &sb, row))))
+            .collect();
+        let mut cutoffs = [0f32; 2];
+        (cutoffs[a], cutoffs[b]) = (cut_a, cut_b);
+        Ok(Candidates {
+            rows,
+            bound: plan.bound(&cutoffs, &[], &[]),
+            // No floor rose, so no list was cut: every matching row is in `rows`.
+            exhaustive: cut_a == 0.0 && cut_b == 0.0,
+            at_least: 0.0,
+            depth_bounds: None,
+        })
+    }
+
     /// Proves that row order is ID order in this segment (loads and validates its ID list, cached).
     /// Among rows that tie, the lowest rows are then the lowest IDs.
-    pub(crate) async fn ensure_id_order(&self) -> Result<(), ApiError> {
-        segment::ids(&self.store, &self.seg).await.map(|_| ())
+    pub(crate) async fn ensure_id_order(&self, state: &NamespaceState) -> Result<(), ApiError> {
+        segment::ids(&self.store, &state.segments[self.index])
+            .await
+            .map(|_| ())
     }
 
     /// Per-clause hits for exactly `rows`, for hydration of the winners.
@@ -1679,5 +2089,18 @@ mod tests {
         assert_eq!(next_list(STREAM_LIST, true), Some(ALL_MATCHES));
         assert_eq!(next_list(4096, false), Some(ALL_MATCHES));
         assert_eq!(next_list(ALL_MATCHES, false), None);
+    }
+
+    #[test]
+    fn staged_rounds_start_at_the_ladder_rung_that_lists_min_list_rows_per_row_wanted() {
+        assert_eq!(first_shared_list(0), None);
+        assert_eq!(first_shared_list(10), Some(1024));
+        assert_eq!(first_shared_list(16), Some(1024));
+        assert_eq!(first_shared_list(17), Some(MAX_LIST));
+        assert_eq!(first_shared_list(50), Some(MAX_LIST));
+        assert_eq!(first_shared_list(MAX_LIST / MIN_LIST), Some(MAX_LIST));
+        // Past that no list is deep enough: the unstaged ladder runs.
+        assert_eq!(first_shared_list(MAX_LIST / MIN_LIST + 1), None);
+        assert_eq!(first_shared_list(1000), None);
     }
 }

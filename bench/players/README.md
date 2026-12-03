@@ -29,6 +29,25 @@ The harness is `bench/nq/` (vectors; loaders `qdrant.py`, `lance.py`, `opensearc
 `bench/players/` (`engines.sh`, `capped.sh`, `bf_serve.sh`, `run_nq.sh`, `bm25.py`, `upsert.py`, and `cold.py`).
 Results are in `docs/benchmarks.md`, section "PL1".
 
+## PL2: blowfish re-measured on v0.1.125
+
+Same box type and rules as PL1. Only blowfish ran, so the other engines' numbers are PL1's, NB1's, NB2's, and NB3's.
+
+| Engine | Version | Where it runs | Settings |
+| --- | --- | --- | --- |
+| blowfish | v0.1.125 (main at `1abbad2`), release build, `target-cpu=neoverse-v1` | native, in a systemd scope, CPUs 0 to 5, 24 GiB (4, 8, and 16 GiB for the cap rows) | Defaults (`multi_writer`). S3 bucket in the same region, local NVMe disk cache. `BLOWFISH_ANN_NPROBE` 48, 96, and 256 set the recall the warm graph is calibrated to match |
+
+Scripts (each runs on the box, after `ec2_setup.sh` and a release build; on Ubuntu 24.04 the link needs clang 19's builtins:
+`RUSTFLAGS="-C target-cpu=neoverse-v1 -C link-arg=/usr/lib/llvm-19/lib/clang/19/lib/linux/libclang_rt.builtins-aarch64.a"`, from `libclang-rt-19-dev`):
+
+- `pl2_nq.sh ivf` and `pl2_nq.sh graph [NPROBE]`: the NQ rows (IVF, and a server heated until the warm graph is usable). Set `NQ_CONSISTENCY=eventual` for `bench/nq/measure.py`.
+- `pl2_nb1.sh load|measure`: NB1's filters, eventual and strong, graph on after the six-filter heat. It needs `truth_all.py` run once first.
+- `pl2_bm25.sh`: MS MARCO 1M BM25, strong and eventual (`BM25_CONSISTENCY`). `pl2_hybrid.sh load|measure`: NB2's shapes (`HYB_CONSISTENCY`).
+- `pl2_nb3.sh`: NB3's paced run. `pl2_caps.sh`: the memory-cap rows. `pl2_perf.sh bm25|hybrid`: a perf profile. `wait_idle.sh`: waits for indexing and reclustering to finish.
+- Upsert: `run_upsert.sh blowfish`, unchanged from PL1.
+
+Results are in `bench/players/results/pl2/` and in `docs/benchmarks.md`, section "Round PL2".
+
 ## MC1: throughput under a memory cap
 
 `mc1_run.sh LABEL MEM_GIB [VAR=val ...]` starts blowfish in a cgroup of `MEM_GIB` (cold disk cache), runs a warm-up pass, the

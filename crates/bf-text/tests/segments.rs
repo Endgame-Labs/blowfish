@@ -724,6 +724,79 @@ fn shared_threshold_keeps_global_top_k_ties_and_late_winners() {
 }
 
 #[test]
+fn merged_threshold_floor_bounds_every_row_it_leaves_out() {
+    let params = FtsParams::default();
+    // Several score levels (needle count and length vary), spread over three segments.
+    let docs: Vec<_> = (0..30_000usize)
+        .map(|row| {
+            let text = format!(
+                "common {}filler{}",
+                "needle ".repeat(row % 7),
+                " pad".repeat(row % 5)
+            );
+            tokenize(&text, &params)
+        })
+        .collect();
+    let readers: Vec<_> = docs
+        .chunks(10_000)
+        .map(|part| open(build(part, false, params.tokenizer)))
+        .collect();
+    let stats = CorpusStats::from_documents(&docs);
+    let query = Query::new(tokenize("common needle", &params), false);
+    let all = expected(&docs, &query, &stats, &params, docs.len(), None);
+    for n in [10usize, 100, 1_000] {
+        let collect = |threshold: &SearchThreshold, concurrent: bool, order: [usize; 3]| {
+            let search = |part: usize| {
+                block_on(
+                    readers[part]
+                        .search_prefetched_shared(&query, &stats, &params, None, threshold),
+                )
+                .unwrap()
+                .into_iter()
+                .map(|mut hit| {
+                    hit.row += part as u32 * 10_000;
+                    hit
+                })
+                .collect::<Vec<_>>()
+            };
+            if concurrent {
+                std::thread::scope(|scope| {
+                    let tasks: Vec<_> = order
+                        .into_iter()
+                        .map(|part| scope.spawn(move || search(part)))
+                        .collect();
+                    tasks
+                        .into_iter()
+                        .flat_map(|task| task.join().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                order.into_iter().flat_map(search).collect::<Vec<_>>()
+            }
+        };
+        for (concurrent, order) in [(false, [0, 1, 2]), (false, [2, 1, 0]), (true, [0, 1, 2])] {
+            let threshold = SearchThreshold::merged(n);
+            let mut hits = collect(&threshold, concurrent, order);
+            let floor = threshold.floor();
+            // Rows it left out score at most the floor, which never passes the `n`th best score.
+            assert!(floor <= all[n - 1].score, "n = {n}");
+            let kept: std::collections::HashSet<u32> = hits.iter().map(|hit| hit.row).collect();
+            for hit in all.iter().take_while(|hit| hit.score > floor) {
+                assert!(
+                    kept.contains(&hit.row),
+                    "row {} above the floor was lost",
+                    hit.row
+                );
+            }
+            // The best `n` of the union are the best `n` rows.
+            hits.sort_unstable_by(|a, b| b.cmp(a));
+            hits.truncate(n);
+            assert_eq!(hits, all[..n], "n = {n}");
+        }
+    }
+}
+
+#[test]
 fn missing_and_empty_fields_have_distinct_corpus_statistics() {
     let p = FtsParams::default();
     let mut builder = SegmentBuilder::new(true);

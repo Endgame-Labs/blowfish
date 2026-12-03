@@ -1,0 +1,6 @@
+    20.30%  tokio-rt-worker  blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+    10.42%  bf-query-0       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     9.79%  bf-query-1       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     9.31%  bf-query-2       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     8.60%  bf-query-3       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     1.49%  tokio-rt-worker  blowfish           [.] <bf_text::segment::Postings>::window

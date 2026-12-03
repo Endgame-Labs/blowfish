@@ -1433,7 +1433,8 @@ async fn sum_prepare(
         state
             .segments
             .iter()
-            .map(|seg| sum_text::open(store, state, q, seg, &plan)),
+            .enumerate()
+            .map(|(i, seg)| sum_text::open(store, state, q, i, seg, &plan)),
     )
     .await?;
     Ok(opened.into_iter().collect())
@@ -1591,12 +1592,42 @@ async fn sum_finish(
         }
     }
     let mut n = sum_text::first_list(k, plan.loose());
+    // Whether rounds are staged (see `SharedRound`): the same for every round of the query.
+    let staged = segments.len() > 1 && plan.shares() && sum_text::first_shared_list(k).is_some();
+    if staged {
+        n = sum_text::first_shared_list(k);
+    }
     let mut round = 0;
     let started = std::time::Instant::now();
     while let Some(list) = n {
+        // A two-clause `Sum` over several segments runs as a staged round: the segments share one
+        // floor per clause, so each prunes against the namespace's best rows, not its own (see
+        // `SharedRound`).
+        let shared = staged && list != sum_text::ALL_MATCHES;
+        if shared {
+            sum_text::STAGED_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let rounds = if parallel && segments.len() > 1 {
             sum_text::PARALLEL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            parallel_round(&segments, &skeleton, q, list, k, round > 0).await?
+            parallel_round(
+                &segments,
+                &skeleton,
+                q,
+                list,
+                k,
+                round > 0,
+                shared.then_some(&tail),
+            )
+            .await?
+        } else if shared {
+            sum_text::SEQUENTIAL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tail_totals: Vec<f64> = tail.iter().map(|(_, t)| *t).collect();
+            let round = sum_text::SharedRound::new(&plan, segments.len(), 1, list, k, tail_totals);
+            futures::future::try_join_all(segments.iter().map(|s| {
+                let (plan, round) = (&plan, &round);
+                async move { s.shared_round(plan, round).await.map(Some) }
+            }))
+            .await?
         } else {
             sum_text::SEQUENTIAL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The segments' I/O overlaps on this thread: a cold store costs one round trip per
@@ -1645,7 +1676,7 @@ async fn sum_finish(
                             .map(|(row, _)| *row)
                             .collect();
                         if tied.len() > k {
-                            s.ensure_id_order().await?;
+                            s.ensure_id_order(state).await?;
                             tied.sort_unstable();
                             tied.truncate(k);
                         }
@@ -1706,6 +1737,8 @@ async fn sum_finish(
 /// One round of a `Sum` over several segments, fanned out: a worker permit, one blocking thread,
 /// and scoped threads that each take a share of the segments (their I/O overlaps within a
 /// thread, their CPU across threads). Costs are charged to the query as on the worker pool.
+/// A `shared` round is one fan-out whose segments meet at the barriers of a `SharedRound`; every
+/// segment is driven at once (a thread drives its share of them together).
 async fn parallel_round(
     segments: &std::sync::Arc<Vec<sum_text::SegmentSum>>,
     skeleton: &std::sync::Arc<NamespaceState>,
@@ -1713,6 +1746,7 @@ async fn parallel_round(
     list: usize,
     k: usize,
     streams: bool,
+    shared: Option<&Vec<(Id, f64)>>,
 ) -> Result<Vec<Option<sum_text::Candidates>>, ApiError> {
     let context = crate::read_cache::context().expect("parallel rounds run under a read context");
     let permit = context
@@ -1732,25 +1766,52 @@ async fn parallel_round(
         .min(segments.len())
         .max(1);
     let q = std::sync::Arc::new(q.clone());
+    // A staged round is one `SharedRound` that every share's segments meet at.
+    let round = shared.map(|tail| {
+        let mut clauses = vec![];
+        if let Some(rank) = &q.rank_by {
+            text_clauses(rank, &mut clauses);
+        }
+        let plan = sum_clauses(skeleton, &q, &clauses);
+        let tail_totals: Vec<f64> = tail.iter().map(|(_, t)| *t).collect();
+        std::sync::Arc::new(sum_text::SharedRound::new(
+            &plan,
+            segments.len(),
+            threads,
+            list,
+            k,
+            tail_totals,
+        ))
+    });
     let shares: Vec<_> = (0..threads)
         .map(|t| {
-            let (segments, skeleton, q, context) = (
+            let (segments, skeleton, q, context, round) = (
                 segments.clone(),
                 skeleton.clone(),
                 q.clone(),
                 context.clone(),
+                round.clone(),
             );
             crate::query_worker::block_on_guarded(runtime.clone(), async move {
+                if let Some(round) = &round {
+                    round.share_started();
+                }
                 let mut clauses = vec![];
                 if let Some(rank) = &q.rank_by {
                     text_clauses(rank, &mut clauses);
                 }
                 let plan = sum_clauses(&skeleton, &q, &clauses);
                 let mine: Vec<usize> = (t..segments.len()).step_by(threads).collect();
-                let work = futures::future::join_all(
-                    mine.iter()
-                        .map(|&i| segments[i].candidates(&skeleton, &plan, list, k, streams)),
-                );
+                let work = futures::future::join_all(mine.iter().map(|&i| {
+                    let (plan, skeleton, round) = (&plan, &skeleton, &round);
+                    let segment = &segments[i];
+                    async move {
+                        match round {
+                            Some(round) => segment.shared_round(plan, round).await.map(Some),
+                            None => segment.candidates(skeleton, plan, list, k, streams).await,
+                        }
+                    }
+                }));
                 let done = crate::warm_graph::measure_cpu(
                     context.cpu_nanos.clone(),
                     crate::read_cache::scope(context.clone(), work),
@@ -1762,7 +1823,13 @@ async fn parallel_round(
         .collect();
     let mut slots: Vec<Option<Result<Option<sum_text::Candidates>, ApiError>>> =
         (0..segments.len()).map(|_| None).collect();
-    for share in futures::future::join_all(shares).await {
+    let watch = async {
+        if let Some(round) = &round {
+            round.watch_starts().await;
+        }
+    };
+    let (shares, ()) = futures::future::join(futures::future::join_all(shares), watch).await;
+    for share in shares {
         let share = share
             .map_err(segment::index_error)?
             .ok_or_else(|| ApiError::new(503, "server is shutting down"))?;

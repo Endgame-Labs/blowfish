@@ -45,7 +45,10 @@ class Searcher:
     def body(self, text):
         e = self.engine
         if e == "blowfish":
-            return "/v2/namespaces/%s/query" % NS, {"rank_by": ["text", "BM25", text], "top_k": TOP, "include_attributes": ["id"]}
+            b = {"rank_by": ["text", "BM25", text], "top_k": TOP, "include_attributes": ["id"]}
+            if os.environ.get("BM25_CONSISTENCY") == "eventual":  # the default is strong
+                b["consistency"] = {"level": "eventual"}
+            return "/v2/namespaces/%s/query" % NS, b
         if e == "opensearch":
             return f"/{NS}/_search", {"size": TOP, "_source": False, "query": {"match": {"text": text}}}
         if e == "qdrant":
