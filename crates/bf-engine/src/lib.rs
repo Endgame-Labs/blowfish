@@ -833,7 +833,12 @@ impl Engine {
             // Metadata polling must see remote index publications even without a new write.
             // Finished checkpoints retain the ordinary strong-read fast path.
             && !(refresh_pending_checkpoint && (state.tail_bytes > 0 || !state.docs.is_empty()));
-        let unchanged = if matches!(consistency, Consistency::Strong) && checkpoint_valid {
+        let unchanged = if matches!(consistency, Consistency::Strong)
+            && checkpoint_valid
+            && self.sole_writer_current(&state)
+        {
+            true
+        } else if matches!(consistency, Consistency::Strong) && checkpoint_valid {
             let observed = (state.seq, state.manifest_seq);
             // Keep independent consistency requests off the namespace state lock.
             // Reconcile after the HEAD so a concurrent commit cannot be overwritten.
@@ -887,6 +892,21 @@ impl Engine {
         }
         Ok((state.clone(), warm))
     }
+    /// Whether `state` is the whole log without asking the bucket: this process is the prefix's
+    /// sole writer (see `Storage::is_sole_writer`), the state was caught up or committed within
+    /// [`SOLE_WRITER_TRUST`], and its checkpoint is still valid. A sole writer appends every
+    /// WAL slot through the commit worker, which applies the slot to the state before the write
+    /// is acknowledged, so no acknowledged write can be missing from the state. Every path that
+    /// leaves a committed slot unapplied (a failed replay, a lost slot) pushes `refreshed` a
+    /// minute back, which this window does not trust, so the next query catches up from the log
+    /// like any other.
+    fn sole_writer_current(&self, state: &NamespaceState) -> bool {
+        state.exists
+            && state.seq > 0
+            && state.refreshed.elapsed() < SOLE_WRITER_TRUST
+            && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0)
+            && self.0.store.is_sole_writer()
+    }
     /// The published state, when it is a loaded, checkpointed namespace and the next WAL slot does
     /// not exist yet (one shared probe), so it is as current as a strong snapshot would be: without
     /// taking the state lock or copying the state.
@@ -897,6 +917,11 @@ impl Engine {
             && state.seq > 0
             && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0)
         {
+            if self.0.store.is_sole_writer() {
+                // Trusted: answer from the state. Past the window, take the locked path once,
+                // which probes and refreshes the state's clock (a lock-free probe cannot).
+                return Ok(self.sole_writer_current(&state).then_some(state));
+            }
             let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
             match handle.wal_probe.exists(&self.0.store, &key).await {
                 Ok(false) => {
@@ -1698,6 +1723,9 @@ async fn catch_up(wal: &Wal, state: &mut NamespaceState, store: &Storage) -> Res
 }
 /// The original one-group-at-a-time commit: validate, append, and replay under the state lock.
 /// Deletes, copies, and filter writes use it, after the pipeline has drained.
+/// How long a sole writer's state counts as the whole log without asking the bucket. A query
+/// older than this takes the ordinary probe once, which refreshes the state's clock.
+const SOLE_WRITER_TRUST: std::time::Duration = std::time::Duration::from_secs(5);
 async fn commit_sync(
     wal: &Wal,
     state: &Published<NamespaceState>,
