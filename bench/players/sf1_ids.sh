@@ -20,13 +20,13 @@ hz=$(getconf CLK_TCK)
 for c in eventual strong; do
   ( cd "$N" && taskset -c 6,7 uv run python -I "$P/sf1_digest.py" $D --consistency $c ) | sed "s/^/$LABEL /" | tee -a "$HOME/results/sf1-digest.txt"
   ( cd "$N" && taskset -c 6,7 uv run python -I "$P/sf1_digest.py" $D --consistency $c --include empty ) | sed "s/^/$LABEL empty /" | tee -a "$HOME/results/sf1-digest.txt"
-  for clients in 1 4 16; do
+  for clients in 1 4 16; do for rep in 1 2 3; do
     t0=$(ticks)
     ( cd "$N" && NQ_CONSISTENCY=$c taskset -c 6,7 uv run python -I measure.py $D --base-url http://127.0.0.1:18100 --namespace nq \
-        --tag "sf1-$LABEL-$c-c$clients" --cpus 6,7 --parts throughput --clients $clients --out "$OUT" | tail -1 )
+        --tag "sf1-$LABEL-$c-c$clients-r$rep" --cpus 6,7 --parts throughput --clients $clients --out "$OUT" | tail -1 )
     t1=$(ticks)
-    echo "{\"tag\": \"sf1-$LABEL-$c-c$clients\", \"cpu_ms_per_query\": $(python3 -c "print(($t1-$t0)/$hz*1000/2000)")}" | tee -a "$OUT"
-  done
+    echo "{\"tag\": \"sf1-$LABEL-$c-c$clients-r$rep\", \"cpu_ms_per_query\": $(python3 -c "print(($t1-$t0)/$hz*1000/2000)")}" | tee -a "$OUT"
+  done; done
   t0=$(ticks)
   ( cd "$N" && NQ_CONSISTENCY=$c taskset -c 6,7 uv run python -I measure.py $D --base-url http://127.0.0.1:18100 --namespace nq \
       --tag "sf1-$LABEL-$c-latency" --cpus 6,7 --parts latency --out "$OUT" | tail -1 )
