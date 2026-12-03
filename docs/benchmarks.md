@@ -27152,6 +27152,18 @@ Answers: the digests of all 100 answers (ids and distances) are equal to the bas
 
 **1M MS MARCO, warm BM25** (`tmp/msmarco-1m-v021/`, the 1,000 queries, `concurrent_bm25` validating ids and score bits, 2 Rayon workers, new, baseline, baseline, new): all 1,000 answers validate in every run. Server CPU per 1,000 queries at 16 clients: baseline 2.2 to 2.5 s, new 2.0 to 2.3 s; at 1 client baseline 3.5 to 3.7 s, new 3.2 to 3.8 s. This is the plain single-field path, which the change does not touch (a merged threshold is used only by a staged round), so the spread is noise.
 
+### The segment count lever (the coordinator asked after `h2-measure`)
+
+Would fewer, larger text segments cost less CPU (a compaction policy instead of kernel work)? I rebuilt NQ as a text-only namespace (`title` and `text`, no vectors; 41 s to load) three times with `BF_MAX_SEGMENT_ROWS` of 161,000 (the default for this host), 450,000, and 1,400,000, let compaction settle, and ran the same 100 queries against each with both builds (the main build at v0.1.125 and this branch). The 1,400,000 store needed a 26 GiB cgroup to compact (12 GiB was OOM-killed); the live layouts were 19, 7, and 2 text segments. Millions of instructions per query at 16 clients (CPU-ms in brackets, 1-client instructions agree):
+
+| Text segments | main, limit 10 | new, limit 10 | main, limit 50 | new, limit 50 |
+|---:|---:|---:|---:|---:|
+| 19 | 130.9 (30.4 to 33.5) | 60.5 (15.1 to 17.7) | 188.0 (41.0 to 44.5) | 95.8 (25.2) |
+| 7 | 109.6 (28.7 to 31.1) | 57.4 (14.0 to 15.4) | 205.7 (48.6 to 52.7) | 91.0 (23.5 to 24.7) |
+| 2 | 188.8 (53.8 to 63.3) | 70.2 (27.4 to 27.8) | 373.1 (109 to 115) | 126.9 (42.3 to 43.4) |
+
+**Fewer, larger segments do not halve the CPU.** Seven segments are 16 percent cheaper than 19 on main at limit 10 and 5 percent cheaper on the new build (at limit 50 main is 9 percent dearer); two segments are 44 percent dearer on main and 16 percent dearer on the new build. The cost is mostly per window and per posting, and a larger segment has longer bound arrays and a larger `lengths` array to miss in, so the fixed per-call cost that a smaller segment count saves is paid back. The answers are identical across all three layouts (the same digests of ids and distances for 100 queries at both limits, in every run), as they must be. The compaction policy is not the lever; the staged round is.
+
 ### What did not work
 
 - **The shared floor alone**: 1.2 times (141 to 117 Minst at limit 10). A first list of 64 proves 59 percent of queries at limit 10 and 1 percent at limit 50; a first list of 256 to 1,024 recovers most of it. Splitting the work by clause is what pays.
