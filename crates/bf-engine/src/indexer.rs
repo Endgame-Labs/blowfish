@@ -537,12 +537,14 @@ impl Engine {
     }
     /// Run one nearest-neighbor query (and one text query, where the schema has full-text
     /// attributes) on a small namespace this node has just indexed for the first time, so a
-    /// client's first query finds the blocks it reads already cached. Without this, the first
+    /// client's first query finds the blocks it reads on the disk cache. Without this, the first
     /// query of each of thousands of small namespaces pays the chain of dependent object-store
     /// reads (the ANN cluster, then the rerank vectors) cold, about three round trips more than
-    /// a repeat. What the queries read is bounded: only namespaces of at most [`PRIME_ROWS`]
-    /// rows, and only while the primed objects' bytes stay within a quarter of the memory block
-    /// cache. Results are ignored; nothing is written.
+    /// a repeat. The queries run in a priming context: their reads write the disk cache only
+    /// (nothing enters memory, and no decoded value is kept), so priming does not grow the
+    /// process. It is bounded: only namespaces of at most [`PRIME_ROWS`] rows, only with a disk
+    /// cache, and only while the primed objects' bytes stay within an eighth of its budget.
+    /// Results are ignored; nothing is written.
     async fn prime(&self, ns: &str) {
         static PRIMED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Ok(handle) = self.handle(ns).await else {
@@ -553,7 +555,7 @@ impl Engine {
             let files = seg.files.values().map(|f| f.size).sum::<u64>();
             (r + u64::from(seg.row_count), b + files)
         });
-        let budget = self.0.store.cache_limits().0 / 4;
+        let budget = self.0.store.disk_cache_bytes() / 8;
         if !state.exists
             || rows == 0
             || rows > PRIME_ROWS
@@ -581,7 +583,7 @@ impl Engine {
         }
         for request in requests {
             if let Ok(request) = serde_json::from_value(request) {
-                let _ = self.query(ns, request).await;
+                let _ = crate::read_cache::priming(self.query(ns, request)).await;
             }
         }
     }

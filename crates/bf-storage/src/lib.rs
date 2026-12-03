@@ -189,6 +189,15 @@ impl Storage {
             config.disk_dir.clone().filter(|_| config.disk_bytes > 0),
         )
     }
+    /// The disk block cache's byte budget, or 0 without a disk tier.
+    pub fn disk_cache_bytes(&self) -> u64 {
+        let config = &self.0.cache.config;
+        if config.disk_dir.is_some() {
+            config.disk_bytes
+        } else {
+            0
+        }
+    }
     /// The simultaneous object-store reads this store allows: its connection budget (see
     /// `CacheConfig::fetch_concurrency`). Background work sizes its own parallelism from it.
     pub fn fetch_concurrency(&self) -> usize {

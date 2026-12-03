@@ -551,6 +551,9 @@ pub(crate) struct ReadContext {
     /// Background one-pass scans (the recall sampler's exhaustive search) set it to false, so
     /// they cannot evict the blocks that queries reuse.
     pub admit: bool,
+    /// Reads write to the disk block cache only, and decoded values are not kept (see
+    /// `Engine::prime`).
+    pub warm_disk: bool,
     pub ann_rows: Arc<std::sync::atomic::AtomicU64>,
     pub document_scan_rows: Arc<std::sync::atomic::AtomicU64>,
     /// Logical bytes served by the engine's provisioned ANN files.
@@ -635,6 +638,7 @@ impl ReadContext {
             stats: Arc::default(),
             backend: Arc::default(),
             admit: true,
+            warm_disk: PRIMING.try_with(|on| *on).unwrap_or(false),
             ann_rows: Arc::default(),
             document_scan_rows: Arc::default(),
             local_ann_bytes: Arc::default(),
@@ -651,6 +655,17 @@ impl ReadContext {
 }
 tokio::task_local! {
     static CURRENT: ReadContext;
+    /// Set while a query primes a namespace: contexts made inside it warm the disk cache only.
+    static PRIMING: bool;
+}
+/// Run `future` so that the read contexts it makes warm the disk block cache and keep nothing
+/// decoded in memory.
+pub(crate) async fn priming<T>(future: impl Future<Output = T>) -> T {
+    PRIMING.scope(true, future).await
+}
+/// True in a context that only warms the disk block cache.
+pub(crate) fn warming_disk() -> bool {
+    CURRENT.try_with(|c| c.warm_disk).unwrap_or(false)
 }
 pub(crate) fn context() -> Option<ReadContext> {
     CURRENT.try_with(Clone::clone).ok()
@@ -710,7 +725,9 @@ pub(crate) fn get<T: Any + Send + Sync>(key: &str, logical_bytes: u64) -> Option
 }
 pub(crate) fn insert<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> Arc<T> {
     let value = Arc::new(value);
-    if let Some(context) = context() {
+    if let Some(context) = context()
+        && !context.warm_disk
+    {
         context.cache.insert(key, bytes, value.clone());
     }
     value
@@ -724,7 +741,7 @@ pub(crate) fn capacity() -> u64 {
 /// and the rejected candidate is dropped after releasing the cache lock.
 pub(crate) fn insert_once<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> Option<Arc<T>> {
     let context = context()?;
-    if bytes > context.cache.budget || context.cache.budget == 0 {
+    if context.warm_disk || bytes > context.cache.budget || context.cache.budget == 0 {
         return None;
     }
     Some(context.cache.install(key, bytes, Arc::new(value), true))

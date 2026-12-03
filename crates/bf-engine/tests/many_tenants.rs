@@ -23,6 +23,8 @@ struct Slow {
     inner: object_store::memory::InMemory,
     inflight: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
+    lists: std::sync::atomic::AtomicUsize,
+    puts: std::sync::atomic::AtomicUsize,
 }
 impl Slow {
     /// Hold a request open for the delay, counting it while it waits.
@@ -48,6 +50,7 @@ impl ObjectStore for Slow {
         payload: PutPayload,
         opts: PutOptions,
     ) -> StoreResult<PutResult> {
+        self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.wait().await;
         self.inner.put_opts(path, payload, opts).await
     }
@@ -70,6 +73,7 @@ impl ObjectStore for Slow {
         self.inner.delete_stream(paths)
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let inner = self.inner.list(prefix);
         futures::stream::once(async move {
             tokio::time::sleep(DELAY).await;
@@ -167,6 +171,21 @@ async fn a_few_hundred_tenants_index_together_and_keep_their_order() {
     // each waiting on its own round trips, overlapping.
     let peak = slow.peak.load(std::sync::atomic::Ordering::SeqCst);
     assert!(peak >= 8, "indexer passes did not overlap (peak {peak})");
+    // Quiet: every namespace is indexed and nobody writes. Checking for another writer costs one
+    // HEAD of the next WAL slot, so the indexer lists and writes nothing (a whole pass per idle
+    // namespace, as the sweep used to cost, would show here as hundreds of lists).
+    let (lists, puts) = (
+        slow.lists.load(std::sync::atomic::Ordering::SeqCst),
+        slow.puts.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let lists = slow.lists.load(std::sync::atomic::Ordering::SeqCst) - lists;
+    let puts = slow.puts.load(std::sync::atomic::Ordering::SeqCst) - puts;
+    assert_eq!(
+        (lists, puts),
+        (0, 0),
+        "idle indexer made requests beyond HEADs"
+    );
     for t in [0usize, 77, TENANTS - 1] {
         let request = serde_json::from_value(
             json!({"rank_by": ["vector", "ANN", vector(3 + t)], "top_k": 3, "include_attributes": ["id", "text"]}),
