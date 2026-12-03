@@ -312,6 +312,8 @@ struct DecodedPostings {
     arrays: usize,
     /// Bytes of the resident subword index, charged with the memo.
     subword_bytes: usize,
+    /// Bytes of the saturation table's window maxima, charged with the memo.
+    bounds: usize,
 }
 impl Default for DecodedPostings {
     fn default() -> Self {
@@ -325,6 +327,7 @@ impl Default for DecodedPostings {
             dense_bytes: 0,
             arrays: 0,
             subword_bytes: 0,
+            bounds: 0,
         }
     }
 }
@@ -337,6 +340,7 @@ impl DecodedPostings {
             + self.dense_bytes
             + self.arrays
             + self.subword_bytes
+            + self.bounds
             + self.blocks.len() * PER_BLOCK) as u64
     }
     /// The charge to report to the cache if it moved enough since the last report.
@@ -1373,6 +1377,8 @@ pub struct SegmentReader {
     /// Compound terms by subword, built on the first boolean token query (memory-only).
     subwords: SubwordIndex,
     saturation: std::sync::Mutex<Option<Arc<Saturation>>>,
+    /// Window maxima were remembered since the last charge report (see `report_bounds`).
+    bounds_dirty: std::sync::atomic::AtomicBool,
     /// Directly addressable frequencies of the dense terms this reader has seen often (memory-only).
     dense: std::sync::RwLock<BTreeMap<u64, Arc<DenseFrequencies>>>,
     dense_select: std::sync::Mutex<DenseSelection>,
@@ -1706,6 +1712,7 @@ impl SegmentReader {
                 dense: Default::default(),
                 dense_select: Default::default(),
                 saturation: Default::default(),
+                bounds_dirty: Default::default(),
             });
         }
         let dictionary =
@@ -1737,6 +1744,7 @@ impl SegmentReader {
                 dense: Default::default(),
                 dense_select: Default::default(),
                 saturation: Default::default(),
+                bounds_dirty: Default::default(),
             });
         }
         let mut c = Cursor::new(&index[lengths_end..dict_start]);
@@ -1803,6 +1811,7 @@ impl SegmentReader {
             dense: Default::default(),
             dense_select: Default::default(),
             saturation: Default::default(),
+            bounds_dirty: Default::default(),
         })
     }
     /// Document frequency recorded in a dictionary handle.
@@ -1953,7 +1962,7 @@ impl SegmentReader {
                     + sizes.into_iter().take(MEMO_CHUNKS).sum::<usize>()
             }
         };
-        (terms + dictionary + self.docs as usize * 4 + Saturation::BYTES) as u64
+        (terms + dictionary + self.docs as usize * 4 + Saturation::TABLE_BYTES) as u64
     }
     /// Dense terms with a resident frequency array, and the bytes those arrays hold.
     pub fn dense_arrays(&self) -> (usize, usize) {
@@ -2211,6 +2220,7 @@ impl SegmentReader {
             dense: Default::default(),
             dense_select: Default::default(),
             saturation: Default::default(),
+            bounds_dirty: Default::default(),
         })
     }
     /// Number of segment rows, including empty or missing fields.
@@ -2699,7 +2709,46 @@ impl SegmentReader {
         self.search_internal(query, stats, params, k, allowed, SearchMode::Demand)
             .await
     }
+    /// Charge the saturation table's window maxima, which a search may have grown, to the owner's
+    /// cache (a small change is not reported, as with the posting memo).
+    fn report_bounds(&self) {
+        // Only a search that remembered maxima can have changed the charge.
+        if !self.bounds_dirty.load(std::sync::atomic::Ordering::Relaxed)
+            || !self
+                .bounds_dirty
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let Some(saturation) = self.saturation.lock().unwrap().clone() else {
+            return;
+        };
+        let bytes = saturation.bound_bytes();
+        let report = {
+            let mut memo = self.decoded.lock().unwrap();
+            memo.bounds = bytes;
+            memo.report()
+        };
+        if let (Some(charge), Some(hook)) = (report, self.memo_charge.get()) {
+            hook(charge);
+        }
+    }
     async fn search_internal(
+        &self,
+        query: &Query,
+        stats: &CorpusStats,
+        params: &FtsParams,
+        k: usize,
+        allowed: Option<&RoaringBitmap>,
+        mode: SearchMode<'_>,
+    ) -> io::Result<(Vec<SearchHit>, SearchMetrics)> {
+        let found = self
+            .search_unreported(query, stats, params, k, allowed, mode)
+            .await;
+        self.report_bounds();
+        found
+    }
+    async fn search_unreported(
         &self,
         query: &Query,
         stats: &CorpusStats,
@@ -2975,6 +3024,8 @@ impl SegmentReader {
                             normalized,
                             known_frames,
                         );
+                        self.bounds_dirty
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 for (bound, &value) in bounds.iter_mut().zip(best.iter()) {
@@ -3509,6 +3560,8 @@ impl SegmentReader {
                     self.lens(),
                     BLOCK,
                 );
+                self.bounds_dirty
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
             metrics.blocks_read += 1;
         }
@@ -4236,6 +4289,64 @@ mod posting_cache_tests {
         assert!(last >= memo.dense_bytes as u64);
         assert!(last <= memo.limit as u64 + (memo.blocks.len() * 200) as u64 + (1 << 20));
         assert_eq!(memo.reported, last);
+    }
+
+    #[test]
+    fn window_maxima_are_charged_as_they_grow_and_not_reserved_up_front() {
+        futures::executor::block_on(async {
+            let params = FtsParams::default();
+            let docs: Vec<_> = (0..16_384)
+                .map(|row| {
+                    crate::tokenize(&format!("common t{} u{}", row % 7, row % 1000), &params)
+                })
+                .collect();
+            let mut builder = SegmentBuilder::new(false);
+            for doc in &docs {
+                builder.add_document(doc).unwrap();
+            }
+            let reader =
+                SegmentReader::open(Arc::new(MemoryRangeRead::from(builder.finish().unwrap())))
+                    .await
+                    .unwrap();
+            // A flat worst case (about 16 MB per reader) once made a namespace of a few dozen
+            // segments overflow the decoded cache, which then evicted its readers on every query.
+            assert!(
+                reader.resident_bytes() < 4 << 20,
+                "{}",
+                reader.resident_bytes()
+            );
+            let reported = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let hook = reported.clone();
+            reader.set_memo_charge(
+                1 << 30,
+                Arc::new(move |bytes| hook.store(bytes, std::sync::atomic::Ordering::Relaxed)),
+            );
+            let stats = CorpusStats::from_documents(&docs);
+            let mut last = 0;
+            for text in ["common", "t3", "u17", "u999 t2", "common u5 t1"] {
+                let query = Query::new(crate::tokenize(text, &params), false);
+                reader
+                    .search_prefetched(&query, &stats, &params, 10, None)
+                    .await
+                    .unwrap();
+                let saturation = reader.saturation.lock().unwrap().clone().unwrap();
+                let bounds = saturation.bound_bytes();
+                // The memo charge follows the bound cache exactly, so the cache cannot be
+                // under-charged however far the cache grows.
+                let memo = reader.decoded.lock().unwrap();
+                assert_eq!(memo.bounds, bounds, "{text}");
+                assert!(memo.charge() >= bounds as u64, "{text}");
+                assert!(bounds >= last, "{text}: the bound cache only grows");
+                last = bounds;
+            }
+            assert!(last > 0, "searches remember window maxima");
+            assert!(last <= Saturation::MAX_BOUND_BYTES * 2);
+            // A reported charge (a step of at least 1 MiB or an eighth) never exceeds the truth.
+            assert!(
+                reported.load(std::sync::atomic::Ordering::Relaxed)
+                    <= reader.decoded.lock().unwrap().charge()
+            );
+        });
     }
 
     #[test]
