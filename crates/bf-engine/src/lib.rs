@@ -1,5 +1,5 @@
 //! Immutable segment indexes with a WAL overlay and an exhaustive reference evaluator.
-pub use query_worker::on_query_reactor;
+pub use query_worker::{drain_blocking, on_query_reactor, reset_stop_queries, stop_queries};
 mod adopt;
 mod ann;
 mod ann_dir;
@@ -1431,12 +1431,14 @@ impl Engine {
                     hot_graph: trial.clone(),
                     ..read_cache::ReadContext::new(cache)
                 };
-                let _ = tokio::task::spawn_blocking(move || {
+                // Counted and stoppable: a sample in flight at shutdown must not poll the
+                // runtime's drivers after the runtime begins to drop.
+                let _ = query_worker::block_on_guarded(runtime, async move {
                     let _permit = permit;
                     let mut sampling = sampling;
                     let exact_context = context.exhaustive();
                     let ivf_context = context.ivf_reference();
-                    runtime.block_on(read_cache::scope(context, async move {
+                    read_cache::scope(context, async move {
                         let ann = warm_graph::trial_plan(
                             &store,
                             &sample,
@@ -1532,7 +1534,8 @@ impl Engine {
                         if sampling.kind == SampleKind::Exhaustive {
                             metrics::histogram!("blowfish_ann_recall").record(recall);
                         }
-                    }));
+                    })
+                    .await;
                 })
                 .await;
             });
@@ -1751,15 +1754,13 @@ impl Engine {
             .await
             .map_err(segment::index_error)?;
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
+        query_worker::block_on_guarded(runtime, async move {
             let _permit = permit;
-            runtime.block_on(read_cache::scope(
-                context,
-                query::recall(&engine, &ns, request),
-            ))
+            read_cache::scope(context, query::recall(&engine, &ns, request)).await
         })
         .await
         .map_err(segment::index_error)?
+        .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
     }
 }
 fn storage_error(e: bf_storage::Error) -> ApiError {

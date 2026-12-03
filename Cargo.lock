@@ -555,6 +555,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "mime",
+ "object_store",
  "percent-encoding",
  "reqwest",
  "serde",

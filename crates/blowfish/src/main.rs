@@ -159,14 +159,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(run());
-    // Dropping a runtime waits for every blocking task, such as a build step still on the CPU.
-    // Background work is crash-safe wherever it stops, so it gets a moment, and then the process
-    // exits without it.
-    runtime.shutdown_timeout(Duration::from_secs(1));
-    result
+    match &result {
+        // Every thread that drives a query has finished, so the runtime can shut down cleanly.
+        // Background work is crash-safe wherever it stops, so it gets a moment, and then the
+        // process exits without it.
+        Ok(true) | Err(_) => runtime.shutdown_timeout(Duration::from_secs(1)),
+        // A blocking thread is still polling I/O. Shutting the runtime down under it panics
+        // ("A Tokio 1.x context was found, but it is being shutdown"), so leave the runtime
+        // alone: the process exits when `main` returns, and takes that thread with it.
+        Ok(false) => std::mem::forget(runtime),
+    }
+    result.map(|_| ())
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     crash::install();
     blowfish::start_alloc_monitor();
     tracing_subscriber::fmt()
@@ -184,7 +190,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let command = Cli::parse().command;
     let command = match command {
-        Command::Keys(keys) => return keys.run().await,
+        Command::Keys(keys) => return keys.run().await.map(|()| true),
         command => command,
     };
     if let Command::Reindex {
@@ -275,7 +281,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => eprintln!("{ns}: skipped: {e:?}"),
             }
         }
-        return Ok(());
+        return Ok(true);
     }
     let Command::Serve {
         config,
@@ -507,38 +513,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // compaction, GC, upgrades, and recluster builds) begin stopping at once. Requests in
     // flight and the jobs share one grace period; whatever is left after it is dropped, which is
     // crash-safe (an interrupted build's record stays, and GC reclaims its objects later).
-    let signalled = std::sync::Arc::new(tokio::sync::Notify::new());
-    let server = blowfish::reactors::serve(listener, app, {
-        let (signalled, engine) = (signalled.clone(), engine.clone());
-        async move {
-            shutdown().await;
-            tracing::info!("shutting down");
-            signalled.notify_one();
-            engine.begin_shutdown();
-        }
-    });
-    let mut server = std::pin::pin!(server.into_future());
-    let deadline = tokio::select! {
-        served = &mut server => {
-            served?;
-            tokio::time::Instant::now() + SHUTDOWN_GRACE
-        }
-        () = signalled.notified() => {
-            let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
-            if tokio::time::timeout_at(deadline, &mut server).await.is_err() {
-                tracing::warn!("requests still in flight at shutdown were dropped");
-            }
-            deadline
-        }
-    };
+    let outcome =
+        blowfish::reactors::serve_graceful(listener, app, engine, shutdown(), SHUTDOWN_GRACE)
+            .await?;
     if let Some(task) = metrics_task {
         task.abort();
     }
-    let stopped = engine
-        .shutdown(deadline.saturating_duration_since(tokio::time::Instant::now()))
-        .await;
-    tracing::info!(background_jobs_stopped = stopped, "stopped");
-    Ok(())
+    tracing::info!(
+        background_jobs_stopped = outcome.background_stopped,
+        "stopped"
+    );
+    Ok(outcome.drained)
 }
 async fn shutdown() {
     let ctrl_c = async {

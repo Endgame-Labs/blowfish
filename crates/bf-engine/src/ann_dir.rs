@@ -342,20 +342,18 @@ pub(crate) async fn on_worker<T: Send + 'static>(
     let Ok(permit) = context.cache.workers.clone().try_acquire_owned() else {
         return fut.await;
     };
-    let runtime = tokio::runtime::Handle::current();
     // The query's CPU is the sum of every thread that runs part of it. A tier searched on a worker
     // thread (every tier of a namespace with a delta) used to cost the query nothing, so the cost
     // model saw IVF at a tenth of its real price and called a graph that saves most of it a loss.
     let cpu = context.cpu_nanos.clone();
-    tokio::task::spawn_blocking(move || {
+    // Counted and stoppable, on the shared runtime (never a reactor's own).
+    crate::query_worker::block_on_guarded(crate::query_worker::shared_runtime(), async move {
         let _permit = permit;
-        runtime.block_on(crate::warm_graph::measure_cpu(
-            cpu,
-            read_cache::scope(context, fut),
-        ))
+        crate::warm_graph::measure_cpu(cpu, read_cache::scope(context, fut)).await
     })
     .await
     .map_err(segment::index_error)?
+    .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
 }
 
 /// Start the nearest probed leaves' blob and code reads of a streamed (remote) scan while the

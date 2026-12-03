@@ -11,6 +11,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 - **A namespace that is queried only with filters now gets its warm graph, and a hot one gets it in about 8 minutes instead of 16 (or never).** Filtered vector queries (up to `top_k` 100) now count as heat, and the 10-minute heat dwell ends early (never under 60 s) once a tier's queries have cost a quarter of its build's estimated CPU. On 1M multilingual 1,024-d vectors, filtered queries at 16 clients ran 4 to 64 times faster than the same server before it had a graph (for example 1,830 against 38 q/s at a 5 percent filter), with recall unchanged to within 0.02. Quiet namespaces wait the full 10 minutes as before. No new setting.
 - **The warm graph's source read is 6.5 times faster (181 s to 28 s for 1M rows), so a graph is built 1.7 times sooner (384 s to 232 s) and serves about 150 s earlier.** The build read each leaf cluster from object storage one round trip at a time; it now keeps up to 16 reads in flight, in order, with the bytes in flight capped at 32 MiB. The graph is the same.
 
+### Fixed
+
+- **`blowfish serve` no longer panics on SIGTERM against S3 with "A Tokio 1.x context was found, but it is being shutdown".** Shutdown dropped the I/O runtime while blocking threads that drive yielded queries (and reactor threads whose requests had timers and sockets registered on their own runtimes) were still polling it, which only shows when a request waits on the network or timers, as S3 requests do. Shutdown now stops accepting, drains requests for the grace period, drops the connections of any that remain and joins the reactor threads, cancels yielded queries, and waits for every blocking thread that drives one before the runtime is dropped. If one is still running (a long CPU-bound step), the process exits without shutting the runtime down. Acknowledged writes are in the WAL before they are acknowledged, so none are lost.
+
 ## [0.1.122] - 2026-12-03
 
 ### Changed

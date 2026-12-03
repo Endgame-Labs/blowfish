@@ -44,5 +44,6 @@ local-models = ["bf-models/local-models"]
 local-models-native = ["bf-models/local-models-native"]
 
 [dev-dependencies]
+object_store = "=0.14.2"
 flate2 = "1.1.9"
 tower = { version = "0.5.3", features = ["util"] }
