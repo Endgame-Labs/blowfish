@@ -26859,6 +26859,71 @@ both, then 8 clients each for throughput (8 GiB cgroup, the branch and the fix).
 **Cost:** one `m7gd.2xlarge` for about 2 hours 15 minutes (about $1.30 with the root volume), terminated, with its key pair and security
 group deleted and its S3 prefix emptied.
 
+## Round MC1f: pressure follows the tier family and the readers it displaced
+
+Admission counts recent resident general entries, up to the general LRU's full share. A family dropped under pressure can be
+readmitted if it leaves the general LRU its full share. Only refusals or extra evictions caused by the reduced cap supply the
+keys for that record. Later requests for those exact keys keep the record live, including hits after the general share has
+grown again. A full window of 1,024 general accesses without a request for those keys clears the record. Exact-vector cache
+sizing uses the recent resident general bytes.
+
+The pressure drop records its evidence under the same locks that remove the resident views. Admission retires the stale views
+it counted as reclaimable before the new reservation can shrink the general LRU. A dropped view stays charged for as long as
+a query holds it. The same admission check applies to small and large views.
+
+Eight cache regressions failed against MC1e's implementation at `27359c9` with the new tests in place. They cover the tier-first
+replay (31 rebuilds on MC1e), expiry followed by unrelated churn, separate namespace families, ordinary vector LRU churn,
+two resident namespaces on one attribute, a dropped view still held by a query, stale-view eviction, and pressure capped at
+the general share.
+
+### EC2 method
+
+One on-demand `m7gd.2xlarge` in us-west-2 ran both builds, paired against origin/main v0.1.126 (`fbdf46d`). Both were Ubuntu ARM64
+release builds with `target-cpu=neoverse-v1` and Clang 19. The two independently loaded S3 namespaces each contained 2,681,468 NQ
+rows with 1,024-dimensional cosine f16 vectors, indexed title and text, and 32 installed ANN slabs. The server used single-writer
+mode, CPUs 0 to 5, a local NVMe cache, and no swap. The clients used CPUs 6 and 7, with 16 connections for throughput and
+48 ANN probes. `mc1_run.sh` measured the vector passes, `mc1d_tierfirst.sh` sampled the cgroup and counters every two seconds,
+and `mc1f_mixed.sh` ran five minutes of hybrid traffic in `nq` before running vectors in `nq2` on the same server.
+
+The first draft admitted views using the sum of the resident readers and the displaced readers still missing from the LRU.
+The tier-first hybrid run rebuilt five times before settling, with 25.6 q/s and a sampled peak of 3.91 GiB anonymous memory.
+The final rule reserves the full general share for the life of the pressure record.
+
+### Tier-first hybrid at 4 GiB
+
+| Build | Hybrid q/s, 16 clients | p50 / p90 ms | Peak anon, GiB | OOM kills | Tier builds before / during hybrid |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| origin/main | 47.3 | 42.2 / 58.0 | 3.23 | 0 | — |
+| MC1f | 46.2 | 42.2 / 56.9 | 3.81 | 0 | 1 / 0 |
+
+The vector warm-up built one tier. `blowfish_warm_tier_builds_total` stayed at 1 for the 237 sampled seconds of hybrid
+traffic (0 rebuilds per minute). Main lacks that counter. MC1f reached 0.98 times main's throughput, and both scored
+0.5167 nDCG@10.
+
+### Vector-only at 16 clients
+
+| Cap, GiB | origin/main q/s | MC1f q/s | Fraction of MC1f at 24 GiB |
+| ---: | ---: | ---: | ---: |
+| 24 | 1,365.3 | 1,464.6 | 1.000 |
+| 8 | 285.8 | 1,437.8 | 0.982 |
+| 4 | 262.1 | 1,412.4 | 0.964 |
+
+Both caps passed their throughput bars. Across all six runs, the ordered IDs in the top ten for the first 1,000 queries had
+SHA-256 `6df0223ce87e4722a9bfd6a96e3452bd493fd53ffb6cc6b75cb04fdf70f2b210`.
+
+### Hybrid in one namespace, followed by vectors in another at 8 GiB
+
+| Build | Hybrid in `nq`, q/s | Vector in `nq2`, q/s at 16 clients | `nq2` p50, ms | OOM kills |
+| --- | ---: | ---: | ---: | ---: |
+| origin/main | 82.0 | 278.5 | 8.7 | 0 |
+| MC1f | 83.7 | 1,441.3 | 3.4 | 0 |
+
+After five minutes of hybrid traffic, MC1f had built one tier. After the vector phase, the counter was 2. Each namespace got
+its own tier, and `nq2` reached 0.984 times the unconstrained vector throughput. Both builds returned 0.9494 exact recall@10
+in `nq2`. Its 16-client measurement used the vector-only warm-up sequence, including the latency and lower-concurrency passes.
+The earlier run went from the quality pass straight to the 16-client measurement and reached 1,118.7 q/s for MC1f and
+221.8 q/s for main.
+
 ## Round H1: BM25 and hybrid (BM25 plus vector, RRF) on BEIR NQ 2.68M, local: the decoded cache was evicting the text readers on every query
 
 NB2 (m7gd.2xlarge, S3 strong) found two losses on BEIR NQ with `title` and `text` full-text and 1,024-dimension f16 vectors, id only,
