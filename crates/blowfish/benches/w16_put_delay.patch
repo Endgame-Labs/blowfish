@@ -1,0 +1,67 @@
+diff --git a/crates/bf-storage/src/observed.rs b/crates/bf-storage/src/observed.rs
+index c4aa308..074c6d5 100644
+--- a/crates/bf-storage/src/observed.rs
++++ b/crates/bf-storage/src/observed.rs
+@@ -121,6 +121,7 @@ impl ObjectStore for Observed {
+     ) -> Result<PutResult> {
+         let start = Instant::now();
+         let bytes = payload.content_length() as u64;
++        bench_delay(bytes).await;
+         let result = self.0.put_opts(path, payload, opts).await;
+         record("put", start, &result, bytes);
+         result
+@@ -130,7 +131,8 @@ impl ObjectStore for Observed {
+         path: &Path,
+         opts: PutMultipartOptions,
+     ) -> Result<Box<dyn MultipartUpload>> {
+-        self.0.put_multipart_opts(path, opts).await
++        let inner = self.0.put_multipart_opts(path, opts).await?;
++        Ok(Box::new(BenchUpload(inner)))
+     }
+     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+         let op = if opts.head {
+@@ -268,3 +270,44 @@ impl Observed {
+         .boxed()
+     }
+ }
++
++// TEMP W16 MEASUREMENT (not committed): model S3 PUT time.
++async fn bench_delay(bytes: u64) {
++    let ms: f64 = std::env::var("BF_BENCH_PUT_MS")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(0.0);
++    let mbps: f64 = std::env::var("BF_BENCH_PUT_MBPS")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(0.0);
++    if ms > 0.0 || mbps > 0.0 {
++        let t = ms / 1000.0
++            + if mbps > 0.0 {
++                bytes as f64 / (mbps * 1e6)
++            } else {
++                0.0
++            };
++        tokio::time::sleep(std::time::Duration::from_secs_f64(t)).await;
++    }
++}
++#[derive(Debug)]
++struct BenchUpload(Box<dyn MultipartUpload>);
++#[async_trait]
++impl MultipartUpload for BenchUpload {
++    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
++        let n = data.content_length() as u64;
++        let fut = self.0.put_part(data);
++        Box::pin(async move {
++            bench_delay(n).await;
++            fut.await
++        })
++    }
++    async fn complete(&mut self) -> Result<PutResult> {
++        bench_delay(0).await;
++        self.0.complete().await
++    }
++    async fn abort(&mut self) -> Result<()> {
++        self.0.abort().await
++    }
++}

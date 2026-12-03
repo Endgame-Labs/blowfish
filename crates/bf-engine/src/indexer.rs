@@ -467,6 +467,218 @@ fn adjust<D: std::borrow::Borrow<bf_types::Document>>(
         stats.logical_bytes = stats.logical_bytes.saturating_sub(bytes);
     }
 }
+/// Tells the lookahead when a flush build has finished its CPU work: every segment of it has
+/// joined its index jobs, and only uploads remain.
+struct CpuGate {
+    done: tokio::sync::Notify,
+    /// Segments of the flush whose CPU work is still running (unset until `build_segments` has
+    /// split the documents into segments).
+    segments: std::sync::atomic::AtomicUsize,
+}
+impl CpuGate {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            done: tokio::sync::Notify::new(),
+            segments: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        })
+    }
+}
+tokio::task_local! {
+    /// The flush build running in this task, if the lookahead watches it.
+    static FLUSH_CPU: std::sync::Arc<CpuGate>;
+}
+/// Note, for the flush building in this task (if any), that `segments` segments are being built.
+fn flush_segments(segments: usize) {
+    let _ = FLUSH_CPU.try_with(|gate| {
+        gate.segments
+            .store(segments, std::sync::atomic::Ordering::Release)
+    });
+}
+/// Note, for the flush building in this task (if any), that one segment has only uploads left.
+pub(crate) fn flush_cpu_done() {
+    let _ = FLUSH_CPU.try_with(|gate| {
+        if gate
+            .segments
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            gate.done.notify_one();
+        }
+    });
+}
+/// A spawned task that stops when this is dropped.
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+impl<T: Send + 'static> AbortOnDrop<T> {
+    fn spawn(future: impl Future<Output = T> + Send + 'static) -> Self {
+        Self(Some(tokio::spawn(future)))
+    }
+    /// The task's result, or `None` if it panicked or was cancelled.
+    async fn join(mut self) -> Option<T> {
+        self.0.take()?.await.ok()
+    }
+}
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+/// A tail range flushed ahead of its pass: segments built from `state`'s documents written after
+/// `start - 1`, covering WAL entries `start..=end` (`state.seq`). `state` is the snapshot they
+/// came from, before the publication that precedes `start` (which still has to be applied).
+struct Prebuilt {
+    state: NamespaceState,
+    start: u64,
+    end: u64,
+    segments: Vec<bf_wal::Segment>,
+    /// Set by the pass that publishes this range: the build after it waits for that.
+    published: tokio::sync::watch::Sender<bool>,
+    /// The build of the range after this one, started once this one's CPU work was over and
+    /// the range before it was published (so at most two builds are in flight).
+    next: Option<Ahead>,
+}
+/// A build of a range, in a task that stops if the build is dropped.
+struct Ahead {
+    task: AbortOnDrop<Option<Prebuilt>>,
+    /// Set once the build has begun (it waits for rows first).
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+/// What a pass hands the next one: the publication it made and the range built ahead of it.
+#[derive(Default)]
+struct Handoff {
+    published: Option<(Manifest, u64, u64)>,
+    lookahead: Option<AbortOnDrop<Option<Prebuilt>>>,
+}
+/// A range built ahead, with the publication (manifest, generation, WAL sequence) it follows.
+struct Seed {
+    prebuilt: Prebuilt,
+    manifest: Manifest,
+    generation: u64,
+    through: u64,
+}
+/// Build the flush of the range after WAL entry `through` while the pass that flushes the range
+/// up to `through` is still uploading and publishing: wait for that build's CPU work to end
+/// (`cpu`, or begin at once for `None`), then for enough rows to arrive after `through` for the
+/// ordinary flush rule, and build. Nothing here is published: the next pass publishes the
+/// segments after the pass before it has (`prior` reports that), and a pass that fails or is
+/// fenced drops them, leaving objects for garbage collection, as a crash does. Once this build's
+/// own CPU work is over, and `prior` has published, the build of the range after this one begins
+/// (so a build is always uploading while the next one runs, and no more than two are in flight).
+/// `started` is set once the build begins; a range that has not begun when its predecessor
+/// finishes is left to an ordinary pass.
+fn lookahead(
+    engine: Engine,
+    ns: String,
+    state: std::sync::Arc<crate::published::Published<NamespaceState>>,
+    through: u64,
+    cpu: Option<std::sync::Arc<CpuGate>>,
+    prior: tokio::sync::watch::Receiver<bool>,
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> futures::future::BoxFuture<'static, Option<Prebuilt>> {
+    // Boxed: each build starts the next one's task.
+    Box::pin(lookahead_build(
+        engine, ns, state, through, cpu, prior, started,
+    ))
+}
+async fn lookahead_build(
+    engine: Engine,
+    ns: String,
+    state: std::sync::Arc<crate::published::Published<NamespaceState>>,
+    through: u64,
+    cpu: Option<std::sync::Arc<CpuGate>>,
+    mut prior: tokio::sync::watch::Receiver<bool>,
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<Prebuilt> {
+    if let Some(cpu) = cpu {
+        cpu.done.notified().await;
+    }
+    let config = &engine.0.config;
+    let rows_goal = config.bulk_flush_rows.max(1);
+    let bytes_goal = config.bulk_flush_bytes.min(config.max_unindexed_bytes);
+    let snapshot = loop {
+        {
+            let current = state.lock().await;
+            if !current.exists || current.seq < through {
+                return None;
+            }
+            let bytes: u64 = current
+                .entries
+                .iter()
+                .filter(|e| e.seq > through)
+                .map(|e| e.bytes)
+                .sum();
+            let rows = current.marks.values().filter(|m| **m > through).count();
+            if rows >= rows_goal || bytes >= bytes_goal {
+                break current.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    started.store(true, std::sync::atomic::Ordering::Release);
+    let t0 = std::time::Instant::now();
+    let docs: BTreeMap<bf_types::Id, std::sync::Arc<bf_types::Document>> = snapshot
+        .docs
+        .iter()
+        .filter(|(id, _)| snapshot.marks.get(*id).is_some_and(|m| *m > through))
+        .map(|(id, doc)| (id.clone(), doc.clone()))
+        .collect();
+    if docs.is_empty() {
+        return None;
+    }
+    let (published, published_rx) = tokio::sync::watch::channel(false);
+    let own = CpuGate::new();
+    let build = async {
+        let built = FLUSH_CPU
+            .scope(
+                own.clone(),
+                build_segments(
+                    &engine.0.store,
+                    &ns,
+                    &snapshot.schema,
+                    snapshot.metric,
+                    &docs,
+                    BTreeMap::new(),
+                    through + 1,
+                    snapshot.seq,
+                    &Default::default(),
+                    config,
+                ),
+            )
+            .await;
+        own.done.notify_one();
+        built
+    };
+    let chain = async {
+        own.done.notified().await;
+        // The range before this one is published (or lost, which ends the chain).
+        prior.wait_for(|published| *published).await.ok()?;
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Some(Ahead {
+            task: AbortOnDrop::spawn(lookahead(
+                engine.clone(),
+                ns.clone(),
+                state.clone(),
+                snapshot.seq,
+                None,
+                published_rx,
+                started.clone(),
+            )),
+            started,
+        })
+    };
+    let (segments, next) = futures::future::join(build, chain).await;
+    let segments = segments.ok()?;
+    crate::ann::stage(t0, "idx lookahead built");
+    Some(Prebuilt {
+        start: through + 1,
+        end: snapshot.seq,
+        state: snapshot,
+        segments,
+        published,
+        next,
+    })
+}
 impl Engine {
     /// Flush a namespace's current tail and compact one eligible tier.
     /// `force` bypasses local freshness, size, age, and advisory lease checks,
@@ -478,17 +690,34 @@ impl Engine {
     /// rest in the WAL), so recovery never holds the whole backlog decoded at once.
     pub async fn index_namespace(&self, ns: &str, force: bool) -> Result<bool, ApiError> {
         let mut worked = false;
+        let mut handoff = Handoff::default();
         loop {
+            // A load-sized flush may have started building the next range while it uploaded and
+            // published (see `lookahead`): that range is flushed next, once this one is published.
+            let seed = match (handoff.lookahead.take(), handoff.published.take()) {
+                (Some(ahead), Some((manifest, generation, through))) => {
+                    ahead.join().await.flatten().map(|prebuilt| Seed {
+                        prebuilt,
+                        manifest,
+                        generation,
+                        through,
+                    })
+                }
+                _ => None,
+            };
             let context = crate::read_cache::ReadContext::new(self.0.read_cache.clone());
-            let did =
-                crate::read_cache::scope(context, self.index_namespace_inner(ns, force)).await?;
+            let did = crate::read_cache::scope(
+                context,
+                Box::pin(self.index_pass(ns, force, seed, &mut handoff)),
+            )
+            .await?;
             worked |= did;
             let more = self
                 .handle(ns)
                 .await?
                 .backlog
                 .load(std::sync::atomic::Ordering::Acquire);
-            if !(did && more) {
+            if !(did && (more || handoff.lookahead.is_some())) {
                 return Ok(worked);
             }
         }
@@ -503,8 +732,44 @@ impl Engine {
         snapshot::catch_up_prefix(wal, state, self.0.config.max_unindexed_bytes, &self.0.store)
             .await
     }
+    #[cfg(test)]
     async fn index_namespace_inner(&self, ns: &str, force: bool) -> Result<bool, ApiError> {
+        self.index_pass(ns, force, None, &mut Handoff::default())
+            .await
+    }
+    /// One index pass. With a `seed`, the tail's flush was already built (while the previous pass
+    /// published), and the pass starts from that snapshot, brought up to the previous publication.
+    /// On a publication that began building the next range, `handoff` carries that build and the
+    /// manifest the pass published.
+    async fn index_pass(
+        &self,
+        ns: &str,
+        force: bool,
+        seed: Option<Seed>,
+        handoff: &mut Handoff,
+    ) -> Result<bool, ApiError> {
         let t0 = std::time::Instant::now();
+        let mut prebuilt: Option<(u64, u64, Vec<bf_wal::Segment>)> = None;
+        // The publication signal of this pass's range and the build after it, when the range
+        // came from a build ahead.
+        let mut chain: Option<(tokio::sync::watch::Sender<bool>, Ahead)> = None;
+        let seeded = seed.and_then(|seed| {
+            let Prebuilt {
+                mut state,
+                start,
+                end,
+                segments,
+                published,
+                next,
+            } = seed.prebuilt;
+            // The state this pass would have cloned had it begun after the previous publication.
+            (state.fast_forward(&seed.manifest, seed.generation, seed.through) && !state.root_only)
+                .then(|| {
+                    prebuilt = Some((start, end, segments));
+                    chain = next.map(|next| (published, next));
+                    state
+                })
+        });
         let handle = self.handle(ns).await?;
         let bulk = |state: &NamespaceState| {
             crate::auto_recluster::loading_with_backpressure(
@@ -526,7 +791,7 @@ impl Engine {
             let state = handle.state.load();
             (
                 state.ann_tiers.clone(),
-                force || state.refreshed.elapsed() >= self.0.config.index_age,
+                seeded.is_none() && (force || state.refreshed.elapsed() >= self.0.config.index_age),
             )
         };
         let missing_map = if probe_due {
@@ -542,7 +807,10 @@ impl Engine {
         } else {
             None
         };
-        let (state, row_maps) = {
+        let (state, row_maps) = if let Some(state) = seeded {
+            let row_maps = crate::slab_rows::needs(&state.ann_tiers);
+            (state, row_maps)
+        } else {
             let mut state = handle.state.lock().await;
             if state.root_only {
                 // Queries keep the compact manifest copy; a build must publish the segments' text
@@ -679,6 +947,7 @@ impl Engine {
             && !rebuild
             && !upgrade
             && compact.is_empty()
+            && prebuilt.is_none()
             && ((state.shadowed.len() < self.0.config.index_rows
                 && state.tail_bytes < self.0.config.index_bytes
                 && age < self.0.config.index_age)
@@ -766,6 +1035,7 @@ impl Engine {
             external = false;
         }
         let mut merged_text: Option<bf_wal::SegmentFile> = None;
+        let mut ahead = chain;
         let segments = if rebuild {
             let mut rebuilt = vec![];
             manifest.stats = NamespaceStats::default();
@@ -931,24 +1201,67 @@ impl Engine {
                     stats
                 })
             });
+            // A load-sized flush starts building the next range once its own CPU work is done,
+            // while it uploads and publishes (see `lookahead`). A range that was itself built
+            // ahead has its successor already underway.
+            let cpu = CpuGate::new();
+            // Only where two builds at once are already allowed (`build_concurrency`, which
+            // follows memory): the build ahead starts when this flush's CPU work is over, so it
+            // is the only one holding segments in memory, next to this flush's uploads.
+            if ahead.is_none()
+                && flushing
+                && self.0.config.build_concurrency >= 2
+                && state.docs.len() >= self.0.config.bulk_flush_rows.max(4) / 4
+            {
+                let (published, prior) = tokio::sync::watch::channel(false);
+                let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                ahead = Some((
+                    published,
+                    Ahead {
+                        task: AbortOnDrop::spawn(lookahead(
+                            self.clone(),
+                            ns.to_string(),
+                            handle.state.clone(),
+                            state.seq,
+                            Some(cpu.clone()),
+                            prior,
+                            started.clone(),
+                        )),
+                        started,
+                    },
+                ));
+            }
+            let prebuilt = prebuilt.take().filter(|(start, end, _)| {
+                flushing && *start == state.indexed_through + 1 && *end == state.seq
+            });
             let flush = async {
-                if flushing {
-                    build_segments(
-                        store,
-                        ns,
-                        &state.schema,
-                        state.metric,
-                        &state.docs,
-                        BTreeMap::new(),
-                        state.indexed_through + 1,
-                        state.seq,
-                        &Default::default(),
-                        &self.0.config,
-                    )
-                    .await
-                } else {
-                    Ok(vec![])
+                if !flushing {
+                    return Ok(vec![]);
                 }
+                if let Some((_, _, segments)) = prebuilt {
+                    crate::ann::stage(t0, "idx prebuilt");
+                    cpu.done.notify_one();
+                    return Ok(segments);
+                }
+                let built = FLUSH_CPU
+                    .scope(
+                        cpu.clone(),
+                        build_segments(
+                            store,
+                            ns,
+                            &state.schema,
+                            state.metric,
+                            &state.docs,
+                            BTreeMap::new(),
+                            state.indexed_through + 1,
+                            state.seq,
+                            &Default::default(),
+                            &self.0.config,
+                        ),
+                    )
+                    .await;
+                cpu.done.notify_one();
+                built
             };
             let compact_packed =
                 segment::merge_packed(&state.schema, &compact_docs, compact_vectors)?;
@@ -1178,6 +1491,15 @@ impl Engine {
         };
         if let Some(installed) = installed {
             installed.published();
+        }
+        // Hand the next range's build to the next pass, if one is underway: it runs from this
+        // publication.
+        if let Some((published, next)) = ahead {
+            let _ = published.send(true);
+            if next.started.load(std::sync::atomic::Ordering::Acquire) {
+                handoff.published = Some((manifest.clone(), generation, state.seq));
+                handoff.lookahead = Some(next.task);
+            }
         }
         crate::ann::stage(t0, "idx publish");
         crate::drain::record(state.tail_bytes, t0.elapsed());
@@ -1551,6 +1873,7 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Syn
     if !batch.is_empty() {
         batches.push(batch);
     }
+    flush_segments(batches.len());
     crate::ann::stage(bs0, "bs batched");
     // Hand each batch its share of the packed vectors (they cover `docs` in order).
     let mut batch_vectors: Vec<BTreeMap<String, segment::PackedColumn>> =

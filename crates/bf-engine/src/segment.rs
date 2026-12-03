@@ -1256,10 +1256,24 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     crate::ann::task_stage(t0, "seg sparse", &id);
     // Await each index and upload it as soon as it is ready, all of them at once.
     let mut uploads = Vec::new();
+    // The CPU work of the build is over once every index job has joined; the rest is upload.
+    let cpu_pending = Arc::new(std::sync::atomic::AtomicUsize::new(
+        ann_jobs.len() + fts_jobs.len(),
+    ));
+    if cpu_pending.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        crate::indexer::flush_cpu_done();
+    }
+    let joined = move || {
+        if cpu_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            crate::indexer::flush_cpu_done();
+        }
+    };
     for (name, column, job) in ann_jobs {
-        let (store, prefix, sid) = (store.clone(), prefix.clone(), id.clone());
+        let (store, prefix, sid, joined) =
+            (store.clone(), prefix.clone(), id.clone(), joined.clone());
         uploads.push(Box::pin(async move {
             let (bytes, meta) = job.await.map_err(index_error)?.map_err(index_error)?;
+            joined();
             crate::ann::task_stage(t0, "seg ann job joined", &sid);
             let file = put_file(&store, format!("{prefix}/ann.{column}.bfa"), bytes, meta).await?;
             Ok::<_, ApiError>(vec![(format!("annv2:{name}"), file)])
@@ -1269,9 +1283,11 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
             >);
     }
     for (name, column, job) in fts_jobs {
-        let (store, prefix, sid) = (store.clone(), prefix.clone(), id.clone());
+        let (store, prefix, sid, joined) =
+            (store.clone(), prefix.clone(), id.clone(), joined.clone());
         uploads.push(Box::pin(async move {
             let (bytes, metadata_len, header) = job.await.map_err(index_error)??;
+            joined();
             crate::ann::task_stage(t0, "seg fts job joined", &sid);
             let mut file = put_file(
                 &store,

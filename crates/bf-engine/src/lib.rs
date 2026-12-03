@@ -328,6 +328,20 @@ impl NamespaceState {
             copy: false,
         });
     }
+    /// Keep only the tail entries after `through` (and the documents and IDs whose last write or
+    /// delete is one of them): the tail a publication through `through` leaves behind.
+    pub(crate) fn tail_after(&mut self, through: u64) {
+        let marks = std::mem::take(&mut self.marks);
+        self.docs
+            .retain(|id, _| marks.get(id).is_some_and(|m| *m > through));
+        self.shadowed
+            .retain(|id| marks.get(id).is_some_and(|m| *m > through));
+        self.marks = marks.into_iter().filter(|(_, m)| *m > through).collect();
+        self.entries.retain(|e| e.seq > through);
+        self.tail_bytes = self.entries.iter().map(|e| e.bytes).sum();
+        self.tail_since = self.entries.first().map(|e| e.at);
+        self.scores.clear();
+    }
     /// Adopt a checkpoint covered by this resident WAL history, retaining later document Arcs.
     /// Maintenance can replace segments without advancing `through`. Gaps, copies, and older
     /// checkpoints return false without changing state, so the caller can replay from storage.
@@ -351,16 +365,7 @@ impl NamespaceState {
         {
             return false;
         }
-        let marks = std::mem::take(&mut self.marks);
-        self.docs
-            .retain(|id, _| marks.get(id).is_some_and(|m| *m > through));
-        self.shadowed
-            .retain(|id| marks.get(id).is_some_and(|m| *m > through));
-        self.marks = marks.into_iter().filter(|(_, m)| *m > through).collect();
-        self.entries.retain(|e| e.seq > through);
-        self.tail_bytes = self.entries.iter().map(|e| e.bytes).sum();
-        self.tail_since = self.entries.first().map(|e| e.at);
-        self.scores.clear();
+        self.tail_after(through);
         self.segments = manifest.segments.clone().into();
         self.root_only = manifest.root;
         self.indexed_through = through;
@@ -2583,6 +2588,9 @@ mod warm_graph;
 
 #[cfg(test)]
 mod filtered_recall_tests;
+
+#[cfg(test)]
+mod flush_overlap_tests;
 
 #[cfg(test)]
 mod commit_group_tests {

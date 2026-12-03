@@ -25243,6 +25243,83 @@ cluster and 8 iterations, the centers still move by about as much as the gap bet
 final assignment of every row (50 percent), which Hamerly cannot help (one pass, no bounds to carry). Even a perfect skip of all of `train`'s assignment would save at most 0.25 s of a
 4.3 s flush (6 percent). Nothing in `bf-vector` changed except the example.
 
+## Round W16: overlapping consecutive bulk flushes (built and correct; 1.08 times the rows per second on this VM at 16 clients, not shipped on these numbers)
+
+W13 left a bulk flush at about 4.3 s: a build (parallel), then about 0.9 s of upload and 0.75 s of claim and publish, all before the next flush's build could begin. Sol's idea (21:30):
+build the next WAL range's segment while the previous one uploads and publishes, publishing strictly in WAL order. Neon's idea (22:30): parse JSON vectors straight into packed f16.
+
+### Step 1: timeline and why the next build waits
+
+Local on the 8-vCPU VM (AMD EPYC 9354P), release build of main b64a8be, plus a temporary object-store wrapper (`w16_put_delay.patch`, not applied to the tree) that sleeps on every PUT and multipart part:
+40 ms plus the bytes at 250 MB/s per stream, so a 134K-row segment uploads in about 1.0 s, like W13's 0.9 s. File store, Rayon 8, Tokio 4, 4 GiB cache, defaults otherwise, 16 clients, 5,000-row bodies of
+synthetic 1,024-dimension f16 cosine vectors (`w16_gen.py`), `BF_TRACE_STAGES=1` (`w16_timeline.py` prints one line per pass). One run of 1,000,000 rows: 33.6K rows per second, write p50 / p90 2,343 / 2,810 ms, peak RSS 3.7 GB.
+
+| Step of one flush pass | Seconds | Note |
+| --- | ---: | --- |
+| gap after the previous pass | 0.30 | dropping the pass's cloned state (about 125K documents) |
+| lock, catch-up, clone, hydrate | 0.04 | |
+| claim (fenced manifest, lease, re-read) | 0.15 | |
+| build: sizing, pack, cluster, ANN job, `build_ann` | 2.1 to 2.4 | CPU, parallel in the Rayon pool |
+| build: upload of the ANN object | about 1.0 | CPU idle |
+| `ann-dirv2`, publish, `fast_forward` | 0.26 | |
+| Total | about 3.9 | |
+
+**Why the next build waited.** Not a lock, a single task, or a memory budget: `index_namespace` runs one `index_namespace_inner` after another, and a pass clones the state when it starts, so range N+1 is not
+a range until N's `fast_forward` has dropped N's rows. Overlap the code allowed: none. **Hidable:** upload 1.0 plus claim 0.15 plus dirs, publish, and `fast_forward` 0.26 plus the state drop 0.3, about 1.7 s of 3.9 (44 percent;
+the brief's stop line was 15 percent).
+
+**JSON vector parse (Neon).** `commit.http_parse` (the whole body through serde_json) is 22 ms and `commit.replay` (the vector decode into `Vec<f32>`) 21 ms per 5,000-row body: 43 ms times 200 bodies is
+8.6 core-seconds in a 30 s load, about 3.5 percent of the machine, on the commit side and not on the indexer's path. `wal.serialize` (123 ms) plus `wal.compress` (92 ms) per body are five times larger.
+Not built. (`perf` is not usable on this kernel: shares come from the stage timers.)
+
+### The ceiling on this VM is ingest, not the indexer
+
+With indexing off and an unbounded window, the same bodies load at **39.2K rows per second** under the PUT model (51.5K with no PUT delay): the group commit, WAL serialize, compress, and payload PUT. W13's 39K at 16 clients on
+EC2 is at about that ceiling. Against a baseline of 30.9K rows per second here, the most any indexer change can add is 1.27 times, and writers outpace the indexer only part of the time.
+
+### Change (`indexer.rs`, `segment.rs`, `lib.rs`; no setting, no format change)
+
+A load-sized flush (at least a quarter of `bulk_flush_rows` documents) starts a **lookahead** task when its own CPU work is over (`segment::build_with_delegation` signals once every index job of every segment has joined:
+`flush_cpu_done`). The task waits until the rows written after the flush's last entry reach what the ordinary flush rule wants (`bulk_flush_rows` or `bulk_flush_bytes`), takes a clone of the namespace state, and builds the flush
+segments of the documents whose last write is after the flush (`NamespaceState::tail_after`, factored out of `fast_forward`). Nothing is published from the task. When the flush publishes, the next pass starts from the clone,
+brought forward with `fast_forward` to the manifest just published (so its removals, live masks, text statistics, compaction, and ANN directories see the previous pass's segments), and uses the prebuilt segments for its flush.
+That pass is the existing code: claim, publish, and the fenced `fast_forward` of the live state. Each build, once its own CPU work is over and the range before it is published, starts the build of the one after it, so a build is
+always uploading while the next one runs, and never more than two are in flight (`build_concurrency` must be at least two, which follows memory: the same condition that already allows two segment builds at once).
+A range that has not begun building when the previous pass ends is left to an ordinary pass.
+
+- **Order:** a pass starts only after the previous one has returned `Ok(true)`, so publications, claims, and epochs stay in WAL order.
+- **Failure of N:** its error or a fenced claim drops the handoff, and the builds ahead are aborted; their objects are unreferenced files for GC. N+1 is never published.
+- **Crash mid-overlap:** the same, with the process gone: the WAL still holds the rows, and the restarted node indexes them (a test checks that no orphan is referenced and the answers match).
+- **Memory:** the clone shares the tail's `Arc` documents, so only the build's own working set is added (a second packed vector column and ANN build next to the previous range's upload buffers), bounded by the existing `build_concurrency` rule.
+
+Tests (`flush_overlap_tests.rs`, a gate store that holds one segment's last upload): the next range builds while the previous is held, nothing is published until it is released, ranges publish in order with no orphan builds and
+answers identical to two ordinary passes (also after a restart); a failed publication publishes neither range and the next pass indexes both; a crash with the second range built leaves garbage only; a chain of three ranges
+publishes one range per pass in order.
+
+### Paired results (alternating arms, same VM, base is the tree before the change; 16 clients)
+
+| Load | Arm | Rows per second | Write p50 / p90, ms | Peak RSS, GB |
+| --- | --- | --- | --- | --- |
+| 2,685,000 rows (W13 size), Rayon 8 | base | 30,315, 31,389, 30,946 | 2,571 / 3,203; 2,528 / 3,141; 2,547 / 3,169 | 3.95, 3.99, 3.93 |
+| | W16 | 32,367, 34,704, 32,689 | 2,432 / 2,969; 2,265 / 2,576; 2,412 / 2,941 | 4.15, 4.04, 3.92 |
+| 2,685,000 rows, Rayon 2 (indexer-limited) | base | 21,992, 21,193, 17,406 | 3,541 / 4,713; 3,672 / 5,355; 4,550 / 6,337 | 4.75, 4.73, 4.82 |
+| | W16 | 26,333, 17,920, 23,973 | 2,659 / 4,561; 3,715 / 8,046; 2,843 / 5,889 | 5.81, 5.80, 5.82 |
+| 1,000,000 rows, Rayon 2 | base | 24,806, 25,797 | 3,034 / 4,461; 2,845 / 4,524 | 4.56, 4.53 |
+| | W16 | 28,802, 26,817 | 2,307 / 3,327; 2,443 / 3,752 | 5.44, 5.69 |
+
+- **Rayon 8 (the W13 setting):** 1.077 times the rows per second (33.3K against 30.9K), p90 0.89 times, peak RSS 1.02 times.
+- **Rayon 2:** 1.13 times at 2.685M rows (the three pairs are 1.20, 0.85, and 1.38 times: the VM is shared and the run-to-run spread is about 20 percent, and the second W16 run's passes were all slower, the claim and publish too, which
+  points at contention rather than the change), 1.10 times at 1M rows; peak RSS 1.22 times, the cost of two builds in flight.
+- Earlier designs of the same idea, which only overlapped the publish (the previous range's upload was still serial), gave 1.07 times at Rayon 8 and 1.03 times at Rayon 2; chaining each build to the next at its own CPU end is what made the upload overlap.
+- **Identity** (`w16_verify.py` after a Rayon 2 load of 2,685,000 rows, one pair): the final `Count` (2,685,000), the first 1,200 IDs ascending, an ID range, and an ID `In` filter are identical between arms; the ANN top 1 of 10 fixed rows is identical and the top 10
+  overlaps 0.95 (segment boundaries differ, as in W13). The unit tests compare exact and ANN answers against two ordinary passes.
+
+### Against the bars
+
+At least 1.2 times the rows per second at 16 clients: **not met here** (1.08 times at Rayon 8, 1.13 times at Rayon 2 with a wide spread). Write p90 and peak RSS within 1.1 times: **met at Rayon 8** (0.89 and 1.02), **RSS not met at Rayon 2** (1.22).
+The ceiling on this VM is the commit path at 39K rows per second, so the model's 1.32 times (39.1K to 51.7K) needs a machine where writers can run faster than the old indexer: a repeat of W13 on the c7gd.2xlarge with real S3 is the run that decides it.
+Recommendation: do not release on these numbers; the code is correct, tested, and small, and it can be reconsidered after the EC2 run or after the commit path's ceiling (WAL serialize and compress per body) rises.
+
 ## Round C57: where cold query CPU goes under concurrency (the disk tier, not TLS), and a partial cut
 
 **Answer: on a cold 10M ANN over S3, the largest cost is the local disk tier (cache spills plus background ANN staging), not TLS or checksums. It adds about 80 to 100 ms of CPU to a 170 ms query when 16 run at once. A cheaper spill and a faster stage encode take 10 percent off CPU and 6 percent off p50 in the production configuration (19 and 19 percent in the harness configuration). That misses the round's 1.3x and 1.2x line, so the remaining cost is reported rather than hidden.**
