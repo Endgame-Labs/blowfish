@@ -195,9 +195,17 @@ impl BoundCache {
 impl Saturation {
     const LENGTHS: usize = 1025;
     const FREQUENCIES: usize = 17;
-    const MAX_BOUND_BYTES: usize = 8 << 20;
-    pub(crate) const BYTES: usize =
-        Self::LENGTHS * Self::FREQUENCIES * 8 + Self::MAX_BOUND_BYTES * 2 + 64;
+    pub(crate) const MAX_BOUND_BYTES: usize = 8 << 20;
+    /// The normalization table, which every reader that has searched holds. The window maxima
+    /// (up to `MAX_BOUND_BYTES`) are charged as they grow (`bound_bytes`), not up front: a flat
+    /// worst case of 16 MB per reader made a namespace of a few dozen segments overflow the
+    /// decoded cache, which then evicted and rebuilt its readers on every query.
+    pub(crate) const TABLE_BYTES: usize = Self::LENGTHS * Self::FREQUENCIES * 8 + 64;
+    /// Bytes the window maxima hold now, with their map entries.
+    pub(crate) fn bound_bytes(&self) -> usize {
+        let maxima = self.maxima.read().unwrap();
+        maxima.bytes + (maxima.frames.len() + maxima.terms.len()) * 64
+    }
     pub(crate) fn new(stats: &CorpusStats, p: &FtsParams) -> Self {
         let k1 = p.k1 as f64;
         let b = p.b as f64;

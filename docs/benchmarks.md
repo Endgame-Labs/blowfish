@@ -26464,6 +26464,156 @@ No engine here loads the whole collection before its first answer.
 3. **Warm BM25:** 10 ms p50 versus 1.7 ms for OpenSearch and 1.2 ms for Qdrant.
 4. **Upsert:** 112 ms p50 against 2 to 25 ms for the local-disk engines (a design cost; the p90 of 285 ms is worth a look).
 
+## Round H1: BM25 and hybrid (BM25 plus vector, RRF) on BEIR NQ 2.68M, local: the decoded cache was evicting the text readers on every query
+
+NB2 (m7gd.2xlarge, S3 strong) found two losses on BEIR NQ with `title` and `text` full-text and 1,024-dimension f16 vectors, id only,
+limit 10: BM25 at 86 q/s with 16 clients (about 70 CPU-ms per query), and hybrid (50 BM25 plus 50 vector candidates, RRF) at 66.4 ms
+p50 and 23.6 q/s, which was more than both legs run one after the other. I reproduced both locally and fixed them without changing
+any answer.
+
+### Setup
+
+Main at `760d57f` (v0.1.121) for the baseline; the full NQ corpus (2,681,468 rows) loaded with NB2's loader (`title` and `text`
+full-text, `vector` `[1024]f16` cosine, `popularity`) into a file store of 25 text segments. The release server runs pinned to CPUs 0 to 5
+in a 10 GiB cgroup (`bench/nq/serve.sh`, default sizing, so a 2.5 GiB decoded cache and a general pool of 0.94 GiB), the client
+processes on CPUs 6 and 7, and the queries are NB2's (`bench/hybrid/measure.py` and a CPU-per-query client over the same requests).
+The shared VM carried a load average of 12 to 33 from other workers' builds for the whole round, so wall times are inflated and
+noisy. The comparisons that hold up are the paired ones (same harness, same hour) and **server CPU-ms per query** (`utime + stime`
+of the server from `/proc` over repeated warm passes). Answers were identical in every run (nDCG@10 and recall are equal to the digit between
+the baseline and the fix).
+
+### Step 1: where the cost was
+
+| Cause | Measured share |
+|---|---|
+| **Text readers evicted and rebuilt each query.** `SegmentReader::resident_bytes()` charged every reader a flat `Saturation::BYTES` (about 17 MB of worst-case window-maxima cache), so each of the 50 text readers cost 20 to 27 MB (real: 10 MB base, 1 to 3 MB memo early on). That is 1.3 GB against a 0.94 GiB general pool, so the readers cycled out of the LRU: 46 reader opens and 113 dense-term array builds per query. A build decodes a whole posting list and sorts a frontier per window. | `DenseFrequencies::frontiers` plus its sorts 31 percent of BM25 CPU (27 percent children), open and docs-directory decode 8 percent more; BM25 limit 10 cost 361 to 501 CPU-ms |
+| **The warm ANN tier and the text readers evicted each other (hybrid only).** The compiled tier is one general-pool entry of 937 MB (`ann-dir3`). Beside the readers it does not fit (1.8 GB against 0.94 GiB, and against 1.5 GiB at a 4 GiB decoded cache), so a hybrid query alternated: the tier's admission evicted the readers, and their reads evicted the tier (185 tier evictions in 240 queries). Vector alone and BM25 alone never compete. | at NB2's sizing, hybrid cost 311 to 510 CPU-ms against legs of 215 to 236 (2.2 times their sum); at the default sizing both legs thrashed, so the sum was already inflated |
+| **A multi-segment `Sum` was proved and hydrated once per segment.** `prepare` fans out one `prepare_one` per segment, so each segment had to beat its own bound: 51 percent failed at list length 64 and re-ran at 256, which cost 46 percent of the search time (round 0 52 percent). Each segment also hydrated its own 10 winners (all scalar columns, since `text_ids_only` is false for a `Sum`). | the per-segment searches were 80 percent of BM25 CPU; hydration 12 percent (`decode_column` 9) of hybrid CPU |
+| Corpus statistics (`global_stats`), RRF fusion, tokenization | below 0.05 percent in both profiles |
+| Hybrid legs | run concurrently (`try_join_all`); inside `queries` the vector leg takes the same ANN path as alone when the tier stays resident |
+
+Block-max pruning itself works: the remaining scoring loops are 40 percent of BM25 CPU (`DenseFrequencies::get`, saturation, window
+spans) on NQ's long natural-language queries.
+
+### Step 2: what changed
+
+1. **Charge a reader by its real size** (`bf-text`). `resident_bytes()` carries the 139 KB saturation table; the window maxima are
+   charged through the posting memo's hook as they grow (`SegmentReader::report_bounds`, lock-free unless a search remembered new
+   maxima). A unit test holds the memo's charge to `Saturation::bound_bytes()` after every search and the reader's resident charge
+   under 4 MB (it was 17 MB over).
+2. **A large resident view never displaces recently used entries** (`bf-engine/read_cache.rs`, `warm_ann.rs`). A complete view
+   over a quarter of the pool (the warm tier) may evict only entries unused for the last 1,024 cache accesses, and the tier is built
+   only when `DecodedCache::admits` says the cache would keep it. Hot readers that do not fit beside it win; a stale tier (after a
+   recluster) is still displaced. No setting.
+3. **One decision for a multi-segment `Sum`** (`bf-engine/indexed.rs`). `prepare` opens every segment once and `sum_finish` accepts
+   against the global kth total (every row outside a list is bounded by its own segment's bound, which a global floor beats far
+   more often), then hydrates only the global winners. Each round's per-segment `candidates` fan out over threads when the query
+   runs alone (`fan_out()` true) and are driven together on the query's own thread when many queries run at once (round H1b below
+   replaced the first draft's rayon pool and sequential loop). Of 60 hybrid legs at
+   limit 50, 51 are accepted at list length 64 (before, about half the segments grew).
+
+Not tried (optional, per the coordinator): the advisor ideas (geometric window-batch ramp, low-IDF scalar-ceiling deferral, scoring
+shared titles once), because the profile after the fixes is dominated by what remains of window scoring and no longer by rebuilds.
+
+### Results
+
+Paired, default sizing, same harness and hour (`measure.py`: 200 quality queries, 400 latency queries, 1,000 throughput queries,
+16 clients, VM load about 30):
+
+| Shape | Baseline p50 / p90 ms | Baseline q/s | Fixed p50 / p90 ms | Fixed q/s | q/s ratio |
+|---|---:|---:|---:|---:|---:|
+| BM25 (`title` and `text`) | 216.5 / 351.9 | 8.0 | 25.4 / 52.7 | 77.1 | 9.6 |
+| vector | 7.4 / 17.8 | 324.7 | 7.8 / 18.8 | 433.3 | within noise |
+| hybrid (50 + 50, RRF) | 222.2 / 306.3 | 3.8 | 58.7 / 107.0 | 38.4 | 10.1 |
+
+NB2's full harness parameters (300 quality, 1,000 latency, 2,000 throughput queries) on the fixed build, against the baseline's
+first run of the same parameters earlier in the round (load 12 to 20 then, about 30 now):
+
+| Shape | Baseline p50 / p90 ms | Baseline q/s | Fixed p50 / p90 ms | Fixed q/s | q/s ratio |
+|---|---:|---:|---:|---:|---:|
+| BM25 | 81.0 / 112.7 | 19.9 | 23.6 / 44.5 | 78.0 | 3.9 |
+| vector | 5.0 / 11.6 | 440.7 | 8.4 / 18.3 | 400.3 | within noise |
+| hybrid | 213 / 315 | 8.7 | 48.7 / 92.1 | 47.3 | 5.4 |
+
+The baseline degrades with the number of distinct queries (the reader working set grows), so its throughput depends on the query
+count; the fixed build does not. Server CPU-ms per query (warm, 60 to 100 distinct queries, three to six passes):
+
+| Shape | Baseline, default | Fixed, default | Baseline, 4 GiB decoded cache | Fixed, 4 GiB decoded cache |
+|---|---:|---:|---:|---:|
+| BM25, limit 10 | 501 | 47 to 58 | 118 | 41 |
+| BM25, limit 50 | 762 | 44 to 75 | 230 | 52 to 57 |
+| vector, limit 50 | 6.7 | 5 to 6 | 6.0 | 6 to 8 |
+| hybrid (50 + 50) | 734 | 61 to 101 | 510 | 64 to 75 |
+
+(The 4 GiB column is NB2's sizing, `BF_DECODED_CACHE_BYTES=4294967296`, an existing setting.) A hybrid query now costs 1.1 to 1.2 times
+the sum of its legs at both sizings (it was 2.2 times at 4 GiB; at the default both legs thrashed).
+
+Checks:
+
+- **Answers.** `tests/h1_text_property.rs` runs 240 sequential and 288 concurrent random requests (single and two-field BM25, `Max`,
+  weights, filters, offsets, and hybrid `queries` with RRF) over five segments plus a WAL tail with patches and deletes, and compares the
+  rows, order, and score bits of the indexed path with `query_exhaustive`: identical. The existing `sum_text` suite (7 tests, including the
+  fallback) passes.
+- **1M MS MARCO BM25, warm** (`tmp/msmarco-1m-v021/`, the checked-in 1,000 queries, `concurrent_bm25` checking IDs and score bits,
+  2 Rayon workers, A/B/B/A, three arms per binary): server CPU-ms per query 4.71 against 4.72 at 1 client and 2.54 against 2.70 at
+  16 clients; 16-client q/s medians 1,242 against 1,208 (arms ranged 986 to 1,800 at load 22 to 33). No change within the noise; worth one
+  quiet-host confirmation.
+- **Warm vector** (NQ, vector only, fresh server, 300 quality and the default throughput run): baseline 5.4 / 17.0 ms at 248 q/s and
+  4.5 / 15.7 ms at 741 q/s, fixed 4.9 / 13.0 ms at 934 q/s and 4.3 / 12.2 ms at 901 q/s; recall@10 identical (0.7892).
+
+Pass criteria, as far as this host can show them:
+
+| Criterion | Result |
+|---|---|
+| BM25 16-client q/s at least 2 times | 3.9 times (NB2 parameters), 9.6 times (paired) |
+| Hybrid 16-client q/s at least 3 times | 5.4 times (NB2 parameters), 10.1 times (paired) |
+| Hybrid 1-client p50 at most 1.2 times the slower leg at limit 50 | **not shown here**: 1.3 to 1.5 times (26 to 28 ms against 18 to 25 ms) on a host with load about 30; the hybrid's CPU is 1.1 to 1.2 times the sum of its legs, which sets the floor when the cores are contended. Needs the quiet EC2 host |
+| No regression: 1M MS MARCO BM25, warm vector | none beyond noise (above) |
+
+### Round H1b: review fixes
+
+An independent review found no answer-changing bug and asked for speed fixes under load:
+
+1. **Overlapped I/O in both schedules.** The non-parallel schedule awaited each segment in turn; it now drives every segment with
+   `try_join_all`, so a cold store costs about one round trip per round, not one per segment.
+2. **No rayon pool, no nested `block_on`.** The parallel schedule (`parallel_round`) takes one worker permit and one blocking thread,
+   which starts scoped threads (at most one per CPU); each takes a share of the segments and drives them together, so I/O overlaps
+   inside a thread and CPU across threads. The global rayon pool (indexer, recluster) is untouched. The rounds run on a state
+   skeleton (`for_write()`: schema, layout, and corpus statistics, not the WAL tail), so the tail is no longer copied per query.
+3. **A segment that cannot prove its rows.** The bound is global: every row outside the lists is bounded by its own segment's bound,
+   so a segment without a bound has no safe per-segment fallback (scoring only it would still need the other segments' totals under
+   every clause and bonus). The global fallback stays, but a parallel query now hands back to the old per-segment fan-out (one worker
+   thread per segment) instead of hydrating every segment on one thread.
+4. **Warm tier admission** (`read_cache.rs`, minimal): a refused view is remembered with the cache clock, and a retry of the same
+   size or larger is answered from the memo until the recent window has moved a quarter of its length, so a refused tier no longer
+   scans every entry under the cache lock on each query. The H1 vector-only runs (NQ, default sizing, fresh server) are the
+   evidence that the tier builds: 5 to 6 server CPU-ms per query and 934 q/s, which is only possible with the tier (the
+   vector path without it costs 15 to 20 CPU-ms). Not re-run at NQ scale in this round: the NQ store was deleted after H1, and
+   rebuilding or copying it at load average 25 to 30 would not have given a usable measurement. A unit test holds the arithmetic
+   (937 MB tier, 1 GiB pool, 40 MB of small entries: admitted).
+
+Tests: `h1_text_property.rs` now forces each schedule through `EngineConfig::sum_schedule` (`SumSchedule::{Auto, Parallel,
+Sequential}`) and asserts from the round counters in `sum_outcomes()` which one ran (and that the other did not), over uniform
+segments and over a namespace where the first two of five segments have no text index for `text`; each run compares rows, order,
+and score bits with `query_exhaustive`. `sum_round_overlap.rs` runs a 25-segment, two-field `Sum` against a store with 20 ms per
+read: both schedules show 103 reads in flight at once and finish in 119 ms (parallel) and 151 ms (sequential), where one read at a time
+would take 2,300 ms (115 reads).
+
+Throughput, in process on an in-memory store (`examples/sum_rounds_bench.rs`, 25 segments of 6,000 rows, 200 distinct two-field
+`Sum` queries, A/B/B/A at load average 25 to 31): 16-client q/s old 833 and 1,345, new 1,365 and 1,274; 1-client p50 old 11.3 and 7.5 ms,
+new 9.6 and 8.4 ms. Within noise; the H1 numbers hold.
+
+### Known behavior and limits
+
+- **After a text burst, a vector-only workload re-admits the warm tier only after the readers have gone unused for 1,024 accesses**
+  (about 100 vector queries). Until then it takes the normal ANN path (15 to 20 CPU-ms instead of 5 to 6 at NQ scale). The warm vector
+  benchmark runs vector queries alone, so the tier is admitted at the start and stays.
+- **The pool can still be too small for both.** At the default 2.5 GiB decoded cache the tier (937 MB) plus 50 readers (about 0.9 GB)
+  exceed the 0.94 GiB general pool, so the hybrid's vector leg runs without the tier (hybrid 67 to 101 CPU-ms against 64 to 75 when
+  both fit at 4 GiB). Sizing the decoded cache for the working set is the remedy; no setting was added.
+- `Saturation`'s bound cache is charged at its map entries plus 64 bytes each, not at allocator overhead; a memo report is a step of
+  1 MiB or an eighth, so the charge can trail the true size by that step.
+
 ## Round SC1: a sole writer answers strong queries without the WAL probe (strong 1-client p50 falls from about 10 ms to about 3 ms, level with eventual)
 
 **Question.** PL1 found warm vector p50 flat at about 10 ms across probe counts, and a 16-client rate of 966 q/s against Qdrant's 4,441. The suspect was the strong-consistency WAL probe: an S3 `HEAD` of the next WAL slot (about 8 ms in-region) before every strong query (`Engine::fresh_state` and `snapshot_hinted`).

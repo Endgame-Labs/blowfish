@@ -9,6 +9,10 @@ use std::{collections::BTreeMap, time::Duration};
 /// Node-local indexing and query tuning. No option changes the durable write ordering.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    /// How a `Sum` of BM25 clauses over several segments runs each round. A test hook: only
+    /// the `test-hooks` feature (this crate's own tests) can force a schedule; builds always run `Auto`.
+    #[cfg(feature = "test-hooks")]
+    pub sum_schedule: SumSchedule,
     /// Byte budget for decoded immutable metadata and resident WAL vectors (charged at resident size).
     /// Zero disables admission. In-flight queries can pin evicted entries until completion.
     pub decoded_cache_bytes: u64,
@@ -119,9 +123,22 @@ fn default_max_unindexed_bytes() -> u64 {
 fn bulk_flush_bytes_for(max_unindexed: u64) -> u64 {
     max_unindexed / 4 * 3
 }
+/// How a multi-segment `Sum` runs each round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SumSchedule {
+    /// Fan the segments out over threads when few queries are in flight, else drive them together.
+    #[default]
+    Auto,
+    /// Always fan out (when the query has a read context).
+    Parallel,
+    /// Always drive every segment on the query's own thread.
+    Sequential,
+}
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "test-hooks")]
+            sum_schedule: SumSchedule::Auto,
             decoded_cache_bytes: default_decoded_cache_bytes(),
             search_concurrency: 8,
             // Queue another core's worth of work while drivers await I/O or HTTP progress.

@@ -40,7 +40,7 @@ mod text_upgrade;
 mod uncovered;
 mod wal_probe;
 pub use ids_path::IdsAnswer;
-pub use indexer::EngineConfig;
+pub use indexer::{EngineConfig, SumSchedule};
 pub use recluster::{ReclusterOptions, ReclusterReport};
 pub use reindex::{LayoutCounts, ReindexOptions, ReindexReport};
 pub use slab_repack::RepackReport;
