@@ -118,10 +118,9 @@ pub async fn serve_graceful(
     };
     let background_stopped = engine.shutdown(remaining(deadline)).await;
     bf_engine::stop_queries();
-    let queries_stopped = bf_engine::drain_blocking(
-        remaining(deadline).max(std::time::Duration::from_millis(500)),
-    )
-    .await;
+    let queries_stopped =
+        bf_engine::drain_blocking(remaining(deadline).max(std::time::Duration::from_millis(500)))
+            .await;
     if !queries_stopped {
         tracing::warn!("query threads still running at shutdown");
     }

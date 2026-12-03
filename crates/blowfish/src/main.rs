@@ -519,7 +519,10 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if let Some(task) = metrics_task {
         task.abort();
     }
-    tracing::info!(background_jobs_stopped = outcome.background_stopped, "stopped");
+    tracing::info!(
+        background_jobs_stopped = outcome.background_stopped,
+        "stopped"
+    );
     Ok(outcome.drained)
 }
 async fn shutdown() {
