@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.123] - 2026-12-03
+
 ### Changed
 
 - **Bulk ingest with indexing off is 1.87 times faster, and 1.13 times faster end to end at 16 clients, because a commit no longer copies the whole unindexed tail.** Publishing a write used to deep-copy the namespace's unindexed rows (the document, mark, and shadow maps) and then drop the old copy: 14 ms per 5,000-row commit at 100,000 rows in the tail, 70 ms at 700,000, with the commit's lock held the whole time, which capped writers at about 25K rows per second whatever the CPU. The tail is now held in persistent maps, so a commit shares the earlier rows (replay at 800,000 rows falls from 70 to 2.4 ms), and the commit's byte count comes from the vector strings' lengths instead of serializing the entry a second time (45 to 4 ms). On the W16 load (800,000 rows, 5,000-row bodies of 1,024-dimension f16, 16 clients) ingest alone goes from 22.9K to 43.0K rows per second with write p90 0.41 times, and end to end from 27.4K to 31.0K rows per second with p90 unchanged and 1.16 times the peak memory. Documents and query results are identical. No setting and no format change. See Round W17 in `docs/benchmarks.md`.
@@ -892,7 +894,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.122...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.123...HEAD
+[0.1.123]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.123
 [0.1.122]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.122
 [0.1.121]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.121
 [0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120
