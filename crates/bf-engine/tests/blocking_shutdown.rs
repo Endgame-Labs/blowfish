@@ -9,7 +9,8 @@
 //! is still running). The store holds every read until released, and the release comes after the
 //! runtime has started to drop, as a slow S3 response would.
 //!
-//! The query-stop switch is process-wide, so this file holds a single test.
+//! The query-stop switch is process-wide, so this file holds a single test, which runs each
+//! scenario in turn and re-arms the switch between them.
 use async_trait::async_trait;
 use bf_engine::{Engine, EngineConfig};
 use bf_storage::Storage;
@@ -34,6 +35,8 @@ use std::{
 struct Gate {
     inner: object_store::memory::InMemory,
     hold: AtomicBool,
+    /// When set, only reads of paths containing this text are held.
+    only: Mutex<Option<&'static str>>,
     held: AtomicUsize,
     released: tokio::sync::Notify,
 }
@@ -43,7 +46,13 @@ impl fmt::Display for Gate {
     }
 }
 impl Gate {
-    async fn maybe_hold(&self) {
+    async fn maybe_hold(&self, path: Option<&Path>) {
+        let only = *self.only.lock().unwrap();
+        if let (Some(only), Some(path)) = (only, path)
+            && !path.as_ref().contains(only)
+        {
+            return;
+        }
         loop {
             let wait = self.released.notified();
             if !self.hold.load(SeqCst) {
@@ -73,7 +82,7 @@ impl ObjectStore for Gate {
         self.inner.put_multipart_opts(p, o).await
     }
     async fn get_opts(&self, p: &Path, o: GetOptions) -> StoreResult<GetResult> {
-        self.maybe_hold().await;
+        self.maybe_hold(Some(p)).await;
         self.inner.get_opts(p, o).await
     }
     fn delete_stream(
@@ -86,7 +95,7 @@ impl ObjectStore for Gate {
         self.inner.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-        self.maybe_hold().await;
+        self.maybe_hold(None).await;
         self.inner.list_with_delimiter(prefix).await
     }
     async fn copy_opts(&self, f: &Path, t: &Path, o: CopyOptions) -> StoreResult<()> {
@@ -95,7 +104,7 @@ impl ObjectStore for Gate {
 }
 
 #[test]
-fn recall_in_flight_at_shutdown_does_not_panic() {
+fn shutdown_with_queries_in_flight_does_not_panic() {
     let panics = Arc::new(Mutex::new(Vec::<String>::new()));
     let previous = std::panic::take_hook();
     std::panic::set_hook({
@@ -105,6 +114,15 @@ fn recall_in_flight_at_shutdown_does_not_panic() {
             previous(info);
         })
     });
+    recall_in_flight();
+    bf_engine::reset_stop_queries();
+    query_inline_on_a_reactor();
+    // Copy out, so the panic hook can still lock when the assertion fails.
+    let panics = panics.lock().unwrap().clone();
+    assert!(panics.is_empty(), "threads panicked: {panics:#?}");
+}
+
+fn recall_in_flight() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -176,7 +194,111 @@ fn recall_in_flight_at_shutdown_does_not_panic() {
     releaser.join().unwrap();
     // Give any straggling thread a moment to hit the dead runtime.
     std::thread::sleep(Duration::from_millis(500));
-    // Copy out, so the panic hook can still lock when the assertion fails.
-    let panics = panics.lock().unwrap().clone();
-    assert!(panics.is_empty(), "threads panicked: {panics:#?}");
+}
+
+/// A query on a reactor whose continuation runs on a blocking thread (`run_io`), parked on a
+/// held segment read. Shutdown cancels it with `stop_queries`, the reactor's runtime is dropped
+/// after a brief drain, and the read is released afterwards: nothing may poll a dead driver.
+/// (The inline-first-poll worker steps, which this test cannot reach from outside the crate, are
+/// covered by `query_worker::tests::worker_step_started_inline_on_a_reactor_survives_...`.)
+fn query_inline_on_a_reactor() {
+    let shared = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let gate = Arc::new(Gate::default());
+    let (engine, query_json) = shared.block_on(async {
+        let open = || async {
+            Storage::from_backend(gate.clone(), Path::default(), false, false)
+                .await
+                .unwrap()
+        };
+        let config = EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        };
+        let writer = Engine::with_config(open().await, config.clone());
+        for batch in 0..3 {
+            let rows: Vec<_> = (0..200)
+                .map(|id| {
+                    let id = batch * 200 + id;
+                    json!({"id": id, "vector": [id as f32, 1.0, 0.5]})
+                })
+                .collect();
+            writer
+                .write(
+                    "s",
+                    serde_json::from_value::<WriteRequest>(
+                        json!({"distance_metric": "euclidean_squared", "upsert_rows": rows}),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            writer.index_namespace("s", true).await.unwrap();
+        }
+        let engine = Engine::with_config(open().await, config);
+        (engine, json!({"filters": ["id", "Gte", 0], "limit": 5}))
+    });
+    *gate.only.lock().unwrap() = Some("segments/");
+    gate.hold.store(true, SeqCst);
+    let handle = shared.handle().clone();
+    let (parked, reactor_stopped) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let reactor = std::thread::spawn({
+        let (parked, reactor_stopped) = (parked.clone(), reactor_stopped.clone());
+        move || {
+            let reactor = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            reactor.block_on(bf_engine::on_query_reactor(handle, async move {
+                let request = serde_json::from_value(query_json).unwrap();
+                let query = engine.query("s", request);
+                tokio::pin!(query);
+                // Poll the query inline until the shutdown cancels it or the reactor abandons it.
+                tokio::select! {
+                    _ = &mut query => {}
+                    _ = async {
+                        while !reactor_stopped.load(SeqCst) {
+                            parked.store(true, SeqCst);
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    } => {}
+                }
+                // The reactor's drain: brief, and it ignores a thread that is still running.
+                bf_engine::drain_blocking(Duration::from_millis(300)).await;
+            }));
+            // The reactor's runtime is dropped here, under any thread still polling it.
+            drop(reactor);
+        }
+    });
+    let began = std::time::Instant::now();
+    while gate.held.load(SeqCst) == 0 {
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "query never read"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(parked.load(SeqCst));
+    assert!(
+        !shared.block_on(bf_engine::drain_blocking(Duration::ZERO)),
+        "the read was not parked on a counted blocking thread"
+    );
+    // Shutdown: the grace period has expired, so cancel queries, then the reactor goes.
+    bf_engine::stop_queries();
+    reactor_stopped.store(true, SeqCst);
+    reactor.join().unwrap();
+    // The slow response arrives after the reactor's runtime is gone.
+    gate.release();
+    std::thread::sleep(Duration::from_millis(500));
+    let drained = shared.block_on(bf_engine::drain_blocking(Duration::from_secs(2)));
+    assert!(drained, "a query thread outlived the shutdown");
+    shared.shutdown_timeout(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(300));
 }

@@ -423,32 +423,36 @@ async fn prepare(
                 .acquire_owned()
                 .await
                 .map_err(segment::index_error)?;
-            let runtime = tokio::runtime::Handle::current();
             let cpu = context.cpu_nanos.clone();
-            let guard = crate::query_worker::BlockingGuard::new();
-            tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                let _permit = permit;
-                let mut state = (*base).clone();
-                state.segments.push(segment);
-                runtime.block_on(crate::warm_graph::measure_cpu(
-                    cpu,
-                    crate::read_cache::scope(
-                        context,
-                        prepare_one(
-                            &store,
-                            &state,
-                            &q,
-                            &config,
-                            force_exact,
-                            narrow_columns,
-                            threshold.as_deref(),
+            // Counted and stoppable, on the shared runtime (never a reactor's own, which a
+            // query first polled inline would otherwise capture).
+            crate::query_worker::block_on_guarded(
+                crate::query_worker::shared_runtime(),
+                async move {
+                    let _permit = permit;
+                    let mut state = (*base).clone();
+                    state.segments.push(segment);
+                    crate::warm_graph::measure_cpu(
+                        cpu,
+                        crate::read_cache::scope(
+                            context,
+                            prepare_one(
+                                &store,
+                                &state,
+                                &q,
+                                &config,
+                                force_exact,
+                                narrow_columns,
+                                threshold.as_deref(),
+                            ),
                         ),
-                    ),
-                ))
-            })
+                    )
+                    .await
+                },
+            )
             .await
             .map_err(segment::index_error)?
+            .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
         }
     }))
     .buffer_unordered(config.search_concurrency.max(1));

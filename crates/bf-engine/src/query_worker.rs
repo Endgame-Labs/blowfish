@@ -583,4 +583,108 @@ mod tests {
         );
         assert_eq!(released.load(Ordering::SeqCst), 1);
     }
+
+    /// A query first polled inline on a reactor hands its worker-pool step to a blocking thread
+    /// (`ann_dir::on_worker`, and the segment fan-out in `indexed.rs`). That thread must not
+    /// capture the reactor's own runtime: a reactor whose drain failed drops (or leaks) that
+    /// runtime, and a slow read finishing afterwards would poll its dead timer driver and panic.
+    /// The step here parks on a gate, outlives the reactor's runtime, and finishes with a timer.
+    #[test]
+    fn worker_step_started_inline_on_a_reactor_survives_the_reactor_runtime() {
+        let panics = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let previous = std::panic::take_hook();
+        std::panic::set_hook({
+            let panics = panics.clone();
+            Box::new(move |info| {
+                panics.lock().unwrap().push(info.to_string());
+                previous(info);
+            })
+        });
+        let shared = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = shared.block_on(async {
+            let store = bf_storage::Storage::from_backend(
+                Arc::new(object_store::memory::InMemory::new()),
+                object_store::path::Path::default(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            crate::Engine::with_config(
+                store,
+                crate::EngineConfig {
+                    indexing: false,
+                    ..Default::default()
+                },
+            )
+        });
+        let context = crate::read_cache::ReadContext::new(engine.0.read_cache.clone());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let parked = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let handle = shared.handle().clone();
+        let reactor = std::thread::spawn({
+            let (gate, parked, finished) = (gate.clone(), parked.clone(), finished.clone());
+            move || {
+                let reactor = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                reactor.block_on(on_query_reactor(handle, async move {
+                    let step = crate::read_cache::scope(
+                        context,
+                        crate::ann_dir::on_worker(async move {
+                            let wait = gate.notified();
+                            parked.fetch_add(1, Ordering::SeqCst);
+                            wait.await;
+                            // The response arrives over the network: it needs a timer driver.
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            finished.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                    );
+                    // Poll inline until the step is parked on its blocking thread, then abandon
+                    // it, as a reactor does to the requests it drops past the grace period.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), step).await;
+                }));
+                // The reactor's runtime goes away under the still-parked step.
+                drop(reactor);
+            }
+        });
+        let began = std::time::Instant::now();
+        while parked.load(Ordering::SeqCst) == 0 {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(20),
+                "the worker step never started (fan_out declined?)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Release shortly after the reactor's runtime starts to drop.
+        let releaser = std::thread::spawn({
+            let gate = gate.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                gate.notify_waiters();
+            }
+        });
+        reactor.join().unwrap();
+        releaser.join().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while finished.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::panic::take_hook();
+        shared.shutdown_timeout(std::time::Duration::from_secs(1));
+        let panics = panics.lock().unwrap().clone();
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            1,
+            "the step never finished"
+        );
+        assert!(panics.is_empty(), "a worker step panicked: {panics:#?}");
+    }
 }

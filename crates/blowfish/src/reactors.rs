@@ -124,6 +124,7 @@ pub async fn serve_graceful(
     // An error from the server does not skip the drain below: threads that outlive it would
     // still hit a runtime that is shutting down.
     let mut failure = None;
+    let mut grace_expired = false;
     let deadline = tokio::select! {
         served = &mut server => {
             failure = served.err();
@@ -133,10 +134,17 @@ pub async fn serve_graceful(
             let deadline = tokio::time::Instant::now() + grace;
             if tokio::time::timeout_at(deadline, &mut server).await.is_err() {
                 tracing::warn!("requests still in flight at shutdown were dropped");
+                grace_expired = true;
             }
             deadline
         }
     };
+    // Past the grace period, cancel queries on blocking threads before the reactors are joined:
+    // each reactor waits briefly for those threads, and a read that was still slow after that
+    // would poll a runtime that is gone.
+    if grace_expired {
+        bf_engine::stop_queries();
+    }
     // Dropping the unfinished server future drops its reactors and joins their threads.
     drop(server);
     let remaining = |deadline: tokio::time::Instant| {
@@ -155,7 +163,7 @@ pub async fn serve_graceful(
     }
     Ok(Shutdown {
         background_stopped,
-        drained: queries_stopped && !stuck.load(Ordering::Acquire),
+        drained: queries_stopped && background_stopped && !stuck.load(Ordering::Acquire),
     })
 }
 
@@ -181,7 +189,7 @@ async fn serve_count(
     let (stop, stopped) = watch::channel(false);
     let (abort, aborted) = watch::channel(false);
     let mut threads = Reactors {
-        stuck,
+        stuck: stuck.clone(),
         abort,
         handles: Vec::with_capacity(count),
     };
@@ -191,15 +199,17 @@ async fn serve_count(
         let (sender, incoming) = mpsc::channel(128);
         senders.push(sender);
         let (app, mut stopped, io_runtime) = (app.clone(), stopped.clone(), io_runtime.clone());
+        let stuck = stuck.clone();
         let mut aborted = aborted.clone();
         let (done, finished) = tokio::sync::oneshot::channel();
         let handle = std::thread::Builder::new()
             .name(format!("bf-http-{core}"))
             .spawn(move || {
-                let result = tokio::runtime::Builder::new_current_thread()
+                let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
-                    .build()
-                    .and_then(|runtime| {
+                    .build();
+                let result = runtime.and_then(|runtime| {
+                    let (result, drained) =
                         runtime.block_on(bf_engine::on_query_reactor(io_runtime, async move {
                             let serving = axum::serve(Connections { incoming, address }, app)
                                 .with_graceful_shutdown(async move {
@@ -215,10 +225,18 @@ async fn serve_count(
                             // registered with its runtime, and a blocking thread may still be
                             // polling it (a dropped request is cancelled at its next await). Wait
                             // for those threads before this runtime goes away under them.
-                            bf_engine::drain_blocking(std::time::Duration::from_secs(2)).await;
-                            result
-                        }))
-                    });
+                            let drained =
+                                bf_engine::drain_blocking(std::time::Duration::from_secs(2)).await;
+                            (result, drained)
+                        }));
+                    if !drained {
+                        // A thread is still polling this runtime's drivers: dropping it would
+                        // panic that thread. Leak it, and tell the caller to exit the process.
+                        stuck.store(true, Ordering::Release);
+                        std::mem::forget(runtime);
+                    }
+                    result
+                });
                 let _ = done.send(result);
             })?;
         threads.handles.push(handle);
