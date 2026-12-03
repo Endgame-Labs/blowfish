@@ -800,14 +800,19 @@ impl Engine {
                 }
             }
             if !state.docs.is_empty() {
-                adjust(&mut manifest.stats, &state.docs, true, &state.schema);
+                adjust(
+                    &mut manifest.stats,
+                    &state.docs_btree(),
+                    true,
+                    &state.schema,
+                );
                 rebuilt.extend(
                     build_segments(
                         store,
                         ns,
                         &state.schema,
                         state.metric,
-                        &state.docs,
+                        &state.docs_btree(),
                         BTreeMap::new(),
                         state.indexed_through + 1,
                         state.seq,
@@ -919,7 +924,7 @@ impl Engine {
             // The flush segments, the compaction output, and the tail's text statistics are
             // independent: build them at the same time.
             let stats_job = flushing.then(|| {
-                let docs = state.docs.clone();
+                let docs = state.docs_btree();
                 let schema = state.schema.clone();
                 let mut stats = if external {
                     NamespaceStats::default()
@@ -938,7 +943,7 @@ impl Engine {
                         ns,
                         &state.schema,
                         state.metric,
-                        &state.docs,
+                        &state.docs_btree(),
                         BTreeMap::new(),
                         state.indexed_through + 1,
                         state.seq,

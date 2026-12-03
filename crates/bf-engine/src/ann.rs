@@ -760,7 +760,7 @@ pub(crate) async fn graph_mask(
                 .filter(|(input, ids, _)| {
                     same_mask(input, mask)
                         && ids.len() <= state.shadowed.len()
-                        && ids.is_subset(&state.shadowed)
+                        && ids.iter().all(|id| state.shadowed.contains(id))
                 })
                 .map(|(_, ids, live)| (ids.clone(), live.clone()));
             let live = shadow_free_rows(store, state, set, at, mask, previous).await?;
@@ -779,7 +779,7 @@ pub(crate) async fn graph_mask(
                     base,
                     (
                         mask.cloned(),
-                        Arc::new(state.shadowed.clone()),
+                        Arc::new(state.shadowed_btree()),
                         live.clone(),
                     ),
                 );
@@ -803,10 +803,18 @@ async fn shadow_free_rows(
     let added: BTreeSet<Id>;
     let wanted = match &previous {
         Some((ids, _)) => {
-            added = state.shadowed.difference(ids).cloned().collect();
+            added = state
+                .shadowed
+                .iter()
+                .filter(|id| !ids.contains(id))
+                .cloned()
+                .collect();
             &added
         }
-        None => &state.shadowed,
+        None => {
+            added = state.shadowed_btree();
+            &added
+        }
     };
     let positions: Vec<usize> = at
         .positions()

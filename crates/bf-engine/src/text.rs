@@ -653,7 +653,7 @@ pub(crate) async fn global_stats(
     };
     crate::ann::stage(started, "bm25 shadow stats");
     let started = std::time::Instant::now();
-    let tail = std::sync::Arc::new(analyzer.gather(&state.docs));
+    let tail = std::sync::Arc::new(analyzer.gather(&state.docs_btree()));
     for summary in tail.rows.values() {
         adjust_summary(&mut stats, summary, terms, true);
     }
@@ -682,9 +682,11 @@ async fn subtract_shadowed(
     terms: &QueryTerms,
     stats: &mut NamespaceStats,
 ) -> Result<BTreeMap<String, roaring::RoaringBitmap>, ApiError> {
+    let shadowed = state.shadowed_btree();
+    let shadowed = &shadowed;
     let removed = futures::future::try_join_all(state.segments.iter().map(|seg| async move {
         let (rows, live) = tokio::try_join!(
-            segment::lookup_many(store, seg, &state.shadowed),
+            segment::lookup_many(store, seg, shadowed),
             segment::live(store, seg),
         )?;
         let rows = rows & live;

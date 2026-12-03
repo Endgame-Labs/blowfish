@@ -1,4 +1,5 @@
 //! Per-segment candidate search, tail scoring, and reference-compatible result assembly.
+use crate::OrdMapExt as _;
 use crate::sum_text::{self, sum_of_text};
 use crate::{EngineConfig, NamespaceState, filter, query, segment, snapshot};
 use bf_storage::Storage;
@@ -1789,8 +1790,8 @@ async fn prepare_scalar(
         eprintln!("STAGE bm25 tail tokenization {} us", token_time.as_micros());
         eprintln!("STAGE bm25 tail scoring {} us", score_time.as_micros());
     }
-    crate::sparse::tail_scores(q.rank_by.as_ref(), &state.docs, &mut out);
-    crate::pattern::tail_scores(q.rank_by.as_ref(), &state.docs, &mut out)?;
+    crate::sparse::tail_scores(q.rank_by.as_ref(), &state.docs_btree(), &mut out);
+    crate::pattern::tail_scores(q.rank_by.as_ref(), &state.docs_btree(), &mut out)?;
     Ok(out)
 }
 

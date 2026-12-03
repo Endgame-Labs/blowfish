@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod packed;
+mod raw;
 
 /// WAL encoding 1: one version byte followed by zstd-compressed JSON.
 pub const FORMAT_VERSION: u8 = 1;
@@ -13,6 +14,10 @@ pub const FORMAT_VERSION: u8 = 1;
 /// (half the bytes, losslessly). Written for large payloads whose every such vector is exactly
 /// f16; readers accept both encodings.
 pub const PACKED_FORMAT_VERSION: u8 = 2;
+/// WAL encoding 3: for large entries whose f16 vectors are all exact, the JSON with an empty
+/// string where each vector was, then the vectors as one raw little-endian f16 block (zstd only
+/// when a sample of it compresses well); see `raw.rs`. Readers accept all three encodings.
+pub const RAW_FORMAT_VERSION: u8 = 3;
 /// Current manifest generation. Formats 1 to 4 are accepted only for automatic upgrade (format 3
 /// replaced format 2's single `ann_slabs` layout with `ann_tiers`; format 4 added `lineage`).
 /// Format 5 allows covering tiers to own a segment's vectors after its ANN objects are retired.
@@ -95,8 +100,27 @@ impl WalEntry {
     }
     /// Serialize with a version header and bounded decompression on reads.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        match self.prepare()? {
+            Prepared::Json(json, version) => encode_payload(&json, version),
+            Prepared::Raw(parts) => raw::frame(&parts, RAW_FORMAT_VERSION),
+        }
+    }
+    /// Serialize without compressing. A large entry of exact f16 vectors takes encoding 3.
+    fn prepare(&self) -> Result<Prepared, Error> {
+        if !self.tombstone {
+            let candidates = packed::candidate_bytes(self);
+            if candidates >= raw::RAW_MIN_CANDIDATE_BYTES
+                && let Some(parts) = raw::split_entry(self)
+            {
+                return Ok(Prepared::Raw(parts));
+            }
+        }
         let (json, version) = self.to_json()?;
-        encode_payload(&json, version)
+        Ok(Prepared::Json(json, version))
+    }
+    /// The length of `serde_json::to_vec(self)`, counted without building it.
+    pub fn json_len(&self) -> u64 {
+        packed::json_len(self)
     }
     /// The entry's JSON and the encoding version that reads it back: f16 vectors are packed
     /// when the entry is too large to stay inline and every one of them packs exactly.
@@ -113,9 +137,18 @@ impl WalEntry {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         use std::io::Read;
         let version = match bytes.first() {
-            Some(v) if *v == FORMAT_VERSION || *v == PACKED_FORMAT_VERSION => *v,
+            Some(v)
+                if *v == FORMAT_VERSION
+                    || *v == PACKED_FORMAT_VERSION
+                    || *v == RAW_FORMAT_VERSION =>
+            {
+                *v
+            }
             _ => return Err(Error::Format),
         };
+        if version == RAW_FORMAT_VERSION {
+            return raw::decode(&bytes[1..]);
+        }
         let mut out = Vec::new();
         zstd::stream::read::Decoder::new(&bytes[1..])?
             .take(1024 * 1024 * 1024 + 1)
@@ -141,19 +174,12 @@ static DECODERS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLo
 });
 /// The length `serde_json::to_vec(entry)` would have, without building it.
 fn json_len(entry: &WalEntry) -> u64 {
-    struct Count(u64);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len() as u64;
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, entry).expect("WAL serializes");
-    count.0
+    entry.json_len()
+}
+/// An entry serialized for storage, before compression.
+enum Prepared {
+    Json(Vec<u8>, u8),
+    Raw(raw::RawParts),
 }
 /// A replayed entry with its serialized size, counted once where it was decoded.
 #[derive(Debug, Clone)]
@@ -807,19 +833,29 @@ impl Wal {
         self.store.cached_bucket_format()?;
         let payload_key = self.staged_payload_key(seq, entry.write_id);
         let started = std::time::Instant::now();
-        let (json, version) = if entry.tombstone {
-            (vec![], FORMAT_VERSION)
+        let prepared = if entry.tombstone {
+            Prepared::Json(vec![], FORMAT_VERSION)
         } else {
-            off_reactor(|| entry.to_json())?
+            off_reactor(|| entry.prepare())?
         };
         record_stage("serialize", started);
-        metrics::histogram!("blowfish_wal_uncompressed_bytes").record(json.len() as f64);
-        let inline = !entry.tombstone && json.len() <= INLINE_PAYLOAD_BYTES;
+        let (uncompressed, inline) = match &prepared {
+            Prepared::Json(json, _) => (
+                json.len(),
+                !entry.tombstone && json.len() <= INLINE_PAYLOAD_BYTES,
+            ),
+            // Encoding 3 is only chosen for entries far past the inline limit.
+            Prepared::Raw(parts) => (parts.json.len() + parts.block.len(), false),
+        };
+        metrics::histogram!("blowfish_wal_uncompressed_bytes").record(uncompressed as f64);
         let mut uploaded = false;
         let mut payload_bytes = None;
         if !entry.tombstone && !inline {
             let started = std::time::Instant::now();
-            let payload = off_reactor(|| encode_payload(&json, version))?;
+            let payload = off_reactor(|| match &prepared {
+                Prepared::Json(json, version) => encode_payload(json, *version),
+                Prepared::Raw(parts) => raw::frame(parts, RAW_FORMAT_VERSION),
+            })?;
             record_stage("compress", started);
             let len = payload.len();
             payload_bytes = Some(len as u64);

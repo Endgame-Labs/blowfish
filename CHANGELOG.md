@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Bulk ingest is 2.0 times faster with indexing off and 1.19 times faster end to end at 16 clients, because a commit no longer copies the whole unindexed tail and a large write's vectors are no longer base64 text compressed with zstd.** Three changes on the commit path, with no setting: (1) the namespace's unindexed rows are held in persistent maps, so publishing a commit shares the earlier rows instead of deep-copying them (replay of one 5,000-row body with 800,000 rows in the tail falls from 70 to 2.4 ms); (2) a write with at least 1 MiB of exact f16 vectors is stored as WAL encoding 3, the JSON beside the vectors as one raw f16 block, which encodes a 5,000-row body of 1,024 dimensions in 28 ms instead of 111 and is 1.011 times the old size; (3) the commit's byte count is taken from the vector strings' lengths instead of serializing the entry a second time (45 to 4 ms). On the W16 load (800,000 rows, 5,000-row bodies of 1,024-dimension f16, 16 clients) ingest alone goes from 24.8K to 49.8K rows per second with write p90 0.34 times, and end to end from 27.8K to 33.2K rows per second with p90 0.95 times and 1.14 times the peak memory. Documents and query results are identical, including after a `kill -9` and a restart. **Format note:** WAL encoding 3 and bucket format 7. Encodings 1 and 2 stay readable, but v0.1.121 and older cannot read encoding 3, so after this release writes to a bucket, do not go back to an older binary (they now refuse to open it). See Round W17 in `docs/benchmarks.md`.
+
 ## [0.1.121] - 2026-12-02
 
 ### Changed

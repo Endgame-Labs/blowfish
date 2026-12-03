@@ -131,11 +131,11 @@ pub(crate) struct NamespaceState {
     pub schema: Schema,
     pub metric: DistanceMetric,
     /// Only the unindexed tail stays resident. Materialized views are query-local.
-    pub docs: BTreeMap<Id, std::sync::Arc<Document>>,
-    pub shadowed: BTreeSet<Id>,
+    pub docs: imbl::OrdMap<Id, std::sync::Arc<Document>>,
+    pub shadowed: imbl::OrdSet<Id>,
     /// The last tail entry that wrote or deleted each tail ID, so a publication can drop
     /// exactly the IDs it indexed without re-reading the WAL.
-    pub marks: BTreeMap<Id, u64>,
+    pub marks: imbl::OrdMap<Id, u64>,
     pub entries: Vec<TailEntry>,
     pub segments: Segments,
     /// The segments came from the compact reader copy of the manifest, which has no text headers
@@ -172,9 +172,9 @@ impl Default for NamespaceState {
             exists: false,
             schema: Schema::new(),
             metric: DistanceMetric::default(),
-            docs: BTreeMap::new(),
-            shadowed: BTreeSet::new(),
-            marks: BTreeMap::new(),
+            docs: Default::default(),
+            shadowed: Default::default(),
+            marks: Default::default(),
             entries: vec![],
             segments: Segments::default(),
             root_only: false,
@@ -198,12 +198,50 @@ impl Default for NamespaceState {
     }
 }
 /// Shared documents: cloning a namespace state must not deep-copy its tail.
-pub(crate) fn shared(docs: BTreeMap<Id, Document>) -> BTreeMap<Id, Arc<Document>> {
+pub(crate) fn shared(docs: BTreeMap<Id, Document>) -> imbl::OrdMap<Id, Arc<Document>> {
     docs.into_iter()
         .map(|(id, doc)| (id, Arc::new(doc)))
         .collect()
 }
+/// `retain` and `values_mut` for the persistent maps of a namespace's tail, which clone in
+/// constant time (a commit used to copy the whole tail to publish its state).
+pub(crate) trait OrdMapExt<K, V> {
+    fn retain(&mut self, keep: impl FnMut(&K, &V) -> bool);
+    fn each_value_mut(&mut self, f: impl FnMut(&mut V));
+}
+impl<K: Ord + Clone, V: Clone> OrdMapExt<K, V> for imbl::OrdMap<K, V> {
+    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        let drop: Vec<K> = self
+            .iter()
+            .filter(|(k, v)| !keep(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in drop {
+            self.remove(&key);
+        }
+    }
+    fn each_value_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        let keys: Vec<K> = self.keys().cloned().collect();
+        for key in keys {
+            if let Some(value) = self.get_mut(&key) {
+                f(value);
+            }
+        }
+    }
+}
 impl NamespaceState {
+    /// The tail documents as an ordinary map, for the consumers that walk every one of them
+    /// anyway (the copy is a small part of that walk).
+    pub(crate) fn docs_btree(&self) -> BTreeMap<Id, Arc<Document>> {
+        self.docs
+            .iter()
+            .map(|(id, doc)| (id.clone(), doc.clone()))
+            .collect()
+    }
+    /// The shadowed IDs as an ordinary set, for the consumers that visit each of them.
+    pub(crate) fn shadowed_btree(&self) -> BTreeSet<Id> {
+        self.shadowed.iter().cloned().collect()
+    }
     /// Everything but the tail documents, which writes pick out by ID.
     pub(crate) fn without_docs(&self) -> Self {
         self.skeleton(self.shadowed.clone())
@@ -211,17 +249,17 @@ impl NamespaceState {
     /// [`Self::without_docs`] for evaluating a write: a write never reads the shadowed set (it
     /// only grows it), and copying it would cost every commit the size of the whole tail.
     pub(crate) fn for_write(&self) -> Self {
-        self.skeleton(BTreeSet::new())
+        self.skeleton(Default::default())
     }
-    fn skeleton(&self, shadowed: BTreeSet<Id>) -> Self {
+    fn skeleton(&self, shadowed: imbl::OrdSet<Id>) -> Self {
         Self {
             seq: self.seq,
             exists: self.exists,
             schema: self.schema.clone(),
             metric: self.metric,
-            docs: BTreeMap::new(),
+            docs: Default::default(),
             shadowed,
-            marks: BTreeMap::new(),
+            marks: Default::default(),
             entries: self.entries.clone(),
             segments: self.segments.clone(),
             root_only: self.root_only,
@@ -250,9 +288,9 @@ impl NamespaceState {
     fn apply_owned(&mut self, b: WriteBatch, seq: u64) {
         self.exists = true;
         if self.schema.keys().any(|name| !b.schema.contains_key(name)) {
-            for doc in self.docs.values_mut() {
+            self.docs.each_value_mut(|doc| {
                 Arc::make_mut(doc).retain(|name, _| b.schema.contains_key(name));
-            }
+            });
         }
         self.schema = b.schema;
         self.metric = b.distance_metric;
@@ -283,9 +321,9 @@ impl NamespaceState {
     ) {
         self.exists = true;
         if self.schema.keys().any(|name| !b.schema.contains_key(name)) {
-            for doc in self.docs.values_mut() {
+            self.docs.each_value_mut(|doc| {
                 Arc::make_mut(doc).retain(|name, _| b.schema.contains_key(name));
-            }
+            });
         }
         self.schema = b.schema.clone();
         self.metric = b.distance_metric;
@@ -354,8 +392,15 @@ impl NamespaceState {
         let marks = std::mem::take(&mut self.marks);
         self.docs
             .retain(|id, _| marks.get(id).is_some_and(|m| *m > through));
-        self.shadowed
-            .retain(|id| marks.get(id).is_some_and(|m| *m > through));
+        let dropped: Vec<Id> = self
+            .shadowed
+            .iter()
+            .filter(|id| !marks.get(*id).is_some_and(|m| *m > through))
+            .cloned()
+            .collect();
+        for id in dropped {
+            self.shadowed.remove(&id);
+        }
         self.marks = marks.into_iter().filter(|(_, m)| *m > through).collect();
         self.entries.retain(|e| e.seq > through);
         self.tail_bytes = self.entries.iter().map(|e| e.bytes).sum();
@@ -1826,19 +1871,7 @@ struct Flight {
 /// The byte length of `entry` as JSON (what a replay records as its tail size), counted without
 /// building the bytes.
 fn serialized_size(entry: &WalEntry) -> u64 {
-    struct Count(u64);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len() as u64;
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, entry).expect("WAL serializes");
-    count.0
+    entry.json_len()
 }
 
 /// Operations that cannot be evaluated against in-flight groups: deletes, copies, and writes
@@ -2689,5 +2722,49 @@ mod commit_group_tests {
             [129, 130]
         );
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tail_sharing_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(first: u64, rows: u64) -> WalEntry {
+        let upserts = (first..first + rows)
+            .map(|i| serde_json::from_value(json!({"id": i, "text": format!("row {i}")})).unwrap())
+            .collect();
+        let now = chrono::Utc::now();
+        WalEntry::new(vec![bf_wal::WriteBatch {
+            upserts,
+            deletes: vec![Id::Uint(first)],
+            schema: Schema::new(),
+            distance_metric: Default::default(),
+            created_at: now,
+            updated_at: now,
+        }])
+    }
+
+    /// A published snapshot keeps its tail while the next commit is applied: the tail maps are
+    /// persistent, so applying a commit copies none of the earlier rows.
+    #[tokio::test]
+    async fn a_commit_does_not_change_the_snapshot_a_reader_holds() {
+        let published = Published::new(NamespaceState::default());
+        {
+            let mut state = published.lock().await;
+            state.replay_sized(1, entry(0, 100), 1);
+        }
+        let reader = published.load();
+        {
+            let mut state = published.lock().await;
+            state.replay_sized(2, entry(100, 100), 1);
+        }
+        assert_eq!(
+            (reader.docs.len(), reader.marks.len(), reader.seq),
+            (100, 100, 1)
+        );
+        let now = published.load();
+        assert_eq!((now.docs.len(), now.shadowed.len(), now.seq), (200, 200, 2));
+        assert!(now.docs.contains_key(&Id::Uint(100)) && !reader.docs.contains_key(&Id::Uint(150)));
     }
 }

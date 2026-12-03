@@ -25702,3 +25702,73 @@ Advisor idea: C58's pacing (background staging reads one at a time while any for
 | unpaced, pair 2 | 97 s | 152 / 199 | 138 | 143.3 |
 
 Unpaced, the tails land in 99 s instead of 172 s (means), but query latency does not move: p50 from 30 to 200 s is 161.7 against 162.9 ms, and the 15-minute mean is 152.8 against 154.2 ms, inside the plus or minus 12 percent spread between pairs. The premise did not reproduce: under load, v0.1.121's tails landed in 154 to 189 s, not 386 s, and on this instance a fully staged query (148 ms) is barely faster than a codes-staged one. Nothing was built, and the temporary switch was not kept.
+
+## Round W17: the commit path's ceiling (WAL encoding 3, counted sizes, and a tail that is not copied per commit): 2.0 times the ingest-alone rows per second and 1.19 times end to end
+
+W16 found bulk ingest capped by the commit path, with `wal.serialize` (123 ms) plus `wal.compress` (92 ms) five times the parse. Step 1 profiled it, and found that those two stages were not the only ceiling. Step 2 removed three costs; the third was the one that moved the rate.
+
+### Step 1: where the commit path's time goes
+
+`perf` is not usable on this kernel (no matching `linux-tools`), so the shares come from the stage timers and from isolated timers on one 5,000-row body of 1,024-dimension f16 vectors (`bf-wal/examples/w17_encode.rs`, release build, best of five, one thread, so no contention):
+
+| Step of `WalEntry::encode` (before) | ms |
+| --- | ---: |
+| base64-decode the f32 string of each vector | 28.7 |
+| f32 to f16 with the exactness check (scalar) | 20.2 |
+| base64-encode the f16 bytes | 6.5 |
+| `format!` plus `RawValue::from_string` (re-validates each string) | 8.0 |
+| serialize and assemble the JSON (the remainder of the total) | about 2 |
+| zstd 3 over the 13.8 MB of base64 text | 45.8 |
+| **Total** | **111** |
+
+In the server the same stages read 87 ms and 69 ms under 16 clients, because the cores are shared. Two more costs sat outside the serialize and compress timers: `serialized_size` re-serialized the whole 27 MB entry on the blocking pool to count its bytes (45 ms of CPU per body), and `commit.replay` was 17 ms at 300,000 rows and **40 ms at 800,000**.
+
+**Codecs on vector bytes versus text** (5,000 rows of 1,024-dimension f16, synthetic cluster-plus-noise vectors like W16's):
+
+| Input | zstd level | Ratio | ms |
+| --- | ---: | ---: | ---: |
+| raw f16 vector bytes (10.24 MB) | -3, -1 | 1.000 | 6.9 |
+| | 1 | 0.911 | 13.2 |
+| | 3 | 0.912 | 17.5 |
+| base64 f16 inside the JSON (13.77 MB) | -3, -1 | 1.000 | 11 |
+| | 1 | 0.743 | 18.9 |
+| | 3 | 0.737 | 45.8 |
+| repetitive text (142 MB) | 1 | 0.012 | 64 |
+| | 3 | 0.013 | 85 |
+
+Vectors barely compress: the 0.737 for base64 is base64's 25 percent overhead coming back out, not information, so raw f16 is the same size as today's compressed bytes (10.24 MB against 10.15 MB). Real embeddings have the same f16 mantissa noise. Text compresses 70 to 80 times, but a body has only a few hundred KB of it.
+
+**Why the rows per second did not move with the first fix.** With only the encode change (below), the CPU per body fell 20 percent and the rate stayed flat (27.3K against 27.5K rows per second): the serial section, not the parallel one, was the ceiling. Each commit runs under the namespace state's lock, and `Published::lock` hands out `Arc::make_mut` of a state that the published snapshot also holds, so **every commit deep-copied the whole unindexed tail** (the `docs`, `marks`, and `shadowed` maps) and then dropped the previous copy. Timed in isolation at one 5,000-row commit per step: 14 ms at 100,000 rows in the tail, 30 at 200,000, 70 at 700,000, plus 5 to 35 ms to drop the old copy. With indexing off the tail grows without a bound, so the ingest-alone ceiling falls as the load grows; with indexing on it is the tail between flushes (up to about 130,000 rows here).
+
+### Step 2: what shipped (no setting)
+
+1. **WAL encoding 3** (`bf-wal/src/raw.rs`). An entry with at least 1 MiB of f16 vector strings, every one exactly an f16 (the encoding-2 condition), is stored as: the entry's JSON with an empty string where each vector was (zstd 3, a few hundred KB), then the vector lengths, then the vectors as **one raw little-endian f16 block**. The block is zstd 1 compressed only when a 256 KiB sample of it shrinks below 0.85, so low-entropy data keeps compressing and the WAL is never more than 1.1 times what encoding 2 wrote. Packing decodes the base64 straight into f16 in 512-value chunks with the hardware f16 conversion and checks every value round-trips bit for bit. Smaller entries keep encodings 1 and 2, and readers accept all three. Corrupt frames (a count or length past the payload, an unknown codec byte, trailing bytes, a block that does not match its lengths) fail closed with `Error::Format`.
+2. **Counted sizes** (`WalEntry::json_len`). The engine's `serialized_size` and the tail reads' `json_len` counted the entry by serializing it into a counting writer. The f16 vector strings dominate a large entry and serialize as their length plus two quotes (base64 needs no escapes), so they are now counted from their length through one shared placeholder per distinct length. An entry with a string that would need an escape takes the plain count, and a test compares it with `serde_json::to_vec` for entries with and without vectors, with an escape, and for a tombstone. 25 ms per body became 3.8 ms (the guard scans the strings once, vectorized).
+3. **A tail that a commit does not copy** (`bf-engine`). `NamespaceState.docs`, `marks`, and `shadowed` are `imbl` persistent maps (`OrdMap` and `OrdSet`): cloning one is constant time and a commit shares every earlier row with the published snapshot. Replay at 800,000 rows in the tail is 2.4 ms and flat (it was 70), and dropping the old copy is 10 microseconds (it was 30 ms). The few consumers that walk the whole tail anyway (the indexer's flush, the BM25 tail gather, sparse and pattern tail scores, and the shadow-ID lookups) take an ordinary-map copy first, which is a small part of the walk.
+4. **Bucket format 7.** Older binaries cannot read encoding 3, so `BUCKET_FORMAT_VERSION` goes from 6 to 7, the same fence encoding 2 used: after v0.1.122 writes to a bucket, older releases refuse to open it. SPEC decision 26 requires the fence.
+
+### Measured (local, 8-vCPU VM, alternating arms, 16 clients, 5,000-row bodies of 1,024-dimension f16, PUT model 40 ms plus 250 MB/s per stream, file store, Rayon 8, Tokio 4, 4 GiB cache, 800,000 rows)
+
+Harness: `crates/blowfish/benches/w17_pairs.sh` and `w17_run.sh` (with `w16_gen.py` and `w16_put_delay.patch`, applied to `bf-storage` for the run and never committed). Four other workers were running on EC2 and the VM carried a light load.
+
+| Load | Arm | Rows per second | Write p50 / p90, ms | Server CPU, s | Peak RSS, GB |
+| --- | --- | --- | --- | --- | --- |
+| Ingest alone (indexing off, no window) | base | 29,103, 19,795, 25,407 | 2,350 / 4,087; 3,504 / 8,103; 2,866 / 4,647 | 68.8, 76.0, 74.7 | 6.6 |
+| | encode only (3 runs) | 27,270, 29,339, 23,158 | 2,961 / 4,040; 2,538 / 3,769; 2,815 / 5,736 | 58.6, 56.9, 59.3 | 6.5 |
+| | W17 | 53,900, 48,090, 47,276 | 1,326 / 1,738; 1,530 / 1,903; 1,596 / 2,020 | 37.8, 38.0, 39.0 | 6.2 |
+| End to end (indexing on, default window) | base | 28,357, 26,759, 28,349 | 2,639 / 3,659; 2,815 / 3,984; 2,677 / 3,330 | 123.7, 121.6, 115.0 | 3.65 to 3.77 |
+| | W17 | 34,458, 34,028, 31,145 | 2,125 / 3,122; 2,027 / 3,450; 2,377 / 3,802 | 94.6, 97.0, 95.0 | 4.12 to 4.27 |
+
+- **Ingest alone: 2.0 times** (mean 49.8K against 24.8K rows per second; every pair is at least 1.85 times), write p90 0.34 times (mean 1.89 against 5.61 s), server CPU 0.52 times. The encode change alone is 1.0 times: the tail copy was the serial ceiling.
+- **End to end: 1.19 times** (mean 33.2K against 27.8K), write p90 0.95 times (mean 3.46 against 3.66 s, with one pair slightly above its base), server CPU 0.79 times. The indexer is the limit here, so W16's overlapped flush (not merged) is the next lever.
+- **Stage timers (means, ingest alone):** `wal.serialize` 82 to 111 became 34 to 66 ms, `wal.compress` 65 to 83 became 7 to 9, `commit.replay` 38 to 53 became 3 to 4.
+- **Peak RSS:** 1.14 times end to end (the persistent maps cost more per row than `BTreeMap`) and 0.94 times with indexing off (fewer copies), well under the 8 GB cap.
+- **Payload size:** 10,264,001 bytes against 10,154,201 for one body (1.011 times, bar 1.1).
+
+**Identity.** After the same 200,000-row load, `w17_verify.py` (count, the first 1,200 IDs ascending, an ID range, an ID `In` filter, every attribute of 26 documents, and the ANN top 10 of ten rows) is **byte-identical** between the base and W17 binaries, and also after a `kill -9` and a restart that rebuilt the state from the encoding-3 WAL slots (10.26 MB each).
+
+**Crash safety is unchanged:** the slot and payload protocol is untouched (payload PUT, then the conditional slot create), and an encoding-3 payload decodes only when every length checks out.
+
+### Against the bars
+
+At least 1.25 times ingest-alone rows per second: **met (2.0 times)**. At least 1.15 times end to end at 16 clients: **met (1.19 times)**, a narrow margin on a shared VM (pairs at 1.21, 1.27, and 1.10 times). Write p90 no worse: **met** (0.34 and 0.95 times). WAL size within 1.1 times: **met (1.011)**. Documents and query results identical: **met**. No new setting: **met**. Tests: encoding 3 round trip bit for bit (signed zero, subnormals, extremes, NaN falling back), encodings 1 and 2 still decode, compressible blocks compress, an entry that does not pack exactly takes encoding 1 or 2, corrupt frames fail closed, `json_len` equals `serde_json::to_vec`, a slot written and read through `Wal`, and a reader's snapshot is unchanged by the next commit.
