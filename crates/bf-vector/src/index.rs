@@ -1630,7 +1630,7 @@ mod g55_scan {
         let mut gauss = move || -> f32 {
             let u = |r: &mut crate::rabitq::Rng| (r.next() >> 11) as f64 / (1u64 << 53) as f64;
             let (a, b) = (u(&mut rng).max(1e-12), u(&mut rng));
-            ((-2. * a.ln()).sqrt() * (6.283185307 * b).cos()) as f32
+            ((-2. * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
         };
         let centers: Vec<Vec<f32>> = (0..300)
             .map(|_| (0..dims).map(|_| gauss() * 0.7).collect())
@@ -1723,12 +1723,11 @@ mod g55_scan {
                 "{clients:2} clients serial       {:7.0} q/s",
                 many(clients, &serial)
             );
-            for parts in [4usize] {
-                println!(
-                    "{clients:2} clients rayon x{parts}     {:7.0} q/s",
-                    many(clients, &|qi| split(qi, parts))
-                );
-            }
+            let parts = 4;
+            println!(
+                "{clients:2} clients rayon x{parts}     {:7.0} q/s",
+                many(clients, &|qi| split(qi, parts))
+            );
         }
     }
 }

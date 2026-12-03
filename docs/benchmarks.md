@@ -26204,7 +26204,7 @@ Findings:
 - Both big kernels run at the same speed over 256 MB of codes as over an L2-sized buffer (33 against 30 to 35 ns/row,
   and 8.1 against 8.0 ns/row), so they are compute-bound on Graviton3 too, not memory-bound.
 - Summing the gains (reset, batched dots, nothing found for `block_sums`) gives at most about 1.05 times on the IVF path,
-  under the round's 1.1 times bar. I did not implement the kernels for merge.
+  under the round's 1.1 times bar. Only the bit-identical NEON `reset` stays in the tree (with tests and the benchmarks); the batched `dots` is a prototype in the benchmark only, because it is slower on the M4.
 - One warm query across cores (synthetic 100k by 1,024 IVF index, 48 probes, scan stage only, rayon over probe batches):
   on the c7g (4 cores) 1 client went from 0.45 ms serial to 0.32 ms with 2 parts and 0.25 ms with 4. With 16 clients
   serial scan gave 7,941 q/s and the 4-way split 5,093 q/s (a 36 percent loss). On the M4 (10 cores) the scan is so short

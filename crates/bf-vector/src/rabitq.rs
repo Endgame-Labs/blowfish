@@ -526,83 +526,8 @@ impl PlaneQuery {
             // SAFETY: the features were detected, and each row holds `words * 8` bytes.
             return unsafe { self.dots_avx512(bits, rows, padded, &mut f) };
         }
-        #[cfg(target_arch = "aarch64")]
-        if self.words.is_multiple_of(2) && width == self.words * 8 {
-            return self.dots_neon(bits, rows, padded, &mut f);
-        }
         for n in 0..rows {
             f(n, self.dot(&bits[n * width..(n + 1) * width], padded));
-        }
-    }
-
-    /// [`Self::dots`] with NEON, four rows at a time so that each plane's 16 bytes are loaded
-    /// once for four codes. The bit counts are exact integers, so each value is bit-identical
-    /// to [`Self::signed_dot`]'s.
-    #[cfg(target_arch = "aarch64")]
-    fn dots_neon(&self, bits: &[u8], rows: usize, padded: usize, f: &mut impl FnMut(usize, f64)) {
-        use std::arch::aarch64::*;
-        const R: usize = 4;
-        let (words, width) = (self.words, self.words * 8);
-        assert!(bits.len() >= rows * width && words.is_multiple_of(2));
-        assert!(self.planes.len() >= QUERY_BITS * words);
-        let root = (padded as f64).sqrt();
-        let finish = |weighted: u64, ones: u64| {
-            (2. * (self.delta * weighted as f64 + self.vmin * ones as f64) - self.sum) / root
-        };
-        let mut n = 0;
-        while n + R <= rows {
-            // SAFETY: NEON is mandatory on AArch64. Every code load reads 16 bytes of rows
-            // `n..n + R` (inside `bits`, as asserted above), and every plane load 16 bytes
-            // of a plane (`words` words).
-            let (weighted, ones) = unsafe {
-                let mut ones = [vdupq_n_u16(0); R];
-                // Per row, planes 0..4 and 4..8 are combined in bytes (at most 8 * 15 = 120 per
-                // lane, so they cannot overflow) before they widen into 16-bit lanes.
-                let mut low = [vdupq_n_u16(0); R];
-                let mut high = [vdupq_n_u16(0); R];
-                let two = vdupq_n_u8(2);
-                for chunk in 0..words / 2 {
-                    let code: [uint8x16_t; R] = std::array::from_fn(|r| {
-                        vld1q_u8(bits.as_ptr().add((n + r) * width + chunk * 16))
-                    });
-                    for r in 0..R {
-                        ones[r] = vpadalq_u8(ones[r], vcntq_u8(code[r]));
-                    }
-                    let count = |j: usize, r: usize| {
-                        let plane =
-                            vld1q_u8(self.planes.as_ptr().add(j * words + chunk * 2).cast::<u8>());
-                        vcntq_u8(vandq_u8(code[r], plane))
-                    };
-                    for r in 0..R {
-                        let mut s = count(3, r);
-                        for j in (0..3).rev() {
-                            s = vmlaq_u8(count(j, r), s, two);
-                        }
-                        low[r] = vpadalq_u8(low[r], s);
-                        let mut s = count(7, r);
-                        for j in (4..7).rev() {
-                            s = vmlaq_u8(count(j, r), s, two);
-                        }
-                        high[r] = vpadalq_u8(high[r], s);
-                    }
-                }
-                let weighted: [u64; R] = std::array::from_fn(|r| {
-                    u64::from(vaddlvq_u16(low[r])) + (u64::from(vaddlvq_u16(high[r])) << 4)
-                });
-                let ones: [u64; R] = std::array::from_fn(|r| u64::from(vaddlvq_u16(ones[r])));
-                (weighted, ones)
-            };
-            for r in 0..R {
-                f(n + r, finish(weighted[r], ones[r]));
-            }
-            n += R;
-        }
-        while n < rows {
-            f(
-                n,
-                self.signed_dot_neon(&bits[n * width..(n + 1) * width], padded),
-            );
-            n += 1;
         }
     }
 
@@ -1192,6 +1117,7 @@ mod tests {
     }
 
     /// Prototype: `R` rows per pass, one 16-bit accumulator per plane (as the one-row kernel).
+    #[allow(clippy::needless_range_loop)]
     #[cfg(target_arch = "aarch64")]
     fn dots_proto<const R: usize>(
         plane: &PlaneQuery,
