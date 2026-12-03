@@ -26836,3 +26836,31 @@ That is 6.5 times less source read, 1.9 times sooner for the first pass, and 1.7
 **The gap list against Qdrant, for a follow-up round** (graph on, eventual, 16 clients; q/s as a share of Qdrant's NB1 number): `len_bucket < 50` 64 percent, `lang = de` 17 percent (**the weakest**), `bucket < 50` 43 percent, `bucket < 10` 55 percent, `bucket = 7` 94 percent, `lang = de and bucket < 50` 82 percent, from the final-binary run (which makes `bucket = 7` and `lang = de and bucket < 50` the two within reach of Qdrant's number). What the filtered walk does on `lang = de`: 20 percent of the rows is above the 1-in-8 share (12.5 percent) that the code scan serves, so the query takes the post-filtered walk (`walk_beam`: a beam of `40 x k x rows / allowed`, here 2,000, wider than the 363 the graph calibrated for). The filter is correlated with the vectors, so for the 80 percent of queries whose nearest rows are in another language, fewer than `k` of the 2,000 beam rows pass, the walk returns `None`, and the query runs the default-probe IVF path on top of the wasted walk (p50 6.3 ms but p90 28.6 ms, 305 q/s, recall 0.983 against IVF's 1.000). Ideas for the follow-up: stop the walk at once when the first beam shows too few survivors, and send those queries to a code scan of the 200,000 allowed rows (the scan's cap is 1 in 8 of the graph, so its limit would have to move to about 1 in 4 for this filter) instead of the IVF probes; or seed the walk from the nearest allowed cluster centers.
 
 Cost: two m7gd.2xlarge boxes, 57 and 42 minutes (about $0.75 in all). The instances, volumes, key pairs, security groups, and S3 prefix are deleted.
+
+## Round RK1: a larger exact-rerank shortlist does not let the beam shrink (EC2; measure only, stopped at step 1)
+
+**Question.** `plan(k, calibrated)` fixes the exact f16 rerank shortlist at 30 for every `k` up to 30, while the calibration raises the beam (`ef`) to 290 to 408. If the SQ8 distances only scramble the *order* inside the beam, a shortlist of 48 to 128 would let `ef` fall by half or more for the same recall@10. Kill line: required `ef` drops by less than 25 percent at a shortlist of 96.
+
+**Method.** `crates/bf-vector/examples/rk1_sweep.rs` builds the production graph in process from the corpus file (same builder, degree, and quantization as the engine) and sweeps `ef` (14 values from 32 to 512) against shortlist {30, 48, 64, 96, 128} on one thread, three passes, k = 10. Recall@10 is against exact truth. CPU is the walk (`candidates`) plus an in-memory exact f16 rerank. NQ: 2,681,468 rows, 3,452 queries. NB1: 1,000,000 rows, 500 queries, unfiltered (`truth_all`). One m7gd.2xlarge (Ubuntu 24.04 arm64), 8 build workers.
+
+**Result: recall@10 does not depend on the shortlist at all.** At every one of the 14 `ef` values, on both datasets, all five shortlists return the same recall to five decimals. The required `ef` for any recall target is therefore the same at a shortlist of 96 as at 30: a drop of 0 percent against the 25 percent kill line. The true neighbors that the beam holds are already inside the SQ8 top 30; the misses are neighbors the walk never reached. A bigger shortlist only adds rerank cost (about 1.3 microseconds per row, so +86 microseconds at 96) on top of a walk that is unchanged.
+
+| `ef` | NB1 recall@10 | NB1 walk (us) | NQ recall@10 | NQ walk (us) | SQ8 scores per query (NB1, NQ) |
+|---|---|---|---|---|---|
+| 48 | 0.9456 | 224 | 0.9652 | 247 | 548, 518 |
+| 64 | 0.9604 | 272 | 0.9729 | 294 | 662, 618 |
+| 96 | 0.9764 | 365 | 0.9806 | 396 | 868, 808 |
+| 128 | 0.9832 | 447 | 0.9858 | 490 | 1060, 993 |
+| 200 | 0.9900 | 645 | 0.9900 | 714 | 1479, 1397 |
+| 290 | 0.9948 | 869 | 0.9926 | 970 | 1984, 1893 |
+| 363 | 0.9962 | 1040 | 0.9939 | 1194 | 2366, 2288 |
+| 408 | 0.9964 | 1150 | 0.9946 | 1324 | 2610, 2531 |
+| 512 | 0.9980 | 1400 | 0.9956 | 1630 | 3133, 3087 |
+
+Rerank cost per query at shortlist 30, 48, 64, 96, and 128: about 40, 62, 82, 123, and 162 microseconds (in memory; the engine's rerank also reads slab rows, so it is dearer). Recall is the same in each case, so the minimum-CPU pair that matches today's recall is today's pair (shortlist 30) at every `ef`. The whole sweep is in `rk1_sweep`'s output format (`ef shortlist recall10 evals nav_us rerank_us total_us`), reproduced by `rk1_sweep DATA CORPUS_NPY TRUTH_NPY`.
+
+**Where the CPU is.** At `ef` 363 the walk is 1.04 ms (NB1) and 1.19 ms (NQ) per query against 40 microseconds of rerank at shortlist 30, so rerank is 3 to 4 percent of a query and shrinking it cannot matter either. Reaching a given recall costs beam width, because recall climbs slowly with `ef` (NB1: 0.9604 at 64, 0.9900 at 200, 0.9962 at 363, 0.9980 at 512). The walk already scores only about 2,300 to 2,500 of the roughly 17,000 edges it sees at `ef` 363 (the one-bit Hamming screen rejects the rest), which is also why Sol's note (score a candidate only after two expanded neighbors point to it) has little left to remove. I did not build it: the kill line says to stop, and nothing in step 1 left room.
+
+**Decision.** Stopped at step 1. No engine change, no setting, no CHANGELOG line. `RERANK = 30` stays. The only code kept is the `rk1_sweep` example. The step 2 paired HTTP measurement was not run because there was no candidate to pair.
+
+Cost: one m7gd.2xlarge on demand for 24 minutes (about $0.20). The instance, volume, key pair, and security group are deleted, and nothing was left in the bucket.
