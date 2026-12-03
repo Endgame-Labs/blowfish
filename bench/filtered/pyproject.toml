@@ -1,0 +1,17 @@
+[project]
+name = "blowfish-bench-filtered"
+version = "0.1.0"
+description = "NB1: filtered vector search across selectivity"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.1", "pyarrow>=18"]
+
+[dependency-groups]
+others = [
+  "qdrant-client==1.20.0",
+  "lancedb==0.41.0",
+  "boto3>=1.35",
+  "psycopg[binary]>=3.2",
+  "opensearch-py>=2.8",
+  "orjson",
+  "requests",
+]
