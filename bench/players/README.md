@@ -35,3 +35,11 @@ Results are in `docs/benchmarks.md`, section "PL1".
 latency and throughput parts, and a result digest (`digest.py`), and keeps the metrics, `memory.stat`, and `smaps_rollup` of
 each phase in `~/results/mc1/LABEL/`. It reads `~/.pl_env` (`PL_BUCKET`, `PL_PREFIX`, `BLOWFISH_SINGLE_WRITER=true`); wait 35
 seconds between runs, because single-writer mode keeps its lease for 30. Results are in `docs/benchmarks.md`, "Round MC1".
+
+## MC1b: the compiled tier beside BM25 and hybrid under a memory cap
+
+`mc1b_hybrid.sh LABEL MEM_GIB` starts blowfish (`BF_BIN` picks the binary) in a cgroup of `MEM_GIB` on the NB2 store (`title` and
+`text` full-text plus `vector`, loaded with `bench/hybrid/load.py`), runs `bench/hybrid/measure.py` for the `bm25` and `hybrid`
+shapes (400 latency and 1,000 throughput queries, 16 clients, ids only), and keeps `memory.events` and the cgroup's `memory.stat`.
+A server killed for memory shows up as a refused connection and an empty `memory.stat`; check `journalctl -k` for the kill.
+The vector bars use `mc1_run.sh` on the same store. Results are in `docs/benchmarks.md`, "Round MC1b".

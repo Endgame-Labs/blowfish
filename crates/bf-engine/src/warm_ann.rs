@@ -188,10 +188,13 @@ impl WarmTier {
         if crate::query_worker::is_reactor() {
             return None;
         }
-        let room = read_cache::view_capacity();
-        if room == 0 {
+        // `capacity` is what the cache can ever give a view; `room` is what it can give now,
+        // beside the general entries in use. Only capacity makes a refusal final.
+        let capacity = read_cache::view_capacity();
+        if capacity == 0 {
             return None;
         }
+        let room = read_cache::view_room();
         let seen = read_cache::get::<Seen>(key, 0)
             .or_else(|| read_cache::insert_once(key, 64, Seen(AtomicU8::new(0))))?;
         if seen.0.load(Ordering::Relaxed) == 2
@@ -225,15 +228,23 @@ impl WarmTier {
         // what is left of the view budget instead of the whole tier being refused: the codes
         // alone are what make a query fast, and a miss only falls back to the ordinary reader.
         let code_bytes = CompiledTier::code_bytes(&directory);
-        let vector_budget = if code_reservation.saturating_add(all_vectors) <= room {
-            all_vectors.max(code_bytes)
-        } else {
-            code_bytes.min(room.saturating_sub(code_reservation))
+        let fit = |room: u64| {
+            if code_reservation.saturating_add(all_vectors) <= room {
+                all_vectors.max(code_bytes)
+            } else {
+                code_bytes.min(room.saturating_sub(code_reservation))
+            }
         };
+        if listed != total || total <= 2048 || fit(capacity) == 0 {
+            seen.0.store(2, Ordering::Relaxed);
+            return None;
+        }
+        // Not now: hot general entries (a hybrid query's text readers) leave no room. Retried
+        // on a later query, once they are no longer in use.
+        let vector_budget = fit(room);
         let sparse = vector_budget < all_vectors;
         let reservation = code_reservation.saturating_add(vector_budget);
-        if listed != total || total <= 2048 || vector_budget == 0 || reservation > room {
-            seen.0.store(2, Ordering::Relaxed);
+        if vector_budget == 0 {
             return None;
         }
         // The compiled view is expensive to build: build it only if the cache would keep it
