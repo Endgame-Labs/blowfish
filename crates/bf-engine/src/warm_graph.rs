@@ -2869,7 +2869,7 @@ pub(crate) fn walk_eligible(
         })
 }
 /// The beam the calibration serves unfiltered queries at.
-fn c_calibrated(entry: &Entry) -> usize {
+fn calibrated_beam(entry: &Entry) -> usize {
     let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
     c.quality.serving.unwrap_or(c.quality.trial)
 }
@@ -2945,9 +2945,12 @@ pub(crate) async fn walk(
     };
     let rows = entry.graph.len() as u64;
     let ef = if mask.len().saturating_mul(PILOT_SHARE as u64) <= rows {
-        let passes = pilot_passes(&entry, vector, &mask)?;
+        // Like the walk itself, a pilot that cannot run declines to the filtered path.
+        let Ok(passes) = pilot_passes(&entry, vector, &mask) else {
+            return Ok(None);
+        };
         let scan_ok = scan_eligible(state, attribute, set, vector, k, &mask);
-        match pilot_beam(k, mask.len(), c_calibrated(&entry), ef, passes, scan_ok) {
+        match pilot_beam(k, mask.len(), calibrated_beam(&entry), ef, passes, scan_ok) {
             Some(ef) => ef,
             None => return Ok(None),
         }
@@ -3616,11 +3619,9 @@ pub(crate) struct TierCost {
 /// outermost meter counts them), so only the record carries them.
 pub(crate) async fn meter_tier<T>(
     tier: usize,
-    rows: u64,
     allowed: Option<u64>,
     stage: impl std::future::Future<Output = T>,
 ) -> T {
-    let _ = rows;
     let Some(context) = read_cache::context() else {
         return stage.await;
     };

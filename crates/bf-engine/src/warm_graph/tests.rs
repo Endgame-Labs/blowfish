@@ -2299,7 +2299,7 @@ async fn a_tiers_vector_stage_is_metered_on_its_own() {
     let (total, costs) = (context.cpu_nanos.clone(), context.tier_costs.clone());
     read_cache::scope(context, async {
         for tier in [0usize, 1] {
-            meter_tier(tier, 1_000, Some(10), async move {
+            meter_tier(tier, Some(10), async move {
                 // The tier's own work, then a worker's share added through the scoped context.
                 let started = thread_cpu();
                 while thread_cpu() - started < 0.02 {}

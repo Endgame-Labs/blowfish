@@ -360,7 +360,7 @@ fn from_tiers<'a>(
                 let matching = allowed
                     .as_deref()
                     .map(|a| filtered_tier_mask(set, at, a).len());
-                crate::warm_graph::meter_tier(tier, set.rows(), matching, async move {
+                crate::warm_graph::meter_tier(tier, matching, async move {
                     from_slabs(
                         store,
                         state,
