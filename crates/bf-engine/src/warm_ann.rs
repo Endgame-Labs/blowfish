@@ -82,6 +82,8 @@ pub(crate) struct WarmTier {
     ready: AtomicBool,
     gate: Gate,
     pub rows: usize,
+    /// The tier's memory stays charged to the cache until the last query using it is done.
+    _charge: read_cache::ViewReservation,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
 }
@@ -248,10 +250,10 @@ impl WarmTier {
             return None;
         }
         // The compiled view is expensive to build: build it only if the cache would keep it
-        // (hot entries that do not leave room, such as a hybrid query's text readers, win).
-        if !read_cache::admits_view(attribute, key, reservation) {
-            return None;
-        }
+        // (hot entries that do not leave room, such as a hybrid query's text readers, win). The
+        // reservation charges the build as it runs, and allows one build per namespace attribute.
+        let family = read_cache::view_family(attribute, key);
+        let charge = read_cache::reserve_view(&family, key, reservation)?;
         let codes = match CompiledTier::new(directory) {
             Ok(codes) => codes,
             Err(_) => {
@@ -287,10 +289,10 @@ impl WarmTier {
             trimming: AtomicBool::new(false),
         });
         read_cache::insert_view(
-            attribute,
+            &charge.clone(),
             key,
-            reservation,
-            Self {
+            Arc::new(Self {
+                _charge: charge,
                 codes,
                 vectors,
                 bulk,
@@ -300,7 +302,7 @@ impl WarmTier {
                 rows: total,
                 #[cfg(test)]
                 hits: std::sync::atomic::AtomicUsize::new(0),
-            },
+            }),
         )
     }
 

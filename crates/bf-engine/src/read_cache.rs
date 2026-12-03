@@ -2,7 +2,7 @@
 use bf_storage::CacheStats;
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -26,10 +26,16 @@ struct Entries {
     /// of a view of that family at least that large is refused again, without scanning, until the
     /// recent window has moved a quarter of its length (older entries then count as stale).
     refused: Option<(u64, u64, String)>,
-    /// The clock when the pool's views were last dropped to give the general LRU its room back
-    /// (see [`DecodedCache::general_cap`]): no view is admitted again for a while.
-    dropped_at: Option<u64>,
-    /// Whether `bytes` counts against the process's foreground memory (the view pool does: see
+    /// Views being built, by family: the reservation's id and bytes. One build per family.
+    pending: HashMap<String, (u64, u64)>,
+    next_reservation: u64,
+    /// The recently used general entries the view pool's room denied since the clock when the
+    /// count began, and their bytes (see [`DecodedCache::pressure`]). General pool only.
+    pressed: (u64, HashSet<Key>, u64),
+    /// Bytes charged to the pool: every live [`ViewReservation`] (a build in progress, a
+    /// resident view, or one dropped from the pool that a query still holds).
+    held: u64,
+    /// Whether the pool counts against the process's foreground memory (the view pool does: see
     /// [`Entries::sync`]).
     account: bool,
     charged: u64,
@@ -41,19 +47,58 @@ impl Entries {
         entries
     }
     /// Make the process-wide foreground charge (which the warm graph and slab builds plan
-    /// against) equal this pool's resident bytes. Call after every change to `bytes`.
+    /// against) equal the bytes held. Call after every change to `held`.
     fn sync(&mut self) {
-        if self.account && self.charged != self.bytes {
-            crate::warm_graph::charge_foreground(self.bytes as i64 - self.charged as i64);
-            self.charged = self.bytes;
+        if self.account && self.charged != self.held {
+            crate::warm_graph::charge_foreground(self.held as i64 - self.charged as i64);
+            self.charged = self.held;
         }
     }
 }
 impl Drop for Entries {
     fn drop(&mut self) {
-        self.bytes = 0;
+        self.held = 0;
         self.sync();
     }
+}
+/// The memory of a complete resident view, charged from before it is built until the last
+/// reference to it drops. A build in progress, a view a newer version replaced, and one dropped
+/// from the pool that a query still holds all use memory, so the charge outlives the pool's
+/// entry. The view embeds its reservation (a clone) so that it lives exactly as long.
+#[derive(Clone)]
+pub(crate) struct ViewReservation(Arc<Held>);
+struct Held {
+    pool: std::sync::Weak<Mutex<Entries>>,
+    family: String,
+    id: u64,
+    bytes: u64,
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let mut pool = pool.lock().expect("decoded view lock");
+        if pool
+            .pending
+            .get(&self.family)
+            .is_some_and(|p| p.0 == self.id)
+        {
+            pool.pending.remove(&self.family);
+        }
+        pool.held -= self.bytes;
+        pool.sync();
+    }
+}
+/// What a view of `attribute` under the tier object `key` is a version of: the namespace
+/// (`ns/<name>/...` in an object key) and the attribute. Two namespaces that both index
+/// `"vector"` are different families; a reindex of one (a new object key) is the same family.
+pub(crate) fn view_family(attribute: &str, key: &str) -> String {
+    let namespace = key
+        .strip_prefix("ns/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or(key);
+    format!("{namespace}\0{attribute}")
 }
 /// A complete view larger than a quarter of a pool of `budget` bytes.
 fn is_large(budget: u64, bytes: u64) -> bool {
@@ -381,9 +426,6 @@ impl PredicateColumns {
 /// this many cache accesses. A hot working set that does not fit beside it (the text readers of
 /// a hybrid query) would otherwise evict it and be evicted by it on every query, losing both.
 const RECENT_ACCESSES: u64 = 1024;
-/// How many view-pool accesses (a query on a namespace with a tier makes one) pass before a view
-/// dropped for entries in use is admitted again.
-const VIEW_COOLDOWN: u64 = 16 * RECENT_ACCESSES;
 impl DecodedCache {
     /// `budget` bytes in all: three eighths for the general LRU, a quarter for clusters,
     /// a sixth for resident WAL vectors, an eighth for text counts, and a twelfth shared by columns and predicates.
@@ -476,8 +518,8 @@ impl DecodedCache {
         let views = std::mem::take(&mut v.values);
         v.bytes = 0;
         v.refused = None;
-        v.sync();
         drop(v);
+        // Each view's reservation releases its charge when the last query holding it is done.
         drop(views);
         self.clusters.clear();
         self.columns.clear();
@@ -526,8 +568,9 @@ impl DecodedCache {
     pub(crate) fn view_room(&self) -> u64 {
         self.view_budget.saturating_sub(self.recent_general_bytes())
     }
-    /// Release every view, and keep new ones out for a while (`VIEW_COOLDOWN` accesses of the
-    /// view pool): a tier rebuilt at once would only be dropped again.
+    /// Release every view from the pool (queries that hold one keep it, and its charge, until
+    /// they finish). No cooldown follows: `reserve_view` refuses a view while the entries that
+    /// made the pool drop it are still in use, and that recency window is the hysteresis.
     fn drop_views(&self) {
         let mut views = self.views.lock().expect("decoded view lock");
         if views.values.is_empty() {
@@ -536,17 +579,18 @@ impl DecodedCache {
         let dropped = std::mem::take(&mut views.values);
         views.bytes = 0;
         views.refused = None;
-        views.dropped_at = Some(views.clock);
-        views.sync();
         drop(views);
         drop(dropped);
     }
     /// Evict the general LRU's least recently used entries down to its current cap (after a view
-    /// took part of the shared allowance).
+    /// reservation took part of the shared allowance). The cap is read under the entries lock.
+    /// No recency rule is needed here: `reserve_view` admitted the view beside the entries in
+    /// use, and the reservation holds its room from then on, so entries used since are limited
+    /// by the cap as they are inserted, not evicted by an install seconds later.
     fn trim_general(&self) {
-        let cap = self.general_cap();
         let mut retired = Vec::new();
         let mut entries = self.entries.lock().expect("decoded cache lock");
+        let cap = self.general_cap();
         while entries.bytes > cap {
             let Some(oldest) = entries
                 .values
@@ -568,9 +612,10 @@ impl DecodedCache {
     pub(crate) fn general_budget(&self) -> u64 {
         self.budget
     }
-    /// Bytes resident in the view pool, across every scope.
+    /// Bytes charged to the view pool across every scope: views being built, resident, and
+    /// dropped but still held by a query.
     pub(crate) fn view_bytes(&self) -> u64 {
-        self.views.lock().expect("decoded view lock").bytes
+        self.views.lock().expect("decoded view lock").held
     }
     /// A resident view of the current scope, or `None`.
     pub(crate) fn view<T: Any + Send + Sync>(&self, key: &str) -> Option<Arc<T>> {
@@ -582,27 +627,25 @@ impl DecodedCache {
         entry.used = used;
         entry.value.clone().downcast().ok()
     }
-    /// Reserve a complete resident view of `bytes` atomically (see [`Self::view_budget`]);
-    /// concurrent callers share one winner. A view larger than the pool is not kept. `family`
-    /// names what the view is a version of: installing it drops the family's other versions.
+    /// Keep a complete resident view (the value embeds `reservation`, made by
+    /// [`Self::reserve_view`], so its memory stays charged while anything holds it). Concurrent
+    /// callers share one winner. Installing drops the family's other versions from the pool.
     pub(crate) fn install_view<T: Any + Send + Sync>(
         &self,
-        family: &str,
+        reservation: &ViewReservation,
         key: &str,
-        bytes: u64,
         value: Arc<T>,
     ) -> Arc<T> {
-        let family = self.key(family);
+        let held = &reservation.0;
         let (kept, _) = self.install_in(
             &self.views,
-            self.view_budget,
+            Some(self.view_budget),
             key,
-            bytes,
+            held.bytes,
             value,
             true,
-            Some(family),
+            Some((held.family.clone(), held.id)),
         );
-        self.trim_general();
         kept
     }
     fn insert<T: Any + Send + Sync>(&self, key: &str, bytes: u64, value: Arc<T>) {
@@ -613,13 +656,13 @@ impl DecodedCache {
     /// total now exceeds the budget. Does nothing if the key holds a different value or none, and
     /// leaves the charge alone if `bytes` alone cannot fit.
     pub(crate) fn recharge<T: Any + Send + Sync>(&self, key: &str, ptr: usize, bytes: u64) {
+        let key = (TypeId::of::<T>(), self.key(key));
+        let mut retired = Vec::new();
+        let mut entries = self.entries.lock().expect("decoded cache lock");
         let cap = self.general_cap();
         if bytes > cap {
             return;
         }
-        let key = (TypeId::of::<T>(), self.key(key));
-        let mut retired = Vec::new();
-        let mut entries = self.entries.lock().expect("decoded cache lock");
         entries.clock += 1;
         let used = entries.clock;
         let Some(entry) = entries.values.get_mut(&key) else {
@@ -649,50 +692,76 @@ impl DecodedCache {
         // Large values drop outside the lock, as in `install`.
         drop(retired);
     }
-    /// Whether a complete view of `bytes` (a version of `family`, under `key`) would be admitted
-    /// to the view pool now: it fits beside the views and the general entries used within the
-    /// last `RECENT_ACCESSES` accesses, once the family's other versions (which its install
-    /// replaces) are gone. Callers
-    /// build an expensive view only when it would be kept.
-    pub(crate) fn admits_view(&self, family: &str, key: &str, bytes: u64) -> bool {
+    /// Reserve room for a complete view of `bytes` (a version of `family`, to be installed under
+    /// `key`) before building it, or `None` when it would not be kept. It is kept when it fits
+    /// beside the other views, the other builds in progress, and the general entries used within
+    /// the last `RECENT_ACCESSES` accesses, once the family's other versions (which its install
+    /// replaces) are gone. The reservation is charged at once, so a build in progress counts
+    /// against foreground memory, and the general LRU shrinks to leave its room. One build per
+    /// family at a time, and none while a slab build runs (it sized its slabs against the views
+    /// resident when it began, so a view admitted since would overshoot its memory).
+    pub(crate) fn reserve_view(
+        &self,
+        family: &str,
+        key: &str,
+        bytes: u64,
+    ) -> Option<ViewReservation> {
         let budget = self.view_budget;
         if bytes > budget || budget == 0 {
-            return false;
+            return None;
         }
-        if !is_large(budget, bytes) {
-            return true;
-        }
-        let recent = self.recent_general_bytes();
         let family = self.key(family);
         let key = self.key(key);
+        let recent = self.recent_general_bytes();
         let mut views = self.views.lock().expect("decoded view lock");
-        if views
-            .dropped_at
-            .is_some_and(|at| views.clock < at + VIEW_COOLDOWN)
-        {
-            return false;
+        if views.pending.contains_key(&family) {
+            return None;
         }
-        if let Some((refused, at, who)) = &views.refused
-            && *who == family
-            && bytes >= *refused
-            && views.clock < at + RECENT_ACCESSES / 4
-        {
-            return false;
+        if is_large(budget, bytes) {
+            if let Some((refused, at, who)) = &views.refused
+                && *who == family
+                && bytes >= *refused
+                && views.clock < at + RECENT_ACCESSES / 4
+            {
+                return None;
+            }
+            let clock = views.clock;
+            let resident: u64 = views
+                .values
+                .iter()
+                .filter(|(k, v)| {
+                    let replaced = v.family.as_deref() == Some(&family) && k.1 != key;
+                    let stale = v.used + RECENT_ACCESSES < clock;
+                    !(replaced || stale)
+                })
+                .map(|(_, v)| v.bytes)
+                .sum();
+            let building: u64 = views.pending.values().map(|p| p.1).sum();
+            let admitted = resident + building + recent + bytes <= budget;
+            views.refused = (!admitted).then_some((bytes, clock, family.clone()));
+            if !admitted {
+                return None;
+            }
         }
-        let clock = views.clock;
-        let kept: u64 = views
-            .values
-            .iter()
-            .filter(|(k, v)| {
-                let replaced = v.family.as_deref() == Some(&family) && k.1 != key;
-                let stale = v.used + RECENT_ACCESSES < clock;
-                !(replaced || stale)
-            })
-            .map(|(_, v)| v.bytes)
-            .sum();
-        let admitted = kept + recent + bytes <= budget;
-        views.refused = (!admitted).then_some((bytes, clock, family));
-        admitted
+        let id = views.next_reservation;
+        views.next_reservation += 1;
+        views.pending.insert(family.clone(), (id, bytes));
+        views.held += bytes;
+        views.sync();
+        drop(views);
+        let reservation = ViewReservation(Arc::new(Held {
+            pool: Arc::downgrade(&self.views),
+            family,
+            id,
+            bytes,
+        }));
+        // After the charge, so a slab build that began meanwhile sees it (and one that begins
+        // later is seen here): one of the two always backs off.
+        if crate::auto_recluster::building() {
+            return None;
+        }
+        self.trim_general();
+        Some(reservation)
     }
     fn install<T: Any + Send + Sync>(
         &self,
@@ -701,39 +770,72 @@ impl DecodedCache {
         value: Arc<T>,
         once: bool,
     ) -> Arc<T> {
-        let cap = self.general_cap();
-        let (kept, pressed) = self.install_in(&self.entries, cap, key, bytes, value, once, None);
-        // A resident view holds room that entries in use need (here an insert evicted one used
-        // lately, or found no room at all): the entries win. A view helps one query shape and the
-        // entries are the working set of another, and both cannot stay in a small cgroup.
-        if pressed && cap < self.budget && bytes <= self.budget {
+        let (kept, pressed) = self.install_in(&self.entries, None, key, bytes, value, once, None);
+        // A resident view holds room that entries in use need: when what it denies them in a
+        // window is worth its own size, the entries win (see `pressure`).
+        if !pressed.is_empty() && self.pressure(pressed) {
             self.drop_views();
         }
         kept
     }
-    /// `install` into the pool `entries` of `budget` bytes. A `family` marks a view: it replaces
-    /// the family's other versions, and (when large) displaces only views not used lately.
+    /// Count the recently used general entries (`denied`: key and bytes) that the view pool's
+    /// room evicted or refused, each once per window of `RECENT_ACCESSES`, and say whether
+    /// their bytes have reached half the general LRU's own share (or the views' resident bytes,
+    /// if smaller): the entries the views keep out are then a large part of what that LRU is for.
+    /// It counts distinct bytes, not traffic, so a vector-only workload whose few general
+    /// entries churn beside its tier (a working set a little larger than the room left) stays
+    /// below it however often they are fetched, while a hybrid query's hot text readers, which
+    /// fill the general LRU's share, do not.
+    fn pressure(&self, denied: Vec<(Key, u64)>) -> bool {
+        let resident = self.views.lock().expect("decoded view lock").bytes;
+        let mut entries = self.entries.lock().expect("decoded cache lock");
+        let clock = entries.clock;
+        if clock >= entries.pressed.0 + RECENT_ACCESSES {
+            entries.pressed = (clock, HashSet::new(), 0);
+        }
+        for (key, bytes) in denied {
+            if entries.pressed.1.insert(key) {
+                entries.pressed.2 += bytes;
+            }
+        }
+        resident > 0 && entries.pressed.2 >= resident.min(self.budget / 2)
+    }
+    /// `install` into the pool `entries` of `budget` bytes (`None`: the general LRU's current
+    /// cap, read under its lock). A `family` (with its reservation's id) marks a view: it
+    /// replaces the family's other versions, and (when large) displaces only views not used
+    /// lately. Returns the kept value, and the recently used general entries that the views' room
+    /// denied (evicted, or refused for lack of room), for [`Self::pressure`].
     #[allow(clippy::too_many_arguments)]
     fn install_in<T: Any + Send + Sync>(
         &self,
         entries: &Mutex<Entries>,
-        budget: u64,
+        budget: Option<u64>,
         key: &str,
         bytes: u64,
         value: Arc<T>,
         once: bool,
-        family: Option<String>,
-    ) -> (Arc<T>, bool) {
-        if bytes > budget || budget == 0 {
-            return (value, true);
-        }
+        family: Option<(String, u64)>,
+    ) -> (Arc<T>, Vec<(Key, u64)>) {
         let mut retired = Vec::new();
-        let key = self.key(key);
+        let key = (TypeId::of::<T>(), self.key(key));
         let mut entries = entries.lock().expect("decoded cache lock");
-        if self.fence.stale() {
-            return (value, false);
+        let general = budget.is_none();
+        let budget = budget.unwrap_or_else(|| self.general_cap());
+        // What the views take from the general LRU: nothing is denied by a full-size cap.
+        let shared = general && budget < self.budget && bytes <= self.budget;
+        if bytes > budget || budget == 0 {
+            return (value, if shared { vec![(key, bytes)] } else { vec![] });
         }
-        let key = (TypeId::of::<T>(), key);
+        if self.fence.stale() {
+            return (value, vec![]);
+        }
+        let family = family.map(|(family, id)| {
+            // The build is over: its reservation is now the view's charge.
+            if entries.pending.get(&family).is_some_and(|p| p.0 == id) {
+                entries.pending.remove(&family);
+            }
+            family
+        });
         if once && entries.values.contains_key(&key) {
             entries.clock += 1;
             let used = entries.clock;
@@ -741,7 +843,7 @@ impl DecodedCache {
             entry.used = used;
             return (
                 entry.value.clone().downcast().expect("cache type key"),
-                false,
+                vec![],
             );
         }
         if let Some(old) = entries.values.remove(&key) {
@@ -766,7 +868,7 @@ impl DecodedCache {
         // A large view never displaces one used lately (see `RECENT_ACCESSES`): it is not
         // admitted at all if the stale ones cannot make room.
         let recent_from = (family.is_some() && is_large(budget, bytes)).then(|| entries.clock);
-        let mut pressed = false;
+        let mut pressed = vec![];
         while entries.bytes > budget - bytes {
             let oldest = entries
                 .values
@@ -778,10 +880,12 @@ impl DecodedCache {
                 entries.sync();
                 drop(entries);
                 drop(retired);
-                return (value, true);
+                return (value, if shared { vec![(key, bytes)] } else { vec![] });
             };
             let old = entries.values.remove(&oldest).expect("LRU entry");
-            pressed |= old.used + RECENT_ACCESSES >= entries.clock;
+            if shared && old.used + RECENT_ACCESSES >= entries.clock {
+                pressed.push((oldest.clone(), old.bytes));
+            }
             entries.bytes -= old.bytes;
             retired.push(old);
         }
@@ -1019,28 +1123,19 @@ pub(crate) fn get_view<T: Any + Send + Sync>(key: &str) -> Option<Arc<T>> {
     context.stats.record_memory_hit(0);
     Some(value)
 }
-/// Whether a view of `bytes` (a version of `family` under `key`) would be admitted now (see
-/// `DecodedCache::admits_view`); false outside a query context.
-pub(crate) fn admits_view(family: &str, key: &str, bytes: u64) -> bool {
-    context().is_some_and(|c| c.cache.admits_view(family, key, bytes))
+/// Reserve room for a complete resident view before building it (see
+/// `DecodedCache::reserve_view`); `None` outside a query or when it would not be kept.
+pub(crate) fn reserve_view(family: &str, key: &str, bytes: u64) -> Option<ViewReservation> {
+    context()?.cache.reserve_view(family, key, bytes)
 }
-/// Reserve a complete resident view atomically, replacing the other versions of `family`;
-/// `None` outside a query or when it cannot fit.
+/// Keep a view built under `reservation`, replacing the other versions of its family; `None`
+/// outside a query. The view must embed (a clone of) the reservation.
 pub(crate) fn insert_view<T: Any + Send + Sync>(
-    family: &str,
+    reservation: &ViewReservation,
     key: &str,
-    bytes: u64,
-    value: T,
+    value: Arc<T>,
 ) -> Option<Arc<T>> {
-    let context = context()?;
-    if bytes > context.cache.view_budget || context.cache.view_budget == 0 {
-        return None;
-    }
-    Some(
-        context
-            .cache
-            .install_view(family, key, bytes, Arc::new(value)),
-    )
+    Some(context()?.cache.install_view(reservation, key, value))
 }
 
 /// A generation-fenced predicate, isolated from large dictionary admission in the general LRU.
@@ -1193,34 +1288,43 @@ mod tests {
         let v = cache.views.lock().unwrap();
         (v.bytes, v.values.len())
     }
+    /// A test view: embeds its reservation, as a real tier does.
+    struct Tier(u64, #[allow(dead_code)] ViewReservation);
+    fn put(cache: &DecodedCache, family: &str, key: &str, bytes: u64, n: u64) -> Option<Arc<Tier>> {
+        let reservation = cache.reserve_view(family, key, bytes)?;
+        let tier = Arc::new(Tier(n, reservation.clone()));
+        Some(cache.install_view(&reservation, key, tier))
+    }
+    fn has(cache: &DecodedCache, key: &str) -> bool {
+        cache.view::<Tier>(key).is_some()
+    }
+    /// Whether a view would be admitted now (the reservation is released at once).
+    fn admits(cache: &DecodedCache, family: &str, key: &str, bytes: u64) -> bool {
+        cache.reserve_view(family, key, bytes).is_some()
+    }
     #[test]
     fn a_large_view_displaces_only_views_nobody_used_lately() {
         let cache = DecodedCache::new(1 << 20, 1);
         let budget = cache.view_budget;
         assert!(is_large(budget, budget / 2) && !is_large(budget, budget / 8));
-        let a = cache.install_view("a", "a1", budget / 4, Arc::new(1u64));
-        let b = cache.install_view("b", "b1", budget / 4, Arc::new(2u64));
-        let _hot = cache.install_view("h", "h1", 10, Arc::new(3u64));
+        let a = put(&cache, "a", "a1", budget / 4, 1).unwrap();
+        let b = put(&cache, "b", "b1", budget / 4, 2).unwrap();
+        let _hot = put(&cache, "h", "h1", 10, 3).unwrap();
         let big = budget / 2;
         // `a` and `b` were used a moment ago, so the large view does not fit beside them: it is
-        // refused, both up front and by the install itself, and nothing is evicted.
-        assert!(!cache.admits_view("c", "c1", big));
-        let refused = cache.install_view("c", "c1", big, Arc::new(4u64));
-        assert_eq!(*refused, 4);
-        assert!(cache.view::<u64>("c1").is_none());
-        assert!(cache.view::<u64>("a1").is_some() && cache.view::<u64>("b1").is_some());
+        // refused up front, and nothing is evicted.
+        assert!(!admits(&cache, "c", "c1", big));
+        assert!(put(&cache, "c", "c1", big, 4).is_none());
+        assert!(!has(&cache, "c1"));
+        assert!(has(&cache, "a1") && has(&cache, "b1"));
         // After a long run of other accesses, `a` and `b` are stale and the view displaces them.
         for _ in 0..2 * RECENT_ACCESSES {
-            assert!(cache.view::<u64>("h1").is_some());
+            assert!(has(&cache, "h1"));
         }
-        assert!(cache.admits_view("c", "c1", big));
-        let kept = cache.install_view("c", "c1", big, Arc::new(4u64));
-        assert_eq!(*kept, 4);
-        assert!(cache.view::<u64>("c1").is_some());
-        assert!(
-            cache.view::<u64>("h1").is_some(),
-            "a recently used view stays"
-        );
+        let kept = put(&cache, "c", "c1", big, 4).unwrap();
+        assert_eq!(kept.0, 4);
+        assert!(has(&cache, "c1"));
+        assert!(has(&cache, "h1"), "a recently used view stays");
         assert!(views(&cache).0 <= budget);
         drop((a, b));
     }
@@ -1229,63 +1333,150 @@ mod tests {
         let cache = DecodedCache::new(1 << 20, 1);
         let budget = cache.view_budget;
         let tier = budget / 2 + budget / 8;
-        let a = cache.install_view("a", "a1", tier, Arc::new(1u64));
+        let a = put(&cache, "a", "a1", tier, 1).unwrap();
         // Queries alternate between the two namespaces. B's tier is never built (admission says
         // no, and says so again from the memo), A's stays resident, and A is never evicted.
         let mut built = 0;
         for _ in 0..4 * RECENT_ACCESSES {
-            assert!(cache.view::<u64>("a1").is_some());
-            if cache.view::<u64>("b1").is_none() && cache.admits_view("b", "b1", tier) {
+            assert!(has(&cache, "a1"));
+            if !has(&cache, "b1") && put(&cache, "b", "b1", tier, 2).is_some() {
                 built += 1;
-                cache.install_view("b", "b1", tier, Arc::new(2u64));
             }
         }
         assert_eq!(built, 0, "B must not displace the tier A is serving");
-        assert!(cache.view::<u64>("a1").is_some());
+        assert!(has(&cache, "a1"));
         // Once A is no longer used, B takes the pool (A's own misses move the clock, not its use).
         let mut took = false;
         for _ in 0..2 * RECENT_ACCESSES {
-            if cache.view::<u64>("b1").is_none() && cache.admits_view("b", "b1", tier) {
-                cache.install_view("b", "b1", tier, Arc::new(2u64));
+            if !has(&cache, "b1") && put(&cache, "b", "b1", tier, 2).is_some() {
                 took = true;
             }
         }
-        assert!(took && cache.view::<u64>("b1").is_some());
+        assert!(took && has(&cache, "b1"));
         assert_eq!(views(&cache).1, 1);
         drop(a);
+    }
+    #[test]
+    fn the_same_attribute_in_two_namespaces_is_two_families() {
+        // Both namespaces index "vector"; each tier's object key carries its namespace.
+        let (a1, a2) = ("ns/a/segments/x/ann.1.bfa", "ns/a/segments/y/ann.2.bfa");
+        let b1 = "ns/b/segments/z/ann.3.bfa";
+        let (fa, fb) = (view_family("vector", a1), view_family("vector", b1));
+        assert_ne!(fa, fb);
+        assert_eq!(
+            fa,
+            view_family("vector", a2),
+            "a reindex is the same family"
+        );
+        assert_ne!(fa, view_family("text", a1));
+        // Both tiers fit the pool, so alternating queries find both resident and never rebuild:
+        // before, one family held both, and each install dropped the other.
+        let cache = DecodedCache::new(1 << 20, 1);
+        let tier = cache.view_budget * 2 / 5;
+        let mut builds = 0;
+        let (mut held_a, mut held_b) = (None, None);
+        for round in 0..64 {
+            for (key, family, slot) in [(a1, &fa, &mut held_a), (b1, &fb, &mut held_b)] {
+                if !has(&cache, key) {
+                    builds += 1;
+                    *slot = put(&cache, family, key, tier, round);
+                    assert!(slot.is_some());
+                }
+            }
+        }
+        assert_eq!(builds, 2);
+        assert_eq!(views(&cache), (2 * tier, 2));
     }
     #[test]
     fn a_new_tier_version_replaces_its_predecessor_at_once() {
         let cache = DecodedCache::new(1 << 20, 1);
         let budget = cache.view_budget;
         let tier = budget / 2 + budget / 8;
-        let old = cache.install_view("vector", "v1", tier, Arc::new(1u64));
+        let old = put(&cache, "vector", "v1", tier, 1).unwrap();
         // The old version was used a moment ago, and the pool could not hold both, but a new
         // version of the same attribute replaces it: admitted up front and installed.
-        assert!(cache.view::<u64>("v1").is_some());
-        assert!(cache.admits_view("vector", "v2", tier));
-        let new = cache.install_view("vector", "v2", tier, Arc::new(2u64));
-        assert_eq!(*new, 2);
-        assert!(cache.view::<u64>("v1").is_none(), "the predecessor is gone");
-        assert!(cache.view::<u64>("v2").is_some());
+        assert!(has(&cache, "v1"));
+        let new = put(&cache, "vector", "v2", tier, 2).unwrap();
+        assert_eq!(new.0, 2);
+        assert!(!has(&cache, "v1"), "the predecessor is gone");
+        assert!(has(&cache, "v2"));
         assert_eq!(views(&cache), (tier, 1));
-        // A concurrent query still holds the old version's Arc, which stays valid.
-        assert_eq!(*old, 1);
-        // Another namespace's tier is not a version of it.
-        let other = cache.scoped("other");
-        assert!(!other.admits_view("vector", "v1", tier));
-        // The charge follows the pool: it empties with the cache.
+        // A concurrent query still holds the old version, which stays valid and stays charged
+        // until it lets go.
+        assert_eq!(old.0, 1);
+        assert_eq!(cache.view_bytes(), 2 * tier);
+        drop(old);
+        assert_eq!(cache.view_bytes(), tier);
+        // Another family's tier is not a version of it.
+        assert!(!admits(&cache, "other", "v1", tier));
+        // The pool empties with the cache; the charge follows the last holder.
         cache.clear();
         assert_eq!(views(&cache), (0, 0));
+        assert_eq!(cache.view_bytes(), tier);
+        drop(new);
+        assert_eq!(cache.view_bytes(), 0);
+    }
+    #[test]
+    fn a_build_is_charged_from_its_reservation_and_one_runs_per_family() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        let tier = cache.view_budget / 2;
+        let reservation = cache.reserve_view("f", "f1", tier).unwrap();
+        assert_eq!(cache.view_bytes(), tier, "the build is charged");
+        assert_eq!(cache.views.lock().unwrap().charged, tier);
+        assert!(
+            cache.reserve_view("f", "f2", 10).is_none(),
+            "one build per family"
+        );
+        assert!(cache.reserve_view("g", "g1", 10).is_some());
+        // Another large build is judged beside the one in progress.
+        assert!(!admits(&cache, "g", "g1", tier + 1));
+        // A build that fails gives the charge back.
+        drop(reservation);
+        assert_eq!(cache.view_bytes(), 0);
+        assert!(cache.reserve_view("f", "f2", tier).is_some());
+    }
+    #[test]
+    fn a_reservation_holds_its_room_against_entries_that_arrive_during_the_build() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        let (general, budget) = (cache.general_budget(), cache.view_budget);
+        let tier = budget - general / 2;
+        // Admitted while the entries are quiet; the build then takes a while.
+        let reservation = cache.reserve_view("t", "t1", tier).unwrap();
+        let cap = cache.general_cap();
+        assert_eq!(cap, budget - tier);
+        // Hot entries arrive meanwhile. They are held to the cap as they come, so the install
+        // seconds later evicts none of them: it used to trim the hot set and lose the tier.
+        for i in 0..8 {
+            cache.install(&format!("r{i}"), general / 8, Arc::new(i as u64), false);
+        }
+        let before = cache.entries.lock().unwrap().bytes;
+        assert!(before <= cap);
+        let tier = Arc::new(Tier(1, reservation.clone()));
+        cache.install_view(&reservation, "t1", tier);
+        assert_eq!(cache.entries.lock().unwrap().bytes, before);
+        assert!(has(&cache, "t1"), "no hot entry was denied by a late trim");
+    }
+    #[test]
+    fn a_slab_build_keeps_new_views_out() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        crate::auto_recluster::force_building(true);
+        assert!(cache.reserve_view("t", "t1", 10).is_none());
+        assert_eq!(
+            cache.view_bytes(),
+            0,
+            "the refused reservation is not left charged"
+        );
+        crate::auto_recluster::force_building(false);
+        assert!(cache.reserve_view("t", "t1", 10).is_some());
     }
     #[test]
     fn a_refused_view_is_not_rescanned_until_the_window_moves() {
         let cache = DecodedCache::new(1 << 20, 1);
         let budget = cache.view_budget;
-        let _a = cache.install_view("a", "a1", budget / 2, Arc::new(1u64));
-        let _hot = cache.install_view("h", "h1", 10, Arc::new(2u64));
+        let _a = put(&cache, "a", "a1", budget / 2, 1).unwrap();
+        let _hot = put(&cache, "h", "h1", 10, 2).unwrap();
         let big = budget / 2 + budget / 4;
-        assert!(!cache.admits_view("c", "c1", big));
+        assert!(!admits(&cache, "c", "c1", big));
         assert_eq!(
             cache.views.lock().unwrap().refused.as_ref().map(|r| r.0),
             Some(big)
@@ -1293,21 +1484,21 @@ mod tests {
         // Until the window moves a quarter of its length, a retry of the same size or larger is
         // answered from the memo: it does not look at the entries.
         for _ in 0..RECENT_ACCESSES / 8 {
-            cache.view::<u64>("h1");
+            cache.view::<Tier>("h1");
         }
-        assert!(!cache.admits_view("c", "c1", big));
+        assert!(!admits(&cache, "c", "c1", big));
         // Once `a` has gone unused for the whole window, the view is admitted and the memo clears.
         for _ in 0..2 * RECENT_ACCESSES {
-            cache.view::<u64>("h1");
+            cache.view::<Tier>("h1");
         }
-        assert!(cache.admits_view("c", "c1", big));
+        assert!(admits(&cache, "c", "c1", big));
         assert!(cache.views.lock().unwrap().refused.is_none());
     }
     #[test]
     fn the_view_pool_is_charged_to_foreground_memory_and_the_general_pool_never_holds_a_view() {
         let cache = DecodedCache::new(1 << 20, 1);
         let budget = cache.view_budget;
-        let kept = cache.install_view("a", "a1", budget / 2, Arc::new(1u64));
+        let kept = put(&cache, "a", "a1", budget / 2, 1).unwrap();
         assert_eq!(cache.view_bytes(), budget / 2);
         // A view larger than the general pool still fits the view pool, and the general pool
         // keeps its own bytes untouched.
@@ -1328,9 +1519,9 @@ mod tests {
         }
         assert!(cache.recent_general_bytes() >= general - 4);
         let tier = budget - general / 2;
-        assert!(!cache.admits_view("t", "t1", tier));
+        assert!(!admits(&cache, "t", "t1", tier));
         assert!(cache.view_room() < tier);
-        assert!(cache.admits_view("t", "t1", budget - general));
+        assert!(admits(&cache, "t", "t1", budget - general));
         // Readers that nobody has used for the whole window no longer count against a tier.
         let quiet = DecodedCache::new(1 << 20, 1);
         quiet.install("old", general, Arc::new(1u64), false);
@@ -1338,31 +1529,52 @@ mod tests {
         for _ in 0..2 * RECENT_ACCESSES {
             quiet.get::<u64>("hot");
         }
-        assert!(quiet.admits_view("t", "t1", tier));
+        assert!(admits(&quiet, "t", "t1", tier));
         // A tier admitted while the pool is cold takes part of the shared allowance, so the
         // general pool is held to what is left.
         let cache = DecodedCache::new(1 << 20, 1);
-        assert!(cache.admits_view("t", "t1", tier));
-        let kept = cache.install_view("t", "t1", tier, Arc::new(9u64));
+        let kept = put(&cache, "t", "t1", tier, 9).unwrap();
         assert_eq!(cache.general_cap(), budget - tier);
         assert_eq!(cache.view_bytes(), tier);
-        // Readers that then arrive and need more than that are not squeezed: the tier is
-        // dropped, and the general pool grows back to its own share.
-        for i in 0..8 {
+        // Readers that then arrive and need more than that deny it room, and once the bytes they
+        // are denied within a window reach the tier's own size, it is dropped.
+        for i in 0..16 {
             cache.install(&format!("s{i}"), general / 4, Arc::new(i as u64), false);
         }
-        assert_eq!(cache.view_bytes(), 0, "the tier gives way to hot entries");
-        assert!(cache.view::<u64>("t1").is_none());
+        assert_eq!(views(&cache), (0, 0), "the tier gives way to hot entries");
+        assert!(!has(&cache, "t1"));
+        // A query still holds it, so it stays charged until that query ends.
+        assert_eq!(cache.view_bytes(), tier);
+        drop(kept);
         assert_eq!(cache.general_cap(), general);
-        assert!(cache.entries.lock().unwrap().bytes > budget - tier);
-        // It is not rebuilt at once, even when the entries are gone: that would be a rebuild
-        // for every change of query shape.
-        cache.clear();
-        assert!(!cache.admits_view("t", "t1", tier));
-        for _ in 0..VIEW_COOLDOWN {
-            cache.view::<u64>("none");
+        for i in 16..24 {
+            cache.install(&format!("s{i}"), general / 4, Arc::new(i as u64), false);
         }
-        assert!(cache.admits_view("t", "t1", tier));
+        assert!(cache.entries.lock().unwrap().bytes > budget - tier);
+        // It is not rebuilt while those entries are in use (that recency window is the
+        // hysteresis: no separate cooldown), and is once they are gone.
+        assert!(!admits(&cache, "t", "t1", tier));
+        cache.clear();
+        assert!(admits(&cache, "t", "t1", tier));
+    }
+    #[test]
+    fn a_vector_only_workload_does_not_drop_its_own_tier() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        let (general, budget) = (cache.general_budget(), cache.view_budget);
+        // The tier leaves the general pool a quarter of its share, and the workload's own
+        // general entries (small directory blocks) are a little larger than that: they evict
+        // each other every pass, entries used lately among them.
+        let tier = budget - general / 4;
+        let kept = put(&cache, "t", "t1", tier, 1).unwrap();
+        let cap = cache.general_cap();
+        let (size, count) = (cap / 32, 34);
+        for round in 0..8 * RECENT_ACCESSES {
+            let i = round % count;
+            if cache.get::<u64>(&format!("w{i}")).is_none() {
+                cache.install(&format!("w{i}"), size, Arc::new(i), false);
+            }
+            assert!(has(&cache, "t1"), "round {round}: the tier dropped itself");
+        }
         drop(kept);
     }
     #[test]

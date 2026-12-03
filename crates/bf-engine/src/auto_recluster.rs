@@ -879,7 +879,20 @@ pub(crate) async fn building_prefixes(
 
 /// Whether another automatic tier builder currently owns process CPU and memory.
 pub(crate) fn building() -> bool {
+    #[cfg(test)]
+    if FORCE_BUILDING.with(|f| f.get()) {
+        return true;
+    }
     BASE_RUNNING.load(Ordering::Acquire) || DELTA_RUNNING.load(Ordering::Acquire)
+}
+#[cfg(test)]
+thread_local! {
+    static FORCE_BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Make `building()` true on this thread only (tests of what a running build keeps out).
+#[cfg(test)]
+pub(crate) fn force_building(on: bool) {
+    FORCE_BUILDING.with(|f| f.set(on));
 }
 
 /// Memory a slab build may use: the budget after the block cache, the decoded cache, the views

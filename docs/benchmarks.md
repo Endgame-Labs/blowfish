@@ -26713,6 +26713,51 @@ the commit before main's v0.1.123 merge. (v0.1.123's changes, an ordered shutdow
 group deleted and its S3 prefix emptied. Raw results are in `bench/players/results/mc1b/` (`nq.jsonl` for the vector runs by tag,
 `hybrid.jsonl` for BM25 and hybrid).
 
+## Round MC1c: the re-review's fixes to the view pool (local tests only)
+
+The re-review of MC1b found one critical bug and five medium ones. Every fix has a unit test in `read_cache.rs` (`warm_ann.rs`
+keeps its own); no EC2 run, because the admission rule is unchanged and the drop rule keeps its behavior where the 4 GiB hybrid
+bar depends on it (see item 1). The MC1b table above describes the earlier design, and this section replaces its rules where they differ.
+
+- **Critical: the family key collided across namespaces.** The family was the attribute in the engine's scope, so two namespaces
+  indexing `"vector"` were one family: installing B's tier dropped A's, and admission counted A's tier as replaced. It is now the
+  namespace plus the attribute, from the tier object's key (`view_family`: `ns/<name>/...`), so a reindex (a new object key) is
+  still the same family. Test: `the_same_attribute_in_two_namespaces_is_two_families` (two tiers resident, 128 alternating
+  lookups, two builds in all).
+- **A reservation replaces `admits_view`.** `reserve_view` checks admission and charges the tier's bytes at once, before it is
+  built; the tier embeds the reservation, and the charge lasts until the last `Arc` drops. That settles three items together:
+  - *TOCTOU.* The reservation holds its room against entries that arrive during the build (the general LRU is trimmed to leave it
+    and held to the new cap as they come), so the install seconds later trims nothing, and `trim_general` needs no recency rule.
+    The cap is read under the entries lock in `trim_general`, `install`, and `recharge`. Test:
+    `a_reservation_holds_its_room_against_entries_that_arrive_during_the_build`.
+  - *Uncharged memory.* A build in progress, a version a newer one replaced, and a tier dropped from the pool that a query still
+    holds are all charged (`view_bytes` and the foreground charge are the bytes held, not the bytes resident). Tests:
+    `a_build_is_charged_from_its_reservation_and_one_runs_per_family` and the replacement test.
+  - *One build per family.* A second reservation for a family with one pending returns `None` (the query takes the ordinary path).
+- **A tier no longer drops itself.** The drop rule counted any eviction of a recently used entry, so a vector-only workload whose
+  own general entries were a little larger than `budget - tier` dropped its tier. It now counts the *distinct* recently used
+  entries (each once per 1,024-access window) that the views' room evicted or refused, and drops the views when their bytes reach
+  the smaller of the views' resident bytes and half the general LRU's own share. A few entries that churn beside the tier stay
+  below that however often they are fetched; a hybrid query's hot text readers, which fill the general LRU's share, reach it, so
+  the 4 GiB cold-start case (tier built first, readers arrive, tier dropped) still behaves as MC1b measured. I chose this over
+  tracking which entries the tier displaced, which would never fire for readers that arrive after the tier. Test:
+  `a_vector_only_workload_does_not_drop_its_own_tier`; the drop itself is in
+  `the_general_pool_and_the_view_pool_share_one_allowance`.
+- **`VIEW_COOLDOWN` is deleted** (and `dropped_at` with it, which also settles the two low items: `clear()` and small views no
+  longer differ). After a drop, admission refuses the tier while the entries that displaced it are within the recency window,
+  and the window is the hysteresis: general accesses move it (every query reads the `Seen` marker), so it ends when the entries
+  stop being used. One rule where there were two.
+- **A slab build keeps new views out.** `reserve_view` refuses while `auto_recluster::building()` (a base or delta build is
+  running; the flag is set before `slab_rows` reads the pool). The reservation is charged before the flag is read, and a build sets
+  the flag before it reads the pool, so one of the two always sees the other and a tier cannot be admitted after a build sized its
+  slabs. Slab sizing still subtracts the bytes held, so 4 GiB keeps building slabs (the nominal charge left 43,000 rows against the
+  50,000 floor). The cost: a new tier (a reindexed namespace) waits for a running build to end, which a long build makes long; the
+  tier already resident is untouched. Test: `a_slab_build_keeps_new_views_out`.
+
+**Not measured:** vector q/s at 8 and 4 GiB, and BM25 and hybrid at 4 GiB, were not rerun. The tier-first hybrid case relies on the
+half-share threshold above, which the unit tests exercise with entries sized in the same proportions but which has not seen the real
+readers; the coordinator should decide whether to spend the 2 hours of EC2 on it.
+
 ## Round H1: BM25 and hybrid (BM25 plus vector, RRF) on BEIR NQ 2.68M, local: the decoded cache was evicting the text readers on every query
 
 NB2 (m7gd.2xlarge, S3 strong) found two losses on BEIR NQ with `title` and `text` full-text and 1,024-dimension f16 vectors, id only,
