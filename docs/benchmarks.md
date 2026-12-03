@@ -26001,6 +26001,180 @@ lossy stop above, if Kyle accepts a recall trade. No SPEC change is needed.
 
 Cost: one m7gd.2xlarge for about 0.4 hours (about $0.25). The instance, key pair, security group, and S3 prefix are deleted.
 
+## PL1: the existing benchmarks against OpenSearch and ParadeDB (EC2, Graviton3)
+
+> **How blowfish was set up here, and why its warm rows understate it.** Every blowfish row in this section ran on real S3 with the default strong consistency, so each query first checked the bucket for new writes: about 8 to 10 ms in-region, a step the local engines do not have. The harness also restarted the server for each setting and measured within minutes, so the warm graph (the path that serves warm vector queries, which needs about 16 minutes of query traffic before it is built and serving) was never on. Rounds SC1 (no bucket round trip for a single writer), F2 (the warm graph promotes sooner, and for filtered queries), and H1 (BM25 and hybrid cache churn) address these. I will rerun blowfish's rows on the same instance type once they land, with the store, consistency, and graph state stated on each row.
+
+Round PL1 (2026-12-03) ran my existing comparison benchmarks against two new engines, OpenSearch and ParadeDB, and
+refreshed blowfish, Qdrant, and LanceDB on the same box and day. Raw results are in `bench/players/results/pl1/`, the
+harness is in `bench/nq/` and `bench/players/`, and every engine's version and settings are in
+[`bench/players/README.md`](../bench/players/README.md).
+
+**Box:** one on-demand `m7gd.2xlarge` (8 Graviton3 vCPUs, 32 GB RAM, local NVMe), Ubuntu 24.04 arm64, us-west-2, about
+3.8 hours (about $2 with the root volume). Engines ran one at a time on CPUs 0 to 5 under a 24 GiB cgroup (Docker
+`--memory`, or a systemd scope for blowfish and LanceDB), swap off. Python clients were pinned to CPUs 6 and 7, with one
+keep-alive connection per client process. blowfish v0.1.121 (main at `3dd17b1`, release build with
+`target-cpu=neoverse-v1`) ran with defaults against an S3 prefix in the same region and a local NVMe disk cache. Every
+engine's own index build used all eight CPUs, and measurements used the pinning above.
+
+### 1. Warm vector ANN on BEIR NQ
+
+2,681,468 passages, 1,024 dimensions, `f16`, cosine. Recall@10 is against the exact top 10, with every engine queried at
+limit 10 (so no engine gets a deeper candidate list than the others). Latency is one client over 1,000 warm queries,
+and q/s is at 1, 4, and 16 clients.
+
+| Engine, setting | Recall@10 | p50 / p90 / p99 ms | q/s at 1 / 4 / 16 clients |
+| --- | ---: | --- | --- |
+| blowfish, 48 probes | 0.950 | 10.0 / 14.3 / 30.0 | 84 / 375 / 966 |
+| Qdrant 1.20.0, `ef` 64 | 0.947 | 1.0 / 1.2 / 1.4 | 933 / 3,144 / 4,441 |
+| OpenSearch 3.10.1, `ef_search` 64 | 0.951 | 2.3 / 2.5 / 2.8 | 486 / 1,763 / 2,833 |
+| pgvector (ParadeDB), `ef_search` 64 | 0.946 | 2.1 / 2.8 / 3.5 | 416 / 1,393 / 1,377 |
+| LanceDB 0.41.0, 120 probes, refine 10 | 0.957 | 29.1 / 29.7 / 29.9 | 34 / 117 / 172 |
+| blowfish, 96 probes | 0.973 | 9.9 / 15.1 / 28.3 | 87 / 369 / 832 |
+| Qdrant, `ef` 128 | 0.968 | 1.5 / 1.8 / 2.0 | 644 / 2,299 / 3,126 |
+| OpenSearch, `ef_search` 128 | 0.969 | 2.5 / 2.9 / 3.2 | 422 / 1,639 / 2,355 |
+| pgvector (ParadeDB), `ef_search` 128 | 0.967 | 3.5 / 4.7 / 5.4 | 258 / 897 / 919 |
+| LanceDB, 160 probes, refine 10 | 0.968 | 36.9 / 37.5 / 38.0 | 27 / 96 / 129 |
+
+No engine reached 0.99 inside the swept range (the highest were pgvector at 0.987 with `ef_search` 512, OpenSearch at
+0.986 with 512, and blowfish at 0.980 with 128 probes), so I report no 0.99 row. The full sweeps, including 32 to 128
+probes for blowfish, `ef` 32 to 256 for Qdrant, `ef_search` 32 to 512 for OpenSearch and pgvector, and LanceDB's 8
+probe and refine combinations, are in `results/pl1/nq*.jsonl`.
+
+Setup, one line each:
+- **blowfish:** defaults, `BLOWFISH_ANN_NPROBE` swept, vectors only (as the others get), S3 plus NVMe cache. Cgroup peak 10.4 GiB (page cache included).
+- **Qdrant:** HNSW `m=16`, `ef_construct=100`, `float16`, in RAM. It finished with 2 segments. Peak 5.5 GiB.
+- **OpenSearch:** one shard, Faiss HNSW `m=16`, `ef_construction=100`, 16-bit scalar quantization (fp16), JVM heap 12 GiB, force-merged to one segment, warmed with the k-NN warm-up API. Docker memory 18.3 GiB.
+- **ParadeDB:** `halfvec(1024)` HNSW `m=16`, `ef_construction=64`, `shared_buffers` 8 GB, 5 parallel maintenance workers, pg_prewarm. Table 7.3 GB and index 7.0 GB. Peak 7 to 8.4 GiB.
+- **LanceDB:** IVF-PQ, 1,600 partitions, 128 sub-vectors, in-process, so it has no HTTP hop and its threads share CPUs 0 to 5 with the engine.
+
+Build times (including load): blowfish 101 s of upload plus about 5 minutes of background reclustering; Qdrant about
+12 minutes of upload plus 8 minutes of indexing; LanceDB 115 s to index; OpenSearch 22 minutes of upload plus 10 minutes
+of merge; ParadeDB 62 s of load plus 13 minutes of HNSW build.
+
+**Read.** Qdrant wins on speed at every matched recall: about 10 times faster than blowfish at one client (1.0 vs 10.0 ms
+p50) and about 4.6 times at 16 clients (4,441 vs 966 q/s) at recall 0.95. OpenSearch and pgvector are also 4 to 5 times
+faster than blowfish on latency, and OpenSearch is 2.9 times faster on throughput. blowfish beats only LanceDB here. The
+losses are real and larger than on the M4 (1.4 ms p50 at v0.1.15).
+
+**Diagnosis (loss 1: warm p50 about 10 ms).** A `perf record` on a warm server during the 1-client run shows the time
+all on one HTTP worker thread, inside the scan kernels: `fastscan::Tables::block_sums` 21 percent,
+`rabitq::PlaneQuery::dot` 13 percent, the scan driver 5 percent, `l2_squared_f32` (rerank) 4 percent, and the per-query
+table builds (`PlaneQuery::reset`, `FastQuery::reset`) 5 percent. I/O is not on the path (the cache is warm). Throughput
+supports this: 966 q/s on six cores is about 6 ms of CPU per query, so a query is mostly one thread's compute. Two
+candidate fixes for a later round: spread one query's probed clusters across the Rayon pool (the other five cores are
+idle at one client), and write aarch64 versions of `FastQuery::new` and `reset` (they have AVX-512 paths only, so on
+Graviton they run scalar code).
+
+### 2. The same, under a memory cap
+
+The cgroup covers the engine's RAM and page cache, with swap off. 16 clients, at about 0.95 recall (blowfish 48
+probes, Qdrant `ef` 64, OpenSearch `ef_search` 64, pgvector `ef_search` 64, and LanceDB 120 probes with refine 10), after
+a restart with the page cache dropped.
+
+| Engine | 24 GiB | 16 GiB | 8 GiB | 4 GiB |
+| --- | --- | --- | --- | --- |
+| blowfish | 966 q/s, p50 10.0 ms | 954 q/s, 10.2 ms | 277 q/s, 10.3 ms | 271 q/s, 11.1 ms |
+| Qdrant | 4,441 q/s, 1.0 ms | 4,883 q/s, 0.9 ms | 4,836 q/s, 1.0 ms | 450 q/s, 42.1 ms |
+| OpenSearch, in-memory fp16 | 2,833 q/s, 2.3 ms | request failed | OOM-killed | OOM-killed |
+| OpenSearch, `on_disk` (32x binary quantization, `ef_search` 128, recall 0.962) | 2,373 q/s, 2.4 ms | 1,884 q/s, 3.0 ms | 282 q/s, 13.8 ms | 426 q/s, 13.8 ms |
+| pgvector (ParadeDB) | 1,377 q/s, 2.1 ms | 1,066 q/s, 2.0 ms | 322 q/s, 4.6 ms | 88 q/s, 60.1 ms |
+| LanceDB | 172 q/s, 29.2 ms | 171 q/s | 172 q/s | 170 q/s (about 0.6 GB resident) |
+
+What fell over: the in-memory OpenSearch index (JVM heap plus about 6 GB of native graph and vectors) was OOM-killed at 8
+and 4 GiB, and at 16 GiB its measurement failed with a dropped connection (peak 8.7 GiB, no OOM recorded; I did not
+diagnose it before the box was terminated). OpenSearch's documented memory-constrained mode, `on_disk`, loads and
+answers at both small caps. Qdrant needs about 5.5 GiB and falls off a cliff below that: 450 q/s and 42 ms at 4 GiB.
+pgvector degrades steadily. LanceDB is flat because it keeps almost nothing in memory, at about 170 q/s.
+
+**Read.** At 24 GiB, 16 GiB, and (for Qdrant) 8 GiB, the in-memory engines are far ahead. blowfish is not the memory-light
+engine its M4 result suggested: here it used about 10 GiB of cgroup (page cache included) when unconstrained, fell to
+277 q/s at 8 GiB, and was flat from 8 to 4 GiB (271 q/s). At 4 GiB blowfish holds p50 at 11 ms where Qdrant is at 42 ms, but Qdrant still has the higher
+throughput (450 vs 271 q/s). It loses to Qdrant at
+every cap of 8 GiB and above. It beats pgvector at 4 GiB (271 vs 88 q/s) and LanceDB at every cap except the dedicated
+low-memory one. blowfish at 8 and 4 GiB is the second loss to fix: I did not diagnose why the cache needs about 10 GiB
+here, versus 3.5 GB RSS on the M4.
+
+### 3. BM25 on 1M MS MARCO passages
+
+The first 1,000,000 Tevatron passages, 1,000 dev queries, top 10, one warm-up pass, 16 clients for q/s. Overlap@10 is
+against an exact BM25 I computed independently (`bench/players/bm25_truth.py`: lowercase `[a-z0-9]` tokens, no stop
+words or stemming, `k1` 1.2, `b` 0.75, Lucene idf). MRR@10 uses the 238 MS MARCO dev queries whose relevant passage is
+inside the first million passages.
+
+| Engine | p50 / p90 ms | q/s at 16 clients | Overlap@10 vs exact | MRR@10 |
+| --- | --- | ---: | ---: | ---: |
+| blowfish | 10.1 / 13.1 | 1,103 | 0.914 | 0.117 |
+| OpenSearch (`match`, standard analyzer) | 1.7 / 2.8 | 3,078 | 0.906 | 0.118 |
+| ParadeDB `pg_search` (`\|\|\|`, `pdb.score`) | 10.6 / 11.3 | 906 | 0.906 | 0.118 |
+| LanceDB full-text search | 2.9 / 4.0 | 558 | 0.514 | 0.141 |
+| Qdrant 1.20.0 server-side `qdrant/bm25` | 1.2 / 1.3 | 3,437 | 0.493 | 0.138 |
+
+Notes: the engines with the standard tokenizer (blowfish, OpenSearch, ParadeDB) agree with the exact scoring at about
+0.91, and the gap is mostly each engine's own analyzer and (for Lucene) quantized length norms. LanceDB and Qdrant
+stem and remove English stop words, so their overlap with a no-stemming truth is about 0.5 and is not a quality
+measure; MRR@10 is. MRR is over only 238 queries, so differences of 0.001 are noise and the 0.02 gap to the stemmed
+engines is suggestive, not proven. blowfish's earlier 1.0000 overlap was against its own tokenizer's exact scoring.
+Qdrant's `avg_len` was set to the corpus mean (57.3 tokens). Postgres `ts_rank` was not used.
+
+**Read.** blowfish is about 6 times slower than OpenSearch at one client (10.1 vs 1.7 ms p50) and about 2.8 times lower
+on throughput, at the same ranking quality. It matches ParadeDB on latency and beats it on throughput (1,103 vs 906
+q/s). This is the third loss: warm BM25 on this box is far behind OpenSearch, Qdrant, and LanceDB. I did not profile it.
+
+### 4. Single-batch upsert latency
+
+300 sequential writes of 68 rows (1,024-dim vector, about 50 words of text, and a category), about 665 KB of JSON a batch,
+to the engine's durable acknowledgement, with vector and text indexes declared up front.
+
+| Engine | p50 / p90 / p99 ms | What the acknowledgement means |
+| --- | --- | --- |
+| blowfish | 111.9 / 285.2 / 410.9 | The write-ahead-log object is durable in S3 |
+| Qdrant | 9.5 / 10.2 / 11.4 | `wait=true`: in the WAL and the segment, flushed per Qdrant's WAL settings |
+| OpenSearch | 25.0 / 33.7 / 50.9 | `_bulk`, `refresh=false`; the translog is fsync'd per request (the default) |
+| ParadeDB | 424.0 / 457.9 / 467.9 | One INSERT in autocommit with the HNSW and BM25 indexes maintained; WAL flushed at commit (`fsync` on) |
+| LanceDB | 2.2 / 2.4 / 2.6 | A new data file and table version on local disk, with no explicit fsync |
+
+**Read.** Engines that acknowledge after a local disk write are 5 to 50 times faster than blowfish, which pays for an
+S3 round trip (and its p90 is 2.5 times its p50). That is the cost of object storage as the source of truth, not a bug,
+and blowfish is the only one here that survives losing the machine. ParadeDB is slowest because each commit also
+updates a pgvector HNSW graph and a `pg_search` segment. LanceDB's number is not a durability equivalent.
+
+### 5. Cold queries from object storage
+
+Fresh process, OS page cache dropped, the engine's own disk cache empty, NQ 2.68M vectors (not 10M: the box's time
+went to the other four parts), the first 100 queries one at a time. Time to the first answer starts just before the
+process is spawned. Bytes read are the machine's network receive counter during the run. blowfish ran at 48 probes and
+LanceDB at 120 probes with refine 10 (recall@10 0.95 for both on these 100 queries). Two runs each.
+
+| Engine | First answer | First query alone | p50 / p90 of 100 | Bytes read |
+| --- | ---: | ---: | --- | ---: |
+| blowfish, run 1 | 1,198 ms | 575 ms | 95.5 / 165.3 ms | 1,342 MB |
+| blowfish, run 2 | 1,110 ms | 435 ms | 94.5 / 150.3 ms | 1,360 MB |
+| LanceDB on S3, run 1 | 5,758 ms | 3,305 ms | 324.4 / 958.3 ms | 386 MB |
+| LanceDB on S3, run 2 | 4,583 ms | 2,037 ms | 253.9 / 918.3 ms | 386 MB |
+
+OpenSearch and ParadeDB keep their data on local disks and have no native S3 serving path (OpenSearch's searchable
+snapshots need a separate warm-node setup that I did not run), so they have no cold row. Qdrant also has none.
+
+**Read.** blowfish answers its first query 4 to 5 times sooner than LanceDB and stays about 3 times faster at p50, but
+reads 3.5 times more bytes (1.3 GB vs 386 MB), because its first queries fetch the index directory and cluster codes.
+No engine here loads the whole collection before its first answer.
+
+### What I did not do
+
+- The cold test used NQ 2.68M, not 10M vectors.
+- OpenSearch's in-memory index at 16 GiB failed with a dropped connection and was not rerun (the box was gone).
+- Qdrant and pgvector's on-disk variants were not run under the memory caps.
+- The 0.99 recall row is absent because no engine reached it in the swept range.
+- Qdrant finished with 2 segments rather than one.
+- blowfish peak memory is a cgroup figure (page cache included), not RSS.
+
+### Losses for fix rounds
+
+1. **Warm vector p50 about 10 ms versus 1 to 2 ms** (and 4.6 times lower q/s than Qdrant): one-thread scan on Graviton, see the diagnosis above.
+2. **Memory caps:** throughput drops from 966 to 277 q/s at 8 GiB and stays there at 4 GiB, and it needs about 10 GiB of cgroup unconstrained here.
+3. **Warm BM25:** 10 ms p50 versus 1.7 ms for OpenSearch and 1.2 ms for Qdrant.
+4. **Upsert:** 112 ms p50 against 2 to 25 ms for the local-disk engines (a design cost; the p90 of 285 ms is worth a look).
 ## Round F2: the warm graph never promoted in NB1, because filtered queries gave it no heat and the dwell outlasted the run (EC2): now it serves about 8 minutes after the first query
 
 *Question:* round F1 found that NB1's blowfish rows all ran IVF probes (`graph_expected=false`). Why was the warm graph never promoted, what does it take to get it serving, and how much faster is NB1 once it does? Measured on 2026-12-03 on one m7gd.2xlarge (us-west-2, Ubuntu 24.04, about 1 instance-hour, about $0.45), at main f7417df (v0.1.121) for the causes and the baseline, and at the fix for the rest. NB1's data and harness (`bench/filtered/`), 1,000,000 multilingual vectors, S3 in the same region, the namespace reclustered (32 slabs), eventual consistency (to leave SC1's per-query check out), default probes (`BLOWFISH_ANN_NPROBE` unset), the server on CPUs 0 to 5 and the clients on 6 and 7. New in the harness: `heat.py` (a steady query load that polls `/_blowfish/v1/status` for the graph), `truth_all.py` (exact unfiltered truth), and `--filters all` in `measure.py`. Raw results: `bench/filtered/results-f2.jsonl`.
