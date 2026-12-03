@@ -11,6 +11,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bf_types::{AttributeType, DistanceMetric, Document, Id, Schema};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 
 /// The attributes of `batch` whose values are f16-rounded dense vectors.
 fn f16_attributes(schema: &Schema) -> Vec<&str> {
@@ -75,7 +76,7 @@ pub(crate) fn candidate_bytes(entry: &WalEntry) -> usize {
 pub(crate) struct Packed<'a> {
     entry: &'a WalEntry,
     attrs: Vec<Vec<&'a str>>,
-    strings: Vec<Vec<Box<RawValue>>>,
+    strings: Vec<Vec<Cow<'a, RawValue>>>,
 }
 
 /// Pack every f16-attribute vector in `entry`; `None` when there are none or any one
@@ -96,7 +97,7 @@ pub(crate) fn pack_entry(entry: &WalEntry) -> Option<Packed<'_>> {
                 match value {
                     serde_json::Value::Null => {}
                     serde_json::Value::String(s) => {
-                        packed.push(pack(s)?);
+                        packed.push(Cow::Owned(pack(s)?));
                         any = true;
                     }
                     _ => return None,
@@ -140,7 +141,7 @@ impl Serialize for Batches<'_, '_> {
 struct PackedBatch<'a> {
     batch: &'a WriteBatch,
     attrs: &'a [&'a str],
-    strings: &'a [Box<RawValue>],
+    strings: &'a [Cow<'a, RawValue>],
 }
 impl Serialize for PackedBatch<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -165,7 +166,7 @@ impl Serialize for PackedBatch<'_> {
 struct Upserts<'a> {
     docs: &'a [Document],
     attrs: &'a [&'a str],
-    strings: &'a [Box<RawValue>],
+    strings: &'a [Cow<'a, RawValue>],
 }
 impl Serialize for Upserts<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -184,7 +185,7 @@ impl Serialize for Upserts<'_> {
 struct PackedDoc<'a, 'b> {
     doc: &'a Document,
     attrs: &'a [&'a str],
-    next: std::cell::RefCell<&'b mut std::slice::Iter<'a, Box<RawValue>>>,
+    next: std::cell::RefCell<&'b mut std::slice::Iter<'a, Cow<'a, RawValue>>>,
 }
 impl Serialize for PackedDoc<'_, '_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -201,6 +202,89 @@ impl Serialize for PackedDoc<'_, '_> {
         }
         map.end()
     }
+}
+
+/// True when `serde_json` writes `s` unchanged: no `"`, backslash, or control byte.
+fn needs_no_escape(s: &str) -> bool {
+    // No early exit, so the loop vectorizes.
+    s.as_bytes().iter().fold(0u8, |bad, &b| {
+        bad | u8::from(b < 0x20 || b == b'"' || b == b'\\')
+    }) == 0
+}
+
+/// The length of `serde_json::to_vec(entry)`. The f16 vector strings dominate a large entry and
+/// serialize as their own length plus two quotes (base64 never needs escaping), so they are
+/// counted from that length through a shared placeholder instead of being scanned; an entry with a
+/// string that would need an escape takes the plain count.
+pub(crate) fn json_len(entry: &WalEntry) -> u64 {
+    counted_len(entry).unwrap_or_else(|| plain_len(entry))
+}
+
+struct Count(u64);
+impl std::io::Write for Count {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn plain_len(entry: &WalEntry) -> u64 {
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, entry).expect("WAL serializes");
+    count.0
+}
+
+fn counted_len(entry: &WalEntry) -> Option<u64> {
+    let mut attrs = Vec::with_capacity(entry.batches.len());
+    let mut lengths: Vec<Vec<usize>> = Vec::with_capacity(entry.batches.len());
+    let mut any = false;
+    for batch in &entry.batches {
+        let names = f16_attributes(&batch.schema);
+        let mut lens = Vec::new();
+        if !names.is_empty() {
+            for doc in &batch.upserts {
+                for (key, value) in doc {
+                    if !names.contains(&key.as_str()) {
+                        continue;
+                    }
+                    match value {
+                        serde_json::Value::Null => {}
+                        serde_json::Value::String(s) if needs_no_escape(s) => {
+                            lens.push(s.len());
+                            any = true;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        attrs.push(names);
+        lengths.push(lens);
+    }
+    if !any {
+        return None;
+    }
+    let mut shared: std::collections::HashMap<usize, Box<RawValue>> = Default::default();
+    for len in lengths.iter().flatten() {
+        shared.entry(*len).or_insert_with(|| {
+            RawValue::from_string(format!("\"{}\"", "A".repeat(*len))).expect("valid string")
+        });
+    }
+    let strings = lengths
+        .iter()
+        .map(|lens| lens.iter().map(|l| Cow::Borrowed(&*shared[l])).collect())
+        .collect();
+    let packed = Packed {
+        entry,
+        attrs,
+        strings,
+    };
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, &packed).ok()?;
+    Some(count.0)
 }
 
 /// Expand packed vectors in a decoded encoding-2 entry back to internal f32 base64.
@@ -334,6 +418,28 @@ mod tests {
             serde_json::to_value(WalEntry::decode(&bytes).unwrap()).unwrap(),
             serde_json::to_value(&original).unwrap()
         );
+    }
+
+    #[test]
+    fn counted_json_length_matches_serde_json() {
+        let exact = |e: &WalEntry| serde_json::to_vec(e).unwrap().len() as u64;
+        for e in [
+            entry(ROWS, f16_values, true),
+            entry(ROWS, f16_values, false),
+            entry(3, f16_values, true),
+        ] {
+            assert_eq!(e.json_len(), exact(&e));
+        }
+        // A vector string that would need an escape takes the plain count and is still exact.
+        let mut escaped = entry(ROWS, f16_values, true);
+        escaped.batches[0].upserts[3].insert("v".into(), Value::String("a\"b\\c\n".into()));
+        assert_eq!(escaped.json_len(), exact(&escaped));
+        // Strings of several lengths, a null attribute, and a tombstone.
+        let mut mixed = entry(ROWS, f16_values, true);
+        mixed.batches[0].upserts[5].insert("v".into(), Value::String("QUJD".into()));
+        assert_eq!(mixed.json_len(), exact(&mixed));
+        mixed.tombstone = true;
+        assert_eq!(mixed.json_len(), exact(&mixed));
     }
 
     #[test]

@@ -792,11 +792,13 @@ mod tests {
             engine.write("tail",serde_json::from_value(json!({"distance_metric":metric,"schema":{"vector":{"type":"[3]f16"}},"upsert_rows":rows})).unwrap()).await.unwrap();
             let (mut state, _) = engine.snapshot("tail", &Consistency::Strong).await.unwrap();
             // Historical rows can lack a vector attribute introduced after their write.
-            for (i, doc) in state.docs.values_mut().enumerate() {
+            let mut i = 0;
+            state.docs.each_value_mut(|doc| {
                 if i % 5 == 0 {
                     Arc::make_mut(doc).remove("vector");
                 }
-            }
+                i += 1;
+            });
             let context = read_cache::ReadContext::new(engine.0.read_cache.clone());
             read_cache::scope(context, async {
                 for vector in [json!([1.0, 0.0, 0.0]), json!([0.0, 0.0, 0.0])] {

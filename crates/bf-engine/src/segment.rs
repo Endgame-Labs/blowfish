@@ -710,10 +710,10 @@ impl IdFilter {
         (self.bits.capacity() + 128) as u64
     }
     /// The wanted IDs this segment might hold: those inside its ID range that pass the Bloom filter.
-    fn candidates(&self, wanted: &std::collections::BTreeSet<Id>) -> Vec<Id> {
+    fn candidates<S: IdSet>(&self, wanted: &S) -> Vec<Id> {
         let modulus = self.bits.len() as u64 * 8;
         wanted
-            .range(&self.min..=&self.max)
+            .ids_between(&self.min, &self.max)
             .filter(|id| {
                 let (h1, h2) = id_hash(id);
                 (0..self.probes as u64).all(|i| {
@@ -1433,10 +1433,39 @@ pub(crate) async fn row_ids(
         .map(|row| ids.get(row as usize).cloned().ok_or_else(corrupt))
         .collect()
 }
-pub(crate) async fn lookup_many(
+/// A sorted set of IDs that [`lookup_many`] can probe: an ordinary `BTreeSet`, or the persistent
+/// set a namespace's tail keeps its shadowed IDs in (which is borrowed, never copied, per query).
+pub(crate) trait IdSet {
+    fn is_empty(&self) -> bool;
+    fn ids_between<'a>(&'a self, lo: &Id, hi: &Id) -> Box<dyn Iterator<Item = &'a Id> + 'a>;
+    fn ids<'a>(&'a self) -> Box<dyn Iterator<Item = &'a Id> + 'a>;
+}
+impl IdSet for std::collections::BTreeSet<Id> {
+    fn is_empty(&self) -> bool {
+        Self::is_empty(self)
+    }
+    fn ids_between<'a>(&'a self, lo: &Id, hi: &Id) -> Box<dyn Iterator<Item = &'a Id> + 'a> {
+        Box::new(self.range(lo..=hi))
+    }
+    fn ids<'a>(&'a self) -> Box<dyn Iterator<Item = &'a Id> + 'a> {
+        Box::new(self.iter())
+    }
+}
+impl IdSet for imbl::OrdSet<Id> {
+    fn is_empty(&self) -> bool {
+        Self::is_empty(self)
+    }
+    fn ids_between<'a>(&'a self, lo: &Id, hi: &Id) -> Box<dyn Iterator<Item = &'a Id> + 'a> {
+        Box::new(self.range(lo.clone()..=hi.clone()))
+    }
+    fn ids<'a>(&'a self) -> Box<dyn Iterator<Item = &'a Id> + 'a> {
+        Box::new(self.iter())
+    }
+}
+pub(crate) async fn lookup_many<S: IdSet>(
     store: &Storage,
     segment: &Segment,
-    wanted: &std::collections::BTreeSet<Id>,
+    wanted: &S,
 ) -> Result<RoaringBitmap, ApiError> {
     if wanted.is_empty() {
         return Ok(RoaringBitmap::new());
@@ -1452,7 +1481,7 @@ pub(crate) async fn lookup_many(
             return Ok(RoaringBitmap::new());
         };
         return Ok(wanted
-            .range(Id::Uint(first)..=Id::Uint(last))
+            .ids_between(&Id::Uint(first), &Id::Uint(last))
             .filter_map(|id| match id {
                 Id::Uint(n) => Some((n - first) as u32),
                 Id::String(_) => None,
@@ -1461,23 +1490,26 @@ pub(crate) async fn lookup_many(
     }
     // The small filter first: most segments hold none of the wanted IDs, and then their (large)
     // ID lists are never read.
-    let narrowed;
-    let wanted = match id_filter(store, segment).await? {
+    let narrowed: Option<Vec<Id>> = match id_filter(store, segment).await? {
         Some(filter) => {
-            narrowed = filter.candidates(wanted).into_iter().collect();
-            if std::collections::BTreeSet::is_empty(&narrowed) {
+            let found = filter.candidates(wanted);
+            if found.is_empty() {
                 return Ok(RoaringBitmap::new());
             }
-            &narrowed
+            Some(found)
         }
-        None => wanted,
+        None => None,
     };
     let index = ids(store, segment).await?;
     let mut rows = RoaringBitmap::new();
-    for id in wanted {
+    let mut probe = |id: &Id| {
         if let Ok(row) = index.ids.binary_search(id) {
             rows.insert(row as u32);
         }
+    };
+    match &narrowed {
+        Some(list) => list.iter().for_each(&mut probe),
+        None => wanted.ids().for_each(&mut probe),
     }
     Ok(rows)
 }

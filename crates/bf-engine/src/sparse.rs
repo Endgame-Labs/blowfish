@@ -118,9 +118,9 @@ pub(crate) async fn segment_scores(
     Ok(())
 }
 
-pub(crate) fn tail_scores<D: std::borrow::Borrow<Document>>(
+pub(crate) fn tail_scores(
     rank: Option<&RankBy>,
-    docs: &BTreeMap<Id, D>,
+    docs: &imbl::OrdMap<Id, std::sync::Arc<Document>>,
     out: &mut NamespaceState,
 ) {
     let mut terms = vec![];
@@ -139,7 +139,7 @@ pub(crate) fn tail_scores<D: std::borrow::Borrow<Document>>(
             .entry(crate::indexed::rank_key(rank))
             .or_default();
         for (id, doc) in docs {
-            scores.insert(id.clone(), dot(doc.borrow().get(attribute), vector) as f64);
+            scores.insert(id.clone(), dot(doc.as_ref().get(attribute), vector) as f64);
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::OrdMapExt as _;
 use crate::{NamespaceState, filter};
 use bf_types::*;
 use bf_wal::WriteBatch;
@@ -110,9 +111,9 @@ pub(crate) fn prepare(
                     return Err(ApiError::bad("cannot drop a vector column"));
                 }
                 state.schema.remove(name);
-                for doc in state.docs.values_mut() {
+                state.docs.each_value_mut(|doc| {
                     std::sync::Arc::make_mut(doc).remove(name);
-                }
+                });
                 continue;
             }
             if let Some(old) = state.schema.get(name) {
@@ -445,7 +446,7 @@ pub(crate) fn prepare(
         current
             .docs
             .keys()
-            .filter(|id| !state.docs.contains_key(id))
+            .filter(|id| !state.docs.contains_key(*id))
             .cloned()
             .collect()
     });
