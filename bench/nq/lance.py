@@ -55,7 +55,7 @@ def measure(a):
     tbl = lancedb.connect(a.db).open_table("nq")
     q = np.load(a.data / "queries.npy")
     truth = np.load(a.data / "truth.npy")
-    qrels = json.loads((a.data / "qrels.json").read_text())
+    qrels = json.loads((a.data / "qrels.json").read_text()) if (a.data / "qrels.json").exists() else {}
     for probes in [int(x) for x in a.probes.split(",")]:
         for refine in [int(x) for x in a.refine.split(",")]:
 
