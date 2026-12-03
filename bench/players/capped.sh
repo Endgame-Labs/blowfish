@@ -3,5 +3,6 @@
 # Usage: capped.sh MEM_GIB CPUS cmd args...   (the command runs as the calling user, in the foreground)
 set -euo pipefail
 mem=$1; cpus=$2; shift 2
-exec sudo systemd-run --scope -q ${UNIT:+--unit=$UNIT} -p MemoryMax=${mem}G -p MemorySwapMax=0 -- \
-  sudo -u "$USER" -E env "PATH=$PATH" taskset -c "$cpus" "$@"
+SET=(); for v in $(compgen -e | grep -E "^(BM25_|LANCE_|NQ_|PL_|BLOWFISH_|BF_|RAYON_|AWS_)"); do SET+=("--setenv=$v"); done
+exec sudo -E systemd-run --scope -q "${SET[@]}" ${UNIT:+--unit=$UNIT} -p MemoryMax=${mem}G -p MemorySwapMax=0 -- \
+  sudo -u "$USER" -E env "PATH=$PATH" "HOME=$HOME" taskset -c "$cpus" "$@"

@@ -30,7 +30,7 @@ paradedb)
   # Postgres tuning for a memory-resident vector index: shared_buffers a third of the cap, a large
   # maintenance_work_mem for the HNSW build, and 5 parallel maintenance workers (6 CPUs).
   sb=$(( mem / 3 )); mw=$(( mem / 4 )); [ $mw -gt 8 ] && mw=8
-  docker run -d --name pl-paradedb "${cap[@]}" --shm-size 2g -p 127.0.0.1:18130:5432 -e POSTGRES_PASSWORD=pw \
+  docker run -d --name pl-paradedb "${cap[@]}" --shm-size 12g -p 127.0.0.1:18130:5432 -e POSTGRES_PASSWORD=pw \
     -v "$D/paradedb:/var/lib/postgresql" paradedb/paradedb:latest \
     -c shared_buffers=${sb}GB -c effective_cache_size=$(( mem * 3 / 4 ))GB -c maintenance_work_mem=${mw}GB -c work_mem=64MB \
     -c max_parallel_maintenance_workers=5 -c max_parallel_workers=6 -c max_worker_processes=12 \

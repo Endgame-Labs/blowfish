@@ -20,6 +20,9 @@ from urllib.parse import urlparse
 
 import numpy as np
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 NS = os.environ.get("BM25_NS", "msmarco")
 TOP = 10
 
@@ -187,15 +190,16 @@ def load(a):
 
         def flush():
             r = c.post(f"/{ns}/_bulk", content=("\n".join(buf) + "\n").encode(), headers={"content-type": "application/x-ndjson"})
-            r.raise_for_status()
-            assert not r.json()["errors"], str(r.json())[:300]
+            assert r.status_code == 200, r.text[:500]
+            assert not r.json()["errors"], str(r.json())[:500]
             buf.clear()
 
         for i, t in load_rows(a.corpus, a.limit):
             buf += [json.dumps({"index": {"_id": str(i)}}), json.dumps({"text": t})]
             if len(buf) >= 10000:
                 flush()
-        flush()
+        if buf:
+            flush()
         c.post(f"/{ns}/_refresh").raise_for_status()
         c.post(f"/{ns}/_forcemerge", params={"max_num_segments": 1}).raise_for_status()
         c.put(f"/{ns}/_settings", json={"index": {"refresh_interval": "1s"}})

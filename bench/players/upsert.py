@@ -99,8 +99,8 @@ def main():
 
         def write(i):
             r = c.post("/upsert/_bulk", content=bodies[i], headers={"content-type": "application/x-ndjson"})
-            r.raise_for_status()
-            assert not r.json()["errors"]
+            assert r.status_code == 200, r.text[:500]
+            assert not r.json()["errors"], str(r.json()['items'][0]['index']['error'].get('caused_by'))[:600]
 
         cleanup = lambda: c.delete("/upsert")
     elif e == "paradedb":

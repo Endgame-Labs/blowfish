@@ -12,7 +12,7 @@ for e in "${@:-qdrant lancedb opensearch paradedb}"; do
   qdrant) "$P/engines.sh" start qdrant 24
     taskset -c 6,7 uv run --group others python -I qdrant.py $D --url http://127.0.0.1:18110 > "$L/load-qdrant.log" 2>&1
     "$P/engines.sh" stop qdrant;;
-  lancedb) "$P/capped.sh" 24 0-5 uv run --group others python -I lance.py build $D $R/lance > "$L/load-lancedb.log" 2>&1;;
+  lancedb) "$P/capped.sh" 24 ${PL_ENGINE_CPUS:-0-5} uv run --group others python -I lance.py build $D $R/lance > "$L/load-lancedb.log" 2>&1;;
   opensearch) "$P/engines.sh" start opensearch 24
     taskset -c 6,7 uv run --group others python -I opensearch.py $D --url http://127.0.0.1:18120 > "$L/load-opensearch.log" 2>&1
     "$P/engines.sh" stop opensearch;;

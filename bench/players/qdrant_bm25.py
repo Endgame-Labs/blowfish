@@ -3,7 +3,7 @@
 Documents are sent as `{"text": ..., "model": "qdrant/bm25", "options": {...}}` into a sparse vector named `bm25`
 with the `idf` modifier, and a query is the same object. Options follow the docs: English stemming and stop words
 (the defaults), k 1.2 and b 0.75, and `avg_len` set to the corpus's real mean length in tokens (the default, 256, is
-a placeholder; MS MARCO passages average about 56 tokens).
+a placeholder; MS MARCO passages average about 57 tokens).
 """
 import json
 import re
@@ -11,7 +11,7 @@ import time
 
 import httpx
 
-AVG_LEN = 56.0
+AVG_LEN = 57.3
 OPTS = {"k": 1.2, "b": 0.75, "avg_len": AVG_LEN}
 
 
