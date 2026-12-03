@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Eventual-consistency ID-only vector queries are now answered from the resident warm graph with no WAL probe, as the general path answers them (about 3 times faster at 1 client on a local fixture), and strong queries on a trusted single writer skip the probe too.
+
 ## [0.1.122] - 2026-12-03
 
 ### Changed

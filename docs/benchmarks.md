@@ -26461,3 +26461,27 @@ Findings:
   (0.17 ms) that splitting gains nothing at 1 client and loses 38 percent at 16. Per-task overhead dominates at this
   size, and a split adds CPU work, so it would only help at 1 client when a query's scan is several milliseconds, at
   the price of throughput under load. A real warm NQ index was not used; it needs the PL1 setup.
+
+## Round IP1: the ID-only path follows the general path's freshness rules
+
+`Engine::query_ids` used to take only `consistency: strong`, and it always probed for the next WAL slot. It now mirrors
+`snapshot_hinted`: an eventual query is served from the state while the state is younger than `max_staleness_seconds`
+and than half the retention window, and its tail is within the eventual scan cap, with no probe (otherwise it declines,
+and the general path refreshes); a strong query on a trusted sole writer (`sole_writer_current`) skips the probe; any
+other strong query probes as before. A staleness bound outside 1 to 3600 declines, so the general path reports the error.
+The tests compare the typed and general bodies byte for byte for strong, eventual, and eventual with a bound, on a
+normal store and on a single-writer store (the ignored `ip1_measure_typed_ids_consistency` test is the measurement).
+
+Measured in process (release build, 2,500-row 16-d fixture with a promoted graph on `memory://`, `top_k` 10, shared 4-core
+VM, so the numbers are noisy and show direction only; with an in-memory store a probe costs almost nothing, so a real
+bucket gains more on the strong and sole-writer rows):
+
+| Case | 1-client p50 | 16-client q/s |
+|---|---|---|
+| Eventual, general path (before) | 167 to 855 µs | 10,000 to 11,000 |
+| Eventual, typed path (after) | 59 to 63 µs | 28,000 to 68,000 |
+| Strong, typed path with probe | 60 µs | 57,000 |
+| Strong, typed path on a sole writer | 60 µs | 42,000 to 59,000 |
+
+Eventual queries gain 3 to 14 times at 1 client and 3 to 6 times at 16 clients. Strong queries on a sole writer were
+within noise of the probing path here, because the probe is a cached in-memory check on `memory://`.
