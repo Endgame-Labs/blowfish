@@ -27513,7 +27513,7 @@ Final numbers, paired against v0.1.126 in the same hour (load average 8 to 12), 
 
 **The bar is met: the cold p50 is 6 percent lower than the baseline's for BM25 and 2 percent lower for hybrid** (H2b's bar was no more than 10 percent worse). The BM25 cold p90 is 8 percent lower. The hybrid cold p90 is 5 percent higher, inside the spread of the runs (189 to 241 against 209 to 258), and the hybrid first query is slower in the median (722 against 531 ms) with overlapping ranges: the first query of a fresh process varies from 400 to 1,000 ms in both builds (the snapshot, the manifest, and the vector index dominate it). This is no worse than the barriers' round trips H2b measured: every query is decided in round 0 at list 1,024 (100 of 100 at limit 10, limit 50, and with the boost, counted from the round trace), and the gate only removes windows, so a cold store reads no block it did not read before. The boost was not part of the cold run (the NB2 cold shapes are BM25 and hybrid). Not measured: cold latency at 16 clients, or from another region.
 
-Instance: one m7i.2xlarge on demand for 0.4 hours (about $0.15), terminated; the key pair, security group, and S3 prefix were deleted. The 13.4 GB store upload from this VM took 13 minutes.
+Instance: one m7i.2xlarge on demand for 0.4 hours (about $0.15), terminated; the key pair, security group, and S3 prefix were deleted. The 13.4 GB store upload from this VM took about 15 minutes.
 
 ### What did not work
 
