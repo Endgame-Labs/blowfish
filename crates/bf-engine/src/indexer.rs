@@ -260,8 +260,13 @@ pub(crate) fn start(engine: &Engine) {
     let stop = engine.0.stop.clone();
     // Shutdown drops the loop at its next await, mid-pass if need be: a pass publishes only
     // through a fenced manifest write, so a dropped one leaves orphans for GC, as a crash does.
-    crate::query_worker::shared_runtime()
-        .spawn(async move { stop.clone().run(index_loop(weak, interval, stop)).await });
+    // Counted before the task exists, so a shutdown that begins right now still waits for it.
+    let running = stop.track();
+    crate::query_worker::shared_runtime().spawn(async move {
+        stop.clone()
+            .run_registered(running, index_loop(weak, interval, stop))
+            .await
+    });
 }
 /// Requests one index pass has in flight at its busiest (the segment, ANN, and statistics uploads
 /// run side by side; the rest of a pass is a chain of single round trips).
@@ -287,23 +292,30 @@ const PRIME_ROWS: u64 = 1024;
 /// Memory units are MiB of unindexed tail.
 const BUDGET_UNIT: u64 = 1 << 20;
 
-/// The bytes of unindexed tail that index passes may hold in memory at once (as a count of
-/// [`BUDGET_UNIT`] permits): `max_unindexed_bytes`, the most one namespace's tail can reach, so a
-/// pass over a large namespace builds under the same memory bound a lone pass always had. A pass
-/// that indexes a large tail takes half of it, so two large namespaces can build together, or one
-/// beside many small ones. It counts the build working set only: the block caches have their own
-/// budgets, and passes do not fill them (they read without admitting).
-fn pass_budget(config: &EngineConfig) -> &'static (std::sync::Arc<tokio::sync::Semaphore>, usize) {
-    static BUDGET: std::sync::OnceLock<(std::sync::Arc<tokio::sync::Semaphore>, usize)> =
-        std::sync::OnceLock::new();
-    BUDGET.get_or_init(|| {
-        // Fixed by the first engine's config (engines in a process share one configuration).
-        let units = (config.max_unindexed_bytes / BUDGET_UNIT).max(2) as usize;
-        (
-            std::sync::Arc::new(tokio::sync::Semaphore::new(units)),
-            units,
-        )
-    })
+/// The bytes of unindexed tail that one engine's index passes may hold in memory at once (as a
+/// count of [`BUDGET_UNIT`] permits): `max_unindexed_bytes`, the most one namespace's tail can
+/// reach, so the passes together stay under the bound a lone pass always had (and the recluster
+/// builds' memory arithmetic subtracts it once). A pass takes what its tail weighs, never more
+/// than the whole budget: one big pass runs alone, and small ones run side by side. It counts the
+/// build working set only: the block caches have their own budgets, and passes do not fill them
+/// (they read without admitting).
+pub(crate) struct PassBudget {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    total: u64,
+}
+impl PassBudget {
+    pub(crate) fn new(config: &EngineConfig) -> Self {
+        let total = (config.max_unindexed_bytes / BUDGET_UNIT).clamp(2, u32::MAX as u64 / 2);
+        Self {
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(total as usize)),
+            total,
+        }
+    }
+    /// Units a pass over a tail of `tail_bytes` holds: its real weight, capped at the whole budget
+    /// (so it can always run once the others finish: no deadlock).
+    fn units(&self, tail_bytes: u64) -> u32 {
+        (tail_bytes / BUDGET_UNIT + 1).min(self.total) as u32
+    }
 }
 
 /// What the loop shares with the per-namespace tasks it starts.
@@ -325,13 +337,65 @@ struct Sweep {
     gc_owed: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
+/// A namespace's place in `Sweep::inflight`, released when its task ends, however it ends (a
+/// panic in a pass must not leave the namespace unvisitable for the rest of the process).
+struct Inflight {
+    sweep: std::sync::Arc<Sweep>,
+    ns: String,
+}
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        self.sweep
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.ns);
+    }
+}
+
+/// How often the indexer looks for namespaces other nodes created: every half retention, but at
+/// least once a minute. It is its own clock: tying it to garbage collection made a node with the
+/// default retention (an hour) take half an hour to see a namespace a peer had just created.
+fn discovery_period(retention: Duration) -> Duration {
+    gc_round(retention).min(Duration::from_secs(60))
+}
+/// One garbage-collection round: every half retention, so an object retired at one round is past
+/// retention by the next and nothing waits longer than one and a half retentions to be reclaimed.
+fn gc_round(retention: Duration) -> Duration {
+    retention.div_f64(2.0).max(Duration::from_secs(1))
+}
+/// `names` (sorted) rotated to start just after `cursor`, so a visit order that is cut short by
+/// the free slots resumes where it stopped instead of favoring the first names every time.
+fn rotate_after(names: &mut [String], cursor: &str) {
+    let split = names.partition_point(|n| n.as_str() <= cursor);
+    names.rotate_left(split);
+}
+/// Slots kept for collections and polls when namespaces with work outnumber the free slots, as a
+/// share of them (one in eight, at least one): the busy ones must not starve those visits.
+fn others_reserve(free: usize, others: usize) -> usize {
+    others.min((free / 8).max(1))
+}
+/// What to start this tick with `free` slots: namespaces with work first (in the order given,
+/// which the caller has rotated), keeping a share of the slots for the other visits.
+fn pick_visits(busy: &[String], others: &[(String, Visit)], free: usize) -> Vec<(String, Visit)> {
+    let busy_n = busy
+        .len()
+        .min(free - others_reserve(free, others.len()).min(free));
+    let others_n = others.len().min(free - busy_n);
+    busy[..busy_n]
+        .iter()
+        .map(|n| (n.clone(), Visit::Index))
+        .chain(others[..others_n].iter().cloned())
+        .collect()
+}
+
 async fn index_loop(
     weak: std::sync::Weak<crate::Inner>,
     interval: Duration,
     stop: std::sync::Arc<crate::stop::Stop>,
 ) {
     let mut last_gc = std::time::Instant::now();
-    let mut discover = true;
+    let mut last_discovery: Option<std::time::Instant> = None;
     let sweep = std::sync::Arc::new(Sweep {
         inflight: Default::default(),
         upgraded: Default::default(),
@@ -345,24 +409,19 @@ async fn index_loop(
         .upgrade()
         .map_or(PASS_PEAK_REQUESTS, |inner| pass_concurrency(&inner.store));
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(passes));
-    // Where the idle rotation resumes, and the polling allowance carried between ticks.
+    // Where each rotation resumes (the last name started), and the polling allowance carried
+    // between ticks.
+    let mut busy_cursor = String::new();
     let mut idle_cursor = String::new();
     let mut idle_credit = 0.0f64;
     loop {
         tokio::time::sleep(interval).await;
         let Some(inner) = weak.upgrade() else { break };
         let engine = Engine(inner);
-        // A garbage-collection round (and a look for namespaces other nodes created) every
-        // half retention: an object retired at one round is past retention by the second, so
-        // nothing waits longer than one and a half retentions to be reclaimed.
-        let round = engine
-            .0
-            .config
-            .retention
-            .div_f64(2.0)
-            .max(Duration::from_secs(1));
+        let retention = engine.0.config.retention;
+        let round = gc_round(retention);
         let gc_due = last_gc.elapsed() >= round;
-        if discover || gc_due {
+        if last_discovery.is_none_or(|t| t.elapsed() >= discovery_period(retention)) {
             if let Ok(objects) = engine.0.store.list("ns/").await {
                 let names: std::collections::BTreeSet<_> = objects
                     .iter()
@@ -372,7 +431,7 @@ async fn index_loop(
                     let _ = engine.handle(name).await;
                 }
             }
-            discover = false;
+            last_discovery = Some(std::time::Instant::now());
         }
         if gc_due {
             if let Ok(mut owed) = sweep.gc_owed.lock() {
@@ -380,14 +439,23 @@ async fn index_loop(
             }
             last_gc = std::time::Instant::now();
         }
-        // Namespaces with work come first, in name order, and so does a namespace's first read
-        // from the store. Collections are spread over the round, and the rest are checked for
-        // other writers' changes in rotation, at a bounded rate.
+        // Namespaces with work come first, and so does a namespace's first read from the store.
+        // Collections are spread over the round, and the rest are checked for other writers'
+        // changes, at a bounded rate. Locks are held only to copy the two sets: the scan below
+        // (which looks at every namespace's state) runs without them.
+        let inflight = sweep
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let looked = sweep
+            .looked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let (mut busy, mut idle) = (Vec::new(), Vec::new());
         {
             let handles = engine.0.namespaces.load();
-            let inflight = sweep.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            let looked = sweep.looked.lock().unwrap_or_else(|e| e.into_inner());
             for (ns, handle) in handles.iter() {
                 if inflight.contains(ns) {
                     continue;
@@ -401,8 +469,9 @@ async fn index_loop(
         }
         busy.sort();
         idle.sort();
-        let mut chosen: Vec<(String, Visit)> =
-            busy.into_iter().map(|n| (n, Visit::Index)).collect();
+        rotate_after(&mut busy, &busy_cursor);
+        let busy_set: std::collections::HashSet<&String> = busy.iter().collect();
+        let mut others: Vec<(String, Visit)> = Vec::new();
         // Collections: the namespaces still owed, a share per tick that finishes the round in time.
         let ticks = (round.as_secs_f64() / interval.as_secs_f64())
             .ceil()
@@ -413,61 +482,59 @@ async fn index_loop(
             .map(|o| o.iter().cloned().collect())
             .unwrap_or_default();
         let share = (owed.len() as f64 / ticks).ceil() as usize;
-        {
-            let inflight = sweep.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            let mut taken = 0;
-            for ns in owed {
-                if taken >= share {
-                    break;
-                }
-                if inflight.contains(&ns) || chosen.iter().any(|(n, _)| *n == ns) {
-                    continue;
-                }
-                taken += 1;
-                chosen.push((ns, Visit::Collect));
-            }
-        }
-        // Rotate the idle list to start after where the last tick stopped.
-        idle_credit = (idle_credit + IDLE_POLLS_PER_SEC as f64 * interval.as_secs_f64())
-            .min(IDLE_POLLS_PER_SEC as f64);
-        let split = idle.partition_point(|n| n.as_str() <= idle_cursor.as_str());
-        idle.rotate_left(split);
-        for ns in idle {
-            if idle_credit < 1.0 {
+        for ns in owed {
+            if others.len() >= share {
                 break;
             }
-            idle_credit -= 1.0;
-            idle_cursor = ns.clone();
-            if !chosen.iter().any(|(n, _)| *n == ns) {
-                chosen.push((ns, Visit::Poll));
-            }
-        }
-        for (ns, visit) in chosen {
-            let Ok(permit) = slots.clone().try_acquire_owned() else {
-                if matches!(visit, Visit::Poll) {
-                    // Not started: give back the idle allowance.
-                    idle_credit += 1.0;
-                }
-                break;
-            };
-            if !sweep
-                .inflight
-                .lock()
-                .map(|mut i| i.insert(ns.clone()))
-                .unwrap_or(false)
-            {
+            // A busy namespace's collection rides on its visit (see `namespace_tick`).
+            if inflight.contains(&ns) || busy_set.contains(&ns) {
                 continue;
             }
+            others.push((ns, Visit::Collect));
+        }
+        idle_credit = (idle_credit + IDLE_POLLS_PER_SEC as f64 * interval.as_secs_f64())
+            .min(IDLE_POLLS_PER_SEC as f64);
+        rotate_after(&mut idle, &idle_cursor);
+        for ns in idle.into_iter().take(idle_credit as usize) {
+            if !others.iter().any(|(n, _)| *n == ns) {
+                others.push((ns, Visit::Poll));
+            }
+        }
+        let chosen = pick_visits(&busy, &others, slots.available_permits());
+        drop(busy_set);
+        for (ns, visit) in chosen {
+            let Ok(permit) = slots.clone().try_acquire_owned() else {
+                break;
+            };
+            match visit {
+                Visit::Index => busy_cursor = ns.clone(),
+                Visit::Poll => {
+                    // The allowance and the rotation advance only for polls that start.
+                    idle_credit -= 1.0;
+                    idle_cursor = ns.clone();
+                }
+                Visit::Collect => {}
+            }
+            let Ok(mut set) = sweep.inflight.lock() else {
+                continue;
+            };
+            if !set.insert(ns.clone()) {
+                continue;
+            }
+            drop(set);
             metrics::counter!("blowfish_indexer_visits_total", "class" => visit.label())
                 .increment(1);
+            let guard = Inflight {
+                sweep: sweep.clone(),
+                ns: ns.clone(),
+            };
             let (engine, sweep, stop) = (engine.clone(), sweep.clone(), stop.clone());
+            let running = stop.track();
             crate::query_worker::shared_runtime().spawn(async move {
                 let _permit = permit;
+                let _guard = guard;
                 let work = engine.namespace_tick(&ns, visit, &sweep, &stop);
-                let _ = stop.run(work).await;
-                if let Ok(mut i) = sweep.inflight.lock() {
-                    i.remove(&ns);
-                }
+                let _ = stop.run_registered(running, work).await;
             });
         }
     }
@@ -500,7 +567,12 @@ impl Engine {
             // Deleted, or not yet read from the store: polling and the first look handle these.
             return false;
         }
-        if state.seq != state.indexed_through
+        // A tail that is not due yet is not work: a visit would find nothing to do (it costs a
+        // LIST), and counting it would put every namespace written to in the busy set, where
+        // those first in line starve the rest. It joins the busy set once it is due, on the tick
+        // that finds it so (this check reads local state only).
+        if (state.seq != state.indexed_through
+            && !tail_waits(&state, &self.0.config, tail_age(&state)))
             || handle.backlog.load(std::sync::atomic::Ordering::Acquire)
             || self.0.jobs.has_pending(ns)
         {
@@ -578,10 +650,12 @@ impl Engine {
                 let value = vec![1.0 / (dims.max(1) as f32).sqrt(); dims];
                 requests.push(serde_json::json!({
                     "rank_by": [name, "ANN", value], "top_k": 10, "include_attributes": ["id"],
+                    "consistency": {"level": "eventual"},
                 }));
             } else if column.full_text_search.is_some() {
                 requests.push(serde_json::json!({
                     "rank_by": [name, "BM25", "the"], "top_k": 10, "include_attributes": ["id"],
+                    "consistency": {"level": "eventual"},
                 }));
             }
         }
@@ -621,7 +695,7 @@ impl Engine {
         let fresh = self
             .handle(ns)
             .await
-            .map(|h| h.state.load().segments.is_empty())
+            .map(|h| built_from_empty(&h.state.load()))
             .unwrap_or(false);
         let worked = if quiet {
             false
@@ -664,9 +738,13 @@ impl Engine {
         {
             let (engine, ns, sweep, stop) =
                 (self.clone(), ns.to_string(), sweep.clone(), stop.clone());
+            let running = stop.track();
             tokio::spawn(async move {
                 // A namespace with no checkpoint yet has no old indexes: new ones are fast-scan.
-                let Some(result) = stop.run(engine.reindex(&ns, &Default::default())).await else {
+                let Some(result) = stop
+                    .run_registered(running, engine.reindex(&ns, &Default::default()))
+                    .await
+                else {
                     // Shutting down: a later start resumes the upgrade.
                     return;
                 };
@@ -698,6 +776,12 @@ impl Engine {
             tracing::warn!(error=%e,"background garbage collection deferred");
         }
     }
+}
+/// Whether every segment a pass publishes for this state is one this process builds: the
+/// namespace has no segments, and its state has been read (`seq > 0`). A handle not yet loaded
+/// after a restart also has no segments, but the store may hold older-layout ones.
+fn built_from_empty(state: &NamespaceState) -> bool {
+    state.segments.is_empty() && state.seq > 0
 }
 /// Segments holding rows some recluster tier covers, directly or through lineage. A flush keeps
 /// them listed even once every row is deleted.
@@ -937,18 +1021,11 @@ impl Engine {
             {
                 return Ok(false);
             }
-            let tail_age = Utc::now()
-                .signed_duration_since(state.tail_since.unwrap_or(state.updated_at))
-                .to_std()
-                .unwrap_or_default();
             if !force
                 && !will_rebuild
                 && !upgrade
                 && will_compact.is_empty()
-                && ((state.shadowed.len() < self.0.config.index_rows
-                    && state.tail_bytes < self.0.config.index_bytes
-                    && tail_age < self.0.config.index_age)
-                    || bulk_wait(&state, &self.0.config, tail_age))
+                && tail_waits(&state, &self.0.config, tail_age(&state))
             {
                 return Ok(false);
             }
@@ -960,11 +1037,13 @@ impl Engine {
         crate::ann::stage(t0, "idx lock+clone");
         // Rejected writes wait for this pass to publish (see `drain::retry_after_ms`).
         let _pass = crate::drain::begin(ns, state.tail_bytes);
-        // Hold this pass's share of the memory budget: a large tail takes half of it (and never
-        // more than the budget there is, whichever engine created it).
-        let (budget, total) = pass_budget(&self.0.config);
-        let units = (state.tail_bytes / BUDGET_UNIT + 1).min((*total / 2).max(1) as u64);
-        let _held = budget.acquire_many(units as u32).await.ok();
+        // Hold this pass's share of the memory budget: what its tail weighs, at most all of it.
+        let budget = &self.0.pass_budget;
+        let _held = budget
+            .permits
+            .acquire_many(budget.units(state.tail_bytes))
+            .await
+            .ok();
         // Past every early return: this pass builds or compacts, so freed pages should leave quickly.
         let _busy = bf_alloc::busy();
         // A recluster build waits between slabs while this runs.
@@ -995,18 +1074,12 @@ impl Engine {
         if old_sequence != state.manifest_seq {
             return Ok(false);
         }
-        let age = Utc::now()
-            .signed_duration_since(state.tail_since.unwrap_or(state.updated_at))
-            .to_std()
-            .unwrap_or_default();
+        let age = tail_age(&state);
         if !force
             && !rebuild
             && !upgrade
             && compact.is_empty()
-            && ((state.shadowed.len() < self.0.config.index_rows
-                && state.tail_bytes < self.0.config.index_bytes
-                && age < self.0.config.index_age)
-                || bulk_wait(&state, &self.0.config, age))
+            && tail_waits(&state, &self.0.config, age)
         {
             return Ok(false);
         }
@@ -1706,6 +1779,21 @@ impl Engine {
 const BULK_LOAD_ROWS_PER_SEC: f64 = 2_000.0;
 /// Give arriving writes one normal flush-age window to establish their rate, then accumulate
 /// only bulk loads. A steady stream below the bulk rate must not leave a minute of exact scans.
+/// How long a namespace's unindexed tail has been waiting.
+fn tail_age(state: &NamespaceState) -> Duration {
+    Utc::now()
+        .signed_duration_since(state.tail_since.unwrap_or(state.updated_at))
+        .to_std()
+        .unwrap_or_default()
+}
+/// Whether a tail is not yet worth a pass: small and young, or part of a bulk load that keeps
+/// accumulating.
+fn tail_waits(state: &NamespaceState, config: &EngineConfig, tail_age: Duration) -> bool {
+    (state.shadowed.len() < config.index_rows
+        && state.tail_bytes < config.index_bytes
+        && tail_age < config.index_age)
+        || bulk_wait(state, config, tail_age)
+}
 fn bulk_wait(state: &NamespaceState, config: &EngineConfig, tail_age: Duration) -> bool {
     config.index_age >= Duration::from_secs(1)
         && (tail_age < config.index_age
@@ -1950,6 +2038,188 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Syn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(n: usize) -> Vec<String> {
+        let mut v: Vec<String> = (0..n).map(|i| format!("tenant-{i}")).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn busy_namespaces_beyond_the_free_slots_are_all_visited_in_rotation() {
+        let busy = names(200);
+        let others = vec![("gc-1".to_string(), Visit::Collect)];
+        let mut cursor = String::new();
+        let mut seen = std::collections::BTreeSet::new();
+        // 64 slots, one kept for the others: 200 names take four ticks, not forever.
+        for _ in 0..4 {
+            let mut order = busy.clone();
+            rotate_after(&mut order, &cursor);
+            let chosen = pick_visits(&order, &others, 64);
+            assert!(chosen.iter().any(|(_, v)| matches!(v, Visit::Collect)));
+            for (n, v) in chosen {
+                if matches!(v, Visit::Index) {
+                    cursor = n.clone();
+                    seen.insert(n);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 200);
+    }
+
+    #[test]
+    fn polls_and_collections_keep_a_share_of_the_slots_and_free_slots_all_go_to_work() {
+        let busy = names(100);
+        let others: Vec<_> = names(30).into_iter().map(|n| (n, Visit::Poll)).collect();
+        let chosen = pick_visits(&busy, &others, 64);
+        assert_eq!(chosen.len(), 64);
+        assert_eq!(
+            chosen
+                .iter()
+                .filter(|(_, v)| matches!(v, Visit::Poll))
+                .count(),
+            8
+        );
+        // With few namespaces busy, the rest of the slots go to the others.
+        let chosen = pick_visits(&busy[..10], &others, 64);
+        assert_eq!(chosen.len(), 40);
+        assert_eq!(pick_visits(&[], &[], 0).len(), 0);
+    }
+
+    #[test]
+    fn the_rotation_resumes_after_the_cursor_and_wraps() {
+        let mut v = names(5);
+        let sorted = v.clone();
+        rotate_after(&mut v, &sorted[1]);
+        assert_eq!(v[0], sorted[2]);
+        assert_eq!(v[4], sorted[1]);
+        let mut v = sorted.clone();
+        rotate_after(&mut v, "");
+        assert_eq!(v, sorted);
+        rotate_after(&mut v, "zzz");
+        assert_eq!(v, sorted);
+    }
+
+    #[test]
+    fn passes_never_hold_more_than_one_bound_between_them() {
+        let config = EngineConfig {
+            max_unindexed_bytes: 100 << 20,
+            ..Default::default()
+        };
+        let budget = PassBudget::new(&config);
+        // Two namespaces near the bound cannot build at once (half the budget each used to let
+        // them, holding twice the bound).
+        let big = 60 << 20;
+        assert!(budget.units(big) as u64 + budget.units(big) as u64 > budget.total);
+        // A tail past the whole budget still runs, alone.
+        assert_eq!(budget.units(u64::MAX / 2) as u64, budget.total);
+        // Small ones share it.
+        assert!(budget.units(1 << 20) as u64 * 40 <= budget.total);
+        // Each engine has its own budget.
+        let other = PassBudget::new(&EngineConfig {
+            max_unindexed_bytes: 10 << 20,
+            ..Default::default()
+        });
+        assert_eq!((budget.total, other.total), (100, 10));
+    }
+
+    #[test]
+    fn discovery_runs_every_minute_whatever_the_retention() {
+        assert_eq!(
+            discovery_period(Duration::from_secs(3600)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            discovery_period(Duration::from_secs(40)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(discovery_period(Duration::ZERO), Duration::from_secs(1));
+        // Garbage collection keeps its half-retention round.
+        assert_eq!(
+            gc_round(Duration::from_secs(3600)),
+            Duration::from_secs(1800)
+        );
+    }
+
+    #[test]
+    fn a_state_not_yet_read_after_a_restart_is_not_built_from_empty() {
+        let mut state = NamespaceState::default();
+        assert!(!built_from_empty(&state), "unloaded: seq is 0");
+        state.seq = 3;
+        assert!(
+            built_from_empty(&state),
+            "read, and no segments: this process builds them all"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inflight_name_is_released_when_its_task_panics() {
+        let sweep = std::sync::Arc::new(Sweep {
+            inflight: Default::default(),
+            upgraded: Default::default(),
+            upgrading: Default::default(),
+            adopted: Default::default(),
+            looked: Default::default(),
+            primed: Default::default(),
+            gc_owed: Default::default(),
+        });
+        sweep.inflight.lock().unwrap().insert("a".into());
+        let guard = Inflight {
+            sweep: sweep.clone(),
+            ns: "a".into(),
+        };
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("a pass panicked");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(sweep.inflight.lock().unwrap().is_empty());
+    }
+
+    async fn memory_engine(config: EngineConfig) -> Engine {
+        let store = bf_storage::Storage::from_backend(
+            std::sync::Arc::new(object_store::memory::InMemory::new()),
+            object_store::path::Path::default(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        Engine::with_config(store, config)
+    }
+
+    #[tokio::test]
+    async fn a_tail_that_is_not_due_is_not_local_work_until_it_is() {
+        let engine = memory_engine(EngineConfig {
+            indexing: false,
+            index_bytes: 20_000,
+            bulk_flush_bytes: 20_000,
+            index_age: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+        let write = |n: usize| {
+            serde_json::from_value(serde_json::json!({
+                "upsert_rows": (0..n).map(|i| serde_json::json!({"id": i, "x": 1})).collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        engine.write("t", write(2)).await.unwrap();
+        let handle = engine.handle("t").await.unwrap();
+        assert!(handle.state.load().seq > 0);
+        assert!(
+            !engine.has_local_work("t", &handle),
+            "two rows, an hour young: a visit would find nothing"
+        );
+        engine.write("t", write(2000)).await.unwrap();
+        assert!(engine.has_local_work("t", &handle), "past index_bytes");
+    }
+
+    #[tokio::test]
+    async fn priming_is_marked_so_it_skips_heat_and_recall_sampling() {
+        assert!(!crate::read_cache::is_priming());
+        assert!(crate::read_cache::priming(async { crate::read_cache::is_priming() }).await);
+    }
 
     #[test]
     fn steady_writes_flush_at_normal_age_but_bulk_loads_keep_accumulating() {

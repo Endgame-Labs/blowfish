@@ -449,6 +449,8 @@ struct Inner {
     jobs: auto_recluster::Jobs,
     /// Shutdown of background work, shared with scoped engines.
     stop: Arc<stop::Stop>,
+    /// The unindexed-tail bytes this engine's index passes may hold at once (see `indexer`).
+    pass_budget: indexer::PassBudget,
 }
 /// Queries executing right now (holding a query permit), across every engine in the process.
 static QUERIES_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -675,11 +677,12 @@ impl Engine {
                     .saturating_add(store.cache_limits().0),
             )),
             store,
-            config,
             owner: uuid::Uuid::new_v4(),
             namespaces: Published::new(HashMap::new()),
             jobs: Default::default(),
             stop,
+            pass_budget: indexer::PassBudget::new(&config),
+            config,
         }));
         bf_alloc::adaptive_decay();
         auto_recluster::sweep_spills(&engine);
@@ -715,6 +718,7 @@ impl Engine {
             namespaces: Published::new(HashMap::new()),
             jobs: Default::default(),
             stop: self.0.stop.clone(),
+            pass_budget: indexer::PassBudget::new(&self.0.config),
         }));
         warm_graph::start(&engine);
         indexer::start(&engine);
@@ -1338,6 +1342,7 @@ impl Engine {
         graph_scope: impl FnOnce() -> Option<warm_graph::Scope>,
     ) {
         if matches!(request.rank_by, Some(RankBy::Vector { exact: false, .. }))
+            && !read_cache::is_priming()
             && self.0.config.recall_sample_rate > 0.0
             && sample_roll() < self.0.config.recall_sample_rate
             && let Some(sampling) = self

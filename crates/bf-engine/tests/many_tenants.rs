@@ -203,3 +203,85 @@ async fn a_few_hundred_tenants_index_together_and_keep_their_order() {
     }
     engine.shutdown(Duration::from_secs(5)).await;
 }
+
+/// More tenants write steadily than there are pass slots (64): every one of them must still get
+/// indexed while the writing goes on, not only the first few in name order, and the idle checks
+/// and garbage collection must keep running beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tenants_late_in_name_order_are_indexed_while_everyone_keeps_writing() {
+    const TENANTS: usize = 200;
+    const ROUNDS: usize = 6;
+    const ROWS: usize = 20;
+    let slow = Arc::new(Slow::default());
+    let store = Storage::from_backend(slow.clone(), Path::default(), false, false)
+        .await
+        .unwrap();
+    let engine = Engine::with_config(
+        store,
+        EngineConfig {
+            // Every write is due at once, so a namespace stays busy for as long as it is written.
+            index_bytes: 1_000,
+            bulk_flush_bytes: 1_000,
+            index_age: Duration::from_secs(3600),
+            index_interval: Duration::from_millis(10),
+            retention: Duration::from_secs(2),
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        },
+    );
+    // One namespace sits idle the whole time: its checks (HEADs) and collection must still run.
+    engine
+        .write(
+            "zz-idle",
+            serde_json::from_value(json!({
+                "distance_metric": "euclidean_squared",
+                "upsert_rows": [{"id": 0, "vector": vector(0)}],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Round after round, every tenant gets a write: they stay busy together.
+    for round in 0..ROUNDS {
+        futures::stream::iter(0..TENANTS)
+            .map(|t| {
+                let engine = engine.clone();
+                async move {
+                    let rows: Vec<_> = (0..ROWS)
+                        .map(|n| json!({"id": round * ROWS + n, "vector": vector(n + t)}))
+                        .collect();
+                    engine
+                        .write(
+                            &format!("tenant-{t}"),
+                            serde_json::from_value(json!({
+                                "distance_metric": "euclidean_squared",
+                                "upsert_rows": rows,
+                            }))
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            })
+            .buffer_unordered(32)
+            .collect::<Vec<_>>()
+            .await;
+    }
+    // Writing has just ended. A tenant the indexer never reached still holds every row it was
+    // sent; one it visited holds fewer.
+    let written = (ROUNDS * ROWS) as u64;
+    let mut starved = Vec::new();
+    for t in 0..TENANTS {
+        let meta = engine.metadata(&format!("tenant-{t}")).await.unwrap();
+        let unindexed = meta["index"]["unindexed_rows"].as_u64().unwrap_or(0);
+        if unindexed >= written {
+            starved.push(t);
+        }
+    }
+    assert!(
+        starved.is_empty(),
+        "{} of {TENANTS} tenants were never indexed while writes continued: {starved:?}",
+        starved.len()
+    );
+    engine.shutdown(Duration::from_secs(5)).await;
+}

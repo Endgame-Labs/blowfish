@@ -663,6 +663,11 @@ tokio::task_local! {
 pub(crate) async fn priming<T>(future: impl Future<Output = T>) -> T {
     PRIMING.scope(true, future).await
 }
+/// True inside [`priming`]: the running query is the indexer's, not a client's, so it must feed
+/// neither the warm graph's heat nor the recall sampler.
+pub(crate) fn is_priming() -> bool {
+    PRIMING.try_with(|on| *on).unwrap_or(false)
+}
 /// True in a context that only warms the disk block cache.
 pub(crate) fn warming_disk() -> bool {
     CURRENT.try_with(|c| c.warm_disk).unwrap_or(false)

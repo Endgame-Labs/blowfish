@@ -1221,7 +1221,7 @@ impl RangeReader {
         // A piece that the cache keeps must not pin the rest of its read, so it is copied out;
         // a piece that is the whole read, or that no cache keeps, shares the response buffer.
         let keep_apart = self.admit && spans.len() > 1;
-        let spilling = (self.admit && cache.spill_has_room()) || self.warm;
+        let spilling = (self.admit || self.warm) && cache.spill_has_room();
         let mut spill = Vec::new();
         let mut out = Vec::with_capacity(spans.len());
         for span in &spans {
@@ -1415,7 +1415,7 @@ impl RangeReader {
                     }
                     let mut values = Vec::with_capacity(indices.len());
                     // At most MAX_SPILLS disk writes wait at once (see `spill_has_room`).
-                    let spilling = (admit && cache.spill_has_room()) || warm;
+                    let spilling = (admit || warm) && cache.spill_has_room();
                     let mut spill = Vec::new();
                     let keep_apart = (admit || warm) && indices.len() > 1;
                     for index in indices {
