@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **BM25 over two fields and hybrid (BM25 plus vector, RRF) queries are 4 to 10 times faster at 16 clients on a namespace of a few dozen segments (BEIR NQ, 2.68M rows: BM25 78 against 19.9 q/s and hybrid 47.3 against 8.7 q/s with NB2's parameters, 9.6 and 10.1 times when paired), because the decoded cache no longer evicts the text readers on every query and a `Sum` over several segments is decided once.** A text reader was charged a flat 17 MB for window maxima it holds only as they grow, so 50 readers overflowed the cache and each query rebuilt their dense-term arrays; the warm ANN tier and the readers then evicted each other in a hybrid query, and each segment proved and hydrated its own top 10. Readers are now charged their real size, a large view displaces only entries unused for 1,024 accesses, and one decision across all segments accepts against the global kth score and hydrates only the winners. Answers (ids, order, and score bits) are identical, checked against the exhaustive path by a random-request test.
+
 ## [0.1.121] - 2026-12-02
 
 ### Changed
