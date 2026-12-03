@@ -1,0 +1,5 @@
+{"engine": "blowfish", "tag": "blowfish", "writes": 300, "rows_per_batch": 68, "json_kb": 665, "p50_ms": 111.9, "p90_ms": 285.2, "p99_ms": 410.9, "first_ms": 145.0, "mean_ms": 144.4}
+{"engine": "qdrant", "tag": "qdrant", "writes": 300, "rows_per_batch": 68, "json_kb": 665, "p50_ms": 9.5, "p90_ms": 10.2, "p99_ms": 11.4, "first_ms": 21.0, "mean_ms": 9.7}
+{"engine": "paradedb", "tag": "paradedb", "writes": 300, "rows_per_batch": 68, "json_kb": 665, "p50_ms": 424.0, "p90_ms": 457.9, "p99_ms": 467.9, "first_ms": 64.4, "mean_ms": 411.4}
+{"engine": "opensearch", "tag": "opensearch", "writes": 300, "rows_per_batch": 68, "json_kb": 665, "p50_ms": 25.0, "p90_ms": 33.7, "p99_ms": 50.9, "first_ms": 204.0, "mean_ms": 27.8}
+{"engine": "lancedb", "tag": "lancedb", "writes": 300, "rows_per_batch": 68, "json_kb": 665, "p50_ms": 2.2, "p90_ms": 2.4, "p99_ms": 2.6, "first_ms": 101.1, "mean_ms": 2.5}
