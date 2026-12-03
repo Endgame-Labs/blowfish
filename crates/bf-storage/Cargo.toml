@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Benchmarks only: `BF_BENCH_STORE_LATENCY_MS` delays every request to a `file://` store. Not in default builds.
+bench-latency = []
+
 [dependencies]
 memmap2 = "=0.9.12"
 async-trait = "0.1.92"

@@ -1299,6 +1299,10 @@ impl Cache {
         seconds: f64,
         tiers: &[TierCost],
     ) {
+        // A priming query is the indexer's, not traffic: it must not make a namespace look hot.
+        if crate::read_cache::is_priming() {
+            return;
+        }
         trim();
         let cache = &engine.0.hot_graph;
         let now = Instant::now();

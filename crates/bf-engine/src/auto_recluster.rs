@@ -115,6 +115,15 @@ pub(crate) fn indexing() -> Indexing {
     Indexing(())
 }
 
+/// The longest share of its time a build may spend paused for index passes.
+const MAX_PAUSED_SHARE: f64 = 0.5;
+/// How long a paused build sleeps between looks at the index passes.
+const PAUSE_STEP: Duration = Duration::from_millis(100);
+/// Whether a build that has run for `elapsed` and spent `paused_nanos` of it paused may pause again.
+fn pause_allowed(elapsed: Duration, paused_nanos: u64) -> bool {
+    (paused_nanos as f64) < elapsed.as_nanos() as f64 * MAX_PAUSED_SHARE
+}
+
 /// What the trigger decided for a namespace.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Decision {
@@ -780,6 +789,9 @@ pub(crate) struct Job {
     slab_prefix: String,
     record: Option<tokio::task::JoinHandle<()>>,
     jobs: Option<(std::sync::Arc<crate::Inner>, String, Kind)>,
+    /// When the build started, and the nanoseconds it has spent paused for index passes.
+    started: std::time::Instant,
+    paused: std::sync::atomic::AtomicU64,
 }
 impl Job {
     pub(crate) async fn finish_job(self, store: &bf_storage::Storage, ns: &str) {
@@ -793,10 +805,18 @@ impl Job {
     pub(crate) fn slab_prefix(&self) -> &str {
         &self.slab_prefix
     }
-    /// Wait while an index pass is flushing or compacting.
+    /// Wait while an index pass is flushing or compacting, for at most [`MAX_PAUSED_SHARE`] of
+    /// the build's time so far. With many tenants ingesting, some pass is nearly always running,
+    /// and an unbounded wait would starve the build of the slabs it needs to finish; this way
+    /// passes get most of the CPU and the build still advances.
     pub(crate) async fn pause(&self) {
-        while INDEXING.load(Ordering::Acquire) > 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        while INDEXING.load(Ordering::Acquire) > 0
+            && pause_allowed(self.started.elapsed(), self.paused.load(Ordering::Relaxed))
+        {
+            let waited = std::time::Instant::now();
+            tokio::time::sleep(PAUSE_STEP).await;
+            self.paused
+                .fetch_add(waited.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     }
     /// Stop refreshing the build record and delete it: the tier was installed (the manifest now
@@ -1386,6 +1406,8 @@ impl Engine {
             slab_prefix,
             record: None,
             jobs: Some((self.0.clone(), ns.to_string(), kind)),
+            started: std::time::Instant::now(),
+            paused: Default::default(),
         };
         self.0.jobs.lock().building.insert(
             (ns.to_string(), kind),
@@ -1527,6 +1549,44 @@ fn scopeguard(f: impl FnOnce()) -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_may_pause_for_at_most_half_its_time() {
+        assert!(pause_allowed(Duration::from_secs(10), 0));
+        assert!(pause_allowed(Duration::from_secs(10), 4_900_000_000));
+        assert!(!pause_allowed(Duration::from_secs(10), 5_000_000_000));
+        assert!(!pause_allowed(Duration::ZERO, 0));
+    }
+
+    /// With an index pass running the whole time (many tenants ingesting), a build still finishes
+    /// its slabs: it loses at most about half its time to waiting.
+    #[tokio::test]
+    async fn a_build_makes_progress_while_index_passes_run_continuously() {
+        let _busy = indexing();
+        let job = Job {
+            id: String::new(),
+            slab_prefix: String::new(),
+            record: None,
+            jobs: None,
+            started: std::time::Instant::now(),
+            paused: Default::default(),
+        };
+        let started = std::time::Instant::now();
+        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+            for _slab in 0..10 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                job.pause().await;
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "the build never got past its pauses");
+        // 300 ms of work, at most about as much again paused, plus one pause step.
+        assert!(
+            started.elapsed() < Duration::from_millis(300 + 300 + 250),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     #[tokio::test]
     async fn queued_writes_survive_caller_cancellation_and_quiet_starts_at_completion() {

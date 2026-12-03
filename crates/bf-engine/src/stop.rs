@@ -58,8 +58,31 @@ impl Stop {
 
     /// Run `job` as a background job: `None` if shutdown began first, or began while it ran (it
     /// is then dropped at its next await point).
+    ///
+    /// (This body is repeated in [`Stop::run_registered`] rather than shared: `run` wraps big
+    /// state machines, and a nested call would hold each one twice, which overflowed the default
+    /// test stack in the recluster tests.)
     pub(crate) async fn run<F: Future>(self: &Arc<Self>, job: F) -> Option<F::Output> {
         let _running = self.track();
+        if self.stopping() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = self.stopped() => None,
+            out = job => Some(out),
+        }
+    }
+
+    /// Like [`Stop::run`], for a job already counted by `running` (from [`Stop::track`]). Count a
+    /// task before spawning it and pass the guard in: counted inside the task, it would be
+    /// invisible to [`Stop::drained`] until the runtime first polls it.
+    pub(crate) async fn run_registered<F: Future>(
+        self: &Arc<Self>,
+        running: Running,
+        job: F,
+    ) -> Option<F::Output> {
+        let _running = running;
         if self.stopping() {
             return None;
         }
@@ -92,6 +115,20 @@ impl Stop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_job_counted_before_it_is_spawned_is_seen_by_drained_at_once() {
+        let stop = Arc::new(Stop::default());
+        let running = stop.track();
+        let task = tokio::spawn({
+            let stop = stop.clone();
+            async move { stop.run_registered(running, async { 7 }).await }
+        });
+        // No yield since the spawn: the task has not been polled yet, and is still counted.
+        assert_eq!(stop.running(), 1);
+        assert_eq!(task.await.unwrap(), Some(7));
+        assert!(stop.drained(Duration::from_secs(1)).await);
+    }
 
     #[tokio::test]
     async fn a_job_is_dropped_at_its_next_await_once_shutdown_begins() {
