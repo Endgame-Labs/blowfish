@@ -1,0 +1,6 @@
+    10.27%  bf-query-0       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     7.78%  bf-query-1       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     5.24%  bf-query-2       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     2.27%  bf-query-3       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     1.48%  tokio-rt-worker  [kernel.kallsyms]  [k] __arch_copy_to_user
+     1.31%  tokio-rt-worker  blowfish           [.] bf_engine::local_ann_codec::encode

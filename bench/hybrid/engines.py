@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 
 from common import BOOST_W, HYBRID_LEG, RRF_K
 
+EVENTUAL = os.environ.get("HYB_CONSISTENCY") == "eventual"  # blowfish and turbopuffer; the default is strong
+
 SHAPES = ["bm25", "vector", "hybrid", "boost"]
 
 
@@ -66,9 +68,14 @@ class Turbopuffer:
 
     def prepare(self, shape, i, k, hydrate, leg=HYBRID_LEG):
         if shape != "hybrid":
-            return (self.path, json.dumps(self._single(shape, i, k, hydrate)).encode())
+            q = self._single(shape, i, k, hydrate)
+            if EVENTUAL:
+                q["consistency"] = {"level": "eventual"}
+            return (self.path, json.dumps(q).encode())
         legs = [self._single("bm25", i, leg, hydrate), self._single("vector", i, leg, hydrate)]
         body = {"queries": legs, "rerank_by": ["RRF", {"rank_constant": RRF_K}], "limit": k}
+        if EVENTUAL:
+            body["consistency"] = {"level": "eventual"}
         return (self.path + "?stainless_overload=multiQuery", json.dumps(body).encode())
 
     def client(self):

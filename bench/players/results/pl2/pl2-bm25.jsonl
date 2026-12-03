@@ -1,0 +1,4 @@
+{"engine": "blowfish", "tag": "pl2-bm25-strong-pass1", "at": "2026-12-03T17:57:00", "overlap10_vs_exact": 0.9141, "mrr10": 0.1169, "mrr_queries": 238, "p50_ms": 11.2, "p90_ms": 19.1, "qps16": 1204.5}
+{"engine": "blowfish", "tag": "pl2-bm25-strong-pass2", "at": "2026-12-03T17:57:46", "overlap10_vs_exact": 0.9141, "mrr10": 0.1169, "mrr_queries": 238, "p50_ms": 13.2, "p90_ms": 39.7, "qps16": 1040.2}
+{"engine": "blowfish", "tag": "pl2-bm25-eventual-pass1", "at": "2026-12-03T17:58:40", "overlap10_vs_exact": 0.9141, "mrr10": 0.1169, "mrr_queries": 238, "p50_ms": 1.2, "p90_ms": 1.6, "qps16": 2819.2}
+{"engine": "blowfish", "tag": "pl2-bm25-eventual-pass2", "at": "2026-12-03T17:58:46", "overlap10_vs_exact": 0.9141, "mrr10": 0.1169, "mrr_queries": 238, "p50_ms": 1.2, "p90_ms": 1.6, "qps16": 2867.8}
