@@ -44,6 +44,13 @@ QUALITY_K = int(os.environ.get("NQ_QUALITY_K", "100"))
 
 def body(vec, top_k):
     v = [float(x) for x in vec]
+    if ENGINE == "opensearch":
+        # k-NN query; `ef_search` rides on the query (OpenSearch 2.16 and later).
+        knn = {"vector": v, "k": top_k, "method_parameters": {"ef_search": max(top_k, int(os.environ.get("OS_EF", "64")))}}
+        return json.dumps({"size": top_k, "_source": False, "query": {"knn": {"vector": knn}}}).encode()
+    if ENGINE == "paradedb":
+        # `k|vector literal`; the Client runs a prepared statement with it.
+        return f"{top_k}|[{','.join(map(repr, v))}]".encode()
     if ENGINE == "qdrant":
         return json.dumps(
             {"vector": v, "limit": top_k, "params": {"hnsw_ef": int(os.environ.get("QDRANT_EF", "64"))}}
@@ -53,12 +60,27 @@ def body(vec, top_k):
 
 class Client:
     def __init__(self, base, ns):
+        if ENGINE == "paradedb":
+            # `base` is a libpq DSN. One keep-alive connection; pgvector's `ef_search` is a session setting.
+            import psycopg
+
+            self.ns = ns
+            self.conn = psycopg.connect(base, autocommit=True)
+            self.conn.execute(f"SET hnsw.ef_search = {int(os.environ.get('PG_EF', '64'))}")
+            return
         u = urlparse(base)
         self.host, self.port = u.hostname, u.port
-        self.path = f"/collections/{ns}/points/search" if ENGINE == "qdrant" else f"/v2/namespaces/{ns}/query"
+        paths = {"qdrant": f"/collections/{ns}/points/search", "opensearch": f"/{ns}/_search"}
+        self.path = paths.get(ENGINE, f"/v2/namespaces/{ns}/query")
         self.conn = http.client.HTTPConnection(self.host, self.port, timeout=600)
 
     def query(self, b: bytes):
+        if ENGINE == "paradedb":
+            k, vec = b.split(b"|", 1)
+            rows = self.conn.execute(
+                f"SELECT id FROM {self.ns} ORDER BY emb <=> %s::halfvec LIMIT %s", (vec.decode(), int(k)), prepare=True
+            ).fetchall()
+            return json.dumps([r[0] for r in rows]).encode()
         self.conn.request("POST", self.path, b, {"Content-Type": "application/json"})
         r = self.conn.getresponse()
         data = r.read()
@@ -69,6 +91,10 @@ class Client:
 
 def ids_of(data: bytes):
     d = json.loads(data)
+    if ENGINE == "paradedb":
+        return d
+    if ENGINE == "opensearch":
+        return [int(x["_id"]) for x in d["hits"]["hits"]]
     return [int(x["id"]) for x in (d["result"] if ENGINE == "qdrant" else d["rows"])]
 
 
@@ -108,7 +134,7 @@ def score(got, truth, qrels):
         idcg = sum(1 / math.log2(k + 2) for k in range(min(10, len(rel))))
         ndcg.append(dcg / idcg)
         r100.append(len(set(ids[:100]) & rel) / len(rel))
-    m = lambda x: round(float(np.mean(x)), 4)
+    m = lambda x: round(float(np.mean(x)), 4) if len(x) else None  # qrels are optional (empty dict)
     return {"recall10_exact": m(r10), "f1_10": m(f1), "ndcg10": m(ndcg), "recall100_qrels": m(r100), "queries": len(got)}
 
 
@@ -203,7 +229,7 @@ def main():
     parts = a.parts.split(",")
     if "quality" in parts:
         truth = np.load(a.data / "truth.npy")
-        qrels = json.loads((a.data / "qrels.json").read_text())
+        qrels = json.loads((a.data / "qrels.json").read_text()) if (a.data / "qrels.json").exists() else {}
         res["quality"] = quality(a, q, truth, qrels)
         print(json.dumps(res["quality"]), flush=True)
     if "latency" in parts:
