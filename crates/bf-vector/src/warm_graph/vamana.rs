@@ -159,6 +159,22 @@ pub struct Pass {
     pub from: f64,
     /// The end of that slice.
     pub to: f64,
+    /// Fill pass (Round GR1): keep every current neighbor, add the nearest searched nodes into the
+    /// list's spare slots, and add no reverse edges.
+    pub fill: bool,
+    /// Bridge pass (Round GR1): see [`Bridge`].
+    pub bridge: Option<Bridge>,
+}
+/// A pass that walks toward a perturbed copy of each point and gives the point extra in-edges from
+/// nodes that sit near the perturbed copy (a query-like target at some distance from the point).
+#[derive(Clone, Copy, Debug)]
+pub struct Bridge {
+    /// Norm of the random perturbation added to the unit point before normalizing.
+    pub sigma: f32,
+    /// In-edges added per point, from the nearest found nodes that do not already list it.
+    pub edges: usize,
+    /// Nodes to skip first: the nearest to the perturbed copy are the point's own near neighbors.
+    pub skip: usize,
 }
 impl Pass {
     /// A pass over every row.
@@ -168,6 +184,8 @@ impl Pass {
             beam,
             from: 0.,
             to: 1.,
+            fill: false,
+            bridge: None,
         }
     }
 }
@@ -176,6 +194,17 @@ impl Pass {
 pub struct Plan {
     /// The passes, in order.
     pub passes: Vec<Pass>,
+    /// After the last pass, give each node reverse edges from nodes that chose it, into its spare
+    /// out-slots (Round GR1). `None` leaves the lists as the passes made them.
+    pub reciprocate: Option<Reciprocate>,
+}
+/// Which reverse edges [`Plan::reciprocate`] adds.
+#[derive(Clone, Copy, Debug)]
+pub struct Reciprocate {
+    /// Only add an edge into a node whose in-degree is below this (`u32::MAX` for every node).
+    pub below: u32,
+    /// At most this many edges per list (the list never exceeds the degree bound).
+    pub cap: usize,
 }
 impl Plan {
     /// Alpha 1.0 at beam 96, then alpha 1.2 at beam 24.
@@ -200,6 +229,7 @@ impl Plan {
     pub fn production() -> Self {
         Self {
             passes: vec![Pass::full(1., BEAM), Pass::full(1.2, SECOND_BEAM)],
+            reciprocate: None,
         }
     }
 }
@@ -340,6 +370,13 @@ pub(super) fn build(
                 if cancelled() {
                     return;
                 }
+                if let Some(b) = pass.bridge {
+                    let t = Instant::now();
+                    bridge_point(v, bits, &links, entry, point, b, pass.beam, degree, w);
+                    m.local.search += ns(t);
+                    m.local.points += 1;
+                    return;
+                }
                 let own = bits.row(point);
                 {
                     let beam = pass.beam;
@@ -388,6 +425,19 @@ pub(super) fn build(
                                 distance: v.between(point, id),
                             });
                         }
+                    }
+                    if pass.fill {
+                        let Work { pool, .. } = w;
+                        pool.retain(|p| p.id != point && !current.as_slice().contains(&p.id));
+                        pool.sort_unstable();
+                        let room = degree.saturating_sub(current.as_slice().len());
+                        for p in pool.iter().take(room) {
+                            current.push(p.id);
+                        }
+                        drop(current);
+                        m.local.own += ns(t);
+                        m.local.points += 1;
+                        return;
                     }
                     w.prune(v, point, degree, pass.alpha);
                     current.replace(&w.picked);
@@ -469,7 +519,148 @@ pub(super) fn build(
             between_passes(&links, &profiles[index])?;
         }
     }
+    if let Some(r) = plan.reciprocate {
+        let t = Instant::now();
+        reciprocate(v, &links, degree, r, cancelled)?;
+        profiles.push(PassProfile {
+            wall: t.elapsed().as_secs_f64(),
+            ..PassProfile::default()
+        });
+    }
     Ok((links, profiles))
+}
+
+/// One point of a [`Bridge`] pass.
+#[allow(clippy::too_many_arguments)]
+fn bridge_point(
+    v: &Codes,
+    bits: &super::binary::Bits,
+    links: &[RwLock<Neighbors>],
+    entry: u32,
+    point: u32,
+    b: Bridge,
+    beam: usize,
+    degree: usize,
+    w: &mut Work,
+) {
+    let d = v.dims;
+    let row = &v.values[point as usize * d..(point as usize + 1) * d];
+    let scale = f64::from(v.scales[point as usize]);
+    let mut state = (u64::from(point) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut gauss = || {
+        // Irwin-Hall: the sum of four uniforms, centered, is close enough to a Gaussian.
+        let mut sum = 0f64;
+        for _ in 0..4 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            sum += (state >> 11) as f64 / (1u64 << 53) as f64;
+        }
+        sum - 2.
+    };
+    let noise = (0..d).map(|_| gauss()).collect::<Vec<_>>();
+    let norm = noise.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+    let mut q = row
+        .iter()
+        .zip(&noise)
+        .map(|(&c, g)| f64::from(c) * scale + f64::from(b.sigma) * g / norm)
+        .collect::<Vec<_>>();
+    let unit = q.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+    q.iter_mut().for_each(|x| *x /= unit);
+    let (code, qscale) = super::quant::encode(&q);
+    let signs = bits.query(&q);
+    w.expanded.clear();
+    let Work {
+        search, expanded, ..
+    } = w;
+    search.search_with(
+        |id, out| {
+            let row = links[id as usize].read();
+            let row = row.as_slice();
+            out[..row.len()].copy_from_slice(row);
+            row.len()
+        },
+        entry,
+        beam,
+        |id| f32::from(bits.hamming(&signs, id)),
+        |id| bits.prefetch(id),
+        |hit| expanded.push(hit),
+        None,
+    );
+    for h in w.expanded.iter_mut() {
+        h.distance = v.score(&code, qscale, h.id);
+    }
+    w.expanded.sort_unstable();
+    let mut added = 0;
+    for h in w.expanded.iter().filter(|h| h.id != point).skip(b.skip) {
+        if added == b.edges {
+            break;
+        }
+        let mut list = links[h.id as usize].write();
+        if list.as_slice().len() < degree && !list.as_slice().contains(&point) {
+            list.push(point);
+            added += 1;
+        }
+    }
+}
+
+/// Fill each list's spare slots with the nearest in-neighbors the list does not already hold (an edge
+/// `t -> u` gains `u -> t`), when the in-degree of `t` is below the plan's bound. Reads a frozen copy of the in-neighbor table, so every list is
+/// written by one task.
+fn reciprocate(
+    v: &Codes,
+    links: &[RwLock<Neighbors>],
+    degree: usize,
+    r: Reciprocate,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> crate::Result<()> {
+    let n = links.len();
+    let mut off = vec![0usize; n + 1];
+    for row in links {
+        for &t in row.read().as_slice() {
+            off[t as usize + 1] += 1;
+        }
+    }
+    let indeg = off[1..].iter().map(|&d| d as u32).collect::<Vec<_>>();
+    for i in 0..n {
+        off[i + 1] += off[i];
+    }
+    let mut cursor = off.clone();
+    let mut rev = vec![0u32; off[n]];
+    for (i, row) in links.iter().enumerate() {
+        for &t in row.read().as_slice() {
+            rev[cursor[t as usize]] = i as u32;
+            cursor[t as usize] += 1;
+        }
+    }
+    drop(cursor);
+    links
+        .par_iter()
+        .enumerate()
+        .for_each_init(Vec::<Hit>::new, |pool, (u, row)| {
+            if cancelled() {
+                return;
+            }
+            let mut row = row.write();
+            let spare = degree.saturating_sub(row.as_slice().len()).min(r.cap);
+            if spare == 0 {
+                return;
+            }
+            pool.clear();
+            for &t in &rev[off[u]..off[u + 1]] {
+                if indeg[t as usize] < r.below && !row.as_slice().contains(&t) {
+                    pool.push(Hit {
+                        id: t,
+                        distance: v.between(u as u32, t),
+                    });
+                }
+            }
+            pool.sort_unstable();
+            for h in pool.iter().take(spare) {
+                row.push(h.id);
+            }
+        });
+    super::check(cancelled)
 }
 
 #[cfg(test)]

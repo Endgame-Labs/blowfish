@@ -5,6 +5,7 @@
 //! defines a bucket format. Construction runs on the caller's rayon pool.
 mod binary;
 mod builder;
+mod diag;
 mod navigation;
 mod quant;
 mod stitch;
@@ -12,6 +13,8 @@ mod vamana;
 mod vectors;
 use crate::{Error, Result, RoaringBitmap, rabitq};
 pub use builder::HotGraphBuilder;
+#[doc(hidden)]
+pub use diag::DiagWalk;
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::{
@@ -20,7 +23,7 @@ use std::sync::{
 };
 pub use stitch::{BRIDGES, Candidate, Stitch, StitchStats, UP_CAP};
 use vamana::LINKS;
-pub use vamana::{Pass, PassProfile, Plan};
+pub use vamana::{Bridge, Pass, PassProfile, Plan, Reciprocate};
 /// Bytes of one flat link row.
 const LINK_ROW: usize = LINKS * 4;
 
