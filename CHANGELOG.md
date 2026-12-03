@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.125] - 2026-12-03
+
 ### Changed
 
 - **A small namespace with no recluster tier answers vector queries from the resident exact scan, about 5 times less CPU per query (8.2 to 1.6 ms) for tenants of 1,000 to 5,000 rows.** The scan (Round T11) used to run only beside a tier, so every small tenant went through the IVF plan, which reads, checks, and converts every row of a segment that small. Now a namespace with no tier whose segments are all small (16,384 rows or fewer) and an unfiltered cosine query is scored exactly from prepared blocks in the decoded cache. A segment's block is built on its second query, so tenants asked about once never occupy the cache. The second query of a cold small namespace therefore reads its index object to build the block (one extra read round, once), and speculative, recall-sample, and other non-admitting runs neither count as a touch nor build. Builds are bounded to half the query workers at a time and run their CPU work on the worker pool. Recall@10 is 1.0000. The hot set is now resident (about 3 KB per row, charged to the decoded cache). No setting and no format change. See Round ST1 in `docs/benchmarks.md`.
@@ -905,7 +907,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.124...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.125...HEAD
+[0.1.125]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.125
 [0.1.124]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.124
 [0.1.123]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.123
 [0.1.122]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.122
