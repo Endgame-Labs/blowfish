@@ -1,0 +1,16 @@
+{"cap_gib": 24, "engine": "lancedb", "exit": 0}
+{"cap_gib": 16, "engine": "blowfish", "tag": "blowfish-cap16g-setting48", "peak_mem": "8257", "oom": ""}
+{"cap_gib": 8, "engine": "blowfish", "tag": "blowfish-cap8g-setting48", "peak_mem": "7649", "oom": ""}
+{"cap_gib": 4, "engine": "blowfish", "tag": "blowfish-cap4g-setting48", "peak_mem": "4097", "oom": ""}
+{"cap_gib": 16, "engine": "qdrant", "tag": "qdrant-cap16g-setting64", "peak_mem": "5.542GiB ", "oom": "false"}
+{"cap_gib": 8, "engine": "qdrant", "tag": "qdrant-cap8g-setting64", "peak_mem": "5.544GiB ", "oom": "false"}
+{"cap_gib": 4, "engine": "qdrant", "tag": "qdrant-cap4g-setting64", "peak_mem": "232.8MiB ", "oom": "false"}
+{"cap_gib": 16, "engine": "opensearch", "tag": "opensearch-cap16g-setting64", "peak_mem": "8.689GiB ", "oom": "false"}
+{"cap_gib": 8, "engine": "opensearch", "tag": "opensearch-cap8g-setting64", "peak_mem": "0B ", "oom": "true"}
+{"cap_gib": 4, "engine": "opensearch", "tag": "opensearch-cap4g-setting64", "peak_mem": "0B ", "oom": "true"}
+{"cap_gib": 16, "engine": "paradedb", "tag": "paradedb-cap16g-setting64", "peak_mem": "5.24GiB ", "oom": "false"}
+{"cap_gib": 8, "engine": "paradedb", "tag": "paradedb-cap8g-setting64", "peak_mem": "2.173GiB ", "oom": "false"}
+{"cap_gib": 4, "engine": "paradedb", "tag": "paradedb-cap4g-setting64", "peak_mem": "1.15GiB ", "oom": "false"}
+{"cap_gib": 16, "engine": "lancedb", "exit": 0}
+{"cap_gib": 8, "engine": "lancedb", "exit": 0}
+{"cap_gib": 4, "engine": "lancedb", "exit": 0}

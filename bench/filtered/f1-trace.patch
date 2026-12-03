@@ -1,0 +1,91 @@
+diff --git a/crates/bf-engine/src/ann.rs b/crates/bf-engine/src/ann.rs
+index cfe124d..234a9c2 100644
+--- a/crates/bf-engine/src/ann.rs
++++ b/crates/bf-engine/src/ann.rs
+@@ -898,9 +898,15 @@ async fn from_slabs(
+     // Both graph paths take the snapshot's shadow-free rows (`graph_mask`: the tier mask, which
+     // is the filter's allowed rows for a filtered query, minus rows the tail shadows), so each
+     // returns `k` live rows with no over-fetch.
++    if trace_stages() {
++        eprintln!("F1PATH graph_expected={graph_expected} filtered={}", allowed.is_some());
++    }
+     let accelerated = if let (true, Some(mask)) = (graph_expected && allowed.is_some(), &mask) {
+         let walk = crate::warm_graph::walk_eligible(state, attribute, set, vector, k, mask);
+         let scan = crate::warm_graph::scan_eligible(state, attribute, set, vector, k, mask);
++        if trace_stages() {
++            eprintln!("F1PATH graph_walk_eligible={walk} graph_scan_eligible={scan}");
++        }
+         if walk || scan {
+             let live = graph_mask(store, state, set, at, Some(mask)).await?;
+             match live {
+diff --git a/crates/bf-engine/src/ann_dir.rs b/crates/bf-engine/src/ann_dir.rs
+index 5581da9..f2d52f8 100644
+--- a/crates/bf-engine/src/ann_dir.rs
++++ b/crates/bf-engine/src/ann_dir.rs
+@@ -1472,6 +1472,7 @@ pub(crate) async fn search(
+     // Each probed segment's entries (indices into `entries`).
+     let mut chosen: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+     let mut exact_all = false;
++    let mut trace_picked: Vec<(usize, usize, f64)> = Vec::new();
+     let mut likely = BTreeSet::new();
+     // Segments whose few allowed rows are fetched and ranked exactly, without codes or blobs.
+     let mut exact_rows = BTreeSet::new();
+@@ -1505,6 +1506,16 @@ pub(crate) async fn search(
+                 None => pick_clusters(dir.as_ref(), &distances, &in_cluster, &totals, config),
+             };
+             let count = picked.len();
++            if crate::ann::trace_stages() && filtered {
++                trace_picked = picked
++                    .iter()
++                    .map(|&n| (entries[n].segment, entries[n].cluster, in_cluster(n)))
++                    .collect();
++                let allowed: f64 = trace_picked.iter().map(|p| p.2).sum();
++                eprintln!(
++                    "F1PICK path=ivf matching={matching} ann_rows={ann_rows} clusters={clusters} picked={count} allowed_in_picked={allowed} target={target} k={k}"
++                );
++            }
+             likely = likely_segments(dir.as_ref(), &picked);
+             if !filtered
+                 && (matching <= k
+@@ -2126,6 +2137,14 @@ pub(crate) async fn search(
+     if crate::ann::trace_stages() {
+         eprintln!("RERANK pool={} cap={rerank_cap}", pool.len());
+     }
++    let trace_clusters: std::collections::HashMap<(usize, u32), u32> =
++        if crate::ann::trace_stages() && !trace_picked.is_empty() {
++            pool.iter()
++                .map(|(n, c)| ((sources[*n], c.row), c.cluster))
++                .collect()
++        } else {
++            Default::default()
++        };
+     // A local exact rerank finishes before speculative document GETs can help. Check
+     // selected vector extents, independently of whether codes alone were staged, and
+     // reuse the same coverage decision for the cold rerank's worker dispatch below.
+@@ -2243,6 +2262,26 @@ pub(crate) async fn search(
+     crate::ann::stage(t0, "rerank vectors");
+     winners.extend(reranked?.into_iter().flatten());
+     crate::ann::stage(t0, "rerank");
++    if !trace_clusters.is_empty() {
++        let mut top: Vec<&(f32, usize, u32)> = winners.iter().collect();
++        top.sort_by(|a, b| a.0.total_cmp(&b.0));
++        let rank: std::collections::HashMap<(usize, usize), usize> = trace_picked
++            .iter()
++            .enumerate()
++            .map(|(r, p)| ((p.0, p.1), r))
++            .collect();
++        let mut ranks: Vec<usize> = top
++            .iter()
++            .take(k)
++            .filter_map(|(_, i, row)| trace_clusters.get(&(*i, *row)).map(|c| (*i, *c as usize)))
++            .filter_map(|key| rank.get(&key).copied())
++            .collect();
++        ranks.sort_unstable();
++        // Allowed rows in the nearest `need` clusters: the work a perfect stop would do.
++        let need = ranks.last().map_or(0, |r| r + 1);
++        let allowed_need: f64 = trace_picked.iter().take(need).map(|p| p.2).sum();
++        eprintln!("F1NEED need={need} allowed_need={allowed_need} ranks={ranks:?}");
++    }
+     if !speculated.is_empty() {
+         // How many advisory document reads the final top k used: the rest were wasted.
+         let mut top: Vec<&(f32, usize, u32)> = winners.iter().collect();
