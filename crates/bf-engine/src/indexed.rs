@@ -1427,7 +1427,8 @@ async fn sum_prepare(
         state
             .segments
             .iter()
-            .map(|seg| sum_text::open(store, state, q, seg, &plan)),
+            .enumerate()
+            .map(|(i, seg)| sum_text::open(store, state, q, i, seg, &plan)),
     )
     .await?;
     Ok(opened.into_iter().collect())
@@ -1585,12 +1586,37 @@ async fn sum_finish(
         }
     }
     let mut n = sum_text::first_list(k, plan.loose());
+    if segments.len() > 1 && plan.shares() {
+        n = sum_text::first_shared_list(k);
+    }
     let mut round = 0;
     let started = std::time::Instant::now();
     while let Some(list) = n {
+        // A two-clause `Sum` over several segments runs as a staged round: the segments share one
+        // floor per clause, so each prunes against the namespace's best rows, not its own (see
+        // `SharedRound`).
+        let shared = segments.len() > 1 && list != sum_text::ALL_MATCHES && plan.shares();
         let rounds = if parallel && segments.len() > 1 {
             sum_text::PARALLEL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            parallel_round(&segments, &skeleton, q, list, k, round > 0).await?
+            parallel_round(
+                &segments,
+                &skeleton,
+                q,
+                list,
+                k,
+                round > 0,
+                shared.then_some(&tail),
+            )
+            .await?
+        } else if shared {
+            sum_text::SEQUENTIAL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tail_totals: Vec<f64> = tail.iter().map(|(_, t)| *t).collect();
+            let round = sum_text::SharedRound::new(&plan, segments.len(), list, k, tail_totals);
+            futures::future::try_join_all(segments.iter().map(|s| {
+                let (plan, round) = (&plan, &round);
+                async move { s.shared_round(plan, round).await.map(Some) }
+            }))
+            .await?
         } else {
             sum_text::SEQUENTIAL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The segments' I/O overlaps on this thread: a cold store costs one round trip per
@@ -1639,7 +1665,7 @@ async fn sum_finish(
                             .map(|(row, _)| *row)
                             .collect();
                         if tied.len() > k {
-                            s.ensure_id_order().await?;
+                            s.ensure_id_order(state).await?;
                             tied.sort_unstable();
                             tied.truncate(k);
                         }
@@ -1697,9 +1723,52 @@ async fn sum_finish(
     )
     .await
 }
+/// Run `work(i)` for `i` in `0..count` on scoped threads (at most one per CPU): each takes a share
+/// and drives its futures together, so I/O overlaps inside a thread and CPU across threads. Costs
+/// are charged to the query as on the worker pool.
+fn fan_out<T: Send, Fut: std::future::Future<Output = T>>(
+    count: usize,
+    handle: &tokio::runtime::Handle,
+    context: &crate::read_cache::ReadContext,
+    work: &(impl Fn(usize) -> Fut + Sync),
+) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(count)
+        .max(1);
+    let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                let (handle, context) = (handle.clone(), context.clone());
+                scope.spawn(move || {
+                    let mine: Vec<usize> = (t..count).step_by(threads).collect();
+                    let all = futures::future::join_all(mine.iter().map(|&i| work(i)));
+                    let done = handle.block_on(crate::warm_graph::measure_cpu(
+                        context.cpu_nanos.clone(),
+                        crate::read_cache::scope(context.clone(), all),
+                    ));
+                    mine.into_iter().zip(done).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (i, result) in worker.join().expect("round thread") {
+                slots[i] = Some(result);
+            }
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every segment ran"))
+        .collect()
+}
+
 /// One round of a `Sum` over several segments, fanned out: a worker permit, one blocking thread,
 /// and scoped threads that each take a share of the segments (their I/O overlaps within a
 /// thread, their CPU across threads). Costs are charged to the query as on the worker pool.
+/// A `shared` round is one fan-out whose segments meet at the barriers of a `SharedRound`; every
+/// segment is driven at once (a thread drives its share of them together).
 async fn parallel_round(
     segments: &std::sync::Arc<Vec<sum_text::SegmentSum>>,
     skeleton: &std::sync::Arc<NamespaceState>,
@@ -1707,6 +1776,7 @@ async fn parallel_round(
     list: usize,
     k: usize,
     streams: bool,
+    shared: Option<&Vec<(Id, f64)>>,
 ) -> Result<Vec<Option<sum_text::Candidates>>, ApiError> {
     let context = crate::read_cache::context().expect("parallel rounds run under a read context");
     let permit = context
@@ -1718,6 +1788,7 @@ async fn parallel_round(
         .map_err(segment::index_error)?;
     let handle = tokio::runtime::Handle::current();
     let (segments, skeleton, q) = (segments.clone(), skeleton.clone(), q.clone());
+    let tail_totals: Option<Vec<f64>> = shared.map(|tail| tail.iter().map(|(_, t)| *t).collect());
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut clauses = vec![];
@@ -1725,41 +1796,20 @@ async fn parallel_round(
             text_clauses(rank, &mut clauses);
         }
         let plan = sum_clauses(&skeleton, &q, &clauses);
-        let threads = std::thread::available_parallelism()
-            .map_or(2, |n| n.get())
-            .min(segments.len())
-            .max(1);
-        let mut slots: Vec<Option<Result<Option<sum_text::Candidates>, ApiError>>> =
-            (0..segments.len()).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|t| {
-                    let (segments, skeleton, plan) = (&segments, &skeleton, &plan);
-                    let (handle, context) = (handle.clone(), context.clone());
-                    scope.spawn(move || {
-                        let mine: Vec<usize> = (t..segments.len()).step_by(threads).collect();
-                        let work =
-                            futures::future::join_all(mine.iter().map(|&i| {
-                                segments[i].candidates(skeleton, plan, list, k, streams)
-                            }));
-                        let done = handle.block_on(crate::warm_graph::measure_cpu(
-                            context.cpu_nanos.clone(),
-                            crate::read_cache::scope(context.clone(), work),
-                        ));
-                        mine.into_iter().zip(done).collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            for worker in workers {
-                for (i, result) in worker.join().expect("round thread") {
-                    slots[i] = Some(result);
-                }
-            }
-        });
-        slots
+        if let Some(tail_totals) = tail_totals {
+            let round = sum_text::SharedRound::new(&plan, segments.len(), list, k, tail_totals);
+            return fan_out(segments.len(), &handle, &context, &|i| {
+                let (plan, round, segment) = (&plan, &round, &segments[i]);
+                async move { segment.shared_round(plan, round).await.map(Some) }
+            })
             .into_iter()
-            .map(|slot| slot.expect("every segment ran"))
-            .collect::<Result<Vec<_>, _>>()
+            .collect();
+        }
+        fan_out(segments.len(), &handle, &context, &|i| {
+            segments[i].candidates(&skeleton, &plan, list, k, streams)
+        })
+        .into_iter()
+        .collect()
     })
     .await
     .map_err(segment::index_error)?
