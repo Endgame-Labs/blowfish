@@ -389,6 +389,79 @@ async fn prepare(
             return Ok(out);
         }
     }
+    // A `Sum` of BM25 clauses over several segments is decided once, against the global `k`th
+    // total (see `sum_finish`), not by one independent proof per segment: a segment's rows only
+    // need to beat the rows every other segment found, so far fewer segments grow their lists,
+    // and only the global winners are hydrated.
+    if state.segments.len() > 1
+        && no_per
+        && threshold.is_none()
+        && sum_of_text(q.rank_by.as_ref())
+        && sum_text::first_list(q.total().unwrap_or(10000) + q.offset, false).is_some()
+    {
+        let mut clauses = vec![];
+        if let Some(rank) = &q.rank_by {
+            text_clauses(rank, &mut clauses);
+        }
+        if let Some(segments) = sum_prepare(store, state, q, &clauses).await? {
+            let parallel = crate::fan_out() && crate::read_cache::context().is_some();
+            let mut out = if let Some(context) = crate::read_cache::context().filter(|_| parallel) {
+                // One blocking thread decides the query, and fans each round out over rayon.
+                let permit = context
+                    .cache
+                    .workers
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(segment::index_error)?;
+                let runtime = tokio::runtime::Handle::current();
+                let cpu = context.cpu_nanos.clone();
+                let (store, state, q, config) =
+                    (store.clone(), state.clone(), q.clone(), config.clone());
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    runtime.block_on(crate::warm_graph::measure_cpu(
+                        cpu,
+                        crate::read_cache::scope(
+                            context,
+                            prepare_one(
+                                &store,
+                                &state,
+                                &q,
+                                &config,
+                                force_exact,
+                                narrow_columns,
+                                None,
+                                Some(GlobalSum {
+                                    segments,
+                                    parallel: true,
+                                }),
+                            ),
+                        ),
+                    ))
+                })
+                .await
+                .map_err(segment::index_error)??
+            } else {
+                prepare_one(
+                    store,
+                    state,
+                    q,
+                    config,
+                    force_exact,
+                    narrow_columns,
+                    None,
+                    Some(GlobalSum {
+                        segments,
+                        parallel: false,
+                    }),
+                )
+                .await?
+            };
+            trim_candidates(&mut out, q);
+            return Ok(out);
+        }
+    }
     let Some(context) = crate::read_cache::context()
         .filter(|_| state.segments.len() > 1 && (threshold.is_none() || crate::fan_out()))
     else {
@@ -400,6 +473,7 @@ async fn prepare(
             force_exact,
             narrow_columns,
             threshold.as_deref(),
+            None,
         )
         .await?;
         trim_candidates(&mut out, q);
@@ -441,6 +515,7 @@ async fn prepare(
                             force_exact,
                             narrow_columns,
                             threshold.as_deref(),
+                            None,
                         ),
                     ),
                 ))
@@ -469,6 +544,7 @@ async fn prepare(
         force_exact,
         narrow_columns,
         threshold.as_deref(),
+        None,
     )
     .await?;
     out.docs.extend(part.docs);
@@ -533,6 +609,7 @@ fn projection_columns(
     columns.remove("id");
     columns
 }
+#[allow(clippy::too_many_arguments)]
 async fn prepare_one(
     store: &Storage,
     state: &NamespaceState,
@@ -541,6 +618,7 @@ async fn prepare_one(
     force_exact: bool,
     narrow_columns: bool,
     threshold: Option<&Floors>,
+    sum: Option<GlobalSum>,
 ) -> Result<NamespaceState, ApiError> {
     let Some(
         rank @ RankBy::Vector {
@@ -551,7 +629,7 @@ async fn prepare_one(
         },
     ) = &q.rank_by
     else {
-        return prepare_scalar(store, state, q, threshold).await;
+        return prepare_scalar(store, state, q, threshold, sum).await;
     };
     if state.metric == DistanceMetric::CosineDistance && vector.iter().all(|x| *x == 0.0) {
         return snapshot::materialize(store, state).await;
@@ -1348,6 +1426,12 @@ async fn prepare_segment(
     Ok(out)
 }
 /// Open every segment for a `Sum` of BM25 clauses. `None` when any cannot answer from lists.
+/// A `Sum` whose segments were opened for one decision across all of them.
+struct GlobalSum {
+    segments: Vec<sum_text::SegmentSum>,
+    /// Each round's per-segment work runs on the rayon pool (the caller is a blocking thread).
+    parallel: bool,
+}
 async fn sum_prepare(
     store: &Storage,
     state: &NamespaceState,
@@ -1469,6 +1553,7 @@ async fn sum_finish(
     k: usize,
     columns: &BTreeSet<String>,
     threshold: Option<&Floors>,
+    parallel: bool,
     out: NamespaceState,
 ) -> Result<NamespaceState, ApiError> {
     let plan = sum_clauses(state, q, clauses);
@@ -1514,12 +1599,32 @@ async fn sum_finish(
     let mut round = 0;
     let started = std::time::Instant::now();
     while let Some(list) = n {
-        let rounds = futures::future::try_join_all(
-            segments
-                .iter()
-                .map(|s| s.candidates(state, &plan, list, k, round > 0)),
-        )
-        .await?;
+        let rounds = if parallel && segments.len() > 1 {
+            // The caller is a blocking thread: each segment's search runs on a rayon thread,
+            // under the query's read-cache context, and charges its CPU to the query.
+            let handle = tokio::runtime::Handle::current();
+            let context = crate::read_cache::context();
+            let results: Vec<_> = segments
+                .par_iter()
+                .map(|s| {
+                    let work = s.candidates(state, &plan, list, k, round > 0);
+                    match &context {
+                        Some(context) => handle.block_on(crate::warm_graph::measure_cpu(
+                            context.cpu_nanos.clone(),
+                            crate::read_cache::scope(context.clone(), work),
+                        )),
+                        None => handle.block_on(work),
+                    }
+                })
+                .collect();
+            results.into_iter().collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut rounds = Vec::with_capacity(segments.len());
+            for s in &segments {
+                rounds.push(s.candidates(state, &plan, list, k, round > 0).await?);
+            }
+            rounds
+        };
         crate::ann::stage(started, &format!("sum round {round} list {list}"));
         // A segment that cannot prove its boosted rows needs the full scorer.
         let Some(rounds) = rounds.into_iter().collect::<Option<Vec<_>>>() else {
@@ -1616,6 +1721,7 @@ async fn prepare_scalar(
     state: &NamespaceState,
     q: &QueryRequest,
     threshold: Option<&Floors>,
+    global: Option<GlobalSum>,
 ) -> Result<NamespaceState, ApiError> {
     let mut clauses = vec![];
     if let Some(rank) = &q.rank_by {
@@ -1657,14 +1763,15 @@ async fn prepare_scalar(
     let segment_started = std::time::Instant::now();
     // A `Sum` of BM25 clauses is decided from short per-clause lists when they prove the answer
     // (see `sum_text`); the segments are hydrated after the tail has scored its documents.
-    let sum_plan =
-        if sum_of_text(q.rank_by.as_ref()) && !per && sum_text::first_list(k, false).is_some() {
-            let opened = sum_prepare(store, state, q, &clauses).await?;
-            crate::ann::stage(segment_started, "sum prepare");
-            opened
-        } else {
-            None
-        };
+    let (sum_plan, parallel) = if let Some(global) = global {
+        (Some(global.segments), global.parallel)
+    } else if sum_of_text(q.rank_by.as_ref()) && !per && sum_text::first_list(k, false).is_some() {
+        let opened = sum_prepare(store, state, q, &clauses).await?;
+        crate::ann::stage(segment_started, "sum prepare");
+        (opened, false)
+    } else {
+        (None, false)
+    };
     if sum_plan.is_none() {
         out = hydrate_segments(
             store, state, q, &clauses, all, clause_top, k, &columns, threshold, out, None,
@@ -1781,7 +1888,10 @@ async fn prepare_scalar(
     }
     if let Some(plan) = sum_plan {
         let started = std::time::Instant::now();
-        out = sum_finish(store, state, q, &clauses, plan, k, &columns, threshold, out).await?;
+        out = sum_finish(
+            store, state, q, &clauses, plan, k, &columns, threshold, parallel, out,
+        )
+        .await?;
         crate::ann::stage(started, "bm25 sum lists+hydrate");
     }
     crate::ann::stage(tail_started, "bm25 tail total");
