@@ -25625,3 +25625,227 @@ Advisor idea: C58's pacing (background staging reads one at a time while any for
 | unpaced, pair 2 | 97 s | 152 / 199 | 138 | 143.3 |
 
 Unpaced, the tails land in 99 s instead of 172 s (means), but query latency does not move: p50 from 30 to 200 s is 161.7 against 162.9 ms, and the 15-minute mean is 152.8 against 154.2 ms, inside the plus or minus 12 percent spread between pairs. The premise did not reproduce: under load, v0.1.121's tails landed in 154 to 189 s, not 386 s, and on this instance a fully staged query (148 ms) is barely faster than a codes-staged one. Nothing was built, and the temporary switch was not kept.
+
+## NB1: filtered vector search across selectivity
+
+*One question: how do recall and speed hold up as a metadata filter narrows a 1M-vector corpus from 50 percent of the
+rows to 0.1 percent, including a filter correlated with the vectors?* Harness: `bench/filtered/` (README there). Raw
+results: `bench/filtered/results.jsonl`. Measured on 2026-12-03 with blowfish at main 3dd17b1 (v0.1.121 plus notes).
+
+**Data.** 1,000,000 rows: the first 200,000 each of en, de, fr, es, and ru from `CohereLabs/wikipedia-2023-11-embed-multilingual-v3`
+(1,024-d, f16, cosine). `lang` is 20 percent each and correlated with the vectors, `len_bucket` is the text-length percentile
+(0 to 99), `bucket` is crc32 of the article id mod 1,000 (uncorrelated), and `article` is the article id. 500 held-out queries (100 per
+language, from articles not in the corpus). Truth is the exact filtered top 10 by brute force, per filter. The filters select
+50 percent (`len_bucket < 50`), 20 percent (`lang = de`), 5.1 percent (`bucket < 50`), 1.1 percent (`bucket < 10`), 0.099 percent
+(`bucket = 7`, 988 rows), and 1.03 percent (`lang = de` and `bucket < 50`).
+
+**Hardware and method.** One m7gd.2xlarge (8 Graviton3 vCPUs, 32 GB, local NVMe), us-west-2, 2.3 instance-hours (about $1.30). Engines ran one at a time
+pinned to CPUs 0 to 5 with a 24 GiB cap; the clients ran on CPUs 6 and 7. Every engine returns only ids at top 10. Recall is
+recall@10 over the 500 queries (four at a time). Latency is the 500 queries one at a time on one keep-alive connection after the
+recall pass has warmed the engine. Throughput is 2,000 queries over 16 clients (processes with one keep-alive connection each;
+threads for LanceDB, which runs in-process). turbopuffer is hosted (gcp-us-central1) and was driven from a different machine over the internet, so
+its client latency includes about 55 ms of round trip (its own server-reported time is 14 to 15 ms at p50) and is not comparable
+to the same-box rows; its q/s is bounded by that round trip. Each engine's speed or recall knob was swept, and the tables
+compare at the first setting that reached each recall target. A "best (< target)" mark means the engine never reached it in the sweep, and the row is its best.
+
+**Setups.**
+- blowfish: release build from source, S3 storage in the same region, local NVMe disk cache, strong consistency (the default). Knob: `BLOWFISH_ANN_NPROBE`
+  (4 to 256, plus the default); each value restarts the server. Loaded in 32 s, then it reclustered by itself within a few minutes.
+- turbopuffer: one namespace, `[1024]f16` cosine, all four attributes filterable, `hint_cache_warm`, strong consistency. No knob. Loaded in 33 minutes through the integration, at an estimated $5 of writes.
+- Qdrant 1.20.0 (Docker): HNSW m 16, ef_construct 100, f16 vectors in RAM, a keyword payload index on `lang` and integer indexes (lookup and range)
+  on `len_bucket` and `bucket`, all created before the vectors went in. Knob: `hnsw_ef` (16 to 512). 693 s to load and index, 2.5 GB on disk.
+- OpenSearch 3.6 (Docker, heap 12 GB): Faiss HNSW, m 16, ef_construction 100, scalar-quantized fp16 (`bits` 16), cosine, one shard, no replica, refresh disabled during the
+  load, force-merged to one segment, `knn.algo_param.index_thread_qty` 6, and the filter inside the `knn` clause (its efficient filtering). Knob: `ef_search`
+  (16 to 1,024). 1,593 s to load and merge, 5.9 GB. The `opensearch` series uses the defaults. `opensearch-exact300000` sets
+  `index.knn.advanced.filtered_exact_search_threshold` to 300,000, which makes the engine search exactly when a filter leaves at most that many rows. I swept 20,000 as well
+  (it fixes 1 percent filters but not `lang = de`).
+- ParadeDB (latest image, Postgres 18 with pgvector): `halfvec(1024)`, HNSW m 16 and ef_construction 64, btree indexes on `lang`, `len_bucket`,
+  `bucket`, and (`lang`, `bucket`), `hnsw.iterative_scan = relaxed_order`, `shared_buffers` 8 GB, `work_mem` 64 MB, `maintenance_work_mem` 4 GB, 5 parallel
+  maintenance workers, and `max_parallel_workers_per_gather` 0 per query. Knob: `[hnsw.ef_search, hnsw.max_scan_tuples]` (40 to 1,600 and 20,000 to 1,000,000).
+  The HNSW index took 163 s. The pg_search BM25 side is not used here.
+- LanceDB 0.41 (in-process): IVF-PQ, 1,024 partitions, 128 sub-vectors, cosine, f16 vectors, a bitmap index on `lang` and btree indexes on `len_bucket`
+  and `bucket`, prefilter on. Knob: `[nprobes, refine_factor]` (10 to 400, 10 to 50). 92 s to build, 2.1 GB.
+- Amazon S3 Vectors: float32, cosine, every attribute filterable except `article`. No knob. The service answered 429 above its request limit at
+  16 clients, and the client retried with backoff, so its q/s is the service's limit.
+
+### Recall and speed at matched recall
+
+The first setting in each engine's sweep that reached recall@10 of 0.95.
+
+| Filter | Engine | Setting | recall@10 | p50 ms | p90 ms | q/s at 16 clients |
+|---|---|---|---|---|---|---|
+| len_bucket < 50 (50%) | blowfish | 8 | 0.959 | 10.1 | 13.0 | 1004.9 |
+| len_bucket < 50 (50%) | lancedb | [50, 10] | 0.966 | 29.0 | 31.2 | 159.4 |
+| len_bucket < 50 (50%) | opensearch | 256 | 0.957 | 3.1 | 3.6 | 1809.4 |
+| len_bucket < 50 (50%) | opensearch-exact300000 | 512 | 0.979 | 5.0 | 6.1 | 1225.8 |
+| len_bucket < 50 (50%) | paradedb | [200, 20000] | 0.957 | 5.3 | 7.2 | 883.0 |
+| len_bucket < 50 (50%) | qdrant | 128 | 0.964 | 2.5 | 2.7 | 2168.7 |
+| len_bucket < 50 (50%) | s3vectors | None best (< 0.95) | 0.939 | 59.9 | 64.0 | 141.7 |
+| len_bucket < 50 (50%) | turbopuffer | None | 0.991 | 68.0 | 73.9 | 218.7 |
+| lang = de (20%, correlated) | blowfish | 8 | 0.978 | 10.1 | 13.7 | 1297.8 |
+| lang = de (20%, correlated) | lancedb | [200, 50] | 0.964 | 33.8 | 48.2 | 126.0 |
+| lang = de (20%, correlated) | opensearch | 1024 best (< 0.95) | 0.861 | 10.2 | 12.1 | 589.1 |
+| lang = de (20%, correlated) | opensearch-exact300000 | 32 | 1.000 | 52.4 | 53.3 | 110.0 |
+| lang = de (20%, correlated) | paradedb | [800, 200000] best (< 0.95) | 0.906 | 19.4 | 41.3 | 221.2 |
+| lang = de (20%, correlated) | qdrant | 128 | 0.969 | 2.7 | 2.9 | 1978.1 |
+| lang = de (20%, correlated) | s3vectors | None best (< 0.95) | 0.835 | 59.4 | 63.6 | 140.6 |
+| lang = de (20%, correlated) | turbopuffer | None | 0.988 | 68.0 | 80.1 | 200.1 |
+| bucket < 50 (5%) | blowfish | 4 | 0.990 | 10.8 | 24.8 | 900.5 |
+| bucket < 50 (5%) | lancedb | [100, 10] | 0.973 | 22.2 | 22.9 | 209.6 |
+| bucket < 50 (5%) | opensearch | 512 | 0.961 | 4.9 | 5.9 | 1224.9 |
+| bucket < 50 (5%) | opensearch-exact300000 | 32 | 1.000 | 15.8 | 16.1 | 365.6 |
+| bucket < 50 (5%) | paradedb | [400, 20000] | 0.950 | 9.2 | 13.1 | 531.7 |
+| bucket < 50 (5%) | qdrant | 64 | 0.967 | 1.2 | 1.3 | 4190.8 |
+| bucket < 50 (5%) | s3vectors | None best (< 0.95) | 0.921 | 59.4 | 63.5 | 139.8 |
+| bucket < 50 (5%) | turbopuffer | None | 0.994 | 69.6 | 80.1 | 200.9 |
+| bucket < 10 (1%) | blowfish | 4 | 1.000 | 9.7 | 12.6 | 418.4 |
+| bucket < 10 (1%) | lancedb | [200, 50] | 0.983 | 33.9 | 34.6 | 137.5 |
+| bucket < 10 (1%) | opensearch | 16 | 0.960 | 4.5 | 4.7 | 1360.3 |
+| bucket < 10 (1%) | opensearch-exact300000 | 32 | 1.000 | 4.2 | 4.4 | 1430.9 |
+| bucket < 10 (1%) | paradedb | [800, 20000] | 1.000 | 40.6 | 40.8 | 128.6 |
+| bucket < 10 (1%) | qdrant | 64 | 0.961 | 0.9 | 1.0 | 5460.8 |
+| bucket < 10 (1%) | s3vectors | None best (< 0.95) | 0.863 | 59.0 | 63.4 | 136.5 |
+| bucket < 10 (1%) | turbopuffer | None | 0.995 | 69.0 | 78.3 | 179.4 |
+| bucket = 7 (0.1%) | blowfish | 4 | 1.000 | 11.1 | 16.0 | 1089.0 |
+| bucket = 7 (0.1%) | lancedb | [400, 50] | 0.979 | 53.5 | 53.9 | 84.5 |
+| bucket = 7 (0.1%) | opensearch | 16 | 1.000 | 1.2 | 1.3 | 4362.3 |
+| bucket = 7 (0.1%) | opensearch-exact300000 | 32 | 1.000 | 1.2 | 1.2 | 4619.6 |
+| bucket = 7 (0.1%) | paradedb | [40, 20000] | 1.000 | 3.5 | 3.7 | 1323.5 |
+| bucket = 7 (0.1%) | qdrant | 16 | 0.998 | 0.6 | 0.6 | 8126.1 |
+| bucket = 7 (0.1%) | s3vectors | None best (< 0.95) | 0.767 | 59.4 | 63.5 | 133.4 |
+| bucket = 7 (0.1%) | turbopuffer | None | 0.997 | 68.4 | 79.3 | 189.5 |
+| lang = de and bucket < 50 (1%) | blowfish | 4 | 1.000 | 9.4 | 13.2 | 717.8 |
+| lang = de and bucket < 50 (1%) | lancedb | [400, 50] | 0.984 | 53.9 | 57.1 | 85.7 |
+| lang = de and bucket < 50 (1%) | opensearch | 64 best (< 0.95) | 0.899 | 4.5 | 4.9 | 1441.0 |
+| lang = de and bucket < 50 (1%) | opensearch-exact300000 | 32 | 1.000 | 4.0 | 4.1 | 1515.0 |
+| lang = de and bucket < 50 (1%) | paradedb | [800, 20000] | 1.000 | 36.8 | 37.1 | 141.1 |
+| lang = de and bucket < 50 (1%) | qdrant | 64 | 0.963 | 1.4 | 1.5 | 4039.5 |
+| lang = de and bucket < 50 (1%) | s3vectors | None best (< 0.95) | 0.760 | 59.4 | 63.4 | 141.4 |
+| lang = de and bucket < 50 (1%) | turbopuffer | None | 0.991 | 69.2 | 76.9 | 180.3 |
+
+The first setting that reached 0.99.
+
+|---|---|---|---|---|---|---|
+| len_bucket < 50 (50%) | blowfish | 32 | 0.992 | 10.3 | 13.2 | 1119.0 |
+| len_bucket < 50 (50%) | lancedb | [200, 50] | 0.996 | 61.0 | 64.5 | 80.0 |
+| len_bucket < 50 (50%) | opensearch | 256 best (< 0.99) | 0.957 | 3.1 | 3.6 | 1809.4 |
+| len_bucket < 50 (50%) | opensearch-exact300000 | 512 best (< 0.99) | 0.979 | 5.0 | 6.1 | 1225.8 |
+| len_bucket < 50 (50%) | paradedb | [200, 20000] best (< 0.99) | 0.957 | 5.3 | 7.2 | 883.0 |
+| len_bucket < 50 (50%) | qdrant | 512 | 0.993 | 8.0 | 8.6 | 702.4 |
+| len_bucket < 50 (50%) | s3vectors | None best (< 0.99) | 0.939 | 59.9 | 64.0 | 141.7 |
+| len_bucket < 50 (50%) | turbopuffer | None | 0.991 | 68.0 | 73.9 | 218.7 |
+| lang = de (20%, correlated) | blowfish | 16 | 0.994 | 10.5 | 13.7 | 1056.8 |
+| lang = de (20%, correlated) | lancedb | [400, 50] | 0.994 | 61.3 | 75.2 | 70.7 |
+| lang = de (20%, correlated) | opensearch | 1024 best (< 0.99) | 0.861 | 10.2 | 12.1 | 589.1 |
+| lang = de (20%, correlated) | opensearch-exact300000 | 32 | 1.000 | 52.4 | 53.3 | 110.0 |
+| lang = de (20%, correlated) | paradedb | [800, 200000] best (< 0.99) | 0.906 | 19.4 | 41.3 | 221.2 |
+| lang = de (20%, correlated) | qdrant | 512 | 0.995 | 8.3 | 9.1 | 687.0 |
+| lang = de (20%, correlated) | s3vectors | None best (< 0.99) | 0.835 | 59.4 | 63.6 | 140.6 |
+| lang = de (20%, correlated) | turbopuffer | None best (< 0.99) | 0.988 | 68.0 | 80.1 | 200.1 |
+| bucket < 50 (5%) | blowfish | 4 | 0.990 | 10.8 | 24.8 | 900.5 |
+| bucket < 50 (5%) | lancedb | [200, 50] | 0.992 | 39.0 | 39.7 | 121.1 |
+| bucket < 50 (5%) | opensearch | 512 best (< 0.99) | 0.961 | 4.9 | 5.9 | 1224.9 |
+| bucket < 50 (5%) | opensearch-exact300000 | 32 | 1.000 | 15.8 | 16.1 | 365.6 |
+| bucket < 50 (5%) | paradedb | [800, 20000] | 1.000 | 185.1 | 186.2 | 29.0 |
+| bucket < 50 (5%) | qdrant | 128 | 0.991 | 1.9 | 2.1 | 2921.0 |
+| bucket < 50 (5%) | s3vectors | None best (< 0.99) | 0.921 | 59.4 | 63.5 | 139.8 |
+| bucket < 50 (5%) | turbopuffer | None | 0.994 | 69.6 | 80.1 | 200.9 |
+| bucket < 10 (1%) | blowfish | 4 | 1.000 | 9.7 | 12.6 | 418.4 |
+| bucket < 10 (1%) | lancedb | [400, 50] | 0.996 | 59.6 | 60.3 | 76.2 |
+| bucket < 10 (1%) | opensearch | 16 best (< 0.99) | 0.960 | 4.5 | 4.7 | 1360.3 |
+| bucket < 10 (1%) | opensearch-exact300000 | 32 | 1.000 | 4.2 | 4.4 | 1430.9 |
+| bucket < 10 (1%) | paradedb | [800, 20000] | 1.000 | 40.6 | 40.8 | 128.6 |
+| bucket < 10 (1%) | qdrant | 256 | 0.996 | 1.8 | 2.0 | 2840.5 |
+| bucket < 10 (1%) | s3vectors | None best (< 0.99) | 0.863 | 59.0 | 63.4 | 136.5 |
+| bucket < 10 (1%) | turbopuffer | None | 0.995 | 69.0 | 78.3 | 179.4 |
+| bucket = 7 (0.1%) | blowfish | 4 | 1.000 | 11.1 | 16.0 | 1089.0 |
+| bucket = 7 (0.1%) | lancedb | [400, 50] best (< 0.99) | 0.979 | 53.5 | 53.9 | 84.5 |
+| bucket = 7 (0.1%) | opensearch | 16 | 1.000 | 1.2 | 1.3 | 4362.3 |
+| bucket = 7 (0.1%) | opensearch-exact300000 | 32 | 1.000 | 1.2 | 1.2 | 4619.6 |
+| bucket = 7 (0.1%) | paradedb | [40, 20000] | 1.000 | 3.5 | 3.7 | 1323.5 |
+| bucket = 7 (0.1%) | qdrant | 16 | 0.998 | 0.6 | 0.6 | 8126.1 |
+| bucket = 7 (0.1%) | s3vectors | None best (< 0.99) | 0.767 | 59.4 | 63.5 | 133.4 |
+| bucket = 7 (0.1%) | turbopuffer | None | 0.997 | 68.4 | 79.3 | 189.5 |
+| lang = de and bucket < 50 (1%) | blowfish | 4 | 1.000 | 9.4 | 13.2 | 717.8 |
+| lang = de and bucket < 50 (1%) | lancedb | [400, 50] best (< 0.99) | 0.984 | 53.9 | 57.1 | 85.7 |
+| lang = de and bucket < 50 (1%) | opensearch | 64 best (< 0.99) | 0.899 | 4.5 | 4.9 | 1441.0 |
+| lang = de and bucket < 50 (1%) | opensearch-exact300000 | 32 | 1.000 | 4.0 | 4.1 | 1515.0 |
+| lang = de and bucket < 50 (1%) | paradedb | [800, 20000] | 1.000 | 36.8 | 37.1 | 141.1 |
+| lang = de and bucket < 50 (1%) | qdrant | 256 | 0.997 | 2.9 | 3.2 | 1934.5 |
+| lang = de and bucket < 50 (1%) | s3vectors | None best (< 0.99) | 0.760 | 59.4 | 63.4 | 141.4 |
+| lang = de and bucket < 50 (1%) | turbopuffer | None | 0.991 | 69.2 | 76.9 | 180.3 |
+
+Settings: blowfish is `BLOWFISH_ANN_NPROBE`, Qdrant `hnsw_ef`, OpenSearch `ef_search`, ParadeDB `[ef_search, max_scan_tuples]`, and LanceDB `[nprobes, refine_factor]`.
+turbopuffer and S3 Vectors have no knob. blowfish with its default nprobe reached recall 0.998 to 1.0 on every filter but was slower on some, for example
+228 q/s on `bucket < 50` (against 901 q/s at nprobe 4) and 480 q/s on `lang = de` (against 1,298 at nprobe 8).
+
+### Strong versus eventual consistency (blowfish and turbopuffer)
+
+Both default to strong consistency, which for blowfish means reading the manifest from S3 on each query. The same server, restarted, queried with
+`consistency: {"level": "eventual"}`. Qdrant and OpenSearch here are single nodes with no object-store round trip, so this is the closer comparison.
+Recall equals the strong run's, within noise, for turbopuffer.
+
+| Filter | Engine | Setting | recall@10 | p50 ms | p90 ms | q/s at 16 clients |
+|---|---|---|---|---|---|---|
+| len_bucket < 50 (50%) | blowfish-eventual | None | 0.998 | 4.7 | 5.5 | 753.9 |
+| len_bucket < 50 (50%) | turbopuffer-eventual | None | 0.991 | 64.6 | 78.7 | 208.3 |
+| lang = de (20%, correlated) | blowfish-eventual | None | 1.000 | 5.0 | 5.9 | 518.3 |
+| lang = de (20%, correlated) | turbopuffer-eventual | None | 0.988 | 66.1 | 80.6 | 214.9 |
+| bucket < 50 (5%) | blowfish-eventual | None | 1.000 | 8.0 | 9.0 | 222.5 |
+| bucket < 50 (5%) | turbopuffer-eventual | None | 0.994 | 68.6 | 78.5 | 201.8 |
+| bucket < 10 (1%) | blowfish-eventual | None | 1.000 | 5.5 | 6.0 | 395.8 |
+| bucket < 10 (1%) | turbopuffer-eventual | None | 0.995 | 68.4 | 80.0 | 182.9 |
+| bucket = 7 (0.1%) | blowfish-eventual | None | 1.000 | 1.8 | 2.0 | 1515.2 |
+| bucket = 7 (0.1%) | turbopuffer-eventual | None | 0.997 | 60.6 | 77.7 | 233.8 |
+| lang = de and bucket < 50 (1%) | blowfish-eventual | None | 1.000 | 3.9 | 4.5 | 800.0 |
+| lang = de and bucket < 50 (1%) | turbopuffer-eventual | None | 0.991 | 69.9 | 86.0 | 178.1 |
+
+### Cold from S3
+
+A fresh process, an empty OS page cache and local disk cache, and the first 50 queries one at a time. blowfish uses its default nprobe;
+LanceDB uses `[200, 50]`. Bytes are what the network interface received per query. For blowfish the object-store counter agrees to within 15 percent
+(6.6, 4.5, 5.7, 4.5, 0.8, and 2.7 MB per query in the table's order).
+
+| Filter | Engine | p50 ms | p90 ms | first query ms | MB received per query |
+|---|---|---|---|---|---|
+| len_bucket < 50 (50%) | blowfish-cold | 108.5 | 148.0 | 523.5 | 7.30 |
+| lang = de (20%, correlated) | blowfish-cold | 68.4 | 87.8 | 693.7 | 5.20 |
+| bucket < 50 (5%) | blowfish-cold | 62.0 | 75.3 | 528.1 | 6.77 |
+| bucket < 10 (1%) | blowfish-cold | 55.3 | 67.9 | 547.7 | 4.88 |
+| bucket = 7 (0.1%) | blowfish-cold | 26.8 | 64.6 | 610.8 | 0.94 |
+| lang = de and bucket < 50 (1%) | blowfish-cold | 53.5 | 68.3 | 441.7 | 3.08 |
+| len_bucket < 50 (50%) | lancedb-cold-s3 | 524.4 | 1842.9 | 10231.2 | 5.60 |
+| lang = de (20%, correlated) | lancedb-cold-s3 | 586.1 | 2151.5 | 8631.9 | 5.64 |
+| bucket < 50 (5%) | lancedb-cold-s3 | 580.5 | 2043.0 | 9158.1 | 5.16 |
+| bucket < 10 (1%) | lancedb-cold-s3 | 375.8 | 1590.4 | 8864.9 | 5.05 |
+| bucket = 7 (0.1%) | lancedb-cold-s3 | 506.5 | 1993.9 | 9822.3 | 3.38 |
+| lang = de and bucket < 50 (1%) | lancedb-cold-s3 | 547.2 | 2229.8 | 8990.7 | 5.02 |
+
+### Read
+
+**Recall first.** turbopuffer (0.988 to 0.997) and blowfish (0.99 to 1.0 at nprobe 4 to 32, on every filter including the correlated and compound ones)
+are the two that hold recall without tuning pain. Qdrant also reaches 0.99 on every filter, but it needs `hnsw_ef` 256 to 512 on the broad
+filters. LanceDB reaches 0.99 on four of six, and 0.98 on the 0.1 percent and compound filters at the top of my sweep, because its IVF-PQ probes
+partitions and filters inside them: the selective filters need many probes. OpenSearch with its defaults never reached 0.95 on `lang = de`
+(0.861 at `ef_search` 1,024) or on the compound filter (0.899), and non-monotonically lost recall as `ef_search` grew on `bucket < 10`. Setting
+`filtered_exact_search_threshold` to 300,000 gives recall 1.0 on every filter at or below 300,000 rows, at 52 ms for `lang = de` (20 percent). The 50
+percent filter stays on HNSW and tops out at 0.979 at `ef_search` 512. ParadeDB reached 0.99 on all but `lang = de` (0.906 best) and the 50 percent filter (0.957 best), and the 5 percent filter
+needs 185 ms. S3 Vectors has no knob and lands at 0.94 (50 percent) falling to 0.76 to 0.77 (0.1 percent and compound).
+
+**Speed, warm and single node.** Qdrant is the fastest: 0.6 ms (0.1 percent) to 8 ms (50 percent and 20 percent at 0.99), and 4,000 to 8,000 q/s at 0.95 on the
+selective filters. OpenSearch with the exact-search threshold is next, at 1.2 to 5 ms except `lang = de` and the 5 percent filter. blowfish with its
+default strong consistency sits at 9 to 11 ms p50 on every filter, and 1.8 to 8 ms with eventual consistency. LanceDB takes 22 to 61 ms, ParadeDB 3.5 to 40 ms (185 ms for 0.99 at 5 percent), and S3 Vectors a flat 59 ms.
+At 0.99, blowfish out-throughputs Qdrant on the broad filters (1,119 against 702 q/s at 50 percent, 1,057 against 687 q/s at 20 percent) with a p50 about 2 ms slower.
+
+**Where blowfish loses**, with the gaps measured:
+1. **Warm p50 on selective filters against Qdrant and OpenSearch.** 9.4 to 11.1 ms against 0.6 to 2.9 ms (Qdrant) and 1.2 to 4.5 ms (OpenSearch exact threshold) on the 0.1, 1, and compound filters,
+   a factor of 4 to 18. Diagnosis: the floor is a fixed cost, not a function of the filter or nprobe (p50 is 9.4 to 11.1 ms at nprobe 4 and 256 alike). Eventual consistency removes most of it
+   (`bucket = 7`: 11.1 to 1.8 ms; 1 percent compound: 9.4 to 3.9 ms), so the strong-consistency manifest check against S3 costs about 5 to 9 ms per query on this host. The rest, about 2 ms against Qdrant's 0.6, is per-request work in the filtered exact path.
+2. **Default nprobe on mid-selectivity filters.** The default setting gives 228 q/s on `bucket < 50`, against 901 q/s at nprobe 4 with the same recall (0.9998 against 0.990). Candidate fix: a smaller default, or tie the probe count to the filter's selectivity.
+3. **q/s at 0.95 against Qdrant on every filter:** 1,005 against 2,169 (50 percent), 1,298 against 1,978 (20 percent), 901 against 4,191 (5 percent), 418 against 5,461 (1 percent),
+   1,089 against 8,126 (0.1 percent), and 718 against 4,040 (compound). Same cause as the first item on the selective filters; on the broad ones Qdrant's HNSW needs fewer cycles per query at that recall.
+4. **Cold:** about 5 to 7 MB read per query on the 5 to 50 percent filters (0.9 MB at 0.1 percent), and a first query of 440 to 690 ms. It is still 5 to 20 times faster at p50 than LanceDB on S3, whose first query takes 8.6 to 10.2 s.
+5. **A server bug found on the way:** `blowfish serve` panics on SIGTERM ("A Tokio 1.x context was found, but it is being shutdown", `tokio::time::entry`). It is harmless to data but loud, and worth a fix.
+
+**Where blowfish wins.** It holds recall 0.99 or better on every filter with a small nprobe, and among the engines that keep data in object storage (turbopuffer, LanceDB, and S3 Vectors) it is the fastest cold (p50 27 to 108 ms) and warm, with the highest recall.
+turbopuffer matches its recall, but its client p50 from outside its region is 61 to 70 ms (14 to 15 ms server-side). The two engines that are faster warm (Qdrant and OpenSearch) keep all the data on a local node.
