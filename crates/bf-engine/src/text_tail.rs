@@ -456,11 +456,10 @@ mod tests {
 
     #[tokio::test]
     async fn queries_never_copy_the_tail() {
-        use std::sync::atomic::Ordering::Relaxed;
         let (engine, store, config) = tail_namespace(3000).await;
         let (state, _) = engine.snapshot("t", &Consistency::Strong).await.unwrap();
         assert!(state.docs.len() >= 3000);
-        let before = crate::TAIL_COPIES.load(Relaxed);
+        let before = crate::TAIL_COPIES.with(|c| c.get());
         for request in tail_queries() {
             indexed::execute(&store, &state, &request, &config, false)
                 .await
@@ -475,7 +474,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            crate::TAIL_COPIES.load(Relaxed),
+            crate::TAIL_COPIES.with(|c| c.get()),
             before,
             "a query or write copied the tail"
         );

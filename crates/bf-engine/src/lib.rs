@@ -229,15 +229,18 @@ impl<K: Ord + Clone, V: Clone> OrdMapExt<K, V> for imbl::OrdMap<K, V> {
         }
     }
 }
-/// Counts whole-tail copies in test builds: a query must borrow the tail, never copy it.
+// Counts whole-tail copies in test builds: a query must borrow the tail, never copy it. Per
+// thread, so tests running in parallel (an indexer flush copies on purpose) do not disturb it.
 #[cfg(test)]
-pub(crate) static TAIL_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    pub(crate) static TAIL_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 impl NamespaceState {
     /// The tail documents as an ordinary map, for the indexer, which walks every one of them
     /// anyway (the copy is a small part of that walk). Queries and writes borrow `docs` instead.
     pub(crate) fn docs_btree(&self) -> BTreeMap<Id, Arc<Document>> {
         #[cfg(test)]
-        TAIL_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TAIL_COPIES.with(|c| c.set(c.get() + 1));
         self.docs
             .iter()
             .map(|(id, doc)| (id.clone(), doc.clone()))

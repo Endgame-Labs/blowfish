@@ -26250,3 +26250,20 @@ No engine here loads the whole collection before its first answer.
 2. **Memory caps:** throughput drops from 966 to 277 q/s at 8 GiB and stays there at 4 GiB, and it needs about 10 GiB of cgroup unconstrained here.
 3. **Warm BM25:** 10 ms p50 versus 1.7 ms for OpenSearch and 1.2 ms for Qdrant.
 4. **Upsert:** 112 ms p50 against 2 to 25 ms for the local-disk engines (a design cost; the p90 of 285 ms is worth a look).
+
+### Round W17b: queries and writes borrow the tail instead of copying it
+
+The W17 review found that `docs_btree()` and `shadowed_btree()` copied the whole persistent tail (cloning every `Id` and bumping every document `Arc`) on every scalar or BM25 query, once per segment for the shadowed set, and on every write group that reads rows. Consumers now take the persistent maps directly: `lookup_many` is generic over an `IdSet` (`BTreeSet` or `imbl::OrdSet`), `tail_scores` and `Analyzer::gather` take the `OrdMap`, the shadow-mask cache keeps an `OrdSet` clone (constant time), and the write path filters with `contains`. `shadowed_btree` is gone; `docs_btree` remains only for the indexer, which walks every row anyway. Replay counts its size with `json_len`, and `fast_forward` removes dropped marks instead of rebuilding the map.
+
+Check: `queries_never_copy_the_tail` counts `docs_btree` and `shadowed_btree` calls (a per-thread counter in test builds) over a scalar, a BM25, and an ID-ordered query plus a patch write. It fails on the old tree (15 copies, 4 at baseline) and passes now.
+
+Timing: `tail_query_latency` (ignored; `W17B_TAIL_ROWS=500000`), a 500,000-row tail, debug build, median of 7, on a VM at load average 25, so read the ratios, not the milliseconds:
+
+| Query | Before, ms | After, ms |
+| --- | ---: | ---: |
+| scalar filter plus `id desc` | 1,324 | 864 |
+| BM25 `red fox` | 7,315 | 6,190 |
+| `id asc` with filter | 1,138 | 666 |
+| patch write (reads a row) | 170.4 | 1.6 |
+
+The BM25 query is still dominated by tokenizing the tail, which is inherent. Sanity run of the W17 ingest-alone load (800,000 rows, 16 clients, same harness, one run, load average about 24): 35,652 rows per second, write p50 1,967 ms and p90 2,481 ms, `commit.replay` 5 ms, count 800,000. That is in line with W17's 40 to 48K once the loaded VM is allowed for.
