@@ -1140,23 +1140,33 @@ async fn selective_filters_scan_the_graph_and_match_the_ivf_control() {
         // A filter that matches nothing needs no graph answer; the others must have used it.
         assert_eq!(answers() > before, rows > 0, "rows={rows} k={k}");
     }
-    // Above the crossover (1 row in 8), the IVF tier answers: 20% of the rows.
+    // Round F3: up to 1 row in 4 (here 20%) the scan answers too, where the walk cannot (the graph
+    // is not calibrated); above that, the IVF tier answers: 30% of the rows.
     let before = answers();
     let wide = json!(["bucket", "Lt", 20]);
     same_rows(
         query(&e, "hot", ask(7, wide.clone(), 10)).await,
         query(&control, "hot", ask(7, wide, 10)).await,
     );
+    assert!(answers() > before, "the scan serves a filter of 1 row in 5");
+    let before = answers();
+    let wider = json!(["bucket", "Lt", 30]);
+    same_rows(
+        query(&e, "hot", ask(7, wider.clone(), 10)).await,
+        query(&control, "hot", ask(7, wider, 10)).await,
+    );
     assert_eq!(answers(), before);
-    // Round G27: once the graph is calibrated, the same wide filter is answered by the unfiltered
+    // Round G27: once the graph is calibrated, a filter above 1 in 8 is answered by the unfiltered
     // walk with the filter applied to its beam. This graph is small enough that the widened beam
-    // covers every row, so the answer equals the control's. A filter above 1 in 8 that leaves
-    // fewer than `k` rows in the beam (here: none) falls back to IVF.
+    // covers every row, so the answer equals the control's. A page the walk does not serve (more
+    // than 10 rows) of a filter the scan cannot take (above 1 in 4) goes to IVF; a filter of 1 in
+    // 5 goes to the scan (Round F3).
     held.calibration.lock().unwrap().usable = true;
     for (filter, k, walked) in [
         (json!(["bucket", "Lt", 20]), 10, true),
         (json!(["bucket", "Lt", 50]), 10, true),
-        (json!(["bucket", "Lt", 20]), 11, false),
+        (json!(["bucket", "Lt", 20]), 11, true),
+        (json!(["bucket", "Lt", 30]), 11, false),
     ] {
         let before = answers();
         same_rows(
@@ -1592,12 +1602,23 @@ async fn typed_fixture_models(
     staged: bool,
     models: bool,
 ) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
+    typed_fixture_writer(uuids, strings, staged, models, false).await
+}
+/// [`typed_fixture_models`] with `single_writer` choosing the store's single-writer mode.
+async fn typed_fixture_writer(
+    uuids: bool,
+    strings: bool,
+    staged: bool,
+    models: bool,
+    single_writer: bool,
+) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.scratch")
         .join(format!("g18-ids-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let store = Storage::open(&StorageConfig {
         url: "memory://".into(),
+        single_writer,
         cache: CacheConfig {
             memory_bytes: 32 << 20,
             disk_bytes: if staged { 256 << 20 } else { 0 },
@@ -1773,6 +1794,19 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                 // `vector_encoding` only shapes returned vectors, and an ID-only answer has none.
                 let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"vector_encoding":"base64"});
                 assert_eq!(typed(body.clone()).await.unwrap(), general(body).await);
+                // Eventual queries within their staleness bound (the default, and an explicit one)
+                // are served with no probe, byte for byte as the general path answers them.
+                for i in [0, 400, 2499] {
+                    for consistency in [
+                        json!({"level":"eventual"}),
+                        json!({"level":"eventual","max_staleness_seconds":60}),
+                        json!({"level":"strong"}),
+                    ] {
+                        let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":25,"consistency":consistency});
+                        let got = typed(body.clone()).await.expect("the typed path serves it");
+                        assert_eq!(got, general(body).await, "consistency {consistency} query {i}");
+                    }
+                }
                 // Shapes the typed path must not take.
                 for body in [
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":257}),
@@ -1782,7 +1816,8 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":["group"]}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":true}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"filters":["group","Eq",1]}),
-                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"consistency":{"level":"eventual"}}),
+                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"consistency":{"level":"eventual","max_staleness_seconds":0}}),
+                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"consistency":{"level":"eventual","max_staleness_seconds":3601}}),
                     json!({"rank_by":["vector","kNN",queries[5]],"top_k":10,"filters":["group","Eq",1]}),
                     json!({"rank_by":["vector","ANN",vec![0.;16]],"top_k":10}),
                     json!({"rank_by":["vector","ANN",vec![1.;3]],"top_k":10}),
@@ -1814,6 +1849,127 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
     e.delete_namespace("hot").await.unwrap();
     drop(held);
     assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+/// Round IP1: on a trusted sole writer the typed path answers strong and eventual queries with
+/// no WAL probe, byte for byte as the general path (which skips the probe there too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_ids_path_trusts_a_sole_writer_like_the_general_path() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture_writer(false, false, false, false, true).await;
+    let io = tokio::runtime::Handle::current();
+    let engine = e.clone();
+    let queries = vectors.clone();
+    let reactor = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::query_worker::on_query_reactor(io, async move {
+                for consistency in [
+                    json!({"level":"strong"}),
+                    json!({"level":"eventual"}),
+                    json!({"level":"eventual","max_staleness_seconds":5}),
+                ] {
+                    for i in [1, 700, 2000] {
+                        let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":30,"consistency":consistency});
+                        let request: QueryRequest = serde_json::from_value(body).unwrap();
+                        let mut general = engine.query("hot", request.clone()).await.unwrap();
+                        general.performance.server_total_ms = 0;
+                        general.performance.query_execution_ms = 0;
+                        // The strong general query verified the state, so it is trusted now.
+                        let state = engine.0.namespaces.load().get("hot").unwrap().state.load();
+                        assert!(engine.sole_writer_current(&state));
+                        let mut answer = engine.query_ids("hot", &request).await.unwrap().expect("typed path serves it");
+                        answer.performance.server_total_ms = 0;
+                        answer.performance.query_execution_ms = 0;
+                        // The general path reports its own cache counters; the rows and the rest agree.
+                        general.performance.cache_hit_ratio = answer.performance.cache_hit_ratio;
+                        general.performance.cache_temperature =
+                            answer.performance.cache_temperature.clone();
+                        let mut out = Vec::new();
+                        assert!(answer.write_json(&mut out));
+                        assert_eq!(out, serde_json::to_vec(&general).unwrap(), "{consistency} query {i}");
+                    }
+                }
+            }))
+    });
+    reactor.await.unwrap();
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+/// Round IP1 measurement (run with `--ignored --nocapture`): 1-client p50 and 16-client q/s of the
+/// typed path, strong and eventual, on an in-memory store with and without the single-writer trust.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement"]
+async fn ip1_measure_typed_ids_consistency() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    for single in [false, true] {
+        let (e, vectors, held, _cleanup) =
+            typed_fixture_writer(false, false, false, false, single).await;
+        // A strong general query verifies the state (the sole writer's trust starts there).
+        let warm: QueryRequest =
+            serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[0]],"top_k":10}))
+                .unwrap();
+        e.query("hot", warm).await.unwrap();
+        for (level, general) in [
+            ("strong", false),
+            ("eventual", false),
+            ("eventual (general path, before)", true),
+        ] {
+            let level_name = level;
+            let level = level.split(' ').next().unwrap();
+            let run = |clients: usize, per: usize| {
+                let (e, vectors) = (e.clone(), vectors.clone());
+                async move {
+                    let io = tokio::runtime::Handle::current();
+                    let started = Instant::now();
+                    let threads: Vec<_> = (0..clients)
+                        .map(|c| {
+                            let (e, vectors, io) = (e.clone(), vectors.clone(), io.clone());
+                            tokio::task::spawn_blocking(move || {
+                                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
+                                    crate::query_worker::on_query_reactor(io, async move {
+                                        let mut times = Vec::with_capacity(per);
+                                        for q in 0..per {
+                                            let body = json!({"rank_by":["vector","ANN",vectors[(c * 131 + q) % vectors.len()]],"top_k":10,"consistency":{"level":level}});
+                                            let request: QueryRequest = serde_json::from_value(body).unwrap();
+                                            let t = Instant::now();
+                                            if general {
+                                                e.query("hot", request).await.unwrap();
+                                            } else {
+                                                assert!(e.query_ids("hot", &request).await.unwrap().is_some());
+                                            }
+                                            times.push(t.elapsed());
+                                        }
+                                        times
+                                    }),
+                                )
+                            })
+                        })
+                        .collect();
+                    let mut all = Vec::new();
+                    for t in threads {
+                        all.extend(t.await.unwrap());
+                    }
+                    all.sort();
+                    (
+                        all[all.len() / 2],
+                        all.len() as f64 / started.elapsed().as_secs_f64(),
+                    )
+                }
+            };
+            run(1, 300).await;
+            let (p50, _) = run(1, 3000).await;
+            let (_, qps) = run(16, 1500).await;
+            println!(
+                "IP1 single_writer={single} {level_name}: 1-client p50 {p50:?}, 16-client {qps:.0} q/s"
+            );
+        }
+        e.delete_namespace("hot").await.unwrap();
+        drop(held);
+        assert!(e.shutdown(Duration::from_secs(5)).await);
+    }
 }
 /// Round MF1: a server with models configured serves a plain numeric-vector query from the typed
 /// path, byte for byte as a server without models does, and declines (so the model path runs)
@@ -2280,6 +2436,72 @@ fn walk_beam_widens_with_the_filter_and_leaves_narrow_filters_to_the_scan() {
     assert_eq!(walk_beam(0, 500_000, rows, 100), None);
 }
 
+// Round F3: each tier's vector stage is metered on its own. The record carries the tier's own CPU
+// (a busy loop here) and the workers' (added to the query's total as before), and the query's total
+// keeps the workers' but not a second copy of the tier's own polls.
+#[tokio::test]
+async fn a_tiers_vector_stage_is_metered_on_its_own() {
+    let context = read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(1 << 20, 1)));
+    let (total, costs) = (context.cpu_nanos.clone(), context.tier_costs.clone());
+    read_cache::scope(context, async {
+        for tier in [0usize, 1] {
+            meter_tier(tier, Some(10), async move {
+                // The tier's own work, then a worker's share added through the scoped context.
+                let started = thread_cpu();
+                while thread_cpu() - started < 0.02 {}
+                if let Some(c) = read_cache::context() {
+                    c.cpu_nanos.fetch_add(5_000_000, Ordering::Relaxed);
+                }
+            })
+            .await;
+        }
+    })
+    .await;
+    let costs = costs.lock().unwrap();
+    assert_eq!(costs.iter().map(|c| c.tier).collect::<Vec<_>>(), [0, 1]);
+    for c in costs.iter() {
+        assert_eq!(c.allowed, Some(10));
+        assert!(
+            (0.024..0.05).contains(&c.seconds),
+            "own 20 ms plus the worker's 5 ms: {}",
+            c.seconds
+        );
+    }
+    // Both workers' 5 ms reached the query's total; the tiers' own polls are the outer meter's.
+    assert_eq!(total.load(Ordering::Relaxed), 10_000_000);
+}
+
+// Round F3: a pilot of 64 rows sizes the beam of a broad filter's walk from the pass rate near the
+// query, and hands the query to the code scan when the walk would cost more.
+#[test]
+fn the_pilot_sizes_the_beam_from_the_local_pass_rate_or_hands_off_to_the_scan() {
+    let (allowed, calibrated, full) = (200_000, 64, 2_000);
+    // A query inside the kept cluster (every pilot row passes): 40 x 10 rows in the beam.
+    assert_eq!(
+        pilot_beam(10, allowed, calibrated, full, 64, true),
+        Some(400)
+    );
+    // Most pass (48 of 64): 400 / 0.75.
+    assert_eq!(
+        pilot_beam(10, allowed, calibrated, full, 48, true),
+        Some(534)
+    );
+    // The filter's overall rate (13 of 64 is 20 percent) is the old beam of 2,000.
+    assert_eq!(pilot_beam(10, allowed, calibrated, full, 13, true), None);
+    // A query the filter does not keep (none pass): scan, or when the scan cannot serve, the old walk.
+    assert_eq!(pilot_beam(10, allowed, calibrated, full, 0, true), None);
+    assert_eq!(
+        pilot_beam(10, allowed, calibrated, full, 0, false),
+        Some(full)
+    );
+    // Never below the calibrated beam, never above the full one.
+    assert_eq!(pilot_beam(1, allowed, 100, full, 64, true), Some(100));
+    assert_eq!(
+        pilot_beam(10, allowed, calibrated, full, 1, false),
+        Some(full)
+    );
+}
+
 /// Round G28: a filter's per-segment masks are one cached entry. A repeat of the filter returns the
 /// same masks (the same allocations, so the tier masks keyed by them stay cached), a different
 /// filter returns different ones, and a delete that retires a segment's live object is seen.
@@ -2393,7 +2615,7 @@ async fn a_busy_build_slot_asks_again_soon_instead_of_in_thirty_minutes() {
         heat.last = now;
         entries.insert(key.clone(), heat);
     }
-    Cache::observe(&e, "hot", &state, &request, 0.01);
+    Cache::observe(&e, "hot", &state, &request, 0.01, &[]);
     let mut busy = false;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4686,10 +4908,38 @@ async fn filtered_queries_count_as_heat() {
         serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[3]],"top_k":top_k,"filters":["bucket","Eq",3]}))
             .unwrap()
     };
-    Cache::observe(&e, "hot", &state, &request(SCAN_MAX_K + 1), 0.01);
+    let narrow = |allowed| {
+        [TierCost {
+            tier: 0,
+            seconds: 0.01,
+            allowed: Some(allowed),
+        }]
+    };
+    let rows = state.ann_tiers["vector"][0].rows();
+    Cache::observe(
+        &e,
+        "hot",
+        &state,
+        &request(SCAN_MAX_K + 1),
+        0.01,
+        &narrow(1),
+    );
     assert!(heat(0), "a request beyond the scan's limit is not demand");
-    Cache::observe(&e, "hot", &state, &request(10), 0.01);
-    assert!(heat(1), "a filtered query is");
+    Cache::observe(&e, "hot", &state, &request(10), 0.01, &[]);
+    assert!(
+        heat(0),
+        "nor is one that never reached a tier's vector stage"
+    );
+    // Round F3: a broad filter's walk serves 10 rows, not 50, so a page of 50 under it is not demand
+    // (the IVF probes answer it whatever the graph), where the same page under a narrow one is.
+    Cache::observe(&e, "hot", &state, &request(50), 0.01, &narrow(rows / 2));
+    assert!(heat(0), "a broad filter at k 50 is not demand");
+    Cache::observe(&e, "hot", &state, &request(10), 0.01, &narrow(rows / 2));
+    assert!(heat(1), "a broad filter at k 10 is (the walk serves it)");
+    e.0.hot_graph.entries.lock().unwrap().clear();
+    e.0.hot_graph.banks.lock().unwrap().clear();
+    Cache::observe(&e, "hot", &state, &request(50), 0.01, &narrow(rows / 10));
+    assert!(heat(1), "a narrow filter at k 50 is (the scan serves it)");
     let banked = e.0.hot_graph.banks.lock().unwrap()["hot"]["vector"]
         .queries
         .len();

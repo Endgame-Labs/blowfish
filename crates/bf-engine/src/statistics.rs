@@ -32,7 +32,9 @@ pub(crate) async fn removals(
             let context = context.clone();
             async move {
                 let runtime = tokio::runtime::Handle::current();
+                let guard = crate::query_worker::BlockingGuard::new();
                 tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
                     let scan = async {
                         let live = segment::live(&store, &seg).await?;
                         let keep = snapshot::allowed(&store, &base, &seg, None).await?;

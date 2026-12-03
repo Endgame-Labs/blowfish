@@ -592,12 +592,17 @@ pub(crate) struct ReadContext {
     pub vectors: Option<Arc<crate::vector_locator::Sources>>,
     pub(crate) hot_graph: Option<crate::warm_graph::Scope>,
     pub(crate) cpu_nanos: Arc<std::sync::atomic::AtomicU64>,
+    /// What each ANN tier's vector stage cost this query (Round F3), for the warm graph's heat.
+    pub(crate) tier_costs: Arc<Mutex<Vec<crate::warm_graph::TierCost>>>,
     pub stats: Arc<CacheStats>,
     pub backend: Arc<bf_storage::BackendStats>,
     /// Whether segment reads in this context admit what they fetch into the block caches.
     /// Background one-pass scans (the recall sampler's exhaustive search) set it to false, so
     /// they cannot evict the blocks that queries reuse.
     pub admit: bool,
+    /// Reads write to the disk block cache only, and decoded values are not kept (see
+    /// `Engine::prime`).
+    pub warm_disk: bool,
     pub ann_rows: Arc<std::sync::atomic::AtomicU64>,
     pub document_scan_rows: Arc<std::sync::atomic::AtomicU64>,
     /// Logical bytes served by the engine's provisioned ANN files.
@@ -607,6 +612,9 @@ pub(crate) struct ReadContext {
     /// A discarded run that only warms caches (see `snapshot::SearchSpec`): it takes no part in
     /// warm-tier admission.
     pub(crate) speculative: bool,
+    /// A cost or recall reference run (see [`ReadContext::ivf_reference`]): it reads through
+    /// existing caches but is not a real touch of a namespace.
+    pub(crate) reference: bool,
     /// Holds a speculative run that outlives the snapshot wave: dropped (and so aborted) when the
     /// request's last context clone goes.
     pub(crate) spec_guard: Arc<Mutex<Option<AbortOnDrop>>>,
@@ -640,6 +648,7 @@ impl ReadContext {
     pub(crate) fn ivf_reference(&self) -> Self {
         Self {
             hot_graph: None,
+            reference: true,
             ..self.clone()
         }
     }
@@ -648,6 +657,7 @@ impl ReadContext {
     pub(crate) fn speculative(&self) -> Self {
         Self {
             cpu_nanos: Arc::default(),
+            tier_costs: Arc::default(),
             stats: Arc::default(),
             backend: Arc::default(),
             ann_rows: Arc::default(),
@@ -679,14 +689,17 @@ impl ReadContext {
             hot_graph: None,
             vectors: None,
             cpu_nanos: Arc::default(),
+            tier_costs: Arc::default(),
             stats: Arc::default(),
             backend: Arc::default(),
             admit: true,
+            warm_disk: PRIMING.try_with(|on| *on).unwrap_or(false),
             ann_rows: Arc::default(),
             document_scan_rows: Arc::default(),
             local_ann_bytes: Arc::default(),
             cold: false,
             speculative: false,
+            reference: false,
             spec_guard: Arc::default(),
             hold: None,
             text_shadowed: None,
@@ -698,6 +711,22 @@ impl ReadContext {
 }
 tokio::task_local! {
     static CURRENT: ReadContext;
+    /// Set while a query primes a namespace: contexts made inside it warm the disk cache only.
+    static PRIMING: bool;
+}
+/// Run `future` so that the read contexts it makes warm the disk block cache and keep nothing
+/// decoded in memory.
+pub(crate) async fn priming<T>(future: impl Future<Output = T>) -> T {
+    PRIMING.scope(true, future).await
+}
+/// True inside [`priming`]: the running query is the indexer's, not a client's, so it must feed
+/// neither the warm graph's heat nor the recall sampler.
+pub(crate) fn is_priming() -> bool {
+    PRIMING.try_with(|on| *on).unwrap_or(false)
+}
+/// True in a context that only warms the disk block cache.
+pub(crate) fn warming_disk() -> bool {
+    CURRENT.try_with(|c| c.warm_disk).unwrap_or(false)
 }
 pub(crate) fn context() -> Option<ReadContext> {
     CURRENT.try_with(Clone::clone).ok()
@@ -746,6 +775,13 @@ pub(crate) async fn scope_hints<T>(context: ReadContext, future: impl Future<Out
 pub(crate) fn admitting() -> bool {
     CURRENT.try_with(|c| c.admit).unwrap_or(true)
 }
+/// True only for a real, admitting query: speculative, reference, and non-admitting runs must
+/// neither count as a touch of a namespace nor build and insert blocks on its behalf.
+pub(crate) fn real_touch() -> bool {
+    CURRENT
+        .try_with(|c| c.admit && !c.speculative && !c.reference)
+        .unwrap_or(true)
+}
 pub(crate) fn stats() -> Arc<CacheStats> {
     CURRENT.try_with(|c| c.stats.clone()).unwrap_or_default()
 }
@@ -757,7 +793,9 @@ pub(crate) fn get<T: Any + Send + Sync>(key: &str, logical_bytes: u64) -> Option
 }
 pub(crate) fn insert<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> Arc<T> {
     let value = Arc::new(value);
-    if let Some(context) = context() {
+    if let Some(context) = context()
+        && !context.warm_disk
+    {
         context.cache.insert(key, bytes, value.clone());
     }
     value
@@ -776,7 +814,7 @@ pub(crate) fn admits(bytes: u64) -> bool {
 /// and the rejected candidate is dropped after releasing the cache lock.
 pub(crate) fn insert_once<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> Option<Arc<T>> {
     let context = context()?;
-    if !context.cache.admits(bytes) {
+    if context.warm_disk || !context.cache.admits(bytes) {
         return None;
     }
     Some(context.cache.install(key, bytes, Arc::new(value), true))

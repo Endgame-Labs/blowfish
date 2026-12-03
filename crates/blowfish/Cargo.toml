@@ -37,6 +37,8 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 libc = "0.2.191"
 
 [features]
+# Benchmarks only: `BF_BENCH_STORE_LATENCY_MS` delays every request to a `file://` store (see bf-storage).
+bench-latency = ["bf-storage/bench-latency"]
 # jemalloc heap profiler (see bf-alloc).
 heap-profile = ["bf-alloc/heap-profile"]
 # Run GGUF embedding and reranking models in-process (llama.cpp). Needs cmake and clang to build.
@@ -44,5 +46,6 @@ local-models = ["bf-models/local-models"]
 local-models-native = ["bf-models/local-models-native"]
 
 [dev-dependencies]
+object_store = "=0.14.2"
 flate2 = "1.1.9"
 tower = { version = "0.5.3", features = ["util"] }

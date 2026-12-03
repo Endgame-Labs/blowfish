@@ -478,31 +478,37 @@ async fn prepare(
                 .acquire_owned()
                 .await
                 .map_err(segment::index_error)?;
-            let runtime = tokio::runtime::Handle::current();
             let cpu = context.cpu_nanos.clone();
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let mut state = (*base).clone();
-                state.segments.push(segment);
-                runtime.block_on(crate::warm_graph::measure_cpu(
-                    cpu,
-                    crate::read_cache::scope(
-                        context,
-                        prepare_one(
-                            &store,
-                            &state,
-                            &q,
-                            &config,
-                            force_exact,
-                            narrow_columns,
-                            threshold.as_deref(),
-                            None,
+            // Counted and stoppable, on the shared runtime (never a reactor's own, which a
+            // query first polled inline would otherwise capture).
+            crate::query_worker::block_on_guarded(
+                crate::query_worker::shared_runtime(),
+                async move {
+                    let _permit = permit;
+                    let mut state = (*base).clone();
+                    state.segments.push(segment);
+                    crate::warm_graph::measure_cpu(
+                        cpu,
+                        crate::read_cache::scope(
+                            context,
+                            prepare_one(
+                                &store,
+                                &state,
+                                &q,
+                                &config,
+                                force_exact,
+                                narrow_columns,
+                                threshold.as_deref(),
+                                None,
+                            ),
                         ),
-                    ),
-                ))
-            })
+                    )
+                    .await
+                },
+            )
             .await
             .map_err(segment::index_error)?
+            .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
         }
     }))
     .buffer_unordered(config.search_concurrency.max(1));
@@ -1723,47 +1729,6 @@ async fn sum_finish(
     )
     .await
 }
-/// Run `work(i)` for `i` in `0..count` on scoped threads (at most one per CPU): each takes a share
-/// and drives its futures together, so I/O overlaps inside a thread and CPU across threads. Costs
-/// are charged to the query as on the worker pool.
-fn fan_out<T: Send, Fut: std::future::Future<Output = T>>(
-    count: usize,
-    handle: &tokio::runtime::Handle,
-    context: &crate::read_cache::ReadContext,
-    work: &(impl Fn(usize) -> Fut + Sync),
-) -> Vec<T> {
-    let threads = std::thread::available_parallelism()
-        .map_or(2, |n| n.get())
-        .min(count)
-        .max(1);
-    let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|t| {
-                let (handle, context) = (handle.clone(), context.clone());
-                scope.spawn(move || {
-                    let mine: Vec<usize> = (t..count).step_by(threads).collect();
-                    let all = futures::future::join_all(mine.iter().map(|&i| work(i)));
-                    let done = handle.block_on(crate::warm_graph::measure_cpu(
-                        context.cpu_nanos.clone(),
-                        crate::read_cache::scope(context.clone(), all),
-                    ));
-                    mine.into_iter().zip(done).collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        for worker in workers {
-            for (i, result) in worker.join().expect("round thread") {
-                slots[i] = Some(result);
-            }
-        }
-    });
-    slots
-        .into_iter()
-        .map(|slot| slot.expect("every segment ran"))
-        .collect()
-}
-
 /// One round of a `Sum` over several segments, fanned out: a worker permit, one blocking thread,
 /// and scoped threads that each take a share of the segments (their I/O overlaps within a
 /// thread, their CPU across threads). Costs are charged to the query as on the worker pool.
@@ -1786,33 +1751,81 @@ async fn parallel_round(
         .acquire_owned()
         .await
         .map_err(segment::index_error)?;
-    let handle = tokio::runtime::Handle::current();
-    let (segments, skeleton, q) = (segments.clone(), skeleton.clone(), q.clone());
-    let tail_totals: Option<Vec<f64>> = shared.map(|tail| tail.iter().map(|(_, t)| *t).collect());
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    // One counted, stoppable blocking thread per share of the segments, on the shared runtime
+    // (never a reactor's own, which a query first polled inline would otherwise capture): their
+    // I/O overlaps within a thread, their CPU across threads.
+    let _permit = permit;
+    let runtime = crate::query_worker::shared_runtime();
+    let threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(segments.len())
+        .max(1);
+    let q = std::sync::Arc::new(q.clone());
+    // A staged round is one `SharedRound` that every share's segments meet at.
+    let round = shared.map(|tail| {
         let mut clauses = vec![];
         if let Some(rank) = &q.rank_by {
             text_clauses(rank, &mut clauses);
         }
-        let plan = sum_clauses(&skeleton, &q, &clauses);
-        if let Some(tail_totals) = tail_totals {
-            let round = sum_text::SharedRound::new(&plan, segments.len(), list, k, tail_totals);
-            return fan_out(segments.len(), &handle, &context, &|i| {
-                let (plan, round, segment) = (&plan, &round, &segments[i]);
-                async move { segment.shared_round(plan, round).await.map(Some) }
+        let plan = sum_clauses(skeleton, &q, &clauses);
+        let tail_totals: Vec<f64> = tail.iter().map(|(_, t)| *t).collect();
+        std::sync::Arc::new(sum_text::SharedRound::new(
+            &plan,
+            segments.len(),
+            list,
+            k,
+            tail_totals,
+        ))
+    });
+    let shares: Vec<_> = (0..threads)
+        .map(|t| {
+            let (segments, skeleton, q, context, round) = (
+                segments.clone(),
+                skeleton.clone(),
+                q.clone(),
+                context.clone(),
+                round.clone(),
+            );
+            crate::query_worker::block_on_guarded(runtime.clone(), async move {
+                let mut clauses = vec![];
+                if let Some(rank) = &q.rank_by {
+                    text_clauses(rank, &mut clauses);
+                }
+                let plan = sum_clauses(&skeleton, &q, &clauses);
+                let mine: Vec<usize> = (t..segments.len()).step_by(threads).collect();
+                let work = futures::future::join_all(mine.iter().map(|&i| {
+                    let (plan, skeleton, round) = (&plan, &skeleton, &round);
+                    let segment = &segments[i];
+                    async move {
+                        match round {
+                            Some(round) => segment.shared_round(plan, round).await.map(Some),
+                            None => segment.candidates(skeleton, plan, list, k, streams).await,
+                        }
+                    }
+                }));
+                let done = crate::warm_graph::measure_cpu(
+                    context.cpu_nanos.clone(),
+                    crate::read_cache::scope(context.clone(), work),
+                )
+                .await;
+                mine.into_iter().zip(done).collect::<Vec<_>>()
             })
-            .into_iter()
-            .collect();
-        }
-        fan_out(segments.len(), &handle, &context, &|i| {
-            segments[i].candidates(&skeleton, &plan, list, k, streams)
         })
+        .collect();
+    let mut slots: Vec<Option<Result<Option<sum_text::Candidates>, ApiError>>> =
+        (0..segments.len()).map(|_| None).collect();
+    for share in futures::future::join_all(shares).await {
+        let share = share
+            .map_err(segment::index_error)?
+            .ok_or_else(|| ApiError::new(503, "server is shutting down"))?;
+        for (i, result) in share {
+            slots[i] = Some(result);
+        }
+    }
+    slots
         .into_iter()
-        .collect()
-    })
-    .await
-    .map_err(segment::index_error)?
+        .map(|slot| slot.expect("every segment ran"))
+        .collect::<Result<Vec<_>, _>>()
 }
 async fn prepare_scalar(
     store: &Storage,

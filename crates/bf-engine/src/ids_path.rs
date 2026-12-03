@@ -66,7 +66,13 @@ fn plain_shape(request: &QueryRequest) -> Option<(&str, &[f32], usize)> {
         && request.distance_metric.is_none()
         && request.extra.is_empty()
         // `vector_encoding` names how returned vectors are encoded, and an ID-only answer returns none.
-        && matches!(request.consistency, Consistency::Strong))
+        && match request.consistency {
+            Consistency::Strong => true,
+            // The general path rejects any other bound; it reports the error.
+            Consistency::Eventual { max_staleness_seconds } => {
+                (1..=3600).contains(&max_staleness_seconds)
+            }
+        })
     .then_some((attribute.as_str(), vector.as_slice(), k))
 }
 
@@ -185,9 +191,30 @@ impl Engine {
         if sets.len() > 1 && !self.0.hot_graph.serves(ns, &state, request) {
             return Ok(None);
         }
-        // The WAL-next check runs while the search does, as in the general path: the search is
-        // valid only if the namespace did not move meanwhile.
+        // Freshness follows `snapshot_hinted`: an eventual query answers from the state while it
+        // is within its staleness bound and its tail is within the scan cap, with no probe (else
+        // the general path refreshes); a strong query on a trusted sole writer needs no probe
+        // either; any other strong query probes for the next WAL slot while the search runs, and
+        // the search is valid only if the namespace did not move meanwhile.
+        let needs_probe = match &request.consistency {
+            Consistency::Strong => !self.sole_writer_current(&state),
+            Consistency::Eventual {
+                max_staleness_seconds,
+            } => {
+                let age = state.refreshed.elapsed();
+                if age.as_secs() >= *max_staleness_seconds
+                    || age >= self.0.config.retention.div_f64(2.0)
+                    || state.tail_bytes > self.0.config.eventual_tail_bytes
+                {
+                    return Ok(None);
+                }
+                false
+            }
+        };
         let probe = async {
+            if !needs_probe {
+                return Ok(true);
+            }
             let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
             match handle.wal_probe.exists(&self.0.store, &key).await {
                 Ok(false) => {
@@ -367,6 +394,7 @@ impl Engine {
             &state,
             request,
             cpu.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+            &[],
         );
         self.sample_recall(&state, request, || {
             Some(warm_graph::Scope::new(self.0.hot_graph.clone(), ns))
