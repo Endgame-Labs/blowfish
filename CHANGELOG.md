@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.122] - 2026-12-03
+
 ### Changed
 
 - A single-writer server answers strong-consistency queries from its in-memory state, with no request to the bucket, while that state was committed or refreshed in the last 5 seconds. Strong 1-client p50 falls by one bucket round trip (about 8 ms in-region) and is within noise of eventual. Read-only replicas and multi-writer servers still probe the WAL on every strong query.
@@ -878,7 +880,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.121...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.122...HEAD
+[0.1.122]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.122
 [0.1.121]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.121
 [0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120
 [0.1.119]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.119
