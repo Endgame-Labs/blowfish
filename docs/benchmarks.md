@@ -27088,3 +27088,120 @@ Rerank cost per query at shortlist 30, 48, 64, 96, and 128: about 40, 62, 82, 12
 **Decision.** Stopped at step 1. No engine change, no setting, no CHANGELOG line. `RERANK = 30` stays. The only code kept is the `rk1_sweep` example. The step 2 paired HTTP measurement was not run because there was no candidate to pair.
 
 Cost: one m7gd.2xlarge on demand for 24 minutes (about $0.20). The instance, volume, key pair, and security group are deleted, and nothing was left in the bucket.
+## Round H2: BM25 and hybrid on BEIR NQ 2.68M, local: a staged round for a two-field `Sum` takes BM25 at limit 10 to about half the CPU
+
+H1 left BM25 at limit 10 at 41 to 58 CPU-ms per query and hybrid at 61 to 101, against 4 to 5 CPU-ms per BM25 query for OpenSearch and Qdrant. H2 profiles what remains and cuts it without changing any answer or format.
+
+### Setup
+
+Step 1 was taken on main at `1bb673d` (v0.1.122); the results below are against v0.1.125. The NQ corpus (2,681,468 rows) was rebuilt from the Hugging Face parquet with `bench/hybrid/load.py` (`title` and `text` full-text, 1,024-dimension f16 `vector`, `popularity`): **21 text segments, so 42 readers** (not 25). The release server runs pinned to CPUs 0 to 5 in a 12 GiB cgroup (`bench/nq/serve.sh`, default sizing), the client on CPUs 6 and 7, 100 distinct NB2 queries, id only. The VM carried a load average of 12 to 25 from other workers, so wall-clock CPU-ms is noisy (a pass varies by 10 to 15 percent). The stable measures are the **cycles and instructions per query** from `perf stat -p` over a pass (instructions repeat to 1 percent), and every comparison is paired: same harness, same hour, a baseline server and a new server started in turn. Each run records a SHA-256 of the ordered ids and `$dist` values of all 100 answers; the baseline and the new build agree in every shape.
+
+### Step 1: where the CPU goes (baseline, limit 10)
+
+Counters inside the segment search, per search call (one reader, one clause):
+
+| Measure | Value |
+|---|---|
+| Calls per query | about 51: 42 list searches (21 segments, 2 clauses), plus masked rescores of the union and of the winners |
+| Mean cost of a list call | 0.68 ms; **setup 30 percent, window loop 69 percent**; the masked calls cost 0.06 ms each, so **95 percent of CPU is the list searches** |
+| Title against text | a `title` call 0.18 ms, a `text` call 1.05 ms: **86 percent of list-search CPU is the `text` clause** |
+| Windows per call | 660 with a positive bound, **250 scored** (38 percent), 7.5 candidate rows per scored window |
+| Inside setup | lookup, term loads, and memo about 45 us; **the per-term window passes about 260 us**, of which the exact bound pass over a "small" term (up to 4,096 postings, about 5.7 per call, 34 us each) is about 195 us; spans 20 us; ordering the windows 40 us |
+| Rounds | at limit 10, every query is decided in round 0 at list length 64; at limit 50, 24 percent need round 1 |
+| perf (dwarf, 16 clients) | everything inlines into one closure (60 percent self); the lines are flat: score lookup about 13 percent, candidate masks and the competitive-row tests about 15 percent, sorts 2.5 percent |
+
+Two facts shaped the fix. First, the windows that a search scores are the windows whose bound reaches the floor: after the fix the count of scored windows equals the count of windows above the final floor (160,589 scored, 162,149 above it), so only a higher floor or a tighter bound reduces the loop. Second, a per-segment list of 64 prunes against that segment's own 64th score, about the 1,300th best of the namespace.
+
+### Step 2: what changed
+
+1. **A shared floor across segments** (`bf-text`, `SearchThreshold::merged`). Segments offer each score they keep, once, to one top-`n` heap, and prune against its `n`th score: the floor of one reader over the whole namespace. The results stay exact. A row a reader leaves out scores at most the final floor, which is what the bound needs.
+2. **A staged round for a two-clause `Sum`** (`bf-engine`, `SharedRound`, `SegmentSum::shared_round`). Alone, the shared floor made BM25 only 1.2 times cheaper, because a namespace-wide list of 64 cannot prove the answer (59 percent of queries at limit 10, 1 percent at limit 50): the bound is the sum of the clauses' global cutoffs. The round now runs in four stages, each ending at a barrier every segment reaches:
+   1. the cheap clause (the shorter field, `title`) is listed above its shared floor, 1,024 rows at limit 10 and 4,096 at limit 50;
+   2. the expensive clause (`text`) is scored for exactly those rows, which gives exact totals for real rows, so their `k`th total `L` is a lower bound for the `k`th total of the whole query;
+   3. the expensive clause is searched with a floor `c` fixed from the start: the largest with `bound(cheap cutoff, c) < L`. A row in no cheap list scores below the cheap cutoff under that clause, and a row below `c` under the expensive one, so it totals under `L` and cannot reach the top `k`;
+   4. the cheap clause is scored for the expensive clause's other rows, and the usual acceptance test (`k`th total strictly above the bound) runs.
+   The expensive clause is 86 percent of the cost, and it now runs with a floor the lower bound makes high: **scored windows fall from about 160 to about 21 per call**, and `text` calls fall from 1.05 to 0.36 ms. Every query at both limits is decided in round 0.
+3. **No segment clone per query** (`bf-engine`, `sum_text::open`). `SegmentSum` kept a clone of its `bf_wal::Segment`, which copies the segment's schema and file table; it was 7 percent of CPU at 16 clients. It keeps the segment's index in the state instead.
+4. Smaller: a merged threshold's readers return their hits unsorted (the round does not need them ordered); the parallel schedule shares one `fan_out` helper.
+
+No setting was added. The first list length is derived from the existing ladder (`MIN_LIST` times 4 per rung): the smallest rung that lists `MIN_LIST` rows per row wanted. The expensive clause's list is `MAX_LIST`, because its floor comes from the lower bound and a shorter list would raise the floor past it.
+
+### Results
+
+Final numbers come from the branch after merging origin/main (`1abbad2`, v0.1.125, which is also the baseline), paired in the same hour on a quieter host (load average about 6). 100 NQ queries, id only, server CPU-ms from `/proc`, cycles and instructions from `perf stat` (millions per query), q/s from the client. Ranges are the warm passes. (An earlier paired run against v0.1.122 at load 12 to 25 gave 1.8 to 2.0 times for BM25 and 1.6 to 1.7 times for hybrid; the host was busier and the later main also brought the shared-runtime fan-out.)
+
+| Shape | Clients | Baseline CPU-ms | New CPU-ms | Baseline Mcycles | New Mcycles | Baseline Minst | New Minst | Baseline q/s | New q/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BM25, limit 10 | 16 | 30.3 to 33.9 | 15.5 to 16.5 | 106 to 115 | 47.6 to 50.8 | 138.7 | 62.9 | 151 to 164 | 301 to 330 |
+| BM25, limit 10 | 1 | 33.1 to 35.6 | 17.4 to 17.6 | 114 to 117 | 50.7 to 51.2 | 139.7 | 63.5 | 61 to 63 | 148 to 166 |
+| BM25, limit 50 | 16 | 42.9 to 45.1 | 21.5 to 22.4 | 140 to 153 | 70.7 to 75.1 | 192.6 | 98.0 | 109 to 120 | 230 to 238 |
+| BM25, limit 50 | 1 | 46.3 to 46.9 | 25.7 to 29.3 | 157 | 78.1 to 78.8 | 194.0 | 96.0 to 96.3 | 46 to 47 | 81 to 95 |
+| hybrid (50 + 50, RRF) | 16 | 54.4 to 57.3 | 27.4 to 28.7 | 180 to 183 | 90.8 to 97.3 | 220.3 | 123.8 | 89 to 98 | 175 to 188 |
+| hybrid | 1 | 64.8 to 65.9 | 47.6 to 50.1 | 195 to 197 | 120 to 124 | 228.2 to 229.5 | 129.7 | 38 to 39 | 58 to 62 |
+
+Ratios at 16 clients (baseline over new): BM25 limit 10 **2.0 to 2.1 times** in CPU-ms, 2.2 times in cycles and instructions, 2.0 to 2.2 times in q/s; BM25 limit 50 2.0 times in CPU-ms and cycles, 2.0 in instructions, 2.0 in q/s; hybrid **1.9 to 2.0 times** in CPU-ms, 1.9 to 2.0 in cycles, **1.8 in instructions**, 1.9 to 2.0 in q/s. At 1 client BM25 limit 10 gains 1.9 to 2.0 times, limit 50 1.6 to 1.8, and hybrid 1.3 to 1.4 (the vector leg and the fan-out threads of each round are a larger share of one query's CPU).
+
+| Criterion | Result |
+|---|---|
+| BM25 limit 10 at least 2 times fewer CPU-ms | **met**: 2.0 to 2.1 times in CPU-ms at 16 clients (2.2 times in cycles and instructions) |
+| Hybrid at least 2 times fewer CPU-ms | **met at the edge, not by instructions**: 1.9 to 2.0 times in CPU-ms and cycles at 16 clients, 1.8 times in instructions; the earlier noisier pair gave 1.6 to 1.7 times |
+| q/s rises to match at 16 clients | BM25 about 2 times at both limits; hybrid 1.9 to 2.0 times |
+| No regression, 1M MS MARCO warm BM25 | none (below) |
+
+Answers: the digests of all 100 answers (ids and distances) are equal to the baseline's in every shape and client count. `tests/h1_text_property.rs` (240 sequential and 288 concurrent random requests over five segments plus a WAL tail, both schedules, the two-field `Sum` included, compared with `query_exhaustive` for rows, order, and score bits) passes and now also asserts that both schedules ran staged rounds (`sum_outcomes().staged_rounds`), as do the `sum_text` suite (7 tests), `sum_round_overlap`, and a new `bf-text` test (`merged_threshold_floor_bounds_every_row_it_leaves_out`: three segments, three orders and a concurrent run, `n` of 10, 100, and 1,000: every row above the floor is returned, the floor never passes the `n`th best score, and the best `n` of the union are the best `n` rows).
+
+**1M MS MARCO, warm BM25** (`tmp/msmarco-1m-v021/`, the 1,000 queries, `concurrent_bm25` validating ids and score bits, 2 Rayon workers, new, baseline, baseline, new): all 1,000 answers validate in every run. Server CPU per 1,000 queries at 16 clients: baseline 2.2 to 2.5 s, new 2.0 to 2.3 s; at 1 client baseline 3.5 to 3.7 s, new 3.2 to 3.8 s. This is the plain single-field path, which the change does not touch (a merged threshold is used only by a staged round), so the spread is noise.
+
+### The segment count lever (the coordinator asked after `h2-measure`)
+
+Would fewer, larger text segments cost less CPU (a compaction policy instead of kernel work)? I rebuilt NQ as a text-only namespace (`title` and `text`, no vectors; 41 s to load) three times with `BF_MAX_SEGMENT_ROWS` of 161,000 (the default for this host), 450,000, and 1,400,000, let compaction settle, and ran the same 100 queries against each with both builds (the main build at v0.1.125 and this branch). The 1,400,000 store needed a 26 GiB cgroup to compact (12 GiB was OOM-killed); the live layouts were 19, 7, and 2 text segments. Millions of instructions per query at 16 clients (CPU-ms in brackets, 1-client instructions agree):
+
+| Text segments | main, limit 10 | new, limit 10 | main, limit 50 | new, limit 50 |
+|---:|---:|---:|---:|---:|
+| 19 | 130.9 (30.4 to 33.5) | 60.5 (15.1 to 17.7) | 188.0 (41.0 to 44.5) | 95.8 (25.2) |
+| 7 | 109.6 (28.7 to 31.1) | 57.4 (14.0 to 15.4) | 205.7 (48.6 to 52.7) | 91.0 (23.5 to 24.7) |
+| 2 | 188.8 (53.8 to 63.3) | 70.2 (27.4 to 27.8) | 373.1 (109 to 115) | 126.9 (42.3 to 43.4) |
+
+**Fewer, larger segments do not halve the CPU.** Seven segments are 16 percent cheaper than 19 on main at limit 10 and 5 percent cheaper on the new build (at limit 50 main is 9 percent dearer); two segments are 44 percent dearer on main and 16 percent dearer on the new build. The cost is mostly per window and per posting, and a larger segment has longer bound arrays and a larger `lengths` array to miss in, so the fixed per-call cost that a smaller segment count saves is paid back. The answers are identical across all three layouts (the same digests of ids and distances for 100 queries at both limits, in every run), as they must be. The compaction policy is not the lever; the staged round is.
+
+### What did not work
+
+- **The shared floor alone**: 1.2 times (141 to 117 Minst at limit 10). A first list of 64 proves 59 percent of queries at limit 10 and 1 percent at limit 50; a first list of 256 to 1,024 recovers most of it. Splitting the work by clause is what pays.
+- **Fewer "small" terms** (the exact per-row bound pass only for terms of up to 1, 2, 8, or 16 blocks instead of 32): worse, 185, 157, 121, and 95 Minst against 77. The exact co-occurrence bound is worth its pass. Up to 64 blocks was within noise (78.5 Minst), 128 worse.
+- **Skipping the exact pass for terms whose ceilings sum under the known floor**: no change (68 against 68 Minst at limit 10, 109 against 107 at limit 50): the ceiling `k1 + 1` times the weight is too loose for more than one term to qualify. Reverted.
+- **A floor that follows the expensive clause's own `k`th score less the cheap cutoff** (valid for a weighted sum): no change in instructions at either limit, so the lower bound from the cheap rows is already the better one. Reverted.
+- **Restricting the exact small-term pass to the windows that reach a known floor** (a coarse bound per window from the block bounds, or from each posting's own frequency with the block's shortest length): 96 percent, then 28 percent of the windows still reach the floor, because a bound that reads no per-row length is too loose; the coarse pass cost as much as it saved (66 against 63 Minst). Reverted. The exact pass scores about 150,000 postings per query (3,800 per call), about 45 ns each, which is memory latency (`lengths[row]` over a working set of 21 segments that does not stay cached).
+- **Gathering each block's lengths in a loop of its own** so the cache misses overlap: no change (64.3 against 63.9 Minst, cycles within 4 percent). Reverted.
+- **A deeper or shallower first list**: 4,096 at limit 10 costs 92 Minst against 77 for 1,024 (the cheap clause is no longer cheap), and a shorter expensive list (256) costs 107 (the floor rises past the lower bound and the proof fails).
+
+### What remains (the profile after the fix, limit 10, 16 clients)
+
+About 70 percent of CPU is still the segment searches (a list call averages 0.35 ms: for a call that does not take the small-term shortcut, about 340 us is setup and 90 us the window loop). **The exact bound pass over the "small" terms is about 195 us of a list call** (5.7 terms at 34 us), now more than the scoring loop, and the next target: each posting needs `lengths[row]`, a saturation table lookup, and a random write to the row-bound array, which probably costs two cache misses. Per-term score tables cached beside the decoded postings, or a sorted merge of the small terms instead of random row-bound writes, might halve it (not tried). After that: the 21 `open`s and drops of a `Sum` plan (9 percent before the segment-clone fix, about 3 percent now), the three plan builds per query (`FtsParams` is deserialized from JSON each time, 2 percent), and the masked rescores (12 percent at limit 50). Segment consolidation or a posting layout change was not needed and not tried.
+
+### Known behavior and limits
+
+- The staged round applies to a rank that is exactly two text clauses combined by a monotone expression, over more than one segment, with no bonus, row-wise term, `Dist`, or `Decay`; every other `Sum` keeps the earlier rounds, and so does a query that wants more than 64 rows (limit above 64, `MAX_LIST / MIN_LIST`). The first list is 1,024 rows at limit 10 to 16 and 4,096 from limit 17, which skips the unstaged ladder's 64 and 256 rungs at limit 10. When a staged round cannot prove its answer at limit 10 to 16 the lists grow once (1,024 to 4,096), and from limit 17 a failed round goes straight to scoring every matching row (round H2b below measured what that costs).
+- A staged round has four stages that end at barriers across all segments. On a cold store each stage that reads (the cheap clause's lists, the expensive clause's scores of those rows, the expensive clause's lists, the cheap clause's scores of the rest) waits for the slowest segment; the earlier round also ran its lists and its rescoring one after the other per segment. Round H2b measured cold-store latency: no worse than main's (below).
+- The cost of the cheap clause grows with its list (1,024 at limit 10 and 4,096 at limit 50 were the shortest that proved most queries), so a corpus whose two fields cost about the same gains less.
+
+### Round H2b: the review's fixes, and cold-store latency
+
+The independent review found the bound sound and the answers exact, and asked for these.
+
+1. **A hang when a segment's thread panics.** The four stages ended at plain `tokio::sync::Barrier`s, so a segment that panicked (or was cancelled) left the others waiting forever, holding the query's blocking threads and permit (before H2 the query got a `JoinError`). The barriers are now `Rendezvous` counters that a failing round opens early: a segment that returns an error, panics, or is dropped fails the round (a drop guard does it), and every other segment returns the first error from its next barrier. The shares also run on blocking threads, so a share queued behind a full blocking pool would have held the started ones at a barrier: a round now fails with a 503 when its threads have not all started within 10 seconds (`START_GRACE`: a thread starts within microseconds unless the pool is full, and it stays full only while queries hold it, so waiting longer holds work for nothing). New test `tests/h2b_share_panic.rs` (the `test-hooks` feature, no runtime setting): one segment of every staged round panics after its first barrier, and the query returns an error in well under a second under both schedules, then answers normally; with the guard disabled the same test hangs. The engine retries a failed search once, so the hook stays set for the query.
+2. **`dear_floor` constants.** The search ceiling `1e12` is the top of `MIDPOINT_RANGE` (no BM25 score gets near it), and the 40 bisection steps are `f32::MANTISSA_DIGITS` (24): halving `[ok, 2 ok]` reaches adjacent floats in that many steps, and `ok` always has a bound under the lower bound, so stopping early is exact.
+3. **The plan built twice.** The round's plan is built once for the round (to choose the cheap clause) and once per share, because a plan borrows its clauses from the request and a share runs on its own thread; sharing it would need the plan to own its request. Not changed.
+4. **The ladder.** The first staged list is 1,024 at limit 10 to 16 and `MAX_LIST` from limit 17, so a failed round skips the unstaged ladder's early rungs. I found no failing round at limit 10, 20, 50, or 64 (450 NQ queries at limits 10 and 100, plus designed ones: stop words, disjoint fields, a rare term against a common one, long queries). At limit 100 and 1,000 some do fail, and there the change was slower: warm median of one query, paired on the same m7gd.2xlarge against main, S3 in us-west-2, at limit 1,000: a 12-word question 51 ms on main and 125 ms staged, `the` against `of` 32 against 80 to 88 ms, a rare text term 19 against 29 to 57 ms (up to 2.6 times). The cause is that `first_shared_list` documented "none past `MAX_LIST`" but returned a list for every limit up to 4,096, and past 64 rows wanted no list is `MIN_LIST` rows per row wanted. It now returns `None` there (`MAX_LIST / MIN_LIST`, derived from the existing constants), and a query that wants more than 64 rows keeps the unstaged ladder. After the change the same cases at limits 100 and 1,000 equal main's (the 12-word question 49 and 51 ms against 50 and 52; `the` against `of` 31 and 31 against 32 and 32), at limits 20 to 64 they are the same or faster, and every answer (ids) is identical to main's. Limit 10 to 64 stays staged, which is where H2 measured the gain.
+5. **Cold store latency.** One m7gd.2xlarge (8 vCPUs, 32 GiB), the NQ 2.68M store (`title`, `text`, `vector`, `popularity`; 19 text segments, reclustered) in S3 in the same region, both builds on the same host, each server started fresh with an empty disk cache and `--read-only`. Each run sends the first 100 NQ test queries one after another over one connection (limit 10, ids only; hybrid is a 50-row BM25 leg and a 50-row vector leg fused with RRF), then the same 100 again (warm). Order per shape: main, H2b, H2b, main, repeated three times (six runs per build and shape). Milliseconds, client wall time; the median of the runs, with the range in brackets.
+
+   | Shape | Build | First query | Cold p50 | Cold p90 | Warm p50 | Warm p90 |
+   |---|---|---:|---:|---:|---:|---:|
+   | BM25 | main (v0.1.125) | 643 (357 to 1,480) | 75.1 (67.9 to 79.8) | 202 (163 to 246) | 11.4 (10.1 to 18.4) | 14.8 (12.8 to 30.9) |
+   | BM25 | H2b | 590 (499 to 831) | 69.3 (64.9 to 74.8) | 223 (184 to 273) | 10.8 (9.5 to 12.6) | 12.9 (12.1 to 16.6) |
+   | hybrid | main | 661 (487 to 957) | 155 (130 to 199) | 333 (235 to 397) | 20.4 (18.8 to 20.8) | 30.5 (28.4 to 32.7) |
+   | hybrid | H2b | 760 (633 to 1,324) | 146 (136 to 160) | 294 (257 to 359) | 11.8 (11.3 to 12.7) | 22.9 (21.8 to 23.6) |
+
+   **The bar is met: the cold p50 is 8 percent lower than main's for BM25 and 6 percent lower for hybrid** (the bar was no more than 10 percent worse), so no stage was collapsed. The barriers add the slowest segment of each stage, but the staged round reads far less (the expensive clause scores about 21 windows per segment instead of about 160), which pays that back. The BM25 cold p90 is 10 percent higher than main's, inside the spread of the runs (H2b 184 to 273, main 163 to 246); hybrid's is 12 percent lower. The first query of a fresh process varies from 360 to 1,480 ms in both builds (the snapshot, the manifest, and the first reads dominate it). Warm hybrid is 1.7 times faster at one client. Not measured: cold latency at 16 clients, or from another region.
+
+Instance: one m7gd.2xlarge on demand, about 0.7 hours (about $0.30), terminated; the key pair, security group, and S3 prefix were deleted. The store was built locally (`bench/hybrid/load.py`, 197 s) and copied to S3, and `bench/hybrid/cold_latency.py` is the client.
+

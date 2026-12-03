@@ -952,6 +952,8 @@ pub struct SearchMetrics {
 pub struct SearchThreshold {
     k: usize,
     score: std::sync::atomic::AtomicU32,
+    /// The `k` best scores offered by every reader so far (merged mode only).
+    merged: Option<std::sync::Mutex<BinaryHeap<Reverse<u32>>>>,
 }
 impl SearchThreshold {
     /// Start a query whose merged result needs at most `k` hits.
@@ -959,6 +961,41 @@ impl SearchThreshold {
         Self {
             k,
             score: std::sync::atomic::AtomicU32::new(0),
+            merged: None,
+        }
+    }
+
+    /// Like [`SearchThreshold::new`], but the floor is the `k`th best score over every row any
+    /// sharing reader has scored so far, not the best of the readers' own `k`th scores. Readers
+    /// over disjoint segments offer each row they keep exactly once, so the floor rises as fast as
+    /// one reader over the union of the segments would raise it. A reader may return fewer than
+    /// `k` hits, in no particular order; every row it leaves out scores at most the final
+    /// [`SearchThreshold::floor`].
+    pub fn merged(k: usize) -> Self {
+        Self {
+            merged: Some(Default::default()),
+            ..Self::new(k)
+        }
+    }
+
+    /// Offer the scores of rows no reader has offered before (merged mode).
+    fn offer(&self, scores: impl IntoIterator<Item = f32>) {
+        let Some(merged) = &self.merged else { return };
+        let mut best = merged.lock().expect("threshold lock");
+        for score in scores.into_iter().filter(|s| s.is_finite() && *s > 0.0) {
+            let bits = score.to_bits();
+            if best.len() < self.k {
+                best.push(Reverse(bits));
+            } else if best.peek().is_some_and(|m| bits > m.0) {
+                best.pop();
+                best.push(Reverse(bits));
+            }
+        }
+        if self.k > 0 && best.len() == self.k {
+            self.score.fetch_max(
+                best.peek().expect("full").0,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 
@@ -981,8 +1018,12 @@ impl SearchThreshold {
         }
     }
 
+    /// Publish a reader's finished heap (once per search): a merged threshold takes every score in
+    /// it, a plain one its `k`th.
     fn publish(&self, heap: &BinaryHeap<Reverse<SearchHit>>) {
-        if self.k > 0 && heap.len() == self.k {
+        if self.merged.is_some() {
+            self.offer(heap.iter().map(|h| h.0.score));
+        } else if self.k > 0 && heap.len() == self.k {
             // Nonnegative finite scores and positive infinity have ordered bits.
             let score = heap.peek().unwrap().0.score.to_bits();
             if score > self.score.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2917,7 +2958,9 @@ impl SegmentReader {
                 threshold.publish(&heap);
             }
             let mut hits: Vec<_> = heap.into_iter().map(|r| r.0).collect();
-            hits.sort_unstable_by(|a, b| b.cmp(a));
+            if !threshold.is_some_and(|threshold| threshold.merged.is_some()) {
+                hits.sort_unstable_by(|a, b| b.cmp(a));
+            }
             return Ok((hits, metrics));
         }
         if let Some(rows) = allowed
@@ -3074,6 +3117,9 @@ impl SegmentReader {
             usize::MAX
         };
         let mut by_bound = Vec::with_capacity(terms.len());
+        // A merged threshold takes the score of each row a window keeps, once.
+        let merged = threshold.is_some_and(|threshold| threshold.merged.is_some());
+        let mut kept_scores: Vec<f32> = Vec::new();
         let mut essential = vec![true; terms.len()];
         let mut dense_candidates = Vec::with_capacity(32);
         while next < order.len() {
@@ -3345,17 +3391,29 @@ impl SegmentReader {
                     let hit = SearchHit { row, score };
                     if heap.len() < k {
                         heap.push(Reverse(hit));
+                        if merged {
+                            kept_scores.push(score);
+                        }
                     } else if hit > heap.peek().unwrap().0 {
                         *heap.peek_mut().unwrap() = Reverse(hit);
+                        if merged {
+                            kept_scores.push(score);
+                        }
                     }
                 }
                 if let Some(threshold) = threshold {
-                    threshold.publish(&heap);
+                    if merged {
+                        threshold.offer(kept_scores.drain(..));
+                    } else {
+                        threshold.publish(&heap);
+                    }
                 }
             }
         }
         let mut hits: Vec<_> = heap.into_iter().map(|r| r.0).collect();
-        hits.sort_unstable_by(|a, b| b.cmp(a));
+        if !threshold.is_some_and(|threshold| threshold.merged.is_some()) {
+            hits.sort_unstable_by(|a, b| b.cmp(a));
+        }
         Ok((hits, metrics))
     }
 

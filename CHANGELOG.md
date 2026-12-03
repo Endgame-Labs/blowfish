@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **BM25 over two fields takes half the CPU at limit 10 and limit 50, and hybrid (BM25 plus vector, RRF) about half, on a namespace of a few dozen segments (BEIR NQ, 2.68M rows, paired against v0.1.125 at 16 clients: BM25 limit 10 15.5 to 16.5 against 30.3 to 33.9 CPU-ms and 301 to 330 against 151 to 164 q/s, limit 50 21.5 to 22.4 against 42.9 to 45.1, hybrid 27.4 to 28.7 against 54.4 to 57.3 and 175 to 188 against 89 to 98 q/s), because a two-field `Sum` over several segments runs in stages that share one floor per clause.** The cheap clause (`title`) is listed above a floor shared by every segment, the expensive clause (`text`) is scored for those rows, and their `k`th total gives a lower bound that fixes the floor the expensive clause is searched with, so it scores about 21 windows per segment instead of about 160. Answers are identical (the ids and distances of 100 NQ queries, and the property test against the exhaustive path); no setting and no format change. See Round H2 in docs/benchmarks.md.
+
 ## [0.1.125] - 2026-12-03
 
 ### Changed
