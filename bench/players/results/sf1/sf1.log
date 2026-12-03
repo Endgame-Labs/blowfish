@@ -1,0 +1,109 @@
+blowfish up on 18100
+server pid 14566
+Using CPython 3.12.3 interpreter at: /usr/bin/python3
+Creating virtual environment at: .venv
+Downloading pyarrow (49.4MiB)
+Downloading numpy (14.6MiB)
+ Downloaded numpy
+ Downloaded pyarrow
+Installed 2 packages in 12ms
+{"t": 890, "queries": 566693, "p50_ms": 3.5, "graphs": [{"building": true, "heat_seconds": 889.590953417, "query_rate": 412.18488543263055, "ivf_cpu_seconds": 0.003353487373509693, "retry_seconds": 0.0, "ready": true, "usable": true}], "answered": 13824}
+{"t": 900, "queries": 577287, "p50_ms": 3.7, "graphs": [{"building": true, "heat_seconds": 899.593672552, "query_rate": 419.3350355557676, "ivf_cpu_seconds": 0.003353487373509693, "retry_seconds": 0.0, "ready": true, "usable": true}], "answered": 24418}
+graph usable: [True] answered: 24423
+Using CPython 3.12.3 interpreter at: /usr/bin/python3
+Creating virtual environment at: .venv
+Installed 2 packages in 12ms
+base {"queries": 3452, "consistency": "eventual", "sha256": "005cb9a987bbfb00e3728ec8c5f86665c2330a9f670d942e5e8522c8b127749b"}
+base empty {"queries": 3452, "consistency": "eventual", "sha256": "005cb9a987bbfb00e3728ec8c5f86665c2330a9f670d942e5e8522c8b127749b"}
+{"tag": "sf1-base-eventual-c1-r1", "at": "2026-12-03T21:17:48", "qps": {"1": 673.3}}
+{"tag": "sf1-base-eventual-c1-r1", "cpu_ms_per_query": 6.885}
+{"tag": "sf1-base-eventual-c1-r2", "at": "2026-12-03T21:17:53", "qps": {"1": 681.4}}
+{"tag": "sf1-base-eventual-c1-r2", "cpu_ms_per_query": 6.945}
+{"tag": "sf1-base-eventual-c1-r3", "at": "2026-12-03T21:17:59", "qps": {"1": 667.2}}
+{"tag": "sf1-base-eventual-c1-r3", "cpu_ms_per_query": 7.15}
+{"tag": "sf1-base-eventual-c4-r1", "at": "2026-12-03T21:18:04", "qps": {"4": 2305.1}}
+{"tag": "sf1-base-eventual-c4-r1", "cpu_ms_per_query": 4.965}
+{"tag": "sf1-base-eventual-c4-r2", "at": "2026-12-03T21:18:07", "qps": {"4": 2219.0}}
+{"tag": "sf1-base-eventual-c4-r2", "cpu_ms_per_query": 4.99}
+{"tag": "sf1-base-eventual-c4-r3", "at": "2026-12-03T21:18:11", "qps": {"4": 2301.4}}
+{"tag": "sf1-base-eventual-c4-r3", "cpu_ms_per_query": 4.905}
+{"tag": "sf1-base-eventual-c16-r1", "at": "2026-12-03T21:18:14", "qps": {"16": 3302.5}}
+{"tag": "sf1-base-eventual-c16-r1", "cpu_ms_per_query": 5.055}
+{"tag": "sf1-base-eventual-c16-r2", "at": "2026-12-03T21:18:18", "qps": {"16": 3608.4}}
+{"tag": "sf1-base-eventual-c16-r2", "cpu_ms_per_query": 4.895}
+{"tag": "sf1-base-eventual-c16-r3", "at": "2026-12-03T21:18:21", "qps": {"16": 3581.1}}
+{"tag": "sf1-base-eventual-c16-r3", "cpu_ms_per_query": 4.835}
+{"tag": "sf1-base-eventual-latency", "at": "2026-12-03T21:18:25", "latency_ms": {"p50": 1.3, "p90": 2.0, "p95": 2.2, "p99": 2.8, "mean": 1.5, "max": 3.2}}
+{"tag": "sf1-base-eventual-latency", "cpu_ms_per_query": 5.165}
+base {"queries": 3452, "consistency": "strong", "sha256": "1eb05ffc7927bcd7287ab130638e5669bb007eeb09df6273e53b6295bfe51537"}
+base empty {"queries": 3452, "consistency": "strong", "sha256": "d14914cd2ce909c2765cd6742cb7a048a3d72fd0034ff03df4e59e0d752adb36"}
+{"tag": "sf1-base-strong-c1-r1", "at": "2026-12-03T21:20:03", "qps": {"1": 84.4}}
+{"tag": "sf1-base-strong-c1-r1", "cpu_ms_per_query": 5.095}
+{"tag": "sf1-base-strong-c1-r2", "at": "2026-12-03T21:20:29", "qps": {"1": 82.6}}
+{"tag": "sf1-base-strong-c1-r2", "cpu_ms_per_query": 4.73}
+{"tag": "sf1-base-strong-c1-r3", "at": "2026-12-03T21:20:55", "qps": {"1": 81.9}}
+{"tag": "sf1-base-strong-c1-r3", "cpu_ms_per_query": 4.63}
+{"tag": "sf1-base-strong-c4-r1", "at": "2026-12-03T21:21:22", "qps": {"4": 328.9}}
+{"tag": "sf1-base-strong-c4-r1", "cpu_ms_per_query": 2.585}
+{"tag": "sf1-base-strong-c4-r2", "at": "2026-12-03T21:21:31", "qps": {"4": 304.3}}
+{"tag": "sf1-base-strong-c4-r2", "cpu_ms_per_query": 2.675}
+{"tag": "sf1-base-strong-c4-r3", "at": "2026-12-03T21:21:40", "qps": {"4": 341.6}}
+{"tag": "sf1-base-strong-c4-r3", "cpu_ms_per_query": 2.385}
+{"tag": "sf1-base-strong-c16-r1", "at": "2026-12-03T21:21:48", "qps": {"16": 1149.5}}
+{"tag": "sf1-base-strong-c16-r1", "cpu_ms_per_query": 1.91}
+{"tag": "sf1-base-strong-c16-r2", "at": "2026-12-03T21:21:53", "qps": {"16": 1098.4}}
+{"tag": "sf1-base-strong-c16-r2", "cpu_ms_per_query": 1.905}
+{"tag": "sf1-base-strong-c16-r3", "at": "2026-12-03T21:21:58", "qps": {"16": 1200.1}}
+{"tag": "sf1-base-strong-c16-r3", "cpu_ms_per_query": 1.89}
+{"tag": "sf1-base-strong-latency", "at": "2026-12-03T21:22:03", "latency_ms": {"p50": 10.4, "p90": 16.8, "p95": 20.7, "p99": 29.6, "mean": 11.6, "max": 50.9}}
+{"tag": "sf1-base-strong-latency", "cpu_ms_per_query": 4.19}
+blowfish up on 18100
+server pid 16099
+{"t": 910, "queries": 581714, "p50_ms": 3.2, "graphs": [{"building": true, "heat_seconds": 909.676479293, "query_rate": 415.63339230499145, "ivf_cpu_seconds": 0.003318365545467516, "retry_seconds": 0.0, "ready": true, "usable": true}], "answered": 10799}
+{"t": 920, "queries": 593361, "p50_ms": 3.1, "graphs": [{"building": true, "heat_seconds": 919.684820335, "query_rate": 423.90306579838574, "ivf_cpu_seconds": 0.003318365545467516, "retry_seconds": 0.0, "ready": true, "usable": true}], "answered": 22443}
+graph usable: [True] answered: 22452
+cand {"queries": 3452, "consistency": "eventual", "sha256": "77fea1125fc31e1b2d68b21965c9280f0a2630759bad775d68914372c3b932e1"}
+cand empty {"queries": 3452, "consistency": "eventual", "sha256": "77fea1125fc31e1b2d68b21965c9280f0a2630759bad775d68914372c3b932e1"}
+{"tag": "sf1-cand-eventual-c1-r1", "at": "2026-12-03T21:38:04", "qps": {"1": 1332.5}}
+{"tag": "sf1-cand-eventual-c1-r1", "cpu_ms_per_query": 4.905}
+{"tag": "sf1-cand-eventual-c1-r2", "at": "2026-12-03T21:38:08", "qps": {"1": 1300.3}}
+{"tag": "sf1-cand-eventual-c1-r2", "cpu_ms_per_query": 4.905}
+{"tag": "sf1-cand-eventual-c1-r3", "at": "2026-12-03T21:38:12", "qps": {"1": 1349.7}}
+{"tag": "sf1-cand-eventual-c1-r3", "cpu_ms_per_query": 4.915}
+{"tag": "sf1-cand-eventual-c4-r1", "at": "2026-12-03T21:38:15", "qps": {"4": 4704.2}}
+{"tag": "sf1-cand-eventual-c4-r1", "cpu_ms_per_query": 3.905}
+{"tag": "sf1-cand-eventual-c4-r2", "at": "2026-12-03T21:38:18", "qps": {"4": 4706.9}}
+{"tag": "sf1-cand-eventual-c4-r2", "cpu_ms_per_query": 3.84}
+{"tag": "sf1-cand-eventual-c4-r3", "at": "2026-12-03T21:38:21", "qps": {"4": 4817.7}}
+{"tag": "sf1-cand-eventual-c4-r3", "cpu_ms_per_query": 3.815}
+{"tag": "sf1-cand-eventual-c16-r1", "at": "2026-12-03T21:38:24", "qps": {"16": 7050.3}}
+{"tag": "sf1-cand-eventual-c16-r1", "cpu_ms_per_query": 4.18}
+{"tag": "sf1-cand-eventual-c16-r2", "at": "2026-12-03T21:38:28", "qps": {"16": 7591.3}}
+{"tag": "sf1-cand-eventual-c16-r2", "cpu_ms_per_query": 4.17}
+{"tag": "sf1-cand-eventual-c16-r3", "at": "2026-12-03T21:38:31", "qps": {"16": 7451.8}}
+{"tag": "sf1-cand-eventual-c16-r3", "cpu_ms_per_query": 4.24}
+{"tag": "sf1-cand-eventual-latency", "at": "2026-12-03T21:38:34", "latency_ms": {"p50": 0.7, "p90": 0.9, "p95": 0.9, "p99": 1.1, "mean": 0.7, "max": 1.8}}
+{"tag": "sf1-cand-eventual-latency", "cpu_ms_per_query": 3.17}
+cand {"queries": 3452, "consistency": "strong", "sha256": "d138dda145b20e1bdccb26f07ca4a0da1a20b04321a881d6e79d5c29797081ee"}
+cand empty {"queries": 3452, "consistency": "strong", "sha256": "3c3271d58c4b328d33de60ff4f6350c3e39ee127492e690dec5c95314f2c6bdc"}
+{"tag": "sf1-cand-strong-c1-r1", "at": "2026-12-03T21:40:20", "qps": {"1": 81.1}}
+{"tag": "sf1-cand-strong-c1-r1", "cpu_ms_per_query": 7.97}
+{"tag": "sf1-cand-strong-c1-r2", "at": "2026-12-03T21:40:47", "qps": {"1": 79.8}}
+{"tag": "sf1-cand-strong-c1-r2", "cpu_ms_per_query": 4.475}
+{"tag": "sf1-cand-strong-c1-r3", "at": "2026-12-03T21:41:15", "qps": {"1": 89.6}}
+{"tag": "sf1-cand-strong-c1-r3", "cpu_ms_per_query": 4.19}
+{"tag": "sf1-cand-strong-c4-r1", "at": "2026-12-03T21:41:39", "qps": {"4": 328.5}}
+{"tag": "sf1-cand-strong-c4-r1", "cpu_ms_per_query": 2.09}
+{"tag": "sf1-cand-strong-c4-r2", "at": "2026-12-03T21:41:48", "qps": {"4": 328.8}}
+{"tag": "sf1-cand-strong-c4-r2", "cpu_ms_per_query": 2.105}
+{"tag": "sf1-cand-strong-c4-r3", "at": "2026-12-03T21:41:57", "qps": {"4": 318.1}}
+{"tag": "sf1-cand-strong-c4-r3", "cpu_ms_per_query": 2.165}
+{"tag": "sf1-cand-strong-c16-r1", "at": "2026-12-03T21:42:05", "qps": {"16": 1286.0}}
+{"tag": "sf1-cand-strong-c16-r1", "cpu_ms_per_query": 1.5}
+{"tag": "sf1-cand-strong-c16-r2", "at": "2026-12-03T21:42:10", "qps": {"16": 1058.8}}
+{"tag": "sf1-cand-strong-c16-r2", "cpu_ms_per_query": 1.475}
+{"tag": "sf1-cand-strong-c16-r3", "at": "2026-12-03T21:42:15", "qps": {"16": 1345.9}}
+{"tag": "sf1-cand-strong-c16-r3", "cpu_ms_per_query": 1.45}
+{"tag": "sf1-cand-strong-latency", "at": "2026-12-03T21:42:20", "latency_ms": {"p50": 10.4, "p90": 17.4, "p95": 22.4, "p99": 28.5, "mean": 11.7, "max": 63.3}}
+{"tag": "sf1-cand-strong-latency", "cpu_ms_per_query": 4.545}
+ALL-DONE

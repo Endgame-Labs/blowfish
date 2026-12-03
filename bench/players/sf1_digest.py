@@ -16,6 +16,7 @@ p.add_argument("--base-url", default="http://127.0.0.1:18100")
 p.add_argument("--namespace", default="nq")
 p.add_argument("--consistency", default="eventual")
 p.add_argument("--include", default="id", help="id (the include_attributes list [\"id\"]), none, or empty ([])")
+p.add_argument("--general", action="store_true", help="add a field the typed path declines, so the general path answers (same rows)")
 a = p.parse_args()
 u = urlparse(a.base_url)
 conn = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
@@ -23,6 +24,8 @@ queries = np.load(a.data / "queries.npy")
 digest = hashlib.sha256()
 for q in queries:
     b = {"rank_by": ["vector", "ANN", [float(x) for x in q]], "top_k": 10, "consistency": {"level": a.consistency}}
+    if a.general:
+        b["distance_metric"] = "cosine_distance"
     if a.include == "id":
         b["include_attributes"] = ["id"]
     elif a.include == "empty":
@@ -32,4 +35,4 @@ for q in queries:
     body = r.read()
     assert r.status == 200, (r.status, body[:200])
     digest.update(json.dumps(json.loads(body)["rows"], sort_keys=True).encode())
-print(json.dumps({"queries": len(queries), "consistency": a.consistency, "sha256": digest.hexdigest()}))
+print(json.dumps({"general": a.general, "queries": len(queries), "consistency": a.consistency, "sha256": digest.hexdigest()}))
