@@ -69,7 +69,6 @@ fn shutdown_under_store_latency_does_not_panic() {
             storage,
             EngineConfig {
                 index_rows: 100,
-                recall_sample_rate: 0.0,
                 ..Default::default()
             },
         );
@@ -110,7 +109,10 @@ fn shutdown_under_store_latency_does_not_panic() {
     let driver = std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
-            let client = reqwest::Client::new();
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap();
             let base = format!("http://{address}/v2/namespaces/t");
             for batch in 0..4 {
                 let rows: Vec<_> = (batch * 200..(batch + 1) * 200)
@@ -176,6 +178,7 @@ fn shutdown_under_store_latency_does_not_panic() {
     driver.join().unwrap();
     // Give any straggling thread a moment to hit the dead runtime.
     std::thread::sleep(Duration::from_millis(500));
-    let panics = panics.lock().unwrap();
+    // Copy out, so the panic hook can still lock when the assertion fails.
+    let panics = panics.lock().unwrap().clone();
     assert!(panics.is_empty(), "threads panicked: {panics:#?}");
 }

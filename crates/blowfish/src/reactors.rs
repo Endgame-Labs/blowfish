@@ -6,7 +6,16 @@ use axum::{
     response::{IntoResponse, Response},
     serve::Listener,
 };
-use std::{future::Future, io, net::SocketAddr};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
@@ -70,8 +79,11 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
     let count = std::thread::available_parallelism().map_or(1, usize::from);
-    serve_count(listener, app, shutdown, count).await
+    serve_count(listener, app, shutdown, count, Arc::default()).await
 }
+
+/// The longest [`Reactors`]' drop waits for reactor threads to exit before leaving them behind.
+const JOIN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Serve until `signal` resolves, then shut down in an order that leaves nothing running on the
 /// caller's runtime: stop accepting connections and begin stopping background jobs, give requests
@@ -87,20 +99,34 @@ pub async fn serve_graceful(
     signal: impl Future<Output = ()> + Send,
     grace: std::time::Duration,
 ) -> io::Result<Shutdown> {
+    // A new serve starts with the query stop switch re-armed, so a second serve in this process
+    // (tests, embedders) is not born cancelled.
+    bf_engine::reset_stop_queries();
+    let stuck = Arc::new(AtomicBool::new(false));
     let signalled = std::sync::Arc::new(tokio::sync::Notify::new());
-    let server = serve(listener, app, {
-        let (signalled, engine) = (signalled.clone(), engine.clone());
-        async move {
-            signal.await;
-            tracing::info!("shutting down");
-            signalled.notify_one();
-            engine.begin_shutdown();
-        }
-    });
+    let count = std::thread::available_parallelism().map_or(1, usize::from);
+    let server = serve_count(
+        listener,
+        app,
+        {
+            let (signalled, engine) = (signalled.clone(), engine.clone());
+            async move {
+                signal.await;
+                tracing::info!("shutting down");
+                signalled.notify_one();
+                engine.begin_shutdown();
+            }
+        },
+        count,
+        stuck.clone(),
+    );
     let mut server = Box::pin(server);
+    // An error from the server does not skip the drain below: threads that outlive it would
+    // still hit a runtime that is shutting down.
+    let mut failure = None;
     let deadline = tokio::select! {
         served = &mut server => {
-            served?;
+            failure = served.err();
             tokio::time::Instant::now() + grace
         }
         () = signalled.notified() => {
@@ -124,9 +150,12 @@ pub async fn serve_graceful(
     if !queries_stopped {
         tracing::warn!("query threads still running at shutdown");
     }
+    if let Some(error) = failure {
+        return Err(error);
+    }
     Ok(Shutdown {
         background_stopped,
-        drained: queries_stopped,
+        drained: queries_stopped && !stuck.load(Ordering::Acquire),
     })
 }
 
@@ -144,6 +173,7 @@ async fn serve_count(
     app: Router,
     shutdown: impl Future<Output = ()> + Send,
     count: usize,
+    stuck: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let address = listener.local_addr()?;
     let io_runtime = tokio::runtime::Handle::current();
@@ -151,6 +181,7 @@ async fn serve_count(
     let (stop, stopped) = watch::channel(false);
     let (abort, aborted) = watch::channel(false);
     let mut threads = Reactors {
+        stuck,
         abort,
         handles: Vec::with_capacity(count),
     };
@@ -235,14 +266,34 @@ async fn serve_count(
 /// was dropped) abandons whatever the reactors are still serving and joins their threads, so
 /// that no request is polling on a thread of its own once the caller's runtime shuts down.
 struct Reactors {
+    /// Set when a reactor thread did not exit within [`JOIN_DEADLINE`].
+    stuck: Arc<AtomicBool>,
     abort: watch::Sender<bool>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 impl Drop for Reactors {
     fn drop(&mut self) {
         let _ = self.abort.send(true);
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
+        // Join from a helper thread so a reactor stuck in a long CPU step cannot hold shutdown
+        // up: past the deadline the threads are left running and `stuck` tells the caller not
+        // to drop the runtime under them.
+        let handles = std::mem::take(&mut self.handles);
+        if handles.is_empty() {
+            return;
+        }
+        let (done, joined) = std::sync::mpsc::channel();
+        let helper = std::thread::Builder::new()
+            .name("bf-http-join".into())
+            .spawn(move || {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+                let _ = done.send(());
+            });
+        let finished = helper.is_ok() && joined.recv_timeout(JOIN_DEADLINE).is_ok();
+        if !finished {
+            tracing::warn!("HTTP reactor threads still running at shutdown");
+            self.stuck.store(true, Ordering::Release);
         }
     }
 }
@@ -314,6 +365,7 @@ mod tests {
                 let _ = stopped.await;
             },
             2,
+            Arc::default(),
         ));
         // Connection ownership is the property under test, so hold each connection ourselves:
         // an HTTP client's pool may open a second socket when a request follows the previous

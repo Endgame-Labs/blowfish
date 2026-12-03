@@ -48,13 +48,13 @@ fn stopping() -> &'static tokio::sync::watch::Sender<bool> {
 pub(crate) struct BlockingGuard;
 impl BlockingGuard {
     pub(crate) fn new() -> Self {
-        BLOCKING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BLOCKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self
     }
 }
 impl Drop for BlockingGuard {
     fn drop(&mut self) {
-        BLOCKING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        BLOCKING.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -64,12 +64,48 @@ pub fn stop_queries() {
     stopping().send_replace(true);
 }
 
+/// Re-arm the stop switch for a new serve in the same process (tests and embedders). Call it
+/// before serving, never while another serve is shutting down.
+pub fn reset_stop_queries() {
+    stopping().send_replace(false);
+}
+
+/// Drive `future` to completion with `Handle::block_on` on a blocking thread that
+/// [`drain_blocking`] counts, and that gives up at its next await point once [`stop_queries`]
+/// has been called. Yields `None` when the stop switch ended it, or when it was already set.
+/// Every blocking thread that polls the runtime's drivers must go through here (or `run_io`).
+pub(crate) fn block_on_guarded<F>(
+    runtime: tokio::runtime::Handle,
+    future: F,
+) -> tokio::task::JoinHandle<Option<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut stop = stopping().subscribe();
+    let guard = BlockingGuard::new();
+    let worker_runtime = runtime.clone();
+    runtime.spawn_blocking(move || {
+        let _guard = guard;
+        if *stop.borrow() {
+            return None;
+        }
+        worker_runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => None,
+                value = future => Some(value),
+            }
+        })
+    })
+}
+
 /// Wait up to `grace` for the blocking threads that drive queries to finish. Returns whether all
 /// did. A thread that is still running (a long CPU-bound step) is the caller's to abandon by
 /// exiting the process instead of shutting the runtime down.
 pub async fn drain_blocking(grace: std::time::Duration) -> bool {
     let deadline = tokio::time::Instant::now() + grace;
-    while BLOCKING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+    while BLOCKING.load(std::sync::atomic::Ordering::Acquire) > 0 {
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
@@ -192,7 +228,6 @@ where
     let runtime = IO_RUNTIME
         .with(|slot| slot.borrow().clone())
         .unwrap_or(runtime);
-    let worker_runtime = runtime.clone();
     // Dropping a blocking JoinHandle detaches its task. Abort the async plan when the
     // caller stops awaiting, so it releases its permits and pending I/O at its next await.
     struct Cancel(futures::future::AbortHandle);
@@ -203,27 +238,14 @@ where
     }
     let (abort, registration) = futures::future::AbortHandle::new_pair();
     let _cancel = Cancel(abort);
-    let mut stop = stopping().subscribe();
-    let future = futures::future::Abortable::new(
-        async move {
-            tokio::select! {
-                biased;
-                _ = stop.wait_for(|stopping| *stopping) => None,
-                value = future => Some(value),
-            }
-        },
-        registration,
-    );
-    let guard = BlockingGuard::new();
-    runtime
-        .spawn_blocking(move || {
-            let _guard = guard;
-            worker_runtime.block_on(future)
-        })
-        .await
-        .map_err(crate::segment::index_error)?
-        .map_err(crate::segment::index_error)?
-        .ok_or_else(|| ApiError::new(503, "server is shutting down"))
+    block_on_guarded(
+        runtime,
+        futures::future::Abortable::new(future, registration),
+    )
+    .await
+    .map_err(crate::segment::index_error)?
+    .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
+    .map_err(crate::segment::index_error)
 }
 
 #[cfg(test)]
