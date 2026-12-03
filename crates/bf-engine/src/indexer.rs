@@ -690,6 +690,12 @@ impl Engine {
                     .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             });
         }
+        // A namespace that is busy every tick would never reach a `Collect` visit (it is already
+        // chosen), so its collection rides on this visit instead.
+        let owed = sweep.gc_owed.lock().is_ok_and(|mut o| o.remove(ns));
+        if owed && let Err(e) = self.collect_garbage(ns).await {
+            tracing::warn!(error=%e,"background garbage collection deferred");
+        }
     }
 }
 /// Segments holding rows some recluster tier covers, directly or through lineage. A flush keeps
