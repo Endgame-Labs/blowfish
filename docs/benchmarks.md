@@ -25926,3 +25926,77 @@ At 0.99, blowfish out-throughputs Qdrant on the broad filters (1,119 against 702
 
 **Where blowfish wins.** It holds recall 0.99 or better on every filter with a small nprobe, and among the engines that keep data in object storage (turbopuffer, LanceDB, and S3 Vectors) it is the fastest cold (p50 27 to 108 ms) and warm, with the highest recall.
 turbopuffer matches its recall, but its client p50 from outside its region is 61 to 70 ms (14 to 15 ms server-side). The two engines that are faster warm (Qdrant and OpenSearch) keep all the data on a local node.
+
+## Round F1: why the default probes so many clusters for selective filters, and whether an exact stop rule can fix it
+
+*Question:* on NB1's `bucket < 50` filter the default probe count gives 228 q/s at 16 clients against 901 at nprobe 4, at the same
+recall. Can a stop rule that returns exactly today's IDs and order (no new setting) cut that work by at least 1.3 times? Answer: **no, so
+nothing was built.** Step 2 did not run. Measured on 2026-12-03 on one m7gd.2xlarge (us-west-2, about 0.4 instance-hours), at main 7f1c192
+(v0.1.121 plus notes), on the NB1 data, with `BLOWFISH_ANN_NPROBE` unset, eventual consistency, and the namespace reclustered (32 slabs,
+4,985 leaves of about 200 rows). Tools: `bench/filtered/probe_trace.py`, `bench/filtered/bound_analysis.py`, and `bench/filtered/f1-trace.patch`
+(the `BF_TRACE_STAGES` lines the first one reads; apply it to a throwaway tree, it is not in `main`).
+
+**Which path runs.** The warm graph was not ready on any query (`graph_expected=false`: the graph is promoted by background traffic,
+which NB1 did not wait for), so every filter above 0.1 percent takes the IVF probes. The 0.1 percent filter (988 rows) never probes:
+it is under `exact_fetch_rows`, so it fetches and ranks those rows exactly (2.5 ms at one client). Nothing about probe counts can speed it up.
+
+**What it probes.** 100 queries per filter, one at a time, warm. "Probed" is the clusters the plan picks. "Allowed per cluster" is allowed
+rows divided by probed clusters. "Need" is how many of the nearest probed clusters (in distance order) hold today's final top 10, an
+oracle count that no query can know in advance. Scan ms is the scan stage alone (the difference of two cumulative stage times).
+
+| Filter | Path | Clusters probed (of 4,985) | Allowed per cluster | Need p50 / p90 / max | Allowed rows scanned, probed vs need p50 | Scan ms (p50) | Recall@10 of the 100 |
+|---|---|---|---|---|---|---|---|
+| len_bucket < 50 (50%) | IVF | 852 | 101 | 29 / 238 / 658 | 85,692 vs 3,854 | 1.9 | 0.998 |
+| lang = de (20%) | IVF | 1,867 | 107 | 50 / 307 / 966 | 200,000 vs 3,448 | 2.9 | 1.000 |
+| bucket < 50 (5.1%) | IVF | 4,371 | 11.7 | 44 / 441 / 1,271 | 51,035 vs 511 | 5.4 | 1.000 |
+| bucket < 10 (1.1%) | IVF | 2,854 | 3.9 | 87 / 415 / 1,227 | 11,057 vs 328 | 3.2 | 1.000 |
+| bucket = 7 (0.1%) | exact fetch of 988 rows | none | none | none | 988 | 0.8 | 0.999 |
+| lang = de and bucket < 50 (1.0%) | IVF | 1,035 | 10.0 | 59 / 216 / 669 | 10,314 vs 559 | 2.1 | 1.000 |
+
+**Why the default overprobes.** `pick_clusters` (`crates/bf-engine/src/ann_dir.rs`) fixes the probe count before it scans anything:
+the base budget times `filtered_probe_scale`, about `1 / selectivity` plus a survivor-variance margin, capped at the cluster count. For
+every filter at 5 percent or narrower that is more than the number of clusters that hold any allowed row, so it probes all of them
+(4,371 clusters at 5 percent). It stops only when the count and the candidate target are both met, and nothing in the loop looks at how good
+the candidates found so far are. The scaling is therefore independent of the candidates found, and there is no early stop.
+
+**The exact stop rule has nothing to skip.** The rule asked about (stop when the k-th best filtered distance beats the lower bound of every
+unprobed cluster) needs a per-cluster lower bound, and the directory stores no radius (only the center's norm and its code correction).
+The best bound a radius gives is the triangle inequality, `(|q - c| - r)^2`. I clustered the corpus into 4,986 leaves (spherical k-means,
+about the same leaf size as the server's), took each leaf's radius (the farthest member from its mean), and checked every filter against
+50 queries and their exact k-th filtered distances. The mean radius is 0.83 (10th to 90th percentile 0.79 to 0.87) in a space where query
+to center distances are about the same, so the bound is below the k-th distance for **every** cluster that holds an allowed row on every
+filter: 100 percent must be probed (4,973, 2,330, 4,397, 2,814, 497, and 1,159 clusters, in the table's order). A two-wave variant (scan the nearest M
+clusters, take the k-th smallest upper bound of its candidates, skip clusters whose bound exceeds it) is exact for the same reason and is
+equally empty. In 1,024 dimensions the worst-case bound is vacuous, and a bound that is not worst-case is not exact. So the
+gain of the best recall-safe, answer-identical rule is **1.0 times** at 16 clients on every selective filter, under the 1.3 times that
+decides this round. It is not a missing format field: a stored radius would not help either.
+
+**The oracle, and what a guess would cost.** A perfect stop (probe only the "need" clusters) would scan 1 to 10 percent of the allowed rows
+(for `bucket < 50`: 511 at p50, 5,307 at p90, 14,732 at the max, out of 51,035), so the work is there to save, but no rule can know when to stop
+without a bound. A fixed prefix of the nearest probed clusters, `R`, keeps this share of today's top-10 rows (the same 100 queries):
+
+| Filter | R 50 | R 100 | R 200 | R 400 | R 800 |
+|---|---|---|---|---|---|
+| len_bucket < 50 | 0.915 | 0.954 | 0.982 | 0.991 | 1.000 |
+| lang = de | 0.869 | 0.942 | 0.974 | 0.992 | 0.999 |
+| bucket < 50 | 0.875 | 0.932 | 0.964 | 0.980 | 0.998 |
+| bucket < 10 | 0.841 | 0.901 | 0.953 | 0.985 | 0.997 |
+| lang = de and bucket < 50 | 0.884 | 0.944 | 0.980 | 0.996 | 1.000 |
+
+Any truncation that gets to about 0.998 against today needs roughly 800 clusters, about 5 times fewer than the 4,371 probed at 5 percent. That is a
+speed rule that changes answers on some queries, which this round excluded. It matches NB1's nprobe sweep: nprobe 4 gave 0.990 on
+`bucket < 50` (against today's 1.000) at 901 q/s. This is the open design question for Kyle: whether to accept a rule that trades up to 0.01 recall
+at the selective filters for about 4 times the throughput, or none.
+
+**Against Qdrant and OpenSearch (NB1 numbers).** Qdrant's filterable HNSW costs about `ef` graph hops whatever the filter, and its q/s grows as the filter narrows (4,191 at 5 percent,
+8,126 at 0.1 percent), with no per-cluster budget to size. OpenSearch with `filtered_exact_search_threshold` scans every allowed row exactly
+below the threshold: that is the same shape as blowfish's default (all allowed rows' codes, all clusters), and it measured 366 q/s at 5 percent
+(blowfish default 228, strong) and 1,431 at 1 percent, with recall 1.000 on both, so blowfish's default is an exact-scan strategy with a
+slower scan, not a broken one. Neither engine gets its speed from a lower bound that blowfish lacks.
+
+**What would actually help (not built here).** (1) The warm graph's filtered code scan, which scores only the allowed rows and answers up to
+12.5 percent of the rows; Round G15b measured 3.4 to 8 times IVF with 16 clients on NQ at 10 percent and below. It was not promoted in NB1,
+so its filtered q/s on this data is unmeasured, and its answers are not identical to IVF's. (2) A cheaper per-allowed-row scan. (3) The
+lossy stop above, if Kyle accepts a recall trade. No SPEC change is needed.
+
+Cost: one m7gd.2xlarge for about 0.4 hours (about $0.25). The instance, key pair, security group, and S3 prefix are deleted.
