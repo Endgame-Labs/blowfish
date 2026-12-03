@@ -28,6 +28,7 @@ mod statistics;
 mod stop;
 mod streaming;
 mod sum_text;
+mod tune;
 pub use boosted::{
     BoostOutcomes, boost_outcomes, reset_shared_score_peak, shared_score_bytes,
     shared_score_peak_bytes,
@@ -1167,6 +1168,7 @@ impl Engine {
         };
         let graph_scope = context.hot_graph.clone();
         let cpu_nanos = context.cpu_nanos.clone();
+        let tier_costs = context.tier_costs.clone();
         let ann_rows = context.ann_rows.clone();
         let local_ann_bytes = context.local_ann_bytes.clone();
         let document_scan_rows = context.document_scan_rows.clone();
@@ -1290,6 +1292,7 @@ impl Engine {
             &state,
             &request,
             cpu_nanos.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+            &tier_costs.lock().unwrap_or_else(|e| e.into_inner()),
         );
         self.sample_recall(&state, &request, || graph_scope);
         let mut cache_stats = stats.snapshot();

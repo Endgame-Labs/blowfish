@@ -351,11 +351,16 @@ fn from_tiers<'a>(
             .zip(&positions)
             .zip(seats)
             .zip(graph_tiers)
+            .enumerate()
             .filter(|_| !stitched)
-            .map(|(((set, at), seat), expected)| {
+            .map(|(tier, (((set, at), seat), expected))| {
                 let declined = &declined;
                 let allowed = &allowed;
-                async move {
+                // The mask is cached by the first caller: the tier's own search reuses it.
+                let matching = allowed
+                    .as_deref()
+                    .map(|a| filtered_tier_mask(set, at, a).len());
+                crate::warm_graph::meter_tier(tier, set.rows(), matching, async move {
                     from_slabs(
                         store,
                         state,
@@ -373,7 +378,7 @@ fn from_tiers<'a>(
                         declined,
                     )
                     .await
-                }
+                })
                 .boxed()
             });
         // Segments with no ANN object at all leave the whole query to the document scan.

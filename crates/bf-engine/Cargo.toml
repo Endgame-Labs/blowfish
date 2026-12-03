@@ -41,6 +41,10 @@ tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
 uuid = { version = "1.29.2", features = ["v4"] }
 
+[features]
+# Round F3 tuning only: read constants from the file named by BF_TUNE_FILE. Never in a release.
+tune = []
+
 [dev-dependencies]
 numkong = "=7.8.7"
 bf-text = { path = "../bf-text", features = ["legacy-fixtures"] }

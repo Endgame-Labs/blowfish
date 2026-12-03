@@ -545,6 +545,8 @@ pub(crate) struct ReadContext {
     pub vectors: Option<Arc<crate::vector_locator::Sources>>,
     pub(crate) hot_graph: Option<crate::warm_graph::Scope>,
     pub(crate) cpu_nanos: Arc<std::sync::atomic::AtomicU64>,
+    /// What each ANN tier's vector stage cost this query (Round F3), for the warm graph's heat.
+    pub(crate) tier_costs: Arc<Mutex<Vec<crate::warm_graph::TierCost>>>,
     pub stats: Arc<CacheStats>,
     pub backend: Arc<bf_storage::BackendStats>,
     /// Whether segment reads in this context admit what they fetch into the block caches.
@@ -601,6 +603,7 @@ impl ReadContext {
     pub(crate) fn speculative(&self) -> Self {
         Self {
             cpu_nanos: Arc::default(),
+            tier_costs: Arc::default(),
             stats: Arc::default(),
             backend: Arc::default(),
             ann_rows: Arc::default(),
@@ -632,6 +635,7 @@ impl ReadContext {
             hot_graph: None,
             vectors: None,
             cpu_nanos: Arc::default(),
+            tier_costs: Arc::default(),
             stats: Arc::default(),
             backend: Arc::default(),
             admit: true,
