@@ -293,13 +293,16 @@ const BUDGET_UNIT: u64 = 1 << 20;
 /// that indexes a large tail takes half of it, so two large namespaces can build together, or one
 /// beside many small ones. It counts the build working set only: the block caches have their own
 /// budgets, and passes do not fill them (they read without admitting).
-fn pass_budget(config: &EngineConfig) -> &'static std::sync::Arc<tokio::sync::Semaphore> {
-    static BUDGET: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+fn pass_budget(config: &EngineConfig) -> &'static (std::sync::Arc<tokio::sync::Semaphore>, usize) {
+    static BUDGET: std::sync::OnceLock<(std::sync::Arc<tokio::sync::Semaphore>, usize)> =
         std::sync::OnceLock::new();
     BUDGET.get_or_init(|| {
-        std::sync::Arc::new(tokio::sync::Semaphore::new(
-            (config.max_unindexed_bytes / BUDGET_UNIT).max(2) as usize,
-        ))
+        // Fixed by the first engine's config (engines in a process share one configuration).
+        let units = (config.max_unindexed_bytes / BUDGET_UNIT).max(2) as usize;
+        (
+            std::sync::Arc::new(tokio::sync::Semaphore::new(units)),
+            units,
+        )
     })
 }
 
@@ -964,10 +967,10 @@ impl Engine {
         crate::ann::stage(t0, "idx lock+clone");
         // Rejected writes wait for this pass to publish (see `drain::retry_after_ms`).
         let _pass = crate::drain::begin(ns, state.tail_bytes);
-        // Hold this pass's share of the memory budget: a large tail takes half of it.
-        let budget = pass_budget(&self.0.config);
-        let units = (state.tail_bytes / BUDGET_UNIT + 1)
-            .min((self.0.config.max_unindexed_bytes / BUDGET_UNIT / 2).max(1));
+        // Hold this pass's share of the memory budget: a large tail takes half of it (and never
+        // more than the budget there is, whichever engine created it).
+        let (budget, total) = pass_budget(&self.0.config);
+        let units = (state.tail_bytes / BUDGET_UNIT + 1).min((*total / 2).max(1) as u64);
         let _held = budget.acquire_many(units as u32).await.ok();
         // Past every early return: this pass builds or compacts, so freed pages should leave quickly.
         let _busy = bf_alloc::busy();
