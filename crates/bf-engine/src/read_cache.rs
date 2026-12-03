@@ -757,7 +757,7 @@ impl DecodedCache {
         }));
         // After the charge, so a slab build that began meanwhile sees it (and one that begins
         // later is seen here): one of the two always backs off.
-        if crate::auto_recluster::building() {
+        if crate::auto_recluster::blocks_views() {
             return None;
         }
         self.trim_general();

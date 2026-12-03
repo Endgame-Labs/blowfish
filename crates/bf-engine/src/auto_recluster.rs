@@ -899,11 +899,16 @@ pub(crate) async fn building_prefixes(
 
 /// Whether another automatic tier builder currently owns process CPU and memory.
 pub(crate) fn building() -> bool {
-    #[cfg(test)]
-    if FORCE_BUILDING.with(|f| f.get()) {
-        return true;
-    }
     BASE_RUNNING.load(Ordering::Acquire) || DELTA_RUNNING.load(Ordering::Acquire)
+}
+/// Whether a new compiled view must wait for a running build (see `DecodedCache::reserve_view`).
+/// In tests only the thread's own override counts: the flags are process-wide, and unrelated
+/// tests of other engines run builds in the same process.
+pub(crate) fn blocks_views() -> bool {
+    #[cfg(test)]
+    return FORCE_BUILDING.with(|f| f.get());
+    #[cfg(not(test))]
+    building()
 }
 #[cfg(test)]
 thread_local! {
