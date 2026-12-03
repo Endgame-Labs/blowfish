@@ -1664,7 +1664,10 @@ mod tests {
         // The query ends: the denied bytes still keep a tier of this size out while hot entries
         // are being evicted, and not once a window has passed without it.
         drop(kept);
-        assert!(!admits(&cache, "t", "t2", tier), "the pressure the drop saw");
+        assert!(
+            !admits(&cache, "t", "t2", tier),
+            "the pressure the drop saw"
+        );
         for _ in 0..RECENT_ACCESSES {
             cache.get::<u64>("nothing");
             has(&cache, "nothing");

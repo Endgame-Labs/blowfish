@@ -26820,10 +26820,18 @@ start the hybrid load without a restart. `bench/players/mc1d_tierfirst.sh` sampl
   accesses is under a second of hybrid traffic. Each build allocates and fills about 0.4 GB of codes, so the churn costs a quarter of
   hybrid throughput against the fix (21.2 against 28.6 q/s), and 7 percent against main's plain reader (22.8). nDCG@10 in the two tier-first
   runs is 0.5167 against 0.5180 elsewhere: the early queries ran on the warm tier, not the plain reader, and the two differ in a few answers.
-- **The fix** (`read_cache.rs`): `drop_views` records the view clock, and `reserve_view` admits no view for `VIEW_COOLDOWN` (16 times the
-  window, as in MC1b) view lookups after it. `clear` resets it. Test: `the_general_pool_and_the_view_pool_share_one_allowance` now
-  checks that a dropped pool stays closed through the cooldown and admits after it. It is one rule again where MC1c had a window and no
-  cooldown, and the reviewer should decide whether to keep it or find a hysteresis that also covers the vector-only case.
+- **The fix, as measured here** (a cooldown of 16,384 view lookups after a drop) stopped the loop, but that constant was derived from
+  nothing. **MC1e replaces it** with the pressure the drop saw (below); the EC2 numbers above are the cooldown's.
+- **MC1e: admission sees what the drop saw** (`read_cache.rs`; local, unit-level, no EC2 rerun). When the pool drops its views for hot
+  general entries, it records the working set that drop saw: the general bytes used lately plus the bytes denied. `reserve_view` counts that
+  as the general bytes in use (the larger of it and the resident bytes) while the general LRU keeps evicting recently used entries, and it
+  lapses after a whole window (1,024 general accesses) without such an eviction. So a tier that would be dropped again is not admitted, and
+  one that fits once the load is gone is. `VIEW_COOLDOWN` is deleted. Admission also counts every byte charged (`held`: resident, building,
+  and a dropped tier a query still holds), less only the family's resident predecessors and views nobody used lately that the install
+  displaces, so `held` cannot reach two tiers; the slab-build check now runs inside the views lock right after the charge.
+- **Replay of the tier-first pattern** (`a_tier_dropped_for_hot_entries_is_not_rebuilt_while_they_stay_hot`: a tier resident, a hot set four
+  times the general pool cycled for 8,192 accesses, the tier offered whenever none is resident): **8,174 builds without the memo** (the loop)
+  and **at most 2 (the first build plus one rebuild) with it**. The vector-only test still keeps its tier, and the two-namespace test passes.
 - Not measured with the fix: the cold-start BM25 plus hybrid run (`hfix4`) and the vector bars; the cooldown only follows a drop, and the
   vector runs never drop (one build each).
 
