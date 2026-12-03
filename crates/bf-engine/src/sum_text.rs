@@ -637,11 +637,13 @@ impl SumPlan<'_> {
         go(&self.expr, text, bonus, doc)
     }
     /// True when a round can share one floor per clause across segments (`SharedRound`): plain
-    /// text clauses combined by the expression, with no bonus classes, row-wise terms, `Dist`, or
-    /// `Decay`, and no value for a row that matches nothing.
+    /// text clauses combined by the expression, with no bonus classes, `Dist`, or `Decay`, and no
+    /// value for a row that matches nothing. Row-wise terms are allowed when each is a
+    /// non-decreasing function of one attribute (a stream), so its value is bounded by the
+    /// attribute's largest value (a segment must also hold the attribute's dictionary: `can_stage`).
     pub(crate) fn shares(&self) -> bool {
         self.bonuses.is_empty()
-            && self.docs.is_empty()
+            && self.docs.iter().all(|d| d.stream.is_some())
             && !self.decreasing
             && self.dist.is_none()
             && self.clauses.len() == 2
@@ -998,6 +1000,11 @@ pub(crate) struct SharedRound {
     totals: std::sync::Mutex<Vec<f64>>,
     /// The expensive clause's starting floor, set once the totals are in.
     started: std::sync::Once,
+    /// The lower bound `L` for the `k`th total that the floor was derived from, set with the floor.
+    lower: std::sync::OnceLock<f64>,
+    /// For each row-wise term, the largest value any segment's rows reach (each segment adds its own
+    /// before the first barrier that follows the totals).
+    doc_uppers: std::sync::Mutex<Vec<f64>>,
     stages: [Rendezvous; 3],
     /// Every share of the round's segments has started (the shares run on blocking threads, and a
     /// share queued behind a full pool would leave the started ones waiting at a barrier).
@@ -1113,6 +1120,8 @@ impl SharedRound {
                 .collect(),
             totals: std::sync::Mutex::new(tail),
             started: std::sync::Once::new(),
+            lower: std::sync::OnceLock::new(),
+            doc_uppers: std::sync::Mutex::new(vec![f64::NEG_INFINITY; plan.docs.len()]),
             stages: std::array::from_fn(|_| Rendezvous::new(segments)),
             starts: Rendezvous::new(shares),
             failure: std::sync::Mutex::new(None),
@@ -1170,10 +1179,11 @@ impl SharedRound {
             let Some(lower) = kth_total(&mut totals, self.k) else {
                 return;
             };
+            let uppers = self.doc_uppers.lock().expect("uppers lock").clone();
             let bound = |c: f32| {
                 let mut cutoffs = [0f32; 2];
                 (cutoffs[self.cheap], cutoffs[self.dear]) = (cheap_cut, c);
-                plan.bound(&cutoffs, &[], &[])
+                plan.bound(&cutoffs, &[], &uppers)
             };
             if bound(0.0) >= lower {
                 return;
@@ -1199,6 +1209,7 @@ impl SharedRound {
                     over = mid;
                 }
             }
+            let _ = self.lower.set(lower);
             self.floors[self.dear].raise(ok);
         });
     }
@@ -1697,6 +1708,7 @@ impl SegmentSum {
     /// the others return an error instead of waiting.
     pub(crate) async fn shared_round(
         &self,
+        state: &NamespaceState,
         plan: &SumPlan<'_>,
         round: &SharedRound,
     ) -> Result<Candidates, ApiError> {
@@ -1706,7 +1718,7 @@ impl SegmentSum {
         };
         let result = match round.failed() {
             Some(e) => Err(e),
-            None => self.shared_stages(plan, round).await,
+            None => self.shared_stages(state, plan, round).await,
         };
         if let Err(e) = &result {
             round.fail(e.clone());
@@ -1717,16 +1729,19 @@ impl SegmentSum {
 
     async fn shared_stages(
         &self,
+        state: &NamespaceState,
         plan: &SumPlan<'_>,
         round: &SharedRound,
     ) -> Result<Candidates, ApiError> {
         let class = &self.classes[0];
+        // Every row of this segment has each row-wise term at most this (see `doc_uppers`).
+        let uppers = self.doc_uppers(state, plan)?;
         let (a, b) = (round.cheap, round.dear);
         let (clause_a, clause_b) = (&plan.clauses[a], &plan.clauses[b]);
         let (reader_a, reader_b) = (&self.readers[a], &self.readers[b]);
         // Stage 1: the cheap clause's rows above its namespace-wide floor.
-        let listed = reader_a
-            .search_prefetched_shared(
+        let (listed, bounds_a) = reader_a
+            .search_prefetched_shared_bounds(
                 &clause_a.query,
                 clause_a.stats,
                 &clause_a.cfg,
@@ -1751,31 +1766,73 @@ impl SegmentSum {
             Scores::new(hits_a, reader_a.num_docs()),
             Scores::new(scored, reader_b.num_docs()),
         );
-        let total = |sa: &Scores, sb: &Scores, row: u32| {
+        let docs_a = self.doc_values(state, plan, &rows_a).await?;
+        let total = |sa: &Scores, sb: &Scores, docs: &HashMap<u32, Vec<f64>>, row: u32| {
             plan.total(
                 &|i| f64::from(if i == a { sa.get(row) } else { sb.get(row) }),
                 &[],
-                &|_| 0.0,
+                &|j| docs[&row][j],
             )
         };
         round
             .totals
             .lock()
             .expect("totals lock")
-            .extend(rows_a.iter().map(|row| total(&sa, &sb_a, row)));
+            .extend(rows_a.iter().map(|row| total(&sa, &sb_a, &docs_a, row)));
+        {
+            let mut all = round.doc_uppers.lock().expect("uppers lock");
+            for (all, own) in all.iter_mut().zip(&uppers) {
+                *all = all.max(*own);
+            }
+        }
         round.barrier(1).await?;
         // Stage 3: the expensive clause above the floor the lower bound allows.
         round.dear_floor(plan, cut_a);
-        let listed = reader_b
-            .search_prefetched_shared(
-                &clause_b.query,
-                clause_b.stats,
-                &clause_b.cfg,
-                Some(&class.rows),
-                &round.floors[b],
-            )
-            .await
-            .map_err(segment::index_error)?;
+        // A row the cheap list does not hold scores at most `cut_a` there, and at most its
+        // window's bound; a window of the expensive clause in which even those caps cannot total
+        // the lower bound `L` holds no row that can reach the top `k`, so it is skipped.
+        let caps: Option<Vec<f64>> = round.lower.get().and_then(|_| {
+            bounds_a.map(|bounds| {
+                bounds
+                    .into_iter()
+                    .map(|bound| bound.min(f64::from(cut_a)))
+                    .collect()
+            })
+        });
+        let lower = round.lower.get().copied().unwrap_or(0.0);
+        let keeps = |cap: f64, bound: f64| {
+            plan.total(&|i| if i == a { cap } else { bound }, &[], &|j| uppers[j]) >= lower
+        };
+        let gate = caps.as_ref().map(|caps| bf_text::WindowGate {
+            caps,
+            keeps: &keeps,
+        });
+        let listed = match &gate {
+            Some(gate) => {
+                reader_b
+                    .search_prefetched_gated(
+                        &clause_b.query,
+                        clause_b.stats,
+                        &clause_b.cfg,
+                        Some(&class.rows),
+                        &round.floors[b],
+                        gate,
+                    )
+                    .await
+            }
+            None => {
+                reader_b
+                    .search_prefetched_shared(
+                        &clause_b.query,
+                        clause_b.stats,
+                        &clause_b.cfg,
+                        Some(&class.rows),
+                        &round.floors[b],
+                    )
+                    .await
+            }
+        }
+        .map_err(segment::index_error)?;
         round.barrier(2).await?;
         let mut hits_b = listed;
         let cut_b = round.floors[b].floor();
@@ -1788,21 +1845,122 @@ impl SegmentSum {
             Scores::new(extra, reader_a.num_docs()),
             Scores::new(hits_b, reader_b.num_docs()),
         );
+        // A row with row-wise terms needs their values only if it can still reach the lower bound
+        // with each at its largest; a row that cannot totals under `L`, so under the `k`th total,
+        // and only raises the bound for rows outside `rows`.
+        let mut dropped = f64::NEG_INFINITY;
+        let mut wanted = RoaringBitmap::new();
+        if plan.docs.is_empty() {
+            wanted = only_b.clone();
+        } else {
+            for row in &only_b {
+                let best = plan.total(
+                    &|i| f64::from(if i == a { sa_b.get(row) } else { sb.get(row) }),
+                    &[],
+                    &|j| uppers[j],
+                );
+                match round.lower.get() {
+                    Some(&lower) if best < lower => dropped = dropped.max(best),
+                    _ => {
+                        wanted.insert(row);
+                    }
+                }
+            }
+        }
+        let docs_b = self.doc_values(state, plan, &wanted).await?;
         let rows: Vec<(u32, f64)> = rows_a
             .iter()
-            .map(|row| (row, total(&sa, &sb_a, row)))
-            .chain(only_b.iter().map(|row| (row, total(&sa_b, &sb, row))))
+            .map(|row| (row, total(&sa, &sb_a, &docs_a, row)))
+            .chain(
+                wanted
+                    .iter()
+                    .map(|row| (row, total(&sa_b, &sb, &docs_b, row))),
+            )
             .collect();
         let mut cutoffs = [0f32; 2];
         (cutoffs[a], cutoffs[b]) = (cut_a, cut_b);
         Ok(Candidates {
             rows,
-            bound: plan.bound(&cutoffs, &[], &[]),
-            // No floor rose, so no list was cut: every matching row is in `rows`.
-            exhaustive: cut_a == 0.0 && cut_b == 0.0,
+            bound: plan.bound(&cutoffs, &[], &uppers).max(dropped),
+            // No floor rose, so no list was cut: every matching row is in `rows` (a row-wise term
+            // gives rows that match no text a total of their own, so only the bound proves those).
+            exhaustive: plan.docs.is_empty() && cut_a == 0.0 && cut_b == 0.0 && gate.is_none(),
             at_least: 0.0,
             depth_bounds: None,
         })
+    }
+
+    /// Whether this segment can answer a staged round of `plan`: each row-wise term needs its
+    /// attribute's dictionary here, which bounds the term and gives most rows' values.
+    pub(crate) fn can_stage(&self, plan: &SumPlan<'_>) -> bool {
+        (0..plan.docs.len()).all(|j| {
+            self.streams
+                .get(j)
+                .and_then(Option::as_ref)
+                .is_some_and(|values| !values.values.is_empty())
+        })
+    }
+
+    /// The largest value each row-wise term takes on any row here: the term at the dictionary's
+    /// largest number, or at its null entry (read as 0) when that is larger, and no more than the
+    /// term's static bound.
+    fn doc_uppers(&self, state: &NamespaceState, plan: &SumPlan<'_>) -> Result<Vec<f64>, ApiError> {
+        plan.docs
+            .iter()
+            .enumerate()
+            .map(|(j, doc)| {
+                let mut upper = doc.upper.unwrap_or(f64::INFINITY);
+                if let Some(values) = self.streams.get(j).and_then(Option::as_ref) {
+                    let ends = values
+                        .values
+                        .first()
+                        .into_iter()
+                        .chain(values.values.last());
+                    let mut top = f64::NEG_INFINITY;
+                    for (value, _) in ends {
+                        top = top.max(value_score(state, doc, value)?);
+                    }
+                    upper = upper.min(top);
+                }
+                Ok(upper)
+            })
+            .collect()
+    }
+
+    /// Each row-wise term's value for `rows`, as the full scorer computes it: from the attribute's
+    /// dictionary where it holds the row, from the column otherwise.
+    async fn doc_values(
+        &self,
+        state: &NamespaceState,
+        plan: &SumPlan<'_>,
+        rows: &RoaringBitmap,
+    ) -> Result<HashMap<u32, Vec<f64>>, ApiError> {
+        if plan.docs.is_empty() || rows.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut known: Vec<HashMap<u32, f64>> = vec![HashMap::new(); plan.docs.len()];
+        for (j, doc) in plan.docs.iter().enumerate() {
+            let Some(values) = self.streams.get(j).and_then(Option::as_ref) else {
+                continue;
+            };
+            if values.values.len() > FILL_VALUES {
+                continue;
+            }
+            for (value, bitmap) in &values.values {
+                // A handful of rows are cheaper to test than to intersect.
+                let hits: Vec<u32> = if rows.len() <= 16 {
+                    rows.iter().filter(|r| bitmap.contains(*r)).collect()
+                } else {
+                    (bitmap & rows).iter().collect()
+                };
+                if hits.is_empty() {
+                    continue;
+                }
+                let score = value_score(state, doc, value)?;
+                known[j].extend(hits.into_iter().map(|r| (r, score)));
+            }
+        }
+        self.row_terms(state, plan, rows, &known).await
     }
 
     /// Proves that row order is ID order in this segment (loads and validates its ID list, cached).

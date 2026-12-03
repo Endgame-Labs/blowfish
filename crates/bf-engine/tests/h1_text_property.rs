@@ -72,8 +72,13 @@ fn rows(rng: &mut Rng, ids: std::ops::Range<u64>) -> Vec<Value> {
     ids.reverse();
     ids.into_iter()
         .map(|id| {
-            json!({"id": id, "title": words(rng, 1, 3), "text": words(rng, 4, 14),
-                "n": id % 5, "vector": vector(rng)})
+            let mut row = json!({"id": id, "title": words(rng, 1, 3), "text": words(rng, 4, 14),
+                "n": id % 5, "vector": vector(rng)});
+            // `p` has a few hundred values, and no value at all on every seventh row (read as 0).
+            if id % 7 != 0 {
+                row["p"] = json!((id * 37) % 389);
+            }
+            row
         })
         .collect()
 }
@@ -96,14 +101,30 @@ fn bm25(attribute: &str, text: &str) -> Value {
     json!([attribute, "BM25", text])
 }
 /// A random BM25 rank: one field, a `Sum` of both (optionally weighted), or a `Max`.
-fn text_rank(rng: &mut Rng) -> Value {
+fn text_rank(rng: &mut Rng, boost: bool) -> Value {
     let text = query_text(rng);
     let other = if rng.below(3) == 0 {
         query_text(rng)
     } else {
         text.clone()
     };
-    match rng.below(6) {
+    let shape = rng.below(8);
+    // A boosted leg of a hybrid query is not covered here (see `request`).
+    let shape = if boost { shape } else { shape.min(5) };
+    match shape {
+        6 | 7 => {
+            // A boost: both fields plus a weighted attribute (the staged round bounds it by the
+            // attribute's largest value).
+            let attribute = *rng.pick(&["p", "p", "n"]);
+            let w = *rng.pick(&[0.05, 0.5, 3.0]);
+            json!([
+                "Sum",
+                [
+                    ["Sum", [bm25("title", &text), bm25("text", &other)]],
+                    ["Product", w, ["Attribute", attribute]]
+                ]
+            ])
+        }
         0 => bm25("text", &text),
         1 => bm25("title", &text),
         2 | 3 => json!(["Sum", [bm25("title", &text), bm25("text", &other)]]),
@@ -135,7 +156,7 @@ fn include(rng: &mut Rng) -> Value {
 fn request(rng: &mut Rng) -> Value {
     let limit = *rng.pick(&[1u64, 5, 10, 10, 50, 100]);
     if rng.below(2) == 0 {
-        let mut q = json!({"rank_by": text_rank(rng), "top_k": limit, "offset": *rng.pick(&[0u64, 0, 0, 3]),
+        let mut q = json!({"rank_by": text_rank(rng, true), "top_k": limit, "offset": *rng.pick(&[0u64, 0, 0, 3]),
             "include_attributes": include(rng)});
         if let Some(f) = filter(rng) {
             q["filters"] = f;
@@ -143,7 +164,8 @@ fn request(rng: &mut Rng) -> Value {
         return q;
     }
     let leg = *rng.pick(&[10u64, 50]);
-    let mut text = json!({"rank_by": text_rank(rng), "limit": leg, "include_attributes": ["id"]});
+    let mut text =
+        json!({"rank_by": text_rank(rng, false), "limit": leg, "include_attributes": ["id"]});
     if let Some(f) = filter(rng) {
         text["filters"] = f;
     }
@@ -172,7 +194,8 @@ async fn namespace(rng: &mut Rng, schedule: SumSchedule, plain_first: usize) -> 
             "title": {"type": "string", "full_text_search": true},
             "text": {"type": "string", "full_text_search": text_fts},
             "vector": {"type": "[4]f32", "ann": {"distance_metric": "cosine_distance"}},
-            "n": {"type": "uint"}})
+            "n": {"type": "uint"},
+            "p": {"type": "uint"}})
     };
     for (i, start) in [0u64, 220, 440, 660, 880].into_iter().enumerate() {
         let mut body = json!({"schema": schema(i >= plain_first),
@@ -254,6 +277,22 @@ async fn each_schedule_matches_the_exhaustive_path() {
             after.staged_rounds > before.staged_rounds,
             "the parallel schedule ran no staged round ({label})"
         );
+
+        // A boost over both fields takes the staged path too.
+        let boost: QueryRequest = serde_json::from_value(json!({
+            "rank_by": ["Sum", [["Sum", [bm25("title", "w1 w2"), bm25("text", "w1 w2")]],
+                ["Product", 0.05, ["Attribute", "p"]]]],
+            "top_k": 10, "include_attributes": ["id"]}))
+        .unwrap();
+        let before = sum_outcomes();
+        let fast = e.query("t", boost.clone()).await.unwrap();
+        assert_eq!(shown(&fast), exhaustive(&e, &boost).await, "boost {label}");
+        if plain_first == 0 {
+            assert!(
+                sum_outcomes().staged_rounds > before.staged_rounds,
+                "the boost ran no staged round ({label})"
+            );
+        }
 
         let e = namespace(&mut rng, SumSchedule::Sequential, plain_first).await;
         let before = sum_outcomes();
