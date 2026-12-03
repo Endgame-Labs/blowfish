@@ -26729,7 +26729,7 @@ At 1M rows the search itself is the limit at 16 clients (eventual 1,771 to 1,804
 ## G55: NEON for the RaBitQ query-table build, transpose, and batched dots (measure only; stopped at step 1)
 
 Round G55 (2026-12-03) asked whether NEON versions of the query-side RaBitQ kernels would lift warm IVF q/s on Graviton.
-I measured on an Apple M4 (gizmo) and on one on-demand `c7g.xlarge` (Graviton3, Neoverse V1, Ubuntu 24.04, about 12
+I measured on an Apple M4 Mac mini and on one on-demand `c7g.xlarge` (Graviton3, Neoverse V1, Ubuntu 24.04, about 12
 minutes, terminated, bucket prefix and run directories deleted). Everything is a micro-benchmark of the kernel in
 isolation at 1,024 dimensions; the harnesses were ignored tests in `bf-vector` (`g55_bench`, `g55_fast_bench`, and `g55_scan`), kept in this
 branch's history (commit `a80accd`) but not in the tree.
@@ -26820,7 +26820,7 @@ The unpatched binary, promoted by unfiltered heat, measured within 3 percent of 
 - Serves within 10 minutes of indexing finishing under steady load: **met** (about 8 minutes, filtered or unfiltered).
 - Filtered q/s at 16 clients at recall 0.95 reaching Qdrant's NB1 number on 3 of 6 filters: **not met** (none; the closest are `lang = de and bucket < 50` at 77 percent and `bucket = 7` at 75 percent). Reaching 2 times today's: **met on all six** against the default server, 4.2 to 64 times. Against NB1's hand-tuned blowfish rows (nprobe 4 or 8, strong consistency) the gain is smaller (1.4, 2.0, 7, 5.6, and 4.3 times on five filters), and **`lang = de` is slower than the tuned IVF row** (305 against 1,298 q/s at recall 0.98): the filter selects 20 percent, so it goes to the post-filtered walk (above 12.5 percent), and the 80 percent of queries whose language differs find fewer than ten allowed rows in the beam and fall back to the default-probe IVF after the wasted walk (p90 28.6 ms). That is the next thing to fix, not done here.
 - No regression on cold paths: the change does not touch them (it is the heat bookkeeping and one dwell rule); unfiltered speed on the same box was 2,687 and 3,025 q/s in the two runs.
-- M4: the change is scheduling only, so I ran the one M4 job as the warm graph's unit tests, not a q/s comparison: `cargo test --release -p bf-engine --lib warm_graph` on gizmo passes (70 passed, 1 ignored). The full debug workspace tests are in the done message.
+- M4: the change is scheduling only, so I ran the one M4 job as the warm graph's unit tests, not a q/s comparison: `cargo test --release -p bf-engine --lib warm_graph` on the M4 passes (70 passed, 1 ignored). The full debug workspace tests are in the done message.
 
 Tests: `a_tier_whose_queries_cost_a_quarter_of_its_build_dwells_only_the_minimum` and `filtered_queries_count_as_heat` (in `warm_graph/tests.rs`); the 70 warm graph tests pass.
 
