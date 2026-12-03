@@ -26544,10 +26544,35 @@ Top-10 lists were compared across arms for the first 100 queries: overlap was 0.
 ### Notes
 
 - The unindexed tail holds about 7.7 KB per row because vectors sit as f32 in a `Document` (about 1.43 GB for 185K rows at the first measurement). Keeping tail vectors as f16 would halve it. That mattered here only while the indexer lagged, and is not part of this round.
-- While a tail is young, a namespace is "busy" and the indexer tries it every tick; each attempt before the tail is due costs a LIST (about 27 LISTs per tenant over the whole load). A due-check ahead of the attempt would cut that, with no effect on the results. Not done.
+- While a tail is young, a namespace used to count as "busy" and the indexer tried it every tick; each attempt before the tail was due cost a LIST (about 27 LISTs per tenant over the whole load). Round MT1b added the due-check (see below).
 - A node without a disk cache primes nothing (a first query is cold, as before); a deployment with one gets the 14 ms tail. Priming is once per process and namespace, so a restarted node primes only what it indexes after the restart.
 - `blowfish_indexer_visits_total{class}` and `blowfish_indexer_passes_total` are new metrics.
 - **What the old sweep did for every namespace on every tick, and the new scheduler had to keep.** The full test suite found three things the quiet-poll path had dropped, each now covered: garbage collection for a namespace that is busy on every tick (it was already chosen for a pass each tick, so its collection never got a visit of its own; it now rides on the pass), the recluster check for a namespace that has segments but no tier yet (it looks idle to the WAL probe, so a deferred first base build was never retried; `restart_reads` and `sigterm_during_a_recluster_build...` caught these two), and the rebuild of segments whose text, filter, or index format no longer matches the schema (now part of the "has local work" test, `needs_rebuild`). The EC2 runs above used the build before these three fixes; they add back work the old loop did, a few comparisons per namespace per tick and no requests, and do not touch the paths measured.
+
+### Round MT1b: review fixes
+
+An independent review of MT1 found the scheduler sound on idleness, the read-without-admit path, priming staleness, and gating of the bench-latency feature, and asked for fixes in five places. Each has a test that fails without it.
+
+| Finding | Fix | Test |
+|---|---|---|
+| Busy namespaces late in name order starved: free slots went to the first names not running, and a tail not yet due counted as busy (a visit that costs one LIST and returns), so the first 64 re-took the slots every tick, and collections and polls never got one | A tail counts as work only once it is due (`tail_waits`, shared with the pass's own check). The busy list rotates from a cursor that advances only past names actually started, a share of the slots (one in eight, at least one) is kept for collections and polls, and the poll allowance and rotation advance only for polls that start | `many_tenants`: 200 tenants written round after round with every write due. Without the fix, 7 of 200 (tenants 54 to 60) were never indexed while the writing went on; with it, all are. Unit tests cover the rotation, the reserve, and the due check |
+| Two passes near `max_unindexed_bytes` could build at once, holding about twice the bound | A pass holds its tail's real MiB, capped at the whole budget, so the passes together stay within one bound (the recluster arithmetic subtracts it once); one pass can always run alone | `passes_never_hold_more_than_one_bound_between_them` |
+| A recluster build paused between slabs for as long as any pass ran, nearly always under many-tenant ingest | A build may spend at most half its time so far paused | `a_build_makes_progress_while_index_passes_run_continuously` (a pass held for the whole run; 10 slabs finish in under 0.9 s) |
+| The upgrade survey was skipped after a restart (an unloaded handle has no segments either) | "Built from empty" also needs `seq > 0` | `a_state_not_yet_read_after_a_restart_is_not_built_from_empty` |
+| Discovery of namespaces other nodes create ran on the garbage-collection clock (30 minutes at the default retention) | Its own clock: every half retention but at most 60 s | `discovery_runs_every_minute_whatever_the_retention` |
+
+Nits, all fixed: a panicking visit no longer leaves its namespace in `inflight` (a drop guard); the scan of every namespace runs on copies of the `inflight` and `looked` sets, not under their locks; priming queries run at eventual consistency and skip the warm graph's heat and the recall sampler; warm disk reads respect `MAX_SPILLS`; the pass budget belongs to each engine; and background tasks are counted before they are spawned, so a shutdown's `drained()` cannot return before a just-started task has registered.
+
+Local reruns (this VM, shared; load average 20 to 30 throughout, so wall times vary by about 35 percent). `many_tenants` passes (both tests, 32 s). Single-namespace loads of 500,000 vectors (1,024-d, synthetic unit vectors in 100 bodies of 5,000 rows, `http_ingest.py load`, a fresh `file://` store, release builds, arms alternating, the MT1 merge against MT1b):
+
+| Clients | Arm | Runs | Rows/s, median (range) | Peak RSS, GB (mean) |
+|---:|---|---:|---:|---:|
+| 4 | MT1 | 2 | 19,000 (18,900 to 19,100) | 2.36 |
+| 4 | MT1b | 2 | 16,900 (13,400 to 20,400) | 2.48 |
+| 16 | MT1 | 9 | 22,400 (18,100 to 30,200) | 3.53 |
+| 16 | MT1b | 9 | 20,000 (12,000 to 26,100) | 3.36 |
+
+Nothing moved beyond the run-to-run spread: the 16-client medians differ by about 10 percent against a spread of 35 percent either way, and peak RSS is about 5 percent lower, as the single memory bound would suggest. The single-namespace path has one change (a due-check that reads local state), so I do not expect a difference; on a quiet box it is worth another pair.
 
 ### Cost
 
