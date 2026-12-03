@@ -9,6 +9,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 - **A namespace that is queried only with filters now gets its warm graph, and a hot one gets it in about 8 minutes instead of 16 (or never).** Filtered vector queries (up to `top_k` 100) now count as heat, and the 10-minute heat dwell ends early (never under 60 s) once a tier's queries have cost a quarter of its build's estimated CPU. On 1M multilingual 1,024-d vectors, filtered queries at 16 clients ran 4 to 64 times faster than the same server before it had a graph (for example 1,830 against 38 q/s at a 5 percent filter), with recall unchanged to within 0.02. Quiet namespaces wait the full 10 minutes as before. No new setting.
 - **The warm graph's source read is 6.5 times faster (181 s to 28 s for 1M rows), so a graph is built 1.7 times sooner (384 s to 232 s) and serves about 150 s earlier.** The build read each leaf cluster from object storage one round trip at a time; it now keeps up to 16 reads in flight, in order, with the bytes in flight capped at 32 MiB. The graph is the same.
 
+## [0.1.122] - 2026-12-03
+
+### Changed
+
+- A single-writer server answers strong-consistency queries from its in-memory state, with no request to the bucket, while that state was committed or refreshed in the last 5 seconds. Strong 1-client p50 falls by one bucket round trip (about 8 ms in-region) and is within noise of eventual. Read-only replicas and multi-writer servers still probe the WAL on every strong query.
+
 ## [0.1.121] - 2026-12-02
 
 ### Changed
@@ -879,7 +885,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.121...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.122...HEAD
+[0.1.122]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.122
 [0.1.121]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.121
 [0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120
 [0.1.119]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.119
