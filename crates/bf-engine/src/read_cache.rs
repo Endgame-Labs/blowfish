@@ -26,9 +26,12 @@ struct Entries {
     /// of a view of that family at least that large is refused again, without scanning, until the
     /// recent window has moved a quarter of its length (older entries then count as stale).
     refused: Option<(u64, u64, String)>,
-    /// The view clock when the pool last dropped its views for the general entries that
-    /// needed their room: no view is admitted again for [`VIEW_COOLDOWN`] view lookups.
-    dropped_at: Option<u64>,
+    /// General pool only. Set when the views were dropped for the general entries that needed
+    /// their room: the bytes of the working set the drop saw (resident plus denied), and the clock when the
+    /// pool last evicted a recently used entry. Admission counts these bytes as in use (see
+    /// [`DecodedCache::reserve_view`]) while the general LRU keeps evicting hot entries, so a tier
+    /// that would be dropped again is not admitted again.
+    denied: Option<(u64, u64)>,
     /// Views being built, by family: the reservation's id and bytes. One build per family.
     pending: HashMap<String, (u64, u64)>,
     next_reservation: u64,
@@ -429,11 +432,6 @@ impl PredicateColumns {
 /// this many cache accesses. A hot working set that does not fit beside it (the text readers of
 /// a hybrid query) would otherwise evict it and be evicted by it on every query, losing both.
 const RECENT_ACCESSES: u64 = 1024;
-/// After the views are dropped for entries that need their room, no view is admitted for this
-/// many view lookups. Admission looks at the bytes in use, the drop at the bytes denied, and a
-/// tier that fits beside the first and not the second is rebuilt as soon as it is dropped (about
-/// four builds a second at 4 GiB beside a hybrid query's text readers, measured in round MC1d).
-const VIEW_COOLDOWN: u64 = 16 * RECENT_ACCESSES;
 impl DecodedCache {
     /// `budget` bytes in all: three eighths for the general LRU, a quarter for clusters,
     /// a sixth for resident WAL vectors, an eighth for text counts, and a twelfth shared by columns and predicates.
@@ -526,8 +524,8 @@ impl DecodedCache {
         let views = std::mem::take(&mut v.values);
         v.bytes = 0;
         v.refused = None;
-        v.dropped_at = None;
         drop(v);
+        self.entries.lock().expect("decoded cache lock").denied = None;
         // Each view's reservation releases its charge when the last query holding it is done.
         drop(views);
         self.clusters.clear();
@@ -563,14 +561,27 @@ impl DecodedCache {
     }
     /// Bytes of general entries used within the last `RECENT_ACCESSES` accesses.
     fn recent_general_bytes(&self) -> u64 {
+        self.recent_general().0
+    }
+    /// The bytes admission treats as in use by the general entries, and the window's resident
+    /// bytes alone. The drop rule counts the bytes the views denied the general LRU, which can
+    /// exceed what it holds resident; after a drop that count stands, as long as the LRU keeps
+    /// evicting recently used entries (the working set still does not fit), so admission sees the
+    /// pressure the drop saw. It lapses once a whole window passes with no such eviction.
+    fn recent_general(&self) -> (u64, u64) {
         let entries = self.entries.lock().expect("decoded cache lock");
         let clock = entries.clock;
-        entries
+        let resident: u64 = entries
             .values
             .values()
             .filter(|v| v.used + RECENT_ACCESSES >= clock)
             .map(|v| v.bytes)
-            .sum()
+            .sum();
+        let denied = entries
+            .denied
+            .filter(|(_, at)| clock < at + RECENT_ACCESSES)
+            .map_or(0, |(bytes, _)| bytes);
+        (resident.max(denied), resident)
     }
     /// What a new view may take: the view pool's budget less the general entries in use. Callers
     /// size a view that can shrink (an exact-vector cache) against this.
@@ -578,9 +589,9 @@ impl DecodedCache {
         self.view_budget.saturating_sub(self.recent_general_bytes())
     }
     /// Release every view from the pool (queries that hold one keep it, and its charge, until
-    /// they finish). A cooldown follows (`VIEW_COOLDOWN`): `reserve_view` would otherwise admit
-    /// the tier again at once, beside the entries it was dropped for.
-    fn drop_views(&self) {
+    /// they finish). `denied` (the bytes the drop saw) is remembered for admission: `reserve_view`
+    /// would otherwise admit the tier again at once, beside the entries it was dropped for.
+    fn drop_views(&self, denied: u64) {
         let mut views = self.views.lock().expect("decoded view lock");
         if views.values.is_empty() {
             return;
@@ -588,8 +599,14 @@ impl DecodedCache {
         let dropped = std::mem::take(&mut views.values);
         views.bytes = 0;
         views.refused = None;
-        views.dropped_at = Some(views.clock);
         drop(views);
+        // The working set the drop saw: what the general LRU kept resident (used lately) and what
+        // the views denied it, which are distinct entries.
+        let kept = self.recent_general().1;
+        let mut entries = self.entries.lock().expect("decoded cache lock");
+        let clock = entries.clock;
+        entries.denied = Some((denied + kept, clock));
+        drop(entries);
         drop(dropped);
     }
     /// Evict the general LRU's least recently used entries down to its current cap (after a view
@@ -722,15 +739,9 @@ impl DecodedCache {
         }
         let family = self.key(family);
         let key = self.key(key);
-        let recent = self.recent_general_bytes();
+        let recent = self.recent_general().0;
         let mut views = self.views.lock().expect("decoded view lock");
         if views.pending.contains_key(&family) {
-            return None;
-        }
-        if views
-            .dropped_at
-            .is_some_and(|at| views.clock < at + VIEW_COOLDOWN)
-        {
             return None;
         }
         if is_large(budget, bytes) {
@@ -742,18 +753,20 @@ impl DecodedCache {
                 return None;
             }
             let clock = views.clock;
-            let resident: u64 = views
+            // Every byte charged counts (resident, building, and a dropped view a query still
+            // holds), except what the install would release: this family's other resident
+            // versions, which it replaces, and views nobody used lately, which it displaces.
+            let releasable: u64 = views
                 .values
                 .iter()
                 .filter(|(k, v)| {
                     let replaced = v.family.as_deref() == Some(&family) && k.1 != key;
                     let stale = v.used + RECENT_ACCESSES < clock;
-                    !(replaced || stale)
+                    replaced || stale
                 })
                 .map(|(_, v)| v.bytes)
                 .sum();
-            let building: u64 = views.pending.values().map(|p| p.1).sum();
-            let admitted = resident + building + recent + bytes <= budget;
+            let admitted = views.held.saturating_sub(releasable) + recent + bytes <= budget;
             views.refused = (!admitted).then_some((bytes, clock, family.clone()));
             if !admitted {
                 return None;
@@ -764,6 +777,14 @@ impl DecodedCache {
         views.pending.insert(family.clone(), (id, bytes));
         views.held += bytes;
         views.sync();
+        // After the charge and inside the lock, so a slab build that began meanwhile sees it (and
+        // one that begins later is seen here): one of the two always backs off.
+        if crate::auto_recluster::blocks_views() {
+            views.pending.remove(&family);
+            views.held -= bytes;
+            views.sync();
+            return None;
+        }
         drop(views);
         let reservation = ViewReservation(Arc::new(Held {
             pool: Arc::downgrade(&self.views),
@@ -771,11 +792,6 @@ impl DecodedCache {
             id,
             bytes,
         }));
-        // After the charge, so a slab build that began meanwhile sees it (and one that begins
-        // later is seen here): one of the two always backs off.
-        if crate::auto_recluster::blocks_views() {
-            return None;
-        }
         self.trim_general();
         Some(reservation)
     }
@@ -789,8 +805,10 @@ impl DecodedCache {
         let (kept, pressed) = self.install_in(&self.entries, None, key, bytes, value, once, None);
         // A resident view holds room that entries in use need: when what it denies them in a
         // window is worth its own size, the entries win (see `pressure`).
-        if !pressed.is_empty() && self.pressure(pressed) {
-            self.drop_views();
+        if !pressed.is_empty()
+            && let Some(denied) = self.pressure(pressed)
+        {
+            self.drop_views(denied);
         }
         kept
     }
@@ -802,7 +820,7 @@ impl DecodedCache {
     /// entries churn beside its tier (a working set a little larger than the room left) stays
     /// below it however often they are fetched, while a hybrid query's hot text readers, which
     /// fill the general LRU's share, do not.
-    fn pressure(&self, denied: Vec<(Key, u64)>) -> bool {
+    fn pressure(&self, denied: Vec<(Key, u64)>) -> Option<u64> {
         let resident = self.views.lock().expect("decoded view lock").bytes;
         let mut entries = self.entries.lock().expect("decoded cache lock");
         let clock = entries.clock;
@@ -814,7 +832,8 @@ impl DecodedCache {
                 entries.pressed.2 += bytes;
             }
         }
-        resident > 0 && entries.pressed.2 >= resident.min(self.budget / 2)
+        (resident > 0 && entries.pressed.2 >= resident.min(self.budget / 2))
+            .then_some(entries.pressed.2)
     }
     /// `install` into the pool `entries` of `budget` bytes (`None`: the general LRU's current
     /// cap, read under its lock). A `family` (with its reservation's id) marks a view: it
@@ -899,8 +918,14 @@ impl DecodedCache {
                 return (value, if shared { vec![(key, bytes)] } else { vec![] });
             };
             let old = entries.values.remove(&oldest).expect("LRU entry");
-            if shared && old.used + RECENT_ACCESSES >= entries.clock {
-                pressed.push((oldest.clone(), old.bytes));
+            if old.used + RECENT_ACCESSES >= entries.clock {
+                let now = entries.clock;
+                if general && let Some((_, at)) = &mut entries.denied {
+                    *at = now;
+                }
+                if shared {
+                    pressed.push((oldest.clone(), old.bytes));
+                }
             }
             entries.bytes -= old.bytes;
             retired.push(old);
@@ -1612,21 +1637,60 @@ mod tests {
         assert!(!admits(&cache, "t", "t1", tier));
         cache.clear();
         assert!(admits(&cache, "t", "t1", tier));
-        // A pool that dropped its views admits none until the cooldown has passed, however
-        // little the general entries need by then.
+    }
+    /// The pool after a pressure drop, the tier still held by a query.
+    fn dropped(tier: u64) -> (DecodedCache, Arc<Tier>) {
         let cache = DecodedCache::new(1 << 20, 1);
+        let general = cache.general_budget();
         let kept = put(&cache, "t", "t1", tier, 9).unwrap();
         for i in 0..16 {
             cache.install(&format!("s{i}"), general / 4, Arc::new(i as u64), false);
         }
-        drop(kept);
+        assert_eq!(views(&cache), (0, 0), "the tier was dropped");
+        (cache, kept)
+    }
+    #[test]
+    fn a_dropped_tier_a_query_still_holds_still_counts_against_admission() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        let (general, budget) = (cache.general_budget(), cache.view_budget);
+        let tier = budget - general / 2;
+        let (cache, kept) = dropped(tier);
+        // Right after the drop, with no general entry left in the way, only the held tier and
+        // the denied bytes stand against a new one.
         cache.entries.lock().unwrap().values.clear();
         cache.entries.lock().unwrap().bytes = 0;
-        assert!(!admits(&cache, "t", "t1", tier), "no cooldown");
-        for _ in 0..VIEW_COOLDOWN {
-            has(&cache, "t1");
+        assert!(!admits(&cache, "t", "t2", tier), "the held tier counts");
+        assert_eq!(cache.view_bytes(), tier, "nothing was left charged");
+        // The query ends: the denied bytes still keep a tier of this size out while hot entries
+        // are being evicted, and not once a window has passed without it.
+        drop(kept);
+        assert!(!admits(&cache, "t", "t2", tier), "the pressure the drop saw");
+        for _ in 0..RECENT_ACCESSES {
+            cache.get::<u64>("nothing");
+            has(&cache, "nothing");
         }
-        assert!(admits(&cache, "t", "t1", tier), "still refused after it");
+        assert!(admits(&cache, "t", "t2", tier), "refused for good");
+    }
+    #[test]
+    fn a_tier_dropped_for_hot_entries_is_not_rebuilt_while_they_stay_hot() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        let (general, budget) = (cache.general_budget(), cache.view_budget);
+        let tier = budget - general / 2;
+        let mut builds = put(&cache, "t", "t1", tier, 0).is_some() as u32;
+        // A hot set four times the general pool, cycled: the MC1d tier-first pattern (the tier
+        // warm, hybrid readers arriving after). The tier is dropped once and offered again after
+        // every access.
+        for round in 0..8 * RECENT_ACCESSES {
+            let i = round % 16;
+            if cache.get::<u64>(&format!("h{i}")).is_none() {
+                cache.install(&format!("h{i}"), general / 4, Arc::new(i), false);
+            }
+            // Like `warm_ann`, offer it only when no tier is resident.
+            if views(&cache).1 == 0 {
+                builds += put(&cache, "t", "t1", tier, round).is_some() as u32;
+            }
+        }
+        assert!(builds <= 2, "the tier was built {builds} times");
     }
     #[test]
     fn a_vector_only_workload_does_not_drop_its_own_tier() {
