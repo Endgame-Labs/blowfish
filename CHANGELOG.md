@@ -6,7 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Fixed
 
-- **Under a 12 GiB memory limit or less, queries on a large namespace ran on the plain reader instead of the compiled tier, because the tier (0.9 GB for 2.68M 1,024-dimension rows) was held to three eighths of the decoded cache and refused.** The compiled tier now has its own pool, the whole decoded budget (a quarter of the limit), and its exact-vector cache takes what is left beside the codes. On 2.68M NQ rows at 16 clients, 8 GiB goes from 294 q/s to 1,155 and 947, and 4 GiB from 264 to 742 to 1,262, with unconstrained at 1,207 (up from 1,144 on average) and the same top 10 for 1,000 queries. Details are in [Round MC1](docs/benchmarks.md).
+- **Under a 12 GiB memory limit or less, queries on a large namespace ran on the plain reader instead of the compiled tier, because the tier (0.9 GB for 2.68M 1,024-dimension rows) was held to three eighths of the decoded cache and refused.** The compiled tier now has its own pool, the whole decoded budget (a quarter of the limit), and its exact-vector cache takes what is left beside the codes. On 2.68M NQ rows at 16 clients, 8 GiB goes from about 300 q/s to 1,489, and 4 GiB from 279 to 1,488, the same as with 24 GiB (1,482), with the same top 10 for 1,000 queries. Details are in [Round MC1](docs/benchmarks.md).
 
 ## [0.1.122] - 2026-12-03
 

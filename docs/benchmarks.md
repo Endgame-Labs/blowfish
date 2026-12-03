@@ -26394,20 +26394,22 @@ No engine here loads the whole collection before its first answer.
 
 PL1 found blowfish at 954 q/s with 16 GiB, 277 with 8 GiB, and 271 with 4 GiB, on 2.68M NQ vectors. Round MC1 (2026-12-03)
 measured why and fixed it. **The compiled tier was refused under 12 GiB, so every query took the plain reader. The tier now
-has its own pool, and the same box holds 1,155 and 947 q/s at 8 GiB and 742 to 1,262 at 4 GiB, with the same answers.**
+has its own pool, and with 8 GiB and with 4 GiB blowfish holds 1,489 q/s, the same as with 24 GiB (1,482), with the same
+answers.**
 
-**Box and method:** one on-demand `m7gd.2xlarge` (about 3 hours), PL1's harness (`bench/players/`, blowfish only, systemd
+**Box and method:** one on-demand `m7gd.2xlarge` (about 4 hours), PL1's harness (`bench/players/`, blowfish only, systemd
 scope with `MemoryMax` and no swap, engine on CPUs 0 to 5, clients on 6 and 7). The store is S3 in the same region in
-single-writer mode (so a query makes no bucket round trip), with the NVMe disk cache. The data is NQ 2,681,468 rows, 1,024
-dimensions, `f16`, cosine, loaded fresh with main at `adc6b1d` and reclustered. Probes 48, recall@10 0.9506 on every run.
-Each cap is a fresh server start with a cold disk cache, one 3,452-query warm-up pass, then the 1,000-query latency run and
-1, 4, and 16 client throughput (about 5 minutes per run). `bench/players/mc1_run.sh` is the PL1
-`run_nq.sh` flow plus memory snapshots (`memory.stat`, `smaps_rollup`, `/metrics`) around each phase. `bench/players/digest.py`
-hashes the ids and order of the first 1,000 queries' top 10 so two runs can be compared exactly.
+single-writer mode (so a strong query makes no bucket round trip), with the NVMe disk cache. The data is NQ 2,681,468 rows,
+1,024 dimensions, `f16`, cosine, loaded fresh and reclustered. Probes 48, recall@10 0.9506 on every run. Each cap is a fresh
+server start with a cold disk cache, one 3,452-query warm-up pass, then the 1,000-query latency run and 1, 4, and 16 client
+throughput (about 5 minutes per run). `bench/players/mc1_run.sh` is the PL1 `run_nq.sh` flow plus memory snapshots
+(`memory.stat`, `smaps_rollup`, `/metrics`) around each phase, and `bench/players/digest.py` hashes the ids and order of the
+first 1,000 queries' top 10 so two runs can be compared exactly. Both builds are release builds with `target-cpu=neoverse-v1`
+on the same instance: **main** is v0.1.122 (`ab080c8`) and **the fix** is the same tree plus this round's change.
 
-### Where the memory went
+### Where the memory went (diagnosis run: main `adc6b1d`, v0.1.121)
 
-| Cap | q/s at 16 (main) | cgroup peak | anon | page cache | `memory.events` max | tier |
+| Cap | q/s at 16 | cgroup peak | anon | page cache | `memory.events` max | tier |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | 24 GiB | 1,104 / 1,183 / 1,145 | 5.4 GiB | 4.8 GiB | 0.5 GiB | 0 | admitted |
 | 16 GiB | 800 | 5.5 GiB | 4.9 GiB | 0.5 GiB | 0 | admitted |
@@ -26424,9 +26426,9 @@ hashes the ids and order of the first 1,000 queries' top 10 so two runs can be c
 - **The tier gate is.** The compiled tier needs its codes (413 MB), its metadata, and an exact-vector cache of the same size
   as the codes, about 0.9 GB in all. `WarmTier::for_tier` reserved that in the general decoded LRU, which is three eighths of
   the decoded cache: 1.5 GiB at 16 GiB and above, 768 MiB at 8 GiB, and 384 MiB at 4 GiB. At 8 and 4 GiB it refused the tier
-  once and for all (`blowfish_warm_declined_total{reason="no_tier"}` 11,474), and all 11,474 queries took the plain reader
-  (`query_cpu_dispatch` "yielded" and "ready"; at 16 and 24 GiB, 8,000 ran on the compiled tier). At 24 and 16 GiB the same
-  tier is admitted, so the cliff sits between 16 and 8 GiB exactly where 0.9 GB stops fitting in three eighths of a quarter.
+  once and for all (`blowfish_warm_declined_total{reason="no_tier"}` 11,474), and every query took the plain reader
+  (`query_cpu_dispatch` "yielded" and "ready"; at 16 and 24 GiB, 8,000 ran on the compiled tier, "inline"). So the cliff sits
+  between 16 and 8 GiB, exactly where 0.9 GB stops fitting in three eighths of a quarter.
 - **The warm graph never built.** A run is about 5 minutes and the graph needs about 16 of query traffic, so no run here used
   it. Round F2 (earlier promotion) is the way it joins this table.
 
@@ -26437,41 +26439,43 @@ views (the compiled tier) with the decoded cache's whole budget (`limit / 4`, 51
 three eighths, so a tier is no longer refused for being larger than a pool that holds small entries. When the codes fit but
 the codes and a code-sized exact-vector cache do not, the cache takes what the pool has left instead of the whole tier being
 refused: the codes are what make a query fast, and an exact row that is missing only falls back to the ordinary reader.
-A tier whose codes alone do not fit is still refused. The change is in `read_cache.rs` and `warm_ann.rs`.
+A tier whose codes alone do not fit is still refused. The change is in `read_cache.rs` and `warm_ann.rs`, and the lookup in
+`inline_plan` moved to the new pool (a first build missed it, which a unit test caught; its runs are tagged `c2` and `cand` in
+`results/mc1/nq.jsonl` and are not used here).
 
-### Results with the fix (16 clients, q/s)
+### Results, main against the fix, same instance (16 clients, q/s)
 
-| Cap | main | with the fix | Fix, p50 / p90 ms | Fix, cgroup peak | `memory.events` max |
+| Cap | main (v0.1.122) | the fix | Fix, 1-client p50 / p90 ms | Fix, cgroup peak | `memory.events` max |
 | --- | ---: | ---: | --- | ---: | ---: |
-| 24 GiB | 1,104 / 1,183 / 1,145 | 1,235 / 1,180 (and 1,041 in a first build) | 10.4 / 21.8 and 9.8 / 13.5 | 5.4 to 5.5 GiB | 0 |
-| 16 GiB | 800 | 1,211 | 10.3 / 15.1 | 5.4 GiB | 0 |
-| 8 GiB | 294 / 295 | 1,155 / 947 | 10.5 / 16.7 and 9.7 / 16.2 | 5.2 GiB | 0 |
-| 4 GiB | 264 / 269 | 742 / 1,105 / 1,262 | 11.3 / 20.4, 10.6 / 21.4, and 9.9 / 14.2 | 4.0 GiB (the cap) | 783 to 1,651 |
+| 24 GiB | 1,537 / 1,507 / 1,527 | 1,457 / 1,492 / 1,430 / 1,548 | 3.5 / 3.9 | 5.4 GiB | 0 |
+| 16 GiB | 1,516 / 1,434 | 1,388 / 1,511 / 1,520 | 3.6 / 3.9 | 5.6 GiB | 0 |
+| 8 GiB | 308 / 295 | 1,505 / 1,481 / 1,481 | 3.2 / 3.5 | 5.3 GiB | 0 |
+| 4 GiB | 280 / 277 | 1,387 / 1,511 / 1,565 | 3.5 / 3.9 | 4.0 GiB (the cap) | 2,165 to 2,311 |
 
-- Against the unconstrained mean with the fix (1,207), 8 GiB holds 0.87 (the lower of its two runs, 0.78, is under the 0.8
-  line and the higher is 0.96) and 4 GiB holds 0.86 on average (its lowest run, 742, is 0.61). Against main's own unconstrained
-  mean (1,144) the 8 GiB runs are 1.01 and 0.83, and the 4 GiB runs are 0.65, 0.97, and 1.10. Unconstrained is no worse (1,207
-  against 1,144 on average).
-- Run-to-run noise at 16 clients on this box is about 10 to 15 percent, and 4 GiB is the noisiest (742 to 1,262), because it has
-  1 GiB of page cache and reclaim (`memory.events` max, the count of times the cgroup hit its limit) decides how much of the
-  exact vectors it keeps. Treat the 4 GiB row as "about 0.9 of unconstrained, sometimes 0.65".
-- **Identical results.** The digest of the top 10 ids (in order) for 1,000 queries is `b4661b62…` on main at 24 GiB (compiled
-  tier), main at 8 GiB (plain reader), and the fix at 24, 16, 8, and 4 GiB. The compiled path and the plain reader agree here,
+- **Pass:** at 8 GiB the fix holds 1,489 against 1,482 unconstrained (1.00 times, and 0.98 times main's unconstrained mean of
+  1,524), and at 4 GiB 1,488 (1.00 and 0.98 times), against targets of 0.8 and 0.6. 1-client p50 at 8 and 4 GiB goes from 7.3 and
+  7.7 ms (the plain reader) to 3.2 and 3.5 ms.
+- **Unconstrained is no worse within noise:** 1,482 on average (1,430 to 1,548) against 1,524 (1,507 to 1,537). The spread
+  between runs on this box is about 5 percent here, and 3 percent is inside it.
+- **Identical results.** The digest of the top 10 ids (in order) for 1,000 queries is `b4661b62…` on main at 24 and 8 GiB (the
+  compiled tier and the plain reader), and on the fix at 24, 16, 8, and 4 GiB. The compiled path and the plain reader agree here,
   and the fix does not change an answer.
-- **Not enough alone at 4 GiB:** with only part of the decoded budget as the view pool (five eighths), 4 GiB admitted the tier
-  with a 147 MB exact-vector cache (66k rows of the 180k that the queries reach), so half the queries declined and fell back,
-  and q/s was 380. The whole-budget pool fixes it.
+- **4 GiB is tight, not broken.** Anon is 3.2 GiB and the cgroup reached its limit 2,165 to 2,311 times (reclaiming page cache,
+  14,830 times on main), with no OOM. The exact vectors that miss the tier's cache come from the NVMe disk cache.
+- **Not enough alone at 4 GiB:** in an earlier build, with only five eighths of the decoded budget as the view pool, 4 GiB
+  admitted the tier with a 147 MB exact-vector cache (66k rows of the 180k that the queries reach), so half the queries declined
+  and fell back to the plain reader. The whole-budget pool fixes it.
 
 ### A smaller block cache, not shipped
 
-At 4 GiB with the fix, a 256 MiB heap block cache (`BLOWFISH_CACHE_MEMORY_BYTES`) gave 984 q/s against 742 with the default
-1 GiB in one pair of runs, because the block cache is the heap copy of blocks that the NVMe disk cache and the page cache
-already hold. It did nothing before the fix (363 against 380), when the tier was too small. A rule for it needs to know that
-a disk cache directory is set, which the default (`CacheConfig::default`) does not, so it is a configuration change that I
-left for a decision (hypothesis 1 in the round brief; it is worth one more round at 4 GiB and 3.5 GiB, and the cold paths need
-checking since they use that cache).
+At 4 GiB, a 256 MiB heap block cache (`BLOWFISH_CACHE_MEMORY_BYTES`) gave 984 q/s against 742 with the default 1 GiB in one
+pair of earlier-build runs, because the block cache is the heap copy of blocks that the NVMe disk cache and the page cache
+already hold. It did nothing before the pool change (363 against 380). With the final build 4 GiB already matches 24 GiB, so it
+is not needed to pass. A rule for it needs to know that a disk cache directory is set, which `CacheConfig::default` does not,
+so it would be a configuration change. I left it for a decision (hypothesis 1 in the round brief), and the cold paths use that
+cache and would need checking first.
 
-**Cost:** one `m7gd.2xlarge` for about 3 hours (about $1.60 with the root volume). Raw results are in
+**Cost:** one `m7gd.2xlarge` for about 4 hours (about $2.10 with the root volume). Raw results are in
 `bench/players/results/mc1/nq.jsonl`.
 
 ## Round SC1: a sole writer answers strong queries without the WAL probe (strong 1-client p50 falls from about 10 ms to about 3 ms, level with eventual)

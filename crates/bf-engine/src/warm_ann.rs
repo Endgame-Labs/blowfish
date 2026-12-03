@@ -150,7 +150,7 @@ pub(crate) fn inline_plan(
     };
     tiers.len() == 1
         && cache
-            .get::<WarmTier>(&tiers[0].dir.key)
+            .view::<WarmTier>(&tiers[0].dir.key)
             .is_some_and(|warm| {
                 warm.ready.load(Ordering::Acquire)
                     && warm.rows as u64
