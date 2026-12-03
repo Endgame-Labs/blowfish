@@ -46,7 +46,7 @@ opensearch|opensearch_single)
   docker rm -f nb3-os >/dev/null; sudo rm -rf "$D/data" ;;
 paradedb|paradedb_single)
   mkdir -p "$D/pg"
-  docker run -d --name nb3-pg --cpuset-cpus 0-5 --memory 24g --memory-swap 24g -p 127.0.0.1:18130:5432 \
+  docker run -d --name nb3-pg --shm-size 8g --cpuset-cpus 0-5 --memory 24g --memory-swap 24g --shm-size 8g -p 127.0.0.1:18130:5432 \
     -e POSTGRES_PASSWORD=nb3 -v "$D/pg:/var/lib/postgresql" paradedb/paradedb:latest \
     -c shared_buffers=8GB -c work_mem=64MB -c maintenance_work_mem=4GB -c max_parallel_workers=6 \
     -c max_parallel_maintenance_workers=6 -c max_worker_processes=16 -c max_connections=200 \
