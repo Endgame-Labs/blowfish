@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **`lang = de`-style filters (a fifth of the rows, correlated with the vectors) answer 4 times faster on the warm graph (298 to 1,184 queries per second at 16 clients, recall 0.982 to 0.999, p90 22.8 ms to 3.3 ms on NB1's 1M rows), and the 1-to-5 percent filters 1.2 to 1.4 times.** A filter between 1 in 8 and 1 in 3 of the rows first walks a 64-row pilot: a query whose neighbors pass gets a beam sized to its own pass rate (about 400 where it was 2,000), and one whose neighbors do not goes to the code scan, which now answers filters up to 1 in 4 of the rows instead of running its whole beam, finding too few rows, and falling to the IVF probes. The scan's screen is 1,000 rows plus 100 per wanted row where it was 5,000 (recall@10 0.9998 or better on NB1's 1 to 5 percent filters). Heat now charges each tier its own vector stage instead of the whole query's CPU once per tier, and counts a filtered query only where a graph could serve it (a page of more than 10 rows under a filter broader than 1 in 8 no longer does).
+
 ## [0.1.123] - 2026-12-03
 
 ### Changed
