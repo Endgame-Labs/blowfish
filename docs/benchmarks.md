@@ -26000,3 +26000,51 @@ so its filtered q/s on this data is unmeasured, and its answers are not identica
 lossy stop above, if Kyle accepts a recall trade. No SPEC change is needed.
 
 Cost: one m7gd.2xlarge for about 0.4 hours (about $0.25). The instance, key pair, security group, and S3 prefix are deleted.
+
+## Round F2: the warm graph never promoted in NB1, because filtered queries gave it no heat and the dwell outlasted the run (EC2): now it serves about 8 minutes after the first query
+
+*Question:* round F1 found that NB1's blowfish rows all ran IVF probes (`graph_expected=false`). Why was the warm graph never promoted, what does it take to get it serving, and how much faster is NB1 once it does? Measured on 2026-12-03 on one m7gd.2xlarge (us-west-2, Ubuntu 24.04, about 1 instance-hour, about $0.45), at main f7417df (v0.1.121) for the causes and the baseline, and at the fix for the rest. NB1's data and harness (`bench/filtered/`), 1,000,000 multilingual vectors, S3 in the same region, the namespace reclustered (32 slabs), eventual consistency (to leave SC1's per-query check out), default probes (`BLOWFISH_ANN_NPROBE` unset), the server on CPUs 0 to 5 and the clients on 6 and 7. New in the harness: `heat.py` (a steady query load that polls `/_blowfish/v1/status` for the graph), `truth_all.py` (exact unfiltered truth), and `--filters all` in `measure.py`. Raw results: `bench/filtered/results-f2.jsonl`.
+
+**Why the graph never promoted.** Three things, all in `crates/bf-engine/src/warm_graph.rs`. Row count, tier kind, the memory budget, and the forecast gate were not in the way (the reclustered 32-slab tier qualified, the build reserved 1.5 GB of 24, and the forecast cleared its threshold about 100 times over).
+1. **Filtered queries gave no heat.** `Cache::observe` returned at once for any query with `filters`, so a namespace queried only with filters never got a heat entry. NB1 queries only with filters. Measured: four clients rotating the six filters sent 15,000 queries in 60 seconds, and `hot_graphs.nb1.graphs` stayed `[]`.
+2. **The 10-minute dwell.** A tier waited `DWELL` (600 s of steady queries) before its build started, which is longer than a benchmark's whole pass over one filter.
+3. **The build, under query load.** Once started, the first Vamana pass took 313 s (182 s of it reading the source codes, 14 s CPU), the full build 377 s wall and 384 CPU seconds (the forecast's estimate is 1,000), and the calibration replay 33 s. A new user who queries unfiltered at about 800 q/s therefore waited **16 minutes** (first query, then the build at 600 s, the first-pass graph accepted at 946 s, and `usable` at about 960 s). A user who only filters waited forever.
+
+The PL1 harness has the same shape: it restarts the server for each probe setting and measures a few minutes, so the dwell never passes. I did not measure PL1's NQ separately.
+
+**What changed.** No new setting.
+- A filtered vector query now counts as heat when `k` is at most 100 (what the code scan serves). Its vector goes into the bank without the filter, so the calibration replay is unfiltered, as before.
+- The dwell is the shortest of 600 s and the time a tier's queries take to cost a quarter of its build's estimated CPU (0.001 s per row, so 250 CPU seconds at 1M rows), and never under 60 s. Quiet tiers wait the 10 minutes as before (20 queries a second at 2.4 ms each spends a quarter in 83 minutes, so the full dwell applies); a hot one on a big namespace builds in about 2 minutes. The forecast gate, the build slot, the memory budget, and the one-build-at-a-time rule are untouched.
+
+**Time to the fast path, with the fix** (same box, four clients, closed loop, from a restarted server):
+
+| Load | Build under way by | Graph usable at |
+|---|---|---|
+| Filters only (the six NB1 filters, rotating; the user NB1 never served) | 70 s | 470 s |
+| Unfiltered, about 800 q/s (usable at 960 s before) | 120 s | 480 s |
+
+Times are seconds after the first query (the polls are 10 seconds apart). Both are inside the 10-minute bar, and the second pass's finished graph was swapped in at about 500 s in the filtered run. Queries during the build take the IVF path, so a filtered-only user's p50 is 50 to 67 ms until the graph serves, then 2 to 6 ms.
+
+**NB1's filters with the graph serving** (eventual consistency, default probes, recall@10 over the 500 queries, p50 over one client, q/s over 16 clients). "Before" is the same server with no graph (restarted, no heat). Qdrant's q/s is NB1's at recall of at least 0.95.
+
+| Filter | Before: recall | Before: p50 ms | Before: q/s | After: recall | After: p50 ms | After: q/s | After over before | Qdrant q/s |
+|---|---|---|---|---|---|---|---|---|
+| none | | | | 0.995 | 1.8 | 3,025 | | |
+| len_bucket < 50 (50%) | 0.998 | 14.0 | 156 | 0.997 | 3.1 | 1,378 | 8.8 times | 2,169 |
+| lang = de (20%) | 1.000 | 25.6 | 72 | 0.983 | 6.3 | 305 | 4.2 times | 1,978 |
+| bucket < 50 (5.1%) | 1.000 | 52.8 | 38 | 1.000 | 2.0 | 1,830 | 48 times | 4,191 |
+| bucket < 10 (1.1%) | 1.000 | 39.2 | 46 | 1.000 | 1.7 | 2,946 | 64 times | 5,461 |
+| bucket = 7 (0.1%) | 1.000 | 3.2 | 494 | 1.000 | 1.0 | 6,126 | 12 times | 8,126 |
+| lang = de and bucket < 50 (1.0%) | 1.000 | 15.5 | 135 | 1.000 | 1.7 | 3,123 | 23 times | 4,040 |
+
+The unpatched binary, promoted by unfiltered heat, measured within 3 percent of these on the six filters, and 2,687 q/s unfiltered, 11 percent under 3,025 (`results-f2.jsonl`, tag `f2-graph-heat-unfiltered`), so the graph's speed does not depend on which queries heated it.
+
+**Against the pass bars.**
+- Serves within 10 minutes of indexing finishing under steady load: **met** (about 8 minutes, filtered or unfiltered).
+- Filtered q/s at 16 clients at recall 0.95 reaching Qdrant's NB1 number on 3 of 6 filters: **not met** (none; the closest are `lang = de and bucket < 50` at 77 percent and `bucket = 7` at 75 percent). Reaching 2 times today's: **met on all six** against the default server, 4.2 to 64 times. Against NB1's hand-tuned blowfish rows (nprobe 4 or 8, strong consistency) the gain is smaller (1.4, 2.0, 7, 5.6, and 4.3 times on five filters), and **`lang = de` is slower than the tuned IVF row** (305 against 1,298 q/s at recall 0.98): the filter selects 20 percent, so it goes to the post-filtered walk (above 12.5 percent), and the 80 percent of queries whose language differs find fewer than ten allowed rows in the beam and fall back to the default-probe IVF after the wasted walk (p90 28.6 ms). That is the next thing to fix, not done here.
+- No regression on cold paths: the change does not touch them (it is the heat bookkeeping and one dwell rule); unfiltered speed on the same box was 2,687 and 3,025 q/s in the two runs.
+- M4: the change is scheduling only, so I ran the one M4 job as the warm graph's unit tests, not a q/s comparison: `cargo test --release -p bf-engine --lib warm_graph` on gizmo passes (70 passed, 1 ignored). The full debug workspace tests are in the done message.
+
+Tests: `a_tier_whose_queries_cost_a_quarter_of_its_build_dwells_only_the_minimum` and `filtered_queries_count_as_heat` (in `warm_graph/tests.rs`); the 70 warm graph tests pass.
+
+Cost: one m7gd.2xlarge for 57 minutes (about $0.45). The instance, volume, key pair, security group, and S3 prefix are deleted.

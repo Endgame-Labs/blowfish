@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A namespace that is queried only with filters now gets its warm graph, and a hot one gets it in about 8 minutes instead of 16 (or never).** Filtered vector queries (up to `top_k` 100) now count as heat, and the 10-minute heat dwell ends early (never under 60 s) once a tier's queries have cost a quarter of its build's estimated CPU. On 1M multilingual 1,024-d vectors, filtered queries at 16 clients ran 4 to 64 times faster than the same server before it had a graph (for example 1,830 against 38 q/s at a 5 percent filter), with recall unchanged to within 0.02. Quiet namespaces wait the full 10 minutes as before. No new setting.
+
 ## [0.1.121] - 2026-12-02
 
 ### Changed
