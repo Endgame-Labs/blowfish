@@ -439,6 +439,14 @@ async fn cold_ann_has_three_read_stages_no_heads_and_warm_queries_hit_cache() {
     assert_eq!(backend.heads.load(Ordering::SeqCst), 0);
     assert_eq!(backend.waves.load(Ordering::SeqCst), 3);
     assert!(cold.performance.cache_hit_ratio < 1.0);
+    // This namespace has no tier and one small segment, so its second query builds the resident
+    // exact-scan block (Round ST1), reading what the first query's plan did not. The third and
+    // later queries are pure memory hits.
+    let request =
+        serde_json::from_value(json!({"rank_by":["vector","ANN",docs[0]["vector"]],"top_k":10}))
+            .unwrap();
+    let built = engine.query("stages", request).await.unwrap();
+    assert_eq!(cold.result.rows, built.result.rows);
     let reads = backend.ranges.lock().unwrap().len();
     let request =
         serde_json::from_value(json!({"rank_by":["vector","ANN",docs[0]["vector"]],"top_k":10}))
