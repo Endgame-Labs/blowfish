@@ -503,6 +503,16 @@ impl Storage {
     pub fn mode(&self) -> StorageMode {
         self.0.mode
     }
+    /// Whether this process is the one writer of the prefix, by contract: the store runs in
+    /// single-writer mode (so no other process appends to the WAL; others only read, with
+    /// `read_only`), this process may write, and its writer heartbeat is still being refreshed
+    /// (a failed refresh means another writer may have taken over, so the claim is withdrawn).
+    /// A reader may then treat everything this process committed as the whole log.
+    pub fn is_sole_writer(&self) -> bool {
+        self.0.mode == StorageMode::SingleWriter
+            && !self.0.read_only
+            && self.0.healthy.load(Ordering::Acquire)
+    }
     /// Whether writes are disabled.
     pub fn is_read_only(&self) -> bool {
         self.0.read_only

@@ -8,6 +8,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **A node with 10,000 tenants (987K rows, a Zipf-like mix of 20 to 3,000 rows each) has every row in a segment 140 s after a load ends instead of 259K of them after 40 minutes, holds 1.0 GB of RSS after indexing instead of 7.3 GB, and answers a tenant's first query as fast as a repeat (long-tail p90 14 ms instead of 63 ms), because the indexer works on namespaces concurrently instead of one at a time.** The sweep did every step for one namespace at a time (about two dozen dependent object-store round trips for a 40-row namespace, and every namespace's garbage collection inline every 60 s), so it was a single request stream. Now each namespace's work runs in its own task, at most one at a time per namespace so its publications stay in order, with as many tasks as the store's connection budget allows (`fetch_concurrency` divided by the 8 requests a pass has in flight at its peak, 64 by default) and a memory budget on the tails they build (`max_unindexed_bytes`, so a large namespace builds under the bound it always had). Namespaces with work go first; an idle namespace is checked for another writer with one HEAD of the next WAL slot, at most 100 a second in total (it was a whole pass of requests per namespace per sweep), and garbage collection is spread over its half-retention round. A pass reads without admitting to the block caches (it reads each segment once and then retires it), which kept 2 GB of one-pass blocks out of memory at 10,000 tenants. After a namespace of at most 1,024 rows is first indexed, one nearest-neighbor query (and one text query) warms the **disk** block cache only (nothing enters memory), so a first query costs one round trip instead of three; without a disk cache nothing is primed. No setting changes. New metrics: `blowfish_indexer_visits_total{class}` and `blowfish_indexer_passes_total`. Measured on one m7gd.2xlarge with real S3 and NB3's dataset; ingest and warm queries of a single namespace are unchanged (Round MT1 in `docs/benchmarks.md`).
 
+## [0.1.122] - 2026-12-03
+
+### Changed
+
+- A single-writer server answers strong-consistency queries from its in-memory state, with no request to the bucket, while that state was committed or refreshed in the last 5 seconds. Strong 1-client p50 falls by one bucket round trip (about 8 ms in-region) and is within noise of eventual. Read-only replicas and multi-writer servers still probe the WAL on every strong query.
+
 ## [0.1.121] - 2026-12-02
 
 ### Changed
@@ -878,7 +884,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.121...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.122...HEAD
+[0.1.122]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.122
 [0.1.121]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.121
 [0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120
 [0.1.119]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.119
