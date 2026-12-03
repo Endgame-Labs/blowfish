@@ -26628,6 +26628,91 @@ cache and would need checking first.
 **Cost:** one `m7gd.2xlarge` for about 4 hours (about $2.10 with the root volume). Raw results are in
 `bench/players/results/mc1/nq.jsonl`.
 
+## Round MC1b: the compiled tier's pool after review, and a tier beside BM25 at 4 GiB (EC2, Graviton3)
+
+The review of MC1 found that the tier's new pool added a second decoded budget (about twice the planned memory), that two large tiers
+in one process evict each other, that an old tier version lingers after a reindex, and that `compiled_benchmark` looked in the wrong
+pool. Merging with H1 (which fixed the text readers and the tier evicting each other in one LRU) then showed a fifth problem the
+review could not have seen: **with the tier in its own pool, the tier and a hot set of text readers no longer compete, so both stay
+resident, and in a 4 GiB cgroup BM25 plus hybrid (BM25 and vector, RRF) on the 2.68M-row NQ namespace was killed by the kernel
+twice** (anonymous memory 3.9 and 3.8 GiB at the kill; the same run without the tier ends at 3.1 to 3.6 GiB, and the tier adds about 0.8 GB).
+
+**Box and method:** one on-demand `m7gd.2xlarge` (about 2 hours 10 minutes), the MC1 harness (`bench/players/mc1_run.sh`: systemd
+scope with `MemoryMax`, no swap, engine on CPUs 0 to 5, clients on 6 and 7, S3 in the same region in single-writer mode, a cold NVMe
+disk cache for each run) on one store loaded with NB2's loader: `title` and `text` full-text, a `[1024]f16` cosine `vector`, and
+`popularity`, 2,681,468 rows, reclustered (32 slabs). So vector runs here are not MC1's vector-only store, and their top-10 digest
+(`d81fccc4…`) differs from MC1's; it is the same for every run below. BM25 and hybrid use `bench/hybrid/measure.py` (`bench/players/mc1b_hybrid.sh`:
+400 latency and 1,000 throughput queries at 16 clients, ids only, 50 candidates from each leg for hybrid). Both builds are release
+builds with `target-cpu=neoverse-v1` on that instance: **main** is `1bb673d` (H1 and v0.1.122) and **the fix** is this branch at
+the commit before main's v0.1.123 merge. (v0.1.123's changes, an ordered shutdown and the ID-only fast path, do not touch the cache.)
+
+### What changed
+
+- **One allowance, and the pool counts as memory (review item 1).** The view pool is the decoded cache's whole budget, as in MC1 (a
+  tier does not fit in less at 4 GiB), but it is no longer a hidden second budget. I chose option (b), charging the pool's
+  **resident bytes** (not its nominal size) to the warm graph's foreground memory and subtracting them in `slab_rows`. Charging the
+  nominal budget would have taken 2 GiB at 8 GiB and 1 GiB at 4 GiB from boxes that hold no tier at all: a slab build at 4 GiB would
+  get 43,000 rows against its 50,000-row floor and never run, and the warm graph would lose most of its headroom at 8 and 16 GiB.
+  Option (a) would have left 0.1 GiB for clusters and text at 4 GiB (a tier needs 0.84 GB of a 1 GiB budget). On top of that, the
+  general LRU and the view pool now share one allowance of `view_budget`: the general LRU's cap is the smaller of its own
+  three eighths and the allowance less the views resident, a tier is admitted only beside the general entries used in the last 1,024
+  accesses, and the exact-vector cache is sized against what is left.
+- **A tier gives way to hot entries (the 4 GiB kill).** Admission alone was not enough, because a cold start admits the tier before
+  the readers arrive (second draft, `f2h4`, still killed). Now a general-LRU insert that would evict an entry used lately, or find no
+  room, because a view holds part of the allowance drops the views, and none is admitted again for 16,384 view-pool accesses.
+  A view helps one query shape and the entries are another's working set, and a small cgroup holds one of them. It never fires where
+  the pools fit (8 GiB and up).
+- **No thrash (item 2).** H1's quarter-of-the-pool recency rule is in the view pool, parameterized on `(entries, budget)`, and
+  `admits_view` checks the view pool (never the general pool alone), with its own `refused` memo per pool family. Two tiers larger than
+  half the pool: the one in use stays, and the other is not built (`two_tiers_larger_than_half_the_pool_do_not_thrash`).
+- **A new version replaces its predecessor (item 3).** A view carries a family (the attribute, in its namespace's scope); installing a
+  version drops the family's other versions at once, and admission counts their bytes as free, so a reindex does not wait 1,024
+  accesses behind the old tier (`a_new_tier_version_replaces_its_predecessor_at_once`).
+- **Dead code gone (one way per thing).** H1's large-view rule in the general LRU, `admits`, and the general-pool check in
+  `insert_once` are deleted: nothing large goes there now. `compiled_benchmark` reads `get_view` (item 4).
+
+### Results, same instance, paired (16 clients, q/s)
+
+| Cap | main (v0.1.122 + H1) | the fix | Fix 1-client p50 / p90 ms | Fix anon / peak | `oom_kill` |
+| --- | ---: | ---: | --- | --- | ---: |
+| 24 GiB | 1,461 / 1,538 | 1,513 / 1,513 | 3.2 / 3.4 | 5.2 GiB / 10.4 GiB | 0 |
+| 8 GiB | not run (300 in MC1) | 1,512 / 1,527 | 3.2 / 3.5 | 4.9 GiB / 8.0 GiB (the cap) | 0 |
+| 4 GiB | 268 | 1,520 / 1,487 | 3.3 / 3.6 | 3.3 to 3.5 GiB / 4.0 GiB (the cap) | 0 |
+
+- **Speed bars:** at 8 GiB the fix holds 1.00 times its own unconstrained run (1,520 against 1,513), and at 4 GiB 0.99 times
+  (1,504 against 1,513), against targets of 0.8 and 0.6. **Unconstrained is no worse:** 1,513 against main's 1,499, inside the
+  5 percent spread between runs on this box.
+- **Answers:** the top-10 digest of the first 1,000 queries is `d81fccc4…` on every run, main and fix, at 24, 8, and 4 GiB.
+- Two earlier drafts of the pool change (the resident-bytes charge alone, and the allowance without the drop) gave 1,488 and 1,413 at
+  8 and 4 GiB, and 1,455 and 1,538; those runs are tagged `fix*` and `f2*` in `results/mc1b/nq.jsonl` and are not used above.
+
+### BM25 and hybrid at 4 GiB (the kill, and the bar)
+
+| Run | BM25 p50 / p90 ms | BM25 q/s | Hybrid p50 / p90 ms | Hybrid q/s | nDCG@10 hybrid | `oom_kill`, anon at end |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| main | 50.9 / 75.1; 48.4 / 73.2 | 39.4; 42.3 | 87.2 / 127.0; 83.8 / 119.4 | 25.8; 25.2 | 0.5199 | 0; 3.1 and 3.6 GiB |
+| first draft (view pool, no allowance) | 44.0 | | killed in the hybrid pass | | | 1, anon 3.9 GiB at the kill |
+| second draft (allowance, no drop) | 44.6 | | killed in the hybrid pass | | | 1, anon 3.8 GiB at the kill |
+| **the fix** | 47.7 / 70.1; 48.5 / 75.1 | 44.8; 43.3 | 76.8 / 108.3; 81.7 / 116.9 | 26.2; 26.1 | 0.5199 | 0; 3.6 and 3.3 GiB |
+
+- **No OOM, and no loss:** BM25 is 43 to 45 q/s against main's 39 to 42 (within noise, and the fix is not lower), and hybrid is
+  26.1 to 26.2 against 25.2 to 25.8. nDCG@10 and recall are equal to the digit. The tier is built at cold start, dropped when the
+  readers arrive (`blowfish_warm_declined_total{reason="no_tier"}` 6,281 at the end), and not rebuilt, so the hybrid
+  runs on the plain reader exactly as main does. At 8 GiB and up the tier and the readers both fit and nothing is dropped.
+- **4 GiB is still tight, not broken:** the cgroup reaches its limit (`memory.events` `max` 242,000 to 399,000 reclaims, against 195,000
+  to 358,000 on main) with no kill. Only the block cache, a heap copy of blocks that the NVMe disk cache and the page cache already
+  hold, could give the tier real room beside the readers; MC1's note on a smaller block cache still stands.
+
+### Not done
+
+- A slab build that starts before a tier is admitted can overshoot by up to the tier: `slab_rows` subtracts the views resident when
+  it starts. Builds and tiers are not gated against each other beyond the warm graph's overcommit check.
+- Hybrid at 8 GiB was not measured (the readers and tier fit there by the arithmetic above); only 4 GiB was.
+
+**Cost:** one `m7gd.2xlarge` for about 2 hours 10 minutes (about $1.20 with the root volume), terminated, with its key pair and security
+group deleted and its S3 prefix emptied. Raw results are in `bench/players/results/mc1b/` (`nq.jsonl` for the vector runs by tag,
+`hybrid.jsonl` for BM25 and hybrid).
+
 ## Round H1: BM25 and hybrid (BM25 plus vector, RRF) on BEIR NQ 2.68M, local: the decoded cache was evicting the text readers on every query
 
 NB2 (m7gd.2xlarge, S3 strong) found two losses on BEIR NQ with `title` and `text` full-text and 1,024-dimension f16 vectors, id only,
