@@ -47,6 +47,10 @@ pub(crate) struct DecodedCache {
     fence: Fence,
     budget: u64,
     entries: Arc<Mutex<Entries>>,
+    /// Complete resident views (a compiled ANN tier is hundreds of megabytes): their own LRU, so
+    /// a view is not refused for being larger than the general LRU's share. See [`Self::new`].
+    view_budget: u64,
+    views: Arc<Mutex<Entries>>,
     /// Keys are relative to a storage view, so each view prefixes its own scope.
     scope: String,
     pub workers: Arc<Semaphore>,
@@ -337,6 +341,11 @@ impl DecodedCache {
     /// `budget` bytes in all: three eighths for the general LRU, a quarter for clusters,
     /// a sixth for resident WAL vectors, an eighth for text counts, and a twelfth shared by columns and predicates.
     /// Predicates protect up to a quarter of that pool; columns borrow unused bytes.
+    ///
+    /// Complete resident views get their own pool of the whole `budget`, because a resident
+    /// view answers a query without decoding clusters or keeping general entries, and one for a
+    /// 2.7 million row namespace needs about 0.9 GB: more than the general LRU's three eighths in
+    /// a cgroup under 12 GiB. The pool fills only while a view exists.
     pub fn new(budget: u64, workers: usize) -> Self {
         let (clusters, columns, vectors, text) = (budget / 4, budget / 12, budget / 6, budget / 8);
         let fence = Fence::default();
@@ -344,6 +353,8 @@ impl DecodedCache {
             fence: fence.clone(),
             budget: budget - clusters - columns - vectors - text,
             entries: Arc::new(Mutex::new(Entries::default())),
+            view_budget: budget,
+            views: Arc::new(Mutex::new(Entries::default())),
             scope: String::new(),
             workers: Arc::new(Semaphore::new(workers.max(1))),
             clusters: Arc::new(
@@ -393,6 +404,8 @@ impl DecodedCache {
             fence: self.fence.clone(),
             budget: self.budget,
             entries: self.entries.clone(),
+            view_budget: self.view_budget,
+            views: self.views.clone(),
             scope: scope.to_owned(),
             workers: self.workers.clone(),
             clusters: self.clusters.clone(),
@@ -411,6 +424,12 @@ impl DecodedCache {
         let mut e = self.entries.lock().expect("decoded cache lock");
         e.values.clear();
         e.bytes = 0;
+        drop(e);
+        let mut v = self.views.lock().expect("decoded view lock");
+        let views = std::mem::take(&mut v.values);
+        v.bytes = 0;
+        drop(v);
+        drop(views);
         self.clusters.clear();
         self.columns.clear();
         self.tail_vectors.clear();
@@ -431,6 +450,31 @@ impl DecodedCache {
         let entry = entries.values.get_mut(&(TypeId::of::<T>(), key))?;
         entry.used = used;
         entry.value.clone().downcast().ok()
+    }
+    /// Bytes of the general LRU (the part of the decoded budget that is not a named pool).
+    #[cfg(test)]
+    pub(crate) fn general_budget(&self) -> u64 {
+        self.budget
+    }
+    /// A resident view of the current scope, or `None`.
+    pub(crate) fn view<T: Any + Send + Sync>(&self, key: &str) -> Option<Arc<T>> {
+        let key = self.key(key);
+        let mut views = self.views.lock().expect("decoded view lock");
+        views.clock += 1;
+        let used = views.clock;
+        let entry = views.values.get_mut(&(TypeId::of::<T>(), key))?;
+        entry.used = used;
+        entry.value.clone().downcast().ok()
+    }
+    /// Reserve a complete resident view of `bytes` atomically (see [`Self::view_budget`]);
+    /// concurrent callers share one winner. A view larger than the pool is not kept.
+    pub(crate) fn install_view<T: Any + Send + Sync>(
+        &self,
+        key: &str,
+        bytes: u64,
+        value: Arc<T>,
+    ) -> Arc<T> {
+        self.install_in(&self.views, self.view_budget, key, bytes, value, true)
     }
     fn insert<T: Any + Send + Sync>(&self, key: &str, bytes: u64, value: Arc<T>) {
         self.install(key, bytes, value, false);
@@ -482,12 +526,24 @@ impl DecodedCache {
         value: Arc<T>,
         once: bool,
     ) -> Arc<T> {
-        if bytes > self.budget || self.budget == 0 {
+        self.install_in(&self.entries, self.budget, key, bytes, value, once)
+    }
+    /// `install` into the pool `entries` of `budget` bytes.
+    fn install_in<T: Any + Send + Sync>(
+        &self,
+        entries: &Mutex<Entries>,
+        budget: u64,
+        key: &str,
+        bytes: u64,
+        value: Arc<T>,
+        once: bool,
+    ) -> Arc<T> {
+        if bytes > budget || budget == 0 {
             return value;
         }
         let mut retired = Vec::new();
         let key = self.key(key);
-        let mut entries = self.entries.lock().expect("decoded cache lock");
+        let mut entries = entries.lock().expect("decoded cache lock");
         if self.fence.stale() {
             return value;
         }
@@ -503,7 +559,7 @@ impl DecodedCache {
             entries.bytes -= old.bytes;
             retired.push(old);
         }
-        while entries.bytes > self.budget - bytes {
+        while entries.bytes > budget - bytes {
             let oldest = entries
                 .values
                 .iter()
@@ -728,6 +784,26 @@ pub(crate) fn insert_once<T: Any + Send + Sync>(key: &str, bytes: u64, value: T)
         return None;
     }
     Some(context.cache.install(key, bytes, Arc::new(value), true))
+}
+
+/// Bytes the current query's cache keeps for complete resident views (zero outside a query).
+pub(crate) fn view_capacity() -> u64 {
+    context().map_or(0, |c| c.cache.view_budget)
+}
+/// The resident view `key`, if one is held.
+pub(crate) fn get_view<T: Any + Send + Sync>(key: &str) -> Option<Arc<T>> {
+    let context = context()?;
+    let value = context.cache.view(key)?;
+    context.stats.record_memory_hit(0);
+    Some(value)
+}
+/// Reserve a complete resident view atomically; `None` outside a query or when it cannot fit.
+pub(crate) fn insert_view<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> Option<Arc<T>> {
+    let context = context()?;
+    if bytes > context.cache.view_budget || context.cache.view_budget == 0 {
+        return None;
+    }
+    Some(context.cache.install_view(key, bytes, Arc::new(value)))
 }
 
 /// A generation-fenced predicate, isolated from large dictionary admission in the general LRU.

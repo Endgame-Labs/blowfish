@@ -28,3 +28,10 @@ heading and do not edit another round's.
 The harness is `bench/nq/` (vectors; loaders `qdrant.py`, `lance.py`, `opensearch.py`, `paradedb.py`) and
 `bench/players/` (`engines.sh`, `capped.sh`, `bf_serve.sh`, `run_nq.sh`, `bm25.py`, `upsert.py`, and `cold.py`).
 Results are in `docs/benchmarks.md`, section "PL1".
+
+## MC1: throughput under a memory cap
+
+`mc1_run.sh LABEL MEM_GIB [VAR=val ...]` starts blowfish in a cgroup of `MEM_GIB` (cold disk cache), runs a warm-up pass, the
+latency and throughput parts, and a result digest (`digest.py`), and keeps the metrics, `memory.stat`, and `smaps_rollup` of
+each phase in `~/results/mc1/LABEL/`. It reads `~/.pl_env` (`PL_BUCKET`, `PL_PREFIX`, `BLOWFISH_SINGLE_WRITER=true`); wait 35
+seconds between runs, because single-writer mode keeps its lease for 30. Results are in `docs/benchmarks.md`, "Round MC1".

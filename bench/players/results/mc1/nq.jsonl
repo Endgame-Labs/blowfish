@@ -1,0 +1,42 @@
+{"tag": "base-24g-warmup", "at": "2026-12-03T07:30:58", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "base-24g-main", "at": "2026-12-03T07:31:52", "latency_ms": {"p50": 9.4, "p90": 12.4, "p95": 17.3, "p99": 25.0, "mean": 10.2, "max": 56.3}, "qps": {"1": 84.0, "4": 226.3, "16": 1103.8}}
+{"tag": "base-16g-warmup", "at": "2026-12-03T07:33:33", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "base-16g-main", "at": "2026-12-03T07:34:24", "latency_ms": {"p50": 9.4, "p90": 12.0, "p95": 13.0, "p99": 21.2, "mean": 9.9, "max": 237.7}, "qps": {"1": 87.6, "4": 337.3, "16": 799.8}}
+{"tag": "base-8g-warmup", "at": "2026-12-03T07:36:03", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "base-8g-main", "at": "2026-12-03T07:36:51", "latency_ms": {"p50": 10.8, "p90": 21.6, "p95": 25.6, "p99": 32.5, "mean": 12.9, "max": 230.9}, "qps": {"1": 77.5, "4": 195.4, "16": 293.8}}
+{"tag": "base-4g-warmup", "at": "2026-12-03T07:38:46", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "base-4g-main", "at": "2026-12-03T07:39:35", "latency_ms": {"p50": 10.7, "p90": 24.8, "p95": 29.7, "p99": 46.2, "mean": 14.5, "max": 286.0}, "qps": {"1": 32.5, "4": 143.1, "16": 263.9}}
+{"tag": "cand1-8g-warmup", "at": "2026-12-03T07:48:15", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "cand1-8g-main", "at": "2026-12-03T07:49:04", "latency_ms": {"p50": 10.6, "p90": 16.3, "p95": 20.4, "p99": 34.5, "mean": 12.2, "max": 223.2}, "qps": {"1": 81.1, "4": 361.4, "16": 1290.3}}
+{"tag": "cand1-4g-warmup", "at": "2026-12-03T07:50:57", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "cand1-4g-main", "at": "2026-12-03T07:51:49", "latency_ms": {"p50": 9.6, "p90": 13.1, "p95": 19.9, "p99": 36.2, "mean": 11.1, "max": 225.7}, "qps": {"1": 35.3, "4": 206.1, "16": 380.3}}
+{"tag": "cand1-24g-warmup", "at": "2026-12-03T07:54:24", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "cand1-24g-main", "at": "2026-12-03T07:55:13", "latency_ms": {"p50": 10.6, "p90": 15.2, "p95": 18.0, "p99": 31.9, "mean": 11.8, "max": 228.9}, "qps": {"1": 88.8, "4": 332.2, "16": 1041.2}}
+{"tag": "cand1-4g-blk256-warmup", "at": "2026-12-03T07:58:39", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "cand1-4g-blk256-main", "at": "2026-12-03T07:59:32", "latency_ms": {"p50": 9.8, "p90": 17.7, "p95": 22.0, "p99": 33.1, "mean": 11.5, "max": 87.4}, "qps": {"1": 32.7, "4": 213.6, "16": 362.7}}
+{"tag": "cand2-4g-warmup", "at": "2026-12-03T08:05:03", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "cand2-4g-main", "at": "2026-12-03T08:06:02", "latency_ms": {"p50": 11.3, "p90": 20.4, "p95": 25.3, "p99": 40.6, "mean": 13.4, "max": 232.8}, "qps": {"1": 83.8, "4": 335.2, "16": 741.7}}
+{"tag": "cand2-4g-blk256-warmup", "at": "2026-12-03T08:08:03", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "cand2-4g-blk256-main", "at": "2026-12-03T08:09:00", "latency_ms": {"p50": 10.7, "p90": 16.5, "p95": 22.9, "p99": 39.5, "mean": 12.7, "max": 227.1}, "qps": {"1": 80.1, "4": 321.7, "16": 984.4}}
+{"tag": "c2-24g-warmup", "at": "2026-12-03T08:11:09", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "c2-24g-main", "at": "2026-12-03T08:12:03", "latency_ms": {"p50": 10.4, "p90": 21.8, "p95": 29.4, "p99": 57.9, "mean": 13.6, "max": 232.5}, "qps": {"1": 79.2, "4": 358.6, "16": 1234.8}}
+{"tag": "c2-16g-warmup", "at": "2026-12-03T08:14:00", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "c2-16g-main", "at": "2026-12-03T08:14:54", "latency_ms": {"p50": 10.3, "p90": 15.1, "p95": 20.2, "p99": 27.7, "mean": 11.5, "max": 68.1}, "qps": {"1": 88.7, "4": 338.8, "16": 1211.3}}
+{"tag": "c2-8g-warmup", "at": "2026-12-03T08:16:46", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "c2-8g-main", "at": "2026-12-03T08:17:41", "latency_ms": {"p50": 10.5, "p90": 16.7, "p95": 21.1, "p99": 27.8, "mean": 11.7, "max": 61.3}, "qps": {"1": 82.4, "4": 362.5, "16": 1155.3}}
+{"tag": "c2-4g-warmup", "at": "2026-12-03T08:19:36", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "c2-4g-main", "at": "2026-12-03T08:20:32", "latency_ms": {"p50": 10.6, "p90": 21.4, "p95": 27.4, "p99": 47.4, "mean": 13.2, "max": 95.2}, "qps": {"1": 83.8, "4": 360.9, "16": 1105.2}}
+{"tag": "c2r-8g-warmup", "at": "2026-12-03T08:22:28", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "c2r-8g-main", "at": "2026-12-03T08:23:21", "latency_ms": {"p50": 9.7, "p90": 16.2, "p95": 20.5, "p99": 34.2, "mean": 11.4, "max": 219.2}, "qps": {"1": 81.5, "4": 348.3, "16": 947.4}}
+{"tag": "c2r-4g-warmup", "at": "2026-12-03T08:25:17", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "c2r-4g-main", "at": "2026-12-03T08:26:10", "latency_ms": {"p50": 9.9, "p90": 14.2, "p95": 20.2, "p99": 26.4, "mean": 11.2, "max": 285.3}, "qps": {"1": 92.0, "4": 349.2, "16": 1262.3}}
+{"tag": "c2r-24g-warmup", "at": "2026-12-03T08:28:01", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "c2r-24g-main", "at": "2026-12-03T08:28:53", "latency_ms": {"p50": 9.8, "p90": 13.5, "p95": 16.6, "p99": 31.7, "mean": 11.0, "max": 221.0}, "qps": {"1": 91.1, "4": 340.8, "16": 1179.9}}
+{"tag": "b2-24g-warmup", "at": "2026-12-03T08:33:41", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "b2-24g-main", "at": "2026-12-03T08:34:31", "latency_ms": {"p50": 10.4, "p90": 14.5, "p95": 18.7, "p99": 29.9, "mean": 11.7, "max": 228.3}, "qps": {"1": 87.5, "4": 298.8, "16": 1182.6}}
+{"tag": "b2-8g-warmup", "at": "2026-12-03T08:36:25", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "b2-8g-main", "at": "2026-12-03T08:37:18", "latency_ms": {"p50": 10.9, "p90": 23.4, "p95": 27.7, "p99": 52.3, "mean": 14.3, "max": 391.4}, "qps": {"1": 77.1, "4": 189.0, "16": 295.0}}
+{"tag": "b2-4g-warmup", "at": "2026-12-03T08:39:29", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "b2-4g-main", "at": "2026-12-03T08:40:22", "latency_ms": {"p50": 11.1, "p90": 22.6, "p95": 27.1, "p99": 34.5, "mean": 13.5, "max": 64.5}, "qps": {"1": 32.2, "4": 147.4, "16": 269.1}}
+{"tag": "b2-24g-warmup", "at": "2026-12-03T08:43:50", "quality": {"recall10_exact": 0.9506, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452}}
+{"tag": "b2-24g-main", "at": "2026-12-03T08:44:39", "latency_ms": {"p50": 9.6, "p90": 14.1, "p95": 16.4, "p99": 21.7, "mean": 10.5, "max": 70.8}, "qps": {"1": 89.2, "4": 360.4, "16": 1144.6}}
