@@ -26175,3 +26175,39 @@ No engine here loads the whole collection before its first answer.
 2. **Memory caps:** throughput drops from 966 to 277 q/s at 8 GiB and stays there at 4 GiB, and it needs about 10 GiB of cgroup unconstrained here.
 3. **Warm BM25:** 10 ms p50 versus 1.7 ms for OpenSearch and 1.2 ms for Qdrant.
 4. **Upsert:** 112 ms p50 against 2 to 25 ms for the local-disk engines (a design cost; the p90 of 285 ms is worth a look).
+
+## G55: NEON for the RaBitQ query-table build, transpose, and batched dots (measure only; stopped at step 1)
+
+Round G55 (2026-12-03) asked whether NEON versions of the query-side RaBitQ kernels would lift warm IVF q/s on Graviton.
+I measured on an Apple M4 (gizmo) and on one on-demand `c7g.xlarge` (Graviton3, Neoverse V1, Ubuntu 24.04, about 12
+minutes, terminated, bucket prefix and run directories deleted). Everything is a micro-benchmark of the kernel in
+isolation at 1,024 dimensions; the harnesses are ignored tests (`g55_bench`, `g55_fast_bench`, and `g55_scan`) in
+`bf-vector`.
+
+| Kernel (1,024 dims) | Scalar today | NEON | M4 | Graviton3 |
+| --- | --- | --- | ---: | ---: |
+| `PlaneQuery::reset` (quantize, transpose, sums) | scalar | NEON, bit-identical | 2.3 to 3.1 us to 1.0 to 1.2 us | 5.5 us to 2.4 us |
+| `dots`, one row at a time (what ships) | 35 ns/row (M4), 113 ns/row (G3) | `signed_dot_neon` | 14 ns/row | 41 ns/row |
+| `dots`, two rows per pass, plane loads shared | | prototype | 13 ns/row | 30 ns/row |
+| `dots`, four rows per pass, byte-combined planes | | prototype | 15.6 ns/row | 33 ns/row |
+| `Tables::block_sums` (fast scan) | 45 ns/row (M4), 131 ns/row (G3) | `block_sums_neon` (ships) | 3.2 ns/row | 8.0 ns/row |
+| `FastQuery::reset` / `new` / `build_fine` | auto-vectorized | none needed | 3.1 / 2.1 / 2.3 us | 4.8 / 4.9 / 6.8 us |
+
+Findings:
+- `reset` is 2.2 times faster with NEON, but it runs once per probed cluster (or section) and costs about 2 to 5 us on
+  Graviton. At 48 probes that is about 0.1 to 0.25 ms of a query that burns about 6 ms of CPU: at most 2 to 4 percent
+  before the gain, so under 2 percent after it.
+- The shipped one-row `dots` and `block_sums` NEON kernels are already near the M4's issue limit: 26 vector ops per 128
+  bits (about 208 per row) at 4 ops per cycle is 12 ns, against 14 measured. Sharing plane loads across rows does not
+  help on the M4 (loads are not the limit). On Graviton3 two rows per pass is 1.2 to 1.4 times faster than the shipped
+  kernel, but `dots` is 13 percent of a warm query, so the best case is about 3 percent end to end.
+- Both big kernels run at the same speed over 256 MB of codes as over an L2-sized buffer (33 against 30 to 35 ns/row,
+  and 8.1 against 8.0 ns/row), so they are compute-bound on Graviton3 too, not memory-bound.
+- Summing the gains (reset, batched dots, nothing found for `block_sums`) gives at most about 1.05 times on the IVF path,
+  under the round's 1.1 times bar. I did not implement the kernels for merge.
+- One warm query across cores (synthetic 100k by 1,024 IVF index, 48 probes, scan stage only, rayon over probe batches):
+  on the c7g (4 cores) 1 client went from 0.45 ms serial to 0.32 ms with 2 parts and 0.25 ms with 4. With 16 clients
+  serial scan gave 7,941 q/s and the 4-way split 5,093 q/s (a 36 percent loss). On the M4 (10 cores) the scan is so short
+  (0.17 ms) that splitting gains nothing at 1 client and loses 38 percent at 16. Per-task overhead dominates at this
+  size, and a split adds CPU work, so it would only help at 1 client when a query's scan is several milliseconds, at
+  the price of throughput under load. A real warm NQ index was not used; it needs the PL1 setup.

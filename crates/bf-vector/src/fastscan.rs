@@ -822,6 +822,83 @@ mod tests {
             .collect()
     }
 
+    /// `cargo test --release -p bf-vector g55_fast_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn g55_fast_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        fn per_call(reps: u32, mut f: impl FnMut()) -> f64 {
+            for _ in 0..reps / 10 + 1 {
+                f();
+            }
+            (0..7)
+                .map(|_| {
+                    let t = Instant::now();
+                    for _ in 0..reps {
+                        f();
+                    }
+                    t.elapsed().as_secs_f64() / f64::from(reps)
+                })
+                .fold(f64::INFINITY, f64::min)
+                * 1e9
+        }
+        let mut rng = Rng(5);
+        let padded = 1024;
+        let q: Vec<f64> = sample(&mut rng, padded)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let g = sample(&mut rng, padded);
+        let mut fq = FastQuery::new(&q, &g);
+        println!(
+            "fast reset        {:8.0} ns",
+            per_call(2000, || fq.reset(black_box(&q), black_box(&g)))
+        );
+        println!(
+            "fast new          {:8.0} ns",
+            per_call(2000, || drop(black_box(FastQuery::new(
+                black_box(&q),
+                black_box(&g)
+            ))))
+        );
+        println!(
+            "fast build_fine   {:8.0} ns",
+            per_call(2000, || drop(black_box(fq.build_fine())))
+        );
+        let block: Vec<u8> = (0..padded / 8 * BLOCK).map(|_| rng.next() as u8).collect();
+        let mut out = [0u32; BLOCK];
+        println!(
+            "block_sums neon   {:8.1} ns/row",
+            per_call(20000, || fq.coarse.block_sums(
+                padded,
+                black_box(&block),
+                &mut out
+            )) / 32.
+        );
+        println!(
+            "block_sums scalar {:8.1} ns/row",
+            per_call(20000, || fq
+                .coarse
+                .block_sums_scalar(black_box(&block), &mut out))
+                / 32.
+        );
+        let blocks = 65_536; // 256 MB of blocks, which no cache holds
+        let big: Vec<u8> = (0..blocks * block.len())
+            .map(|_| rng.next() as u8)
+            .collect();
+        println!(
+            "block_sums 256MB  {:8.1} ns/row",
+            per_call(1, || {
+                for b in big.chunks_exact(block.len()) {
+                    fq.coarse.block_sums(padded, b, &mut out);
+                    black_box(&out);
+                }
+            }) / (blocks * 32) as f64
+        );
+        black_box(out);
+    }
+
     #[test]
     fn kernels_match_scalar_and_estimates_track_exact_dots() {
         let mut rng = Rng(3);

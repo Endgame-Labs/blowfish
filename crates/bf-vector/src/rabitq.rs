@@ -254,6 +254,11 @@ impl PlaneQuery {
             unsafe { self.reset_avx512(q, c) };
             return;
         }
+        #[cfg(target_arch = "aarch64")]
+        if q.len().is_multiple_of(64) && c.len() == q.len() {
+            self.reset_neon(q, c);
+            return;
+        }
         self.reset_scalar(q, c);
     }
 
@@ -320,6 +325,111 @@ impl PlaneQuery {
         self.words = words;
         self.delta = delta;
         self.vmin = lo;
+        self.sum = sum;
+        self.norm2 = norm2;
+    }
+
+    /// [`Self::reset_scalar`] with NEON (part of every AArch64 CPU) for the quantization and the
+    /// bit-plane transpose, bit for bit: the residuals, minimum, maximum, and levels are
+    /// elementwise IEEE operations (`FMINNM` is what `f64::min` compiles to), and `norm2` and
+    /// `sum` keep the scalar loop's one-coordinate-at-a-time order, because a different
+    /// accumulation order would change their last bits.
+    #[cfg(target_arch = "aarch64")]
+    fn reset_neon(&mut self, q: &[f64], c: &[f32]) {
+        use std::arch::aarch64::*;
+        let n = q.len();
+        assert!(n.is_multiple_of(64) && c.len() == n);
+        let words = n / 64;
+        let residual = |i: usize| {
+            // SAFETY: NEON is mandatory on AArch64, and `i + 2 <= n` for both slices.
+            unsafe {
+                vsubq_f64(
+                    vld1q_f64(q.as_ptr().add(i)),
+                    vcvt_f64_f32(vld1_f32(c.as_ptr().add(i))),
+                )
+            }
+        };
+        let (mut norm2, mut sum) = (0f64, 0f64);
+        // SAFETY: as above.
+        let (vmin, vmax) = unsafe {
+            let mut lo = vdupq_n_f64(f64::INFINITY);
+            let mut hi = vdupq_n_f64(f64::NEG_INFINITY);
+            for i in (0..n).step_by(2) {
+                let x = residual(i);
+                lo = vminnmq_f64(lo, x);
+                hi = vmaxnmq_f64(hi, x);
+                let (x0, x1) = (vgetq_lane_f64::<0>(x), vgetq_lane_f64::<1>(x));
+                norm2 += x0 * x0;
+                norm2 += x1 * x1;
+                sum += x0;
+                sum += x1;
+            }
+            (vminnmvq_f64(lo), vmaxnmvq_f64(hi))
+        };
+        let levels = ((1usize << QUERY_BITS) - 1) as f64;
+        let delta = if vmax > vmin {
+            (vmax - vmin) / levels
+        } else {
+            0.
+        };
+        self.planes.clear();
+        self.planes.resize(QUERY_BITS * words, 0);
+        if delta > 0. {
+            // SAFETY: NEON is mandatory on AArch64; every load is inside `q` and `c`, and every
+            // store writes 8 bytes of a plane word (`planes` holds `QUERY_BITS * words` words).
+            unsafe {
+                let (base, step, top, half) = (
+                    vdupq_n_f64(vmin),
+                    vdupq_n_f64(delta),
+                    vdupq_n_f64(levels),
+                    vdupq_n_f64(0.5),
+                );
+                // Bit `k % 8` of every byte, to pick one value's bit out of each byte of a mask.
+                let weights =
+                    vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+                let level = |i: usize| {
+                    // The level of two coordinates, as in the scalar loop: `(x - vmin) / delta`
+                    // is never negative, so adding a half and truncating rounds half away from
+                    // zero, and the conversion saturates.
+                    let x = residual(i);
+                    let v = vaddq_f64(vminnmq_f64(vdivq_f64(vsubq_f64(x, base), step), top), half);
+                    vmovn_u64(vcvtq_u64_f64(v))
+                };
+                for w in 0..words {
+                    let mut block = [vdupq_n_u8(0); 4];
+                    for (g, b) in block.iter_mut().enumerate() {
+                        let at = w * 64 + g * 16;
+                        let u32s = |k: usize| vcombine_u32(level(at + k), level(at + k + 2));
+                        let lo = vmovn_u32(u32s(0));
+                        let lo2 = vmovn_u32(u32s(4));
+                        let hi = vmovn_u32(u32s(8));
+                        let hi2 = vmovn_u32(u32s(12));
+                        *b = vcombine_u8(
+                            vmovn_u16(vcombine_u16(lo, lo2)),
+                            vmovn_u16(vcombine_u16(hi, hi2)),
+                        );
+                    }
+                    for j in 0..QUERY_BITS {
+                        let mask = vdupq_n_u8(1 << j);
+                        let pick = |v: uint8x16_t| vandq_u8(vtstq_u8(v, mask), weights);
+                        // Each pairwise add halves the number of bytes holding the sums of
+                        // adjacent values; after three, byte `i` of the low half has bit `k` set
+                        // when value `8 i + k` has bit `j`.
+                        let ab = vpaddq_u8(pick(block[0]), pick(block[1]));
+                        let cd = vpaddq_u8(pick(block[2]), pick(block[3]));
+                        let abcd = vpaddq_u8(ab, cd);
+                        let word = vpaddq_u8(abcd, abcd);
+                        vst1_u8(
+                            self.planes.as_mut_ptr().add(j * words + w).cast::<u8>(),
+                            vget_low_u8(word),
+                        );
+                    }
+                }
+            }
+        }
+        self.words = words;
+        self.delta = delta;
+        self.vmin = vmin;
         self.sum = sum;
         self.norm2 = norm2;
     }
@@ -416,8 +526,83 @@ impl PlaneQuery {
             // SAFETY: the features were detected, and each row holds `words * 8` bytes.
             return unsafe { self.dots_avx512(bits, rows, padded, &mut f) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if self.words.is_multiple_of(2) && width == self.words * 8 {
+            return self.dots_neon(bits, rows, padded, &mut f);
+        }
         for n in 0..rows {
             f(n, self.dot(&bits[n * width..(n + 1) * width], padded));
+        }
+    }
+
+    /// [`Self::dots`] with NEON, four rows at a time so that each plane's 16 bytes are loaded
+    /// once for four codes. The bit counts are exact integers, so each value is bit-identical
+    /// to [`Self::signed_dot`]'s.
+    #[cfg(target_arch = "aarch64")]
+    fn dots_neon(&self, bits: &[u8], rows: usize, padded: usize, f: &mut impl FnMut(usize, f64)) {
+        use std::arch::aarch64::*;
+        const R: usize = 4;
+        let (words, width) = (self.words, self.words * 8);
+        assert!(bits.len() >= rows * width && words.is_multiple_of(2));
+        assert!(self.planes.len() >= QUERY_BITS * words);
+        let root = (padded as f64).sqrt();
+        let finish = |weighted: u64, ones: u64| {
+            (2. * (self.delta * weighted as f64 + self.vmin * ones as f64) - self.sum) / root
+        };
+        let mut n = 0;
+        while n + R <= rows {
+            // SAFETY: NEON is mandatory on AArch64. Every code load reads 16 bytes of rows
+            // `n..n + R` (inside `bits`, as asserted above), and every plane load 16 bytes
+            // of a plane (`words` words).
+            let (weighted, ones) = unsafe {
+                let mut ones = [vdupq_n_u16(0); R];
+                // Per row, planes 0..4 and 4..8 are combined in bytes (at most 8 * 15 = 120 per
+                // lane, so they cannot overflow) before they widen into 16-bit lanes.
+                let mut low = [vdupq_n_u16(0); R];
+                let mut high = [vdupq_n_u16(0); R];
+                let two = vdupq_n_u8(2);
+                for chunk in 0..words / 2 {
+                    let code: [uint8x16_t; R] = std::array::from_fn(|r| {
+                        vld1q_u8(bits.as_ptr().add((n + r) * width + chunk * 16))
+                    });
+                    for r in 0..R {
+                        ones[r] = vpadalq_u8(ones[r], vcntq_u8(code[r]));
+                    }
+                    let count = |j: usize, r: usize| {
+                        let plane =
+                            vld1q_u8(self.planes.as_ptr().add(j * words + chunk * 2).cast::<u8>());
+                        vcntq_u8(vandq_u8(code[r], plane))
+                    };
+                    for r in 0..R {
+                        let mut s = count(3, r);
+                        for j in (0..3).rev() {
+                            s = vmlaq_u8(count(j, r), s, two);
+                        }
+                        low[r] = vpadalq_u8(low[r], s);
+                        let mut s = count(7, r);
+                        for j in (4..7).rev() {
+                            s = vmlaq_u8(count(j, r), s, two);
+                        }
+                        high[r] = vpadalq_u8(high[r], s);
+                    }
+                }
+                let weighted: [u64; R] = std::array::from_fn(|r| {
+                    u64::from(vaddlvq_u16(low[r])) + (u64::from(vaddlvq_u16(high[r])) << 4)
+                });
+                let ones: [u64; R] = std::array::from_fn(|r| u64::from(vaddlvq_u16(ones[r])));
+                (weighted, ones)
+            };
+            for r in 0..R {
+                f(n + r, finish(weighted[r], ones[r]));
+            }
+            n += R;
+        }
+        while n < rows {
+            f(
+                n,
+                self.signed_dot_neon(&bits[n * width..(n + 1) * width], padded),
+            );
+            n += 1;
         }
     }
 
@@ -921,6 +1106,241 @@ mod tests {
             }
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    fn neon_sample(rng: &mut super::Rng, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|_| (rng.next() % 2000) as f32 / 1000. - 1.)
+            .collect()
+    }
+
+    /// Every field of the query must match the scalar build bit for bit.
+    #[cfg(target_arch = "aarch64")]
+    fn assert_same_query(a: &PlaneQuery, b: &PlaneQuery, what: &str) {
+        assert_eq!(a.planes, b.planes, "{what}: planes");
+        assert_eq!(a.words, b.words, "{what}: words");
+        assert_eq!(a.delta.to_bits(), b.delta.to_bits(), "{what}: delta");
+        assert_eq!(a.vmin.to_bits(), b.vmin.to_bits(), "{what}: vmin");
+        assert_eq!(a.sum.to_bits(), b.sum.to_bits(), "{what}: sum");
+        assert_eq!(a.norm2.to_bits(), b.norm2.to_bits(), "{what}: norm2");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_reset_matches_scalar() {
+        let mut rng = Rng(21);
+        let mut reused = PlaneQuery::default();
+        for dims in [64usize, 128, 192, 512, 1024, 1536] {
+            for case in 0..40 {
+                let mut q: Vec<f64> = neon_sample(&mut rng, dims)
+                    .into_iter()
+                    .map(|x| f64::from(x) * if case % 5 == 0 { 1e-9 } else { 3. })
+                    .collect();
+                let mut c = neon_sample(&mut rng, dims);
+                match case % 8 {
+                    // Equal coordinates (delta of zero), exact zeros of both signs, a huge
+                    // spread, and infinities (saturating conversions, NaN residuals).
+                    1 => q.fill(0.25),
+                    2 => c = q.iter().map(|x| *x as f32).collect(),
+                    3 => q.iter_mut().step_by(7).for_each(|x| *x = -0.),
+                    4 => q[dims / 2] = 1e300,
+                    5 => q[3] = f64::INFINITY,
+                    6 => q[5] = f64::NAN,
+                    _ => {}
+                }
+                let mut slow = PlaneQuery::default();
+                slow.reset_scalar(&q, &c);
+                reused.reset(&q, &c);
+                assert_same_query(&slow, &reused, &format!("dims {dims} case {case}"));
+                assert_same_query(&slow, &PlaneQuery::new(&q, &c), "new");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_dots_match_scalar() {
+        let mut rng = Rng(22);
+        for dims in [128usize, 512, 1024, 1536] {
+            let rq = RaBitQ::new(dims, 5).unwrap();
+            let (q, c) = (neon_sample(&mut rng, dims), neon_sample(&mut rng, dims));
+            let c_rot: Vec<f32> = rq.rotate(&c).into_iter().map(|x| x as f32).collect();
+            let plane = PlaneQuery::new(&rq.rotate(&q), &c_rot);
+            for rows in [0usize, 1, 3, 4, 5, 8, 33] {
+                let codes: Vec<_> = (0..rows)
+                    .map(|_| rq.encode(&neon_sample(&mut rng, dims), &c).unwrap().bits)
+                    .collect();
+                let width = codes.first().map_or(rq.padded / 8, |c| c.len());
+                let flat: Vec<u8> = codes.iter().flatten().copied().collect();
+                let mut seen = 0;
+                plane.dots(&flat, width, rows, rq.padded, |n, dot| {
+                    let slow = plane.signed_dot(&codes[n], rq.padded);
+                    assert_eq!(dot.to_bits(), slow.to_bits(), "dims {dims} row {n}");
+                    seen += 1;
+                });
+                assert_eq!(seen, rows);
+            }
+        }
+        // Saturated codes and planes: the largest byte sums.
+        let rq = RaBitQ::new(1024, 5).unwrap();
+        let ramp: Vec<f64> = (0..1024).map(|i| f64::from(i) - 500.).collect();
+        let plane = PlaneQuery::new(&ramp, &vec![0.; 1024]);
+        let flat = vec![0xffu8; 8 * 128];
+        plane.dots(&flat, 128, 8, rq.padded, |n, dot| {
+            let slow = plane.signed_dot(&flat[n * 128..(n + 1) * 128], rq.padded);
+            assert_eq!(dot.to_bits(), slow.to_bits());
+        });
+    }
+
+    /// Prototype: `R` rows per pass, one 16-bit accumulator per plane (as the one-row kernel).
+    #[cfg(target_arch = "aarch64")]
+    fn dots_proto<const R: usize>(
+        plane: &PlaneQuery,
+        bits: &[u8],
+        rows: usize,
+        f: &mut impl FnMut(usize, u64, u64),
+    ) {
+        use std::arch::aarch64::*;
+        let (words, width) = (plane.words, plane.words * 8);
+        let mut n = 0;
+        while n + R <= rows {
+            unsafe {
+                let mut ones = [vdupq_n_u16(0); R];
+                let mut acc = [[vdupq_n_u16(0); QUERY_BITS]; R];
+                for chunk in 0..words / 2 {
+                    let code: [uint8x16_t; R] = std::array::from_fn(|r| {
+                        vld1q_u8(bits.as_ptr().add((n + r) * width + chunk * 16))
+                    });
+                    for r in 0..R {
+                        ones[r] = vpadalq_u8(ones[r], vcntq_u8(code[r]));
+                    }
+                    for j in 0..QUERY_BITS {
+                        let p = vld1q_u8(
+                            plane
+                                .planes
+                                .as_ptr()
+                                .add(j * words + chunk * 2)
+                                .cast::<u8>(),
+                        );
+                        for r in 0..R {
+                            acc[r][j] = vpadalq_u8(acc[r][j], vcntq_u8(vandq_u8(code[r], p)));
+                        }
+                    }
+                }
+                for r in 0..R {
+                    let mut w = 0u64;
+                    for j in 0..QUERY_BITS {
+                        w += u64::from(vaddlvq_u16(acc[r][j])) << j;
+                    }
+                    f(n + r, w, u64::from(vaddlvq_u16(ones[r])));
+                }
+            }
+            n += R;
+        }
+    }
+
+    /// `cargo test --release -p bf-vector g55_bench -- --ignored --nocapture`
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore]
+    fn g55_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        fn per_call(reps: u32, mut f: impl FnMut()) -> f64 {
+            for _ in 0..reps / 10 + 1 {
+                f();
+            }
+            let best = (0..7)
+                .map(|_| {
+                    let t = Instant::now();
+                    for _ in 0..reps {
+                        f();
+                    }
+                    t.elapsed().as_secs_f64() / f64::from(reps)
+                })
+                .fold(f64::INFINITY, f64::min);
+            best * 1e9
+        }
+        let mut rng = Rng(5);
+        let dims = 1024;
+        let rq = RaBitQ::new(dims, 5).unwrap();
+        let (q, c) = (neon_sample(&mut rng, dims), neon_sample(&mut rng, dims));
+        let c_rot: Vec<f32> = rq.rotate(&c).into_iter().map(|x| x as f32).collect();
+        let q_rot = rq.rotate(&q);
+        let mut p = PlaneQuery::default();
+        println!(
+            "reset scalar  {:8.0} ns",
+            per_call(2000, || {
+                p.reset_scalar(black_box(&q_rot), black_box(&c_rot));
+            })
+        );
+        println!(
+            "reset neon    {:8.0} ns",
+            per_call(2000, || {
+                p.reset_neon(black_box(&q_rot), black_box(&c_rot));
+            })
+        );
+        let rows = 4096;
+        let codes: Vec<u8> = (0..rows * 128).map(|_| rng.next() as u8).collect();
+        let plane = PlaneQuery::new(&q_rot, &c_rot);
+        let mut sink = 0f64;
+        println!(
+            "dots scalar   {:8.1} ns/row",
+            per_call(20, || {
+                for n in 0..rows {
+                    sink += plane.signed_dot(black_box(&codes[n * 128..(n + 1) * 128]), 1024);
+                }
+            }) / rows as f64
+        );
+        println!(
+            "dots 1-row    {:8.1} ns/row",
+            per_call(20, || {
+                for n in 0..rows {
+                    sink += plane.signed_dot_neon(black_box(&codes[n * 128..(n + 1) * 128]), 1024);
+                }
+            }) / rows as f64
+        );
+        println!(
+            "dots batched  {:8.1} ns/row",
+            per_call(20, || {
+                plane.dots(black_box(&codes), 128, rows, 1024, |_, d| sink += d);
+            }) / rows as f64
+        );
+        println!(
+            "proto R=2     {:8.1} ns/row",
+            per_call(20, || {
+                dots_proto::<2>(&plane, black_box(&codes), rows, &mut |_, w, o| {
+                    sink += (w + o) as f64
+                });
+            }) / rows as f64
+        );
+        println!(
+            "proto R=3     {:8.1} ns/row",
+            per_call(20, || {
+                dots_proto::<3>(&plane, black_box(&codes), rows, &mut |_, w, o| {
+                    sink += (w + o) as f64
+                });
+            }) / rows as f64
+        );
+        println!(
+            "proto R=1     {:8.1} ns/row",
+            per_call(20, || {
+                dots_proto::<1>(&plane, black_box(&codes), rows, &mut |_, w, o| {
+                    sink += (w + o) as f64
+                });
+            }) / rows as f64
+        );
+        // The same kernel over 256 MB of codes, which no cache holds.
+        let big_rows = 2_000_000;
+        let big: Vec<u8> = (0..big_rows * 128).map(|_| rng.next() as u8).collect();
+        println!(
+            "dots 256MB    {:8.1} ns/row",
+            per_call(1, || {
+                plane.dots(black_box(&big), 128, big_rows, 1024, |_, d| sink += d);
+            }) / big_rows as f64
+        );
+        black_box(sink);
+    }
+
     #[test]
     fn plane_estimate_tracks_reference() {
         let dims = 1024;
