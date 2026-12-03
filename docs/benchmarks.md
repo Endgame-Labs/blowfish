@@ -27094,7 +27094,7 @@ H1 left BM25 at limit 10 at 41 to 58 CPU-ms per query and hybrid at 61 to 101, a
 
 ### Setup
 
-Main at `1bb673d` (v0.1.122) for the baseline. The NQ corpus (2,681,468 rows) was rebuilt from the Hugging Face parquet with `bench/hybrid/load.py` (`title` and `text` full-text, 1,024-dimension f16 `vector`, `popularity`): **21 text segments, so 42 readers** (not 25). The release server runs pinned to CPUs 0 to 5 in a 12 GiB cgroup (`bench/nq/serve.sh`, default sizing), the client on CPUs 6 and 7, 100 distinct NB2 queries, id only. The VM carried a load average of 12 to 25 from other workers, so wall-clock CPU-ms is noisy (a pass varies by 10 to 15 percent). The stable measures are the **cycles and instructions per query** from `perf stat -p` over a pass (instructions repeat to 1 percent), and every comparison is paired: same harness, same hour, a baseline server and a new server started in turn. Each run records a SHA-256 of the ordered ids and `$dist` values of all 100 answers; the baseline and the new build agree in every shape.
+Step 1 was taken on main at `1bb673d` (v0.1.122); the results below are against v0.1.125. The NQ corpus (2,681,468 rows) was rebuilt from the Hugging Face parquet with `bench/hybrid/load.py` (`title` and `text` full-text, 1,024-dimension f16 `vector`, `popularity`): **21 text segments, so 42 readers** (not 25). The release server runs pinned to CPUs 0 to 5 in a 12 GiB cgroup (`bench/nq/serve.sh`, default sizing), the client on CPUs 6 and 7, 100 distinct NB2 queries, id only. The VM carried a load average of 12 to 25 from other workers, so wall-clock CPU-ms is noisy (a pass varies by 10 to 15 percent). The stable measures are the **cycles and instructions per query** from `perf stat -p` over a pass (instructions repeat to 1 percent), and every comparison is paired: same harness, same hour, a baseline server and a new server started in turn. Each run records a SHA-256 of the ordered ids and `$dist` values of all 100 answers; the baseline and the new build agree in every shape.
 
 ### Step 1: where the CPU goes (baseline, limit 10)
 
@@ -27128,29 +27128,29 @@ No setting was added. The first list length is derived from the existing ladder 
 
 ### Results
 
-Paired, same hour, 100 NQ queries, id only, server CPU-ms from `/proc`, cycles and instructions from `perf stat` (millions per query), q/s from the client. Ranges are the warm passes.
+Final numbers come from the branch after merging origin/main (`1abbad2`, v0.1.125, which is also the baseline), paired in the same hour on a quieter host (load average about 6). 100 NQ queries, id only, server CPU-ms from `/proc`, cycles and instructions from `perf stat` (millions per query), q/s from the client. Ranges are the warm passes. (An earlier paired run against v0.1.122 at load 12 to 25 gave 1.8 to 2.0 times for BM25 and 1.6 to 1.7 times for hybrid; the host was busier and the later main also brought the shared-runtime fan-out.)
 
 | Shape | Clients | Baseline CPU-ms | New CPU-ms | Baseline Mcycles | New Mcycles | Baseline Minst | New Minst | Baseline q/s | New q/s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BM25, limit 10 | 16 | 30.1 to 33.5 | 16.6 to 17.0 | 106 to 113 | 52 to 53 | 138.5 | 62.8 | 131 to 158 | 289 to 298 |
-| BM25, limit 10 | 1 | 36.8 to 37.6 | 18.9 to 19.8 | 125 to 128 | 63 to 64 | 141.6 | 65.2 | 44 to 46 | 125 to 136 |
-| BM25, limit 50 | 16 | 42.7 to 44.9 | 24.2 | 142 to 146 | 79 to 80 | 192.4 | 97.9 | 122 to 131 | 197 to 203 |
-| BM25, limit 50 | 1 | 50.2 to 50.5 | 30.0 to 31.5 | 164 to 167 | 94 to 97 | 196.4 | 97.4 to 98.0 | 44 to 45 | 76 to 86 |
-| hybrid (50 + 50, RRF) | 16 | 53.1 to 54.9 | 32.4 to 33.7 | 174 to 179 | 111 to 112 | 220.0 | 123.4 to 123.8 | 105 to 110 | 154 to 158 |
-| hybrid | 1 | 72.9 to 76.9 | 56.1 to 58.4 | 206 to 209 | 144 to 147 | 226.7 | 129.0 | 34 to 37 | 51 to 54 |
+| BM25, limit 10 | 16 | 30.3 to 33.9 | 15.5 to 16.5 | 106 to 115 | 47.6 to 50.8 | 138.7 | 62.9 | 151 to 164 | 301 to 330 |
+| BM25, limit 10 | 1 | 33.1 to 35.6 | 17.4 to 17.6 | 114 to 117 | 50.7 to 51.2 | 139.7 | 63.5 | 61 to 63 | 148 to 166 |
+| BM25, limit 50 | 16 | 42.9 to 45.1 | 21.5 to 22.4 | 140 to 153 | 70.7 to 75.1 | 192.6 | 98.0 | 109 to 120 | 230 to 238 |
+| BM25, limit 50 | 1 | 46.3 to 46.9 | 25.7 to 29.3 | 157 | 78.1 to 78.8 | 194.0 | 96.0 to 96.3 | 46 to 47 | 81 to 95 |
+| hybrid (50 + 50, RRF) | 16 | 54.4 to 57.3 | 27.4 to 28.7 | 180 to 183 | 90.8 to 97.3 | 220.3 | 123.8 | 89 to 98 | 175 to 188 |
+| hybrid | 1 | 64.8 to 65.9 | 47.6 to 50.1 | 195 to 197 | 120 to 124 | 228.2 to 229.5 | 129.7 | 38 to 39 | 58 to 62 |
 
-Ratios at 16 clients (baseline over new): BM25 limit 10 **1.9 to 2.0 times** in CPU-ms, **2.1 times** in cycles, **2.2 times** in instructions, about 2 times in q/s; limit 50 1.8 times in CPU-ms and cycles, 2.0 in instructions, 1.6 in q/s; hybrid 1.6 times in CPU-ms and cycles, 1.8 in instructions, 1.5 in q/s. The 1-client hybrid gains least (1.3 times in CPU-ms) because the fan-out threads of each round add kernel time that the 16-client schedule does not pay.
+Ratios at 16 clients (baseline over new): BM25 limit 10 **2.0 to 2.1 times** in CPU-ms, 2.2 times in cycles and instructions, 2.0 to 2.2 times in q/s; BM25 limit 50 2.0 times in CPU-ms and cycles, 2.0 in instructions, 2.0 in q/s; hybrid **1.9 to 2.0 times** in CPU-ms, 1.9 to 2.0 in cycles, **1.8 in instructions**, 1.9 to 2.0 in q/s. At 1 client BM25 limit 10 gains 1.9 to 2.0 times, limit 50 1.6 to 1.8, and hybrid 1.3 to 1.4 (the vector leg and the fan-out threads of each round are a larger share of one query's CPU).
 
 | Criterion | Result |
 |---|---|
-| BM25 limit 10 at least 2 times fewer CPU-ms | **met at the bar**: 1.9 to 2.0 times in CPU-ms, 2.1 times in cycles, 2.2 times in instructions |
-| Hybrid at least 2 times fewer CPU-ms | **not met**: 1.6 to 1.7 times in CPU-ms (1.8 in instructions) |
-| q/s rises to match at 16 clients | BM25 limit 10 about 2 times; limit 50 1.6 times; hybrid 1.5 times |
+| BM25 limit 10 at least 2 times fewer CPU-ms | **met**: 2.0 to 2.1 times in CPU-ms at 16 clients (2.2 times in cycles and instructions) |
+| Hybrid at least 2 times fewer CPU-ms | **met at the edge, not by instructions**: 1.9 to 2.0 times in CPU-ms and cycles at 16 clients, 1.8 times in instructions; the earlier noisier pair gave 1.6 to 1.7 times |
+| q/s rises to match at 16 clients | BM25 about 2 times at both limits; hybrid 1.9 to 2.0 times |
 | No regression, 1M MS MARCO warm BM25 | none (below) |
 
-Answers: the digests of all 100 answers (ids and distances) are equal to the baseline's in every shape and client count. `tests/h1_text_property.rs` (240 sequential and 288 concurrent random requests over five segments plus a WAL tail, both schedules, the two-field `Sum` included, compared with `query_exhaustive` for rows, order, and score bits) passes, as do the `sum_text` suite (7 tests), `sum_round_overlap`, and a new `bf-text` test (`merged_threshold_floor_bounds_every_row_it_leaves_out`: three segments, three orders and a concurrent run, `n` of 10, 100, and 1,000: every row above the floor is returned, the floor never passes the `n`th best score, and the best `n` of the union are the best `n` rows).
+Answers: the digests of all 100 answers (ids and distances) are equal to the baseline's in every shape and client count. `tests/h1_text_property.rs` (240 sequential and 288 concurrent random requests over five segments plus a WAL tail, both schedules, the two-field `Sum` included, compared with `query_exhaustive` for rows, order, and score bits) passes and now also asserts that both schedules ran staged rounds (`sum_outcomes().staged_rounds`), as do the `sum_text` suite (7 tests), `sum_round_overlap`, and a new `bf-text` test (`merged_threshold_floor_bounds_every_row_it_leaves_out`: three segments, three orders and a concurrent run, `n` of 10, 100, and 1,000: every row above the floor is returned, the floor never passes the `n`th best score, and the best `n` of the union are the best `n` rows).
 
-**1M MS MARCO, warm BM25** (`tmp/msmarco-1m-v021/`, the 1,000 queries, `concurrent_bm25` validating ids and score bits, 2 Rayon workers, new, baseline, baseline, new): all 1,000 answers validate in every run. Server CPU per 1,000 queries at 16 clients: baseline 2.1 to 2.3 s, new 1.9 to 2.1 s; at 1 client baseline 3.2 to 3.6 s, new 3.3 to 4.2 s (the first new arm ran at a busier moment; the last new arm was 3.3 to 3.4 s). This is the plain single-field path, which the change does not touch (a merged threshold is used only by a staged round), so the spread is noise.
+**1M MS MARCO, warm BM25** (`tmp/msmarco-1m-v021/`, the 1,000 queries, `concurrent_bm25` validating ids and score bits, 2 Rayon workers, new, baseline, baseline, new): all 1,000 answers validate in every run. Server CPU per 1,000 queries at 16 clients: baseline 2.2 to 2.5 s, new 2.0 to 2.3 s; at 1 client baseline 3.5 to 3.7 s, new 3.2 to 3.8 s. This is the plain single-field path, which the change does not touch (a merged threshold is used only by a staged round), so the spread is noise.
 
 ### What did not work
 
@@ -27158,6 +27158,8 @@ Answers: the digests of all 100 answers (ids and distances) are equal to the bas
 - **Fewer "small" terms** (the exact per-row bound pass only for terms of up to 1, 2, 8, or 16 blocks instead of 32): worse, 185, 157, 121, and 95 Minst against 77. The exact co-occurrence bound is worth its pass. Up to 64 blocks was within noise (78.5 Minst), 128 worse.
 - **Skipping the exact pass for terms whose ceilings sum under the known floor**: no change (68 against 68 Minst at limit 10, 109 against 107 at limit 50): the ceiling `k1 + 1` times the weight is too loose for more than one term to qualify. Reverted.
 - **A floor that follows the expensive clause's own `k`th score less the cheap cutoff** (valid for a weighted sum): no change in instructions at either limit, so the lower bound from the cheap rows is already the better one. Reverted.
+- **Restricting the exact small-term pass to the windows that reach a known floor** (a coarse bound per window from the block bounds, or from each posting's own frequency with the block's shortest length): 96 percent, then 28 percent of the windows still reach the floor, because a bound that reads no per-row length is too loose; the coarse pass cost as much as it saved (66 against 63 Minst). Reverted. The exact pass scores about 150,000 postings per query (3,800 per call), about 45 ns each, which is memory latency (`lengths[row]` over a working set of 21 segments that does not stay cached).
+- **Gathering each block's lengths in a loop of its own** so the cache misses overlap: no change (64.3 against 63.9 Minst, cycles within 4 percent). Reverted.
 - **A deeper or shallower first list**: 4,096 at limit 10 costs 92 Minst against 77 for 1,024 (the cheap clause is no longer cheap), and a shorter expensive list (256) costs 107 (the floor rises past the lower bound and the proof fails).
 
 ### What remains (the profile after the fix, limit 10, 16 clients)
