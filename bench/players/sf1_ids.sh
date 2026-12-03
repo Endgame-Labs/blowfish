@@ -9,7 +9,7 @@ P="$HOME/src/bench/players"; N="$HOME/src/bench/nq"; F="$HOME/src/bench/filtered
 OUT=$HOME/results/sf1.jsonl; mkdir -p "$HOME/results" "$HOME/logs"
 export NQ_QUALITY_K=10 NQ_ENGINE=blowfish
 "$P/bf_serve.sh" stop; sleep 2; sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
-BF_BIN=$BIN BF_KEEP_CACHE=1 BF_ENV="BLOWFISH_ANN_NPROBE=48" "$P/bf_serve.sh" start 24 18100 nq
+BF_BIN=$BIN BF_KEEP_CACHE=1 BF_ENV="BLOWFISH_ANN_NPROBE=48" "$P/bf_serve.sh" start 24 18100 store
 pid=""; for p in $(cat /sys/fs/cgroup/system.slice/pl-blowfish.scope/cgroup.procs); do
   [ "$(readlink /proc/$p/exe)" = "$(readlink -f "$BIN")" ] && pid=$p; done
 echo "server pid $pid"
