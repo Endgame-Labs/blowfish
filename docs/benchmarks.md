@@ -26219,8 +26219,9 @@ spans) on NQ's long natural-language queries.
    recluster) is still displaced. No setting.
 3. **One decision for a multi-segment `Sum`** (`bf-engine/indexed.rs`). `prepare` opens every segment once and `sum_finish` accepts
    against the global kth total (every row outside a list is bounded by its own segment's bound, which a global floor beats far
-   more often), then hydrates only the global winners. Each round's per-segment `candidates` run on the rayon pool when the query
-   runs alone (one blocking thread, `fan_out()` true) and one after another when many queries run at once. Of 60 hybrid legs at
+   more often), then hydrates only the global winners. Each round's per-segment `candidates` fan out over threads when the query
+   runs alone (`fan_out()` true) and are driven together on the query's own thread when many queries run at once (round H1b below
+   replaced the first draft's rayon pool and sequential loop). Of 60 hybrid legs at
    limit 50, 51 are accepted at list length 64 (before, about half the segments grew).
 
 Not tried (optional, per the coordinator): the advisor ideas (geometric window-batch ramp, low-IDF scalar-ceiling deferral, scoring
@@ -26280,6 +26281,39 @@ Pass criteria, as far as this host can show them:
 | Hybrid 16-client q/s at least 3 times | 5.4 times (NB2 parameters), 10.1 times (paired) |
 | Hybrid 1-client p50 at most 1.2 times the slower leg at limit 50 | **not shown here**: 1.3 to 1.5 times (26 to 28 ms against 18 to 25 ms) on a host with load about 30; the hybrid's CPU is 1.1 to 1.2 times the sum of its legs, which sets the floor when the cores are contended. Needs the quiet EC2 host |
 | No regression: 1M MS MARCO BM25, warm vector | none beyond noise (above) |
+
+### Round H1b: review fixes
+
+An independent review found no answer-changing bug and asked for speed fixes under load:
+
+1. **Overlapped I/O in both schedules.** The non-parallel schedule awaited each segment in turn; it now drives every segment with
+   `try_join_all`, so a cold store costs about one round trip per round, not one per segment.
+2. **No rayon pool, no nested `block_on`.** The parallel schedule (`parallel_round`) takes one worker permit and one blocking thread,
+   which starts scoped threads (at most one per CPU); each takes a share of the segments and drives them together, so I/O overlaps
+   inside a thread and CPU across threads. The global rayon pool (indexer, recluster) is untouched. The rounds run on a state
+   skeleton (`for_write()`: schema, layout, and corpus statistics, not the WAL tail), so the tail is no longer copied per query.
+3. **A segment that cannot prove its rows.** The bound is global: every row outside the lists is bounded by its own segment's bound,
+   so a segment without a bound has no safe per-segment fallback (scoring only it would still need the other segments' totals under
+   every clause and bonus). The global fallback stays, but a parallel query now hands back to the old per-segment fan-out (one worker
+   thread per segment) instead of hydrating every segment on one thread.
+4. **Warm tier admission** (`read_cache.rs`, minimal): a refused view is remembered with the cache clock, and a retry of the same
+   size or larger is answered from the memo until the recent window has moved a quarter of its length, so a refused tier no longer
+   scans every entry under the cache lock on each query. The H1 vector-only runs (NQ, default sizing, fresh server) are the
+   evidence that the tier builds: 5 to 6 server CPU-ms per query and 934 q/s, which is only possible with the tier (the
+   vector path without it costs 15 to 20 CPU-ms). Not re-run at NQ scale in this round: the NQ store was deleted after H1, and
+   rebuilding or copying it at load average 25 to 30 would not have given a usable measurement. A unit test holds the arithmetic
+   (937 MB tier, 1 GiB pool, 40 MB of small entries: admitted).
+
+Tests: `h1_text_property.rs` now forces each schedule through `EngineConfig::sum_schedule` (`SumSchedule::{Auto, Parallel,
+Sequential}`) and asserts from the round counters in `sum_outcomes()` which one ran (and that the other did not), over uniform
+segments and over a namespace where the first two of five segments have no text index for `text`; each run compares rows, order,
+and score bits with `query_exhaustive`. `sum_round_overlap.rs` runs a 25-segment, two-field `Sum` against a store with 20 ms per
+read: both schedules show 103 reads in flight at once and finish in 119 ms (parallel) and 151 ms (sequential), where one read at a time
+would take 2,300 ms (115 reads).
+
+Throughput, in process on an in-memory store (`examples/sum_rounds_bench.rs`, 25 segments of 6,000 rows, 200 distinct two-field
+`Sum` queries, A/B/B/A at load average 25 to 31): 16-client q/s old 833 and 1,345, new 1,365 and 1,274; 1-client p50 old 11.3 and 7.5 ms,
+new 9.6 and 8.4 ms. Within noise; the H1 numbers hold.
 
 ### Known behavior and limits
 

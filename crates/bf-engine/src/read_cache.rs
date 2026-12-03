@@ -19,6 +19,10 @@ struct Entries {
     values: HashMap<Key, Entry>,
     bytes: u64,
     clock: u64,
+    /// The smallest view refused by `admits`, and the clock when it was: a retry of a view at
+    /// least that large is refused again, without scanning every entry, until the recent window
+    /// has moved a quarter of its length (older entries then count as stale).
+    refused: Option<(u64, u64)>,
 }
 /// Makes `clear` a fence. Every clear advances the generation, a request's context records the
 /// generation it was created under, and an insert from a context of an older generation is
@@ -493,14 +497,22 @@ impl DecodedCache {
         if !self.is_large(bytes) {
             return true;
         }
-        let entries = self.entries.lock().expect("decoded cache lock");
+        let mut entries = self.entries.lock().expect("decoded cache lock");
+        if let Some((refused, at)) = entries.refused
+            && bytes >= refused
+            && entries.clock < at + RECENT_ACCESSES / 4
+        {
+            return false;
+        }
         let stale: u64 = entries
             .values
             .values()
             .filter(|v| v.used + RECENT_ACCESSES < entries.clock)
             .map(|v| v.bytes)
             .sum();
-        entries.bytes - stale + bytes <= self.budget
+        let admitted = entries.bytes - stale + bytes <= self.budget;
+        entries.refused = (!admitted).then_some((bytes, entries.clock));
+        admitted
     }
     fn install<T: Any + Send + Sync>(
         &self,
@@ -950,6 +962,44 @@ mod tests {
         );
         assert!(cache.entries.lock().unwrap().bytes <= budget);
         drop((a, b));
+    }
+    #[test]
+    fn a_refused_view_is_not_rescanned_until_the_window_moves() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        let budget = cache.budget;
+        let _a = cache.install("a", budget / 2, Arc::new(1u64), false);
+        let _hot = cache.install("hot", 10, Arc::new(2u64), false);
+        let big = budget / 2 + budget / 4;
+        assert!(!cache.admits(big));
+        assert_eq!(
+            cache.entries.lock().unwrap().refused.map(|r| r.0),
+            Some(big)
+        );
+        // Until the window moves a quarter of its length, a retry of the same size or larger is
+        // answered from the memo: it does not look at the entries (an extra stale one is ignored).
+        for _ in 0..RECENT_ACCESSES / 8 {
+            cache.get::<u64>("hot");
+        }
+        assert!(!cache.admits(big));
+        // Once `a` has gone unused for the whole window, the view is admitted and the memo clears.
+        for _ in 0..2 * RECENT_ACCESSES {
+            cache.get::<u64>("hot");
+        }
+        assert!(cache.admits(big));
+        assert!(cache.entries.lock().unwrap().refused.is_none());
+    }
+    #[test]
+    fn the_warm_tier_fits_beside_vector_only_traffic_at_default_sizing() {
+        // NQ at default sizing: a 1 GiB general pool and a 937 MB tier. The vector path without
+        // the tier keeps a few small entries (directories, headers): the tier is admitted unless
+        // they exceed what is left (about 70 MB).
+        let pool: u64 = 1 << 30;
+        let cache = DecodedCache::new(pool * 8 / 3, 1);
+        let tier: u64 = 937_000_000;
+        let _small: Vec<_> = (0..40)
+            .map(|i| cache.install(&format!("e{i}"), 1 << 20, Arc::new(i as u64), false))
+            .collect();
+        assert!(cache.admits(tier.min(cache.budget)));
     }
     #[test]
     fn atomic_resident_admission_shares_one_bounded_generation() {

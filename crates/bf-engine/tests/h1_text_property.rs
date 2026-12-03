@@ -3,8 +3,10 @@
 //! evaluator (`query_exhaustive`), over a namespace of several segments and a WAL tail that
 //! patches and deletes rows. A multi-segment `Sum` is decided once across the segments (its
 //! rounds run in parallel when a query runs alone, and one after another when many queries run
-//! at once), so both schedules are checked.
-use bf_engine::{Engine, EngineConfig};
+//! at once), so both schedules are checked: each runs under a forced `SumSchedule`, and the
+//! test asserts from the round counters which schedule ran. The counters are process-wide, so
+//! everything lives in one test (its own process has no other query running).
+use bf_engine::{Engine, EngineConfig, SumSchedule, sum_outcomes};
 use bf_storage::{Storage, StorageConfig};
 use bf_types::{QueryRequest, WriteRequest};
 use serde_json::{Value, json};
@@ -41,7 +43,7 @@ fn vector(rng: &mut Rng) -> Vec<f32> {
         .collect()
 }
 
-async fn node() -> Engine {
+async fn node(schedule: SumSchedule) -> Engine {
     let store = Storage::open(&StorageConfig {
         url: "memory://".into(),
         ..Default::default()
@@ -51,6 +53,7 @@ async fn node() -> Engine {
     Engine::with_config(
         store,
         EngineConfig {
+            sum_schedule: schedule,
             indexing: false,
             retention: Duration::ZERO,
             compaction_segments: 64,
@@ -160,21 +163,24 @@ async fn exhaustive(e: &Engine, q: &QueryRequest) -> String {
     shown(&e.query_exhaustive("t", q.clone()).await.unwrap())
 }
 
-async fn namespace(rng: &mut Rng) -> Engine {
-    let e = node().await;
-    write(
-        &e,
-        json!({"distance_metric": "cosine_distance", "schema": {
+/// `plain_first`: how many of the five segments are written before `text` has a full-text
+/// index, so those segments hold no text index for it (a mixed namespace).
+async fn namespace(rng: &mut Rng, schedule: SumSchedule, plain_first: usize) -> Engine {
+    let e = node(schedule).await;
+    let schema = |text_fts: bool| {
+        json!({
             "title": {"type": "string", "full_text_search": true},
-            "text": {"type": "string", "full_text_search": true},
+            "text": {"type": "string", "full_text_search": text_fts},
             "vector": {"type": "[4]f32", "ann": {"distance_metric": "cosine_distance"}},
-            "n": {"type": "uint"}},
-            "upsert_rows": rows(rng, 0..220)}),
-    )
-    .await;
-    e.index_namespace("t", true).await.unwrap();
-    for start in [220u64, 440, 660, 880] {
-        write(&e, json!({"upsert_rows": rows(rng, start..start + 220)})).await;
+            "n": {"type": "uint"}})
+    };
+    for (i, start) in [0u64, 220, 440, 660, 880].into_iter().enumerate() {
+        let mut body = json!({"schema": schema(i >= plain_first),
+            "upsert_rows": rows(rng, start..start + 220)});
+        if i == 0 {
+            body["distance_metric"] = json!("cosine_distance");
+        }
+        write(&e, body).await;
         e.index_namespace("t", true).await.unwrap();
     }
     // A tail over the segments: overwrites, patches, deletes, and new rows.
@@ -190,39 +196,72 @@ async fn namespace(rng: &mut Rng) -> Engine {
     e
 }
 
-/// Alone, a query's `Sum` rounds fan out over threads: every request matches the exhaustive path.
-#[tokio::test]
-async fn random_bm25_and_hybrid_requests_match_the_exhaustive_path() {
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let e = namespace(&mut rng).await;
-    for i in 0..240 {
-        let body = request(&mut rng);
-        let q: QueryRequest = serde_json::from_value(body.clone()).unwrap();
-        let fast = shown(&e.query("t", q.clone()).await.unwrap());
-        assert_eq!(fast, exhaustive(&e, &q).await, "request {i}: {body}");
-    }
-}
-
-/// Many queries at once run each `Sum` on one thread: the answers are the same.
-#[tokio::test]
-async fn concurrent_random_requests_match_the_exhaustive_path() {
-    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
-    let e = namespace(&mut rng).await;
-    for round in 0..6 {
-        let bodies: Vec<Value> = (0..48).map(|_| request(&mut rng)).collect();
+/// Every request on `e` matches the exhaustive path. `together` runs them at once.
+async fn check(e: &Engine, rng: &mut Rng, rounds: usize, together: bool, label: &str) {
+    for round in 0..rounds {
+        let bodies: Vec<Value> = (0..if together { 48 } else { 40 })
+            .map(|_| request(rng))
+            .collect();
         let queries: Vec<QueryRequest> = bodies
             .iter()
             .map(|b| serde_json::from_value(b.clone()).unwrap())
             .collect();
-        let fast = futures::future::join_all(queries.iter().map(|q| e.query("t", q.clone()))).await;
+        let fast: Vec<_> = if together {
+            futures::future::join_all(queries.iter().map(|q| e.query("t", q.clone()))).await
+        } else {
+            let mut out = vec![];
+            for q in &queries {
+                out.push(e.query("t", q.clone()).await);
+            }
+            out
+        };
         for (i, (q, fast)) in queries.iter().zip(fast).enumerate() {
-            let fast = shown(&fast.unwrap());
             assert_eq!(
-                fast,
-                exhaustive(&e, q).await,
-                "round {round} request {i}: {}",
+                shown(&fast.unwrap()),
+                exhaustive(e, q).await,
+                "{label} round {round} request {i}: {}",
                 bodies[i]
             );
         }
+    }
+}
+
+/// The forced parallel schedule fans each round out over threads, the forced sequential one
+/// drives every segment together (also when many queries run at once), and each answers like the
+/// exhaustive path, over uniform segments and over a mix where some have no text index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_schedule_matches_the_exhaustive_path() {
+    for (plain_first, seed) in [
+        (0usize, 0x9E37_79B9_7F4A_7C15u64),
+        (2, 0xD1B5_4A32_D192_ED03),
+    ] {
+        let mut rng = Rng(seed);
+        let label = format!("{plain_first} plain segments");
+
+        let e = namespace(&mut rng, SumSchedule::Parallel, plain_first).await;
+        let before = sum_outcomes();
+        check(&e, &mut rng, 6, false, &format!("parallel, {label}")).await;
+        let after = sum_outcomes();
+        assert!(
+            after.parallel_rounds > before.parallel_rounds,
+            "the parallel schedule ran no parallel round ({label})"
+        );
+        assert_eq!(
+            after.sequential_rounds, before.sequential_rounds,
+            "the parallel schedule ran a sequential round ({label})"
+        );
+
+        let e = namespace(&mut rng, SumSchedule::Sequential, plain_first).await;
+        let before = sum_outcomes();
+        check(&e, &mut rng, 3, true, &format!("sequential, {label}")).await;
+        let after = sum_outcomes();
+        assert!(
+            after.sequential_rounds > before.sequential_rounds,
+            "the sequential schedule ran no round ({label})"
+        );
+        assert_eq!(
+            after.parallel_rounds, before.parallel_rounds,
+            "the sequential schedule ran a parallel round ({label})"
+        );
     }
 }

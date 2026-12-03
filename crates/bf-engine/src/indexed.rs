@@ -404,62 +404,35 @@ async fn prepare(
             text_clauses(rank, &mut clauses);
         }
         if let Some(segments) = sum_prepare(store, state, q, &clauses).await? {
-            let parallel = crate::fan_out() && crate::read_cache::context().is_some();
-            let mut out = if let Some(context) = crate::read_cache::context().filter(|_| parallel) {
-                // One blocking thread decides the query, and fans each round out over rayon.
-                let permit = context
-                    .cache
-                    .workers
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(segment::index_error)?;
-                let runtime = tokio::runtime::Handle::current();
-                let cpu = context.cpu_nanos.clone();
-                let (store, state, q, config) =
-                    (store.clone(), state.clone(), q.clone(), config.clone());
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    runtime.block_on(crate::warm_graph::measure_cpu(
-                        cpu,
-                        crate::read_cache::scope(
-                            context,
-                            prepare_one(
-                                &store,
-                                &state,
-                                &q,
-                                &config,
-                                force_exact,
-                                narrow_columns,
-                                None,
-                                Some(GlobalSum {
-                                    segments,
-                                    parallel: true,
-                                }),
-                            ),
-                        ),
-                    ))
-                })
-                .await
-                .map_err(segment::index_error)??
-            } else {
-                prepare_one(
-                    store,
-                    state,
-                    q,
-                    config,
-                    force_exact,
-                    narrow_columns,
-                    None,
-                    Some(GlobalSum {
-                        segments,
-                        parallel: false,
-                    }),
-                )
-                .await?
+            let parallel = match config.sum_schedule {
+                crate::indexer::SumSchedule::Auto => {
+                    crate::fan_out() && crate::read_cache::context().is_some()
+                }
+                crate::indexer::SumSchedule::Parallel => crate::read_cache::context().is_some(),
+                crate::indexer::SumSchedule::Sequential => false,
             };
-            trim_candidates(&mut out, q);
-            return Ok(out);
+            // When the rounds cannot prove the answer, a parallel query hands back to the
+            // per-segment fan-out below (the full scorer overlaps segments on worker threads).
+            let declined = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut out = prepare_one(
+                store,
+                state,
+                q,
+                config,
+                force_exact,
+                narrow_columns,
+                None,
+                Some(GlobalSum {
+                    segments,
+                    parallel,
+                    declined: declined.clone(),
+                }),
+            )
+            .await?;
+            if !declined.load(std::sync::atomic::Ordering::Relaxed) {
+                trim_candidates(&mut out, q);
+                return Ok(out);
+            }
         }
     }
     let Some(context) = crate::read_cache::context()
@@ -1429,8 +1402,11 @@ async fn prepare_segment(
 /// A `Sum` whose segments were opened for one decision across all of them.
 struct GlobalSum {
     segments: Vec<sum_text::SegmentSum>,
-    /// Each round's per-segment work runs on the rayon pool (the caller is a blocking thread).
+    /// Each round's per-segment work fans out over threads (see `parallel_round`).
     parallel: bool,
+    /// Set when a parallel query could not be decided from the lists and left the full scoring
+    /// to the caller (whose per-segment fan-out does it on worker threads).
+    declined: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 async fn sum_prepare(
     store: &Storage,
@@ -1554,9 +1530,14 @@ async fn sum_finish(
     columns: &BTreeSet<String>,
     threshold: Option<&Floors>,
     parallel: bool,
+    declined: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     out: NamespaceState,
 ) -> Result<NamespaceState, ApiError> {
     let plan = sum_clauses(state, q, clauses);
+    let segments = std::sync::Arc::new(segments);
+    // The rounds of a parallel query run on threads that own a copy of the state's schema and
+    // layout, but not its WAL tail (which only this function reads).
+    let skeleton = std::sync::Arc::new(state.for_write());
     // Tail documents are already scored (every clause, in `out`); their totals take part too.
     let mut tail: Vec<(Id, f64)> = vec![];
     if let Some(first) = clauses.first().and_then(|c| out.scores.get(&rank_key(c))) {
@@ -1600,30 +1581,18 @@ async fn sum_finish(
     let started = std::time::Instant::now();
     while let Some(list) = n {
         let rounds = if parallel && segments.len() > 1 {
-            // The caller is a blocking thread: each segment's search runs on a rayon thread,
-            // under the query's read-cache context, and charges its CPU to the query.
-            let handle = tokio::runtime::Handle::current();
-            let context = crate::read_cache::context();
-            let results: Vec<_> = segments
-                .par_iter()
-                .map(|s| {
-                    let work = s.candidates(state, &plan, list, k, round > 0);
-                    match &context {
-                        Some(context) => handle.block_on(crate::warm_graph::measure_cpu(
-                            context.cpu_nanos.clone(),
-                            crate::read_cache::scope(context.clone(), work),
-                        )),
-                        None => handle.block_on(work),
-                    }
-                })
-                .collect();
-            results.into_iter().collect::<Result<Vec<_>, _>>()?
+            sum_text::PARALLEL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            parallel_round(&segments, &skeleton, q, list, k, round > 0).await?
         } else {
-            let mut rounds = Vec::with_capacity(segments.len());
-            for s in &segments {
-                rounds.push(s.candidates(state, &plan, list, k, round > 0).await?);
-            }
-            rounds
+            sum_text::SEQUENTIAL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The segments' I/O overlaps on this thread: a cold store costs one round trip per
+            // round, not one per segment.
+            futures::future::try_join_all(
+                segments
+                    .iter()
+                    .map(|s| s.candidates(state, &plan, list, k, round > 0)),
+            )
+            .await?
         };
         crate::ann::stage(started, &format!("sum round {round} list {list}"));
         // A segment that cannot prove its boosted rows needs the full scorer.
@@ -1711,10 +1680,81 @@ async fn sum_finish(
         round += 1;
     }
     sum_text::record(None);
+    if parallel && let Some(declined) = declined {
+        declined.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(out);
+    }
     hydrate_segments(
         store, state, q, clauses, true, false, k, columns, threshold, out, None,
     )
     .await
+}
+/// One round of a `Sum` over several segments, fanned out: a worker permit, one blocking thread,
+/// and scoped threads that each take a share of the segments (their I/O overlaps within a
+/// thread, their CPU across threads). Costs are charged to the query as on the worker pool.
+async fn parallel_round(
+    segments: &std::sync::Arc<Vec<sum_text::SegmentSum>>,
+    skeleton: &std::sync::Arc<NamespaceState>,
+    q: &QueryRequest,
+    list: usize,
+    k: usize,
+    streams: bool,
+) -> Result<Vec<Option<sum_text::Candidates>>, ApiError> {
+    let context = crate::read_cache::context().expect("parallel rounds run under a read context");
+    let permit = context
+        .cache
+        .workers
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(segment::index_error)?;
+    let handle = tokio::runtime::Handle::current();
+    let (segments, skeleton, q) = (segments.clone(), skeleton.clone(), q.clone());
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut clauses = vec![];
+        if let Some(rank) = &q.rank_by {
+            text_clauses(rank, &mut clauses);
+        }
+        let plan = sum_clauses(&skeleton, &q, &clauses);
+        let threads = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .min(segments.len())
+            .max(1);
+        let mut slots: Vec<Option<Result<Option<sum_text::Candidates>, ApiError>>> =
+            (0..segments.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|t| {
+                    let (segments, skeleton, plan) = (&segments, &skeleton, &plan);
+                    let (handle, context) = (handle.clone(), context.clone());
+                    scope.spawn(move || {
+                        let mine: Vec<usize> = (t..segments.len()).step_by(threads).collect();
+                        let work =
+                            futures::future::join_all(mine.iter().map(|&i| {
+                                segments[i].candidates(skeleton, plan, list, k, streams)
+                            }));
+                        let done = handle.block_on(crate::warm_graph::measure_cpu(
+                            context.cpu_nanos.clone(),
+                            crate::read_cache::scope(context.clone(), work),
+                        ));
+                        mine.into_iter().zip(done).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for worker in workers {
+                for (i, result) in worker.join().expect("round thread") {
+                    slots[i] = Some(result);
+                }
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("every segment ran"))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(segment::index_error)?
 }
 async fn prepare_scalar(
     store: &Storage,
@@ -1763,14 +1803,18 @@ async fn prepare_scalar(
     let segment_started = std::time::Instant::now();
     // A `Sum` of BM25 clauses is decided from short per-clause lists when they prove the answer
     // (see `sum_text`); the segments are hydrated after the tail has scored its documents.
-    let (sum_plan, parallel) = if let Some(global) = global {
-        (Some(global.segments), global.parallel)
+    let (sum_plan, parallel, declined) = if let Some(global) = global {
+        (
+            Some(global.segments),
+            global.parallel,
+            Some(global.declined),
+        )
     } else if sum_of_text(q.rank_by.as_ref()) && !per && sum_text::first_list(k, false).is_some() {
         let opened = sum_prepare(store, state, q, &clauses).await?;
         crate::ann::stage(segment_started, "sum prepare");
-        (opened, false)
+        (opened, false, None)
     } else {
-        (None, false)
+        (None, false, None)
     };
     if sum_plan.is_none() {
         out = hydrate_segments(
@@ -1889,7 +1933,7 @@ async fn prepare_scalar(
     if let Some(plan) = sum_plan {
         let started = std::time::Instant::now();
         out = sum_finish(
-            store, state, q, &clauses, plan, k, &columns, threshold, parallel, out,
+            store, state, q, &clauses, plan, k, &columns, threshold, parallel, declined, out,
         )
         .await?;
         crate::ann::stage(started, "bm25 sum lists+hydrate");
