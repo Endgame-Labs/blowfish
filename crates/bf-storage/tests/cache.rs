@@ -416,6 +416,39 @@ async fn disk_reopens_evicts_and_isolates_backend_namespaces() {
     assert_eq!(ranges(&backend).len(), 2);
 }
 #[tokio::test]
+async fn a_warming_reader_writes_the_disk_tier_on_its_first_fetch_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CacheConfig {
+        disk_dir: Some(dir.path().to_owned()),
+        disk_bytes: 1 << 20,
+        memory_bytes: 0,
+        namespace: Some("warm".into()),
+        ..config()
+    };
+    let (store, backend, data) = setup(cfg).await;
+    let reader = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    // An ordinary first fetch writes nothing to disk (a block earns that on its second fetch);
+    // a warming one does, so the next reader finds the blocks there without touching the backend.
+    let cold = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    assert_eq!(
+        reader.clone().warm_disk().read(0..192).await.unwrap(),
+        data.slice(0..192)
+    );
+    store.flush_cache().await;
+    backend.ranges.lock().unwrap().clear();
+    let stats = CacheStats::default();
+    assert_eq!(
+        cold.read_with_stats(0..192, &stats).await.unwrap(),
+        data.slice(0..192)
+    );
+    assert_eq!(stats.snapshot().disk_bytes, 192);
+    assert!(ranges(&backend).is_empty());
+}
+#[tokio::test]
 async fn corrupt_disk_blocks_fall_back_to_source() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheConfig {
