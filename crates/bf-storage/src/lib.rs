@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 mod cache;
+mod delay;
 mod diagnostics;
 mod disk;
 mod format;
@@ -223,6 +224,14 @@ impl Storage {
         let url = url::Url::parse(&config.url).map_err(|_| Error::Config("invalid storage URL"))?;
         let mut namespace = config.url.clone();
         let mut local = None;
+        // Benchmarks only (undocumented, no setting): `BF_BENCH_STORE_LATENCY_MS` delays every
+        // request to a `file://` store, to stand in for S3 on a local disk. It also turns off the
+        // local fast paths (mapped reads), which an object store does not have.
+        let latency = std::env::var("BF_BENCH_STORE_LATENCY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .map(Duration::from_millis);
         let (backend, prefix): (Arc<dyn ObjectStore>, Path) = match url.scheme() {
             "file" => {
                 let path = url
@@ -232,8 +241,18 @@ impl Storage {
                 let disk = tokio::task::spawn_blocking(move || local::Local::open(path, read_only))
                     .await
                     .map_err(|_| Error::Config("local open task failed"))??;
-                local = Some(disk.clone());
-                (Arc::new(disk.backend.clone()), Path::default())
+                if let Some(delay) = latency {
+                    (
+                        Arc::new(delay::Delayed {
+                            inner: Arc::new(disk.backend.clone()),
+                            delay,
+                        }),
+                        Path::default(),
+                    )
+                } else {
+                    local = Some(disk.clone());
+                    (Arc::new(disk.backend.clone()), Path::default())
+                }
             }
             "s3" => {
                 let bucket = url
@@ -305,7 +324,7 @@ impl Storage {
             local,
         )
         .await?;
-        if cfg!(unix) && url.scheme() == "file" {
+        if cfg!(unix) && url.scheme() == "file" && latency.is_none() {
             let root = url
                 .to_file_path()
                 .map_err(|_| Error::Config("invalid file URL"))?;

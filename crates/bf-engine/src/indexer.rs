@@ -263,98 +263,265 @@ pub(crate) fn start(engine: &Engine) {
     crate::query_worker::shared_runtime()
         .spawn(async move { stop.clone().run(index_loop(weak, interval, stop)).await });
 }
+/// Index passes that run at once across namespaces. Most of a pass is waiting on the object store
+/// (a manifest claim, a lease, the uploads, and the publication are each a round trip), so many
+/// small namespaces make progress together; the byte budget (see [`pass_budget`]) and the shared
+/// build pool bound memory and CPU.
+const PASS_CONCURRENCY: usize = 48;
+/// Namespaces with nothing to index that are checked for another writer's changes per second, in
+/// total. The old sweep polled each at the index age, one after another.
+const IDLE_POLLS_PER_SEC: usize = 100;
+/// Concurrent surveys for older-layout vector indexes (see `reindex`).
+const UPGRADE_CONCURRENCY: usize = 4;
+/// Memory units are MiB of unindexed tail.
+const BUDGET_UNIT: u64 = 1 << 20;
+
+/// The bytes of unindexed tail that index passes may hold in memory at once (as a count of
+/// [`BUDGET_UNIT`] permits). A pass that indexes a large tail takes half of it, so two large
+/// namespaces can build together, or one beside many small ones.
+fn pass_budget(config: &EngineConfig) -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static BUDGET: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(
+            (config.max_unindexed_bytes / BUDGET_UNIT).max(2) as usize,
+        ))
+    })
+}
+
+/// What the loop shares with the per-namespace tasks it starts.
+struct Sweep {
+    /// Namespaces whose task is running: a namespace is never indexed twice at once, which keeps
+    /// its publications in order.
+    inflight: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Namespaces whose older-layout vector indexes have been upgraded (or never had any) since
+    /// start.
+    upgraded: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    upgrading: std::sync::atomic::AtomicUsize,
+    /// Namespaces (and processes' first look at each) `adopt_early` is done with.
+    adopted: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Namespaces still owed this round's garbage collection.
+    gc_owed: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
 async fn index_loop(
     weak: std::sync::Weak<crate::Inner>,
     interval: Duration,
     stop: std::sync::Arc<crate::stop::Stop>,
 ) {
-    {
-        let mut last_gc = std::time::Instant::now();
-        let mut discover = true;
-        // Namespaces whose older-layout vector indexes have been upgraded (or never had any) since
-        // start, and the one upgrade that may run at a time, in its own task so it does not hold
-        // up indexing (see `reindex`).
-        let upgraded = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<
-            String,
-        >::new()));
-        let upgrading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut adopted = std::collections::BTreeSet::<String>::new();
-        loop {
-            tokio::time::sleep(interval).await;
-            let Some(inner) = weak.upgrade() else { break };
-            let engine = Engine(inner);
-            let gc_due = last_gc.elapsed()
-                >= engine
-                    .0
-                    .config
-                    .retention
-                    .div_f64(2.0)
-                    .clamp(Duration::from_secs(1), Duration::from_secs(60));
-            if discover || gc_due {
-                if let Ok(objects) = engine.0.store.list("ns/").await {
-                    let names: std::collections::BTreeSet<_> = objects
-                        .iter()
-                        .filter_map(|o| o.key.strip_prefix("ns/").and_then(|s| s.split('/').next()))
-                        .collect();
-                    for name in names {
-                        let _ = engine.handle(name).await;
+    let mut last_gc = std::time::Instant::now();
+    let mut discover = true;
+    let sweep = std::sync::Arc::new(Sweep {
+        inflight: Default::default(),
+        upgraded: Default::default(),
+        upgrading: Default::default(),
+        adopted: Default::default(),
+        gc_owed: Default::default(),
+    });
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(PASS_CONCURRENCY));
+    // Where the idle rotation resumes, and the polling allowance carried between ticks.
+    let mut idle_cursor = String::new();
+    let mut idle_credit = 0.0f64;
+    loop {
+        tokio::time::sleep(interval).await;
+        let Some(inner) = weak.upgrade() else { break };
+        let engine = Engine(inner);
+        let gc_due = last_gc.elapsed()
+            >= engine
+                .0
+                .config
+                .retention
+                .div_f64(2.0)
+                .clamp(Duration::from_secs(1), Duration::from_secs(60));
+        if discover || gc_due {
+            if let Ok(objects) = engine.0.store.list("ns/").await {
+                let names: std::collections::BTreeSet<_> = objects
+                    .iter()
+                    .filter_map(|o| o.key.strip_prefix("ns/").and_then(|s| s.split('/').next()))
+                    .collect();
+                for name in names {
+                    let _ = engine.handle(name).await;
+                }
+            }
+            discover = false;
+        }
+        if gc_due {
+            // A round that the last one has not finished is not restarted: its stragglers are
+            // still owed, and each namespace is collected once per round.
+            if let Ok(mut owed) = sweep.gc_owed.lock() {
+                owed.extend(engine.0.namespaces.load().keys().cloned());
+            }
+            last_gc = std::time::Instant::now();
+        }
+        // Namespaces with work come first, in name order. The rest are checked for other writers'
+        // changes in rotation, at a bounded rate (and collected for garbage when owed).
+        let (mut busy, mut idle) = (Vec::new(), Vec::new());
+        {
+            let handles = engine.0.namespaces.load();
+            let inflight = sweep.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            for (ns, handle) in handles.iter() {
+                if inflight.contains(ns) {
+                    continue;
+                }
+                if engine.has_local_work(ns, handle) {
+                    busy.push(ns.clone());
+                } else {
+                    idle.push(ns.clone());
+                }
+            }
+        }
+        busy.sort();
+        idle.sort();
+        idle_credit = (idle_credit + IDLE_POLLS_PER_SEC as f64 * interval.as_secs_f64())
+            .min(IDLE_POLLS_PER_SEC as f64);
+        // Rotate the idle list to start after where the last tick stopped.
+        let split = idle.partition_point(|n| n.as_str() <= idle_cursor.as_str());
+        idle.rotate_left(split);
+        let mut chosen: Vec<(String, bool)> = busy.into_iter().map(|n| (n, true)).collect();
+        for ns in idle {
+            if idle_credit < 1.0 {
+                break;
+            }
+            idle_credit -= 1.0;
+            idle_cursor = ns.clone();
+            chosen.push((ns, false));
+        }
+        for (ns, is_busy) in chosen {
+            let Ok(permit) = slots.clone().try_acquire_owned() else {
+                if !is_busy {
+                    // Not started: give back the idle allowance.
+                    idle_credit += 1.0;
+                }
+                break;
+            };
+            if !sweep
+                .inflight
+                .lock()
+                .map(|mut i| i.insert(ns.clone()))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let (engine, sweep, stop) = (engine.clone(), sweep.clone(), stop.clone());
+            crate::query_worker::shared_runtime().spawn(async move {
+                let _permit = permit;
+                let work = engine.namespace_tick(&ns, &sweep, &stop);
+                let _ = stop.run(work).await;
+                if let Ok(mut i) = sweep.inflight.lock() {
+                    i.remove(&ns);
+                }
+            });
+        }
+    }
+}
+impl Engine {
+    /// Whether this node knows of work for a namespace without asking the object store: tail
+    /// rows to index, a backlog, a compaction, an upgrade, or a build waiting to be installed.
+    fn has_local_work(&self, ns: &str, handle: &crate::Handle) -> bool {
+        let state = handle.state.load();
+        if !state.exists && state.seq > 0 {
+            // Deleted: the pass (or collection) has the last word.
+            return true;
+        }
+        if state.seq == 0 {
+            // Not yet read from the store: its first look finds out.
+            return false;
+        }
+        if state.seq != state.indexed_through
+            || handle.backlog.load(std::sync::atomic::Ordering::Acquire)
+            || self.0.jobs.has_pending(ns)
+        {
+            return true;
+        }
+        let protected = self.0.jobs.protected(ns);
+        let bulk = crate::auto_recluster::loading_with_backpressure(
+            &state,
+            Utc::now(),
+            std::time::Instant::now(),
+            &handle.backpressure,
+            self.0.config.max_unindexed_bytes,
+        );
+        !tier(&state, &self.0.config, false, &protected, bulk).is_empty()
+            || needs_text_upgrade(&state)
+            || crate::slab_rows::needs(&state.ann_tiers)
+            || crate::vector_locator::needs_retirement(&state, &protected)
+    }
+    /// One visit to a namespace: what the sequential sweep did for each in turn.
+    async fn namespace_tick(
+        &self,
+        ns: &str,
+        sweep: &std::sync::Arc<Sweep>,
+        stop: &std::sync::Arc<crate::stop::Stop>,
+    ) {
+        // Once per namespace and process, before an index pass can compact the sources of a
+        // build that finished before the last shutdown.
+        if !sweep.adopted.lock().is_ok_and(|a| a.contains(ns))
+            && self.adopt_early(ns).await
+            && let Ok(mut a) = sweep.adopted.lock()
+        {
+            a.insert(ns.to_string());
+        }
+        let fresh = self
+            .handle(ns)
+            .await
+            .map(|h| h.state.load().segments.is_empty())
+            .unwrap_or(false);
+        let worked = match self.index_namespace(ns, false).await {
+            Ok(worked) => worked,
+            Err(e) => {
+                tracing::warn!(error=%e, "background indexing deferred");
+                false
+            }
+        };
+        self.consider_recluster(ns).await;
+        let pending = !sweep.upgraded.lock().is_ok_and(|u| u.contains(ns));
+        // Segments this process built from an empty namespace are in the current layout.
+        if pending && fresh && worked {
+            if let Ok(mut u) = sweep.upgraded.lock() {
+                u.insert(ns.to_string());
+            }
+        } else if pending
+            && sweep
+                .upgrading
+                .try_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |n| (n < UPGRADE_CONCURRENCY).then_some(n + 1),
+                )
+                .is_ok()
+        {
+            let (engine, ns, sweep, stop) =
+                (self.clone(), ns.to_string(), sweep.clone(), stop.clone());
+            tokio::spawn(async move {
+                // A namespace with no checkpoint yet has no old indexes: new ones are fast-scan.
+                let Some(result) = stop.run(engine.reindex(&ns, &Default::default())).await else {
+                    // Shutting down: a later start resumes the upgrade.
+                    return;
+                };
+                match result {
+                    Ok(_) => {
+                        if let Ok(mut u) = sweep.upgraded.lock() {
+                            u.insert(ns);
+                        }
+                    }
+                    Err(e) if e.status == 404 => {
+                        if let Ok(mut u) = sweep.upgraded.lock() {
+                            u.insert(ns);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error=%e, "vector index upgrade deferred");
+                        tokio::time::sleep(Duration::from_secs(30)).await;
                     }
                 }
-                discover = false;
-            }
-            let names: Vec<_> = engine.0.namespaces.lock().await.keys().cloned().collect();
-            for ns in names {
-                // Once per namespace and process, before an index pass can compact the sources of
-                // a build that finished before the last shutdown.
-                if !adopted.contains(&ns) && engine.adopt_early(&ns).await {
-                    adopted.insert(ns.clone());
-                }
-                if let Err(e) = engine.index_namespace(&ns, false).await {
-                    tracing::warn!(error=%e, "background indexing deferred");
-                }
-                engine.consider_recluster(&ns).await;
-                let pending = !upgraded.lock().is_ok_and(|u| u.contains(&ns));
-                if pending && !upgrading.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    let (engine, ns, upgraded, upgrading) = (
-                        engine.clone(),
-                        ns.clone(),
-                        upgraded.clone(),
-                        upgrading.clone(),
-                    );
-                    let stop = stop.clone();
-                    tokio::spawn(async move {
-                        // A namespace with no checkpoint yet has no old indexes: new ones are fast-scan.
-                        let Some(result) = stop.run(engine.reindex(&ns, &Default::default())).await
-                        else {
-                            // Shutting down: a later start resumes the upgrade.
-                            return;
-                        };
-                        match result {
-                            Ok(_) => {
-                                if let Ok(mut u) = upgraded.lock() {
-                                    u.insert(ns);
-                                }
-                            }
-                            Err(e) if e.status == 404 => {
-                                if let Ok(mut u) = upgraded.lock() {
-                                    u.insert(ns);
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(error=%e, "vector index upgrade deferred");
-                                tokio::time::sleep(Duration::from_secs(30)).await;
-                            }
-                        }
-                        upgrading.store(false, std::sync::atomic::Ordering::Release);
-                    });
-                }
-                if gc_due && let Err(e) = engine.collect_garbage(&ns).await {
-                    tracing::warn!(error=%e,"background garbage collection deferred");
-                }
-            }
-            if gc_due {
-                last_gc = std::time::Instant::now();
-            }
+                sweep
+                    .upgrading
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            });
+        }
+        let owed = sweep.gc_owed.lock().is_ok_and(|mut o| o.remove(ns));
+        if owed && let Err(e) = self.collect_garbage(ns).await {
+            tracing::warn!(error=%e,"background garbage collection deferred");
         }
     }
 }
@@ -627,6 +794,11 @@ impl Engine {
         crate::ann::stage(t0, "idx lock+clone");
         // Rejected writes wait for this pass to publish (see `drain::retry_after_ms`).
         let _pass = crate::drain::begin(ns, state.tail_bytes);
+        // Hold this pass's share of the memory budget: a large tail takes half of it.
+        let budget = pass_budget(&self.0.config);
+        let units = (state.tail_bytes / BUDGET_UNIT + 1)
+            .min((self.0.config.max_unindexed_bytes / BUDGET_UNIT / 2).max(1));
+        let _held = budget.acquire_many(units as u32).await.ok();
         // Past every early return: this pass builds or compacts, so freed pages should leave quickly.
         let _busy = bf_alloc::busy();
         // A recluster build waits between slabs while this runs.
