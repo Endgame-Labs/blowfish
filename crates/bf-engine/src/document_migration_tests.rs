@@ -52,10 +52,13 @@ fn queries() -> Vec<QueryRequest> {
         json!({"rank_by":["text","BM25","fish"],"include_attributes":["vector","text"],"top_k":10})
     ].into_iter().map(|v|serde_json::from_value(v).unwrap()).collect()
 }
-/// The wire bytes of each query's rows. The scanned-row count is checked for being nonzero but
-/// not compared: a tierless small namespace's first query takes the IVF plan and its later ones
-/// the resident scan (Round ST1), which score different row counts for the same rows.
-async fn answers(engine: &Engine) -> Vec<Vec<u8>> {
+/// The wire bytes and scanned-row count of each query. The resident exact scan (Round ST1) is
+/// switched off while these run, so every query takes the IVF plan whatever its touch count: the
+/// answers and their row counts are then comparable across passes and conversions.
+async fn answers(engine: &Engine) -> Vec<(Vec<u8>, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _lock = crate::uncovered::TEST_LOCK.lock().await;
+    crate::uncovered::DISABLED.store(true, Relaxed);
     let mut found = Vec::new();
     for (i, query) in queries().into_iter().enumerate() {
         let (answer, diagnostic) = engine.query_with_diagnostics("t", query).await.unwrap();
@@ -63,8 +66,12 @@ async fn answers(engine: &Engine) -> Vec<Vec<u8>> {
             assert_eq!(diagnostic.document_scan_rows, 0);
             assert!(diagnostic.ann_rows_scanned > 0 && diagnostic.ann_rows_scanned < 6000);
         }
-        found.push(serde_json::to_vec(&answer.result.rows).unwrap());
+        found.push((
+            serde_json::to_vec(&answer.result.rows).unwrap(),
+            diagnostic.ann_rows_scanned,
+        ));
     }
+    crate::uncovered::DISABLED.store(false, Relaxed);
     found
 }
 

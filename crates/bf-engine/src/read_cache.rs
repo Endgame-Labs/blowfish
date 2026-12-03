@@ -560,6 +560,9 @@ pub(crate) struct ReadContext {
     /// A discarded run that only warms caches (see `snapshot::SearchSpec`): it takes no part in
     /// warm-tier admission.
     pub(crate) speculative: bool,
+    /// A cost or recall reference run (see [`ReadContext::ivf_reference`]): it reads through
+    /// existing caches but is not a real touch of a namespace.
+    pub(crate) reference: bool,
     /// Holds a speculative run that outlives the snapshot wave: dropped (and so aborted) when the
     /// request's last context clone goes.
     pub(crate) spec_guard: Arc<Mutex<Option<AbortOnDrop>>>,
@@ -593,6 +596,7 @@ impl ReadContext {
     pub(crate) fn ivf_reference(&self) -> Self {
         Self {
             hot_graph: None,
+            reference: true,
             ..self.clone()
         }
     }
@@ -640,6 +644,7 @@ impl ReadContext {
             local_ann_bytes: Arc::default(),
             cold: false,
             speculative: false,
+            reference: false,
             spec_guard: Arc::default(),
             hold: None,
             text_shadowed: None,
@@ -698,6 +703,13 @@ pub(crate) async fn scope_hints<T>(context: ReadContext, future: impl Future<Out
 /// False inside a context whose reads must not fill the block caches.
 pub(crate) fn admitting() -> bool {
     CURRENT.try_with(|c| c.admit).unwrap_or(true)
+}
+/// True only for a real, admitting query: speculative, reference, and non-admitting runs must
+/// neither count as a touch of a namespace nor build and insert blocks on its behalf.
+pub(crate) fn real_touch() -> bool {
+    CURRENT
+        .try_with(|c| c.admit && !c.speculative && !c.reference)
+        .unwrap_or(true)
 }
 pub(crate) fn stats() -> Arc<CacheStats> {
     CURRENT.try_with(|c| c.stats.clone()).unwrap_or_default()

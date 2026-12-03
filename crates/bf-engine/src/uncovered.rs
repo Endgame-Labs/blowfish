@@ -197,26 +197,54 @@ async fn build(
         );
         return Ok(Prepared::unusable());
     }
-    Ok(prepare(index.vector_type(), index.dims(), rows, raw).unwrap_or_else(Prepared::unusable))
+    // The screen's CPU work runs on the query worker pool, not on this async task's thread.
+    let (kind, dims) = (index.vector_type(), index.dims());
+    let (send, receive) = tokio::sync::oneshot::channel();
+    crate::query_worker::workers().spawn_fifo(move || {
+        let _ = send.send(prepare(kind, dims, rows, raw));
+    });
+    let prepared = receive
+        .await
+        .map_err(|_| ApiError::new(500, "query worker stopped"))?;
+    Ok(prepared.unwrap_or_else(Prepared::unusable))
 }
 
-/// Keys of blocks touched once and not yet admitted (see [`load`]'s `second_touch`).
-static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+/// Keys of blocks touched once and not yet admitted (see [`load`]'s `second_touch`): two
+/// generations, so a key ages out after one to two generations of newer first touches instead of
+/// the whole set being wiped when it fills.
+#[derive(Default)]
+struct Seen {
+    young: std::collections::HashSet<String>,
+    old: std::collections::HashSet<String>,
+}
+static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Whether this is the second touch of `key`. The first records it and returns false. The set holds
-/// at most one key per 64 KiB of the cache budget (more than the cache could keep resident) and
-/// is emptied when full, so a flood of cold namespaces cannot grow it without bound.
+/// Whether this is the second touch of `key`. The first records it and returns false. Each
+/// generation holds at most one key per 64 KiB of the cache budget (more than the cache could
+/// keep resident); when the young one fills it becomes the old one and the previous old one is
+/// dropped, so a flood of cold namespaces cannot grow the set without bound.
 fn second_touch(key: &str) -> bool {
     let mut seen = SEEN.lock().expect("seen lock");
-    if seen.remove(key) {
+    if seen.young.remove(key) | seen.old.remove(key) {
         return true;
     }
-    if seen.len() as u64 >= (read_cache::capacity() >> 16).max(1) {
-        seen.clear();
+    if seen.young.len() as u64 >= (read_cache::capacity() >> 16).max(1) {
+        let young = std::mem::take(&mut seen.young);
+        seen.old = young;
     }
-    seen.insert(key.to_owned());
+    seen.young.insert(key.to_owned());
     false
+}
+
+/// Concurrent block builds allowed at once (reading and preparing up to a segment's rows each).
+fn build_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+        tokio::sync::Semaphore::new(
+            (crate::query_worker::workers().current_num_threads() / 2).max(1),
+        )
+    });
+    &PERMITS
 }
 
 /// The prepared block of every segment (from the cache, or built from the segment's index object
@@ -247,7 +275,10 @@ pub(crate) async fn load(
     {
         return Ok(None);
     }
-    if second_touch_only {
+    // Speculative, reference, and non-admitting runs are not touches: they use only blocks that
+    // are already resident, record nothing, and build nothing.
+    let real = read_cache::real_touch();
+    if second_touch_only && real {
         // Every segment not yet resident is touched (no short circuit), and the scan waits until
         // all of them have been asked for before.
         let missing: Vec<String> = segments
@@ -269,6 +300,7 @@ pub(crate) async fn load(
         let key = format!("prepared:{}", file.key);
         let prepared = match read_cache::get::<Prepared>(&key, 0) {
             Some(prepared) => prepared,
+            None if !real => return Ok(None),
             None => {
                 let flight = FLIGHTS
                     .lock()
@@ -278,6 +310,10 @@ pub(crate) async fn load(
                     .clone();
                 let result = flight
                     .get_or_try_init(|| async {
+                        let _permit = build_permits()
+                            .acquire()
+                            .await
+                            .map_err(|_| ApiError::new(500, "block build stopped"))?;
                         let built = build(store, seg, file).await?;
                         let bytes = built.bytes();
                         Ok::<_, ApiError>(read_cache::insert(&key, bytes, built))
@@ -512,6 +548,10 @@ pub(crate) async fn ids(
 pub(crate) static DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Orders the tests that read or flip process-wide state (`SCANS`, `DISABLED`).
+#[cfg(test)]
+pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Scans answered from resident blocks (tests check that the plan uses them).
 #[cfg(test)]
 pub(crate) static SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -632,9 +672,6 @@ mod tests {
             }
         }
     }
-
-    /// Orders the tests that read or flip process-wide state (`SCANS`, `DISABLED`).
-    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn separated(dims: usize) -> (Vec<Part>, Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let vectors: Vec<Vec<f32>> = (0..400).map(|i| floats(i + 1, dims)).collect();
@@ -962,5 +999,138 @@ mod tests {
             first.iter().map(|r| r.0).collect::<Vec<_>>(),
             second.iter().map(|r| r.0).collect::<Vec<_>>()
         );
+    }
+
+    /// Sorted `(id, distance, vector)` rows of a query that includes the vector attribute.
+    async fn ask_with_vectors(
+        engine: &crate::Engine,
+        vector: Vec<f32>,
+        k: usize,
+    ) -> Vec<(u64, f64, Vec<f64>)> {
+        let request: bf_types::QueryRequest = serde_json::from_value(serde_json::json!({
+            "rank_by": ["vector", "ANN", vector], "top_k": k, "include_attributes": ["vector"]
+        }))
+        .unwrap();
+        let rows = engine
+            .query("t", request)
+            .await
+            .unwrap()
+            .result
+            .rows
+            .unwrap();
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row["id"].as_u64().unwrap(),
+                    row["$dist"].as_f64().unwrap(),
+                    row["vector"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_f64().unwrap())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cold_open_with_speculation_builds_on_the_second_real_query_only() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _lock = TEST_LOCK.lock().await;
+        let writer = tierless().await;
+        // A new engine on the same store has the namespace non-resident: its first query is a
+        // cold open, which speculates (on by default) before the real plan runs.
+        let engine = crate::Engine::with_config(
+            writer.0.store.clone(),
+            crate::EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                ..Default::default()
+            },
+        );
+        assert!(engine.0.config.search_speculation);
+        let query = engine_vector(77);
+        let scans = SCANS.load(Relaxed);
+        let first = ask(&engine, query.clone(), 10).await;
+        assert_eq!(
+            SCANS.load(Relaxed),
+            scans,
+            "the cold open's speculation is not a touch"
+        );
+        let second = ask(&engine, query.clone(), 10).await;
+        assert!(
+            SCANS.load(Relaxed) > scans,
+            "the second real query builds and scans"
+        );
+        assert_eq!(
+            first.iter().map(|r| r.0).collect::<Vec<_>>(),
+            second.iter().map(|r| r.0).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scan_agrees_with_ivf_through_tail_upserts_deletes_and_attributes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _lock = TEST_LOCK.lock().await;
+        let engine = tierless().await;
+        let query = engine_vector(77);
+        ask_with_vectors(&engine, query.clone(), 10).await;
+        let scans = SCANS.load(Relaxed);
+        let built = ask_with_vectors(&engine, query.clone(), 10).await;
+        assert!(SCANS.load(Relaxed) > scans);
+        // Unindexed WAL tail: a new row at the query's own vector, an overwritten row, a delete.
+        let write: bf_types::WriteRequest = serde_json::from_value(serde_json::json!({
+            "upsert_rows": [
+                {"id": 9000, "vector": engine_vector(77)},
+                {"id": 78, "vector": engine_vector(5000)},
+            ],
+            "deletes": [79],
+        }))
+        .unwrap();
+        engine.write("t", write).await.unwrap();
+        let scans = SCANS.load(Relaxed);
+        let scanned = ask_with_vectors(&engine, query.clone(), 20).await;
+        assert!(
+            SCANS.load(Relaxed) > scans,
+            "the scan still answers with a tail"
+        );
+        DISABLED.store(true, Relaxed);
+        let ivf = ask_with_vectors(&engine, query, 20).await;
+        DISABLED.store(false, Relaxed);
+        assert!(scanned.iter().any(|r| r.0 == 9000));
+        assert!(scanned.iter().all(|r| r.0 != 79));
+        assert_eq!(built[0].0, 77);
+        assert_eq!(scanned.len(), ivf.len());
+        for (a, b) in scanned.iter().zip(&ivf) {
+            assert!((a.1 - b.1).abs() < 1e-5, "{a:?} {b:?}");
+            if a.0 == b.0 {
+                assert_eq!(a.2, b.2, "attribute values differ for {}", a.0);
+            }
+        }
+        let ids = |rows: &[(u64, f64, Vec<f64>)]| {
+            let mut ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(&scanned), ids(&ivf));
+    }
+
+    #[tokio::test]
+    async fn first_touches_age_out_in_generations_instead_of_being_wiped() {
+        let _lock = TEST_LOCK.lock().await;
+        let _ = std::sync::LazyLock::force(&SEEN);
+        let mut seen = SEEN.lock().unwrap();
+        *seen = Seen::default();
+        drop(seen);
+        // Outside a query the cache budget is zero, so each generation holds one key.
+        assert!(!second_touch("a"));
+        assert!(!second_touch("b"), "b rotates a to the old generation");
+        assert!(second_touch("a"), "a survives one rotation");
+        assert!(!second_touch("c"));
+        assert!(!second_touch("d"));
+        assert!(!second_touch("e"));
+        assert!(!second_touch("b"), "b aged out after two rotations");
+        *SEEN.lock().unwrap() = Seen::default();
     }
 }

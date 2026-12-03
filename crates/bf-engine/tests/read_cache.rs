@@ -445,7 +445,8 @@ async fn cold_ann_has_three_read_stages_no_heads_and_warm_queries_hit_cache() {
     let request =
         serde_json::from_value(json!({"rank_by":["vector","ANN",docs[0]["vector"]],"top_k":10}))
             .unwrap();
-    engine.query("stages", request).await.unwrap();
+    let built = engine.query("stages", request).await.unwrap();
+    assert_eq!(cold.result.rows, built.result.rows);
     let reads = backend.ranges.lock().unwrap().len();
     let request =
         serde_json::from_value(json!({"rank_by":["vector","ANN",docs[0]["vector"]],"top_k":10}))
