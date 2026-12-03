@@ -1620,7 +1620,7 @@ async fn sum_finish(
         } else if shared {
             sum_text::SEQUENTIAL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tail_totals: Vec<f64> = tail.iter().map(|(_, t)| *t).collect();
-            let round = sum_text::SharedRound::new(&plan, segments.len(), list, k, tail_totals);
+            let round = sum_text::SharedRound::new(&plan, segments.len(), 1, list, k, tail_totals);
             futures::future::try_join_all(segments.iter().map(|s| {
                 let (plan, round) = (&plan, &round);
                 async move { s.shared_round(plan, round).await.map(Some) }
@@ -1775,6 +1775,7 @@ async fn parallel_round(
         std::sync::Arc::new(sum_text::SharedRound::new(
             &plan,
             segments.len(),
+            threads,
             list,
             k,
             tail_totals,
@@ -1790,6 +1791,9 @@ async fn parallel_round(
                 round.clone(),
             );
             crate::query_worker::block_on_guarded(runtime.clone(), async move {
+                if let Some(round) = &round {
+                    round.share_started();
+                }
                 let mut clauses = vec![];
                 if let Some(rank) = &q.rank_by {
                     text_clauses(rank, &mut clauses);
@@ -1817,7 +1821,13 @@ async fn parallel_round(
         .collect();
     let mut slots: Vec<Option<Result<Option<sum_text::Candidates>, ApiError>>> =
         (0..segments.len()).map(|_| None).collect();
-    for share in futures::future::join_all(shares).await {
+    let watch = async {
+        if let Some(round) = &round {
+            round.watch_starts().await;
+        }
+    };
+    let (shares, ()) = futures::future::join(futures::future::join_all(shares), watch).await;
+    for share in shares {
         let share = share
             .map_err(segment::index_error)?
             .ok_or_else(|| ApiError::new(503, "server is shutting down"))?;

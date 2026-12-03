@@ -33,6 +33,12 @@ pub use boosted::{
     shared_score_peak_bytes,
 };
 pub use sum_text::{SumOutcomes, sum_outcomes};
+
+/// Test hook: while set, one segment of every staged text round panics after its first barrier.
+#[cfg(feature = "test-hooks")]
+pub fn panic_in_staged_rounds(on: bool) {
+    sum_text::PANIC_IN_STAGED_ROUND.store(on, std::sync::atomic::Ordering::SeqCst);
+}
 mod tail;
 #[cfg(test)]
 mod tail_benchmark;

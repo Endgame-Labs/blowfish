@@ -993,15 +993,102 @@ pub(crate) struct SharedRound {
     totals: std::sync::Mutex<Vec<f64>>,
     /// The expensive clause's starting floor, set once the totals are in.
     started: std::sync::Once,
-    stages: [tokio::sync::Barrier; 3],
+    stages: [Rendezvous; 3],
+    /// Every share of the round's segments has started (the shares run on blocking threads, and a
+    /// share queued behind a full pool would leave the started ones waiting at a barrier).
+    starts: Rendezvous,
+    /// The first error any segment of the round hit. Once set, every barrier opens with it, so no
+    /// segment waits for one that is gone (it failed, panicked, or was cancelled).
+    failure: std::sync::Mutex<Option<ApiError>>,
+}
+
+/// How long a staged round waits for all of its threads to start. A blocking thread starts within
+/// microseconds unless the pool is full, and a pool stays full only while queries hold it, so a
+/// round that has waited this long is shed (503) rather than held.
+const START_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A hook for tests: while set, the first segment of every staged round to pass its first barrier
+/// panics (the engine retries a failed search once, so a single panic would not fail a query).
+#[cfg(feature = "test-hooks")]
+pub static PANIC_IN_STAGED_ROUND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A barrier for `parties` arrivals that a failing round can open early: the plain
+/// `tokio::sync::Barrier` waits forever for a party that panicked or never started.
+pub(crate) struct Rendezvous {
+    parties: usize,
+    arrived: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl Rendezvous {
+    pub(crate) fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Count one arrival and wake the waiters when it is the last.
+    pub(crate) fn arrive(&self) -> usize {
+        use std::sync::atomic::Ordering::AcqRel;
+        let before = self.arrived.fetch_add(1, AcqRel);
+        if before + 1 >= self.parties {
+            self.notify.notify_waiters();
+        }
+        before
+    }
+
+    /// Wake every waiter (to look at the failure again).
+    fn wake(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// Wait until every party has arrived, or until `failed` returns an error.
+    pub(crate) async fn wait_full(
+        &self,
+        failed: impl Fn() -> Option<ApiError>,
+    ) -> Result<(), ApiError> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Registered before the checks, so a wake between them and the await is not lost.
+            notified.as_mut().enable();
+            if let Some(e) = failed() {
+                return Err(e);
+            }
+            if self.arrived.load(std::sync::atomic::Ordering::Acquire) >= self.parties {
+                return Ok(());
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Fails its round when dropped before `finish`: a segment's future that panics or is cancelled
+/// unwinds through this, which opens every barrier the other segments wait at.
+struct RoundGuard<'a> {
+    round: &'a SharedRound,
+    finished: bool,
+}
+
+impl Drop for RoundGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.round
+                .fail(ApiError::new(500, "a staged text round was interrupted"));
+        }
+    }
 }
 
 impl SharedRound {
-    /// A round over `segments` segments with lists of `list` rows, for a query that needs `k`
+    /// A round over `segments` segments driven by `shares` threads with lists of `list` rows, for a query that needs `k`
     /// rows; `tail` holds the totals of rows scored outside the segments.
     pub(crate) fn new(
         plan: &SumPlan<'_>,
         segments: usize,
+        shares: usize,
         list: usize,
         k: usize,
         tail: Vec<f64>,
@@ -1021,8 +1108,54 @@ impl SharedRound {
                 .collect(),
             totals: std::sync::Mutex::new(tail),
             started: std::sync::Once::new(),
-            stages: std::array::from_fn(|_| tokio::sync::Barrier::new(segments)),
+            stages: std::array::from_fn(|_| Rendezvous::new(segments)),
+            starts: Rendezvous::new(shares),
+            failure: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Fail the round with `error` (the first one stays) and open every barrier.
+    pub(crate) fn fail(&self, error: ApiError) {
+        self.failure
+            .lock()
+            .expect("failure lock")
+            .get_or_insert(error);
+        for stage in &self.stages {
+            stage.wake();
+        }
+    }
+
+    /// The error that failed the round, if one did.
+    pub(crate) fn failed(&self) -> Option<ApiError> {
+        self.failure.lock().expect("failure lock").clone()
+    }
+
+    /// A share of the round's segments has started.
+    pub(crate) fn share_started(&self) {
+        self.starts.arrive();
+    }
+
+    /// Wait for every share to start, and fail the round when one has not within `START_GRACE`
+    /// (a share is queued behind a full blocking pool, and waiting would hold the others and the
+    /// query's permit for as long as the pool stays full).
+    pub(crate) async fn watch_starts(&self) {
+        let started = self.starts.wait_full(|| self.failed());
+        if tokio::time::timeout(START_GRACE, started).await.is_err() {
+            let mut e = ApiError::new(
+                503,
+                "server is busy: no thread free for a staged text round",
+            );
+            e.retry_after_ms = Some(START_GRACE.as_millis() as u64);
+            self.fail(e);
+        }
+    }
+
+    /// Arrive at barrier `stage` and wait for every segment, or for the round to fail.
+    /// Returns this segment's place in the order of arrival.
+    async fn barrier(&self, stage: usize) -> Result<usize, ApiError> {
+        let place = self.stages[stage].arrive();
+        self.stages[stage].wait_full(|| self.failed()).await?;
+        Ok(place)
     }
 
     /// Start the expensive clause's floor, once, from the totals of every cheap list.
@@ -1043,10 +1176,14 @@ impl SharedRound {
             // The largest f32 floor whose bound stays below the lower bound (the bound never falls
             // as the floor rises).
             let (mut ok, mut over) = (0f32, 1f32);
-            while bound(over) < lower && over < 1e12 {
+            // No floor needs to pass the top of `MIDPOINT_RANGE`: BM25 scores sit far below it.
+            while bound(over) < lower && f64::from(over) < *MIDPOINT_RANGE.end() {
                 (ok, over) = (over, over * 2.0);
             }
-            for _ in 0..40 {
+            // Halving `[ok, 2 ok]` reaches adjacent `f32`s in `MANTISSA_DIGITS` steps (the loop ends
+            // sooner when it does); `[0, 1]` is then pinned to 2^-24, below any floor that prunes.
+            // `ok` always has a bound under `lower`, so stopping anywhere stays exact.
+            for _ in 0..f32::MANTISSA_DIGITS {
                 let mid = ok + (over - ok) / 2.0;
                 if mid <= ok || mid >= over {
                     break;
@@ -1550,9 +1687,30 @@ impl SegmentSum {
     }
 
     /// This segment's part of a staged round over every segment (see `SharedRound`). The segments
-    /// of a round run together, and each stage ends at a barrier that every segment reaches (an
-    /// error is carried past the barriers, so no segment waits for one that failed).
+    /// of a round run together, and each stage ends at a barrier that every segment reaches. A
+    /// segment that fails, panics, or is cancelled fails the round, which opens every barrier, so
+    /// the others return an error instead of waiting.
     pub(crate) async fn shared_round(
+        &self,
+        plan: &SumPlan<'_>,
+        round: &SharedRound,
+    ) -> Result<Candidates, ApiError> {
+        let mut guard = RoundGuard {
+            round,
+            finished: false,
+        };
+        let result = match round.failed() {
+            Some(e) => Err(e),
+            None => self.shared_stages(plan, round).await,
+        };
+        if let Err(e) = &result {
+            round.fail(e.clone());
+        }
+        guard.finished = true;
+        result
+    }
+
+    async fn shared_stages(
         &self,
         plan: &SumPlan<'_>,
         round: &SharedRound,
@@ -1571,26 +1729,23 @@ impl SegmentSum {
                 &round.floors[a],
             )
             .await
-            .map_err(segment::index_error);
-        round.stages[0].wait().await;
-        let mut hits_a = listed?;
+            .map_err(segment::index_error)?;
+        let _place = round.barrier(0).await?;
+        #[cfg(feature = "test-hooks")]
+        if _place == 0 && PANIC_IN_STAGED_ROUND.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("test hook: a segment panicked in a staged round");
+        }
+        let mut hits_a = listed;
         let cut_a = round.floors[a].floor();
         hits_a.retain(|h| h.score >= cut_a);
         let rows_a: RoaringBitmap = hits_a.iter().map(|h| h.row).collect();
         // Stage 2: the expensive clause's exact score for those rows, so their totals are known
         // (each is a real row, so the `k`th of them is a lower bound for the `k`th total).
-        let scored = masked_scores(clause_b, reader_b, &rows_a).await;
-        let (sa, sb_a) = match scored {
-            Ok(scored) => (
-                Scores::new(hits_a, reader_a.num_docs()),
-                Scores::new(scored, reader_b.num_docs()),
-            ),
-            Err(e) => {
-                round.stages[1].wait().await;
-                round.stages[2].wait().await;
-                return Err(e);
-            }
-        };
+        let scored = masked_scores(clause_b, reader_b, &rows_a).await?;
+        let (sa, sb_a) = (
+            Scores::new(hits_a, reader_a.num_docs()),
+            Scores::new(scored, reader_b.num_docs()),
+        );
         let total = |sa: &Scores, sb: &Scores, row: u32| {
             plan.total(
                 &|i| f64::from(if i == a { sa.get(row) } else { sb.get(row) }),
@@ -1603,7 +1758,7 @@ impl SegmentSum {
             .lock()
             .expect("totals lock")
             .extend(rows_a.iter().map(|row| total(&sa, &sb_a, row)));
-        round.stages[1].wait().await;
+        round.barrier(1).await?;
         // Stage 3: the expensive clause above the floor the lower bound allows.
         round.dear_floor(plan, cut_a);
         let listed = reader_b
@@ -1615,9 +1770,9 @@ impl SegmentSum {
                 &round.floors[b],
             )
             .await
-            .map_err(segment::index_error);
-        round.stages[2].wait().await;
-        let mut hits_b = listed?;
+            .map_err(segment::index_error)?;
+        round.barrier(2).await?;
+        let mut hits_b = listed;
         let cut_b = round.floors[b].floor();
         hits_b.retain(|h| h.score >= cut_b);
         // Stage 4: the cheap clause's exact score for the expensive clause's other rows.
