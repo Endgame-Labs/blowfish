@@ -25703,6 +25703,82 @@ Advisor idea: C58's pacing (background staging reads one at a time while any for
 
 Unpaced, the tails land in 99 s instead of 172 s (means), but query latency does not move: p50 from 30 to 200 s is 161.7 against 162.9 ms, and the 15-minute mean is 152.8 against 154.2 ms, inside the plus or minus 12 percent spread between pairs. The premise did not reproduce: under load, v0.1.121's tails landed in 154 to 189 s, not 386 s, and on this instance a fully staged query (148 ms) is barely faster than a codes-staged one. Nothing was built, and the temporary switch was not kept.
 
+
+## Round NB3: 10,000 tenants on one node (EC2): blowfish hosts all 10,000 and answers a 40-row tenant in 11 ms, but its indexer lags and it is the slowest self-hosted engine per query
+
+**Question.** Can one 8-vCPU node host 10,000 isolated customer tenants, most idle and 1 percent hot, and what does it cost in RAM, latency, and operations?
+
+**Data.** The first 1,000,000 rows of BEIR NQ (Cohere embed-english-v3, 1,024-d f16 cosine) with a short `text` field (title plus the first 160 characters), split over 10,000 tenants with a seeded size mix: 100 tenants of 2,000 to 3,000 rows, 900 of 300 to 540, and 9,000 of 20 to 60. That is 987,288 rows. The brief's ranges (2,000 to 5,000 and 300 to 600) total 1.1M rows and the source shard has 1.0M, so I trimmed the two upper bounds. Tenants 0 to 99 are the large tier and are the hot tenants.
+
+**Traffic.** 20 minutes, 30 queries per second offered to every engine (4 client processes, each paced to 7.5 per second), 80 percent to the 100 hot tenants and 20 percent spread over the other 9,900. 85 percent of queries are a vector top-10 and 15 percent are BM25 top-10 where the engine has BM25 (Qdrant and S3 Vectors do not). Latency is client time; `recall@10` is against an exact brute-force top 10 inside the tenant (100 hot and 100 tail queries). Tail tenants are split into first touch and repeat in the raw JSON.
+
+**Setup.** Engines ran one at a time on one m7gd.2xlarge (8 Graviton3 vCPUs, 32 GB, local NVMe, us-west-2), engine pinned to CPUs 0 to 5 and capped at 24 GiB, clients on CPUs 6 and 7. turbopuffer (gcp-us-central1) ran from a separate machine over the internet, so its client time includes the round trip; its server-reported time is in the next section.
+
+- **blowfish** v0.1.121, release build, defaults, on a real S3 bucket, with the NVMe disk cache. One namespace per tenant.
+- **turbopuffer** hosted, one namespace per tenant under a test prefix, all deleted afterwards.
+- **Qdrant** 1.20.0 in Docker, HNSW m 16 and ef_construct 100, f16 vectors, `hnsw_ef` 64. First a collection per tenant, then Qdrant's recommended single collection with a `tenant_id` keyword index with `is_tenant`, `m` 0 and `payload_m` 16.
+- **LanceDB** in-process Python, a table per tenant, a native full-text index on `text`, and no ANN index (every table is far under the size where IVF-PQ pays off, so vector search is an exact flat scan). On local NVMe and on S3.
+- **OpenSearch** 3.x in Docker, 12 GB heap, Faiss HNSW (m 16, ef_construction 100, `ef_search` 100) with fp16 scalar quantization, 1 s refresh. The recommended model is one 6-shard index with routing by tenant and a `tenant_id` filter inside the k-NN query; the naive model is an index per tenant (1 shard, no replicas, `max_shards_per_node` raised to 30,000).
+- **ParadeDB** (Postgres with pgvector 0.8.6 and pg_search 0.27) in Docker, `shared_buffers` 8 GB, `work_mem` 64 MB, `maintenance_work_mem` 4 GB, 6 parallel workers, halfvec HNSW (m 16, ef_construction 64, `ef_search` 100, `hnsw.iterative_scan = relaxed_order`), BM25 through `pg_search`. The shared model is one table with a `tenant_id` btree; the naive model is a table per tenant, each with its own HNSW and BM25 index.
+- **S3 Vectors** one index per tenant in a vector bucket, vectors only. I measured 2,000 tenants, not 10,000: the documented limit is 10,000 indexes per bucket, so a 10,001st tenant cannot exist, and `CreateIndex` and `DeleteIndex` are throttled hard (see below). I did not run the full 10,000.
+
+**Isolation is not the same across rows.** One namespace, collection, index, table, or S3 Vectors index per tenant gives each tenant its own data files, so a bad query cannot return another tenant's rows and deleting a tenant is deleting one object (or prefix). The shared rows (Qdrant `is_tenant`, OpenSearch routing, ParadeDB `tenant_id`) keep every tenant in the same files and rely on a filter the application must always send; a missed filter leaks data, and deleting a tenant is a delete-by-filter. Qdrant's `is_tenant` and OpenSearch routing co-locate a tenant's data, which keeps them fast, but neither is a security boundary.
+
+### Results
+
+| Engine and isolation model | Isolation | Tenants loaded | Load | Idle RSS | Open fds | Hot p50 / p90 (ms) | Tail p50 / p90 (ms) | recall@10 hot / tail | New tenant, 40 rows | Delete one tenant |
+|---|---|---|---|---|---|---|---|---|---|---|
+| blowfish, namespace per tenant | separate namespaces, own S3 prefixes | 10,000 | 78 s | 6.9 GB | 97 | 21.77 / 29.57 | 11.23 / 55.03 | 1.0 / 1.0 | 0.1 s | 0.18 s |
+| turbopuffer, namespace per tenant | separate namespaces | 10,000 | 527 s | n/a | n/a | 69.22 / 88.08 | 73.01 / 94.63 | 1.0 / 1.0 | 0.55 s | 0.425 s |
+| Qdrant, one collection plus `tenant_id` (`is_tenant`) | shared collection, filter-enforced | 10,000 | 465 s | 29.7 GB | 0 | 1.43 / 1.65 | 1.27 / 1.49 | 1.0 / 0.999 | 0.02 s | 0.013 s |
+| Qdrant, collection per tenant | separate collections | 1,941 (failed at 1,941) | 47 s | 1.5 GB | 446 | - | - | - | - | - |
+| LanceDB local, table per tenant | separate tables on disk | 10,000 | 22 s | 4.2 GB | 15 | 3.17 / 3.44 | 2.27 / 3.38 | 1.0 / 1.0 | 0.03 s | 0.001 s |
+| LanceDB on S3, table per tenant | separate tables in S3 | 10,000 | 258 s | 3.8 GB | 29 | 93.07 / 162.8 | 116.55 / 253.52 | 1.0 / 1.0 | 0.37 s | 0.162 s |
+| OpenSearch, one index, routing by tenant | shared index, filter-enforced | 10,000 | 469 s | 15.1 GB | 1,068 | 2.87 / 3.55 | 2.45 / 3.75 | 0.93 / 1.0 | 0.06 s | 0.146 s |
+| OpenSearch, index per tenant | separate indexes | 10,000 | 1,934 s | 14.2 GB | 30,986 | 2.44 / 3.07 | 2.43 / 3.46 | 1.0 / 1.0 | 0.71 s | 0.245 s |
+| ParadeDB, one table plus `tenant_id` | shared table, filter-enforced | 10,000 | 29 s, plus 192 s of index builds | 10.0 GB | 712 | 9.49 / 30.77 | 0.59 / 30.51 | 0.997 / 1.0 | 0.07 s | 0.003 s |
+| ParadeDB, table per tenant | separate tables | 10,000 | 256 s | 15.4 GB | 4,783 | 1.93 / 2.61 | 2.02 / 3.22 | 0.998 / 1.0 | 0.01 s | 0.011 s |
+| S3 Vectors, index per tenant (2,000 tenants) | separate indexes | 2,000 | 213 s | n/a | n/a | 59.29 / 63.27 | 65.37 / 118.61 | 0.997 / 0.997 | 0.29 s | 0.029 s |
+
+Notes on the table:
+
+- **RSS** is the sum of RSS over the engine's processes with everything loaded and idle, so it double-counts shared and memory-mapped pages: Qdrant's 29.7 GB counts its mmapped f16 vectors (it peaked at 42.9 GB mid-load under the 24 GiB container cap, which counts page cache), and Postgres counts `shared_buffers` once per backend (ParadeDB per-table peaked at 80 GB of summed RSS during load, 15.4 GB idle). The hosted turbopuffer has none to report. LanceDB's RSS is the loading process, which also holds its table handles.
+- **Hot** is the 100 largest tenants, **tail** the other 9,900. The table is the paced 30 queries per second run for every engine. blowfish's closed-loop run (4 clients, no pacing) held 210 queries per second with 12.2 / 28.9 ms hot and 11.2 / 63.1 ms tail; turbopuffer's closed-loop run (internet-limited) held 37 per second with 95 / 120 ms hot and 98 / 127 ms tail, which was inflated by my own concurrent data upload, so the table uses the paced run.
+- **blowfish load** is 78 s for all 10,000 tenants. It then needs a long time to index them (below). The paced run waited 5 minutes after the load before measuring, the closed-loop run waited 40 minutes; the first had 54,000 rows in segments when measuring and the second 259,000.
+- **ParadeDB shared** needs 192 s of HNSW and BM25 builds after the load; its hot vector queries (9 ms) are an HNSW scan with a tenant filter, while tail tenants are served by the btree and an exact sort (0.5 ms). Its BM25 is 31 ms hot, because the `tenant_id` filter is applied after the BM25 index returns.
+- **New tenant** is the time to create and fill tenant 10,001 (40 rows); the 2,500-row tenant 10,002 took blowfish 0.43 s, turbopuffer 17.1 s, Qdrant shared 1.2 s, Qdrant per-collection (not measured), LanceDB local 0.07 s, OpenSearch 2.6 s (shared) and 3.1 s (per index), ParadeDB 4.2 s (shared) and 1.0 s (per table), and S3 Vectors 1.6 s. S3 Vectors was measured at tenant 2,001; at 10,001 it would exceed its documented per-bucket index limit.
+- **Delete** is one medium tenant (about 400 rows). Shared-table engines delete by filter and then return an empty result rather than a missing-tenant error.
+- **Failures.** Qdrant with a collection per tenant aborted at 1,941 collections (the process died with a fatal runtime error at only 1.5 GB RSS, so it was not memory; I did not diagnose it further). Everything else loaded all 10,000 tenants with no errors. OpenSearch per index needed 31,000 open files and 32 minutes to load. S3 Vectors `CreateIndex` returned 503 with 16 writers and `DeleteIndex` ran at about 8 per second (deleting 10,000 indexes took 21 minutes); with 8 writers it created about 9 indexes per second.
+
+blowfish's server-side time (the `performance.server_total_ms` field) matches its client time within a millisecond. turbopuffer's server-reported time for the same queries is 13 to 18 ms p50 (hot vector 14 / 20 ms p50 / p90, tail first-touch 18 / 27 ms); the other 55 ms is the internet round trip from this VM.
+
+blowfish's resource curve while loading (RSS and open files at the nth tenant loaded; RSS counts the whole server process):
+
+| Tenants loaded | 100 | 1,000 | 2,500 | 5,000 | 7,500 | 10,000 | idle after load | end of traffic |
+|---|---|---|---|---|---|---|---|---|
+| blowfish, paced run | 0.2 GB / 198 fds | 0.9 GB / 88 fds | 1.8 GB / 87 fds | 3.5 GB / 85 fds | 5.3 GB / 302 fds | 7.2 GB / 109 fds | 6.9 GB / 97 fds | 7.2 GB / 50 fds |
+| blowfish, closed-loop run | 0.2 GB / 90 fds | 0.9 GB / 81 fds | 1.8 GB / 87 fds | 3.5 GB / 345 fds | 5.3 GB / 260 fds | 7.1 GB / 83 fds | 6.0 GB / 53 fds | 7.4 GB / 44 fds |
+| Qdrant, one collection | 0.4 GB | 2.7 GB | 11.7 GB | 42.9 GB | 6.5 GB | 29.6 GB | 29.7 GB | 3.5 GB |
+| LanceDB local | 0.8 GB / 16 fds | 1.5 GB / 20 fds | 2.0 GB / 17 fds | 2.9 GB / 25 fds | 3.5 GB / 20 fds | 4.2 GB / 15 fds | 4.2 GB / 15 fds | 4.1 GB / 25 fds |
+| OpenSearch, one index | 12.7 GB / 1,048 fds | 13.2 GB / 1,122 fds | 13.6 GB / 1,195 fds | 14.4 GB / 1,186 fds | 15.6 GB / 1,149 fds | 15.1 GB / 1,093 fds | 15.1 GB / 1,068 fds | 18.0 GB / 1,051 fds |
+| OpenSearch, index per tenant | 12.7 GB / 1,317 fds | 13.0 GB / 4,055 fds | 13.2 GB / 8,516 fds | 13.6 GB / 16,039 fds | 13.9 GB / 23,524 fds | 14.2 GB / 31,002 fds | 14.2 GB / 30,986 fds | 15.1 GB / 30,989 fds |
+| ParadeDB, one table | 1.3 GB / 1,483 fds | 2.1 GB / 1,498 fds | 3.2 GB / 1,530 fds | 5.3 GB / 1,519 fds | 7.5 GB / 1,558 fds | 9.8 GB / 1,588 fds | 10.0 GB / 712 fds | 10.1 GB / 695 fds |
+
+blowfish's RSS grows linearly at about 0.7 MB per tenant, which is the unindexed WAL tails held in memory plus per-namespace state, and open files stay near 100. Every 30 seconds of RSS and fds for the later runs are in `bench/tenants/results/nb3-rss-samples.jsonl`.
+
+### Who wins and why
+
+For raw query latency at this scale the local engines win: Qdrant with one collection (1.4 ms), ParadeDB per table (1.9 ms), OpenSearch (2.4 to 2.9 ms), and LanceDB local (3 ms) answer in single-digit milliseconds because every tenant is small enough to scan or walk in memory, and they hold the data in RAM. blowfish is the slowest self-hosted engine per query (hot vector p50 21.8 ms, tail p50 11.2 ms) but it is the only one that hosts 10,000 isolated tenants with a flat footprint, 97 open files, 6.9 GB of RSS, no per-tenant tuning, a tenant created in 0.1 s, and the data in S3 where an idle tenant costs nothing; LanceDB on S3 has the same property but answers in 93 ms hot and 117 ms tail, and S3 Vectors in about 60 ms with no text search. Against turbopuffer on the same model, blowfish answers at 11 to 22 ms where turbopuffer's server alone takes 14 to 18 ms, and the internet round trip puts its client time at 69 to 73 ms. Operations differ most: the per-tenant models of OpenSearch (31,000 open files, 32 minutes to load) and Qdrant (aborted at 1,941) are not viable at 10,000 tenants on one node, while ParadeDB per table (4,783 files, 15 GB) survived. If isolation by filter is acceptable, the shared Qdrant and OpenSearch layouts are the fastest and simplest, and they cost 15 to 30 GB of RAM.
+
+### Where blowfish loses
+
+1. **Per-query floor of about 10 ms, whatever the tenant size.** A repeat query to a 20 to 60-row tenant takes 11 ms p50 (10 ms server-side), against 0.5 to 2.5 ms on Qdrant, ParadeDB, OpenSearch, and LanceDB: a gap of about 4 to 20 times. Hot tenants (2,000 to 3,000 rows) take 23 ms for a vector query and 12 ms for BM25, so the vector path adds another 11 ms. My best diagnosis is a per-query consistency check against S3 (the default strong read), which costs about 10 ms in-region, plus an exhaustive scan of the unindexed tail for hot tenants; I did not profile it. Needs a fix round: measure a query with eventual consistency and `perf` on a hot tenant.
+2. **The indexer sweeps namespaces one at a time.** With 10,000 namespaces, the background indexer had built segments for 259,000 of 987,288 rows after 40 minutes (about 8,000 rows per minute, 7 percent CPU), so most tenants are served from the WAL tail and the p90 shows it (tail p90 55 to 63 ms against p50 11 ms, and first-touch tail vector p50 46 ms in the closed-loop run, the first time the tenant was queried after the load). The sweep in `crates/bf-engine/src/indexer.rs` walks every namespace in turn, with an `index_namespace` call and a reindex check per namespace on a 250 ms tick. It should work in parallel across namespaces and skip those with no new writes.
+3. **First-touch tail queries are slow when tails are unindexed**: 46 ms p50 and 115 ms p90 in the closed-loop run.
+
+### Cost and cleanup
+
+EC2 m7gd.2xlarge on demand for about 8 hours, roughly 4 US dollars. turbopuffer: about 4 US dollars of writes (987,288 rows at f16 logical bytes with the batch discount, loaded once) plus a few cents of queries, under the 10 US dollar budget. A first paced blowfish run was discarded because the previous run's end-of-run S3 cleanup raced with it and deleted its objects (my harness error, not a blowfish bug); its 5-minute-settle rerun is the one reported. The instance, key pair, security group, S3 prefix, the S3 Vectors bucket and its indexes, and all turbopuffer namespaces with the test prefix were deleted and checked. Raw results are in `bench/tenants/results/`.
 ## Round NB2: hybrid search, BM25 plus vector with RRF, on BEIR NQ (v0.1.121)
 
 How good and how fast is hybrid retrieval inside one engine, and how does it compare with the alternatives? The
