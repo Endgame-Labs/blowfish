@@ -8,6 +8,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **BM25 over two fields and hybrid (BM25 plus vector, RRF) queries are 4 to 10 times faster at 16 clients on a namespace of a few dozen segments (BEIR NQ, 2.68M rows: BM25 78 against 19.9 q/s and hybrid 47.3 against 8.7 q/s with NB2's parameters, 9.6 and 10.1 times when paired), because the decoded cache no longer evicts the text readers on every query and a `Sum` over several segments is decided once.** A text reader was charged a flat 17 MB for window maxima it holds only as they grow, so 50 readers overflowed the cache and each query rebuilt their dense-term arrays; the warm ANN tier and the readers then evicted each other in a hybrid query, and each segment proved and hydrated its own top 10. Readers are now charged their real size, a large view displaces only entries unused for 1,024 accesses, and one decision across all segments accepts against the global kth score and hydrates only the winners. Answers (ids, order, and score bits) are identical, checked against the exhaustive path by a random-request test.
 
+## [0.1.122] - 2026-12-03
+
+### Changed
+
+- A single-writer server answers strong-consistency queries from its in-memory state, with no request to the bucket, while that state was committed or refreshed in the last 5 seconds. Strong 1-client p50 falls by one bucket round trip (about 8 ms in-region) and is within noise of eventual. Read-only replicas and multi-writer servers still probe the WAL on every strong query.
+
 ## [0.1.121] - 2026-12-02
 
 ### Changed
@@ -878,7 +884,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.121...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.122...HEAD
+[0.1.122]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.122
 [0.1.121]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.121
 [0.1.120]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.120
 [0.1.119]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.119
