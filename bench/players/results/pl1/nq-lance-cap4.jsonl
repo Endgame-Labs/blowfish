@@ -1,0 +1,1 @@
+{"tag": "lancedb-p120-r10", "at": "2026-12-03T04:02:02", "quality": {"recall10_exact": 0.9566, "f1_10": null, "ndcg10": null, "recall100_qrels": null, "queries": 3452, "k": 10}, "latency_ms": {"p50": 29.0, "p90": 29.7, "p95": 29.9, "p99": 30.1, "mean": 29.1}, "qps": {"1": 34.8, "4": 122.1, "16": 172.1}}
