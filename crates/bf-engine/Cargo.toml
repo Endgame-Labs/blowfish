@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Lets this crate's own tests force internal schedules. Never enabled in release builds.
+test-hooks = []
+
 [dependencies]
 sha2 = "=0.11.1"
 arc-swap = "=1.9.5"
@@ -43,6 +47,7 @@ uuid = { version = "1.29.2", features = ["v4"] }
 imbl = "7.0.2"
 
 [dev-dependencies]
+bf-engine = { path = ".", features = ["test-hooks"] }
 numkong = "=7.8.7"
 bf-text = { path = "../bf-text", features = ["legacy-fixtures"] }
 bf-vector = { path = "../bf-vector", features = ["legacy-fixtures"] }

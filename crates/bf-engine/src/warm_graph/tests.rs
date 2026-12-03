@@ -4623,3 +4623,77 @@ fn replay_answers_are_byte_capped_charged_and_freed() {
         "freed"
     );
 }
+
+/// Round F2: a tier that has spent a quarter of its build's estimated CPU is ready after
+/// `MIN_DWELL`, a quiet one waits the whole `DWELL`, and a burst shorter than `MIN_DWELL` never builds.
+#[test]
+fn a_tier_whose_queries_cost_a_quarter_of_its_build_dwells_only_the_minimum() {
+    let now = Instant::now();
+    let estimate = 1000.;
+    let mut hot = Heat::new(now - MIN_DWELL);
+    hot.spent = estimate * SPEND_SHARE;
+    assert!(hot.dwelled(now, estimate), "spent enough at the minimum");
+    hot.spent = estimate * SPEND_SHARE - 0.01;
+    assert!(
+        !hot.dwelled(now, estimate),
+        "a little short of the share waits"
+    );
+    assert!(
+        hot.dwelled(now + DWELL, estimate),
+        "the full dwell always clears"
+    );
+    let mut burst = Heat::new(now - MIN_DWELL / 2);
+    burst.spent = estimate * 10.;
+    assert!(
+        !burst.dwelled(now, estimate),
+        "a burst under the minimum waits"
+    );
+    // `observe` adds each query's cost, and a gap over a minute starts over.
+    let mut h = Heat::new(now);
+    h.observe(now + Duration::from_secs(1), 0.5);
+    h.observe(now + Duration::from_secs(2), 0.25);
+    assert_eq!(h.spent, 0.75);
+    h.observe(now + Duration::from_secs(100), 0.1);
+    assert_eq!(h.spent, 0.1);
+    assert_eq!(h.first, now + Duration::from_secs(100));
+}
+
+/// Round F2: a filtered vector query is demand for the graph, as an unfiltered one is: a namespace
+/// that is only ever queried with filters gets heat (and a bank without the filter) and so earns its
+/// graph. A filtered query too big for the code scan to serve does not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_queries_count_as_heat() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, _held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    // The fixture's own queries may have left heat behind.
+    e.0.hot_graph.entries.lock().unwrap().clear();
+    e.0.hot_graph.banks.lock().unwrap().clear();
+    let heat = |n: usize| {
+        e.0.hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.namespace == "hot")
+            .count()
+            == n
+    };
+    let request = |top_k: usize| -> QueryRequest {
+        serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[3]],"top_k":top_k,"filters":["bucket","Eq",3]}))
+            .unwrap()
+    };
+    Cache::observe(&e, "hot", &state, &request(SCAN_MAX_K + 1), 0.01);
+    assert!(heat(0), "a request beyond the scan's limit is not demand");
+    Cache::observe(&e, "hot", &state, &request(10), 0.01);
+    assert!(heat(1), "a filtered query is");
+    let banked = e.0.hot_graph.banks.lock().unwrap()["hot"]["vector"]
+        .queries
+        .len();
+    assert_eq!(banked, 1);
+    e.0.hot_graph.entries.lock().unwrap().clear();
+    e.0.hot_graph.banks.lock().unwrap().clear();
+}

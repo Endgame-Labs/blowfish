@@ -35,3 +35,7 @@ returns only ids.
 
 Hosted turbopuffer needs `TURBOPUFFER_API_KEY` (and optionally `TURBOPUFFER_URL`), or `--url` to a proxy that adds the key.
 S3 Vectors needs `--bucket` and AWS credentials; the loader creates the vector bucket and index.
+
+**Round F2 additions.** `heat.py` sends a steady query load (`--filter none|mix|<name>`) and polls the server's status until the warm graph is usable; it
+shows how long a new user waits for the fast path. `truth_all.py` writes `truth_all.npy` (the exact unfiltered top 10), and `measure.py ... --filters all`
+measures unfiltered queries. Set `NB1_CONSISTENCY=eventual` to leave the per-query storage check out of a blowfish measurement.

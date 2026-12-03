@@ -28,6 +28,7 @@ def tpuf_headers():
 
 # turbopuffer-style filters (blowfish and turbopuffer)
 TPUF = {
+    "all": None,  # no filter (Round F2); not in FILTERS, ask for it with `--filters all`
     "len50": ["len_bucket", "Lt", 50],
     "lang_de": ["lang", "Eq", "de"],
     "bucket_lt50": ["bucket", "Lt", 50],
@@ -125,8 +126,9 @@ class Blowfish(Engine):
         self.h, self.path = Http(url, headers), f"/v2/namespaces/{ns}/query"
 
     def prep(self, vec, fname):
-        body = {"rank_by": ["vector", "ANN", [float(x) for x in vec]], "top_k": 10, "filters": TPUF[fname],
-                "include_attributes": ["id"]}
+        body = {"rank_by": ["vector", "ANN", [float(x) for x in vec]], "top_k": 10, "include_attributes": ["id"]}
+        if TPUF[fname] is not None:
+            body["filters"] = TPUF[fname]
         if os.environ.get("NB1_CONSISTENCY") == "eventual":  # a diagnostic arm; the main tables use the default (strong)
             body["consistency"] = {"level": "eventual"}
         return json.dumps(body).encode()
