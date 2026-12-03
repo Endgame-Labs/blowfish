@@ -52,6 +52,24 @@ pub(crate) async fn search(
         )
         .increment(1);
     }
+    // A namespace with no tier whose segments are all small (a small tenant, or any namespace
+    // before its first recluster) is scored exactly from resident blocks, on a segment's second
+    // query. The IVF plan below reads, checks, and converts every row of such segments anyway.
+    else if q.filters.is_none()
+        && !state.segments.is_empty()
+        && state
+            .segments
+            .iter()
+            .all(|s| crate::uncovered::small(s, attribute))
+    {
+        let view = state.without_docs();
+        if let Some(found) =
+            crate::uncovered::answer(store, state, &view, attribute, vector, k, columns, true)
+                .await?
+        {
+            return Ok(Some(found));
+        }
+    }
     if state
         .segments
         .iter()
@@ -407,9 +425,10 @@ fn from_tiers<'a>(
             async move {
                 let mut small = None;
                 if let Some(view) = scanned.as_ref().filter(|v| !v.segments.is_empty()) {
-                    small =
-                        crate::uncovered::answer(store, state, view, attribute, vector, k, columns)
-                            .await?;
+                    small = crate::uncovered::answer(
+                        store, state, view, attribute, vector, k, columns, false,
+                    )
+                    .await?;
                     if small.is_some() {
                         // The directory plan only answers for what the scan did not.
                         all.segments = all

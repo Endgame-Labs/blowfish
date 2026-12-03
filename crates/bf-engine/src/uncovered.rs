@@ -200,15 +200,37 @@ async fn build(
     Ok(prepare(index.vector_type(), index.dims(), rows, raw).unwrap_or_else(Prepared::unusable))
 }
 
+/// Keys of blocks touched once and not yet admitted (see [`load`]'s `second_touch`).
+static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether this is the second touch of `key`. The first records it and returns false. The set holds
+/// at most one key per 64 KiB of the cache budget (more than the cache could keep resident) and
+/// is emptied when full, so a flood of cold namespaces cannot grow it without bound.
+fn second_touch(key: &str) -> bool {
+    let mut seen = SEEN.lock().expect("seen lock");
+    if seen.remove(key) {
+        return true;
+    }
+    if seen.len() as u64 >= (read_cache::capacity() >> 16).max(1) {
+        seen.clear();
+    }
+    seen.insert(key.to_owned());
+    false
+}
+
 /// The prepared block of every segment (from the cache, or built from the segment's index object
 /// now), or `None` when the plan cannot be answered from here: a segment that cannot be prepared,
 /// or blocks that would not stay resident in the decoded cache. The size is estimated from the
-/// manifest first, so a scan that cannot fit reads and builds nothing.
+/// manifest first, so a scan that cannot fit reads and builds nothing. With `second_touch`, a block
+/// not yet resident is built only when its segment was asked for before (the first query answers
+/// `None` and takes the IVF plan), so namespaces queried once never occupy the cache.
 pub(crate) async fn load(
     store: &Storage,
     segments: &[&bf_wal::Segment],
     attribute: &str,
     query_dims: usize,
+    second_touch_only: bool,
 ) -> Result<Option<Vec<Part>>, ApiError> {
     if segments.is_empty()
         || segments.iter().map(|s| u64::from(s.row_count)).sum::<u64>() > MAX_TOTAL_ROWS
@@ -224,6 +246,23 @@ pub(crate) async fn load(
         > cap
     {
         return Ok(None);
+    }
+    if second_touch_only {
+        // Every segment not yet resident is touched (no short circuit), and the scan waits until
+        // all of them have been asked for before.
+        let missing: Vec<String> = segments
+            .iter()
+            .filter_map(|s| s.files.get(&format!("annv2:{attribute}")))
+            .map(|f| format!("prepared:{}", f.key))
+            .filter(|key| read_cache::get::<Prepared>(key, 0).is_none())
+            .collect();
+        if !missing.is_empty()
+            && !missing
+                .iter()
+                .fold(true, |all, key| second_touch(key) && all)
+        {
+            return Ok(None);
+        }
     }
     let mut parts = Vec::with_capacity(segments.len());
     let mut total = 0u64;
@@ -371,12 +410,13 @@ pub(crate) async fn answer(
     vector: &[f32],
     k: usize,
     columns: &BTreeSet<String>,
+    second_touch: bool,
 ) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
     if state.metric != DistanceMetric::CosineDistance {
         return Ok(None);
     }
     let segments: Vec<&bf_wal::Segment> = view.segments.iter().collect();
-    let Some(parts) = load(store, &segments, attribute, vector.len()).await? else {
+    let Some(parts) = load(store, &segments, attribute, vector.len(), second_touch).await? else {
         return Ok(None);
     };
     let slack = slack(state, k);
@@ -419,7 +459,7 @@ pub(crate) async fn ids(
     if state.metric != DistanceMetric::CosineDistance {
         return Ok(None);
     }
-    let Some(parts) = load(store, segments, attribute, vector.len()).await? else {
+    let Some(parts) = load(store, segments, attribute, vector.len(), false).await? else {
         return Ok(None);
     };
     let slack = slack(state, k);
@@ -852,5 +892,55 @@ mod tests {
         let rows = ask(&engine, query, 5).await;
         DISABLED.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(rows[0].0, 4222);
+    }
+
+    /// A tierless cosine namespace of two small segments (Round ST1).
+    async fn tierless() -> crate::Engine {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let engine = crate::Engine::with_config(
+            store,
+            crate::EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                ..Default::default()
+            },
+        );
+        for (from, to) in [(0, 300), (300, 450)] {
+            let docs: Vec<_> = (from..to)
+                .map(|n| serde_json::json!({"id": n, "vector": engine_vector(n)}))
+                .collect();
+            let request: bf_types::WriteRequest = serde_json::from_value(serde_json::json!({
+                "distance_metric": "cosine_distance", "upsert_rows": docs
+            }))
+            .unwrap();
+            engine.write("t", request).await.unwrap();
+            engine.index_namespace("t", true).await.unwrap();
+        }
+        engine
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tierless_small_namespace_is_scanned_from_its_second_query() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _lock = TEST_LOCK.lock().await;
+        let engine = tierless().await;
+        let handle = engine.0.namespaces.load().get("t").cloned().unwrap();
+        assert!(handle.state.load().ann_tiers.get("vector").is_none());
+        let query = engine_vector(77);
+        let scans = SCANS.load(Relaxed);
+        let first = ask(&engine, query.clone(), 10).await;
+        assert_eq!(SCANS.load(Relaxed), scans, "the first touch admits nothing");
+        let second = ask(&engine, query.clone(), 10).await;
+        assert!(SCANS.load(Relaxed) > scans, "the second touch scans");
+        assert_eq!(first[0].0, 77);
+        assert_eq!(
+            first.iter().map(|r| r.0).collect::<Vec<_>>(),
+            second.iter().map(|r| r.0).collect::<Vec<_>>()
+        );
     }
 }
