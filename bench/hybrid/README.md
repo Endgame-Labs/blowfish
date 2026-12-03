@@ -20,13 +20,23 @@ client processes (2,000 queries, bodies encoded before the clock starts, one war
 the engine's processes. Each is run returning `id` only, and again returning `title` and `text`.
 
 ```sh
-D=../../.scratch/nq-data
+D=../../.scratch/nq-data               # from ../nq/download.sh and prepare.py
 uv sync --group others
-uv run python load.py $D --url http://127.0.0.1:18200 --ns nq                 # blowfish or turbopuffer (--api-key)
-uv run python load_qdrant.py $D | load_opensearch.py $D | load_paradedb.py $D | load_lance.py $D DB
-uv run python measure.py $D --engine blowfish --url http://127.0.0.1:18200 --ns nq --tag blowfish \
+uv run python load.py $D --url http://127.0.0.1:18200 --ns nq              # blowfish or turbopuffer (--api-key)
+uv run --group others python load_qdrant.py $D --f32 --shard 0 --shards 2  # and --shard 1; waits for status green
+uv run --group others python load_opensearch.py $D                         # then: force-merge runs inside
+uv run --group others python load_paradedb.py $D                           # COPY, then the BM25 and HNSW indexes
+uv run --group others python load_lance.py $D DB
+uv run --group others python measure.py $D --engine blowfish --url http://127.0.0.1:18200 --ns nq --tag blowfish \
     --rss-cgroup /sys/fs/cgroup/system.slice/UNIT.scope --out results.jsonl
+uv run python report.py results/*.jsonl                                    # markdown tables
 ```
+
+Engine notes: `--engine` is `blowfish`, `turbopuffer`, `opensearch`, `qdrant`, `paradedb` (`--url` is a Postgres DSN),
+or `lancedb` (`--url` is the database directory, `--opt probes=100 --opt refine=20`, `--shapes bm25,vector,hybrid`,
+`--rss-pid -1`). Wait for Qdrant's collection status to be green before measuring: its sparse index counts as
+indexed long before the dense HNSW graph exists, and until then dense queries are brute force. The scripts import
+each other, so run them without `python -I`.
 
 `--subset N` (loaders) loads the first N rows plus every qrel-judged row, and `--rows-label` tags the result; use it
 when an engine cannot take the whole corpus (hosted turbopuffer, for cost). Engines run one at a time on one
