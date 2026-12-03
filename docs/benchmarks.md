@@ -25689,3 +25689,16 @@ Findings:
 Decision: stop at the measure step per the brief (saving under 15 percent of p50, and no path to 1.2x).
 No engine code changes. If bytes or GETs per hybrid query ever matter more than p50 (egress cost, a
 request-rate quota), revisit this with the numbers above.
+
+## Round C63: unpaced exact-tail staging after the code stage (EC2): killed, the tails land sooner but queries are no faster
+
+Advisor idea: C58's pacing (background staging reads one at a time while any foreground GET runs) might stretch the exact-tail stage under load, past C60's code stage, from about 185 s idle to about 386 s, keeping codes-staged queries slow for longer. I measured v0.1.121 against a temporary build with that stage unpaced (4 lanes) on one c6in.2xlarge, cold 10M ANN, 16 clients, two interleaved pairs of 900 s windows.
+
+| Run | Tails staged at | p50 / p90 ms, 30 to 200 s | Fully staged p50 ms | 15-minute mean ms |
+|---|---:|---|---:|---:|
+| v0.1.121, pair 1 | 154 s | 153 / 190 | 148 | 151.0 |
+| unpaced, pair 1 | 101 s | 172 / 240 | 154 | 162.2 |
+| v0.1.121, pair 2 | 189 s | 173 / 224 | 149 | 157.4 |
+| unpaced, pair 2 | 97 s | 152 / 199 | 138 | 143.3 |
+
+Unpaced, the tails land in 99 s instead of 172 s (means), but query latency does not move: p50 from 30 to 200 s is 161.7 against 162.9 ms, and the 15-minute mean is 152.8 against 154.2 ms, inside the plus or minus 12 percent spread between pairs. The premise did not reproduce: under load, v0.1.121's tails landed in 154 to 189 s, not 386 s, and on this instance a fully staged query (148 ms) is barely faster than a codes-staged one. Nothing was built, and the temporary switch was not kept.
