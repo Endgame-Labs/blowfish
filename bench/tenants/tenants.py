@@ -100,7 +100,11 @@ def snapshot(a) -> dict:
                 st = Path(f"/proc/{p}/status").read_text()
                 rss += int(next(l for l in st.split("\n") if l.startswith("VmRSS")).split()[1])
                 thr += int(next(l for l in st.split("\n") if l.startswith("Threads")).split()[1])
-                fds += len(os.listdir(f"/proc/{p}/fd"))
+                try:
+                    fds += len(os.listdir(f"/proc/{p}/fd"))
+                except PermissionError:  # a root-owned container process
+                    fds += int(subprocess.run(f"sudo ls /proc/{p}/fd | wc -l", shell=True, capture_output=True,
+                                              text=True).stdout or 0)
             except (OSError, StopIteration):
                 pass
     return {"rss_mb": round(rss / 1024), "open_fds": fds, "threads": thr}
@@ -364,6 +368,19 @@ def main():
                       "paradedb_single": "ParadeSingleEngine"}
     data = Data(a.data_path)
     eng = make_engine(a)
+    if a.pid or a.container:
+        def sampler():
+            t0 = time.monotonic()
+            while True:
+                try:
+                    rec = {"engine": a.engine, "tag": a.tag, "t_s": round(time.monotonic() - t0), **snapshot(a)}
+                    with open(a.out + ".rss.jsonl", "a") as f:
+                        f.write(json.dumps(rec) + "\n")
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(30)
+
+        threading.Thread(target=sampler, daemon=True).start()
     for ph in a.phases.split(","):
         PHASES[ph](a, data, eng)
 

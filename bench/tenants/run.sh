@@ -14,7 +14,7 @@ H() { (cd "$HERE" && taskset -c 6,7 uv run python tenants.py "$@" --data "$DATA"
 docker_wait() { for i in $(seq 1 120); do curl -sf "$1" >/dev/null 2>&1 && return 0; sleep 2; done; echo "engine did not start" >&2; return 1; }
 case "$E" in
 blowfish)
-  S3="s3://${BUCKET}/tmp/nb3/bf"
+  S3="s3://${BUCKET}/tmp/nb3/bf-$$"
   systemd-run --user --scope -q -p MemoryMax=24G -p MemorySwapMax=0 taskset -c 0-5 \
     /nvme/target/release/blowfish serve --listen 127.0.0.1:18100 --metrics-listen 127.0.0.1:18101 \
     --storage-url "$S3" --storage-region "${AWS_REGION:-us-west-2}" --cache-disk-dir "$D/cache" > "$D/server.log" 2>&1 &
@@ -30,7 +30,7 @@ qdrant|qdrant_single)
   H "$E" --url http://127.0.0.1:18110 --container nb3-qdrant --prefix nb3- "$@"
   docker rm -f nb3-qdrant >/dev/null ;;
 lancedb_local|lancedb_s3)
-  if [ "$E" = lancedb_s3 ]; then URI="s3://${BUCKET}/tmp/nb3/lance"; else URI="$D/db"; fi
+  if [ "$E" = lancedb_s3 ]; then URI="s3://${BUCKET}/tmp/nb3/lance-$$"; else URI="$D/db"; fi
   # in process: the engine shares the harness's CPUs 0-5 budget; run it unpinned inside a 24 GiB scope
   systemd-run --user --scope -q -p MemoryMax=24G -p MemorySwapMax=0 taskset -c 0-7 \
     bash -c "cd $HERE && uv run python tenants.py lancedb --url $URI --data $DATA --out $OUT --tag $E --pid self $*"
@@ -55,5 +55,5 @@ paradedb|paradedb_single)
   H "${E}" --url "postgresql://postgres:nb3@127.0.0.1:18130/postgres" --container nb3-pg --prefix nb3- "$@"
   docker rm -f nb3-pg >/dev/null; sudo rm -rf "$D/pg" ;;
 s3vectors)
-  H s3vectors --url "nb3-${RANDOM}" "$@" ;;
+  H s3vectors --url blowfish-s3v-nb3 "$@" ;;
 esac
