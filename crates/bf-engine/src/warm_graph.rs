@@ -2713,12 +2713,18 @@ impl Drop for ScratchLoan<'_> {
 fn scan_shortlist(k: usize) -> usize {
     (k * 3).max(30)
 }
-/// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan, for `k` wanted rows.
+/// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan, beyond 100 per wanted row.
 /// Round G15 measured full NQ (2.68M rows): for `k` 10 a screen of 5,000 rows keeps recall@10 at
 /// 1.000 for filters from 0.5 to 20 percent of the rows, where 1,000 to 2,000 lose 0.002 to 0.003.
-/// The rescore of the kept rows costs about a tenth of the screen at 10 percent.
+/// Round F3 measured NB1 (1M rows, 1,024 dimensions) at 1,000 (a screen of 2,000 at `k` 10): recall@10
+/// 0.9998 to 1.000 on `bucket < 50`, `bucket < 10`, and `lang = de and bucket < 50` (1.000 at 5,000), and
+/// 0.998 to 0.999 on `lang = de` (0.999). The rescore was a quarter of a 5 percent scan's CPU at 5,000
+/// (perf), and 1,000 is 1.2 to 1.4 times the q/s on the three 1 to 5 percent filters (1,686 to 2,175
+/// on `bucket < 50`, 2,574 to 3,749 on `bucket < 10`). 500 gained a further 10 percent for the same recall
+/// there, but G15's NQ loss starts at 2,000 screened rows, so the screen stays at 2,000 for `k` 10.
+const SCAN_SCREEN_BASE: usize = 1000;
 fn scan_screen(k: usize) -> usize {
-    crate::tune::knob("screen_base", 5000.) as usize + 100 * k
+    SCAN_SCREEN_BASE + 100 * k
 }
 /// The most allowed rows a filtered query scans, as a share of the graph's rows (1 in
 /// `SCAN_SHARE`, 12.5%). The scan screens each allowed row's 128-byte one-bit code, rescores the
@@ -2759,12 +2765,7 @@ pub(crate) fn scan_eligible(
                 && vector.len() == e.graph.dims()
                 && vector.iter().any(|x| *x != 0.)
                 && !allowed.is_empty()
-                && allowed
-                    .len()
-                    .saturating_mul(
-                        crate::tune::knob("fallback_share", SCAN_FALLBACK_SHARE as f64) as u64,
-                    )
-                    <= e.graph.len() as u64
+                && allowed.len().saturating_mul(SCAN_FALLBACK_SHARE as u64) <= e.graph.len() as u64
         })
 }
 /// The beam of a post-filter walk is this many times `k / share`, where `share` is the allowed rows'
@@ -2813,14 +2814,14 @@ fn pilot_beam(
     passes: usize,
     scan_ok: bool,
 ) -> Option<usize> {
-    let want = crate::tune::knob("beam_per_row", WALK_BEAM_PER_ROW) * k as f64;
+    let want = WALK_BEAM_PER_ROW * k as f64;
     let rate = passes as f64 / PILOT_BEAM as f64;
     let need = if rate > 0. {
         want / rate
     } else {
         f64::INFINITY
     };
-    if scan_ok && need * crate::tune::knob("rows_per_beam", SCAN_ROWS_PER_BEAM) > allowed as f64 {
+    if scan_ok && need * SCAN_ROWS_PER_BEAM > allowed as f64 {
         return None;
     }
     Some((need.ceil().min(usize::MAX as f64) as usize).clamp(calibrated, beam_full.max(calibrated)))
@@ -2885,7 +2886,7 @@ fn pilot_passes(entry: &Entry, vector: &[f32], mask: &RoaringBitmap) -> Result<u
         entry,
         scratch: Some(scratch),
     };
-    let beam = crate::tune::knob("pilot_beam", PILOT_BEAM as f64) as usize;
+    let beam = PILOT_BEAM;
     let (hits, _) = entry
         .graph
         .candidates(
@@ -2943,11 +2944,7 @@ pub(crate) async fn walk(
         return Ok(None);
     };
     let rows = entry.graph.len() as u64;
-    let ef = if mask
-        .len()
-        .saturating_mul(crate::tune::knob("pilot_share", PILOT_SHARE as f64) as u64)
-        <= rows
-    {
+    let ef = if mask.len().saturating_mul(PILOT_SHARE as u64) <= rows {
         let passes = pilot_passes(&entry, vector, &mask)?;
         let scan_ok = scan_eligible(state, attribute, set, vector, k, &mask);
         match pilot_beam(k, mask.len(), c_calibrated(&entry), ef, passes, scan_ok) {
