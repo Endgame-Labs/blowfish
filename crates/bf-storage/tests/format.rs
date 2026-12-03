@@ -124,8 +124,7 @@ async fn background_refresh_is_delayed_shared_and_permanently_fails_closed() {
 
 #[tokio::test]
 async fn generation_five_buckets_raise_the_tier_vector_ownership_fence_only_when_writable() {
-    // A generation-five bucket is raised to the current generation, and only by a writer.
-    let current = format!("{BUCKET_FORMAT_VERSION}.json");
+    assert_eq!(BUCKET_FORMAT_VERSION, 6);
     let dir = tempfile::tempdir().unwrap();
     let markers = dir.path().join("_system/format");
     std::fs::create_dir_all(&markers).unwrap();
@@ -137,17 +136,14 @@ async fn generation_five_buckets_raise_the_tier_vector_ownership_fence_only_when
     };
     let reader = Storage::open(&config).await.unwrap();
     assert_eq!(reader.check_bucket_format().await.unwrap(), 5);
-    assert!(!markers.join(&current).exists());
+    assert!(!markers.join("6.json").exists());
     let writer = Storage::open(&StorageConfig {
         read_only: false,
         ..config
     })
     .await
     .unwrap();
-    assert_eq!(
-        writer.check_bucket_format().await.unwrap(),
-        BUCKET_FORMAT_VERSION
-    );
+    assert_eq!(writer.check_bucket_format().await.unwrap(), 6);
     assert!(markers.join("5.json").exists());
-    assert!(markers.join(&current).exists());
+    assert!(markers.join("6.json").exists());
 }

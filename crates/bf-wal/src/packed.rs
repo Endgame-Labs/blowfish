@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 use std::borrow::Cow;
 
 /// The attributes of `batch` whose values are f16-rounded dense vectors.
-pub(crate) fn f16_attributes(schema: &Schema) -> Vec<&str> {
+fn f16_attributes(schema: &Schema) -> Vec<&str> {
     schema
         .iter()
         .filter(|(_, a)| matches!(a.data_type, Some(AttributeType::Vector { f16: true, .. })))
@@ -112,21 +112,6 @@ pub(crate) fn pack_entry(entry: &WalEntry) -> Option<Packed<'_>> {
         attrs,
         strings,
     })
-}
-
-impl<'a> Packed<'a> {
-    /// An entry with the given vector strings, one list per batch.
-    pub(crate) fn new(
-        entry: &'a WalEntry,
-        attrs: Vec<Vec<&'a str>>,
-        strings: Vec<Vec<Cow<'a, RawValue>>>,
-    ) -> Self {
-        Self {
-            entry,
-            attrs,
-            strings,
-        }
-    }
 }
 
 impl Serialize for Packed<'_> {
@@ -433,6 +418,28 @@ mod tests {
             serde_json::to_value(WalEntry::decode(&bytes).unwrap()).unwrap(),
             serde_json::to_value(&original).unwrap()
         );
+    }
+
+    #[test]
+    fn counted_json_length_matches_serde_json() {
+        let exact = |e: &WalEntry| serde_json::to_vec(e).unwrap().len() as u64;
+        for e in [
+            entry(ROWS, f16_values, true),
+            entry(ROWS, f16_values, false),
+            entry(3, f16_values, true),
+        ] {
+            assert_eq!(e.json_len(), exact(&e));
+        }
+        // A vector string that would need an escape takes the plain count and is still exact.
+        let mut escaped = entry(ROWS, f16_values, true);
+        escaped.batches[0].upserts[3].insert("v".into(), Value::String("a\"b\\c\n".into()));
+        assert_eq!(escaped.json_len(), exact(&escaped));
+        // Strings of several lengths, a null attribute, and a tombstone.
+        let mut mixed = entry(ROWS, f16_values, true);
+        mixed.batches[0].upserts[5].insert("v".into(), Value::String("QUJD".into()));
+        assert_eq!(mixed.json_len(), exact(&mixed));
+        mixed.tombstone = true;
+        assert_eq!(mixed.json_len(), exact(&mixed));
     }
 
     #[test]
