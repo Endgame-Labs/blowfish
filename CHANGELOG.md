@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **BM25 over two fields takes 1.7 to 1.8 times less CPU at limit 10 and limit 50, boosted BM25 takes 4.5 times less, and hybrid (BM25 plus vector, RRF) 1.4 times less, on a namespace of a few dozen segments (BEIR NQ, 2.68M rows, paired against v0.1.126 at 16 clients: BM25 limit 10 8.8 against 14.7 CPU-ms and 510 against 321 q/s, limit 50 12.9 against 23.4 and 359 against 209 q/s, `Sum` of both fields plus `0.05 * popularity` 12.8 against 58.3 and 341 against 97 q/s, hybrid 26.9 against 38.1 and 191 against 137 q/s; every answer is bit-identical).** A staged round now passes the first clause's per-window score bounds to the second: a window (and a row) in which the first clause at its cap plus the second clause's bound cannot reach the lower bound for the `k`th total is skipped, about 10 times fewer windows scored. A boost over both fields (a monotone function of one attribute, bounded by the attribute's actual largest value) takes the staged path instead of the unstaged ladder. The small-term bound pass prefetches the row lengths it reads, a reader memoizes its term lookups, a term no longer builds a per-window span table on every call, and the first staged list is 1,024 rows at every limit up to 64. No setting was added and no format changed.
+
 ## [0.1.126] - 2026-12-03
 
 ### Changed
