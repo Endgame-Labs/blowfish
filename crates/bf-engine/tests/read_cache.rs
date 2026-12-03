@@ -463,9 +463,11 @@ async fn cold_ann_has_three_read_stages_no_heads_and_warm_queries_hit_cache() {
     assert_eq!(backend.ranges.lock().unwrap().len(), reads);
     assert_eq!(warm.performance.cache_hit_ratio, 1.0);
     assert_eq!(warm.performance.cache_temperature, "hot");
+    // Exercise the cached snapshot even when the debug query takes more than a minute under
+    // parallel load. The default freshness interval would legitimately trigger a refresh.
     let eventual = serde_json::from_value(json!({
         "rank_by":["vector","ANN",docs[0]["vector"]],"top_k":10,
-        "consistency":{"level":"eventual"}
+        "consistency":{"level":"eventual","max_staleness_seconds":3600}
     }))
     .unwrap();
     let (response, diagnostics) = engine
