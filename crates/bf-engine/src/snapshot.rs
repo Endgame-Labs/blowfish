@@ -1,4 +1,5 @@
 //! Consistent segment checkpoints plus a bounded, newest-wins WAL overlay.
+use crate::OrdMapExt as _;
 use crate::{NamespaceState, Operation, filter, log_error, segment};
 use bf_storage::Storage;
 use bf_types::*;
@@ -1243,9 +1244,9 @@ async fn materialize_inner(
             .extend(crate::shared(segment::documents(store, seg, &live).await?));
     }
     // Schema drops apply immediately even while older segment columns remain on disk.
-    for doc in full.docs.values_mut() {
+    full.docs.each_value_mut(|doc| {
         std::sync::Arc::make_mut(doc).retain(|name, _| state.schema.contains_key(name));
-    }
+    });
     Ok(full)
 }
 /// The live rows matching any of a write's filters, as the query engine's filter evaluation finds
@@ -1588,8 +1589,8 @@ async fn for_writes_inner(
         }
     }
     let hydrate = hydrate
-        .difference(&state.shadowed)
-        .cloned()
+        .into_iter()
+        .filter(|id| !state.shadowed.contains(id))
         .collect::<BTreeSet<_>>();
     // A row some write in the group reads in full is not also a stub.
     live_only.retain(|id| !state.shadowed.contains(id) && !hydrate.contains(id));
@@ -1642,9 +1643,11 @@ async fn for_writes_inner(
         "for_writes_overlay",
         std::mem::replace(&mut stage, std::time::Instant::now()),
     );
-    for doc in full.docs.values_mut().filter(|doc| !doc.is_empty()) {
-        std::sync::Arc::make_mut(doc).retain(|name, _| state.schema.contains_key(name));
-    }
+    full.docs.each_value_mut(|doc| {
+        if !doc.is_empty() {
+            std::sync::Arc::make_mut(doc).retain(|name, _| state.schema.contains_key(name));
+        }
+    });
     crate::record_stage("for_writes_retain", stage);
     Ok(ForWrites {
         state: full,

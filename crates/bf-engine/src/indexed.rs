@@ -1,4 +1,5 @@
 //! Per-segment candidate search, tail scoring, and reference-compatible result assembly.
+use crate::OrdMapExt as _;
 use crate::sum_text::{self, sum_of_text};
 use crate::{EngineConfig, NamespaceState, filter, query, segment, snapshot};
 use bf_storage::Storage;

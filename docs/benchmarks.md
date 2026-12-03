@@ -25916,6 +25916,80 @@ small next to the search cost.
   fields BM25 covers (Qdrant indexes `title text` as one field), and the ANN effort (a fixed ef of 100 for the HNSW
   engines, blowfish's default probes).
 - **Instance.** One m7gd.2xlarge for about 5.2 hours, roughly 3 US dollars on demand. The S3 prefix and the instance are deleted.
+## Round W17: the commit path's ceiling was a per-commit copy of the unindexed tail: 1.87 times the ingest-alone rows per second, and 1.13 times end to end
+
+W16 found bulk ingest capped by the commit path, with `wal.serialize` (123 ms) plus `wal.compress` (92 ms) five times the parse. Step 1 profiled it and found that those two stages were not the ceiling. The ceiling was a copy of the whole unindexed tail on every commit. Step 2 removed it (with no format change) and the counted entry size. A faster WAL encoding was also built and measured, and it is **not** in this tree: it adds no measured rows per second beyond those two changes (below).
+
+### Step 1: where the commit path's time goes
+
+`perf` is not usable on this kernel (no matching `linux-tools`), so the shares come from the stage timers and from isolated timers on one 5,000-row body of 1,024-dimension f16 vectors (`bf-wal/examples/w17_encode.rs`, release build, best of five, one thread, so no contention):
+
+| Step of `WalEntry::encode` (today) | ms |
+| --- | ---: |
+| base64-decode the f32 string of each vector | 28.7 |
+| f32 to f16 with the exactness check (scalar) | 20.2 |
+| base64-encode the f16 bytes | 6.5 |
+| `format!` plus `RawValue::from_string` (re-validates each string) | 8.0 |
+| serialize and assemble the JSON (the remainder of the total) | about 2 |
+| zstd 3 over the 13.8 MB of base64 text | 45.8 |
+| **Total** | **111** |
+
+In the server the same stages read 87 ms and 69 ms under 16 clients, because the cores are shared. Two more costs sat outside the serialize and compress timers: `serialized_size` re-serialized the whole 27 MB entry on the blocking pool to count its bytes (45 ms of CPU per body), and `commit.replay` was 17 ms at 300,000 rows and **40 ms at 800,000**.
+
+**Codecs on vector bytes versus text** (5,000 rows of 1,024-dimension f16, synthetic cluster-plus-noise vectors like W16's):
+
+| Input | zstd level | Ratio | ms |
+| --- | ---: | ---: | ---: |
+| raw f16 vector bytes (10.24 MB) | -3, -1 | 1.000 | 6.9 |
+| | 1 | 0.911 | 13.2 |
+| | 3 | 0.912 | 17.5 |
+| base64 f16 inside the JSON (13.77 MB) | -3, -1 | 1.000 | 11 |
+| | 1 | 0.743 | 18.9 |
+| | 3 | 0.737 | 45.8 |
+| repetitive text (142 MB) | 1 | 0.012 | 64 |
+| | 3 | 0.013 | 85 |
+
+Vectors barely compress: the 0.737 for base64 is base64's 25 percent overhead coming back out, not information, so raw f16 is the same size as today's compressed bytes (10.24 MB against 10.15 MB). Real embeddings have the same f16 mantissa noise. Text compresses 70 to 80 times, but a body has only a few hundred KB of it.
+
+**What serialized the ceiling.** Server CPU was only 2.6 to 3.3 cores of 8, so the limit was latency in a serial section, not CPU. Each commit runs under the namespace state's lock, and `Published::lock` hands out `Arc::make_mut` of a state that the published snapshot also holds, so **every commit deep-copied the whole unindexed tail** (the `docs`, `marks`, and `shadowed` maps) and then dropped the previous copy. Timed in isolation at one 5,000-row commit per step: 14 ms at 100,000 rows in the tail, 30 at 200,000, 70 at 700,000, plus 5 to 35 ms to drop the old copy. With indexing off the tail grows without a bound, so the ingest-alone ceiling falls as the load grows; with indexing on it is the tail between flushes (up to about 130,000 rows here).
+
+### Step 2: what shipped (no setting, no format change)
+
+1. **A tail that a commit does not copy** (`bf-engine`). `NamespaceState.docs`, `marks`, and `shadowed` are `imbl` persistent maps (`OrdMap` and `OrdSet`, new dependency `imbl`): cloning one is constant time and a commit shares every earlier row with the published snapshot. Replay at 800,000 rows in the tail is 2.4 ms and flat (it was 70), and dropping the old copy is 10 microseconds (it was 30 ms). The few consumers that walk the whole tail anyway (the indexer's flush, the BM25 tail gather, sparse and pattern tail scores, and the shadow-ID lookups) take an ordinary-map copy first, which is a small part of the walk.
+2. **Counted sizes** (`WalEntry::json_len`). The engine's `serialized_size` and the tail reads' `json_len` counted the entry by serializing it into a counting writer. The f16 vector strings dominate a large entry and serialize as their length plus two quotes (base64 needs no escapes), so they are now counted from their length through one shared placeholder per distinct length. An entry with a string that would need an escape takes the plain count, and a test compares the result with `serde_json::to_vec` for entries with and without vectors, with an escape, and for a tombstone. 45 ms became 3.8 ms per body (the guard scans the strings once, vectorized).
+
+### Measured (local, 8-vCPU VM, alternating arms, 16 clients, 5,000-row bodies of 1,024-dimension f16, PUT model 40 ms plus 250 MB/s per stream, file store, Rayon 8, Tokio 4, 4 GiB cache, 800,000 rows)
+
+Harness: `crates/blowfish/benches/w17_pairs.sh` and `w17_run.sh` (with `w16_gen.py` and `w16_put_delay.patch`, applied to `bf-storage` for the run and never committed). Base is a fresh build of the tree before this round (760d57f). Other workers were running on the VM during these runs (load average 14 to 22), so the run-to-run spread is wide: the same binary against itself gave 29.6K and 34.4K rows per second in one pair.
+
+| Load | Arm | Rows per second | Write p50 / p90, ms | Server CPU, s | Peak RSS, GB |
+| --- | --- | --- | --- | --- | --- |
+| Ingest alone (indexing off, no window) | base | 23,901, 23,247, 21,635 | 3,000 / 4,904; 2,703 / 5,410; 3,596 / 4,800 | 79.4, 80.3, 78.4 | 6.64 to 6.66 |
+| | W17 | 48,235, 40,782, 39,851 | 1,507 / 1,790; 1,933 / 2,172; 1,874 / 2,286 | 54.7, 60.1, 60.6 | 6.28 to 6.37 |
+| End to end (indexing on, default window) | base | 25,333, 29,743, 27,169 | 2,730 / 4,369; 2,629 / 3,412; 2,661 / 3,765 | 122.7, 130.6, 114.0 | 3.59 to 3.76 |
+| | W17 | 24,851, 33,571, 34,562 | 3,031 / 4,355; 1,956 / 3,797; 1,806 / 3,494 | 119.1, 113.1, 113.6 | 3.94 to 4.48 |
+
+- **Ingest alone: 1.87 times** (mean 43.0K against 22.9K rows per second; every pair is at least 1.7 times), write p90 0.41 times (mean 2.08 against 5.04 s), server CPU 0.74 times. Stage timers: `commit.replay` 58 to 64 ms became 3 to 4.
+- **End to end: 1.13 times** (mean 31.0K against 27.4K; pairs 0.98, 1.13, and 1.27 times), write p50 0.85 times, write p90 1.01 times (mean 3.88 against 3.85 s), server CPU 0.94 times, peak RSS 1.16 times (the persistent maps cost more per row than `BTreeMap`). The indexer is the limit here, so W16's overlapped flush (not merged) is the next lever.
+
+### The WAL encoding built and removed: no rows per second beyond the two changes above
+
+A WAL **encoding 3** was built (commit `6677189` in this branch's history: an entry with at least 1 MiB of exact f16 vectors is stored as its JSON, with an empty string where each vector was, then one raw little-endian f16 block, compressed only when a 256 KiB sample shrinks below 0.85; readers accept encodings 1, 2, and 3; bucket format 6 to 7). It encodes a 5,000-row body in 28 ms instead of 111 and is 1.011 times the old size. The coordinator's rule was to keep it only if it adds a measured gain on top of the tail and size changes, so it was measured against the same tree with it switched off (the same paired harness, alternating arms):
+
+| Load | Arm | Rows per second | Server CPU, s |
+| --- | --- | --- | --- |
+| Ingest alone | without encoding 3 | 31,117, 50,778, 31,805 | 61.0, 56.3, 59.4 |
+| | with encoding 3 | 29,320, 51,152, 30,290 | 40.8, 36.4, 40.8 |
+| End to end | without encoding 3 | 18,237, 24,403, 14,577 | 116.8, 112.5, 130.5 |
+| | with encoding 3 | 18,781, 24,431, 18,096 | 101.0, 100.3, 101.3 |
+
+It cuts CPU by 32 percent with indexing off and 16 percent with it on, and the rows per second are the same ingest alone (0.97 times) and 1.07 times end to end on a mean dominated by one noisy pair (1.03, 1.00, and 1.24 times). A first campaign with all three changes measured 2.0 times ingest alone and **1.19 times** end to end against its own base (800,000 rows, three pairs each, a quieter VM). Because it needs a bucket format fence (after it, older releases refuse the bucket) for a gain this small and this noisy, it is not in the tree; `git revert` of the removal commit restores it, with its tests (round trip bit for bit, encodings 1 and 2 still decoding, corrupt frames failing closed, a slot round trip), if the end-to-end margin matters more than the fence. On a machine where CPU, not latency, is the limit (the c7gd.2xlarge with real S3), its 16 to 32 percent CPU cut is the part to retest.
+
+**Identity.** After the same 200,000-row load, a script (`w17_verify.py`: count, the first 1,200 IDs ascending, an ID range, an ID `In` filter, every attribute of 26 documents, and the ANN top 10 of ten rows) gave byte-identical answers between the base and the tail-and-size tree plus encoding 3, and also after a `kill -9` and a restart that rebuilt the state from the WAL. The final tree has no change to what is stored: its WAL bytes are the old ones, and a unit test shows a reader's snapshot is unchanged by the next commit.
+
+### Against the bars
+
+At least 1.25 times ingest-alone rows per second: **met (1.87 times)**. At least 1.15 times end to end at 16 clients: **not met in the final tree (1.13 times, pairs 0.98, 1.13, and 1.27)**, met with encoding 3 in the first campaign (1.19 times). Write p90 no worse: **met** (0.41 times ingest alone, 1.01 times end to end). WAL size within 1.1 times: **met (unchanged)**. Documents and query results identical: **met**. No new setting: **met**. Crash safety unchanged: **met** (no change to the slot or payload protocol). Full debug `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
 
 ## NB1: filtered vector search across selectivity
 
@@ -26461,3 +26535,19 @@ Findings:
   (0.17 ms) that splitting gains nothing at 1 client and loses 38 percent at 16. Per-task overhead dominates at this
   size, and a split adds CPU work, so it would only help at 1 client when a query's scan is several milliseconds, at
   the price of throughput under load. A real warm NQ index was not used; it needs the PL1 setup.
+## Round W17b: queries and writes borrow the tail instead of copying it
+
+The W17 review found that `docs_btree()` and `shadowed_btree()` copied the whole persistent tail (cloning every `Id` and bumping every document `Arc`) on every scalar or BM25 query, once per segment for the shadowed set, and on every write group that reads rows. Consumers now take the persistent maps directly: `lookup_many` is generic over an `IdSet` (`BTreeSet` or `imbl::OrdSet`), `tail_scores` and `Analyzer::gather` take the `OrdMap`, the shadow-mask cache keeps an `OrdSet` clone (constant time), and the write path filters with `contains`. `shadowed_btree` is gone; `docs_btree` remains only for the indexer, which walks every row anyway. Replay counts its size with `json_len`, and `fast_forward` removes dropped marks instead of rebuilding the map.
+
+Check: `queries_never_copy_the_tail` counts `docs_btree` and `shadowed_btree` calls (a per-thread counter in test builds) over a scalar, a BM25, and an ID-ordered query plus a patch write. It fails on the old tree (15 copies, 4 at baseline) and passes now.
+
+Timing: `tail_query_latency` (ignored; `W17B_TAIL_ROWS=500000`), a 500,000-row tail, debug build, median of 7, on a VM at load average 25, so read the ratios, not the milliseconds:
+
+| Query | Before, ms | After, ms |
+| --- | ---: | ---: |
+| scalar filter plus `id desc` | 1,324 | 864 |
+| BM25 `red fox` | 7,315 | 6,190 |
+| `id asc` with filter | 1,138 | 666 |
+| patch write (reads a row) | 170.4 | 1.6 |
+
+The BM25 query is still dominated by tokenizing the tail, which is inherent. Sanity run of the W17 ingest-alone load (800,000 rows, 16 clients, same harness, one run, load average about 24): 35,652 rows per second, write p50 1,967 ms and p90 2,481 ms, `commit.replay` 5 ms, count 800,000. That is in line with W17's 40 to 48K once the loaded VM is allowed for.

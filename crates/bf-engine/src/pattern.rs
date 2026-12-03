@@ -274,9 +274,9 @@ pub(crate) async fn segment_scores(
     }
     Ok(direct)
 }
-pub(crate) fn tail_scores<D: std::borrow::Borrow<Document>>(
+pub(crate) fn tail_scores(
     rank: Option<&bf_types::RankBy>,
-    docs: &BTreeMap<Id, D>,
+    docs: &imbl::OrdMap<Id, std::sync::Arc<Document>>,
     out: &mut crate::NamespaceState,
 ) -> Result<(), ApiError> {
     let mut clauses = vec![];
@@ -296,7 +296,7 @@ pub(crate) fn tail_scores<D: std::borrow::Borrow<Document>>(
                 id.clone(),
                 f64::from(u8::from(crate::filter::matches(
                     f,
-                    Some(doc.borrow()),
+                    Some(doc.as_ref()),
                     None,
                     &out.schema,
                 )?)),
