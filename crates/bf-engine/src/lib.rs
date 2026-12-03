@@ -1848,7 +1848,12 @@ async fn commit_sync(
                 current.sole_verified = Some(Instant::now());
                 break Ok(results);
             }
-            Err(e) => break Err(log_error(e)),
+            Err(e) => {
+                // The slot may have landed even though the append reported an error: stop
+                // trusting the local state, so the next strong query probes the log.
+                current.sole_verified = None;
+                break Err(log_error(e));
+            }
         }
     };
     drop(current);
