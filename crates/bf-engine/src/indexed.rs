@@ -404,7 +404,14 @@ async fn prepare(
             text_clauses(rank, &mut clauses);
         }
         if let Some(segments) = sum_prepare(store, state, q, &clauses).await? {
-            let parallel = match config.sum_schedule {
+            #[cfg(feature = "test-hooks")]
+            let schedule = config.sum_schedule;
+            #[cfg(not(feature = "test-hooks"))]
+            let schedule = {
+                let _ = config;
+                crate::indexer::SumSchedule::Auto
+            };
+            let parallel = match schedule {
                 crate::indexer::SumSchedule::Auto => {
                     crate::fan_out() && crate::read_cache::context().is_some()
                 }

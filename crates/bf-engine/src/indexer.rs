@@ -9,7 +9,9 @@ use std::{collections::BTreeMap, time::Duration};
 /// Node-local indexing and query tuning. No option changes the durable write ordering.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    /// How a `Sum` of BM25 clauses over several segments runs each round (tests force one).
+    /// How a `Sum` of BM25 clauses over several segments runs each round. A test hook: only
+    /// the `test-hooks` feature (this crate's own tests) can force a schedule; builds always run `Auto`.
+    #[cfg(feature = "test-hooks")]
     pub sum_schedule: SumSchedule,
     /// Byte budget for decoded immutable metadata and resident WAL vectors (charged at resident size).
     /// Zero disables admission. In-flight queries can pin evicted entries until completion.
@@ -135,6 +137,7 @@ pub enum SumSchedule {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "test-hooks")]
             sum_schedule: SumSchedule::Auto,
             decoded_cache_bytes: default_decoded_cache_bytes(),
             search_concurrency: 8,
