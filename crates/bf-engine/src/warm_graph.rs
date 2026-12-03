@@ -1306,7 +1306,12 @@ impl Cache {
         state: &NamespaceState,
         q: &QueryRequest,
         seconds: f64,
+        tiers: &[TierCost],
     ) {
+        // A priming query is the indexer's, not traffic: it must not make a namespace look hot.
+        if crate::read_cache::is_priming() {
+            return;
+        }
         trim();
         let cache = &engine.0.hot_graph;
         let now = Instant::now();
@@ -1359,7 +1364,32 @@ impl Cache {
                 cache.release_banks(gone);
                 return;
             };
-            for set in sets {
+            for (index, set) in sets.iter().enumerate() {
+                // Heat is what the graph would save (Round F3): each tier's own vector stage, not
+                // the filter's evaluation or the hydration the graph does not touch, and not the
+                // whole query's CPU once per tier of a plan of several. A query with no tier record
+                // (an inline answer) splits its total across the tiers.
+                let cost = tiers.iter().find(|t| t.tier == index);
+                // A filtered query counts only where a graph could answer it: a filter the code scan
+                // or the post-filter walk serves, on a tier it narrows.
+                if q.filters.is_some()
+                    && !cost.is_some_and(|c| {
+                        c.allowed.is_some_and(|a| {
+                            servable(
+                                q.total().unwrap_or(10).saturating_add(q.offset),
+                                a,
+                                set.rows(),
+                            )
+                        })
+                    })
+                {
+                    continue;
+                }
+                let vector_seconds = match (cost, tiers.is_empty()) {
+                    (Some(c), _) => c.seconds,
+                    (None, true) => seconds / sets.len().max(1) as f64,
+                    (None, false) => 0.,
+                };
                 let key = KeyRef::new(ns, state, attribute, set);
                 let present = entries.contains_key(&key as &dyn KeyView);
                 // A fixed metadata cap prevents one-query namespaces from growing an unbounded heat map.
@@ -1386,7 +1416,7 @@ impl Cache {
                     .expect("heat entry present");
                 banking = true;
                 let baseline = if h.ready.is_none() {
-                    seconds
+                    vector_seconds
                 } else {
                     h.ivf_seconds
                 };
@@ -2188,8 +2218,10 @@ struct Built {
     _slot: BuildSlot,
     _running: crate::stop::Running,
 }
-/// The most leaf-cluster reads in flight while a graph's source is read, and the most bytes they
-/// hold between them (the window is the smaller of this count and the bytes over the widest cluster).
+/// The most leaf-cluster reads in flight while a graph's source is read, and the byte budget they
+/// share (the window is the smaller of this count and the budget over the widest cluster, never
+/// under 1). The budget bounds a window of two or more reads at 32 MiB; a window clamped to 1 holds
+/// one cluster whole, which can be up to 64 MiB, so that is the most one read can hold.
 const SOURCE_READ_AHEAD: usize = 16;
 const SOURCE_READ_BYTES: usize = 32 << 20;
 async fn read_source(
@@ -2697,12 +2729,18 @@ impl Drop for ScratchLoan<'_> {
 fn scan_shortlist(k: usize) -> usize {
     (k * 3).max(30)
 }
-/// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan, for `k` wanted rows.
+/// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan, beyond 100 per wanted row.
 /// Round G15 measured full NQ (2.68M rows): for `k` 10 a screen of 5,000 rows keeps recall@10 at
 /// 1.000 for filters from 0.5 to 20 percent of the rows, where 1,000 to 2,000 lose 0.002 to 0.003.
-/// The rescore of the kept rows costs about a tenth of the screen at 10 percent.
+/// Round F3 measured NB1 (1M rows, 1,024 dimensions) at 1,000 (a screen of 2,000 at `k` 10): recall@10
+/// 0.9998 to 1.000 on `bucket < 50`, `bucket < 10`, and `lang = de and bucket < 50` (1.000 at 5,000), and
+/// 0.998 to 0.999 on `lang = de` (0.999). The rescore was a quarter of a 5 percent scan's CPU at 5,000
+/// (perf), and 1,000 is 1.2 to 1.4 times the q/s on the three 1 to 5 percent filters (1,686 to 2,175
+/// on `bucket < 50`, 2,574 to 3,749 on `bucket < 10`). 500 gained a further 10 percent for the same recall
+/// there, but G15's NQ loss starts at 2,000 screened rows, so the screen stays at 2,000 for `k` 10.
+const SCAN_SCREEN_BASE: usize = 1000;
 fn scan_screen(k: usize) -> usize {
-    5000 + 100 * k
+    SCAN_SCREEN_BASE + 100 * k
 }
 /// The most allowed rows a filtered query scans, as a share of the graph's rows (1 in
 /// `SCAN_SHARE`, 12.5%). The scan screens each allowed row's 128-byte one-bit code, rescores the
@@ -2712,6 +2750,12 @@ fn scan_screen(k: usize) -> usize {
 /// faster at 10% and ties at 20%, and 16 clients match the serial scan at every filter (3.4x to
 /// 8x IVF up to 10%). Above the share the IVF tier answers.
 const SCAN_SHARE: usize = 8;
+/// The widest filter the code scan will answer when the walk cannot (Round F3): 1 in 4. Below
+/// `SCAN_SHARE` the scan is the answer. Between the two the post-filter walk answers a query whose
+/// neighbors mostly pass the filter, and the scan answers one it would starve on (a filter
+/// correlated with the vectors, `lang = de` for a query in another language), where the walk would
+/// have run its whole beam, found fewer than `k` rows, and sent the query to the IVF probes.
+const SCAN_FALLBACK_SHARE: usize = 4;
 /// Whether a ready graph answers a filtered query by scanning the codes of its `allowed` rows.
 pub(crate) fn scan_eligible(
     state: &NamespaceState,
@@ -2737,7 +2781,7 @@ pub(crate) fn scan_eligible(
                 && vector.len() == e.graph.dims()
                 && vector.iter().any(|x| *x != 0.)
                 && !allowed.is_empty()
-                && allowed.len().saturating_mul(SCAN_SHARE as u64) <= e.graph.len() as u64
+                && allowed.len().saturating_mul(SCAN_FALLBACK_SHARE as u64) <= e.graph.len() as u64
         })
 }
 /// The beam of a post-filter walk is this many times `k / share`, where `share` is the allowed rows'
@@ -2760,6 +2804,51 @@ fn walk_beam(k: usize, allowed: u64, rows: usize, calibrated: usize) -> Option<u
     }
     let beam = (WALK_BEAM_PER_ROW * k as f64 * rows as f64 / allowed as f64).ceil() as usize;
     Some(beam.clamp(calibrated, WALK_BEAM_MAX.max(calibrated)))
+}
+/// Filters up to this share of the graph (1 in 3) get a pilot walk before the real one.
+const PILOT_SHARE: usize = 3;
+/// The beam of the pilot walk. It only has to estimate how many of a query's nearest rows pass.
+const PILOT_BEAM: usize = 64;
+/// One beam slot of a walk costs about as much as screening this many allowed rows by one-bit
+/// code. Round F2's box (Graviton3) measured a post-filter walk at 3.1 ms for a beam of 800 (about
+/// 4 us a slot) and the code scan at 29 ns a row (Round G48), so 4 us over 29 ns is 138; 150 keeps
+/// the walk when it is close.
+const SCAN_ROWS_PER_BEAM: f64 = 150.;
+/// The beam a post-filter walk runs after a pilot of [`PILOT_BEAM`] slots found `passes` rows that
+/// pass the filter, or `None` when the code scan is the cheaper answer (`scan_ok` says it can serve).
+/// The unfiltered walk is sized so its beam holds [`WALK_BEAM_PER_ROW`] x `k` passing rows: the rule
+/// `walk_beam` gives for a filter spread evenly (a beam of `40 x k / share`), applied to the pass
+/// rate the query's own neighborhood shows. A query inside a cluster the filter keeps (a German
+/// query under `lang = de`) passes about every row, so it needs a beam of about `40 x k`, not
+/// `40 x k / share`. One outside it passes few, so its beam would be as wide as the cap or wider:
+/// the scan costs less, and does not miss.
+fn pilot_beam(
+    k: usize,
+    allowed: u64,
+    calibrated: usize,
+    beam_full: usize,
+    passes: usize,
+    scan_ok: bool,
+) -> Option<usize> {
+    let want = WALK_BEAM_PER_ROW * k as f64;
+    let rate = passes as f64 / PILOT_BEAM as f64;
+    let need = if rate > 0. {
+        want / rate
+    } else {
+        f64::INFINITY
+    };
+    if scan_ok && need * SCAN_ROWS_PER_BEAM > allowed as f64 {
+        return None;
+    }
+    Some((need.ceil().min(usize::MAX as f64) as usize).clamp(calibrated, beam_full.max(calibrated)))
+}
+/// Whether a ready graph over `rows` rows can answer a filtered query for `wanted` rows when the
+/// filter allows `allowed` of them: the code scan serves up to `SCAN_MAX_K` rows of a filter under
+/// `SCAN_FALLBACK_SHARE`, and the post-filter walk serves up to `WALK_MAX_K` rows of a broader one.
+fn servable(wanted: usize, allowed: u64, rows: u64) -> bool {
+    allowed > 0
+        && ((wanted <= SCAN_MAX_K && allowed.saturating_mul(SCAN_FALLBACK_SHARE as u64) <= rows)
+            || walk_beam(wanted, allowed, rows as usize, 0).is_some())
 }
 /// Whether a ready graph may answer a filtered query by the unfiltered walk, post-filtered.
 pub(crate) fn walk_eligible(
@@ -2794,6 +2883,42 @@ pub(crate) fn walk_eligible(
                 )
                 .is_some()
         })
+}
+/// The beam the calibration serves unfiltered queries at.
+fn calibrated_beam(entry: &Entry) -> usize {
+    let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
+    c.quality.serving.unwrap_or(c.quality.trial)
+}
+/// How many of the `PILOT_BEAM` rows nearest the query pass the filter: one short unfiltered walk.
+fn pilot_passes(entry: &Entry, vector: &[f32], mask: &RoaringBitmap) -> Result<usize, ApiError> {
+    let started = thread_cpu();
+    let scratch = entry
+        .scratch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(|| entry.graph.scratch());
+    let mut loan = ScratchLoan {
+        entry,
+        scratch: Some(scratch),
+    };
+    let beam = PILOT_BEAM;
+    let (hits, _) = entry
+        .graph
+        .candidates(
+            vector,
+            beam,
+            beam,
+            Some(mask),
+            loan.scratch.as_mut().unwrap(),
+        )
+        .map_err(segment::index_error)?;
+    drop(loan);
+    entry.phase_cpu[0].fetch_add(
+        ((thread_cpu() - started).max(0.) * 1e9) as u64,
+        Ordering::Relaxed,
+    );
+    Ok(hits.len() * PILOT_BEAM / beam.max(1))
 }
 /// Answer a filtered query from the unfiltered walk: a beam widened by the filter's share, the
 /// filter applied to the beam, the survivors reranked exactly. `None` when fewer than `k`
@@ -2833,6 +2958,20 @@ pub(crate) async fn walk(
     };
     let Ok(_permit) = entry.slots.try_acquire() else {
         return Ok(None);
+    };
+    let rows = entry.graph.len() as u64;
+    let ef = if mask.len().saturating_mul(PILOT_SHARE as u64) <= rows {
+        // Like the walk itself, a pilot that cannot run declines to the filtered path.
+        let Ok(passes) = pilot_passes(&entry, vector, &mask) else {
+            return Ok(None);
+        };
+        let scan_ok = scan_eligible(state, attribute, set, vector, k, &mask);
+        match pilot_beam(k, mask.len(), calibrated_beam(&entry), ef, passes, scan_ok) {
+            Some(ef) => ef,
+            None => return Ok(None),
+        }
+    } else {
+        ef
     };
     match search_entry(
         store,
@@ -3482,6 +3621,45 @@ pub(crate) fn measure_cpu<F: std::future::Future>(
     })
 }
 
+/// What one ANN tier's vector stage cost one query (Round F3): the CPU of that stage alone (its own
+/// polls and the workers it used, not the filter's evaluation or the hydration around it), and for a
+/// filtered query how many of the tier's rows the filter allows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TierCost {
+    pub tier: usize,
+    pub seconds: f64,
+    pub allowed: Option<u64>,
+}
+/// Run one tier's vector stage and record its [`TierCost`] in the query's context. The workers' CPU
+/// still reaches the query's total, as before; the tier's own polls are already in it (the query's
+/// outermost meter counts them), so only the record carries them.
+pub(crate) async fn meter_tier<T>(
+    tier: usize,
+    allowed: Option<u64>,
+    stage: impl std::future::Future<Output = T>,
+) -> T {
+    let Some(context) = read_cache::context() else {
+        return stage.await;
+    };
+    let (own, workers) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let inner = read_cache::ReadContext {
+        cpu_nanos: workers.clone(),
+        ..context.clone()
+    };
+    let out = measure_cpu(own.clone(), read_cache::scope(inner, stage)).await;
+    let workers = workers.load(Ordering::Relaxed);
+    context.cpu_nanos.fetch_add(workers, Ordering::Relaxed);
+    context
+        .tier_costs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(TierCost {
+            tier,
+            seconds: (own.load(Ordering::Relaxed) + workers) as f64 / 1e9,
+            allowed,
+        });
+    out
+}
 pub(crate) fn thread_cpu() -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,

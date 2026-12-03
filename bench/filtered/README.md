@@ -39,3 +39,6 @@ S3 Vectors needs `--bucket` and AWS credentials; the loader creates the vector b
 **Round F2 additions.** `heat.py` sends a steady query load (`--filter none|mix|<name>`) and polls the server's status until the warm graph is usable; it
 shows how long a new user waits for the fast path. `truth_all.py` writes `truth_all.npy` (the exact unfiltered top 10), and `measure.py ... --filters all`
 measures unfiltered queries. Set `NB1_CONSISTENCY=eventual` to leave the per-query storage check out of a blowfish measurement.
+
+**Round F3 additions.** `f3_measure.sh TAG [FILTER]` measures one NB1 filter (or `all`, unfiltered) against the running server on the EC2 box and appends to `results-f3.jsonl`-style output
+(set `NB1_CONSISTENCY=eventual`). The F3 sweeps (screen size, beam multiplier, scan cost ratio) ran on a feature-gated tuning build, commit ef6bcae; the next commit removes it.

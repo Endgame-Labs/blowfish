@@ -394,6 +394,7 @@ impl Engine {
             &state,
             request,
             cpu.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+            &[],
         );
         self.sample_recall(&state, request, || {
             Some(warm_graph::Scope::new(self.0.hot_graph.clone(), ns))

@@ -753,10 +753,10 @@ impl RangeCache {
     /// Write fetched values to the disk tier behind the read: a block-by-block write that the
     /// read awaited cost about a millisecond per 4 KB block, which made a cold 2 MB read take
     /// half a second after the network transfer had finished.
-    fn spill_to_disk(&self, mut spill: Vec<(String, Bytes)>) {
+    fn spill_to_disk(&self, mut spill: Vec<(String, Bytes)>, warming: bool) {
         // A block earns its disk write on its second fetch: a cold pass that never reads a
-        // block again writes nothing for it.
-        {
+        // block again writes nothing for it. A warming read is asked for to be read later.
+        if !warming {
             let mut seen = self.seen.lock().expect("seen-block filter lock");
             spill.retain(|(name, _)| seen.touch(name));
         }
@@ -821,6 +821,9 @@ pub struct RangeReader {
     layout: Layout,
     /// Whether blocks this reader fetches (or promotes from disk) enter the memory and disk caches.
     admit: bool,
+    /// Blocks this reader fetches go to the disk cache only, whether or not they were fetched
+    /// before, and never enter memory (see [`RangeReader::warm_disk`]).
+    warm: bool,
     /// Small-block size for sparse reads (see [`RangeReader::sparse`]), or 0.
     small: u32,
     /// Scattered access, independent of the block size used by non-mapped backends.
@@ -831,6 +834,16 @@ impl RangeReader {
     /// (compaction, recluster) that would otherwise evict the working set of queries.
     pub fn bypass_cache(mut self) -> Self {
         self.admit = false;
+        self
+    }
+    /// A reader that writes what it fetches to the disk cache, and only there: it admits nothing
+    /// to memory, promotes nothing from disk, and skips the second-fetch rule (a block earns its
+    /// disk write on its second fetch otherwise). For warming the disk tier ahead of the queries
+    /// that will read these blocks, without growing the process. With no disk tier it is a
+    /// reader that bypasses the caches.
+    pub fn warm_disk(mut self) -> Self {
+        self.admit = false;
+        self.warm = true;
         self
     }
     /// A reader that caches in small blocks of `block_size` bytes (rounded up to a power of
@@ -1208,7 +1221,7 @@ impl RangeReader {
         // A piece that the cache keeps must not pin the rest of its read, so it is copied out;
         // a piece that is the whole read, or that no cache keeps, shares the response buffer.
         let keep_apart = self.admit && spans.len() > 1;
-        let spilling = self.admit && cache.spill_has_room();
+        let spilling = (self.admit || self.warm) && cache.spill_has_room();
         let mut spill = Vec::new();
         let mut out = Vec::with_capacity(spans.len());
         for span in &spans {
@@ -1227,7 +1240,7 @@ impl RangeReader {
             }
             out.push(value);
         }
-        cache.spill_to_disk(spill);
+        cache.spill_to_disk(spill, self.warm);
         cache.memory.run_pending_tasks();
         Ok(Arc::new(out))
     }
@@ -1370,6 +1383,7 @@ impl RangeReader {
                 let indices = missing[start..end].to_vec();
                 let reader = self.clone();
                 let admit = self.admit;
+                let warm = self.warm;
                 let first = indices[0];
                 let last = *indices.last().unwrap();
                 let group = async move {
@@ -1401,9 +1415,9 @@ impl RangeReader {
                     }
                     let mut values = Vec::with_capacity(indices.len());
                     // At most MAX_SPILLS disk writes wait at once (see `spill_has_room`).
-                    let spilling = admit && cache.spill_has_room();
+                    let spilling = (admit || warm) && cache.spill_has_room();
                     let mut spill = Vec::new();
-                    let keep_apart = admit && indices.len() > 1;
+                    let keep_apart = (admit || warm) && indices.len() > 1;
                     for index in indices {
                         let begin = ((index - first) * size) as usize;
                         let end = bytes.len().min(begin + size as usize);
@@ -1424,7 +1438,7 @@ impl RangeReader {
                         }
                         values.push(value);
                     }
-                    cache.spill_to_disk(spill);
+                    cache.spill_to_disk(spill, warm);
                     // Apply pending evictions once per coalesced fetch, so memory stays within
                     // budget without paying for maintenance on every block.
                     cache.memory.run_pending_tasks();
@@ -1565,6 +1579,7 @@ impl Storage {
             path: self.path(key).to_string().into(),
             layout,
             admit: true,
+            warm: false,
             small: 0,
             random: false,
         })
@@ -1586,6 +1601,7 @@ impl Storage {
             path: self.path(key).to_string().into(),
             layout: Layout { len, offset },
             admit: true,
+            warm: false,
             small: 0,
             random: false,
         })

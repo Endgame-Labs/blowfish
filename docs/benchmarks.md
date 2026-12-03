@@ -27055,6 +27055,63 @@ That is 6.5 times less source read, 1.9 times sooner for the first pass, and 1.7
 
 Cost: two m7gd.2xlarge boxes, 57 and 42 minutes (about $0.75 in all). The instances, volumes, key pairs, security groups, and S3 prefix are deleted.
 
+## Round F3: filtered vector search where blowfish trailed Qdrant most (EC2): `lang = de` is 4.3 times faster (288 to 1,237 q/s at recall 0.982 to 0.998), and every NB1 filter is now at least 54 percent of Qdrant
+
+*Question:* after F2 the warm graph serves NB1's filtered queries, but five of the six filters were at 17 to 94 percent of Qdrant's q/s, and `lang = de` (a fifth of the rows, correlated with the vectors) was the weakest at 17 percent. Where does a query under that filter spend its time, and what gets every filter to at least half of Qdrant's rate at recall of 0.95 or better, without slowing unfiltered queries? Measured on 2026-12-03 on one m7gd.2xlarge (us-west-2, Ubuntu 24.04, about 2 instance-hours, about $1), at F2's tip (903e4db) against this round's tip, on the same data and the same box. NB1's data and harness (`bench/filtered/`): 1,000,000 multilingual vectors, S3 in the same region, the namespace reclustered (32 slabs), eventual consistency, default settings, the server on CPUs 0 to 5 and the clients on 6 and 7, recall@10 against the exact filtered truth (500 queries, four at a time), p50 and p90 over one client, q/s over 16 clients. Raw results: `bench/filtered/results-f3.jsonl` (new here: `f3_measure.sh`).
+
+**Why `lang = de` was slow (F2's diagnosis, confirmed).** A fifth of the rows is above the code scan's 1-in-8 share, so the query took the post-filter walk with a beam of `40 x k / share` = 2,000. For a German query, the beam's rows nearly all pass and 400 would do. For the other four languages (80 percent of NB1's queries) fewer than `k` of 2,000 rows pass, the walk returns nothing, and the query then ran the IVF probes on top of the wasted walk: p50 6.2 ms and p90 22.8 ms, 298 q/s.
+
+**What changed** (`crates/bf-engine`, no change to the graph format or to `bf-vector`).
+- **A pilot walk.** A filter between 1 in 8 and 1 in 3 of the rows first walks 64 rows and counts how many pass. The beam is then `40 x k` over that local pass rate (about 400 for a query inside the cluster the filter keeps, instead of 2,000), never under the calibrated beam. When a walk at that beam would cost more than scanning the allowed rows (a beam slot costs about as much as screening 150 allowed rows: 4 us a slot from 3.1 ms at beam 800, against 29 ns a row from Round G48), the query goes straight to the scan.
+- **The scan answers up to 1 in 4 of the rows** (it was 1 in 8), as the pilot's hand-off and as the fallback when a walk finds fewer than `k` rows, so a missed walk no longer ends in IVF.
+- **The scan's screen is 1,000 rows plus 100 per wanted row** (it was 5,000 plus 100 per row). A perf profile of `bucket < 50` (5.1 percent, 51,000 allowed rows) showed the SQ8 rescore of the kept rows was a quarter of the query's CPU. The measured sweep is below.
+- **Heat follow-ups from the F2 review.** Heat charges each tier its own vector stage (its own polls and the workers it used, metered per tier in `ann.rs`), not the whole query's CPU, which includes the filter's evaluation and landed once in every tier of a plan. A filtered query counts as heat only where a graph could serve it: the scan serves up to 100 rows of a filter under 1 in 4, the walk up to 10 rows of a broader one, so a page of 50 under a broad filter no longer counts. The read-source doc comment now says one read can hold up to 64 MiB when the window clamps to 1.
+
+**Paired result** (the median of six rounds per binary: two server runs of three rounds each, because every server run builds its own graph; recall is the lowest of the six; Qdrant's q/s is NB1's at recall of at least 0.95).
+
+| Filter | F2 recall | F2 p50 / p90 ms | F2 q/s | F3 recall | F3 p50 / p90 ms | F3 q/s | F3 over F2 | Qdrant q/s | F3 as a share of Qdrant |
+|---|---|---|---|---|---|---|---|---|---|
+| len_bucket < 50 (50%) | 0.9964 | 3.3 / 4.0 | 1,327 | 0.9966 | 3.2 / 3.9 | 1,310 | 0.99 | 2,169 | 60% |
+| lang = de (20%, correlated) | 0.9820 | 6.7 / 29.0 | 288 | 0.9980 | 3.0 / 3.4 | 1,237 | **4.29** | 1,978 | 63% |
+| bucket < 50 (5.1%) | 1.0000 | 2.3 / 2.6 | 1,748 | 0.9998 | 1.8 / 2.1 | 2,283 | 1.31 | 4,191 | 54% |
+| bucket < 10 (1.1%) | 1.0000 | 1.9 / 2.2 | 2,763 | 1.0000 | 1.5 / 1.8 | 3,899 | 1.41 | 5,461 | 71% |
+| bucket = 7 (0.1%) | 0.9998 | 1.0 / 1.1 | 5,925 | 0.9998 | 0.9 / 1.0 | 6,226 | 1.05 | 8,126 | 77% |
+| lang = de and bucket < 50 (1.0%) | 1.0000 | 1.9 / 2.0 | 2,991 | 0.9998 | 1.4 / 1.5 | 3,886 | 1.30 | 4,040 | 96% |
+| none (unfiltered) | 0.9950 | 1.9 / 2.2 | 2,802 | 0.9944 | 1.9 / 2.2 | 2,609 | 0.93 | | |
+
+Against the goal: every filter is at least 50 percent of Qdrant (lowest, `bucket < 50`, 54 percent; its three rounds in the second F3 run were 2,322, 2,068, and 2,385, so it is near the edge of noise); `lang = de` is 4.3 times F2 (the bar was 3 times) with recall up from 0.982 to 0.998; recall stays at 0.994 or better everywhere.
+
+**Unfiltered.** The two F3 server runs read 2,595 and 2,623 q/s median, and the three F2 server runs 2,660, 2,853, and 2,792 (7 percent lower; p50 and p90 are equal with one client, at 1.9 and 2.2 ms). A server's graph is calibrated on its own (the status page shows `ef`, and I recorded it only on some runs): the F2 runs that recorded it settled at ef 290 and 326, and the F3 runs at 363 (and 408 on the first, 2,526 q/s, with the tuning build). Unfiltered q/s falls as ef rises in both binaries (F2: 2,853 at 290, 2,792 at 326; F3: 2,623 at 363, 2,526 at 408), and a graph's ef cannot be pinned, so I cannot separate that from a small cost of the change. The only code on the unfiltered path is the per-tier meter (two context clones, a boxed poll wrapper, two thread-CPU reads per poll, one lock): a few microseconds of a 2,000-microsecond query, about 0.5 percent. I call it within graph-to-graph noise, not proven identical.
+
+**The sweeps** (a feature-gated tuning file read the constants at run time, one server for all settings; that build is commit ef6bcae, and the next commit removes it). Each sweep is on one server, so one graph.
+
+| Setting | `bucket < 50` recall / q/s | `bucket < 10` recall / q/s | `lang = de and bucket < 50` recall / q/s | `lang = de` recall / q/s |
+|---|---|---|---|---|
+| screen 5,000 (F2's) | 1.0000 / 1,686 | 1.0000 / 2,574 | 1.0000 / 2,986 | 0.9988 / 1,136 |
+| screen 2,000 | 1.0000 / 2,115 | 1.0000 / 3,503 | 1.0000 / 3,656 | |
+| screen 1,000 (shipped) | 0.9998 / 2,175 | 1.0000 / 3,749 | 0.9998 / 3,279 | 0.9982 / 1,238 |
+| screen 500 | 0.9998 / 2,383 | 1.0000 / 3,827 | 0.9996 / 3,793 | 0.9980 / 1,330 |
+
+(The "screen" here is the base: the shipped scan keeps 1,000 + 100 x 10 = 2,000 rows at `k` 10.) NB1's recall does not move down to 500, but Round G15 measured NQ's loss starting at 1,000 to 2,000 screened rows (0.002 to 0.003), so I stopped at 2,000 rows for `k` 10 and did not take the extra 10 percent. The `lang = de` beam multiplier (40, 30, 20 per row of `k`: 1,136, 1,143, 1,182 q/s at recall 0.9988, 0.9986, 0.9984) and the scan-to-beam cost ratio (75, 150, 300: 1,142, 1,136, 1,097) barely move the rate: the German queries are a fifth of the load, and the other four fifths are a 200,000-row scan whatever the pilot decides. That scan is now what `lang = de` costs (about 5 ms of CPU a query).
+
+**Time to the fast path** is unchanged by the heat accounting: the rotating six-filter load had the graph usable 340 to 360 s after the first query in three runs (F2: 390 s).
+
+**Other `k`.** Under `lang = de`, `top_k` 1, 50, and 100 each return a full page of German rows (3.9, 6.3, and 8.8 ms one client, through the scan). A broad filter with `top_k` 50 (`len_bucket < 50`) is IVF (21.9 ms): the walk serves up to 10 rows, and the heat no longer counts those pages.
+
+**The five ideas.**
+1. *Fail the walk early:* done as the pilot (a short walk that decides, instead of finishing a 2,000-slot walk to learn it found nothing). Worth the whole `lang = de` gain.
+2. *Scan up to 1 in 4, decided by measured cost:* done (1 in 4, with the 150-rows-per-slot rule); without it the pilot's hand-off would have had nowhere to go.
+3. *Seed the walk from the nearest allowed clusters:* not tried. After 1 and 2 the in-cluster walk is already about 400 slots, and the cross-language queries are better served by the scan, whose recall does not depend on the graph.
+4. *A selectivity-scaled `keep` calibrated by paired recall:* partly. I measured the screen at a few fixed sizes (table above) and shipped the smaller one by hand, without the paired-recall machinery. A recall-calibrated screen could take the 500-row setting safely, for another 5 to 10 percent on the 1 to 5 percent filters.
+5. *A centroid-pruned scan:* not tried. The perf profile of `bucket < 50` at screen 1,000 is 32 percent Hamming screen, 16 percent building the allowed rows' node list (`allowed.iter()` through the node table, each query), and 12 percent SQ8 rescore, so pruning would cut the largest share. Caching the node list per filter mask is a cheaper step for the same 16 percent, in `bf-vector` (outside this round's scope).
+
+**What is left.** `lang = de` is at 63 percent, `bucket < 50` at 54: both are a scan of tens or hundreds of thousands of one-bit codes per query. The next step is to scan fewer rows (idea 5) or to cache each filter's node list. `len_bucket < 50` (60 percent) is a 400-to-800-slot walk at the graph's calibrated ef (363 to 408 here), which a lower calibrated ef would speed up for every query.
+
+**Tests.** New in `warm_graph/tests.rs`: `the_pilot_sizes_the_beam_from_the_local_pass_rate_or_hands_off_to_the_scan`, `a_tiers_vector_stage_is_metered_on_its_own`, and `filtered_queries_count_as_heat` now covers a broad filter at `k` 50 (not heat) and a narrow one (heat). `selective_filters_scan_the_graph_and_match_the_ivf_control` now expects the scan at a 20 percent filter and IVF at 30 percent.
+
+Cost: one m7gd.2xlarge for about 2 hours (about $1); the instance, key pair, security group, and S3 prefix `tmp/f3` are deleted.
+
+
 ## Round IP1: the ID-only path follows the general path's freshness rules
 
 `Engine::query_ids` used to take only `consistency: strong`, and it always probed for the next WAL slot. It now mirrors
@@ -27078,3 +27135,147 @@ bucket gains more on the strong and sole-writer rows):
 
 Eventual queries gain 3 to 14 times at 1 client and 3 to 6 times at 16 clients. Strong queries on a sole writer were
 within noise of the probing path here, because the probe is a cached in-memory check on `memory://`.
+
+## Round MT1: 10,000 tenants, indexing that keeps up and memory that stays small (EC2)
+
+NB3 loaded 10,000 namespaces (987,288 rows, a Zipf-like mix: 100 tenants of 2,000 to 3,000 rows, 900 of 300 to 540, and 9,000 of 20 to 60) into one m7gd.2xlarge on real S3, and found three things: segments covered only 259K of the rows after 40 minutes (about 8K rows per minute), RSS was 7.3 GB after the load, and the long-tail p90 was 63 ms against 11 ms at p50. This round measured why, fixed the causes with no new setting, and confirmed on EC2.
+
+### Step 1: reproduce and find the causes
+
+A file store hides the problem (all 199,452 rows of a 2,000-tenant copy were indexed 100 s after the load, with 318 MB of RSS), because the cost is object-store round trips. So the first tool is a store that delays every request: `bf-storage` has a non-default cargo feature, `bench-latency`, that reads `BF_BENCH_STORE_LATENCY_MS` for a `file://` store (it is not in release builds, and it is not a setting). With 25 ms per request, on this VM, with NB3's harness (`bench/tenants/` on branch `wt/nb3`) over synthetic vectors of NB3's shape (2,000 tenants in the same 1:9:90 mix: 20 of 2,000 to 3,000 rows, 180 of 300 to 540, 1,800 of 20 to 60):
+
+| | rows indexed | note |
+|---|---:|---|
+| v0.1.121, 25 ms per request | 30,000 of 199,452 after 6.5 minutes | 55 rows/s, a flat 48 requests/s |
+| this round's build, same setup | all 199,452, 50 s after the load ended | RSS 547 MB |
+
+**Indexing throughput.** `index_loop` visited one namespace at a time and awaited everything for it: `adopt_early` (once), `index_namespace`, `consider_recluster`, the vector-layout survey, and, every 60 s, `collect_garbage`. A pass for a 20-to-60-row namespace is about two dozen dependent round trips (the latest manifest, the claim publication, the lease, the segment, ANN, and statistics uploads, and the final publication), so the sweep did one request at a time. It was not a per-namespace minimum batch (`index_rows` 1,000, 8 MiB, or 5 s of age, so a small tenant waits 5 s, once) and not the ANN build (30 rows is microseconds): the cost is waiting. The idle namespaces were not free either: any namespace whose state was older than `index_age` fell through to `catch_up_prefix`, a LIST, and the 60 s GC pass (LIST, manifest read, catch-up) ran on every namespace inline, so at 10,000 tenants the GC alone is over 1,000 s of sequential waiting per 60 s.
+
+**Where the RSS goes.** Not the per-namespace tables: at 14K of 199K rows indexed the heap was 1.43 GB with a 16 MB cache, which is the unindexed tail, about 7.7 KB per row resident (a 1,024-d vector held as f32 in a `Document`, the text, and the id maps; keeping tail vectors as f16 would halve it, a separate change). NB3's 7.3 GB was mostly the 730K rows still waiting in the WAL tail. After indexing, the per-namespace floor is small (see the EC2 table). The second finding was larger than expected and is below: index passes were filling the block cache.
+
+**What the long-tail p90 is.** NB3's long-tail mix is 80 percent hot and 20 percent spread over 9,900 tenants, so about 20 percent of tail queries are a tenant's first touch (9,900 first touches among 50,000 tail queries in 20 minutes), and the tail p90 sits near the first-touch p50. On an indexed tiny namespace a first touch is a chain of three dependent round trips (the WAL probe, the ANN cluster read, and the rerank vector read, traced with `BF_TRACE_STAGES`: 26 + 27 + 27 ms at 25 ms per request, 85 ms), against one for a repeat (the probe, answered from cache). On EC2 it was 79 ms (p50) for a first touch and 10.8 ms for a repeat.
+
+**Do tiny namespaces need an index at all?** They are served from the tail in microseconds, so correctness never needed one; the index is what the 7.7 KB per row tail is evicted into. With indexing no longer lagging, the resident tail disappears quickly, and I did not add a compact-file serving path.
+
+### Changes (no new setting)
+
+All in `bf-engine`'s indexer unless noted.
+
+- **Concurrent per-namespace passes.** A namespace's work runs in its own task, at most one at a time per namespace (so its publications stay in order), bounded by `pass_concurrency`: the store's connection budget (`fetch_concurrency`, 512 by default) divided by the 8 requests a pass can have in flight at its peak, so a full set of passes fills the connection pool and cannot exceed it (64 by default). CPU stays bounded by the shared build pool. Memory is bounded by a byte budget: a pass takes its tail's bytes (at most half of `max_unindexed_bytes`) from a budget of `max_unindexed_bytes`, so one large namespace builds under the same memory bound a lone pass always had, and many small ones run beside it. The budget counts the build's working set; the block caches have their own budgets, and passes no longer fill them (below).
+- **Work first.** Namespaces with known local work (tail rows, a backlog, a compaction, an upgrade, a waiting recluster build) and a namespace's first read from the store go first.
+- **An idle namespace costs one HEAD, not a pass.** The rest are checked for another writer in rotation at 100 checks a second in total (at most 15 cents an hour of S3 requests), each a HEAD of the next WAL slot (the probe a strong query uses); only a hit runs a pass. A node with up to 500 namespaces still checks each one every `index_age`. Before this, each idle namespace was a whole pass of requests (a measured 570 LISTs a second at 100 visits a second, 10 requests per visit) per sweep.
+- **Garbage collection is paced.** A round (and the look for namespaces other nodes created) starts every half retention, and its namespaces are collected over the round, instead of every namespace every 60 s inline.
+- **The vector-layout survey** runs 4 at a time and is skipped for namespaces this process builds from empty (their segments are already in the current layout).
+- **Index passes read without admitting** (`ReadContext.admit` false). A pass reads each segment once, to merge it or fold in its statistics, and then retires or rewrites it, so nothing it reads is worth a place in the block caches. Admitting them put 2 GB of one-pass blocks in the memory tier at 10,000 tenants, which was most of the RSS after indexing (3.96 GB, against 1.04 GB without).
+- **Small namespaces are primed after their first pass.** One nearest-neighbor query (and one text query for full-text attributes) on a namespace of at most 1,024 rows, run in a priming context: its reads write the **disk** block cache only (`RangeReader::warm_disk`: no memory admission, no promotion, no second-fetch rule) and no decoded value is kept, so priming does not grow the process. A first query then costs one round trip, like a repeat. It needs a disk cache (without one, nothing is primed) and stops at an eighth of its budget. An earlier version that primed into memory made the tail p90 15.6 ms but left 6.2 GB of RSS after indexing, which is why this goes to disk.
+- **Metrics:** `blowfish_indexer_visits_total{class}` (index, poll, collect) and `blowfish_indexer_passes_total`.
+
+### EC2 confirmation
+
+One on-demand m7gd.2xlarge (Graviton3, 8 vCPUs, 32 GB, local NVMe), Ubuntu 24.04, us-west-2, a private prefix in an S3 bucket in the same region, NB3's dataset and harness (`bench/tenants/` on branch `wt/nb3`, 10,000 tenants, 987,288 rows, 1,024-d f16 cosine plus text). The server ran on CPUs 0 to 5 with the NVMe block cache (`--cache-disk-dir`), the harness on CPUs 6 and 7, closed loop with 4 clients, as in NB3's `run.sh` (without its 24 GiB cgroup cap: the box has 32 GB and RSS never passed 8 GB, the baseline's peak at 7.98 GB). The baseline is main at 760d57f (v0.1.121, the build NB3 measured) built on the same box, so the pairs are on one instance.
+
+| | Pass line | NB3 (v0.1.121, 20 minutes of traffic) | Baseline on this box (v0.1.121, 5 minutes of traffic) | MT1 (20 minutes of traffic) |
+|---|---|---|---|---|
+| All 10,000 tenants indexed, after the load ends | within 15 minutes | 259K of 987K rows after 40 minutes | 17,474 rows 45 s after the load, 49,832 after 5 minutes | **140 s** (all 987,288 rows in segments) |
+| RSS after load and indexing | at most 3.65 GB | 7.3 GB after the load, 6.1 GB after 40 minutes | 7.3 GB after the load (7.9 GB at the end of the traffic) | **1.02 GB** (3.5 GB at the load's end, while indexing ran) |
+| Long-tail p50 / p90 | p90 at most 25 ms | 11.2 / 63.1 ms | 11.4 / 21.0 ms | **10.2 / 14.1 ms** (76,453 tail queries) |
+| Hot p50 / p90 | | 12.2 / 28.9 ms | 24.7 / 31.5 ms | 10.2 / 14.4 ms |
+| Throughput, 4 clients, closed loop | | 210 q/s | 176 q/s | 320 q/s |
+| recall@10, hot and tail | | 1.00, 1.00 | | 1.00, 1.00 |
+| New tenant 10,001 (40 rows): create and fill, then first query | | 0.10 s | | 0.12 s, then 11.8 ms |
+| New tenant 10,002 (2,500 rows) | | | | 0.52 s, then 24.6 ms |
+
+The baseline's 5-minute tail p90 (21 ms) is low because at that point it still serves nearly every tenant from the in-memory WAL tail; each tenant its sweep has indexed since then costs a first touch three round trips, which is what NB3's 20-minute run saw (63 ms). The baseline's hot p50 is higher than NB3's for the same reason it is busy: its indexer is building the 100 largest tenants while the traffic runs.
+
+The load itself takes the same 90 s (91.1 s against 93.9 s). MT1's RSS after 20 minutes of traffic was 6.05 GB: queries fill the memory block cache (a quarter of the machine's memory by default), as they always did; the pass line is RSS after load and indexing. Peak RSS during the load and indexing was 3.5 GB, at the load's last tenant.
+
+How the number moved, one change at a time (each a full 10,000-tenant run on the same box; the tail is from the traffic phase of that run):
+
+| Build | Drained after the load | RSS after indexing | Tail p50 / p90 |
+|---|---:|---:|---:|
+| Concurrent passes only | 216 s | 3.96 GB | 71.9 / 112.6 ms (300 s run) |
+| plus passes that read without admitting | 206 s | 1.04 GB | not run |
+| plus HEAD polls and paced GC, priming into memory | 135 s | 6.2 GB | 10.4 / 15.6 ms |
+| plus priming into the disk cache only (this round) | 140 s | 1.02 GB | 10.2 / 14.1 ms |
+
+Object-store requests for the load and the indexing of the 10,000 tenants: about 680,000 in all (179,689 PUTs, 138,276 LISTs, 192,365 not-found GETs for WAL probes, 99,631 ranged GETs and 40,000 GETs (the priming reads included), and 27,665 HEADs), about 68 per tenant. After that an idle node makes one HEAD per namespace per rotation, 100 a second at most.
+
+### No regression on a single namespace
+
+The same box, one namespace loaded with the W13 harness's loader (`write_admission.py`, 100 bodies of 5,000 rows, 500,000 rows of the NB3 vectors, 1,024-d f16 cosine, the final strong `Count` equal to the rows sent), then 800 warm top-10 ANN queries (the first 200 discarded). Arms alternate.
+
+| Clients | Arm | Runs | Load, s (mean) | Rows/s | Peak RSS, GB (mean) | Warm p50 / p90, ms (medians) |
+|---:|---|---:|---:|---:|---:|---:|
+| 4 | v0.1.121 | 2 | 15.7 | 31,800 | 2.38 | 13.2 / 59.5 |
+| 4 | MT1 | 2 | 15.3 | 32,700 | 2.41 | 12.1 / 59.5 |
+| 16 | v0.1.121 | 6 | 12.1 | 41,400 | 3.97 | 12.8 / 57.9 |
+| 16 | MT1 | 6 | 12.1 | 41,400 | 3.78 | 12.0 / 60.2 |
+
+Single loads vary by about 15 percent here (16 clients: 10.9 to 13.1 s on the baseline, 10.6 to 15.0 s on MT1), so the 16-client rows are six runs each, and they match. Every run's final `Count` was 500,000.
+
+Top-10 lists were compared across arms for the first 100 queries: overlap was 0.944 to 0.951 between a baseline and a candidate run, and 0.941 between two baseline runs, so the difference between builds is the run-to-run difference that segment boundaries cause (W13 saw the same). The NQ warm benchmark itself was not re-run (it needs the 2.68M-row fixture); the warm query row above is the stand-in, and nothing this round changes the query path except the disk-only priming flag, which is off for every query that is not a priming one.
+
+### Notes
+
+- The unindexed tail holds about 7.7 KB per row because vectors sit as f32 in a `Document` (about 1.43 GB for 185K rows at the first measurement). Keeping tail vectors as f16 would halve it. That mattered here only while the indexer lagged, and is not part of this round.
+- While a tail is young, a namespace used to count as "busy" and the indexer tried it every tick; each attempt before the tail was due cost a LIST (about 27 LISTs per tenant over the whole load). Round MT1b added the due-check (see below).
+- A node without a disk cache primes nothing (a first query is cold, as before); a deployment with one gets the 14 ms tail. Priming is once per process and namespace, so a restarted node primes only what it indexes after the restart.
+- `blowfish_indexer_visits_total{class}` and `blowfish_indexer_passes_total` are new metrics.
+- **What the old sweep did for every namespace on every tick, and the new scheduler had to keep.** The full test suite found three things the quiet-poll path had dropped, each now covered: garbage collection for a namespace that is busy on every tick (it was already chosen for a pass each tick, so its collection never got a visit of its own; it now rides on the pass), the recluster check for a namespace that has segments but no tier yet (it looks idle to the WAL probe, so a deferred first base build was never retried; `restart_reads` and `sigterm_during_a_recluster_build...` caught these two), and the rebuild of segments whose text, filter, or index format no longer matches the schema (now part of the "has local work" test, `needs_rebuild`). The EC2 runs above used the build before these three fixes; they add back work the old loop did, a few comparisons per namespace per tick and no requests, and do not touch the paths measured.
+
+### Round MT1b: review fixes
+
+An independent review of MT1 found the scheduler sound on idleness, the read-without-admit path, priming staleness, and gating of the bench-latency feature, and asked for fixes in five places. Each has a test that fails without it.
+
+| Finding | Fix | Test |
+|---|---|---|
+| Busy namespaces late in name order starved: free slots went to the first names not running, and a tail not yet due counted as busy (a visit that costs one LIST and returns), so the first 64 re-took the slots every tick, and collections and polls never got one | A tail counts as work only once it is due (`tail_waits`, shared with the pass's own check). The busy list rotates from a cursor that advances only past names actually started, a share of the slots (one in eight, at least one) is kept for collections and polls, and the poll allowance and rotation advance only for polls that start | `many_tenants`: 200 tenants written round after round with every write due. Without the fix, 7 of 200 (tenants 54 to 60) were never indexed while the writing went on; with it, all are. Unit tests cover the rotation, the reserve, and the due check |
+| Two passes near `max_unindexed_bytes` could build at once, holding about twice the bound | A pass holds its tail's real MiB, capped at the whole budget, so the passes together stay within one bound (the recluster arithmetic subtracts it once); one pass can always run alone | `passes_never_hold_more_than_one_bound_between_them` |
+| A recluster build paused between slabs for as long as any pass ran, nearly always under many-tenant ingest | A build may spend at most half its time so far paused | `a_build_makes_progress_while_index_passes_run_continuously` (a pass held for the whole run; 10 slabs finish in under 0.9 s) |
+| The upgrade survey was skipped after a restart (an unloaded handle has no segments either) | "Built from empty" also needs `seq > 0` | `a_state_not_yet_read_after_a_restart_is_not_built_from_empty` |
+| Discovery of namespaces other nodes create ran on the garbage-collection clock (30 minutes at the default retention) | Its own clock: every half retention but at most 60 s | `discovery_runs_every_minute_whatever_the_retention` |
+
+Nits, all fixed: a panicking visit no longer leaves its namespace in `inflight` (a drop guard); the scan of every namespace runs on copies of the `inflight` and `looked` sets, not under their locks; priming queries run at eventual consistency and skip the warm graph's heat and the recall sampler; warm disk reads respect `MAX_SPILLS`; the pass budget belongs to each engine; and background tasks are counted before they are spawned, so a shutdown's `drained()` cannot return before a just-started task has registered.
+
+Local reruns (this VM, shared; load average 20 to 30 throughout, so wall times vary by about 35 percent). `many_tenants` passes (both tests, 32 s). Single-namespace loads of 500,000 vectors (1,024-d, synthetic unit vectors in 100 bodies of 5,000 rows, `http_ingest.py load`, a fresh `file://` store, release builds, arms alternating, the MT1 merge against MT1b):
+
+| Clients | Arm | Runs | Rows/s, median (range) | Peak RSS, GB (mean) |
+|---:|---|---:|---:|---:|
+| 4 | MT1 | 2 | 19,000 (18,900 to 19,100) | 2.36 |
+| 4 | MT1b | 2 | 16,900 (13,400 to 20,400) | 2.48 |
+| 16 | MT1 | 9 | 22,400 (18,100 to 30,200) | 3.53 |
+| 16 | MT1b | 9 | 20,000 (12,000 to 26,100) | 3.36 |
+
+Nothing moved beyond the run-to-run spread: the 16-client medians differ by about 10 percent against a spread of 35 percent either way, and peak RSS is about 5 percent lower, as the single memory bound would suggest. The single-namespace path has one change (a due-check that reads local state), so I do not expect a difference; on a quiet box it is worth another pair.
+
+### Cost
+
+One on-demand m7gd.2xlarge from 04:13 to 06:28 UTC on 2026-12-03 (2.2 hours, about $1.20 at $0.54 an hour) plus 60 GB of gp3, and about $9 of S3 requests (five 10,000-tenant runs at roughly 680,000 requests each, mostly PUTs and LISTs); the `tmp/mt1/` prefix is deleted. The instance, key pair, and security group are terminated and deleted.
+
+## Round RK1: a larger exact-rerank shortlist does not let the beam shrink (EC2; measure only, stopped at step 1)
+
+**Question.** `plan(k, calibrated)` fixes the exact f16 rerank shortlist at 30 for every `k` up to 30, while the calibration raises the beam (`ef`) to 290 to 408. If the SQ8 distances only scramble the *order* inside the beam, a shortlist of 48 to 128 would let `ef` fall by half or more for the same recall@10. Kill line: required `ef` drops by less than 25 percent at a shortlist of 96.
+
+**Method.** `crates/bf-vector/examples/rk1_sweep.rs` builds the production graph in process from the corpus file (same builder, degree, and quantization as the engine) and sweeps `ef` (14 values from 32 to 512) against shortlist {30, 48, 64, 96, 128} on one thread, three passes, k = 10. Recall@10 is against exact truth. CPU is the walk (`candidates`) plus an in-memory exact f16 rerank. NQ: 2,681,468 rows, 3,452 queries. NB1: 1,000,000 rows, 500 queries, unfiltered (`truth_all`). One m7gd.2xlarge (Ubuntu 24.04 arm64), 8 build workers.
+
+**Result: recall@10 does not depend on the shortlist at all.** At every one of the 14 `ef` values, on both datasets, all five shortlists return the same recall to five decimals. The required `ef` for any recall target is therefore the same at a shortlist of 96 as at 30: a drop of 0 percent against the 25 percent kill line. The true neighbors that the beam holds are already inside the SQ8 top 30; the misses are neighbors the walk never reached. A bigger shortlist only adds rerank cost (about 1.3 microseconds per row, so +86 microseconds at 96) on top of a walk that is unchanged.
+
+| `ef` | NB1 recall@10 | NB1 walk (us) | NQ recall@10 | NQ walk (us) | SQ8 scores per query (NB1, NQ) |
+|---|---|---|---|---|---|
+| 48 | 0.9456 | 224 | 0.9652 | 247 | 548, 518 |
+| 64 | 0.9604 | 272 | 0.9729 | 294 | 662, 618 |
+| 96 | 0.9764 | 365 | 0.9806 | 396 | 868, 808 |
+| 128 | 0.9832 | 447 | 0.9858 | 490 | 1060, 993 |
+| 200 | 0.9900 | 645 | 0.9900 | 714 | 1479, 1397 |
+| 290 | 0.9948 | 869 | 0.9926 | 970 | 1984, 1893 |
+| 363 | 0.9962 | 1040 | 0.9939 | 1194 | 2366, 2288 |
+| 408 | 0.9964 | 1150 | 0.9946 | 1324 | 2610, 2531 |
+| 512 | 0.9980 | 1400 | 0.9956 | 1630 | 3133, 3087 |
+
+Rerank cost per query at shortlist 30, 48, 64, 96, and 128: about 40, 62, 82, 123, and 162 microseconds (in memory; the engine's rerank also reads slab rows, so it is dearer). Recall is the same in each case, so the minimum-CPU pair that matches today's recall is today's pair (shortlist 30) at every `ef`. The whole sweep is in `rk1_sweep`'s output format (`ef shortlist recall10 evals nav_us rerank_us total_us`), reproduced by `rk1_sweep DATA CORPUS_NPY TRUTH_NPY`.
+
+**Where the CPU is.** At `ef` 363 the walk is 1.04 ms (NB1) and 1.19 ms (NQ) per query against 40 microseconds of rerank at shortlist 30, so rerank is 3 to 4 percent of a query and shrinking it cannot matter either. Reaching a given recall costs beam width, because recall climbs slowly with `ef` (NB1: 0.9604 at 64, 0.9900 at 200, 0.9962 at 363, 0.9980 at 512). The walk already scores only about 2,300 to 2,500 of the roughly 17,000 edges it sees at `ef` 363 (the one-bit Hamming screen rejects the rest), which is also why Sol's note (score a candidate only after two expanded neighbors point to it) has little left to remove. I did not build it: the kill line says to stop, and nothing in step 1 left room.
+
+**Decision.** Stopped at step 1. No engine change, no setting, no CHANGELOG line. `RERANK = 30` stays. The only code kept is the `rk1_sweep` example. The step 2 paired HTTP measurement was not run because there was no candidate to pair.
+
+Cost: one m7gd.2xlarge on demand for 24 minutes (about $0.20). The instance, volume, key pair, and security group are deleted, and nothing was left in the bucket.
