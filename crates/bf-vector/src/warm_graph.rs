@@ -23,7 +23,7 @@ use std::sync::{
 };
 pub use stitch::{BRIDGES, Candidate, Stitch, StitchStats, UP_CAP};
 use vamana::LINKS;
-pub use vamana::{Bridge, Pass, PassProfile, Plan, Reciprocate};
+pub use vamana::{Pass, PassProfile, Plan};
 /// Bytes of one flat link row.
 const LINK_ROW: usize = LINKS * 4;
 

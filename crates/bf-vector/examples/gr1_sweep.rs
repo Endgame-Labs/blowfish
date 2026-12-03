@@ -3,48 +3,25 @@
 //! neighbor at each `ef` and prints the in-degree distribution, and (`sweep`) measures recall@10,
 //! single-thread CPU, and 8-thread throughput over `ef`. Paired builds differ only in `--plan`.
 //! Usage: gr1_sweep DATA CORPUS_NPY TRUTH_NPY [--plan NAME] [--workers N] [--diag EF,EF] [--sweep]
+//!        [--indist N] [--exact-nav]
+//! `--indist N` runs N corpus rows as queries (an in-distribution control), and `--exact-nav` steers
+//! the walk by exact distances.
 #[allow(dead_code)]
 #[path = "g3/data.rs"]
 mod data;
-use bf_vector::warm_graph::{Bridge, HotGraph, HotGraphBuilder, Pass, Plan, Reciprocate};
+use bf_vector::warm_graph::{HotGraph, HotGraphBuilder, Pass, Plan};
 use numkong::Dot;
 use rayon::prelude::*;
 use std::{fs::File, io::Read, os::unix::fs::FileExt, path::Path, time::Instant};
 
-/// A plan is `production` with each `+`-joined edit applied in order:
-/// `recip-N-C` (after the last pass, reverse edges into spare slots of nodes with in-degree below N,
-/// `all` for every node, at most C per list), `beam2-B` (second pass at beam B), `fill-B` (a third
-/// pass that fills spare slots from a beam-B walk), and `bridge-S-M-K-B` (a third pass: sigma S/100,
-/// M in-edges per point after skipping the K nearest, from a beam-B walk toward the perturbed point).
+/// A plan is `production` with each `+`-joined edit applied in order. The only edit is `beam2-B`
+/// (the second pass at beam B). The other variants Round GR1 measured (reverse edges into spare
+/// slots, a spare-slot fill pass, and perturbed-point bridge passes) are in commit 5a81aea.
 fn plan_named(name: &str) -> Result<Plan, Box<dyn std::error::Error>> {
     let mut p = Plan::production();
     for edit in name.split('+').filter(|e| *e != "production") {
         let f = edit.split('-').collect::<Vec<_>>();
         match f[0] {
-            "recip" => {
-                p.reciprocate = Some(Reciprocate {
-                    below: if f[1] == "all" {
-                        u32::MAX
-                    } else {
-                        f[1].parse()?
-                    },
-                    cap: f[2].parse()?,
-                })
-            }
-            "fill" => {
-                let mut pass = Pass::full(1., f[1].parse()?);
-                pass.fill = true;
-                p.passes.push(pass);
-            }
-            "bridge" => {
-                let mut pass = Pass::full(1., f[4].parse()?);
-                pass.bridge = Some(Bridge {
-                    sigma: f[1].parse::<f32>()? / 100.,
-                    edges: f[2].parse()?,
-                    skip: f[3].parse()?,
-                });
-                p.passes.push(pass);
-            }
             "beam2" => p.passes[1] = Pass::full(1.2, f[1].parse()?),
             _ => return Err(format!("unknown plan edit {edit}").into()),
         }

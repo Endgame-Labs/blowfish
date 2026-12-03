@@ -29,10 +29,7 @@ fn parse_plan(spec: &str) -> Plan {
             pass
         })
         .collect();
-    Plan {
-        passes,
-        reciprocate: None,
-    }
+    Plan { passes }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("usage: g41_build DATA_DIR")?;
