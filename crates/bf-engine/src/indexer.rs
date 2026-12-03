@@ -740,6 +740,17 @@ impl Engine {
                 (self.clone(), ns.to_string(), sweep.clone(), stop.clone());
             let running = stop.track();
             tokio::spawn(async move {
+                // The slot is released however the task ends: a panic or a cancelled upgrade must
+                // not leak it, or upgrades stop for the life of the process.
+                struct Slot(std::sync::Arc<Sweep>);
+                impl Drop for Slot {
+                    fn drop(&mut self) {
+                        self.0
+                            .upgrading
+                            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+                let _slot = Slot(sweep.clone());
                 // A namespace with no checkpoint yet has no old indexes: new ones are fast-scan.
                 let Some(result) = stop
                     .run_registered(running, engine.reindex(&ns, &Default::default()))
@@ -764,9 +775,6 @@ impl Engine {
                         tokio::time::sleep(Duration::from_secs(30)).await;
                     }
                 }
-                sweep
-                    .upgrading
-                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             });
         }
         // A namespace that is busy every tick would never reach a `Collect` visit (it is already

@@ -450,7 +450,8 @@ struct Inner {
     /// Shutdown of background work, shared with scoped engines.
     stop: Arc<stop::Stop>,
     /// The unindexed-tail bytes this engine's index passes may hold at once (see `indexer`).
-    pass_budget: indexer::PassBudget,
+    /// Shared with scoped engines, so every project's passes together stay within one bound.
+    pass_budget: Arc<indexer::PassBudget>,
 }
 /// Queries executing right now (holding a query permit), across every engine in the process.
 static QUERIES_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -681,7 +682,7 @@ impl Engine {
             namespaces: Published::new(HashMap::new()),
             jobs: Default::default(),
             stop,
-            pass_budget: indexer::PassBudget::new(&config),
+            pass_budget: Arc::new(indexer::PassBudget::new(&config)),
             config,
         }));
         bf_alloc::adaptive_decay();
@@ -703,7 +704,7 @@ impl Engine {
     }
 
     /// An engine over a sub-prefix of this one's storage, such as a project's namespaces. It
-    /// shares the storage backend, caches' byte budgets, and query concurrency with this
+    /// shares the storage backend, caches' byte budgets, index-pass memory, and query concurrency with this
     /// engine, but its namespaces are separate, with their own handles and background indexing.
     pub fn scoped(&self, sub: &str) -> Self {
         let engine = Self(Arc::new(Inner {
@@ -718,7 +719,7 @@ impl Engine {
             namespaces: Published::new(HashMap::new()),
             jobs: Default::default(),
             stop: self.0.stop.clone(),
-            pass_budget: indexer::PassBudget::new(&self.0.config),
+            pass_budget: self.0.pass_budget.clone(),
         }));
         warm_graph::start(&engine);
         indexer::start(&engine);
