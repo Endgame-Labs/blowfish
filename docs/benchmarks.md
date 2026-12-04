@@ -28822,7 +28822,7 @@ Why it read at all: these segments have `consecutive_ids_from` (the ID of row `r
 1. A `Sum` of BM25 clauses with no bonus filter, attribute term, or distance, asked for IDs only (`include_attributes` of `["id"]`, `false`, or none; no filter, exclusion, computed value, or `limit.per`), now clears its projection columns, as a plain BM25 rank already did. `text_ids_only` and the new `sum_text_ids_only` share one `ids_response` test.
 2. `projected_rows` takes the IDs of a consecutive run as `first + row` (checked against the segment's row count) without reading the documents file, so the id-only projection returns before any column read. Other columns are still read for the requested attributes, and the `id` column is skipped.
 
-No setting, constant, or background task is added. The answers are exact: the 100 NQ queries return the same rows and `$dist` in the same order (engine-level digests `6952f6222f6f4ea0` for BM25 and `b8828a6093beec8d` for hybrid, equal on main, the other candidates, and the fix).
+The consecutive-run shortcut also serves the winner hydration of a cold ANN query: in `tests/read_cache.rs`, the cold 20-segment ANN fixture's last read round fell from 14 reads to 1, in both the id-only and the attribute case (I did not time it on S3). No setting, constant, or background task is added. The answers are exact: the 100 NQ queries return the same rows and `$dist` in the same order (engine-level digests `6952f6222f6f4ea0` for BM25 and `b8828a6093beec8d` for hybrid, equal on main, the other candidates, and the fix).
 
 ### Results (six fresh starts per arm, medians, with the range in brackets)
 
