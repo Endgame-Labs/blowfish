@@ -23,11 +23,6 @@ fn plan_named(name: &str) -> Result<Plan, Box<dyn std::error::Error>> {
         let f = edit.split('-').collect::<Vec<_>>();
         match f[0] {
             "beam2" => p.passes[1] = Pass::full(1.2, f[1].parse()?),
-            // `verify-A-B`: pass 2 at alpha A/100, beam B, with verified-cover pruning.
-            "verify" => {
-                p.passes[1] = Pass::full(f[1].parse::<f32>()? / 100., f[2].parse()?);
-                p.passes[1].verify = true;
-            }
             _ => return Err(format!("unknown plan edit {edit}").into()),
         }
     }
