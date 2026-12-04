@@ -394,6 +394,16 @@ impl IdTable {
         }
     }
 }
+/// A walk slot, or `None` (counted as `blowfish_warm_graph_shed_total` by `site`) when every slot is taken.
+fn take_slot<'a>(entry: &'a Entry, site: &'static str) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    match entry.slots.try_acquire() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            metrics::counter!("blowfish_warm_graph_shed_total", "site" => site).increment(1);
+            None
+        }
+    }
+}
 struct Entry {
     graph: HotGraph,
     /// Shared with the graph that replaces this one (Round G41): the source indexes and row
@@ -3208,7 +3218,7 @@ pub(crate) async fn walk(
     let Some(entry) = scope.cache.ready(&scope.namespace, state, attribute, set) else {
         return Ok(None);
     };
-    let Ok(_permit) = entry.slots.try_acquire() else {
+    let Some(_permit) = take_slot(&entry, "search_filtered") else {
         return Ok(None);
     };
     let Some(ef) = walk_beam_for(
@@ -3352,7 +3362,7 @@ pub(crate) async fn search(
     if !mask_eligible(state, attribute, set, mask.as_ref(), k) {
         return Ok(None);
     }
-    let Ok(_permit) = entry.slots.try_acquire() else {
+    let Some(_permit) = take_slot(&entry, "search") else {
         return Ok(None);
     };
     if columns.is_empty()
@@ -3683,7 +3693,7 @@ async fn typed_rows(
     if need_ids {
         entry.ids.get()?;
     }
-    let _permit = entry.slots.try_acquire().ok()?;
+    let _permit = take_slot(&entry, "typed")?;
     let exact = ranked_rows(vector, navigate, k, &entry, ef, false)
         .await
         .ok()??;
@@ -3729,17 +3739,27 @@ pub(crate) async fn filtered_rows(
     let walk = walk_eligible_in(cache, namespace, state, attribute, set, vector, k, allowed);
     let scan = scan_eligible_in(cache, namespace, state, attribute, set, vector, k, allowed);
     if !(walk || scan) {
-        return None;
+        return filtered_declined("ineligible");
     }
-    let entry = cache.ready(namespace, state, attribute, set)?;
-    if walk
-        && let Ok(_permit) = entry.slots.try_acquire()
-        && let Some(ef) = walk_beam_for(
-            cache, namespace, state, attribute, set, vector, live, k, &entry,
-        )
-        && let Ok(Some(rows)) = ranked_rows(vector, Some(live), k, &entry, ef, false).await
-    {
-        return Some((rows, k));
+    let Some(entry) = cache.ready(namespace, state, attribute, set) else {
+        return filtered_declined("not_ready");
+    };
+    if walk {
+        if let Some(_permit) = take_slot(&entry, "filtered") {
+            match walk_beam_for(
+                cache, namespace, state, attribute, set, vector, live, k, &entry,
+            ) {
+                Some(ef) => match ranked_rows(vector, Some(live), k, &entry, ef, false).await {
+                    Ok(Some(rows)) => return Some((rows, k)),
+                    _ => {
+                        filtered_declined::<()>("walk_failed");
+                    }
+                },
+                None => {
+                    filtered_declined::<()>("no_beam");
+                }
+            }
+        }
     }
     if scan && scan_eligible_in(cache, namespace, state, attribute, set, vector, k, live) {
         let rows = ranked_rows(vector, Some(live), k, &entry, 0, true)
@@ -3748,6 +3768,11 @@ pub(crate) async fn filtered_rows(
         // A scan never feeds the beam calibration: its recall does not depend on the beam.
         return Some((rows, k.min(live.len() as usize)));
     }
+    filtered_declined("no_path")
+}
+/// Count a filtered query the warm graph declines (`blowfish_warm_filtered_declined_total`) and answer `None`.
+fn filtered_declined<T>(reason: &'static str) -> Option<T> {
+    metrics::counter!("blowfish_warm_filtered_declined_total", "reason" => reason).increment(1);
     None
 }
 /// The typed ID-only answer of the warm graph: `(ID, distance)` of the `k` nearest live rows,
