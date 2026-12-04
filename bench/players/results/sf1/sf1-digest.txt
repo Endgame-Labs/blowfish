@@ -1,0 +1,8 @@
+base {"queries": 3452, "consistency": "eventual", "sha256": "005cb9a987bbfb00e3728ec8c5f86665c2330a9f670d942e5e8522c8b127749b"}
+base empty {"queries": 3452, "consistency": "eventual", "sha256": "005cb9a987bbfb00e3728ec8c5f86665c2330a9f670d942e5e8522c8b127749b"}
+base {"queries": 3452, "consistency": "strong", "sha256": "1eb05ffc7927bcd7287ab130638e5669bb007eeb09df6273e53b6295bfe51537"}
+base empty {"queries": 3452, "consistency": "strong", "sha256": "d14914cd2ce909c2765cd6742cb7a048a3d72fd0034ff03df4e59e0d752adb36"}
+cand {"queries": 3452, "consistency": "eventual", "sha256": "77fea1125fc31e1b2d68b21965c9280f0a2630759bad775d68914372c3b932e1"}
+cand empty {"queries": 3452, "consistency": "eventual", "sha256": "77fea1125fc31e1b2d68b21965c9280f0a2630759bad775d68914372c3b932e1"}
+cand {"queries": 3452, "consistency": "strong", "sha256": "d138dda145b20e1bdccb26f07ca4a0da1a20b04321a881d6e79d5c29797081ee"}
+cand empty {"queries": 3452, "consistency": "strong", "sha256": "3c3271d58c4b328d33de60ff4f6350c3e39ee127492e690dec5c95314f2c6bdc"}
