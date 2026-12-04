@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-04
+
+- **Google Cloud Storage (`gs://bucket/prefix`).** Storage URLs may name a GCS bucket, through `object_store`'s native GCS backend. Create-only writes map to `ifGenerationMatch=0`, so the startup probe finds conditional writes and several writers are safe. Credentials follow the `GOOGLE_*` variables, then application default credentials, then the metadata server; `storage.endpoint` selects an emulator. Checked with `gcs_contract` (ignored by default) against a real us-central1 bucket, where it runs in `multi_writer` mode and uploads a 12 MiB object in parts, and against `object_store`'s fake-gcs-server fork, which ignores the precondition, so the probe falls back to `single_writer` as it should.
+
 ## 2026-12-03
 
 - **v0.1.127: a plain vector query that asks only for `id` takes the typed ID path, about 2 times the warm q/s (SF1).** `include_attributes: ["id"]` (and `[]`) returns the same payload as omitting it, but it used to send every such query through the general path (a request clone, a document per hit, the general evaluator, and a JSON DOM). On NQ 2.68M on S3 with the warm graph serving, eventual, m7gd.2xlarge: 3,581 to 7,452 q/s at 16 clients (2.08 times; Qdrant measured 4,441 at lower recall), and p50 at 1 client from 1.3 to 0.7 ms. The wal_probe switching test no longer depends on scheduling. Checked with byte-for-byte parity against the general path under strong, eventual, and sole-writer consistency, and the full suite (994 passed).
