@@ -4,14 +4,14 @@ use bf_storage::Storage;
 use bf_types::{ApiError, DistanceMetric, Document, Id, IdRef, QueryRequest, RankBy};
 use bf_vector::{
     CosineQuery, Index, RoaringBitmap, VectorType,
-    warm_graph::{HotCancellation, HotGraph, HotGraphBuilder, HotScratch},
+    warm_graph::{HotCancellation, HotGraph, HotGraphBuilder, HotScanRows, HotScratch},
 };
 use bf_wal::{SlabSet, Wal};
 use futures::StreamExt;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -402,6 +402,7 @@ struct Entry {
     locations: Arc<Locations>,
     scratch: Mutex<Vec<HotScratch>>,
     mask_live: Mutex<Option<(std::sync::Weak<RoaringBitmap>, usize)>>,
+    scan_masks: MaskCache<ScanMask>,
     slots: tokio::sync::Semaphore,
     calibration: Mutex<Calibration>,
     _reservation: Reservation,
@@ -423,6 +424,16 @@ struct Entry {
     /// G50). Derived: it goes with this entry, and one for each live plan it serves in
     /// (at most two), and a stale one is dropped when it is found, swept, or trimmed.
     stitched: Mutex<Vec<Arc<stitched::Stitched>>>,
+}
+
+/// The node list of one filter mask for the filtered scan.
+///
+/// The cache that holds these (`MaskCache`) keys on the mask's `Arc` pointer, so it relies on a
+/// mask never being changed in place: every mask must be a new `Arc`, and a mask that may be cached
+/// must never be `Arc::make_mut`ed or otherwise mutated.
+struct ScanMask {
+    rows: HotScanRows,
+    _charge: Reservation,
 }
 /// The row-to-ID table of a tier, its build flag, and its extra charge: the same for every graph
 /// built over one tier, so the finished graph that replaces a first-pass graph keeps them (Round G41).
@@ -453,6 +464,7 @@ impl Entry {
             locations,
             scratch: Mutex::new(Vec::new()),
             mask_live: Mutex::new(None),
+            scan_masks: MaskCache::new(),
             slots: tokio::sync::Semaphore::new(workers),
             calibration: Mutex::new(Calibration {
                 quality: effort::Effort::new(),
@@ -477,6 +489,93 @@ impl Entry {
             pending_cost: Mutex::default(),
             stitched: Mutex::new(Vec::new()),
         }
+    }
+
+    fn scan_mask(&self, allowed: &Arc<RoaringBitmap>) -> Option<Arc<ScanMask>> {
+        self.scan_masks.get(allowed, SCAN_FALLBACK_SHARE, || {
+            let bytes = allowed.len() * size_of::<u32>() as u64 + size_of::<ScanMask>() as u64;
+            let cap = (bf_alloc::memory_limit_bytes().saturating_mul(4) / 5)
+                .saturating_sub(FOREGROUND.load(Ordering::Acquire));
+            let charge = Reservation::new(bytes, cap)?;
+            Some(ScanMask {
+                rows: self.graph.scan_rows(allowed),
+                _charge: charge,
+            })
+        })
+    }
+}
+/// A small cache of values derived from a filter mask, keyed by the mask's `Arc` pointer.
+///
+/// The lock covers only list operations, never a build: a miss releases it, builds, and inserts
+/// (a rare duplicate build is dropped). A mask is admitted only when it is seen a second time, so
+/// the masks that never repeat (a write stream's shadowed masks, a speculative snapshot's) cost one
+/// pointer and no sort.
+struct MaskCache<V> {
+    inner: Mutex<MaskCacheInner<V>>,
+}
+struct MaskCacheInner<V> {
+    /// Admitted values, least recently used first.
+    values: VecDeque<(Weak<RoaringBitmap>, Arc<V>)>,
+    /// Masks seen once and not yet admitted, oldest first.
+    seen: VecDeque<Weak<RoaringBitmap>>,
+}
+/// How many masks wait for a second sighting: twice the admitted capacity
+/// (`SCAN_FALLBACK_SHARE`), so a repeating mask is still remembered when as many one-off masks
+/// arrive between its sightings as the cache holds. Each costs one `Weak` pointer.
+const MASK_SEEN: usize = 2 * SCAN_FALLBACK_SHARE;
+impl<V> MaskCache<V> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(MaskCacheInner {
+                values: VecDeque::new(),
+                seen: VecDeque::new(),
+            }),
+        }
+    }
+    /// The value for `allowed`, holding at most `capacity` values. `None` means the caller takes
+    /// the plain path: the mask is new, or `build` refused.
+    fn get(
+        &self,
+        allowed: &Arc<RoaringBitmap>,
+        capacity: usize,
+        build: impl FnOnce() -> Option<V>,
+    ) -> Option<Arc<V>> {
+        let key = Arc::as_ptr(allowed);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = inner.values.iter().position(|(w, _)| w.as_ptr() == key) {
+                let entry = inner.values.remove(pos).unwrap();
+                let value = entry.1.clone();
+                inner.values.push_back(entry);
+                return Some(value);
+            }
+            inner.values.retain(|(w, _)| w.strong_count() != 0);
+            inner.seen.retain(|w| w.strong_count() != 0);
+            match inner.seen.iter().position(|w| w.as_ptr() == key) {
+                Some(pos) => {
+                    inner.seen.remove(pos);
+                }
+                None => {
+                    if inner.seen.len() == MASK_SEEN {
+                        inner.seen.pop_front();
+                    }
+                    inner.seen.push_back(Arc::downgrade(allowed));
+                    return None;
+                }
+            }
+        }
+        let value = Arc::new(build()?);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, existing)) = inner.values.iter().find(|(w, _)| w.as_ptr() == key) {
+            return Some(existing.clone());
+        }
+        if inner.values.len() >= capacity {
+            inner.values.pop_front();
+        }
+        inner
+            .values
+            .push_back((Arc::downgrade(allowed), value.clone()));
+        Some(value)
     }
 }
 struct Heat {
@@ -3267,7 +3366,7 @@ pub(crate) async fn search(
 /// graph cannot supply `k` rows. Shared by the document path and the typed ID-only path.
 async fn ranked_rows(
     vector: &[f32],
-    mask: Option<&RoaringBitmap>,
+    mask: Option<&Arc<RoaringBitmap>>,
     k: usize,
     entry: &Entry,
     ef: usize,
@@ -3289,20 +3388,27 @@ async fn ranked_rows(
     };
     let (ef, shortlist) = plan(k, ef);
     let (hits, evaluations) = match (scan, mask) {
-        (true, Some(allowed)) => entry
-            .graph
-            .scan(
-                vector,
-                scan_shortlist(k),
-                scan_screen(k),
-                allowed,
-                crate::fan_out(),
-            )
-            .map_err(segment::index_error)?,
+        (true, Some(allowed)) => {
+            let parallel = crate::fan_out();
+            let (count, keep) = (scan_shortlist(k), scan_screen(k));
+            match entry.scan_mask(allowed) {
+                Some(mask) => entry
+                    .graph
+                    .scan_prepared(vector, count, keep, &mask.rows, parallel),
+                None => entry.graph.scan(vector, count, keep, allowed, parallel),
+            }
+            .map_err(segment::index_error)?
+        }
         (true, None) => return Ok(None),
         (false, _) => entry
             .graph
-            .candidates_with_norms(vector, ef, shortlist, mask, loan.scratch.as_mut().unwrap())
+            .candidates_with_norms(
+                vector,
+                ef,
+                shortlist,
+                mask.map(Arc::as_ref),
+                loan.scratch.as_mut().unwrap(),
+            )
             .map_err(segment::index_error)?,
     };
     drop(loan);
@@ -3371,7 +3477,7 @@ async fn search_entry(
     ef: usize,
     scan: bool,
 ) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
-    let Some(exact) = ranked_rows(vector, mask.as_deref(), k, entry, ef, scan).await? else {
+    let Some(exact) = ranked_rows(vector, mask.as_ref(), k, entry, ef, scan).await? else {
         return Ok(None);
     };
     let need = match (scan, mask.as_deref()) {
@@ -3546,7 +3652,7 @@ async fn typed_rows(
         entry.ids.get()?;
     }
     let _permit = entry.slots.try_acquire().ok()?;
-    let exact = ranked_rows(vector, navigate.map(|m| &**m), k, &entry, ef, false)
+    let exact = ranked_rows(vector, navigate, k, &entry, ef, false)
         .await
         .ok()??;
     drop(_permit);

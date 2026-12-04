@@ -28345,3 +28345,172 @@ The row-exact cache lowered cold BM25 p50 by 3.8% and raised cold hybrid p50 by 
 ### Decision
 
 The first group-bound build reached 1.31× on BM25 at limit 10 and 16 clients, with 0.88× at limit 50 and 0.83× on hybrid at limit 10. The exact frequency and length grouping cleared the secondary warm comparisons and reached 1.04× for the primary one. No build cleared the full shipping gate, so H4 is a measurement-only round.
+
+## Round F4: where filtered warm vector queries spend CPU (EC2)
+
+NB1's 1,000,000 multilingual, 1,024-dimensional f16 rows were loaded into S3 and reclustered into 32 slabs.
+The baseline was the SF2/SF2b merge on local main (`479c790`). One on-demand
+`m7gd.2xlarge` in us-west-2 ran both arms, with servers pinned to CPUs 0–5 and clients to 6–7.
+Both used the SF2 probe setting (48), eventual consistency, `top_k: 10`, and `include_attributes: ["id"]`.
+Release builds targeted Neoverse V1 and retained frame pointers for profiling. Each baseline stat run sent
+20,000 queries at 16 clients. Separate `perf record` runs used 32,000 queries per filter, with cycles as
+the sampling event. The `diag` replay counted Hamming evaluations and SQ8 score evaluations on 500
+held-out queries per filter. The diagnostic binary's logging was outside the timed runs.
+
+| Filter | Rows in mask | Typed replies | q/s | M cycles/query | M instructions/query | Recall@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 51,035 | 20,000 | 2,160 | 6.53 | 13.53 | 0.9998 |
+| `lang = de` | 200,000 | 20,000 | 1,209 | 11.89 | 36.38 | 0.9984 |
+| `bucket < 10` | 11,057 | 20,000 | 3,581 | 3.75 | 5.75 | 1.0000 |
+| `len_bucket < 50` | 500,000 | 19,320 | 1,388 | 10.36 | 13.46 | 0.9966 |
+| Unfiltered | 1,000,000 | 20,000 | 4,334 | 3.11 | 3.71 | 0.9930 |
+
+The diagnostic counts below describe graph invocations. A 500-request replay can produce extra
+invocations when the general path retries a walk or recall sampling repeats a query.
+
+| Filter and path | Invocations | Beam | Median Hamming evaluations | Median SQ8 score evaluations |
+| --- | ---: | ---: | ---: | ---: |
+| `bucket < 50`, scan | 502 | — | 51,035 | 2,000 |
+| `lang = de`, pilot | 503 | 64 | 1,906 | 662 |
+| `lang = de`, scan after pilot | 391 | — | 200,000 | 2,000 |
+| `lang = de`, walk after pilot | 112 | 420 median, 400–1,280 | 9,192 | 2,961 |
+| `bucket < 10`, scan | 502 | — | 11,057 | 2,000 |
+| `len_bucket < 50`, walk | 519 | 800 | 14,046 | 4,391 |
+
+The scans send 30 rows to exact f16 reranking. The German query mix went to a scan after
+about 78% of pilots.
+
+On `bucket < 50`, Hamming screening and its histogram take 30% of cycle samples, bitmap iteration
+and node-list construction take about 16%, and SQ8 rescoring and shortlist selection take about 12%.
+On `lang = de`, the corresponding scan-stage screen and node-list shares are 38% and 17%. The mixed
+profile also has 8% in the navigation function, and 5% in the SQ8 dot kernel across the walk and scan.
+On `bucket < 10`, the screen is 14%, the node-list work is about 7%, and the SQ8 stage takes about
+18%. Node-list work includes vector growth. Direct allocator symbols accounted for roughly 1–2% on
+the three scans, with another 2–6% in the Rust vector growth path.
+
+The broad `len_bucket < 50` row takes a sorted-beam graph walk. Hamming hot spots account for at
+least 12%, SQ8 scoring accounts for around 15%, and binary search for the beam's insert position
+accounts for 2.4%. A sorted vector stores the beam. Post-filter
+mask checks are only applied to candidates from the beam and were below 1% of samples. The libc
+category is 8.7% and includes memory moves and copies. A small share of requests fall through to the
+general path, so the broad row's counters include some IVF work. Kernel PCs were unresolved.
+
+An ascending Hamming-bucket stop using a binomial tail would change the candidate set on some
+inputs. A mismatch in one sign bit places no lower bound on the corresponding coordinate's
+magnitude. A coarse centroid radius bounds cosine distance. Membership in
+the Hamming shortlist needs a bound in Hamming space, and the
+later SQ8 cutoff needs a bound on SQ8 scores. Pilot reuse can remove only a fraction of the
+German row’s cost, as most of its cycles are in the scan. The trials keep the shortlist budget,
+tier-row tie order, SQ8 arithmetic, and walk beam policy.
+
+### Paired trials
+
+Each cell compares 16-client medians from three 24,000-request runs per arm on one box. Arms alternated
+within each repetition, and the starting arm flipped in the middle repetition. Each trial had its own
+main measurements. Both experiments kept the Hamming shortlist and the SQ8 score calculation exact.
+
+- **Bulk bitmap and NEON.** Decode the allowed bitmap in a batch, translate its rows to nodes in place,
+  and reduce a 1,024-bit code in eight 128-bit NEON loads. A byte lane accumulates at most 64 set bits
+  before the final widening reduction.
+- **Ordered nodes.** Reuse the filter's node list in code-storage order. Resolve ties at the Hamming
+  cutoff by tier row, and keep scoring the whole shortlist with SQ8. The graph reuses plans only for
+  the same immutable filter bitmap.
+
+| Filter | Trial | Main q/s | Trial q/s | Ratio | M cycles/query, main / trial | M instructions/query, main / trial |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | Bulk bitmap and NEON | 2,119 | 2,719 | 1.28 | 6.62 / 5.07 | 13.53 / 8.52 |
+| `lang = de` | Bulk bitmap and NEON | 1,216 | 1,410 | 1.16 | 11.96 / 10.23 | 36.38 / 24.88 |
+| `bucket < 10` | Bulk bitmap and NEON | 3,516 | 4,749 | 1.35 | 3.81 / 2.77 | 5.75 / 3.55 |
+| `len_bucket < 50` | Bulk bitmap and NEON | 1,363 | 1,552 | 1.14 | 10.53 / 9.18 | 13.47 / 10.83 |
+| Unfiltered | Bulk bitmap and NEON | 4,277 | 4,640 | 1.08 | 3.15 / 2.91 | 3.72 / 3.32 |
+| `bucket < 50` | Ordered nodes | 2,142 | 3,062 | 1.43 | 6.55 / 4.46 | 13.53 / 9.10 |
+| `lang = de` | Ordered nodes | 1,215 | 1,692 | 1.39 | 12.00 / 8.46 | 36.37 / 25.01 |
+| `bucket < 10` | Ordered nodes | 3,553 | 5,230 | 1.47 | 3.77 / 2.48 | 5.76 / 3.67 |
+| `len_bucket < 50` | Ordered nodes | 1,366 | 1,542 | 1.13 | 10.53 / 9.26 | 13.46 / 11.27 |
+| Unfiltered | Ordered nodes | 4,285 | 4,542 | 1.06 | 3.16 / 2.98 | 3.72 / 3.49 |
+
+Both trials returned identical ranked IDs and distances for the 500 queries under each bucket filter
+and for `lang = de` at `top_k: 11`, which forces that filter to scan. Both graphs for the independent
+trials calibrated the unfiltered beam to 261, against main's 290. The `len_bucket < 50` walks used
+beam 800 on every arm. Recall@10 for `len_bucket < 50` was 0.9966 on main, 0.9968 for bulk bitmap and
+NEON, and 0.9962 for ordered nodes. At `top_k: 10`, the `lang = de` mix was 0.9984, 0.9984, and 0.9978.
+
+The third trial combined ordered nodes with bulk decoding and the fixed-width NEON kernel. All three
+scan checks again returned identical ranked rows and distances. The combined arm served unfiltered
+queries at a separately calibrated beam of 232 and recall@10 of 0.9912. Its `len_bucket < 50` and
+`lang = de` recall@10 were 0.9978 and 0.9988.
+
+| Filter | Main q/s | Combined q/s | Ratio | M cycles/query, main / combined | M instructions/query, main / combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 1,979 | 2,971 | 1.50 | 7.10 / 4.64 | 13.53 / 7.92 |
+| `lang = de` | 1,203 | 1,529 | 1.27 | 12.13 / 9.43 | 36.37 / 21.31 |
+| `bucket < 10` | 3,510 | 5,032 | 1.43 | 3.83 / 2.61 | 5.76 / 3.42 |
+| `len_bucket < 50` | 1,341 | 1,525 | 1.14 | 10.74 / 9.38 | 13.46 / 10.90 |
+| Unfiltered | 4,145 | 4,762 | 1.15 | 3.26 / 2.83 | 3.73 / 3.12 |
+
+The ordered-node trial had the highest absolute throughput on the three scan-heavy filters.
+The combination retired fewer instructions, but it spent more cycles per query than ordered nodes
+on those filters. The graphs were independently constructed, so the measurements include variation
+in navigation and calibration. The two bucket filters took the scan on both arms.
+
+The bulk-decoding trials also exposed a correctness issue in Roaring 0.12.0. Its run-container
+`next_many` computes the length in `u16`. A full 65,536-row container overflows in debug and is
+skipped in release. A mask spanning rows 0 through 99,999 reproduced both outcomes. The ordered-node
+implementation uses ordinary iteration, with a regression test for a mask wider than the node table.
+
+### Confirmation of the selected change
+
+The final build uses ordered nodes and ordinary bitmap iteration. It ran as a fresh server on the ordered
+trial's immutable dataset and reused that server's disk cache during promotion. Measurements began
+after the graph finished building and was serving. The cache holds at most four prepared filters per
+graph, derived from the scan's existing one-quarter eligibility cap. This limits retained node indices
+to one `u32` per graph row. The process memory reservation follows each list through eviction and
+in-flight use. The ordinary scan entry point uses the same scorer with a transient list.
+
+| Filter | Main q/s | Final q/s | Ratio | M cycles/query, main / final | M instructions/query, main / final | Recall@10, main / final |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 1,942 | 2,781 | 1.43 | 7.26 / 4.96 | 13.53 / 9.49 | 0.9998 / 0.9998 |
+| `lang = de` | 1,174 | 1,584 | 1.35 | 12.38 / 9.04 | 36.38 / 26.13 | 0.9984 / 0.9982 |
+| `bucket < 10` | 3,409 | 4,655 | 1.37 | 3.95 / 2.81 | 5.76 / 3.75 | 1.0000 / 1.0000 |
+| `len_bucket < 50` | 1,314 | 1,493 | 1.14 | 10.91 / 9.56 | 13.47 / 11.28 | 0.9966 / 0.9972 |
+| Unfiltered | 3,998 | 5,061 | 1.27 | 3.35 / 2.69 | 3.73 / 3.07 | 0.9930 / 0.9910 |
+
+The final build clears the 1.15× bar on three filters. Both bucket filters and the German
+`top_k: 11` scan returned identical ranked rows and distances on all 500 queries per shape.
+The broad walk used beam 800 on both arms. The unfiltered throughput comparison includes the effect
+of independently calibrated beams, 290 on main and 208 on the final build.
+
+The historical NB1 Qdrant rates at its first setting with recall@10 of at least 0.95 were 4,191,
+1,978, 5,461, and 2,169 q/s on the four filters in table order. The final arm reached 66%, 80%, 85%,
+and 69% of those rates. The comparison uses the earlier NB1 Qdrant run. The all-filter Qdrant target
+remains open.
+
+One on-demand `m7gd.2xlarge` used 1.51 instance-hours, about $0.64 for compute. Cleanup verified
+the terminated instance, zero F4 volumes, security groups, and key pairs, and zero objects and
+multipart uploads under `tmp/f4/`.
+
+### Round F4b: review fixes (admit on the second sighting, no build under the lock)
+
+An independent review found that a miss built the ordered node list while holding the entry's mask lock, so every
+filtered scan on the entry waited behind it, and that a write stream (a new mask `Arc` per snapshot) and speculative
+snapshots could never hit. The cache now holds its lock only for list operations. A mask is admitted when it is seen
+a second time, the list is built outside the lock, and a duplicate build from a race is dropped. The first sighting
+takes the plain scan with row-ordered tie quotas, the same tie rule as main, so a miss costs one lock and one `Weak`.
+The cache keys on `Arc` pointers, so a cached mask must never be changed in place (commented at `ScanMask`).
+Unit tests cover admission, eviction, a dead `Weak`, a refused build, hits proceeding while a miss builds (structural,
+no sleeps), a duplicate build, and a cached scan matching a cold scan in IDs and distances.
+
+Measurement: release builds on the shared 8-vCPU VM, one in-process warm graph of 200,000 rows at 32 dimensions, 400
+scans per cell, thread CPU ms per scan, `count` 30 and `keep` 300, arms alternating, median of 6 runs (the first
+version of this fix, which resolved ties by boundary row on every scan, measured 14 to 20% slower than main on a miss
+and was changed before this table).
+
+| Mask share | Case | main (ms/scan) | F4b (ms/scan) |
+| ---: | --- | ---: | ---: |
+| 10% | static mask (hit) | 0.29 | 0.17 |
+| 10% | a new mask per scan (miss; includes building the 20K-row mask) | 0.56 | 0.55 |
+| 20% | static mask (hit) | 0.55 | 0.31 |
+| 20% | a new mask per scan (miss; includes building the 40K-row mask) | 0.94 | 0.87 |
+
+Hits keep F4's gain (1.7 times), and a miss is no slower than main. The VM is shared, so the numbers are noisy
+(single runs varied by up to 25%); the benchmark is not committed.

@@ -5746,3 +5746,196 @@ async fn a_hybrid_vector_leg_heats_banks_and_is_served_like_a_plain_query() {
     );
     drop(held);
 }
+
+fn mask(rows: &[u32]) -> Arc<RoaringBitmap> {
+    Arc::new(rows.iter().copied().collect())
+}
+
+// Round F4b: a mask is admitted on its second sighting, and the first takes the plain scan.
+#[test]
+fn a_mask_is_admitted_on_its_second_sighting() {
+    let cache = MaskCache::<u32>::new();
+    let m = mask(&[1, 2]);
+    assert!(
+        cache
+            .get(&m, 4, || panic!("no build on the first sighting"))
+            .is_none()
+    );
+    let built = cache.get(&m, 4, || Some(7)).unwrap();
+    assert_eq!(*built, 7);
+    let hit = cache.get(&m, 4, || panic!("a hit does not build")).unwrap();
+    assert!(Arc::ptr_eq(&built, &hit));
+    // A new Arc with equal contents is a different key: it starts over.
+    let twin = mask(&[1, 2]);
+    assert!(cache.get(&twin, 4, || panic!("no build")).is_none());
+}
+
+#[test]
+fn the_cache_evicts_the_least_recently_used_value() {
+    let cache = MaskCache::<u32>::new();
+    let masks = (0..3).map(|i| mask(&[i])).collect::<Vec<_>>();
+    for (i, m) in masks.iter().enumerate().take(2) {
+        assert!(cache.get(m, 2, || None).is_none());
+        cache.get(m, 2, || Some(i as u32)).unwrap();
+    }
+    // Touch the first, so the second is the oldest.
+    cache.get(&masks[0], 2, || panic!("hit")).unwrap();
+    assert!(cache.get(&masks[2], 2, || None).is_none());
+    cache.get(&masks[2], 2, || Some(2)).unwrap();
+    cache.get(&masks[0], 2, || panic!("kept")).unwrap();
+    cache.get(&masks[2], 2, || panic!("kept")).unwrap();
+    // The evicted mask is seen again from scratch.
+    assert!(cache.get(&masks[1], 2, || panic!("no build")).is_none());
+}
+
+#[test]
+fn a_dropped_mask_leaves_a_dead_entry_that_is_pruned() {
+    let cache = MaskCache::<u32>::new();
+    let m = mask(&[1]);
+    cache.get(&m, 2, || None);
+    cache.get(&m, 2, || Some(1)).unwrap();
+    drop(m);
+    let other = mask(&[2]);
+    assert!(cache.get(&other, 2, || None).is_none());
+    let inner = cache.inner.lock().unwrap();
+    assert!(inner.values.is_empty(), "the dead entry is dropped");
+    assert_eq!(inner.seen.len(), 1);
+}
+
+#[test]
+fn a_refused_build_is_not_cached_and_the_next_sighting_tries_again() {
+    let cache = MaskCache::<u32>::new();
+    let m = mask(&[1]);
+    assert!(cache.get(&m, 2, || panic!("no build")).is_none());
+    assert!(cache.get(&m, 2, || None).is_none());
+    assert!(cache.inner.lock().unwrap().values.is_empty());
+}
+
+#[test]
+fn hits_do_not_wait_for_a_miss_that_is_building() {
+    let cache = MaskCache::<u32>::new();
+    let (hot, cold) = (mask(&[1]), mask(&[2]));
+    cache.get(&hot, 4, || None);
+    cache.get(&hot, 4, || Some(1)).unwrap();
+    cache.get(&cold, 4, || None);
+    // Inside the build the lock must be free: the same thread would deadlock otherwise.
+    let built = cache
+        .get(&cold, 4, || {
+            let hit = cache.get(&hot, 4, || panic!("hit")).unwrap();
+            assert_eq!(*hit, 1);
+            assert!(cache.inner.try_lock().is_ok());
+            Some(2)
+        })
+        .unwrap();
+    assert_eq!(*built, 2);
+}
+
+#[test]
+fn a_duplicate_build_keeps_the_first_inserted_value() {
+    let cache = MaskCache::<u32>::new();
+    let m = mask(&[1]);
+    cache.get(&m, 4, || None);
+    let first = cache
+        .get(&m, 4, || {
+            // A racing query admitted and inserted while this one was building.
+            cache
+                .inner
+                .lock()
+                .unwrap()
+                .values
+                .push_back((Arc::downgrade(&m), Arc::new(9)));
+            Some(1)
+        })
+        .unwrap();
+    assert_eq!(*first, 9);
+    assert_eq!(cache.inner.lock().unwrap().values.len(), 1);
+}
+
+// A cached node list answers exactly as a cold scan, and a refused reservation takes the plain scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_scan_matches_a_cold_scan_and_a_refused_reservation_falls_back() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.scratch")
+        .join(format!("f4b-scan-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let store = Storage::open(&StorageConfig {
+        url: "memory://".into(),
+        cache: CacheConfig {
+            memory_bytes: 32 << 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let e = Engine::with_config(
+        store,
+        EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.,
+            decoded_cache_bytes: 64 << 20,
+            ..Default::default()
+        },
+    );
+    let mut seed = 5u64;
+    let mut vector = || {
+        (0..16)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 40) as f32 / 16777216. * 2. - 1.
+            })
+            .collect::<Vec<_>>()
+    };
+    let vectors = (0..1500).map(|_| vector()).collect::<Vec<_>>();
+    let rows = vectors
+        .iter()
+        .enumerate()
+        .map(|(id, v)| json!({"id":id,"vector":v}))
+        .collect::<Vec<_>>();
+    e.write("hot",serde_json::from_value::<WriteRequest>(json!({"distance_metric":"cosine_distance","schema":{"vector":{"type":"[16]f16","ann":true}},"upsert_rows":rows})).unwrap()).await.unwrap();
+    e.index_namespace("hot", true).await.unwrap();
+    e.run_recluster_job(
+        "hot",
+        &ReclusterOptions {
+            attribute: "vector".into(),
+            cells: 2,
+            cluster_rows: 32,
+            max_slab_rows: 5000,
+            scratch: root.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let entry = admitted_entry(&e, &state.ann_tiers["vector"][0]).await;
+    // Scattered rows, not a prefix, so the node order differs from the row order.
+    let allowed = mask(&(0..1500).filter(|r| r % 7 == 3).collect::<Vec<_>>());
+    let cold = entry
+        .graph
+        .scan(&vectors[9], 10, 40, &allowed, false)
+        .unwrap();
+    assert!(
+        entry.scan_mask(&allowed).is_none(),
+        "the first sighting scans plainly"
+    );
+    let cached = entry.scan_mask(&allowed).expect("the second is admitted");
+    let hit = entry
+        .graph
+        .scan_prepared(&vectors[9], 10, 40, &cached.rows, false)
+        .unwrap();
+    assert_eq!(hit.0.len(), cold.0.len());
+    for (a, b) in hit.0.iter().zip(&cold.0) {
+        assert_eq!(a.0, b.0);
+        assert_eq!(format!("{:?}", a.1), format!("{:?}", b.1));
+    }
+    assert_eq!(hit.1, cold.1);
+    assert!(Arc::ptr_eq(&cached, &entry.scan_mask(&allowed).unwrap()));
+    drop(cached);
+}

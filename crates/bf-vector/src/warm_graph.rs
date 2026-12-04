@@ -19,7 +19,7 @@ pub use diag::DiagWalk;
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 pub use stitch::{BRIDGES, Candidate, Stitch, StitchStats, UP_CAP};
@@ -76,6 +76,18 @@ pub struct HotGraph {
 }
 /// Reusable per-query exact visitation and bounded beam.
 pub struct HotScratch(navigation::Scratch);
+/// Graph nodes selected by a filter, in code-storage order for reuse between queries.
+pub struct HotScanRows {
+    graph: Weak<binary::Bits>,
+    nodes: Vec<u32>,
+}
+/// Which rows win the ties at the screen's Hamming cutoff.
+enum Ties {
+    /// The first rows of each chunk, in a chunk's share (ids in tier-row order).
+    Quotas(Vec<usize>),
+    /// Every row up to this tier row (ids in any order).
+    Row(u32),
+}
 impl HotGraph {
     /// How long each construction phase took.
     pub fn phases(&self) -> BuildPhases {
@@ -152,16 +164,73 @@ impl HotGraph {
         allowed: &RoaringBitmap,
         parallel: bool,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
+        self.validate_scan(query, count)?;
+        let nodes = self.allowed_nodes(allowed);
+        self.scan_nodes(query, count, keep, &nodes, true, parallel)
+    }
+    /// Prepare the nodes selected by the tier-row bitmap for repeated scans of this graph.
+    pub fn scan_rows(&self, allowed: &RoaringBitmap) -> HotScanRows {
+        let mut nodes = self.allowed_nodes(allowed);
+        nodes.sort_unstable();
+        HotScanRows {
+            graph: Arc::downgrade(&self.bits),
+            nodes,
+        }
+    }
+    fn allowed_nodes(&self, allowed: &RoaringBitmap) -> Vec<u32> {
+        // The bitmap yields distinct rows in order. Once a row is outside the table,
+        // the remaining rows are outside as well.
+        let mut nodes = Vec::with_capacity(allowed.len().min(self.nodes.len() as u64) as usize);
+        nodes.extend(
+            allowed
+                .iter()
+                .map(|row| row as usize)
+                .take_while(|row| *row < self.nodes.len())
+                .map(|row| self.nodes[row])
+                .filter(|node| *node != u32::MAX),
+        );
+        nodes
+    }
+    /// Scan a previously prepared filter from this graph, with the same cutoff and ranked results
+    /// as [`Self::scan`].
+    pub fn scan_prepared(
+        &self,
+        query: &[f32],
+        count: usize,
+        keep: usize,
+        rows: &HotScanRows,
+        parallel: bool,
+    ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
+        self.validate_scan(query, count)?;
+        if rows.graph.as_ptr() != Arc::as_ptr(&self.bits) {
+            return Err(Error::InvalidInput(
+                "scan rows belong to another graph".into(),
+            ));
+        }
+        self.scan_nodes(query, count, keep, &rows.nodes, false, parallel)
+    }
+    fn validate_scan(&self, query: &[f32], count: usize) -> Result<()> {
         crate::distance::validate(query, self.dims)?;
         if count == 0 || self.nodes.is_empty() || query.iter().all(|x| *x == 0.) {
             return Err(Error::InvalidInput("unsupported graph query shape".into()));
         }
+        Ok(())
+    }
+    fn scan_nodes(
+        &self,
+        query: &[f32],
+        count: usize,
+        keep: usize,
+        nodes: &[u32],
+        row_ordered: bool,
+        parallel: bool,
+    ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         let chunk = if parallel {
-            scan_chunk(allowed.len() as usize, rayon::current_num_threads())
+            scan_chunk(nodes.len(), rayon::current_num_threads())
         } else {
             usize::MAX
         };
-        self.scan_chunked(query, count, keep, allowed, chunk)
+        self.scan_chunked(query, count, keep, nodes, row_ordered, chunk)
     }
     /// [`Self::scan`] with the allowed rows split into chunks of `chunk` rows, screened and
     /// rescored on the current rayon pool. The result does not depend on `chunk`: the screen's
@@ -172,16 +241,12 @@ impl HotGraph {
         query: &[f32],
         count: usize,
         keep: usize,
-        allowed: &RoaringBitmap,
+        ids: &[u32],
+        row_ordered: bool,
         chunk: usize,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         let rotated = rabitq::RaBitQ::new(query.len(), 42)?.rotate(&vectors::normalized(query));
         let (code, scale) = quant::encode(&rotated);
-        let ids: Vec<u32> = allowed
-            .iter()
-            .filter_map(|row| self.nodes.get(row as usize).copied())
-            .filter(|node| *node != u32::MAX)
-            .collect();
         let scanned = ids.len();
         let keep = keep.max(count);
         let chunk = chunk.max(1);
@@ -209,10 +274,10 @@ impl HotGraph {
         } else {
             (Vec::new(), Vec::new())
         };
-        // Hamming distances are small integers: find the cutoff from the merged histogram, then
-        // keep every row below it and the first rows (in row order) at it. Each chunk gets the
-        // share of those ties that fall inside it.
-        let (cutoff, quotas) = if screen {
+        // Get the global Hamming cutoff, then decide which rows win the ties at it. Ids in tier-row
+        // order (an uncached scan) give each chunk the share of ties that falls inside it. Ids in
+        // node order (a cached list) are not in row order, so the boundary row is found instead.
+        let (cutoff, ties) = if screen {
             let mut total = vec![0usize; self.codes.dims + 1];
             for h in &histograms {
                 total.iter_mut().zip(h).for_each(|(t, x)| *t += x);
@@ -222,18 +287,36 @@ impl HotGraph {
                 below += total[cutoff];
                 cutoff += 1;
             }
-            let mut ties = keep - below;
-            let quotas = histograms
-                .iter()
-                .map(|h| {
-                    let q = ties.min(h[cutoff]);
-                    ties -= q;
-                    q
-                })
-                .collect::<Vec<_>>();
-            (cutoff, quotas)
+            let mut wanted = keep - below;
+            let ties = if row_ordered {
+                Ties::Quotas(
+                    histograms
+                        .iter()
+                        .map(|h| {
+                            let q = wanted.min(h[cutoff]);
+                            wanted -= q;
+                            q
+                        })
+                        .collect(),
+                )
+            } else if wanted < total[cutoff] {
+                let mut boundary: Vec<u32> = ids
+                    .par_chunks(chunk)
+                    .zip(&distances)
+                    .flat_map_iter(|(part, distance)| {
+                        part.iter()
+                            .zip(distance)
+                            .filter(|(_, d)| usize::from(**d) == cutoff)
+                            .map(|(&node, _)| self.rows[node as usize])
+                    })
+                    .collect();
+                Ties::Row(*boundary.select_nth_unstable(wanted - 1).1)
+            } else {
+                Ties::Row(u32::MAX)
+            };
+            (cutoff, ties)
         } else {
-            (0, Vec::new())
+            (0, Ties::Row(u32::MAX))
         };
         let order = |a: &(f32, u32), b: &(f32, u32)| {
             a.0.total_cmp(&b.0)
@@ -252,16 +335,25 @@ impl HotGraph {
             .enumerate()
             .map(|(c, part)| {
                 let survivors: Vec<u32> = if screen {
-                    let mut ties = quotas[c];
+                    let mut quota = match &ties {
+                        Ties::Quotas(q) => q[c],
+                        Ties::Row(_) => 0,
+                    };
                     part.iter()
                         .zip(&distances[c])
-                        .filter(|(_, d)| {
-                            let d = **d as usize;
+                        .filter(|(id, d)| {
+                            let d = usize::from(**d);
                             d < cutoff
-                                || (d == cutoff && ties > 0 && {
-                                    ties -= 1;
-                                    true
-                                })
+                                || (d == cutoff
+                                    && match &ties {
+                                        Ties::Row(row) => self.rows[**id as usize] <= *row,
+                                        Ties::Quotas(_) => {
+                                            quota > 0 && {
+                                                quota -= 1;
+                                                true
+                                            }
+                                        }
+                                    })
                         })
                         .map(|(id, _)| *id)
                         .collect()
@@ -552,6 +644,20 @@ mod tests {
             graph.scan(query, 3, usize::MAX, &all, true).unwrap().0[0].0,
             row(41)
         );
+        let mut wider = RoaringBitmap::new();
+        wider.insert_range(0..100_000);
+        let (hits, scanned) = graph.scan(query, 3, usize::MAX, &wider, true).unwrap();
+        assert_eq!(scanned, n);
+        assert_eq!(
+            hits.iter().map(|hit| hit.0).collect::<Vec<_>>(),
+            graph
+                .scan(query, 3, usize::MAX, &all, true)
+                .unwrap()
+                .0
+                .iter()
+                .map(|hit| hit.0)
+                .collect::<Vec<_>>()
+        );
         // Zero queries and zero counts are refused like graph navigation.
         assert!(
             graph
@@ -593,6 +699,7 @@ mod tests {
         let allowed = (0..n as u32)
             .filter(|r| r % 2 == 0)
             .collect::<RoaringBitmap>();
+        let prepared = graph.scan_rows(&allowed);
         let mut hit = 0;
         for q in (0..40).map(|i| &source[i * 37]) {
             let (full, scanned) = graph.scan(q, 10, usize::MAX, &allowed, true).unwrap();
@@ -611,10 +718,12 @@ mod tests {
         for q in (0..10).map(|i| &source[i * 211]) {
             for keep in [10, 50, 600, 1100] {
                 let whole = graph
-                    .scan_chunked(q, 10, keep, &allowed, usize::MAX)
+                    .scan_chunked(q, 10, keep, &prepared.nodes, false, usize::MAX)
                     .unwrap();
                 for chunk in [1, 7, 64, 333, 1499] {
-                    let split = graph.scan_chunked(q, 10, keep, &allowed, chunk).unwrap();
+                    let split = graph
+                        .scan_chunked(q, 10, keep, &prepared.nodes, false, chunk)
+                        .unwrap();
                     assert_eq!(whole.1, split.1);
                     assert_eq!(whole.0.len(), split.0.len());
                     for (a, b) in whole.0.iter().zip(&split.0) {
@@ -629,6 +738,31 @@ mod tests {
         rows.sort_unstable();
         rows.dedup();
         assert_eq!(rows.len(), 50);
+    }
+    #[test]
+    fn prepared_scan_breaks_hamming_ties_by_tier_row_across_chunks() {
+        let query = [1., -1., 2., -2., 3., -3., 4., -4.];
+        let tier_rows = [21, 14, 19, 2, 9, 15, 8, 6];
+        let packed: Vec<_> = tier_rows
+            .iter()
+            .flat_map(|_| query)
+            .flat_map(|x| f16::from_f32(x).to_le_bytes())
+            .collect();
+        let mut builder = HotGraphBuilder::new(query.len(), tier_rows.len()).unwrap();
+        builder.append(&tier_rows, &packed, &|| false).unwrap();
+        let graph = builder.finish(&|| false).unwrap();
+        let allowed = [2, 3, 6, 9, 14, 15, 19, 21, 99].into_iter().collect();
+        let prepared = graph.scan_rows(&allowed);
+        for chunk in [1, 2, 4, usize::MAX] {
+            let (hits, scanned) = graph
+                .scan_chunked(&query, 3, 3, &prepared.nodes, false, chunk)
+                .unwrap();
+            assert_eq!(scanned, 7);
+            assert_eq!(
+                hits.into_iter().map(|hit| hit.0).collect::<Vec<_>>(),
+                [2, 6, 9]
+            );
+        }
     }
     /// Clustered synthetic rows: screening each full-beam hop with the one-bit codes must keep
     /// the recall of the unscreened walk at the same `ef` while scoring far fewer neighbors.
