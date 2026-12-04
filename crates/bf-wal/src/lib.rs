@@ -824,6 +824,11 @@ enum StagedPayload {
     Tombstone,
 }
 impl Staged {
+    /// The payload was staged out of line, so the ordered commit only sends a slot header.
+    pub fn is_external(&self) -> bool {
+        matches!(self.0, StagedPayload::External(_))
+    }
+
     /// A completed upload with an unknown outcome: `discard` attempts the delete regardless.
     /// The caller must wait for an abandoned upload to finish before discarding its payload.
     pub fn maybe_uploaded() -> Self {
@@ -920,7 +925,7 @@ impl Wal {
     }
     /// Delete a staged payload that will never be committed (a failed or abandoned pipeline slot).
     pub async fn discard(&self, seq: u64, entry: &WalEntry, staged: &Staged) -> Result<(), Error> {
-        if matches!(staged.0, StagedPayload::External(_)) {
+        if staged.is_external() {
             self.store
                 .delete(&self.staged_payload_key(seq, entry.write_id))
                 .await?;

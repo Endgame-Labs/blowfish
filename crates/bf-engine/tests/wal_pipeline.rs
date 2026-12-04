@@ -270,6 +270,17 @@ async fn concurrent_groups_upload_together_and_commit_in_order() {
         ..Default::default()
     });
     let (engine, store) = engine(&backend).await;
+    engine
+        .write(
+            "ordered",
+            serde_json::from_value(json!({
+                "schema": {"pad": {"type": "string", "filterable": false}},
+                "upsert_rows": [{"id": 0, "pad": "seed"}],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     let start = |id| {
         let engine = engine.clone();
         tokio::spawn(async move {
@@ -293,6 +304,10 @@ async fn concurrent_groups_upload_together_and_commit_in_order() {
     tokio::time::timeout(Duration::from_secs(15), overlap.second_started.notified())
         .await
         .expect("the second group started while the first payload PUT was held");
+    let visible = tokio::time::timeout(Duration::from_secs(15), ids(&engine, "ordered"))
+        .await
+        .expect("a strong snapshot finished while the first large payload PUT was held");
+    assert_eq!(visible, BTreeSet::from([0]));
     overlap.release_first.notify_one();
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
@@ -302,9 +317,9 @@ async fn concurrent_groups_upload_together_and_commit_in_order() {
     );
     // A fresh node replays the log: every acknowledged write is there, with contiguous slots.
     let (fresh, _) = engine_fresh(&backend).await;
-    assert_eq!(ids(&fresh, "ordered").await, BTreeSet::from([1, 2]));
+    assert_eq!(ids(&fresh, "ordered").await, BTreeSet::from([0, 1, 2]));
     let n = slots(&store, "ordered").await;
-    assert_eq!(payload_objects(&store, "ordered").await, n);
+    assert_eq!(payload_objects(&store, "ordered").await, n - 1);
 }
 async fn engine_fresh(backend: &Arc<Slow>) -> (Engine, Storage) {
     engine(backend).await
@@ -569,7 +584,7 @@ async fn a_losing_inline_writer_retries_the_next_slot() {
 }
 
 #[tokio::test]
-async fn strong_snapshot_can_replay_a_large_write_while_its_slot_put_awaits_ack() {
+async fn strong_snapshot_can_replay_an_inline_write_while_its_slot_put_awaits_ack() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let gate = Arc::new(CommitGate {
             land_before_release: true,
@@ -596,12 +611,13 @@ async fn strong_snapshot_can_replay_a_large_write_while_its_slot_put_awaits_ack(
             let engine = engine.clone();
             async move {
                 let request =
-                    serde_json::from_value(json!({"upsert_rows": [external_row(2)]})).unwrap();
+                    serde_json::from_value(json!({"upsert_rows": [{"id": 2, "pad": "next"}]}))
+                        .unwrap();
                 engine.write("read-during-commit", request).await
             }
         });
         gate.entered.notified().await;
-        assert_eq!(payload_objects(&store, "read-during-commit").await, 1);
+        assert_eq!(payload_objects(&store, "read-during-commit").await, 0);
         assert!(
             !writer.is_finished(),
             "the conditional PUT is still waiting"

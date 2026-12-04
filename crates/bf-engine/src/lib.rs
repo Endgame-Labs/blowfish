@@ -2019,9 +2019,19 @@ async fn commit_front(
             Some(e)
         }
         Ok(staged) => {
-            if state.load().seq + 1 != front.seq {
+            // A staged entry's large PUT is already finished. Keep its small ordering write
+            // and local replay together so a strong reader cannot seize the lock between them
+            // and download and decode the same large payload from storage.
+            let current = if staged.is_external() {
+                Some(state.lock().await)
+            } else {
+                None
+            };
+            let preceding = current.as_ref().map_or_else(|| state.load().seq, |s| s.seq);
+            if preceding + 1 != front.seq {
                 // The state moved (a catch-up replayed someone else's slot): resync and redo.
                 retry = true;
+                drop(current);
                 let _ = wal.discard(front.seq, &front.entry, &staged).await;
                 Some(ApiError::new(503, "WAL position changed"))
             } else {
@@ -2039,9 +2049,11 @@ async fn commit_front(
                         // The payload upload finished, so nothing else holds the entry: move its
                         // documents into the state instead of cloning them, and use the size
                         // counted while the upload ran instead of serializing the entry again.
-                        // The size task holds an entry clone, so let it finish before locking.
                         let counted = (&mut front.size).await.ok();
-                        let mut current = state.lock().await;
+                        let mut current = match current {
+                            Some(current) => current,
+                            None => state.lock().await,
+                        };
                         let replayed = if current.seq + 1 == front.seq {
                             let entry = std::mem::replace(
                                 &mut front.entry,
@@ -2087,6 +2099,7 @@ async fn commit_front(
                         }
                     }
                     Err(e) => {
+                        drop(current);
                         let _ = wal.discard(front.seq, &front.entry, &staged).await;
                         Some(log_error(e))
                     }
