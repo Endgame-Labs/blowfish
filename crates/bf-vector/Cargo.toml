@@ -33,3 +33,7 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 [[example]]
 name = "gr1_sweep"
 required-features = ["diag"]
+
+[[example]]
+name = "gr2_sweep"
+required-features = ["diag"]

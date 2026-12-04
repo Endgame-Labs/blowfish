@@ -28100,3 +28100,31 @@ Cost of the follow-up: a second m7gd.2xlarge for about 1.25 hours (about $0.65);
 - **Plain vector did not regress:** with the graph ready on both builds, 3.9 to 4.0 CPU-ms (HV1) against 4.3 to 4.4 (control); the difference is within the noise between runs.
 - The hybrid CPU here (55 on main) is about twice H3's 27 because this box runs the BM25 leg on 6 pinned cores with the vector leg on IVF; the ratio is the number to read.
 - Heating took about 18 minutes (10-minute dwell, then a 13-minute build) before the graph was usable.
+
+## Round GR2: query-side steering and query-aware edges do not help the warm graph's off-manifold queries (EC2; nothing ships)
+
+**Question.** GR1 found the graph reaches recall 0.99 at `ef` 64 for corpus rows but needs `ef` about 190 for NQ questions. Can the walk be steered by a query shifted toward the corpus (navigation only, exact rerank on the original query), or can edges learned from real queries close the gap?
+
+**Method.** `crates/bf-vector/examples/gr2_sweep.rs` (run with `--features diag`) builds the production graph in process (NQ 2.68M x 1,024 f16 cosine, one m7gd.2xlarge on demand, Ubuntu 24.04 arm64, 8 build workers, v0.1.127: 152.7 s, resident 3.67 GB), then splits the 3,452 NQ queries into 1,726 fit (even index) and 1,726 held out (odd index). Every figure is on the held-out half: recall@10 at shortlist 30, single-thread walk plus rerank CPU (best of three passes, including the cost of computing the shifted query), matched by linear interpolation. All modes ran on the same build on the same box. One build only: nothing came near the 10 percent bar, so a second build could not change the decision.
+
+Walk plus rerank, us at matched recall (`ef` in brackets):
+
+| Mode (held out) | 0.95 | 0.97 | 0.99 |
+|---|---:|---:|---:|
+| production | 249 (37) | 340 (64) | 779 (207) |
+| shift by the mean residual, alpha 0.5 | 252 (37) | 356 (68) | 978 (274) |
+| alpha 1 | 314 (59) | 890 (245) | not reached (max 0.974) |
+| alpha 1.5 | not reached (max 0.925) | | |
+| alpha 2 | not reached (max 0.848) | | |
+| alpha 1 plus a rank-16 ridge map | 537 (120) | not reached (max 0.961) | |
+| corpus-only shift, alpha 1 | 241 (34) | 362 (65) | 844 (226) |
+| clique edges from the fit queries' top-10 (79,499 added) | 249 (37) | 338 (64) | 799 (207) |
+| clique plus projected edges (341 more) | 249 (37) | 346 (64) | 779 (207) |
+
+- **The residual shift.** Delta is the mean of (normalized mean of a query's exact top-10 rows) minus (the query), fit on the fit half. It is large (norm 0.31 on unit vectors; the mean cosine between a question and its neighbors' mean direction is 0.755), and the walk needs the original query. Shifting steers the walk away from the true neighbors: the larger the shift, the lower the recall plateau. Even half a shift loses recall at high `ef` (0.9877 against 0.9896 at `ef` 200). Rank 16 is worse than the plain shift.
+- **No query log needed, and still no gain.** The corpus-only shift learns from 1,000 corpus rows and their own neighbors (rows excluded), with no stored artifact and no query log. Its delta points the same way as the query-fit one (cosine 0.725, norm 0.106) and gives production's numbers within noise (up to 8 percent slower at 0.99). A symmetric control (300 corpus rows as queries) shows the shift also costs recall there: 0.9887 to 0.9750 at `ef` 32 and 0.9963 to 0.9807 at `ef` 200 at alpha 1.
+- **Query-aware edges.** The fit queries' exact top-10 neighbors, linked pairwise into the spare slots (155,340 offered, 79,499 added, resident memory unchanged), change nothing on held-out queries (340 against 338 us at 0.97). On the fit queries themselves the same edges reach recall 0.99 at `ef` 35: the edges memorize the questions they were built from and do not transfer, because different questions have different neighbor sets (1,726 questions touch under 0.7 percent of the nodes). Projected edges (from the five nodes the walk ranks nearest the query to each true neighbor it misses at `ef` 64) add only 341 edges, since the walk already finds almost all of them at that `ef`, and change nothing either.
+
+**Decision.** Both ideas are below the kill line (under 1.15x at 0.99; the advisor's bar was 1.3x, and the brief's was 10 percent): the shift is slower or lower in recall at every point, and the edges are flat. Nothing ships, and no production change was made. The gap is not a global offset between question and passage space that a shift can remove, and a bank of a few thousand real queries cannot cover the neighbor sets of new ones. What stays open: a much larger query bank at build time (RoarGraph's setting), which GR1 already noted does not exist in this fixture, and Sol's edge-interior scoring idea, which this round did not test.
+
+**Kept:** `gr2_sweep` and `HotGraph::diag_add_links` (behind the `diag` feature). Cost: one m7gd.2xlarge on demand for about 0.6 hours (under $0.50); the instance is terminated, and the key pair and security group are deleted. Nothing was written to the bucket (the fixture was read only).
