@@ -1,12 +1,17 @@
 #![doc = include_str!("../README.md")]
 mod cache;
+mod catalog;
+pub use catalog::{NextResult, PgCatalog};
+mod catalog_tls;
 #[cfg(feature = "bench-latency")]
 mod delay;
 mod diagnostics;
 mod disk;
 mod format;
 mod hedge;
+mod keyclass;
 mod local;
+pub use keyclass::is_metadata_key;
 mod mapped;
 pub use diagnostics::{BackendMeasurement, BackendStats};
 pub use format::BUCKET_FORMAT_VERSION;
@@ -74,6 +79,10 @@ pub enum Error {
     Backend(#[source] object_store::Error),
     #[error("local storage I/O failed")]
     Io(#[from] std::io::Error),
+    #[error("metadata catalog request failed: {0}")]
+    Catalog(String),
+    #[error("storage has no metadata catalog")]
+    NoCatalog,
 }
 impl Error {
     fn from_shared(error: Arc<Self>) -> Self {
@@ -124,6 +133,9 @@ pub struct StorageConfig {
     /// Idle object-store connections to keep open (S3 only; 0 disables; default 256).
     /// `BF_WARM_CONNECTIONS` overrides it.
     pub warm_connections: usize,
+    /// A Postgres URL. When set, metadata keys (WAL commit records, manifests, leases,
+    /// settings, and `_system/`) live in Postgres and only data stays in the bucket.
+    pub catalog_url: Option<String>,
 }
 impl Default for StorageConfig {
     fn default() -> Self {
@@ -136,6 +148,7 @@ impl Default for StorageConfig {
             single_writer: false,
             cache: CacheConfig::default(),
             warm_connections: 256,
+            catalog_url: None,
         }
     }
 }
@@ -152,6 +165,7 @@ struct Inner {
     serial: Mutex<()>,
     /// Owner of the connection warmer's lifetime: it stops once the store is gone.
     _warmer_alive: Arc<()>,
+    catalog: Option<Arc<PgCatalog>>,
 }
 /// Cloneable store handle. Creates carry a portable body header with a retry identity.
 #[derive(Clone)]
@@ -294,6 +308,13 @@ impl Storage {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
             .map(Duration::from_millis);
+        // `BF_BENCH_META_LATENCY_MS`, when set, delays metadata requests (`is_metadata_key`)
+        // by that much instead, to model metadata held in a database next to the server.
+        #[cfg(feature = "bench-latency")]
+        let meta_latency = std::env::var("BF_BENCH_META_LATENCY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis);
         #[cfg(not(feature = "bench-latency"))]
         let latency: Option<Duration> = None;
         let (backend, prefix): (Arc<dyn ObjectStore>, Path) = match url.scheme() {
@@ -311,6 +332,7 @@ impl Storage {
                         Arc::new(delay::Delayed {
                             inner: Arc::new(disk.backend.clone()),
                             delay,
+                            meta_delay: meta_latency.unwrap_or(delay),
                         }),
                         Path::default(),
                     ),
@@ -387,6 +409,10 @@ impl Storage {
             cache.namespace = Some(namespace);
         }
         let mapped_reads = local.is_some();
+        let catalog = match &config.catalog_url {
+            Some(url) => Some(PgCatalog::connect(url, &config.url).await?),
+            None => None,
+        };
         // The pool starts warming as soon as the backend exists (see `from_backend_with_local`).
         let warm = matches!(url.scheme(), "s3" | "gs").then(|| {
             let fixed = std::env::var("BF_WARM_CONNECTIONS")
@@ -412,6 +438,7 @@ impl Storage {
             cache,
             local,
             warm,
+            catalog,
         )
         .await?;
         if cfg!(unix) && url.scheme() == "file" && mapped_reads {
@@ -490,9 +517,38 @@ impl Storage {
         force_single: bool,
         cache: CacheConfig,
     ) -> Result<Self, Error> {
-        Self::from_backend_with_local(backend, prefix, read_only, force_single, cache, None, None)
-            .await
+        Self::from_backend_with_local(
+            backend,
+            prefix,
+            read_only,
+            force_single,
+            cache,
+            None,
+            None,
+            None,
+        )
+        .await
     }
+    /// [`Self::from_backend`] with metadata keys kept in a Postgres catalog.
+    pub async fn from_backend_with_catalog(
+        backend: Arc<dyn ObjectStore>,
+        prefix: Path,
+        read_only: bool,
+        catalog: Arc<PgCatalog>,
+    ) -> Result<Self, Error> {
+        Self::from_backend_with_local(
+            backend,
+            prefix,
+            read_only,
+            false,
+            CacheConfig::default(),
+            None,
+            None,
+            Some(catalog),
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
     async fn from_backend_with_local(
         backend: Arc<dyn ObjectStore>,
         prefix: Path,
@@ -501,6 +557,7 @@ impl Storage {
         mut cache: CacheConfig,
         local: Option<Arc<local::Local>>,
         warm: Option<PoolSizer>,
+        catalog: Option<Arc<PgCatalog>>,
     ) -> Result<Self, Error> {
         if let Some(namespace) = &mut cache.namespace {
             *namespace = serde_json::to_string(&(&namespace, prefix.as_ref()))
@@ -508,6 +565,17 @@ impl Storage {
         }
         let cache = cache::RangeCache::open(cache).await?;
         let activity = Arc::new(observed::Activity::default());
+        let backend: Arc<dyn ObjectStore> = match &catalog {
+            Some(catalog) => {
+                let meta = catalog::PgStore(catalog.clone());
+                catalog::pair(&*backend, &meta, &prefix, read_only).await?;
+                Arc::new(catalog::Routed {
+                    data: backend,
+                    meta,
+                })
+            }
+            None => backend,
+        };
         let backend: Arc<dyn ObjectStore> = Arc::new(observed::Observed(backend, activity.clone()));
         // Warm the connection pool before the checks below, not after them: the handshakes then
         // overlap the format check, the write probe, and whatever else the caller starts (a first
@@ -547,6 +615,7 @@ impl Storage {
                 writer: Uuid::new_v4(),
                 serial: Mutex::new(()),
                 _warmer_alive: warmer_alive,
+                catalog,
             }),
             Arc::from(""),
         );
@@ -773,7 +842,9 @@ impl Storage {
     }
     /// Read object metadata without downloading the payload.
     pub async fn head(&self, key: &str) -> Result<ObjectInfo, Error> {
-        if let Some(mapped) = self.0.cache.mapped.get() {
+        if let Some(mapped) = self.0.cache.mapped.get()
+            && !self.in_catalog(&self.path(key))
+        {
             let start = std::time::Instant::now();
             let result = mapped.head(&self.path(key));
             observed::record_inline_head(start, &result);
@@ -1012,13 +1083,92 @@ impl Storage {
             }
         }
     }
+    /// Whether a path is served by the metadata catalog rather than the bucket.
+    fn in_catalog(&self, path: &Path) -> bool {
+        self.0.catalog.is_some() && is_metadata_key(path.as_ref())
+    }
+    /// Whether metadata lives in a Postgres catalog.
+    pub fn has_catalog(&self) -> bool {
+        self.0.catalog.is_some()
+    }
+    /// Create one WAL slot. With a catalog, slot creation queues per namespace and records the
+    /// entry's schema fingerprint (`None`: unknown) for [`Self::create_next`]'s conflict check;
+    /// without one this is [`Self::create_with_id`].
+    pub async fn create_slot(
+        &self,
+        key: &str,
+        value: impl Into<Bytes>,
+        write_id: Uuid,
+        fp: Option<i64>,
+        tombstone: bool,
+    ) -> Result<CreateResult, Error> {
+        let Some(catalog) = &self.0.catalog else {
+            return self.create_with_id(key, value, write_id).await;
+        };
+        self.writable()?;
+        let path = self.path(key);
+        catalog
+            .create_slot(
+                path.as_ref(),
+                with_header(write_id, &value.into()),
+                write_id,
+                fp,
+                tombstone,
+            )
+            .await
+    }
+    /// Commit at the next free slot of the WAL directory `dir` (such as `ns/a/wal/`) after
+    /// `known`, unless an entry committed after `known` conflicts (DuckLake-style rebasing;
+    /// needs a catalog).
+    pub async fn create_next(
+        &self,
+        dir: &str,
+        known: u64,
+        value: impl Into<Bytes>,
+        write_id: Uuid,
+        fp: i64,
+        tombstone: bool,
+    ) -> Result<NextResult, Error> {
+        let Some(catalog) = &self.0.catalog else {
+            return Err(Error::NoCatalog);
+        };
+        self.writable()?;
+        let dir = format!("{}/", self.path(dir).as_ref());
+        catalog
+            .create_next(
+                &dir,
+                known,
+                with_header(write_id, &value.into()),
+                write_id,
+                fp,
+                tombstone,
+            )
+            .await
+    }
+    /// With a catalog: make sure write `write_id`, staged for no slot, can never commit under the
+    /// WAL directory `dir`. Returns false if it already committed. The payload may be deleted only
+    /// after this returns true.
+    pub async fn abandon_write(&self, dir: &str, write_id: Uuid) -> Result<bool, Error> {
+        let Some(catalog) = &self.0.catalog else {
+            return Err(Error::NoCatalog);
+        };
+        self.writable()?;
+        let dir = format!("{}/", self.path(dir).as_ref());
+        catalog.abandon(&dir, write_id).await
+    }
     async fn prepare_local(&self, path: &Path) -> Result<(), Error> {
+        if self.in_catalog(path) {
+            return Ok(());
+        }
         if let Some(local) = &self.0.local {
             local.prepare(path).await?;
         }
         Ok(())
     }
     async fn recover_local(&self, path: &Path) -> Result<(), Error> {
+        if self.in_catalog(path) {
+            return Ok(());
+        }
         if let Some(local) = &self.0.local {
             local.recover(path).await?;
         }
@@ -1173,6 +1323,14 @@ fn strip_create_header(bytes: Bytes) -> Bytes {
     } else {
         bytes
     }
+}
+/// A value with the portable create header that carries its retry identity.
+fn with_header(write_id: Uuid, value: &Bytes) -> Bytes {
+    let mut payload = Vec::with_capacity(HEADER + value.len());
+    payload.extend_from_slice(MAGIC);
+    payload.extend_from_slice(write_id.as_bytes());
+    payload.extend_from_slice(value);
+    Bytes::from(payload)
 }
 fn identity(bytes: &[u8], id: Uuid) -> CreateResult {
     if bytes.len() >= HEADER && bytes.starts_with(MAGIC) && &bytes[8..HEADER] == id.as_bytes() {
