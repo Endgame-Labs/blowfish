@@ -61,6 +61,8 @@ impl fmt::Display for Counting {
 /// Legacy quiet-window heuristic used by fixtures without explicit read batches. A scheduler
 /// stall longer than this interval can split independent reads into apparent extra waves.
 const QUIET: Duration = Duration::from_millis(50);
+/// Consecutive clean samples of the process's threads that end a wave.
+const QUIET_SAMPLES: usize = 4;
 impl Counting {
     /// Start counting waves afresh.
     fn reset_waves(&self) {
@@ -103,9 +105,22 @@ impl Counting {
             // of segments) is silent too, and releasing early would count its late reads as
             // extra dependent waves. A starved thread is runnable, an engine waiting on our
             // reads is not, so the wave ends only when nothing in the process can run.
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            if runnable_threads() == 0 && self.last_issue.lock().unwrap().get(&wave) == Some(&last)
-            {
+            //
+            // One pass over the threads is not an atomic snapshot: a thread can wake another and
+            // go to sleep between two reads of /proc, so a single clean pass can miss a handoff.
+            // Every sample in a run of them must be clean, with the wave's last issue unchanged,
+            // and a thread in uninterruptible sleep (page-in, disk) counts as working.
+            let mut quiet = true;
+            for _ in 0..QUIET_SAMPLES {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                if runnable_threads() != 0
+                    || self.last_issue.lock().unwrap().get(&wave) != Some(&last)
+                {
+                    quiet = false;
+                    break;
+                }
+            }
+            if quiet {
                 self.released_wave.fetch_max(wave, Ordering::SeqCst);
                 return;
             }
@@ -113,7 +128,7 @@ impl Counting {
     }
 }
 /// How many threads of this process, other than the caller's, are runnable (running, or ready
-/// and waiting for a CPU). Linux only: elsewhere it reports zero, which leaves the wall-clock
+/// and waiting for a CPU) or in uninterruptible sleep. Linux only: elsewhere it reports zero, which leaves the wall-clock
 /// quiet window as the only test.
 fn runnable_threads() -> usize {
     #[cfg(target_os = "linux")]
@@ -133,7 +148,7 @@ fn runnable_threads() -> usize {
                     .ok()
                     .and_then(|s| {
                         s.rsplit_once(')')
-                            .map(|(_, rest)| rest.trim_start().starts_with('R'))
+                            .map(|(_, rest)| rest.trim_start().starts_with(['R', 'D']))
                     })
                     .unwrap_or(false)
             })
