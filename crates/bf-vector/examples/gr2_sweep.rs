@@ -249,11 +249,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let dir = Path::new(&args[1]);
     let corpus = File::open(&args[2])?;
-    // Raw little-endian f16 rows (the fixture's corpus.f16, 1,024 dimensions), or an NPY file.
-    let (offset, count, dims) = if args[2].ends_with(".f16") {
-        let dims: usize = value("--dims").map_or(Ok(1024), |s| s.parse())?;
-        (0, corpus.metadata()?.len() as usize / (2 * dims), dims)
-    } else {
+    // The fixture's corpus.f16 is an NPY file of f16 rows.
+    let (offset, count, dims) = {
         let mut prefix = [0; 12];
         (&corpus).read_exact(&mut prefix)?;
         let offset = match prefix[6] {
