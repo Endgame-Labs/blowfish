@@ -797,6 +797,107 @@ fn merged_threshold_floor_bounds_every_row_it_leaves_out() {
 }
 
 #[test]
+fn window_gate_keeps_every_row_that_can_reach_the_total() {
+    use bf_text::WindowGate;
+    let params = FtsParams::default();
+    let rows = 20_000usize;
+    // Two fields over the same rows: a short title and a longer text, so a staged round's cheap
+    // clause (the title) can cap what its rows add to the expensive one (the text).
+    let titles: Vec<_> = (0..rows)
+        .map(|row| {
+            let word = if row % 13 == 0 && row < 3_000 {
+                "needle"
+            } else {
+                "other"
+            };
+            tokenize(&format!("{word} t{}", row % 3), &params)
+        })
+        .collect();
+    let texts: Vec<_> = (0..rows)
+        .map(|row| {
+            let text = format!(
+                "common {}filler{}",
+                "needle ".repeat(row % 7),
+                " pad".repeat(row % 5)
+            );
+            tokenize(&text, &params)
+        })
+        .collect();
+    let (title_reader, text_reader) = (
+        open(build(&titles, false, params.tokenizer)),
+        open(build(&texts, false, params.tokenizer)),
+    );
+    let (title_stats, text_stats) = (
+        CorpusStats::from_documents(&titles),
+        CorpusStats::from_documents(&texts),
+    );
+    let title_query = Query::new(tokenize("needle", &params), false);
+    let text_query = Query::new(tokenize("common needle", &params), false);
+    let title_all = expected(&titles, &title_query, &title_stats, &params, rows, None);
+    let text_all = expected(&texts, &text_query, &text_stats, &params, rows, None);
+    let score_of = |hits: &[bf_text::SearchHit]| {
+        let mut by_row = vec![0.0f64; rows];
+        for hit in hits {
+            by_row[hit.row as usize] = f64::from(hit.score);
+        }
+        by_row
+    };
+    let (title_score, text_score) = (score_of(&title_all), score_of(&text_all));
+    let total: Vec<f64> = (0..rows).map(|r| title_score[r] + text_score[r]).collect();
+
+    // The cheap clause reports a bound for every window, and no row passes its window's bound.
+    let (_, bounds) = block_on(title_reader.search_prefetched_shared_bounds(
+        &title_query,
+        &title_stats,
+        &params,
+        None,
+        &SearchThreshold::merged(rows),
+    ))
+    .unwrap();
+    let bounds = bounds.expect("the search computed its bounds");
+    for (row, &score) in title_score.iter().enumerate() {
+        let bound = bounds.get(row / bf_text::WINDOW).copied().unwrap_or(0.0);
+        assert!(
+            score <= bound,
+            "row {row}: score {score} over bound {bound}"
+        );
+    }
+
+    // The expensive clause, gated on a total that only some rows reach, still returns every such row.
+    let mut sorted = total.clone();
+    sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+    for level in [sorted[10], sorted[500], sorted[5_000]] {
+        let keeps = move |cap: f64, bound: f64| cap + bound >= level;
+        let gate = WindowGate {
+            caps: &bounds,
+            keeps: &keeps,
+        };
+        let hits = block_on(text_reader.search_prefetched_gated(
+            &text_query,
+            &text_stats,
+            &params,
+            None,
+            &SearchThreshold::merged(rows),
+            &gate,
+        ))
+        .unwrap();
+        let kept: std::collections::HashSet<u32> = hits.iter().map(|hit| hit.row).collect();
+        for row in (0..rows).filter(|&r| total[r] >= level) {
+            assert!(
+                kept.contains(&(row as u32)),
+                "row {row} reaching {level} was lost"
+            );
+        }
+        for hit in &hits {
+            assert_eq!(f64::from(hit.score), text_score[hit.row as usize]);
+        }
+        if level == sorted[10] {
+            assert!(hits.len() < text_all.len(), "the gate skipped nothing");
+        }
+    }
+}
+
+#[test]
 fn missing_and_empty_fields_have_distinct_corpus_statistics() {
     let p = FtsParams::default();
     let mut builder = SegmentBuilder::new(true);

@@ -198,7 +198,7 @@ fn bw39_profile() {
                     &params,
                     10,
                     Some(&masks[i][j]),
-                    SearchMode::Shared(&threshold),
+                    SearchMode::Shared(&threshold, Extra::Plain),
                 ))
                 .unwrap();
                 std::hint::black_box(h);
