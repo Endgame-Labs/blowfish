@@ -72,8 +72,13 @@ fn rows(rng: &mut Rng, ids: std::ops::Range<u64>) -> Vec<Value> {
     ids.reverse();
     ids.into_iter()
         .map(|id| {
-            json!({"id": id, "title": words(rng, 1, 3), "text": words(rng, 4, 14),
-                "n": id % 5, "vector": vector(rng)})
+            let mut row = json!({"id": id, "title": words(rng, 1, 3), "text": words(rng, 4, 14),
+                "n": id % 5, "vector": vector(rng)});
+            // `p` is missing on every 7th id.
+            if !id.is_multiple_of(7) {
+                row["p"] = json!((id * 37) % 389);
+            }
+            row
         })
         .collect()
 }
@@ -96,14 +101,35 @@ fn bm25(attribute: &str, text: &str) -> Value {
     json!([attribute, "BM25", text])
 }
 /// A random BM25 rank: one field, a `Sum` of both (optionally weighted), or a `Max`.
-fn text_rank(rng: &mut Rng) -> Value {
+fn text_rank(rng: &mut Rng, boosts: bool) -> Value {
     let text = query_text(rng);
     let other = if rng.below(3) == 0 {
         query_text(rng)
     } else {
         text.clone()
     };
-    match rng.below(6) {
+    match rng.below(if boosts { 8 } else { 6 }) {
+        6 | 7 => {
+            // A boost: BM25 (one or two fields, the text sometimes absent) plus a weighted
+            // attribute, so rows that match no text still rank by the boost alone.
+            let text = if rng.below(3) == 0 {
+                "absent".to_string()
+            } else {
+                text
+            };
+            let clause = if rng.below(2) == 0 {
+                bm25("title", &text)
+            } else {
+                json!(["Sum", [bm25("title", &text), bm25("text", &text)]])
+            };
+            json!([
+                "Sum",
+                [
+                    clause,
+                    ["Product", *rng.pick(&[0.5, 2.0]), ["Attribute", "p"]]
+                ]
+            ])
+        }
         0 => bm25("text", &text),
         1 => bm25("title", &text),
         2 | 3 => json!(["Sum", [bm25("title", &text), bm25("text", &other)]]),
@@ -132,10 +158,10 @@ fn include(rng: &mut Rng) -> Value {
     }
 }
 /// One random request: a single BM25 query or a hybrid multi-query.
-fn request(rng: &mut Rng) -> Value {
+fn request(rng: &mut Rng, boosts: bool) -> Value {
     let limit = *rng.pick(&[1u64, 5, 10, 10, 50, 100]);
     if rng.below(2) == 0 {
-        let mut q = json!({"rank_by": text_rank(rng), "top_k": limit, "offset": *rng.pick(&[0u64, 0, 0, 3]),
+        let mut q = json!({"rank_by": text_rank(rng, boosts), "top_k": limit, "offset": *rng.pick(&[0u64, 0, 0, 3]),
             "include_attributes": include(rng)});
         if let Some(f) = filter(rng) {
             q["filters"] = f;
@@ -143,11 +169,15 @@ fn request(rng: &mut Rng) -> Value {
         return q;
     }
     let leg = *rng.pick(&[10u64, 50]);
-    let mut text = json!({"rank_by": text_rank(rng), "limit": leg, "include_attributes": ["id"]});
+    let mut text =
+        json!({"rank_by": text_rank(rng, boosts), "limit": leg, "include_attributes": ["id"]});
     if let Some(f) = filter(rng) {
         text["filters"] = f;
     }
-    let near = json!({"rank_by": ["vector", "ANN", vector(rng)], "limit": leg, "include_attributes": ["id"]});
+    let mut near = json!({"rank_by": ["vector", "ANN", vector(rng)], "limit": leg, "include_attributes": ["id"]});
+    if let Some(f) = filter(rng) {
+        near["filters"] = f;
+    }
     json!({"queries": [text, near], "rerank_by": ["RRF", {"rank_constant": 60}], "limit": limit})
 }
 
@@ -172,7 +202,7 @@ async fn namespace(rng: &mut Rng, schedule: SumSchedule, plain_first: usize) -> 
             "title": {"type": "string", "full_text_search": true},
             "text": {"type": "string", "full_text_search": text_fts},
             "vector": {"type": "[4]f32", "ann": {"distance_metric": "cosine_distance"}},
-            "n": {"type": "uint"}})
+            "n": {"type": "uint"}, "p": {"type": "uint"}})
     };
     for (i, start) in [0u64, 220, 440, 660, 880].into_iter().enumerate() {
         let mut body = json!({"schema": schema(i >= plain_first),
@@ -197,10 +227,17 @@ async fn namespace(rng: &mut Rng, schedule: SumSchedule, plain_first: usize) -> 
 }
 
 /// Every request on `e` matches the exhaustive path. `together` runs them at once.
-async fn check(e: &Engine, rng: &mut Rng, rounds: usize, together: bool, label: &str) {
+async fn check(
+    e: &Engine,
+    rng: &mut Rng,
+    rounds: usize,
+    together: bool,
+    boosts: bool,
+    label: &str,
+) {
     for round in 0..rounds {
         let bodies: Vec<Value> = (0..if together { 48 } else { 40 })
-            .map(|_| request(rng))
+            .map(|_| request(rng, boosts))
             .collect();
         let queries: Vec<QueryRequest> = bodies
             .iter()
@@ -240,7 +277,7 @@ async fn each_schedule_matches_the_exhaustive_path() {
 
         let e = namespace(&mut rng, SumSchedule::Parallel, plain_first).await;
         let before = sum_outcomes();
-        check(&e, &mut rng, 6, false, &format!("parallel, {label}")).await;
+        check(&e, &mut rng, 6, false, false, &format!("parallel, {label}")).await;
         let after = sum_outcomes();
         assert!(
             after.parallel_rounds > before.parallel_rounds,
@@ -255,9 +292,29 @@ async fn each_schedule_matches_the_exhaustive_path() {
             "the parallel schedule ran no staged round ({label})"
         );
 
+        // Boosts (alone and in hybrid legs, where a leg's rows must keep the attributes the
+        // boost and the filter read) run per segment, so they stay out of the counters above.
+        check(
+            &e,
+            &mut rng,
+            4,
+            false,
+            true,
+            &format!("parallel boosts, {label}"),
+        )
+        .await;
+
         let e = namespace(&mut rng, SumSchedule::Sequential, plain_first).await;
         let before = sum_outcomes();
-        check(&e, &mut rng, 3, true, &format!("sequential, {label}")).await;
+        check(
+            &e,
+            &mut rng,
+            3,
+            true,
+            false,
+            &format!("sequential, {label}"),
+        )
+        .await;
         let after = sum_outcomes();
         assert!(
             after.sequential_rounds > before.sequential_rounds,
@@ -271,5 +328,14 @@ async fn each_schedule_matches_the_exhaustive_path() {
             after.staged_rounds > before.staged_rounds,
             "the sequential schedule ran no staged round ({label})"
         );
+        check(
+            &e,
+            &mut rng,
+            2,
+            true,
+            true,
+            &format!("sequential boosts, {label}"),
+        )
+        .await;
     }
 }
