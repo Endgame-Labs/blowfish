@@ -2092,7 +2092,8 @@ async fn commit_front(
                         }
                     }
                     Err(e) => {
-                        let _ = wal.discard(front.seq, &front.entry, &staged).await;
+                        // A failed PUT or identity read can leave an occupied slot. Only the
+                        // orphan sweep can safely reclaim this payload once it checks the fence.
                         Some(log_error(e))
                     }
                 }

@@ -30,6 +30,8 @@ struct Slow {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     fail_slot: AtomicU64,
+    lose_slot_response: AtomicU64,
+    fail_identity_read: AtomicU64,
     payload_delay: Option<Duration>,
     late: Option<Arc<LateUpload>>,
     commit_gate: Option<Arc<CommitGate>>,
@@ -155,7 +157,17 @@ impl ObjectStore for Slow {
                 });
             }
         }
-        self.inner.put_opts(path, payload, opts).await
+        let result = self.inner.put_opts(path, payload, opts).await;
+        let lose = self.lose_slot_response.load(Ordering::SeqCst);
+        if result.is_ok() && lose != 0 && name.ends_with(&format!("/wal/{lose:020}.wal")) {
+            self.lose_slot_response.store(0, Ordering::SeqCst);
+            self.fail_identity_read.store(lose, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "slow",
+                source: "injected timeout after durable slot PUT".into(),
+            });
+        }
+        result
     }
     async fn put_multipart_opts(
         &self,
@@ -165,6 +177,17 @@ impl ObjectStore for Slow {
         self.inner.put_multipart_opts(path, opts).await
     }
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+        let fail = self.fail_identity_read.load(Ordering::SeqCst);
+        if fail != 0
+            && path.as_ref().ends_with(&format!("/wal/{fail:020}.wal"))
+            && matches!(&opts.range, Some(object_store::GetRange::Bounded(range)) if *range == (0..24))
+        {
+            self.fail_identity_read.store(0, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "slow",
+                source: "injected identity reread failure".into(),
+            });
+        }
         if !opts.head && path.as_ref().contains("/wal-data/") {
             self.payload_reads.fetch_add(1, Ordering::SeqCst);
         }
@@ -368,7 +391,7 @@ async fn abandoned_upload_finishes_before_its_payload_is_deleted() {
         assert_eq!(ids(&engine, "late").await, BTreeSet::from([1]));
         assert_eq!(
             payload_objects(&store, "late").await,
-            1,
+            2,
             "the abandoned remote PUT was deleted after landing"
         );
         assert_eq!(
@@ -376,6 +399,14 @@ async fn abandoned_upload_finishes_before_its_payload_is_deleted() {
             BTreeSet::from([1])
         );
         write(engine, 4).await.unwrap();
+        let wal = bf_wal::Wal::new(store.clone(), "late").unwrap();
+        assert_eq!(
+            wal.collect_orphan_payloads(chrono::Utc::now())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(payload_objects(&store, "late").await, 2);
     })
     .await
     .expect("the gated upload and cleanup completed");
@@ -434,7 +465,7 @@ async fn conditional_writes_see_groups_that_are_still_in_flight() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_slot_fails_every_later_group_and_leaves_no_visible_or_orphaned_writes() {
+async fn a_failed_slot_fails_later_groups_and_its_unreferenced_payload_is_swept() {
     let backend = Arc::new(Slow::default());
     let (engine, store) = engine(&backend).await;
     engine
@@ -488,23 +519,77 @@ async fn a_failed_slot_fails_every_later_group_and_leaves_no_visible_or_orphaned
         )
         .await
         .unwrap();
-    // Abandoned payloads are removed in the background; poll with a deadline instead of a fixed
-    // sleep, so a busy machine doesn't fail the test.
+    // In-flight groups that never attempted their slots clean up in the background. Wait
+    // until only the failed attempt remains before sweeping, so GC need not fence later slots.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let (payloads, slots) = (
             payload_objects(&store, "crash").await,
             slots(&store, "crash").await,
         );
-        if payloads == slots || tokio::time::Instant::now() >= deadline {
+        if payloads == slots + 1 || tokio::time::Instant::now() >= deadline {
             assert_eq!(
-                payloads, slots,
-                "abandoned payloads of the failed groups were removed"
+                payloads,
+                slots + 1,
+                "only the failed slot attempt is left for the orphan sweep"
             );
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let wal = bf_wal::Wal::new(store.clone(), "crash").unwrap();
+    assert_eq!(
+        wal.collect_orphan_payloads(chrono::Utc::now())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        payload_objects(&store, "crash").await,
+        slots(&store, "crash").await
+    );
+}
+
+#[tokio::test]
+async fn an_ambiguous_slot_put_preserves_the_durable_payload() {
+    let backend = Arc::new(Slow {
+        payload_delay: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let (writer, store) = engine(&backend).await;
+    let ns = "ambiguous";
+    writer
+        .write(
+            ns,
+            serde_json::from_value(json!({
+                "schema":{"pad":{"type":"string","filterable":false}},
+                "upsert_rows":[{"id":1,"pad":"seed"}]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend.lose_slot_response.store(2, Ordering::SeqCst);
+    let result = writer
+        .write(
+            ns,
+            serde_json::from_value(json!({"upsert_rows":[external_row(2)]})).unwrap(),
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(backend.fail_identity_read.load(Ordering::SeqCst), 0);
+    assert_eq!(slots(&store, ns).await, 2);
+    assert_eq!(payload_objects(&store, ns).await, 1);
+
+    let wal = bf_wal::Wal::new(store, ns).unwrap();
+    assert_eq!(
+        wal.collect_orphan_payloads(chrono::Utc::now())
+            .await
+            .unwrap(),
+        0
+    );
+    let (reader, _) = engine_fresh(&backend).await;
+    assert_eq!(ids(&reader, ns).await, BTreeSet::from([1, 2]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

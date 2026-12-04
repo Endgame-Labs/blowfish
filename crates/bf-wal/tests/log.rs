@@ -312,7 +312,7 @@ async fn legacy_json_inline_and_compressed_slots_replay_together() {
     let (tail, peak) = wal.tail_bounded_measured(0, u64::MAX, 4096).await.unwrap();
     assert_eq!(
         peak, 4096,
-        "the inline body was fetched under the byte budget"
+        "decoding a retained body still reserves its share"
     );
     assert_eq!(tail.len(), 2);
     for ((seq, entry), expected) in tail.into_iter().zip([legacy, modern]) {
@@ -372,7 +372,10 @@ async fn scan_gc_and_conflict_identity_read_only_prefixes_of_legacy_large_v4_slo
         .collect();
     assert_eq!(scan_reads.len(), 1);
     assert_eq!(scan_reads[0].operation, "get_range");
-    assert!(scan_reads[0].bytes < 512, "{scan_reads:?}");
+    assert!(
+        scan_reads[0].bytes <= INLINE_PAYLOAD_BYTES as u64 + 1024,
+        "{scan_reads:?}"
+    );
 
     let conflict = std::sync::Arc::new(bf_storage::BackendStats::default());
     let competing = WalEntry::new(vec![]);
@@ -1651,9 +1654,9 @@ mod speculative {
         fail: bool,
         /// Payload keys containing this text take 200 ms (a slow first slot makes later bodies wait).
         slow: Mutex<Option<String>>,
+        panic_once: Mutex<Option<String>>,
         inline: Mutex<Option<Arc<InlineReads>>>,
-        inline_prefetches: AtomicUsize,
-        inline_suffixes: AtomicUsize,
+        slot_gets: Mutex<Vec<String>>,
     }
     struct InlineReads {
         started: tokio::sync::Semaphore,
@@ -1689,17 +1692,6 @@ mod speculative {
             self.inner.put_multipart_opts(p, o).await
         }
         async fn get_opts(&self, p: &Path, o: GetOptions) -> object_store::Result<GetResult> {
-            if p.as_ref().contains("/wal/") {
-                match &o.range {
-                    Some(object_store::GetRange::Bounded(r)) if r.end > 512 => {
-                        self.inline_prefetches.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Some(object_store::GetRange::Suffix(_)) => {
-                        self.inline_suffixes.fetch_add(1, Ordering::SeqCst);
-                    }
-                    _ => {}
-                }
-            }
             let inline = self.inline.lock().unwrap().clone();
             if p.as_ref().contains("/wal/")
                 && let Some(object_store::GetRange::Suffix(len)) = o.range
@@ -1716,6 +1708,14 @@ mod speculative {
             }
             if p.as_ref().contains("/wal-data/") {
                 self.gets.lock().unwrap().push(p.to_string());
+                let panics = {
+                    let mut panic_once = self.panic_once.lock().unwrap();
+                    panic_once
+                        .as_ref()
+                        .is_some_and(|needle| p.as_ref().contains(needle))
+                        && panic_once.take().is_some()
+                };
+                assert!(!panics, "injected speculative fetch panic");
                 let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(now, Ordering::SeqCst);
                 let slow = self
@@ -1730,7 +1730,12 @@ mod speculative {
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 return result;
             }
-            self.inner.get_opts(p, o).await
+            let head = o.head;
+            let result = self.inner.get_opts(p, o).await;
+            if !head && result.is_ok() && p.as_ref().contains("/wal/") {
+                self.slot_gets.lock().unwrap().push(p.to_string());
+            }
+            result
         }
         fn delete_stream(
             &self,
@@ -1784,9 +1789,9 @@ mod speculative {
             hide: Mutex::new(hide),
             fail,
             slow: Mutex::new(None),
+            panic_once: Mutex::new(None),
             inline: Mutex::new(None),
-            inline_prefetches: AtomicUsize::new(0),
-            inline_suffixes: AtomicUsize::new(0),
+            slot_gets: Mutex::new(vec![]),
         });
         let store = Storage::from_backend(spy.clone(), Path::from(""), false, false)
             .await
@@ -1810,18 +1815,67 @@ mod speculative {
         for seq in 1_201..=1_232 {
             f.wal.append(seq, &entry).await.unwrap();
         }
-        let tail = f
-            .wal
-            .tail_sized_bounded_listed(1_200, u64::MAX, Some(f.wal.list_tail()))
-            .await
-            .unwrap();
-        assert_eq!(tail.len(), 32);
-        assert!(
-            tail.iter()
-                .all(|item| item.entry.write_id == entry.write_id)
-        );
-        assert_eq!(f.spy.inline_prefetches.load(Ordering::SeqCst), 32);
-        assert_eq!(f.spy.inline_suffixes.load(Ordering::SeqCst), 0);
+        for listed in [false, true] {
+            f.spy.slot_gets.lock().unwrap().clear();
+            let tail = f
+                .wal
+                .tail_sized_bounded_listed(1_200, u64::MAX, listed.then(|| f.wal.list_tail()))
+                .await
+                .unwrap();
+            assert_eq!(tail.len(), 32);
+            assert!(
+                tail.iter()
+                    .all(|item| item.entry.write_id == entry.write_id)
+            );
+            assert_eq!(f.spy.slot_gets.lock().unwrap().len(), 32);
+        }
+    }
+
+    #[tokio::test]
+    async fn small_and_legacy_inline_slots_each_replay_in_one_get() {
+        let f = fixture(false, None).await;
+        for seq in 1..=32 {
+            let text = if seq % 2 == 0 {
+                "x".repeat(64 * 1024)
+            } else {
+                common::incompressible(4 * 1024)
+            };
+            let entry = document_entry(format!("{seq}-{text}"));
+            if seq % 2 == 0 {
+                let mut slot = vec![3];
+                slot.extend(
+                    serde_json::to_vec(&serde_json::json!({
+                        "write_id": entry.write_id,
+                        "payload_seq": seq,
+                        "committed_at": entry.committed_at,
+                        "tombstone": false,
+                        "inline": entry,
+                    }))
+                    .unwrap(),
+                );
+                assert!(slot.len() > 64 * 1024 + 256);
+                f.store
+                    .create_with_id(&f.wal.key(seq), slot, entry.write_id)
+                    .await
+                    .unwrap();
+            } else {
+                f.wal.append(seq, &entry).await.unwrap();
+            }
+        }
+        for listed in [false, true] {
+            f.spy.slot_gets.lock().unwrap().clear();
+            let tail = f
+                .wal
+                .tail_sized_bounded_listed(0, u64::MAX, listed.then(|| f.wal.list_tail()))
+                .await
+                .unwrap();
+            assert_eq!(tail.len(), 32);
+            assert!(
+                tail.iter()
+                    .all(|slot| tag_of(&slot.entry) == slot.seq as usize)
+            );
+            assert_eq!(f.spy.slot_gets.lock().unwrap().len(), 32);
+        }
     }
 
     #[tokio::test]
@@ -1868,10 +1922,13 @@ mod speculative {
             peak: AtomicUsize::new(0),
         });
         *f.spy.inline.lock().unwrap() = Some(reads.clone());
-        f.wal
-            .append(1, &document_entry(common::incompressible(128 * 1024)))
-            .await
-            .unwrap();
+        append_v4_fixture(
+            &f.store,
+            &f.wal,
+            1,
+            &document_entry(common::incompressible(640 * 1024)),
+        )
+        .await;
         let log = f.wal.clone();
         let read = tokio::spawn(async move { log.read(1).await });
         tokio::time::timeout(std::time::Duration::from_secs(10), reads.started.acquire())
@@ -1930,6 +1987,21 @@ mod speculative {
         let peak = f.spy.peak.load(Ordering::SeqCst);
         assert!((2..=32).contains(&peak), "peak {peak}");
         assert_same_as_serial(&f.wal, 40).await;
+    }
+
+    #[tokio::test]
+    async fn a_panicked_speculative_body_is_fetched_again() {
+        let f = fixture(false, None).await;
+        append_external(&f, 1..=8).await;
+        *f.spy.panic_once.lock().unwrap() = Some("/00000000000000000001-".into());
+        let tail = f
+            .wal
+            .tail_sized_bounded_listed(0, u64::MAX, Some(f.wal.list_tail()))
+            .await
+            .unwrap();
+        assert_eq!(tail.len(), 8);
+        assert_eq!(tag_of(&tail[0].entry), 1);
+        assert_eq!(gets_of(&f, "/00000000000000000001-"), 2);
     }
 
     #[tokio::test]

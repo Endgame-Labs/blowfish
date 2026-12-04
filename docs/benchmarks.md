@@ -28607,15 +28607,18 @@ namespace incarnation.
 ### Implementation
 
 A version 4 slot holds the existing compressed WAL encoding, including packed f16 when applicable,
-behind a length-prefixed header. A 5 MiB encoded payload cap comes from the existing WAL upload
-part size. Above that cap, the writer stages the payload under its attempt key and commits the
-version 3 slot after the upload. JSON between one and two upload parts tries zstd level 1 first.
-If the faster encoding exceeds the cap, level 3 gets a chance to fit it inside the slot.
+behind a length-prefixed header. The writer caps the encoded payload at 320 KiB by rounding the
+264 KiB measured PL1 batch up in units of the previous writer's 64 KiB inline budget. Above that
+cap, the writer stages the payload under its attempt key and commits the version 3 slot after
+the upload. The writer compresses each payload once. It uses zstd level 2 in the measured
+5–6 MiB serialized JSON range and level 3 elsewhere.
 The stable slot and write ID preserve retry and conflict behavior.
 Checkpoint GC redacts an inline frame to a small version 3 slot without reopening the sequence.
 The reader accepts old version 2 and 3 slot records and both existing payload encodings. Mixed
-tails still use `wal-data/` listings as hints. An inline-only replay uses the ordinary slot probes.
-Long scans retain at most 64 MiB of compressed inline frames and read any discarded frames again
+tails still use `wal-data/` listings as hints. An inline-only replay can use the commit-slot
+listing after the checkpoint. A replay slot GET covers the current inline cap plus the header,
+which also covers the legacy JSON-inline records produced by older writers. The scan retains
+one wave of maximum-size inline frames, about 10 MiB, and fetches any remaining bodies
 under the tail fetch budget if replay needs them.
 
 The write preflight runs WAL freshness and metadata lookups concurrently. A cached metadata
@@ -28631,7 +28634,7 @@ payload from 3.70 MiB to 4.16 MiB, which fit the same inline cap. A 200-write pi
 faster encoder moved 1,000-row latency from 286.2 / 351.6 ms to 212.2 / 275.3 ms on the
 same host.
 
-### Paired results for the final build
+### Paired results for the original U1 build
 
 The final comparison used independently built release binaries. Each arm received the same
 requests, with the first arm alternating on successive pairs and a fresh namespace per arm and
@@ -28834,3 +28837,88 @@ candidate arm's staged payload PUT had a p99 of 2,489 ms. Its small conditional 
 PUT had a p99 of 187 ms, and compression had a p99 of 10 ms. U1's large conditional
 slot PUT has been removed. S3 tail latency on the separate payload PUT still reaches
 the durable acknowledgment.
+
+### U1c review fixes
+
+The replay path reads up to 320 KiB plus 256 bytes of slot framing in the first
+GET. The 33 physical slots in one measured candidate fixture were 4,947 to
+5,220 bytes each. The same GET confirms the slot and supplies the body for
+current inline frames and legacy JSON-inline entries. Commit listings guide
+the scan without starting a duplicate slot GET. The 256-byte header read
+remains available for GC. Older version 4 frames that exceed the current
+writer's cap use an identity-checked suffix read, as do bodies that exceed
+the scan's retained-byte allowance.
+
+If a slot PUT cannot be resolved by its identity read, the writer keeps the
+staged payload. The orphan sweep checks the slot before deletion. The fault
+test lands the slot, fails both the response and identity read, runs the
+sweep, and verifies that a fresh reader can still replay the durable row.
+A failed speculative external-body task falls back to an ordinary fetch
+under its existing reservation.
+
+The read rerun paired release main `abefa30` with U1c on one on-demand
+m7i.2xlarge with same-region S3 and background indexing off. Each pair used
+fresh namespaces with the PL1 one-row write shape. For catch-up, a separate
+read-only server queried the seed row before the writer appended 32 slots.
+For cold open, the reader's first query opened a namespace with exactly 32
+unindexed one-row slots. Both timed queries verified every expected ID.
+There were 36 final pairs per shape, after two untimed pairs. The two writers
+alternated during setup, then both timed queries ran once all slots in the
+pair were durable. Query order alternated between pairs.
+
+| Strong ID query | Main p50 / p90 / p99 (ms) | U1c p50 / p90 / p99 (ms) |
+| --- | ---: | ---: |
+| Catch up 32 slots from another writer | 237.09 / 452.98 / 987.26 | 180.11 / 312.25 / 564.29 |
+| Cold open with a 32-slot tail | 188.50 / 355.10 / 748.64 | 107.27 / 239.22 / 470.93 |
+
+An initial 28-pair run that prepared and timed each arm in turn also lowered
+both medians and p90s. Its cold-open p99 went from 405.48 to 442.77 ms.
+The mixed-version request-count test checks exactly one successful slot GET
+per entry through both scan paths, including v3 JSON-inline slots above
+64 KiB plus 256 bytes.
+
+The write matrix used fresh namespaces, pre-encoded PL1 requests, eight pairs of
+48 timed writes per arm, and 12 warmup writes per arm in each pair. It alternated
+arms every eight single-client writes or every 24 writes at eight clients. The
+eight-client shapes ran with a separate strong ID lookup client. Indexing was
+disabled, and both arms used the same 6 GiB unindexed limit.
+
+| Single-writer shape | Writes per arm | Main p50 / p90 / p99 (ms) | U1c p50 / p90 / p99 (ms) |
+| --- | ---: | ---: | ---: |
+| 68 rows | 384 | 121.54 / 194.12 / 337.11 | 78.45 / 149.53 / 481.89 |
+| 1 row, interleaved per write | 600 | 55.32 / 107.15 / 164.38 | 45.00 / 72.34 / 106.86 |
+| 1,000 rows, interleaved per write | 320 | 279.60 / 389.20 / 739.75 | 245.84 / 349.54 / 619.81 |
+
+The 68-row median improved 1.55× and p90 improved 23%. Its p99 rose in this
+sample. The first one-row run gave p50 / p90 of 58.29 / 81.50 ms on main and
+48.15 / 113.36 ms on U1c. The follow-up alternated persistent clients on every
+write in 12 pairs of 50 samples. The conditional slot PUT had a p90 of 52 ms
+on main and 40 ms on U1c in that follow-up. Candidate compression took 0.08 ms
+at p90.
+
+The original level-1 band covered 5–10 MiB of serialized JSON. Using level 3
+throughout gave 1,000-row p50 / p90 of 277.26 / 396.06 ms against 272.14 /
+354.88 ms on main in the first matrix, and 265.37 / 363.02 ms against 271.82 /
+353.99 ms when interleaved per write. The level-2 rerun in the table used eight
+pairs of 40 samples, also interleaved per write. Compression p50 fell from
+36.77 to 19.11 ms in that run. Payload PUT p90 was 146 ms on main and 162 ms
+on U1c, so the external transfer remains a substantial part of the tail.
+
+The stored 1,000-row sample had 5.59 MiB of serialized JSON. It encoded to
+3.70 MiB at level 3, 3.96 MiB at level 2, and 4.16 MiB at level 1. Grouped
+519-row writes reached 5.82 MiB of serialized JSON. Rounding the measured
+5.59–5.82 MiB range out to whole MiB gives the new 5–6 MiB band. It trades
+about 7% more stored bytes than level 3 on the sample, versus about 12% for
+level 1. A different durable-write workload or storage transfer rate would
+move that tradeoff.
+
+| Eight-writer shape | Writes per arm | Main p50 / p90 / p99 (ms) | U1c p50 / p90 / p99 (ms) | Main / U1c writes per second |
+| --- | ---: | ---: | ---: | ---: |
+| 103 rows (0.98 MiB) | 384 | 283.70 / 433.15 / 655.64 | 277.27 / 422.07 / 538.53 | 20.94 / 21.56 |
+| 519 rows (4.96 MiB) | 384 | 402.84 / 933.04 / 2,555.83 | 304.14 / 415.35 / 1,407.86 | 11.97 / 18.87 |
+
+Strong ID lookup p90 during the eight-writer runs moved from 59.97 to
+36.17 ms on the 103-row shape and from 66.76 to 30.56 ms on the 519-row
+shape. In the initial level-3-only run, the 519-row write p90 was 649.00 ms
+against 588.92 ms on main, and throughput was 15.03 against 15.00 writes per
+second. Each table compares builds paired in the same run.

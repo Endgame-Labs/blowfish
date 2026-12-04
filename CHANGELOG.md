@@ -4,7 +4,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
-- **Writes with up to 320 KiB of encoded WAL payload now commit in one conditional object-store PUT.** Shut down v0.1.131 and earlier readers and writers before opening the shared bucket for writes with this release. The new reader accepts older WAL slots, and the first writable open raises the bucket format to 7. Blowfish v0.1.131 and earlier cannot read unredacted version 4 slots. Versions v0.1.14 through v0.1.131 refuse to open a generation 7 bucket, even after checkpointing and GC redact all version 4 slots. To run an older release again, restore a pre-upgrade backup compatible with that release.
+- **Writes with up to 320 KiB of encoded WAL payload now commit in one conditional object-store PUT.** Shut down older readers and writers before starting a writable server against the shared bucket. Any writable startup with this release raises the bucket format marker to 7, even if the server never receives a write. The new reader accepts older WAL slots. Earlier releases since v0.1.14 refuse to open a generation 7 bucket, including after checkpointing and GC redact all version 4 slots. After a writable startup, rolling back to an older release requires restoring a pre-upgrade backup compatible with that release.
 
 ## [0.1.131] - 2026-12-04
 

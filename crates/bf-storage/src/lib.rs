@@ -565,16 +565,6 @@ impl Storage {
         let bytes = self.0.backend.get(&self.path(key)).await?.bytes().await?;
         Ok(strip_create_header(bytes))
     }
-    /// Read an object whose physical size is known from a listing. Reads at most that many
-    /// bytes and returns its identity for comparison with a subsequently confirmed header.
-    pub async fn get_if_size(
-        &self,
-        key: &str,
-        size: u64,
-    ) -> Result<Option<(Bytes, ObjectIdentity)>, Error> {
-        let (bytes, identity) = self.read_raw_prefix(&self.path(key), size).await?;
-        Ok((size == identity.size).then(|| (strip_create_header(bytes), identity)))
-    }
     /// Read at most `len` logical bytes from the start of an object in one ranged request.
     /// Returns the prefix, the total logical length, and the object's physical identity.
     pub async fn get_prefix(
