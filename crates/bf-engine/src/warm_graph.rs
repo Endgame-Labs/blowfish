@@ -2756,15 +2756,36 @@ pub(crate) fn scan_eligible(
     k: usize,
     allowed: &RoaringBitmap,
 ) -> bool {
-    if overcommitted() {
-        return false;
-    }
     let Some(scope) = current() else {
         return false;
     };
-    scope
-        .cache
-        .ready(&scope.namespace, state, attribute, set)
+    scan_eligible_in(
+        &scope.cache,
+        &scope.namespace,
+        state,
+        attribute,
+        set,
+        vector,
+        k,
+        allowed,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn scan_eligible_in(
+    cache: &Cache,
+    namespace: &str,
+    state: &NamespaceState,
+    attribute: &str,
+    set: &SlabSet,
+    vector: &[f32],
+    k: usize,
+    allowed: &RoaringBitmap,
+) -> bool {
+    if overcommitted() {
+        return false;
+    }
+    cache
+        .ready(namespace, state, attribute, set)
         .is_some_and(|e| {
             k > 0
                 && k <= SCAN_MAX_K
@@ -2850,15 +2871,36 @@ pub(crate) fn walk_eligible(
     k: usize,
     allowed: &RoaringBitmap,
 ) -> bool {
-    if overcommitted() || allowed.is_empty() {
-        return false;
-    }
     let Some(scope) = current() else {
         return false;
     };
-    scope
-        .cache
-        .ready(&scope.namespace, state, attribute, set)
+    walk_eligible_in(
+        &scope.cache,
+        &scope.namespace,
+        state,
+        attribute,
+        set,
+        vector,
+        k,
+        allowed,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn walk_eligible_in(
+    cache: &Cache,
+    namespace: &str,
+    state: &NamespaceState,
+    attribute: &str,
+    set: &SlabSet,
+    vector: &[f32],
+    k: usize,
+    allowed: &RoaringBitmap,
+) -> bool {
+    if overcommitted() || allowed.is_empty() {
+        return false;
+    }
+    cache
+        .ready(namespace, state, attribute, set)
         .is_some_and(|e| {
             let c = e.calibration.lock().unwrap_or_else(|e| e.into_inner());
             c.usable
@@ -2911,6 +2953,44 @@ fn pilot_passes(entry: &Entry, vector: &[f32], mask: &RoaringBitmap) -> Result<u
     );
     Ok(hits.len() * PILOT_BEAM / beam.max(1))
 }
+/// The beam of a filtered walk over `mask`, from the graph's calibration, the filter's share, and
+/// (for a broad filter) a pilot walk; or `None` when the walk should not run (the code scan or the
+/// IVF probes answer instead). Shared by the document path and the typed path. The caller holds
+/// the entry's slot, which the pilot's search needs.
+#[allow(clippy::too_many_arguments)]
+fn walk_beam_for(
+    cache: &Cache,
+    namespace: &str,
+    state: &NamespaceState,
+    attribute: &str,
+    set: &SlabSet,
+    vector: &[f32],
+    mask: &RoaringBitmap,
+    k: usize,
+    entry: &Entry,
+) -> Option<usize> {
+    let ef = {
+        let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
+        if !c.usable {
+            return None;
+        }
+        walk_beam(
+            k,
+            mask.len(),
+            entry.graph.len(),
+            c.quality.serving.unwrap_or(c.quality.trial),
+        )?
+    };
+    let rows = entry.graph.len() as u64;
+    if mask.len().saturating_mul(PILOT_SHARE as u64) <= rows {
+        // Like the walk itself, a pilot that cannot run declines to the filtered path.
+        let passes = pilot_passes(entry, vector, mask).ok()?;
+        let scan_ok = scan_eligible_in(cache, namespace, state, attribute, set, vector, k, mask);
+        pilot_beam(k, mask.len(), calibrated_beam(entry), ef, passes, scan_ok)
+    } else {
+        Some(ef)
+    }
+}
 /// Answer a filtered query from the unfiltered walk: a beam widened by the filter's share, the
 /// filter applied to the beam, the survivors reranked exactly. `None` when fewer than `k`
 /// survive, so the caller takes the filtered path.
@@ -2932,37 +3012,21 @@ pub(crate) async fn walk(
     let Some(entry) = scope.cache.ready(&scope.namespace, state, attribute, set) else {
         return Ok(None);
     };
-    let ef = {
-        let c = entry.calibration.lock().unwrap_or_else(|e| e.into_inner());
-        if !c.usable {
-            return Ok(None);
-        }
-        match walk_beam(
-            k,
-            mask.len(),
-            entry.graph.len(),
-            c.quality.serving.unwrap_or(c.quality.trial),
-        ) {
-            Some(ef) => ef,
-            None => return Ok(None),
-        }
-    };
     let Ok(_permit) = entry.slots.try_acquire() else {
         return Ok(None);
     };
-    let rows = entry.graph.len() as u64;
-    let ef = if mask.len().saturating_mul(PILOT_SHARE as u64) <= rows {
-        // Like the walk itself, a pilot that cannot run declines to the filtered path.
-        let Ok(passes) = pilot_passes(&entry, vector, &mask) else {
-            return Ok(None);
-        };
-        let scan_ok = scan_eligible(state, attribute, set, vector, k, &mask);
-        match pilot_beam(k, mask.len(), calibrated_beam(&entry), ef, passes, scan_ok) {
-            Some(ef) => ef,
-            None => return Ok(None),
-        }
-    } else {
-        ef
+    let Some(ef) = walk_beam_for(
+        &scope.cache,
+        &scope.namespace,
+        state,
+        attribute,
+        set,
+        vector,
+        &mask,
+        k,
+        &entry,
+    ) else {
+        return Ok(None);
     };
     match search_entry(
         store,
@@ -3373,27 +3437,25 @@ fn typed_ids(
     }
     Some(Some(hits))
 }
-/// The typed ID-only answer of the warm graph: `(ID, distance)` of the `k` nearest live rows,
-/// from the resident ID table, with no `Document` or attribute map. `None` when the graph does
-/// not serve this query for any reason (no usable graph, no ID table yet, a row without a live
-/// home, fewer than `k` live rows), so the caller takes the general path, which also starts
-/// anything this path waits for. The hits are ordered as the general path orders them: nearest
-/// first, equal distances by ID. `mask` is the tier's live rows (it decides whether the graph
-/// may serve), and `navigate` those minus the rows the unindexed tail shadows: the rows the
-/// walk may return, as in [`search`].
+/// The graph's reranked `(row, distance)` for an unfiltered typed query, nearest first: the
+/// shared front of [`search_ids`] and the typed projected path. `None` when the graph does not
+/// serve this query for any reason (no usable graph, a mask that disqualifies it, no slot, fewer
+/// than `k` rows), or, with `need_ids`, when the entry has no resident ID table yet. `mask` is the
+/// tier's live rows (it decides whether the graph may serve), and `navigate` those minus the rows
+/// the unindexed tail shadows: the rows the walk may return, as in [`search`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn search_ids(
+async fn typed_rows(
     cache: &Cache,
     namespace: &str,
     state: &NamespaceState,
     attribute: &str,
     set: &SlabSet,
-    at: &Placement,
     vector: &[f32],
     mask: Option<&Arc<RoaringBitmap>>,
     navigate: Option<&Arc<RoaringBitmap>>,
     k: usize,
-) -> Option<Vec<(IdRef, f32)>> {
+    need_ids: bool,
+) -> Option<(Arc<Entry>, Vec<(u32, f32)>)> {
     if overcommitted() {
         trim();
         return None;
@@ -3415,11 +3477,105 @@ pub(crate) async fn search_ids(
     {
         return None;
     }
-    let table = entry.ids.get()?;
+    if need_ids {
+        entry.ids.get()?;
+    }
     let _permit = entry.slots.try_acquire().ok()?;
     let exact = ranked_rows(vector, navigate.map(|m| &**m), k, &entry, ef, false)
         .await
         .ok()??;
+    drop(_permit);
+    cache.answers.fetch_add(1, Ordering::Relaxed);
+    Some((entry, exact))
+}
+/// [`typed_rows`] without the entry: the rows of the typed projected path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_rows(
+    cache: &Cache,
+    namespace: &str,
+    state: &NamespaceState,
+    attribute: &str,
+    set: &SlabSet,
+    vector: &[f32],
+    mask: Option<&Arc<RoaringBitmap>>,
+    navigate: Option<&Arc<RoaringBitmap>>,
+    k: usize,
+) -> Option<Vec<(u32, f32)>> {
+    typed_rows(
+        cache, namespace, state, attribute, set, vector, mask, navigate, k, false,
+    )
+    .await
+    .map(|(_, rows)| rows)
+}
+/// The typed answer of the warm graph for a filtered query: the reranked `(row, distance)` of a
+/// filtered walk or code scan, chosen as the document path chooses, and how many rows the answer
+/// needs to be complete (`k`, or fewer when a scan saw every allowed row). `allowed` is the
+/// filter's rows of the tier and `live` those minus the rows the unindexed tail shadows. `None`
+/// when neither serves (the caller takes the general path).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn filtered_rows(
+    cache: &Cache,
+    namespace: &str,
+    state: &NamespaceState,
+    attribute: &str,
+    set: &SlabSet,
+    vector: &[f32],
+    allowed: &RoaringBitmap,
+    live: &Arc<RoaringBitmap>,
+    k: usize,
+) -> Option<(Vec<(u32, f32)>, usize)> {
+    let walk = walk_eligible_in(cache, namespace, state, attribute, set, vector, k, allowed);
+    let scan = scan_eligible_in(cache, namespace, state, attribute, set, vector, k, allowed);
+    if !(walk || scan) {
+        return None;
+    }
+    let entry = cache.ready(namespace, state, attribute, set)?;
+    if walk
+        && let Ok(_permit) = entry.slots.try_acquire()
+        && let Some(ef) = walk_beam_for(
+            cache, namespace, state, attribute, set, vector, live, k, &entry,
+        )
+        && let Ok(Some(rows)) = ranked_rows(vector, Some(live), k, &entry, ef, false).await
+    {
+        cache.answers.fetch_add(1, Ordering::Relaxed);
+        return Some((rows, k));
+    }
+    if scan && scan_eligible_in(cache, namespace, state, attribute, set, vector, k, live) {
+        let rows = ranked_rows(vector, Some(live), k, &entry, 0, true)
+            .await
+            .ok()??;
+        // A scan never feeds the beam calibration: its recall does not depend on the beam.
+        cache.answers.fetch_add(1, Ordering::Relaxed);
+        return Some((rows, k.min(live.len() as usize)));
+    }
+    None
+}
+/// The typed ID-only answer of the warm graph: `(ID, distance)` of the `k` nearest live rows,
+/// from the resident ID table, with no `Document` or attribute map. `None` when the graph does
+/// not serve this query for any reason (no usable graph, no ID table yet, a row without a live
+/// home, fewer than `k` live rows), so the caller takes the general path, which also starts
+/// anything this path waits for. The hits are ordered as the general path orders them: nearest
+/// first, equal distances by ID. `mask` is the tier's live rows (it decides whether the graph
+/// may serve), and `navigate` those minus the rows the unindexed tail shadows: the rows the
+/// walk may return, as in [`search`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_ids(
+    cache: &Cache,
+    namespace: &str,
+    state: &NamespaceState,
+    attribute: &str,
+    set: &SlabSet,
+    at: &Placement,
+    vector: &[f32],
+    mask: Option<&Arc<RoaringBitmap>>,
+    navigate: Option<&Arc<RoaringBitmap>>,
+    k: usize,
+) -> Option<Vec<(IdRef, f32)>> {
+    let (entry, exact) = typed_rows(
+        cache, namespace, state, attribute, set, vector, mask, navigate, k, true,
+    )
+    .await?;
+    let table = entry.ids.get()?;
     let mut hits = typed_ids(table, &exact, navigate.map(|m| &**m), set, at)??;
     if hits.len() < k {
         return None;
@@ -3433,7 +3589,6 @@ pub(crate) async fn search_ids(
     if hits.windows(2).any(|w| w[0].0 == w[1].0) {
         return None;
     }
-    cache.answers.fetch_add(1, Ordering::Relaxed);
     Some(hits)
 }
 /// Read every tier row's unsigned ID once, from the same documents the query path hydrates, and

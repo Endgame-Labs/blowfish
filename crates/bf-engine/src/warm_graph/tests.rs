@@ -1557,6 +1557,42 @@ async fn filtered_scan_hides_shadowed_rows_inside_the_allowed_set() {
     e.shutdown(Duration::from_secs(3)).await;
     control.shutdown(Duration::from_secs(3)).await;
 }
+/// The scalar and string columns of a fixture row, for the typed projected path: strings that
+/// need JSON escapes, floats (large, tiny, and negative), integers past 2^53, a column that is
+/// null on some rows and missing on others, and a name that sorts before `id`.
+fn attribute_columns(id: usize) -> serde_json::Map<String, Value> {
+    let mut row = serde_json::Map::new();
+    if id % 5 != 0 {
+        row.insert(
+            "title".into(),
+            json!(format!(
+                "t{id} \"q\" \\ \u{e9} \u{65e5}\u{672c} \u{1F600} \n\t\u{1}"
+            )),
+        );
+    }
+    row.insert(
+        "score".into(),
+        json!(match id % 97 {
+            0 => 1.5e300,
+            1 => 2.5e-12,
+            2 => -0.0,
+            _ => id as f64 * 0.37 - 5.0,
+        }),
+    );
+    row.insert("big".into(), json!(id as i64 * 3_000_000_000_000_001));
+    match id % 4 {
+        0 => {
+            row.insert("maybe".into(), Value::Null);
+        }
+        1 => {}
+        _ => {
+            row.insert("maybe".into(), json!(format!("m{id}")));
+        }
+    }
+    row.insert("tag".into(), json!((id % 8).to_string()));
+    row.insert("Aux".into(), json!(id % 11));
+    row
+}
 /// A 2,500-row, 16-d namespace with a recluster tier, a ready and usable graph, and its ID table
 /// built; the unindexed tail is empty. Rows 1000 to 1049 copy rows 0 to 49, so equal distances
 /// exercise the tie order. The guard holds the admission gate and removes the scratch directory.
@@ -1671,13 +1707,15 @@ async fn typed_fixture_writer(
             } else {
                 v
             };
-            if strings {
+            let mut row = if strings {
                 json!({"id":string_of(id),"vector":v,"group":id%3})
             } else if uuids {
                 json!({"id":uuid_of(id),"vector":v,"group":id%3})
             } else {
                 json!({"id":id,"vector":v,"group":id%3})
-            }
+            };
+            row.as_object_mut().unwrap().extend(attribute_columns(id));
+            row
         })
         .collect::<Vec<_>>();
     let schema = if uuids {
@@ -1796,7 +1834,7 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                     let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":names});
                     assert_eq!(typed(body.clone()).await.expect("served"), general(body).await, "include_attributes {names}");
                 }
-                for names in [json!(["id", "group"]), json!(["$dist"]), json!(["nope"])] {
+                for names in [json!(["$dist"]), json!(["nope"])] {
                     let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":names});
                     assert!(typed(body).await.is_none(), "must decline {names}");
                 }
@@ -1825,9 +1863,7 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":0}),
                     json!({"rank_by":["vector","ANN",queries[5]]}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"offset":1}),
-                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":["group"]}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":true}),
-                    json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"filters":["group","Eq",1]}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"consistency":{"level":"eventual","max_staleness_seconds":0}}),
                     json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"consistency":{"level":"eventual","max_staleness_seconds":3601}}),
                     json!({"rank_by":["vector","kNN",queries[5]],"top_k":10,"filters":["group","Eq",1]}),
@@ -4958,4 +4994,190 @@ async fn filtered_queries_count_as_heat() {
     assert_eq!(banked, 1);
     e.0.hot_graph.entries.lock().unwrap().clear();
     e.0.hot_graph.banks.lock().unwrap().clear();
+}
+
+/// Round SF2: the typed path's filtered and projected answers are the general path's bytes, for
+/// strong and eventual reads, with nulls and missing values, floats, big integers, escaped and
+/// non-ASCII strings, a filter that matches nothing, and a name that sorts before `id`; and it
+/// declines every shape it does not take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columnar_path_is_byte_identical_to_the_general_path() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let queries = vectors.clone();
+    let text = |bytes: &Vec<u8>| String::from_utf8(bytes.clone()).unwrap();
+    let served = on_reactor_typed_and_general(&e, move |_engine, typed, general| async move {
+        let mut served = 0usize;
+        let names = [
+            json!(["title"]),
+            json!(["score"]),
+            json!(["title", "score"]),
+            json!(["big", "maybe", "id"]),
+            json!(["tag", "Aux", "group", "tag"]),
+            json!(["maybe"]),
+            json!(["title", "score", "big", "maybe", "tag", "Aux", "group"]),
+        ];
+        let filters = [
+            Value::Null,
+            json!(["group", "Eq", 1]),
+            json!(["tag", "Eq", "3"]),
+            json!(["group", "In", [0, 2]]),
+            json!(["And", [["tag", "NotEq", "3"], ["group", "Eq", 0]]]),
+            json!(["Or", [["tag", "Eq", "1"], ["tag", "Eq", "6"]]]),
+            json!(["group", "Eq", 99]),
+            json!(["maybe", "Eq", null]),
+        ];
+        for consistency in [
+            json!({"level":"strong"}),
+            json!({"level":"eventual"}),
+        ] {
+            for (n, filter) in filters.iter().enumerate() {
+                for include in &names {
+                    for (i, k) in [(0, 1), (17, 10), (400, 10), (1003, 33), (1999, 100)] {
+                        let mut body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":k,"include_attributes":include,"consistency":consistency});
+                        if !filter.is_null() {
+                            body["filters"] = filter.clone();
+                        }
+                        // The first answer reads (and caches) the column blocks; the second reports the
+                        // warm counters the general path reports.
+                        if typed(body.clone()).await.is_some() {
+                            let got = typed(body.clone()).await.unwrap();
+                            assert_eq!(text(&got), text(&general(body).await), "filter #{n} {filter} include {include} query {i} k {k}");
+                            served += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // The walk (a third of the rows), the scan (an eighth), and a filter nothing passes all serve.
+        for filter in [json!(["group", "Eq", 1]), json!(["tag", "Eq", "3"]), json!(["group", "Eq", 99])] {
+            let body = json!({"rank_by":["vector","ANN",queries[17]],"top_k":10,"filters":filter,"include_attributes":["title"]});
+            assert!(typed(body).await.is_some(), "the typed path declined {filter}");
+        }
+        // Shapes the typed path must not take.
+        for include in [json!(["nope"]), json!(["vector"]), json!(["$dist"]), json!(true)] {
+            let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":include});
+            assert!(typed(body.clone()).await.is_none(), "must decline {include}");
+        }
+        for extra in [
+            json!({"group_by":["tag"]}),
+            json!({"exclude_attributes":["title"]}),
+            json!({"limit":10}),
+            json!({"offset":2}),
+            json!({"compute_attributes":{"x":["Sum",[["Constant",1]]]}}),
+        ] {
+            let mut body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"filters":["group","Eq",1]});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(typed(body.clone()).await.is_none(), "must decline {body}");
+        }
+        served
+    })
+    .await;
+    // Most of the shapes above are within the graph's walk and scan; every one it took matched.
+    assert!(
+        served >= 200,
+        "the typed path served only {served} requests"
+    );
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Round SF2: with rows patched, overwritten, and deleted in the unindexed tail, every filtered
+/// and projected answer the typed path gives is the general path's (it declines when a tail row
+/// wins), over random shapes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columnar_path_matches_the_general_path_on_random_shapes_over_a_tail() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let write = |body: Value| {
+        let e = e.clone();
+        async move {
+            e.write("hot", serde_json::from_value::<WriteRequest>(body).unwrap())
+                .await
+                .unwrap();
+        }
+    };
+    let queries = vectors.clone();
+    let columns = [
+        "title", "score", "big", "maybe", "tag", "Aux", "group", "id",
+    ];
+    let filters = [
+        json!(["group", "Eq", 1]),
+        json!(["tag", "Eq", "3"]),
+        json!(["tag", "In", ["1", "2", "3"]]),
+        json!(["Aux", "Lt", 6]),
+        json!(["And", [["tag", "NotEq", "3"], ["group", "Eq", 0]]]),
+        json!(["title", "Eq", null]),
+        json!(["maybe", "NotEq", null]),
+    ];
+    for stage in 0..3 {
+        match stage {
+            1 => {
+                // Overwrites and a patch near the first queries' neighbors, and deletes among them.
+                write(json!({
+                    "upsert_rows":[
+                        {"id":9000,"vector":queries[0],"group":1,"tag":"3","title":"tail \u{1F600}"},
+                        {"id":9001,"vector":queries[17],"group":0,"tag":"4"},
+                        {"id":2,"vector":queries[400],"group":2,"tag":"3","big":-1},
+                    ],
+                    "patch_rows":[{"id":5,"title":"patched"},{"id":1003,"tag":"7"}],
+                    "deletes":[3,4,1000,1001],
+                }))
+                .await;
+            }
+            2 => {
+                write(json!({"patch_rows":[{"id":0,"score":1.25},{"id":17,"maybe":null}],"deletes":[9001,6]})).await;
+            }
+            _ => {}
+        }
+        let queries = queries.clone();
+        let (filters, columns) = (filters.clone(), columns);
+        let text = |bytes: &Vec<u8>| String::from_utf8(bytes.clone()).unwrap();
+        let served = on_reactor_typed_and_general(&e, move |_engine, typed, general| async move {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ 0x1234_5678;
+            let mut next = move |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % n as u64) as usize
+            };
+            let mut served = 0;
+            for _ in 0..250 {
+                let i = [0, 17, 400, 1003, 1999, 2499, 5, 1][next(8)];
+                let k = [1, 2, 5, 10, 25, 64][next(6)];
+                let mut include: Vec<&str> =
+                    (0..next(5)).map(|_| columns[next(columns.len())]).collect();
+                include.dedup();
+                let mut body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":k});
+                if next(4) != 0 {
+                    body["include_attributes"] = json!(include);
+                }
+                if next(4) != 0 {
+                    body["filters"] = filters[next(filters.len())].clone();
+                }
+                if next(2) == 0 {
+                    body["consistency"] = json!({"level":"eventual"});
+                }
+                if typed(body.clone()).await.is_some() {
+                    let got = typed(body.clone()).await.unwrap();
+                    assert_eq!(
+                        text(&got),
+                        text(&general(body.clone()).await),
+                        "stage {stage} {body}"
+                    );
+                    served += 1;
+                }
+            }
+            served
+        })
+        .await;
+        assert!(
+            served >= 40,
+            "stage {stage}: the typed path served only {served} of 250"
+        );
+    }
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
 }

@@ -1687,47 +1687,36 @@ pub(crate) async fn projected_rows_with(
             })
             .map(|(name, col)| async move {
                 let mut found: Vec<(u32, Value)> = Vec::new();
-                // Decoded column blocks are kept in the decoded cache: a warm top-10 query
-                // hydrates about ten blocks of 256 rows, and parsing them again from JSON cost
-                // about a fifth of its CPU.
-                let block_key = |i: usize| format!("{docs_key}#{name}#{i}");
-                let context = read_cache::context().filter(|_| !bypass);
-                let mut decoded: Vec<Option<Arc<Vec<Option<Value>>>>> = indices
-                    .iter()
-                    .map(|&i| {
-                        let b = col.blocks.get(i)?;
-                        let hit = context.as_ref()?.cache.column(&block_key(i))?;
-                        context.as_ref()?.stats.record_memory_hit(b.length);
-                        Some(hit)
-                    })
-                    .collect();
-                let missing: Vec<usize> = (0..indices.len())
-                    .filter(|n| decoded[*n].is_none())
-                    .collect();
-                // Two bounded maintenance scans retain at most the previous 64-block batch
-                // in aggregate. Query hydration retains its whole-block decoded cache.
-                for batch in missing.chunks(if bypass { 32 } else { 64 }) {
+                if !bypass {
+                    let decoded =
+                        decoded_blocks(reader, docs_key, name, col, indices, segment).await?;
+                    for (&i, values) in indices.iter().zip(&decoded) {
+                        let first = (i * BLOCK_ROWS) as u32;
+                        let last = first
+                            .saturating_add(BLOCK_ROWS as u32)
+                            .min(segment.row_count);
+                        for row in rows.range(first..last) {
+                            if let Some(value) = &values[(row - first) as usize] {
+                                found.push((row, value.clone()));
+                            }
+                        }
+                    }
+                    return Ok::<_, ApiError>((name, found));
+                }
+                // A maintenance scan reads through the block caches without filling them: two
+                // bounded scans retain at most the previous 32-block batch in aggregate, and
+                // decode only the rows asked for.
+                for batch in indices.chunks(32) {
                     let descriptors = batch
                         .iter()
-                        .map(|n| col.blocks.get(indices[*n]).ok_or_else(corrupt))
+                        .map(|&i| col.blocks.get(i).ok_or_else(corrupt))
                         .collect::<Result<Vec<_>, _>>()?;
                     let ranges = descriptors
                         .iter()
                         .map(|b| b.offset..b.offset + b.length)
                         .collect();
-                    // Maintenance scans are dense. ID blocks also share a compact column,
-                    // so the ordinary cache coalesces nearby
-                    // ID lookups into one GET on the unstaged path. Returned attributes are
-                    // sparse in the document object, and must not fetch the megabytes around
-                    // their blocks. Both paths retain decoded blocks and validate every CRC.
-                    let data = if bypass || name == "id" {
-                        reader.read_batch(ranges).await
-                    } else {
-                        reader.read_batch_sparse(ranges).await
-                    }
-                    .map_err(index_error)?;
-                    for ((&n, b), data) in batch.iter().zip(descriptors).zip(data) {
-                        let i = indices[n];
+                    let data = reader.read_batch(ranges).await.map_err(index_error)?;
+                    for ((&i, b), data) in batch.iter().zip(descriptors).zip(data) {
                         if crc32fast::hash(&data) != b.crc {
                             return Err(corrupt());
                         }
@@ -1735,7 +1724,7 @@ pub(crate) async fn projected_rows_with(
                         let last = first
                             .saturating_add(BLOCK_ROWS as u32)
                             .min(segment.row_count);
-                        if bypass && col.vector.is_none() {
+                        if col.vector.is_none() {
                             found.extend(decode_selected_column(
                                 &data,
                                 col,
@@ -1746,42 +1735,21 @@ pub(crate) async fn projected_rows_with(
                             )?);
                             continue;
                         }
-                        let values: Vec<Option<Value>> = if let Some((dims, f16)) = col.vector {
-                            upgrade::decode_vectors(
-                                &data,
-                                (last - first) as usize,
-                                dims,
-                                f16,
-                                col.vector_i8,
-                            )?
-                        } else {
-                            decode_column(&data, col, b)?
-                        };
+                        let (dims, f16) = col.vector.expect("checked above");
+                        let values = upgrade::decode_vectors(
+                            &data,
+                            (last - first) as usize,
+                            dims,
+                            f16,
+                            col.vector_i8,
+                        )?;
                         if values.len() != (last - first) as usize {
                             return Err(corrupt());
                         }
-                        let values = Arc::new(values);
-                        if let Some(c) = &context {
-                            c.cache.insert_column(&block_key(i), values.clone());
-                        }
-                        decoded[n] = Some(values);
-                    }
-                }
-                if bypass && col.vector.is_none() {
-                    return Ok((name, found));
-                }
-                for (&i, values) in indices.iter().zip(&decoded) {
-                    let values = values.as_ref().ok_or_else(corrupt)?;
-                    let first = (i * BLOCK_ROWS) as u32;
-                    let last = first
-                        .saturating_add(BLOCK_ROWS as u32)
-                        .min(segment.row_count);
-                    if values.len() != (last - first) as usize {
-                        return Err(corrupt());
-                    }
-                    for row in rows.range(first..last) {
-                        if let Some(value) = &values[(row - first) as usize] {
-                            found.push((row, value.clone()));
+                        for row in rows.range(first..last) {
+                            if let Some(value) = &values[(row - first) as usize] {
+                                found.push((row, value.clone()));
+                            }
                         }
                     }
                 }
@@ -1836,6 +1804,129 @@ pub(crate) async fn projected_rows_with(
     trace_hydration(trace_start, docs_key, "data", rows.len());
     Ok(docs)
 }
+/// The decoded values of the blocks `indices` of one column, in that order, through the decoded
+/// block cache (a warm top-10 query hydrates about ten blocks of 256 rows, and parsing them again
+/// from JSON cost about a fifth of its CPU). Missing blocks are read in one batch, checked
+/// against their CRCs, decoded, and kept in the cache.
+async fn decoded_blocks(
+    reader: &ObjectReader,
+    docs_key: &str,
+    name: &str,
+    col: &Column,
+    indices: &[usize],
+    segment: &Segment,
+) -> Result<Vec<Arc<Vec<Option<Value>>>>, ApiError> {
+    let block_key = |i: usize| format!("{docs_key}#{name}#{i}");
+    let context = read_cache::context();
+    let mut decoded: Vec<Option<Arc<Vec<Option<Value>>>>> = indices
+        .iter()
+        .map(|&i| {
+            let b = col.blocks.get(i)?;
+            let hit = context.as_ref()?.cache.column(&block_key(i))?;
+            context.as_ref()?.stats.record_memory_hit(b.length);
+            Some(hit)
+        })
+        .collect();
+    let missing: Vec<usize> = (0..indices.len())
+        .filter(|n| decoded[*n].is_none())
+        .collect();
+    for batch in missing.chunks(64) {
+        let descriptors = batch
+            .iter()
+            .map(|n| col.blocks.get(indices[*n]).ok_or_else(corrupt))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ranges = descriptors
+            .iter()
+            .map(|b| b.offset..b.offset + b.length)
+            .collect();
+        // Returned attributes are sparse in the document object, and must not fetch the
+        // megabytes around their blocks; ID blocks share a compact column, so the ordinary
+        // cache coalesces nearby ID lookups into one GET.
+        let data = if name == "id" {
+            reader.read_batch(ranges).await
+        } else {
+            reader.read_batch_sparse(ranges).await
+        }
+        .map_err(index_error)?;
+        for ((&n, b), data) in batch.iter().zip(descriptors).zip(data) {
+            let i = indices[n];
+            if crc32fast::hash(&data) != b.crc {
+                return Err(corrupt());
+            }
+            let first = (i * BLOCK_ROWS) as u32;
+            let last = first
+                .saturating_add(BLOCK_ROWS as u32)
+                .min(segment.row_count);
+            let values: Vec<Option<Value>> = if let Some((dims, f16)) = col.vector {
+                upgrade::decode_vectors(&data, (last - first) as usize, dims, f16, col.vector_i8)?
+            } else {
+                decode_column(&data, col, b)?
+            };
+            if values.len() != (last - first) as usize {
+                return Err(corrupt());
+            }
+            let values = Arc::new(values);
+            if let Some(c) = &context {
+                c.cache.insert_column(&block_key(i), values.clone());
+            }
+            decoded[n] = Some(values);
+        }
+    }
+    decoded
+        .into_iter()
+        .map(|values| values.ok_or_else(corrupt))
+        .collect()
+}
+
+/// A decoded block of one column: a value per row, `None` where the row has none.
+type DecodedBlock = Arc<Vec<Option<Value>>>;
+
+/// Decoded column blocks that cover some rows, for reading single values with no per-row
+/// document (the typed query path).
+pub(crate) struct RowColumns {
+    /// Per requested column: the decoded blocks by block number (empty when the segment has no
+    /// such column: every row is then missing it).
+    columns: Vec<Vec<(usize, DecodedBlock)>>,
+}
+impl RowColumns {
+    /// The value of column `column` (by position in the request) at segment row `row`, or `None`
+    /// when the row has no value there.
+    pub(crate) fn value(&self, column: usize, row: u32) -> Option<&Value> {
+        let block = row as usize / BLOCK_ROWS;
+        let blocks = &self.columns[column];
+        let at = blocks.binary_search_by_key(&block, |(i, _)| *i).ok()?;
+        blocks[at].1.get(row as usize % BLOCK_ROWS)?.as_ref()
+    }
+}
+
+/// The decoded blocks of the named (non-vector) columns holding `rows` of a segment.
+pub(crate) async fn row_columns(
+    store: &Storage,
+    segment: &Segment,
+    rows: &RoaringBitmap,
+    names: &[&str],
+) -> Result<RowColumns, ApiError> {
+    let docs_file = segment.files.get("docs").ok_or_else(corrupt)?;
+    let reader = ObjectReader::new(store, docs_file);
+    let dir = directory(&reader).await?;
+    let indices: Vec<usize> = rows
+        .iter()
+        .map(|row| row as usize / BLOCK_ROWS)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (reader, indices, dir) = (&reader, &indices, &dir);
+    let columns = futures::future::try_join_all(names.iter().map(|name| async move {
+        let Some(col) = dir.columns.get(*name) else {
+            return Ok(Vec::new());
+        };
+        let blocks = decoded_blocks(reader, &docs_file.key, name, col, indices, segment).await?;
+        Ok::<_, ApiError>(indices.iter().copied().zip(blocks).collect())
+    }))
+    .await?;
+    Ok(RowColumns { columns })
+}
+
 /// One scalar column of a segment as `f64`s, the way `Attribute` reads it: the rows with a numeric
 /// value and those values in row order. Every other row (no value, null, or not a number) reads as 0.
 pub(crate) struct NumericColumn {

@@ -666,7 +666,7 @@ async fn query(
     // A plain ID-only vector query that the warm graph serves skips the documents and the
     // general result assembly; every other query (and any decline) takes the general path.
     if let Some(answer) = s.engine.query_ids(&ns, &request).await? {
-        let mut out = Vec::with_capacity(512 + 40 * answer.rows().len());
+        let mut out = Vec::with_capacity(512 + 40 * answer.row_count());
         if answer.write_json(&mut out) {
             // The typed path takes only plain approximate vector queries.
             static ANN: OnceLock<metrics::Counter> = OnceLock::new();
