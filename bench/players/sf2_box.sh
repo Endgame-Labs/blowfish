@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Round SF2, on the PL2 box (Ubuntu 24.04 arm64, m7gd.2xlarge), after ec2_setup.sh. Subcommands:
-#   env                write ~/.pl_env
+#   env                write ~/.pl_env (PL_BUCKET must be set in the environment)
 #   build ARM DIR      release build of the tree in DIR into ~/bin/blowfish-ARM (shared target dir)
 #   data               fetch NQ's queries and truth from the retained fixture, and prepare NB1 (download + prepare + truth_all)
 #   stores             copy the NQ store for both arms, then load NB1 for `base` and copy it for `cand`
@@ -8,10 +8,11 @@ set -uo pipefail
 cd "$HOME"
 case $1 in
 env)
-  cat > ~/.pl_env <<'EOT'
-export PL_BUCKET=blowfish-485254041243
+  : "${PL_BUCKET:?set PL_BUCKET to the measurement bucket}"
+  cat > ~/.pl_env <<EOT
+export PL_BUCKET=$PL_BUCKET
 export PL_PREFIX=tmp/sf2/base
-export PATH=$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH
+export PATH=\$HOME/.local/bin:\$HOME/.cargo/bin:/usr/local/bin:\$PATH
 export AWS_DEFAULT_REGION=us-west-2
 EOT
   ;;
