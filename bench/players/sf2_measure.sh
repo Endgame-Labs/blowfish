@@ -34,8 +34,8 @@ nq)
   done;;
 nb1)
   D=/mnt/nvme/nb1; export NB1_CONSISTENCY=eventual
-  for shape in id bucket_lang; do
-    case $shape in id) inc='["id"]';; bucket_lang) inc='["bucket","lang"]';; esac
+  for shape in id lang bucket_lang; do
+    case $shape in id) inc='["id"]';; lang) inc='["lang"]';; bucket_lang) inc='["bucket","lang"]';; esac
     for rep in 1 2; do for f in bucket_lt50 lang_de len50 bucket_lt10 all; do for arm in base cand; do
       tag="sf2-nb1-$shape-$f-$arm-r$rep"; t0=$(ticks $arm)
       ( cd "$F" && NB1_INCLUDE="$inc" taskset -c 6,7 uv run --group others python measure.py blowfish $D --tag "$tag" \

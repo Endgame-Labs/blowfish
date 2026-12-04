@@ -410,16 +410,17 @@ impl Engine {
         };
         let cpu = Arc::new(std::sync::atomic::AtomicU64::new(0));
         // A columnar query reads through its own context, so its performance counts what it read.
-        let context = crate::read_cache::ReadContext::new(self.0.read_cache.clone());
-        let stats = context.stats.clone();
+        let context =
+            columnar.then(|| crate::read_cache::ReadContext::new(self.0.read_cache.clone()));
+        let stats = context.as_ref().map(|c| c.stats.clone());
         let search = {
-            let (shape, context) = (&shape, context);
+            let (shape, mut context) = (&shape, context);
             let cpu = cpu.clone();
             let state = &state;
             async move {
                 let started = warm_graph::thread_cpu();
                 let result = async {
-                    if columnar {
+                    if let Some(context) = context.take() {
                         return crate::read_cache::scope(
                             context,
                             self.columnar(ns, state, shape, &sets[0]),
@@ -631,10 +632,9 @@ impl Engine {
         self.sample_recall(&state, request, || {
             Some(warm_graph::Scope::new(self.0.hot_graph.clone(), ns))
         });
-        let stats = if columnar {
-            stats.snapshot()
-        } else {
-            bf_storage::CacheStats::default().snapshot()
+        let stats = match stats {
+            Some(stats) => stats.snapshot(),
+            None => bf_storage::CacheStats::default().snapshot(),
         };
         let elapsed = start.elapsed().as_millis() as u64;
         let performance = QueryPerformance {

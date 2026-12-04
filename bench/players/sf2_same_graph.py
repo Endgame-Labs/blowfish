@@ -26,7 +26,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "filtered"))
     import engines
     ns = "nb1"
-    shapes = [(inc, f) for inc in (["id"], ["bucket", "lang"]) for f in ("bucket_lt50", "lang_de", "len50", "bucket_lt10", "all")]
+    shapes = [(inc, f) for inc in (["id"], ["lang"], ["bucket", "lang"]) for f in ("bucket_lt50", "lang_de", "len50", "bucket_lt10", "all")]
 
 
 def rows_of(body):
