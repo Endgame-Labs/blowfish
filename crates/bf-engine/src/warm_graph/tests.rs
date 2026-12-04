@@ -5803,6 +5803,31 @@ fn a_dropped_mask_leaves_a_dead_entry_that_is_pruned() {
 }
 
 #[test]
+fn a_dead_value_is_released_on_a_hit_and_by_the_sweep() {
+    let cache = MaskCache::<Arc<()>>::new();
+    let (dying, live) = (mask(&[1]), mask(&[2]));
+    let (probe_a, probe_b) = (Arc::new(()), Arc::new(()));
+    for (m, probe) in [(&dying, &probe_a), (&live, &probe_b)] {
+        cache.get(m, 4, || None);
+        cache.get(m, 4, || Some(probe.clone())).unwrap();
+    }
+    assert_eq!(Arc::strong_count(&probe_a), 2);
+    drop(dying);
+    // A hit on another mask frees the dead mask's value.
+    cache.get(&live, 4, || panic!("hit")).unwrap();
+    assert_eq!(Arc::strong_count(&probe_a), 1);
+    // With no further `get`, the sweep frees it.
+    let gone = mask(&[3]);
+    cache.get(&gone, 4, || None);
+    cache.get(&gone, 4, || Some(probe_a.clone())).unwrap();
+    drop(gone);
+    assert_eq!(Arc::strong_count(&probe_a), 2);
+    cache.sweep();
+    assert_eq!(Arc::strong_count(&probe_a), 1);
+    assert_eq!(cache.inner.lock().unwrap().values.len(), 1);
+}
+
+#[test]
 fn a_refused_build_is_not_cached_and_the_next_sighting_tries_again() {
     let cache = MaskCache::<u32>::new();
     let m = mask(&[1]);
