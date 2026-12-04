@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A hybrid request's vector leg now heats, calibrates, and is served by the warm graph, so a namespace queried only with hybrid requests earns its graph.** Hybrid 50 plus 50 on NQ 2.68M costs 1.95 times less server CPU at 16 clients (28 against 55 CPU-ms, eventual, paired on one m7gd.2xlarge), with nDCG@10 0.5171 against 0.5170 and no plain-vector regression. Round HV1 in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.128] - 2026-12-03
 
 ### Fixed

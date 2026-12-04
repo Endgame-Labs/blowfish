@@ -27960,3 +27960,26 @@ The same change-arm server measured again twice at the same `ef` read 6,784 and 
 **Not run.** Two coordinator notes arrived too late for the time box: excluding the entry node from pruned lists (it sits in 29 percent of lists, but the walk marks it visited before reading any edges, so its slot costs no query time and the slot is not binding at mean degree 35.5) with random-anchor second-pass starts, and a second chance for evicted bridges (class (c) above, 44 to 54 percent of the misses, which `gr1_sweep --diag` already counts, so a walk prototype can be measured against it).
 
 Cost of the follow-up: a second m7gd.2xlarge for about 1.25 hours (about $0.65); both instances are terminated, and the key pairs and security groups are deleted. Nothing was written to the bucket.
+
+
+## Round HV1: a hybrid request's vector leg heats, calibrates, and is served by the warm graph (EC2): hybrid costs 1.95 times less CPU at 16 clients
+
+**Cause.** `Cache::observe`, `Cache::serves`, and `sample_recall` read only the top-level `rank_by`. In a `multi_query` request that is `None` and the vector leg sits in `queries`, so a namespace queried only by hybrid requests never earned heat, a query bank, or a calibrated graph, and its vector leg stayed on IVF. (A graph that was already ready did serve a hybrid leg, because the leg runs the ordinary tier plan.) A unit test confirms it: with the old code a ready, usable graph is not reported as serving a hybrid request, and a hybrid-only stream leaves no heat or bank; both fail before the change and pass after.
+
+**Change.** `warm_graph::graph_leg` returns the request itself, or for a multi-query its first approximate vector leg (that leg is a plain vector query in every way the graph cares about: its own `limit`, filters, and attribute). `observe`, `serves`, and `sample_recall` use it, so the leg heats, banks, calibrates against IVF, and is served under the same eventual and strong rules and the same `overcommitted()` and read-cache admission gates as a plain query. There is no second path. The graph's beam and shortlist already scale with the leg's `k` (`plan(50, ef)` keeps the calibrated beam and a shortlist of 75).
+
+**Not done, and why.** (3) Handing IDs and distances straight to RRF: the fused request still goes through the general candidate path, and the leg's hydration with `id` only is already narrow, so I left it. (4) `narrow_columns` per subquery: an unfiltered leg is already narrowed by `projection_columns`; for a filtered leg the flag is off because RRF merges the legs' documents by ID, and a narrower leg could replace a fuller one. Not safe without changing the merge, so unchanged.
+
+**Measurement.** One m7gd.2xlarge on demand (about 1.3 hours, about $0.70, terminated; key pair, security group, and S3 prefix deleted), BEIR NQ 2,681,468 rows with `title`, `text`, and a 1,024-d f16 `vector`, loaded in 218 s and reclustered. Release builds with `target-cpu=neoverse-v1`: main `ea082bb` (v0.1.127, with SF1) and this branch, each on a fresh server (24 GiB cgroup, CPUs 0 to 5, clients on 6 and 7), eventual consistency, `id` only, limit 10, hybrid is 50 plus 50 with RRF. CPU-ms is the server's utime plus stime per query over a pass; ranges are three passes after a discarded one. Driver: `bench/players/hv1_cpu.py`; raw lines in `bench/players/results/hv1/`.
+
+| Run | Heat traffic | Graph usable | Hybrid 1 client q/s, CPU-ms | Hybrid 16 clients q/s, CPU-ms | Hybrid nDCG@10 | Vector 16 clients q/s, CPU-ms |
+|---|---|---|---:|---:|---:|---:|
+| main | hybrid only, 11 min | **no** (no heat, no graph) | 45, 72.5 to 73.0 | 109, 55.0 to 55.5 | 0.5170 | 1,327, 4.6 to 4.9 (IVF) |
+| HV1 | hybrid only, 18 min | **yes** (ef 148, about 13 min build) | 84 to 88, 50.0 to 53.7 | 224 to 226, 28.1 to 28.3 | 0.5171 | 3,053 to 3,176, 3.9 to 4.0 |
+| main (control) | plain vector, 15 min | yes | 81 to 83, 53.8 to 54.7 | 208 to 214, 29.9 to 30.6 | 0.5133 | 3,102 to 3,155, 4.3 to 4.4 |
+
+- **Pass:** hybrid CPU-ms at 16 clients is **1.95 times lower** than main under the same hybrid-only traffic (55.1 to 28.2), above the 1.6 bar, and nDCG@10 differs by 0.0001 (bar 0.005). The graph promoted and calibrated under hybrid-only traffic (320 samples, paired recall 0.953 against IVF 0.961). One client: 1.36 times lower CPU and 1.9 times the q/s.
+- **The gain is the graph, and HV1 is what lets hybrid-only traffic earn it.** The control row shows main with a graph warmed by plain vector queries already serves hybrid legs at 30 CPU-ms; HV1 gets there with no vector-only traffic at all.
+- **Plain vector did not regress:** with the graph ready on both builds, 3.9 to 4.0 CPU-ms (HV1) against 4.3 to 4.4 (control); the difference is within the noise between runs.
+- The hybrid CPU here (55 on main) is about twice H3's 27 because this box runs the BM25 leg on 6 pinned cores with the vector leg on IVF; the ratio is the number to read.
+- Heating took about 18 minutes (10-minute dwell, then a 13-minute build) before the graph was usable.
