@@ -413,6 +413,9 @@ const RECORD_HEADER: usize = 8;
 const BLOCK_META: usize = 52;
 /// Decoded term records kept per reader before the memo is reset.
 const MEMO_TERMS: usize = 16384;
+/// Term handles a reader remembers (see `term_ids`): a query looks up a few dozen terms, and 1,024
+/// entries are about 64 KiB per reader, small enough that the reader's charge ignores them.
+const LOOKUP_MEMO: usize = 1024;
 const TAIL: u64 = 64 * 1024;
 /// Windows whose posting blocks a prefetching search reads in its first batch.
 const FIRST_WINDOWS: usize = 24;
@@ -940,8 +943,33 @@ pub struct SearchMetrics {
     pub windows_pruned: usize,
     /// Rows scored after allowed-row filtering.
     pub rows_scored: usize,
-    /// Only for [`SegmentReader::window_bounds`]: every window's score bound.
+    /// Every window's score bound, for [`SegmentReader::window_bounds`] and for a shared search
+    /// that was asked for them (see `bounded`). An empty vector means every window scores 0.
     pub window_bounds: Vec<f64>,
+    /// Whether `window_bounds` was asked for and is known: a search that ends without computing
+    /// the bounds (a selective mask scored directly) leaves it false.
+    pub bounded: bool,
+}
+
+/// What a staged round knows about the clause it listed first, used to skip windows of the clause
+/// it lists second. A row that the first clause has not listed scores at most `caps[window]` there
+/// (a score a window's rows cannot exceed, no higher than the first clause's list floor), so a
+/// window in which no row can reach the total the round needs holds no row that matters.
+pub struct WindowGate<'a> {
+    /// The first clause's score cap for rows of each window; a window past the end has cap 0.
+    pub caps: &'a [f64],
+    /// Whether a row of this clause with score at most `bound` (second argument), whose other
+    /// clause scores at most `cap` (first argument), can still total enough to matter. It must be
+    /// monotone in both arguments.
+    pub keeps: &'a (dyn Fn(f64, f64) -> bool + Sync),
+}
+impl WindowGate<'_> {
+    fn cap(&self, window: usize) -> f64 {
+        self.caps.get(window).copied().unwrap_or(0.0)
+    }
+    fn keeps(&self, cap: f64, bound: f64) -> bool {
+        (self.keeps)(cap, bound)
+    }
 }
 
 /// A monotone score floor for one top-k query over disjoint live segments.
@@ -1034,12 +1062,43 @@ impl SearchThreshold {
     }
 }
 
+/// What a shared search adds to its threshold.
+#[derive(Clone, Copy)]
+enum Extra<'a> {
+    Plain,
+    /// Also report every window's bound.
+    Bounds,
+    /// Skip windows and rows the gate rules out.
+    Gate(&'a WindowGate<'a>),
+}
+
 enum SearchMode<'a> {
     Demand,
     Prefetched,
-    Shared(&'a SearchThreshold),
+    Shared(&'a SearchThreshold, Extra<'a>),
     /// Stop once every window's bound is known, and return the bounds.
     Windows,
+}
+
+/// Postings the small-term bound pass prefetches ahead. Each posting's row length and row bound are
+/// random reads over arrays of hundreds of kilobytes, which miss cache; a hint far enough ahead
+/// hides most of the latency (round H3 measured the optimum flat from 10 to 16 postings, and worse
+/// at 24, where hinted lines start to evict each other).
+const PREFETCH_AHEAD: usize = 16;
+
+/// A nonfaulting L1 hint for the cache line holding `address`. It never dereferences a value, so
+/// every address is acceptable.
+#[inline(always)]
+fn prefetch_line<T>(address: *const T) {
+    // SAFETY: the instruction is a hint and cannot fault.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        std::arch::asm!("prfm pldl1keep, [{address}]", address = in(reg) address, options(readonly, nostack, preserves_flags));
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_prefetch(address.cast(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = address;
 }
 
 fn search_floor(
@@ -1065,7 +1124,6 @@ struct SearchTerm {
     weight: TermWeight,
     prefix: bool,
     postings: Vec<Option<Postings>>,
-    spans: Vec<(u32, u32)>,
     bounds: crate::scratch::Windows,
     small: bool,
     dense: Option<Arc<DenseFrequencies>>,
@@ -1078,41 +1136,13 @@ impl SearchTerm {
             weight,
             prefix,
             postings: Vec::new(),
-            spans: Vec::new(),
             bounds: Default::default(),
             small: false,
             dense: None,
         }
     }
 
-    fn cache_windows(&mut self, windows: usize) {
-        if self.dense.is_some() {
-            return;
-        }
-        // Sweep the ordered blocks once instead of binary-searching each term's
-        // directory again during planning, fetching, candidate selection, and scoring.
-        let (mut first, mut last) = (0, 0);
-        let meta = &self.meta;
-        self.spans = (0..windows)
-            .map(|w| {
-                while first < meta.blocks.len() && (meta.blocks[first].last as usize) < w * BLOCK {
-                    first += 1;
-                }
-                last = last.max(first);
-                while last < meta.blocks.len()
-                    && (meta.blocks[last].first as usize) < (w + 1) * BLOCK
-                {
-                    last += 1;
-                }
-                (first as u32, last as u32)
-            })
-            .collect();
-    }
-
     fn span(&self, window: usize) -> Range<usize> {
-        if let Some(&(first, last)) = self.spans.get(window) {
-            return first as usize..last as usize;
-        }
         let blocks = &self.meta.blocks;
         blocks.partition_point(|b| (b.last as usize) < window * BLOCK)
             ..blocks.partition_point(|b| (b.first as usize) < (window + 1) * BLOCK)
@@ -1423,6 +1453,10 @@ pub struct SegmentReader {
     /// Directly addressable frequencies of the dense terms this reader has seen often (memory-only).
     dense: std::sync::RwLock<BTreeMap<u64, Arc<DenseFrequencies>>>,
     dense_select: std::sync::Mutex<DenseSelection>,
+    /// Handles of the terms looked up before, so a repeated term skips the dictionary: a query
+    /// looks each of its terms up in every segment several times (a list search, then masked
+    /// scores of the rows it found). Reset when it holds `LOOKUP_MEMO` terms.
+    term_ids: std::sync::Mutex<std::collections::HashMap<Box<str>, Option<u64>>>,
 }
 
 fn check_block(
@@ -1752,6 +1786,7 @@ impl SegmentReader {
                 },
                 dense: Default::default(),
                 dense_select: Default::default(),
+                term_ids: Default::default(),
                 saturation: Default::default(),
                 bounds_dirty: Default::default(),
             });
@@ -1784,6 +1819,7 @@ impl SegmentReader {
                 subwords: Default::default(),
                 dense: Default::default(),
                 dense_select: Default::default(),
+                term_ids: Default::default(),
                 saturation: Default::default(),
                 bounds_dirty: Default::default(),
             });
@@ -1851,6 +1887,7 @@ impl SegmentReader {
             subwords: Default::default(),
             dense: Default::default(),
             dense_select: Default::default(),
+            term_ids: Default::default(),
             saturation: Default::default(),
             bounds_dirty: Default::default(),
         })
@@ -2260,6 +2297,7 @@ impl SegmentReader {
             },
             dense: Default::default(),
             dense_select: Default::default(),
+            term_ids: Default::default(),
             saturation: Default::default(),
             bounds_dirty: Default::default(),
         })
@@ -2435,6 +2473,27 @@ impl SegmentReader {
     }
     /// Dictionary handles of exact terms, reading only the chunks that hold them.
     async fn lookup(&self, texts: &[&str]) -> io::Result<Vec<Option<u64>>> {
+        let known: Vec<Option<Option<u64>>> = {
+            let memo = self.term_ids.lock().unwrap();
+            texts.iter().map(|t| memo.get(*t).copied()).collect()
+        };
+        if known.iter().all(Option::is_some) {
+            return Ok(known.into_iter().flatten().collect());
+        }
+        let found = self.lookup_dictionary(texts).await?;
+        let mut memo = self.term_ids.lock().unwrap();
+        if texts.len() > LOOKUP_MEMO {
+            return Ok(found);
+        }
+        if memo.len() + texts.len() > LOOKUP_MEMO {
+            memo.clear();
+        }
+        for (text, id) in texts.iter().zip(&found) {
+            memo.insert((*text).into(), *id);
+        }
+        Ok(found)
+    }
+    async fn lookup_dictionary(&self, texts: &[&str]) -> io::Result<Vec<Option<u64>>> {
         match &self.dictionary {
             Dictionary::Whole(map) => Ok(texts.iter().map(|t| map.get(t)).collect()),
             Dictionary::Chunked { entries, .. } => {
@@ -2692,7 +2751,50 @@ impl SegmentReader {
             params,
             threshold.k,
             allowed,
-            SearchMode::Shared(threshold),
+            SearchMode::Shared(threshold, Extra::Plain),
+        )
+        .await
+        .map(|(hits, _)| hits)
+    }
+    /// [`Self::search_prefetched_shared`], also returning every window's score bound (`None` when
+    /// the search ended without computing them; an empty vector means every window scores 0).
+    pub async fn search_prefetched_shared_bounds(
+        &self,
+        query: &Query,
+        stats: &CorpusStats,
+        params: &FtsParams,
+        allowed: Option<&RoaringBitmap>,
+        threshold: &SearchThreshold,
+    ) -> io::Result<(Vec<SearchHit>, Option<Vec<f64>>)> {
+        let (hits, metrics) = self
+            .search_internal(
+                query,
+                stats,
+                params,
+                threshold.k,
+                allowed,
+                SearchMode::Shared(threshold, Extra::Bounds),
+            )
+            .await?;
+        Ok((hits, metrics.bounded.then_some(metrics.window_bounds)))
+    }
+    /// [`Self::search_prefetched_shared`] skipping every window and row that `gate` rules out.
+    pub async fn search_prefetched_gated(
+        &self,
+        query: &Query,
+        stats: &CorpusStats,
+        params: &FtsParams,
+        allowed: Option<&RoaringBitmap>,
+        threshold: &SearchThreshold,
+        gate: &WindowGate<'_>,
+    ) -> io::Result<Vec<SearchHit>> {
+        self.search_internal(
+            query,
+            stats,
+            params,
+            threshold.k,
+            allowed,
+            SearchMode::Shared(threshold, Extra::Gate(gate)),
         )
         .await
         .map(|(hits, _)| hits)
@@ -2799,14 +2901,21 @@ impl SegmentReader {
         mode: SearchMode<'_>,
     ) -> io::Result<(Vec<SearchHit>, SearchMetrics)> {
         let prefetch = !matches!(mode, SearchMode::Demand);
-        let threshold = if let SearchMode::Shared(threshold) = mode {
-            Some(threshold)
-        } else {
-            None
+        let (threshold, extra) = match mode {
+            SearchMode::Shared(threshold, extra) => (Some(threshold), extra),
+            _ => (None, Extra::Plain),
         };
+        let gate = match extra {
+            Extra::Gate(gate) => Some(gate),
+            _ => None,
+        };
+        let want_bounds = matches!(extra, Extra::Bounds);
         params.validate().map_err(|e| input(&e))?;
         self.ensure_lengths().await?;
-        let mut metrics = SearchMetrics::default();
+        let mut metrics = SearchMetrics {
+            bounded: want_bounds,
+            ..Default::default()
+        };
         if k == 0 || query.tokens.is_empty() {
             return Ok((Vec::new(), metrics));
         }
@@ -2939,6 +3048,22 @@ impl SegmentReader {
                 }
             }
             metrics.rows_scored = scores.touched().len();
+            if want_bounds {
+                // Every row's exact score is known, so a window's bound is its best row.
+                metrics.window_bounds = vec![0.0; windows];
+                for &row in scores.touched() {
+                    let w = row as usize / BLOCK;
+                    metrics.window_bounds[w] =
+                        metrics.window_bounds[w].max(f64::from(scores[row as usize]));
+                }
+                // The caller compares these with sums that `masked_scores` rebuilds in
+                // another order, so they carry the same upward margin as the main path.
+                for bound in &mut metrics.window_bounds {
+                    if *bound > 0.0 {
+                        *bound *= margin;
+                    }
+                }
+            }
             let floor = search_floor(&heap, k, threshold);
             for &row in scores.touched() {
                 if floor.is_some_and(|floor| f64::from(scores[row as usize]) < floor) {
@@ -2968,6 +3093,7 @@ impl SegmentReader {
             && query.prefix().is_none()
             && direct_mask(rows, self.docs)
         {
+            metrics.bounded = false;
             return self
                 .search_allowed_rows(&mut terms, rows, k, &saturation, threshold, &mut metrics)
                 .await
@@ -2978,9 +3104,8 @@ impl SegmentReader {
         } else {
             0
         });
-        for term in &mut terms {
-            term.cache_windows(cached_windows);
-        }
+        let mut small_best =
+            crate::scratch::Windows::take(if row_bounds.is_empty() { 0 } else { windows });
         for term in &mut terms {
             let mut best = crate::scratch::Windows::take(windows);
             if let Some(dense) = &term.dense {
@@ -2998,12 +3123,32 @@ impl SegmentReader {
                     *bound += value;
                 }
             } else if term.small {
-                for postings in term.postings.iter().flatten() {
-                    for &(row, tf) in postings.iter() {
+                let blocks: Vec<&[(u32, u32)]> =
+                    term.postings.iter().flatten().map(|p| &p[..]).collect();
+                let ahead = PREFETCH_AHEAD;
+                for (j, postings) in blocks.iter().enumerate() {
+                    for (i, &(row, tf)) in postings.iter().enumerate() {
+                        let at = i + ahead;
+                        let next = if at < postings.len() {
+                            Some(postings[at])
+                        } else {
+                            blocks
+                                .get(j + 1)
+                                .and_then(|b| b.get(at - postings.len()))
+                                .copied()
+                        };
+                        if let Some((r2, _)) = next {
+                            prefetch_line(lengths.as_ptr().wrapping_add(r2 as usize));
+                            prefetch_line(row_bounds.as_ptr().wrapping_add(r2 as usize));
+                        }
                         let score =
                             term.weight
                                 .score_cached(tf, lengths[row as usize], &saturation);
-                        row_bounds.add(row, score);
+                        let total = row_bounds.add(row, score);
+                        // A row's total only grows as terms add to it, so the largest total
+                        // seen in a window is the largest final total there.
+                        small_best[row as usize / BLOCK] =
+                            small_best[row as usize / BLOCK].max(f64::from(total));
                         best[row as usize / BLOCK] =
                             best[row as usize / BLOCK].max(f64::from(score));
                     }
@@ -3082,32 +3227,34 @@ impl SegmentReader {
         let dense_bounds = bounds.clone();
         // Known sparse terms must co-occur at a row, rather than at unrelated
         // maxima in the same window. This tightens the bound before any dense read.
-        if !row_bounds.is_empty() {
-            // Only touched rows can be nonzero: fold those instead of every row.
-            let mut maxima = crate::scratch::Windows::take(windows);
-            for &row in row_bounds.touched() {
-                let w = row as usize / BLOCK;
-                maxima[w] = maxima[w].max(f64::from(row_bounds[row as usize]));
-            }
-            for &row in row_bounds.touched() {
-                let w = row as usize / BLOCK;
-                bounds[w] += std::mem::take(&mut maxima[w]);
-            }
+        for (bound, &best) in bounds.iter_mut().zip(small_best.iter()) {
+            *bound += best;
         }
-        if bounds_only {
+        if bounds_only || want_bounds {
             metrics.window_bounds = bounds
                 .iter()
                 .enumerate()
                 .map(|(w, b)| (b + f64::from(prefix_windows[w])) * margin)
                 .collect();
-            return Ok((Vec::new(), metrics));
+            if bounds_only {
+                return Ok((Vec::new(), metrics));
+            }
         }
+        // A gate drops, up front, the windows in which no row can reach the total the round
+        // needs: the floor the round fixed is checked first, since most windows fall under it.
+        let start_floor = search_floor(&heap, k, threshold);
         let mut order = Ranked::new(
             bounds
                 .into_iter()
                 .enumerate()
                 .map(|(w, b)| (w, (b + f64::from(prefix_windows[w])) * margin))
-                .filter(|(_, b)| *b > 0.0)
+                .filter(|(w, b)| {
+                    *b > 0.0
+                        && gate.is_none_or(|gate| {
+                            start_floor.is_none_or(|floor| *b >= floor)
+                                && gate.keeps(gate.cap(*w), *b)
+                        })
+                })
                 .collect(),
         );
         let mut next = 0;
@@ -3319,6 +3466,16 @@ impl SegmentReader {
                                         + f64::from(prefix_windows[window]))
                                         * margin
                                         >= floor
+                            })
+                            && gate.is_none_or(|gate| {
+                                row_bounds.is_empty()
+                                    || gate.keeps(
+                                        gate.cap(window),
+                                        (f64::from(row_bounds[row as usize])
+                                            + dense_bounds[window]
+                                            + f64::from(prefix_windows[window]))
+                                            * margin,
+                                    )
                             })
                         {
                             competitive[count] = row;

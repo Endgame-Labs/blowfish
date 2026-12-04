@@ -4965,3 +4965,99 @@ async fn filtered_queries_count_as_heat() {
     e.0.hot_graph.entries.lock().unwrap().clear();
     e.0.hot_graph.banks.lock().unwrap().clear();
 }
+
+/// A hybrid request of two ANN legs (the fixture has no text, so a second vector leg stands in for
+/// the BM25 one: the graph sees only the vector legs either way), each asking for `leg` rows.
+fn hybrid_body(vectors: &[Vec<f32>], a: usize, b: usize, leg: usize) -> Value {
+    json!({
+        "queries": [
+            {"rank_by": ["vector", "ANN", vectors[a]], "limit": leg},
+            {"rank_by": ["vector", "ANN", vectors[b]], "limit": leg},
+        ],
+        "rerank_by": ["RRF"],
+        "limit": 10,
+    })
+}
+fn hybrid_ids(response: &bf_types::QueryResponse) -> Vec<String> {
+    serde_json::to_value(&response.results.as_ref().expect("fused result")[0].rows)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].to_string())
+        .collect()
+}
+
+/// Round HV1: a hybrid request's vector leg is graph traffic. A namespace queried only by hybrid
+/// requests heats, banks its leg's vector, and is served by the graph, like a plain vector query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hybrid_vector_leg_heats_banks_and_is_served_like_a_plain_query() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let hybrid = |i: usize| -> QueryRequest {
+        serde_json::from_value(hybrid_body(&vectors, i, i + 1, 50)).unwrap()
+    };
+    // The graph picks the leg out of the request, and only an approximate vector leg.
+    let request = hybrid(3);
+    let leg = graph_leg(&request);
+    assert!(matches!(leg.rank_by, Some(RankBy::Vector { .. })) && leg.total() == Some(50));
+    // A plain query is its own leg.
+    let plain = vector_query(&vectors[0]);
+    assert!(std::ptr::eq(graph_leg(&plain), &plain));
+    // The fixture's graph is ready and calibrated: the hybrid request is served by it.
+    assert!(e.0.hot_graph.serves("hot", &state, &request));
+    let trial = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+    let context = read_cache::ReadContext {
+        hot_graph: Some(trial.clone()),
+        ..read_cache::ReadContext::new(e.0.read_cache.clone())
+    };
+    let walked = read_cache::scope(
+        context,
+        crate::indexed::execute(&e.0.store, &state, &request, &e.0.config, false),
+    )
+    .await
+    .unwrap();
+    assert!(
+        trial.used_graph(),
+        "the graph never answered the hybrid leg"
+    );
+    // The fused answer agrees with the exhaustive one (the graph is approximate).
+    let exact = e.query_exhaustive("hot", hybrid(3)).await.unwrap();
+    let (got, want) = (hybrid_ids(&walked), hybrid_ids(&exact));
+    assert_eq!(got.len(), want.len());
+    let shared = got.iter().filter(|id| want.contains(id)).count();
+    assert!(shared >= 9, "{shared} of 10 fused rows match exhaustive");
+    // Strong reads take the same path.
+    let mut strong = hybrid(5);
+    strong.consistency = bf_types::Consistency::Strong;
+    let strong = e.query("hot", strong).await.unwrap();
+    assert_eq!(strong.results.unwrap()[0].rows.as_ref().unwrap().len(), 10);
+
+    // Hybrid-only traffic earns the heat and the bank with no plain query in sight.
+    e.0.hot_graph.entries.lock().unwrap().clear();
+    e.0.hot_graph.banks.lock().unwrap().clear();
+    assert!(e.0.hot_graph.entries.lock().unwrap().is_empty());
+    for i in 0..20 {
+        e.query("hot", hybrid(i)).await.unwrap();
+    }
+    let rate =
+        e.0.hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|h| h.rate)
+            .fold(0., f64::max);
+    assert!(rate > 0., "hybrid traffic left no heat");
+    assert!(
+        !e.0.hot_graph
+            .banked("hot", "vector", state.created_at)
+            .is_empty(),
+        "hybrid traffic banked no query for calibration"
+    );
+    drop(held);
+}

@@ -1618,7 +1618,10 @@ async fn sum_finish(
     }
     let mut n = sum_text::first_list(k, plan.loose());
     // Whether rounds are staged (see `SharedRound`): the same for every round of the query.
-    let staged = segments.len() > 1 && plan.shares() && sum_text::first_shared_list(k).is_some();
+    let mut staged = segments.len() > 1
+        && plan.shares()
+        && segments.iter().all(|s| s.can_stage(&plan))
+        && sum_text::first_shared_list(k).is_some();
     if staged {
         n = sum_text::first_shared_list(k);
     }
@@ -1650,7 +1653,7 @@ async fn sum_finish(
             let round = sum_text::SharedRound::new(&plan, segments.len(), 1, list, k, tail_totals);
             futures::future::try_join_all(segments.iter().map(|s| {
                 let (plan, round) = (&plan, &round);
-                async move { s.shared_round(plan, round).await.map(Some) }
+                async move { s.shared_round(state, plan, round).await.map(Some) }
             }))
             .await?
         } else {
@@ -1726,6 +1729,13 @@ async fn sum_finish(
             .await;
         }
         n = sum_text::next_list(list, plan.docs.iter().any(|d| d.stream.is_some()));
+        if shared && !plan.docs.is_empty() {
+            // A staged round bounds a row-wise term by its attribute's largest value, which cannot
+            // prove an answer the term rivals the text in. The ladder's streams list the rows with
+            // the largest values instead, so a failed staged round hands the query to the ladder.
+            staged = false;
+            n = sum_text::first_list(k, plan.loose());
+        }
         // Several streams that no depth the ladder reaches can make enough (boosts that offset each
         // other, so every row stays near the same total) would only repeat rounds the scan then
         // repeats: go straight to it.
@@ -1832,7 +1842,9 @@ async fn parallel_round(
                     let segment = &segments[i];
                     async move {
                         match round {
-                            Some(round) => segment.shared_round(plan, round).await.map(Some),
+                            Some(round) => {
+                                segment.shared_round(skeleton, plan, round).await.map(Some)
+                            }
                             None => segment.candidates(skeleton, plan, list, k, streams).await,
                         }
                     }

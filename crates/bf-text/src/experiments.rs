@@ -233,7 +233,7 @@ fn query_msmarco() {
                     &params,
                     10,
                     None,
-                    SearchMode::Shared(&threshold),
+                    SearchMode::Shared(&threshold, Extra::Plain),
                 ))
                 .unwrap();
                 hits.extend(found.into_iter().map(|mut h| {

@@ -29,15 +29,17 @@ impl Rows {
         Self(rows)
     }
 
-    pub(crate) fn add(&mut self, row: u32, score: f32) {
-        if score == 0.0 {
-            return;
-        }
+    /// Add `score` to the row's total, and return the total.
+    pub(crate) fn add(&mut self, row: u32, score: f32) -> f32 {
         let value = &mut self.0.values[row as usize];
+        if score == 0.0 {
+            return *value;
+        }
         if *value == 0.0 {
             self.0.touched.push(row);
         }
         *value += score;
+        *value
     }
 
     pub(crate) fn touched(&self) -> &[u32] {
