@@ -5,6 +5,8 @@
 use super::quant::Codes;
 use rayon::prelude::*;
 
+pub(super) const PACKED_WORDS: usize = 16;
+
 /// Mean of the dequantized rows. Checks cancellation between row blocks.
 pub(super) fn mean(
     codes: &Codes,
@@ -171,6 +173,44 @@ impl Bits {
     pub(super) fn distance(&self, a: &[u64], id: u32) -> f32 {
         f32::from(hamming(a, self.row(id)))
     }
+    /// Copy the codes of a repeated filter into contiguous storage, in the given node order.
+    pub(super) fn gather(&self, nodes: &[u32]) -> Self {
+        let mut words = Vec::with_capacity(nodes.len() * self.per);
+        for &node in nodes {
+            words.extend_from_slice(self.row(node));
+        }
+        Self {
+            words,
+            per: self.per,
+        }
+    }
+    pub(super) fn packed_distances(
+        &self,
+        signs: &[u64],
+        start: usize,
+        count: usize,
+        mut emit: impl FnMut(u16),
+    ) {
+        let end = start + count;
+        #[cfg(target_arch = "aarch64")]
+        let start = if self.per == PACKED_WORDS
+            && let Ok(query) = <&[u64; PACKED_WORDS]>::try_from(signs)
+        {
+            let (rows, _) = self.words.as_chunks::<PACKED_WORDS>();
+            let (batches, tail) = rows[start..end].as_chunks::<4>();
+            for rows in batches {
+                for distance in hamming_four(query, rows) {
+                    emit(distance);
+                }
+            }
+            end - tail.len()
+        } else {
+            start
+        };
+        for i in start..end {
+            emit(self.hamming(signs, i as u32));
+        }
+    }
     /// Hamming distance between a query's signs and a row.
     pub(super) fn hamming(&self, query: &[u64], id: u32) -> u16 {
         hamming(query, self.row(id))
@@ -178,6 +218,34 @@ impl Bits {
     pub(super) fn prefetch(&self, id: u32) {
         let row = self.row(id);
         super::quant::prefetch_lines(row.as_ptr().cast(), row.len() * 8);
+    }
+}
+
+/// Four full 1,024-bit distances sharing the query loads and pairwise reductions.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn hamming_four(query: &[u64; PACKED_WORDS], rows: &[[u64; PACKED_WORDS]; 4]) -> [u16; 4] {
+    use std::arch::aarch64::*;
+
+    // SAFETY: NEON is baseline on aarch64. Each 16-byte load stays inside its code.
+    unsafe {
+        let mut sums = [vdupq_n_u8(0); 4];
+        for i in (0..PACKED_WORDS).step_by(2) {
+            let q = vld1q_u8(query.as_ptr().add(i).cast());
+            for (sum, row) in sums.iter_mut().zip(rows) {
+                let r = vld1q_u8(row.as_ptr().add(i).cast());
+                *sum = vaddq_u8(*sum, vcntq_u8(veorq_u8(q, r)));
+            }
+        }
+        // Eight byte popcounts add to at most 64. The first pairwise add fits in a byte,
+        // and the remaining pairwise adds use u16 lanes.
+        let first = vpaddlq_u8(vpaddq_u8(sums[0], sums[1]));
+        let last = vpaddlq_u8(vpaddq_u8(sums[2], sums[3]));
+        let pairs = vpaddq_u16(first, last);
+        let totals = vpadd_u16(vget_low_u16(pairs), vget_high_u16(pairs));
+        let mut out = [0; 4];
+        vst1_u16(out.as_mut_ptr(), totals);
+        out
     }
 }
 
@@ -199,6 +267,31 @@ mod tests {
             assert_eq!(hamming(&a, &b), hamming_generic(&a, &b), "len {len}");
         }
         assert_eq!(hamming(&[u64::MAX; 64], &[0; 64]), 4096);
+    }
+    #[test]
+    fn packed_distances_keep_order_across_batches_and_tails() {
+        let words = (0..10)
+            .flat_map(|row| {
+                (0..PACKED_WORDS).map(move |word| match row {
+                    0 => u64::MAX,
+                    1 => 0,
+                    _ => (1u64 << row) | (1u64 << (word + 17)),
+                })
+            })
+            .collect();
+        let bits = Bits::from_words(words, PACKED_WORDS);
+        let nodes = [3, 4, 1, 7, 0, 6, 5, 2, 8, 9];
+        let packed = bits.gather(&nodes);
+        let query = [u64::MAX; PACKED_WORDS];
+        for (start, end) in [(0, 10), (1, 9), (3, 9), (4, 4)] {
+            let mut actual = Vec::new();
+            packed.packed_distances(&query, start, end - start, |d| actual.push(d));
+            let expected: Vec<_> = nodes[start..end]
+                .iter()
+                .map(|&node| hamming_generic(&query, bits.row(node)))
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
     #[test]
     fn hamming_distance_tracks_cosine_on_centered_codes() {

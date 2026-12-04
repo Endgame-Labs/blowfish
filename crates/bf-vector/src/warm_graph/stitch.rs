@@ -301,6 +301,20 @@ impl Stitch {
         live: &[Option<&RoaringBitmap>],
         scratch: &mut HotScratch,
     ) -> Result<(Vec<Candidate>, usize)> {
+        self.candidates_with_stop(graphs, query, ef, count, live, scratch, |_| false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn candidates_with_stop(
+        &self,
+        graphs: &[&HotGraph],
+        query: &[f32],
+        ef: usize,
+        count: usize,
+        live: &[Option<&RoaringBitmap>],
+        scratch: &mut HotScratch,
+        mut stop: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<Candidate>, usize)> {
         let hub = graphs[0];
         if graphs.len() != self.starts.len() + 1 || live.len() != graphs.len() {
             return Err(Error::InvalidInput(
@@ -388,7 +402,7 @@ impl Stitch {
                     graphs[t].codes.prefetch(id - self.starts[t - 1])
                 }
             },
-            |_| {},
+            |hit| stop(hit.id),
             Some(screen),
         );
         let mut out = Vec::with_capacity(count);

@@ -27,11 +27,13 @@ use vamana::LINKS;
 pub use vamana::{Pass, PassProfile, Plan};
 /// Bytes of one flat link row.
 const LINK_ROW: usize = LINKS * 4;
+/// Minimum rows in a parallel scan chunk or a separately packed scan.
+const MIN_SCAN_CHUNK: usize = 8192;
 
 /// Rows of one scan chunk: the allowed rows split over two chunks per pool thread, but never
 /// below 8,192 rows, so a small scan stays on one thread and pays no fan-out.
 fn scan_chunk(allowed: usize, threads: usize) -> usize {
-    allowed.div_ceil(threads.max(1) * 2).max(8192)
+    allowed.div_ceil(threads.max(1) * 2).max(MIN_SCAN_CHUNK)
 }
 
 fn check(cancelled: &(impl Fn() -> bool + Sync)) -> Result<()> {
@@ -80,6 +82,7 @@ pub struct HotScratch(navigation::Scratch);
 pub struct HotScanRows {
     graph: Weak<binary::Bits>,
     nodes: Vec<u32>,
+    packed: Option<binary::Bits>,
 }
 /// Which rows win the ties at the screen's Hamming cutoff.
 enum Ties {
@@ -166,15 +169,35 @@ impl HotGraph {
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         self.validate_scan(query, count)?;
         let nodes = self.allowed_nodes(allowed);
-        self.scan_nodes(query, count, keep, &nodes, true, parallel)
+        self.scan_nodes(query, count, keep, &nodes, None, parallel)
     }
     /// Prepare the nodes selected by the tier-row bitmap for repeated scans of this graph.
     pub fn scan_rows(&self, allowed: &RoaringBitmap) -> HotScanRows {
+        self.scan_rows_with_codes(allowed, false)
+    }
+    /// Upper bound on the extra bytes held when the prepared scan packs its sign codes.
+    /// Zero for small filters and layouts that use the graph's existing codes.
+    pub fn scan_code_bytes(&self, allowed: u64) -> u64 {
+        if cfg!(target_arch = "aarch64")
+            && self.codes.dims == binary::PACKED_WORDS * u64::BITS as usize
+            && allowed >= MIN_SCAN_CHUNK as u64
+        {
+            allowed.saturating_mul((binary::PACKED_WORDS * size_of::<u64>()) as u64)
+        } else {
+            0
+        }
+    }
+    /// Prepare the ordered nodes and optionally pack their sign codes into contiguous storage.
+    /// Use `scan_code_bytes` to account for the copy before building it.
+    pub fn scan_rows_with_codes(&self, allowed: &RoaringBitmap, pack: bool) -> HotScanRows {
         let mut nodes = self.allowed_nodes(allowed);
         nodes.sort_unstable();
+        let packed = (pack && self.scan_code_bytes(nodes.len() as u64) > 0)
+            .then(|| self.bits.gather(&nodes));
         HotScanRows {
             graph: Arc::downgrade(&self.bits),
             nodes,
+            packed,
         }
     }
     fn allowed_nodes(&self, allowed: &RoaringBitmap) -> Vec<u32> {
@@ -207,7 +230,7 @@ impl HotGraph {
                 "scan rows belong to another graph".into(),
             ));
         }
-        self.scan_nodes(query, count, keep, &rows.nodes, false, parallel)
+        self.scan_nodes(query, count, keep, &rows.nodes, Some(rows), parallel)
     }
     fn validate_scan(&self, query: &[f32], count: usize) -> Result<()> {
         crate::distance::validate(query, self.dims)?;
@@ -222,7 +245,7 @@ impl HotGraph {
         count: usize,
         keep: usize,
         nodes: &[u32],
-        row_ordered: bool,
+        prepared: Option<&HotScanRows>,
         parallel: bool,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         let chunk = if parallel {
@@ -230,7 +253,7 @@ impl HotGraph {
         } else {
             usize::MAX
         };
-        self.scan_chunked(query, count, keep, nodes, row_ordered, chunk)
+        self.scan_chunked(query, count, keep, nodes, prepared, chunk)
     }
     /// [`Self::scan`] with the allowed rows split into chunks of `chunk` rows, screened and
     /// rescored on the current rayon pool. The result does not depend on `chunk`: the screen's
@@ -242,7 +265,7 @@ impl HotGraph {
         count: usize,
         keep: usize,
         ids: &[u32],
-        row_ordered: bool,
+        prepared: Option<&HotScanRows>,
         chunk: usize,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         let rotated = rabitq::RaBitQ::new(query.len(), 42)?.rotate(&vectors::normalized(query));
@@ -256,17 +279,25 @@ impl HotGraph {
         // Stage one: Hamming distance of every allowed row, with a histogram per chunk.
         let (distances, histograms): (Vec<Vec<u16>>, Vec<Vec<usize>>) = if screen {
             let signs = self.bits.query(&rotated);
+            let packed = prepared.and_then(|rows| rows.packed.as_ref());
             ids.par_chunks(chunk)
-                .map(|part| {
+                .enumerate()
+                .map(|(index, part)| {
                     let mut distance = Vec::with_capacity(part.len());
                     let mut histogram = vec![0usize; self.codes.dims + 1];
-                    for (i, &id) in part.iter().enumerate() {
-                        if let Some(&next) = part.get(i + AHEAD) {
-                            self.bits.prefetch(next);
-                        }
-                        let d = self.bits.hamming(&signs, id);
+                    let mut record = |d: u16| {
                         histogram[d as usize] += 1;
                         distance.push(d);
+                    };
+                    if let Some(packed) = packed {
+                        packed.packed_distances(&signs, index * chunk, part.len(), record);
+                    } else {
+                        for (i, &id) in part.iter().enumerate() {
+                            if let Some(&next) = part.get(i + AHEAD) {
+                                self.bits.prefetch(next);
+                            }
+                            record(self.bits.hamming(&signs, id));
+                        }
                     }
                     (distance, histogram)
                 })
@@ -288,7 +319,7 @@ impl HotGraph {
                 cutoff += 1;
             }
             let mut wanted = keep - below;
-            let ties = if row_ordered {
+            let ties = if prepared.is_none() {
                 Ties::Quotas(
                     histograms
                         .iter()
@@ -414,6 +445,38 @@ impl HotGraph {
         // One graph is a stitch with no deltas: the same walk as a plan of several tiers.
         let (hits, evaluations) =
             Stitch::single().candidates_with_norms(&[self], query, ef, count, &[live], scratch)?;
+        Ok((
+            hits.into_iter().map(|(_, row, norm)| (row, norm)).collect(),
+            evaluations,
+        ))
+    }
+
+    /// Walk at the supplied beam and stop after expanding the requested number of allowed rows.
+    /// The stop takes effect after the current expansion and only once the beam is full.
+    pub fn filtered_candidates_with_norms(
+        &self,
+        query: &[f32],
+        ef: usize,
+        count: usize,
+        allowed: &RoaringBitmap,
+        expansions: usize,
+        scratch: &mut HotScratch,
+    ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
+        let mut remaining = expansions.max(count);
+        let (hits, evaluations) = Stitch::single().candidates_with_stop(
+            &[self],
+            query,
+            ef,
+            count,
+            &[Some(allowed)],
+            scratch,
+            |node| {
+                if allowed.contains(self.rows[node as usize]) {
+                    remaining = remaining.saturating_sub(1);
+                }
+                remaining == 0
+            },
+        )?;
         Ok((
             hits.into_iter().map(|(_, row, norm)| (row, norm)).collect(),
             evaluations,
@@ -718,11 +781,11 @@ mod tests {
         for q in (0..10).map(|i| &source[i * 211]) {
             for keep in [10, 50, 600, 1100] {
                 let whole = graph
-                    .scan_chunked(q, 10, keep, &prepared.nodes, false, usize::MAX)
+                    .scan_chunked(q, 10, keep, &prepared.nodes, Some(&prepared), usize::MAX)
                     .unwrap();
                 for chunk in [1, 7, 64, 333, 1499] {
                     let split = graph
-                        .scan_chunked(q, 10, keep, &prepared.nodes, false, chunk)
+                        .scan_chunked(q, 10, keep, &prepared.nodes, Some(&prepared), chunk)
                         .unwrap();
                     assert_eq!(whole.1, split.1);
                     assert_eq!(whole.0.len(), split.0.len());
@@ -755,7 +818,7 @@ mod tests {
         let prepared = graph.scan_rows(&allowed);
         for chunk in [1, 2, 4, usize::MAX] {
             let (hits, scanned) = graph
-                .scan_chunked(&query, 3, 3, &prepared.nodes, false, chunk)
+                .scan_chunked(&query, 3, 3, &prepared.nodes, Some(&prepared), chunk)
                 .unwrap();
             assert_eq!(scanned, 7);
             assert_eq!(

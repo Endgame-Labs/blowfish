@@ -28562,3 +28562,195 @@ The ship bar was at least 1.3× on BM25 limit 10 at 16 clients with no shape und
 **Not a lever:** the segment count does not explain the 3× gap to Qdrant. Most of the BM25 cost (about 35 M of 40 to 60 M instructions at limit 10) is independent of it.
 
 **One finding for later:** `default_max_segment_rows` charges every namespace the vector-compaction memory per row, so text-only namespaces stop at about 90,000 rows and a 7 GiB server leaves H4's 30 to 43 segments. It makes BM25 limit 10 about 1.2× more expensive in instructions than a 12-segment layout (52 against 41 M). If that ever matters, deriving the cap from the namespace's schema (no vector means a far smaller per-row cost) is the smallest change, and it would need to be checked against limit 50 and the boost shapes, which got worse with larger segments here.
+
+## Round F5 — warm filtered vector search on NB1 (EC2)
+
+NB1 has 1,000,000 multilingual Wikipedia embedding rows at 1,024 dimensions.
+Blowfish used f16 cosine, 32 installed slabs, probe 48, eventual consistency, `top_k: 10`,
+and `include_attributes: ["id"]`. The baseline was main v0.1.131 at `abefa30`.
+Both engines ran on one on-demand `m7gd.2xlarge` in us-west-2. Servers used CPUs 0–5,
+and 16 HTTP clients used CPUs 6–7. The main and production Blowfish servers had 16 GiB
+cgroup limits, and Qdrant had a 12 GiB limit. Blowfish builds targeted Neoverse V1 and kept
+frame pointers. The clients pre-encoded the 500 query vectors and synchronized after opening
+their connections. An initial driver encoded each repetition after the scheduled start
+and understated throughput. All tabulated timing uses the corrected driver.
+
+### Main profile
+
+Each counter run sent 20,000 queries. Separate cycle profiles captured 32,000 queries per
+filter. The diagnostic arm replayed the 500 queries on an independently built graph with
+the same index inputs and measured graph invocations. A recall sample or retry can add
+an invocation beyond the 500 client requests.
+
+| Filter | Allowed rows | q/s | p50 / p90 at 16 clients (ms) | M cycles/query | M instructions/query | Recall@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 51,035 | 2,300 | 6.93 / 8.09 | 6.07 | 11.08 | 0.9998 |
+| `lang = de` | 200,000 | 1,416 | 11.49 / 13.38 | 10.19 | 28.01 | 0.9986 |
+| `bucket < 10` | 11,057 | 3,547 | 4.40 / 5.60 | 3.74 | 5.19 | 1.0000 |
+| `len_bucket < 50` | 500,000 | 1,309 | 10.47 / 14.21 | 10.99 | 13.40 | 0.9966 |
+| Unfiltered | 1,000,000 | 4,614 | 3.23 / 3.85 | 2.94 | 3.25 | 0.9924 |
+
+| Filter and path | Diagnostic invocations | Median rows screened | Median rows rescored | `keep` or beam |
+| --- | ---: | ---: | ---: | --- |
+| `bucket < 50`, scan | 502 | 51,035 | 2,000 | keep 2,000 |
+| `lang = de`, pilot | 502 | 1,899 | 663 | beam 64 |
+| `lang = de`, scan after pilot | 390 | 200,000 | 2,000 | keep 2,000 |
+| `lang = de`, walk after pilot | 112 | 9,195 | 3,039 | median beam 420, range 400–1,280 |
+| `bucket < 10`, scan | 501 | 11,057 | 2,000 | keep 2,000 |
+| `len_bucket < 50`, walk | 518 | 14,061 | 4,374 | beam 800 |
+
+The scans and full walks shortlist 30 rows for exact f16 reranking. The German pilot
+routes 77.7% of its invocations to the scan. Median Hamming cutoffs for the two bucket
+scans and the German scan were 463, 488, and 454 bits, respectively. Any prefix of
+192–256 query-selected bits is too short to reject a row with the exact partial-mismatch
+bound. The mini-IVF and coarse-centroid proposals would need a bound in Hamming space
+that certifies an omitted bucket cannot contain a kept row. A fixed probe fraction, or
+a binomial cutoff on rescoring, supplies no such guarantee.
+
+The cycle breakdown weights `perf record` samples by their reported periods. Inline
+frames and source locations identify the scan and walk stages. Mask includes building
+or looking up the eligible bitmap. Selection includes the Hamming boundary and shortlist
+selection on scans, and ordered-beam maintenance on walks. Exact rerank includes
+reading and decoding candidate vectors. Hydration covers fetching returned IDs.
+Kernel and other retain samples without a reliable stage assignment.
+
+| Filter | Hamming screen | SQ8 rescore | Mask | Selection | Exact rerank | ID hydration | Serialization | HTTP, runtime, and parse | Walk control | Query prep | Kernel | Other |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 39.2% | 5.6% | 0.6% | 11.5% | 22.8% | 0.8% | 0.5% | 7.5% | — | 0.6% | 3.6% | 7.2% |
+| `lang = de` | 48.2% | 10.4% | 0.4% | 7.4% | 15.7% | 0.6% | 0.3% | 4.7% | 2.7% | 0.7% | 2.6% | 6.4% |
+| `bucket < 10` | 15.3% | 7.9% | 1.0% | 13.5% | 35.3% | 1.4% | 0.6% | 10.7% | — | 1.0% | 5.6% | 7.8% |
+| `len_bucket < 50` | 13.6% | 21.5% | 0.4% | 5.8% | 17.0% | 0.6% | 0.3% | 4.7% | 10.5% | 0.7% | 16.5% | 8.5% |
+
+The German and wider bucket scans are the screening targets. The narrow bucket's exact
+rerank consumes more than twice the cycles of its Hamming screen. Mask evaluation,
+hydration, and serialization account for at most 3.0% together on any filter.
+
+### Same-graph trials
+
+Four-row NEON shares each loaded query word across four full binary codes. The sampled
+cutoff variant screens every allowed row and buffers only rows at or below its estimate.
+If fewer than `keep` pass, it repeats with the full histogram. If the buffer fills, its
+`keep`th row supplies a proved upper cutoff. Both paths order Hamming ties by tier row
+and keep the same 2,000 candidates for SQ8. Each trial alternated its own control and
+candidate in three 16,000-request passes per arm. Mode selection ran only in the
+diagnostic build. The two bucket scans and the forced German scan at `top_k: 11` returned
+identical ranked IDs and distances on all 1,500 queries for each scan trial. The mixed
+German `top_k: 10` answers also matched within each pair.
+
+| Trial | Filter | Control q/s | Trial q/s | Ratio | M cycles/query, control / trial | M instructions/query, control / trial |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Sampled cutoff | `bucket < 50` | 2,323 | 2,313 | 1.00 | 5.98 / 6.02 | 10.88 / 10.12 |
+| Sampled cutoff | `lang = de` | 1,309 | 1,462 | 1.12 | 11.07 / 9.86 | 27.39 / 24.21 |
+| Sampled cutoff | `bucket < 10` | 3,222 | 3,040 | 0.94 | 4.08 / 4.35 | 5.32 / 5.57 |
+| Four-row NEON | `bucket < 50` | 2,097 | 2,139 | 1.02 | 6.54 / 6.37 | 11.14 / 8.85 |
+| Four-row NEON | `lang = de` | 1,219 | 1,391 | 1.14 | 11.56 / 10.11 | 27.82 / 20.78 |
+| Four-row NEON | `bucket < 10` | 3,475 | 3,488 | 1.00 | 3.85 / 3.83 | 5.16 / 4.66 |
+| Both scan changes | `bucket < 50` | 2,270 | 2,308 | 1.02 | 6.14 / 6.04 | 10.91 / 8.10 |
+| Both scan changes | `lang = de` | 1,324 | 1,561 | 1.18 | 10.94 / 9.19 | 27.40 / 17.97 |
+| Both scan changes | `bucket < 10` | 3,509 | 3,312 | 0.94 | 3.80 / 4.05 | 5.16 / 4.94 |
+| Walk stops after 75% of expected allowed expansions | `len_bucket < 50` | 1,281 | 1,367 | 1.07 | 11.24 / 10.44 | 13.55 / 12.68 |
+
+The walk kept beam 800 and finished scoring the current node's neighbors before stopping.
+The 75% quota used 300 allowed expansions, derived from 75% of the existing beam's 400
+expected allowed rows at 50% selectivity. Recall@10 was 0.9964 on the control and 0.9952
+with the stop.
+
+Contiguous masks copy each allowed node's 128-byte code in the prepared node order. A
+separate layout interleaves eight rows in SIMD lanes. The selected trial uses contiguous
+rows and loads each 128-bit query word once for four rows. Byte popcounts accumulate
+exactly and widen before the final reductions. All three packed trials preserved the
+scan checks, including the forced German scan.
+
+| Trial | Filter | Control q/s | Trial q/s | Ratio | M cycles/query, control / trial | M instructions/query, control / trial |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Eight rows in SIMD lanes | `bucket < 50` | 1,785 | 2,396 | 1.34 | 7.74 / 5.65 | 11.32 / 8.64 |
+| Eight rows in SIMD lanes | `lang = de` | 1,302 | 1,468 | 1.13 | 10.82 / 9.58 | 28.24 / 20.23 |
+| Eight rows in SIMD lanes | `bucket < 10` | 3,326 | 3,662 | 1.10 | 3.91 / 3.55 | 5.39 / 4.79 |
+| Contiguous, per-row NEON | `bucket < 50` | 2,316 | 2,642 | 1.14 | 5.99 / 5.10 | 11.08 / 10.06 |
+| Contiguous, per-row NEON | `lang = de` | 1,420 | 1,550 | 1.09 | 10.17 / 9.24 | 27.89 / 24.29 |
+| Contiguous, per-row NEON | `bucket < 10` | 3,609 | 3,905 | 1.08 | 3.72 / 3.40 | 5.22 / 4.93 |
+| Contiguous, four-row NEON | `bucket < 50` | 2,395 | 2,993 | 1.25 | 5.80 / 4.54 | 11.04 / 7.30 |
+| Contiguous, four-row NEON | `lang = de` | 1,419 | 1,704 | 1.20 | 10.18 / 8.36 | 27.87 / 16.49 |
+| Contiguous, four-row NEON | `bucket < 10` | 3,735 | 4,030 | 1.08 | 3.58 / 3.27 | 5.19 / 4.38 |
+| Walk stops at 50% of expected allowed expansions | `len_bucket < 50` | 1,308 | 1,490 | 1.14 | 11.00 / 9.58 | 13.54 / 11.96 |
+| Walk stops at 62.5% of expected allowed expansions | `len_bucket < 50` | 1,324 | 1,453 | 1.10 | 10.89 / 9.85 | 13.53 / 12.34 |
+
+The stricter walks kept beam 800. The 50% stop fell from 0.9968 to 0.9942 recall@10,
+outside the 0.002 bound. The 62.5% stop held 0.9954 and gained 10% throughput. The 75%
+stop left a larger recall margin and was sufficient for the broad-filter guard.
+The eight-lane control had lower throughput and more cycles per query than the later controls.
+The production confirmation uses a fresh control alongside the selected implementation.
+
+At matched `ef=185` on one graph, the unfiltered ID-only guard for the scan-only change
+was 5,586 versus 5,548 q/s (0.993×), with 2.85 versus 2.87 million instructions per query
+and 0.9910 recall@10 on both arms. The beam was 185 before and after all six
+24,000-request passes.
+
+### Same-box Qdrant comparison
+
+Qdrant 1.20.0 used the NB1 loader's f16 cosine vectors, HNSW with `m=16` and
+`ef_construct=100`, and payload indexes built before loading. Both engines used the
+same query vectors and truth. Qdrant throughput is the median of three 24,000-request
+passes for each selected ef. The first measured setting over 0.95 was faster on all
+four filters. The last column shows the higher-recall comparison at the sweep's
+maximum ef. The recall figures remain distinct even there.
+
+| Filter | First Qdrant ef with recall ≥ 0.95 | Qdrant recall and q/s | Blowfish / Qdrant q/s | Qdrant ef 1,024 recall and q/s |
+| --- | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 64 | 0.9690, 3,672 | 0.63× | 0.9990, 676 |
+| `lang = de` | 128 | 0.9706, 1,999 | 0.71× | 0.9970, 383 |
+| `bucket < 10` | 128 | 0.9778, 4,304 | 0.82× | 0.9978, 1,095 |
+| `len_bucket < 50` | 128 | 0.9638, 2,007 | 0.65× | 0.9964, 371 |
+
+At the first measured setting over 0.99, Qdrant ran at 1,699 q/s and recall 0.9968
+for `bucket < 50`, 646 q/s and recall 0.9944 for German, 3,073 q/s and recall 0.9916
+for `bucket < 10`, and 677 q/s and recall 0.9936 for `len_bucket < 50`.
+
+### Production confirmation
+
+The first pair used release builds without diagnostics and the contiguous four-row scan
+alone. Throughput rose from 2,345 to 3,086 q/s for `bucket < 50` (1.316×), from 1,392
+to 1,720 for German (1.236×), and from 3,478 to 3,852 for `bucket < 10` (1.108×).
+Each bucket scan and the forced German scan returned the same ordered IDs and distances
+as main across all 500 queries per filter. The broad walk fell from 1,290 to 1,252 q/s
+(0.970×), then from 1,270 to 1,190 (0.937×) with a fresh warmup. Its beam was 800
+throughout. The repeated run retired 13.401 versus 13.455 million instructions per query
+but used 11.315 versus 12.073 million cycles. In a separate same-graph control, switching
+the packed scan on and off left the broad walk on the same code path, and its median
+throughput still varied by 5.3%. This round could not isolate the source of that
+variance. The broad-filter guard ruled out shipping the scan-only arm on those results.
+
+The second pair combines the four-row scan with the 75% walk stop. Each filter ran
+three alternating 24,000-request passes per arm after a 3,000-request warmup. These
+are medians of the separate passes with 16 clients. The Qdrant sweep above ran on the
+same instance in a separate window.
+
+| Filter | Main q/s | F5 q/s | F5 / main | M cycles/query, main / F5 | M instructions/query, main / F5 | Recall@10, main / F5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 1,877.6 | 2,551.8 | 1.359× | 7.473 / 5.364 | 11.086 / 6.852 | 0.9998 / 0.9998 |
+| `lang = de` | 1,206.2 | 1,427.4 | 1.183× | 11.988 / 9.996 | 28.007 / 15.049 | 0.9988 / 0.9986 |
+| `bucket < 10` | 2,953.6 | 3,358.5 | 1.137× | 4.576 / 3.997 | 5.195 / 4.277 | 1.0000 / 1.0000 |
+| `len_bucket < 50`, `ef=800` | 1,252.4 | 1,281.4 | 1.023× | 11.480 / 11.176 | 13.402 / 12.375 | 0.9964 / 0.9952 |
+| Unfiltered `["id"]`, same graph, `ef=185` | 5,173.7 | 5,184.4 | 1.002× | 2.610 / 2.569 | 2.854 / 2.850 | 0.9910 / 0.9910 |
+
+The unfiltered row uses the combined diagnostic modes on one graph. Both arms held
+`ef=185` throughout their six 24,000-request passes. The two production builds had
+independently calibrated unfiltered beams of 232 and 185 and ran at 4,556 and 5,237 q/s,
+respectively. The matched-beam row is the throughput guard.
+
+The 500-query scan digests matched for `bucket < 50` (`45eaa7ce4491`), `bucket < 10`
+(`b844fb2d9b6e`), and German forced to scan at `top_k: 11` (`afc26056b878`). The
+`top_k: 10` German mix includes walk results from two independently built graphs and
+changed by 0.0002 recall. Same-graph scan trials preserved the mixed results as well.
+The broad walk used a quota of 300 allowed expansions and could stop once its original
+beam was full. Recall fell by 0.0012. All four production filter runs returned the
+requested number of rows in the 500-query quality checks.
+
+Packing applies to AArch64 warm graphs with 1,024-bit padded codes and at least one
+8,192-row scan chunk. It reserves 128 extra bytes per allowed row under the existing
+memory cap. At most four masks of up to one quarter of a graph each stay in the cache,
+and an evicted mask held by a query retains its reservation. If the copy does not fit,
+the cache can use the ordered node list alone. The walk stop derives its quota from
+the full beam and the fraction of allowed rows. It applies to single-graph filtered
+walks above one third and up to three quarters allowed. Its recall was measured on
+NB1's 50% filter. No persisted format or configuration changed.

@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+- **Repeated warm vector filters pack sign codes for four-row NEON scans on AArch64.** The scan keeps the same shortlist and tie order, and broad filtered walks can stop after expanding enough allowed rows at their original beam. NB1 throughput at 16 clients rose 36% for `bucket < 50` and 18% for `lang = de`. See [Round F5](docs/benchmarks.md#round-f5--warm-filtered-vector-search-on-nb1-ec2).
+
 ## [0.1.131] - 2026-12-04
 
 ### Changed
