@@ -602,6 +602,18 @@ impl Engine {
                 Rows::Json { bytes, count }
             }
         };
+        // Which shapes the typed path answers (a filtered or projected query that misses it
+        // shows in the general path's counters instead).
+        static SHAPES: std::sync::OnceLock<[metrics::Counter; 3]> = std::sync::OnceLock::new();
+        SHAPES.get_or_init(|| {
+            ["ids", "projected", "filtered"]
+                .map(|shape| metrics::counter!("blowfish_typed_queries_total", "shape" => shape))
+        })[match (shape.filter.is_some(), shape.columns.is_empty()) {
+            (true, _) => 2,
+            (false, false) => 1,
+            (false, true) => 0,
+        }]
+        .increment(1);
         static INLINE: std::sync::OnceLock<metrics::Counter> = std::sync::OnceLock::new();
         INLINE
             .get_or_init(
