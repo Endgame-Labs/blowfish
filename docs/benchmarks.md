@@ -27820,3 +27820,57 @@ q/s share 61 percent of Qdrant's, p50 within 1.1 times), and BM25 on MS MARCO wi
 - The 12 to 13 GiB RSS on the hybrid server (against 5 to 6.5 GiB in NB2) was not investigated (see the note under the table).
 
 Cost: one m7gd.2xlarge on demand for about 3.3 hours (about $2). The instance, key pair, security group, and S3 prefix `tmp/pl2` are deleted.
+
+## Round SF1: the typed ID path takes `include_attributes: ["id"]`: 2.08 times the q/s at 16 clients (eventual), and the same answers
+
+`bench/nq/measure.py`, which produced PL2's warm NQ rows, sends `"include_attributes": ["id"]`. The typed ID-only path
+(`ids_path.rs`) matched only a missing `include_attributes` or `false`, so every such query ran the general path: a request clone,
+a `Document` per hit, the general evaluator, and a JSON DOM. `plain_shape` now also takes a list whose names are all `id`
+(`["id"]`, `[]`, and `["id", "id"]`). The general path returns the same rows for these (its projection always puts `id` first, and
+`id` is a valid name), so nothing else changes. A list with any other name (`["id", "group"]`, `["$dist"]`, an unknown name) and
+`true` still go to the general path, which also reports the errors. I found no other common shape that misses the path for no
+reason: `top_k` with no filter is what the path serves already, and `filters`, `limit`, `offset`, `group_by`, and the rest need
+the general evaluator.
+
+**Tests.** `typed_ids_path_is_byte_identical_to_the_general_path` now compares the two paths byte for byte for `["id"]`, `[]`, and
+`["id", "id"]`, and again for `["id"]` under strong, eventual, and explicit eventual consistency; the sole-writer test sends `["id"]`
+too. The declines for `["id", "group"]`, `["$dist"]`, and an unknown name are asserted.
+
+**Box.** One on-demand `m7gd.2xlarge` (Ubuntu 24.04 arm64, us-west-2), about 1.2 instance-hours. NQ, 2,681,468 rows, the retained
+fixture's store copied to a prefix of its own, on S3, defaults (`multi_writer`), `BLOWFISH_ANN_NPROBE=48`, server on CPUs 0 to 5 in a
+24 GiB scope, clients on CPUs 6 and 7. Baseline is origin/main (`fbdf46d`, v0.1.126); candidate is the same tree plus this
+change, both built with `target-cpu=neoverse-v1` and run one after the other on the same box and store. Each server was heated with four
+closed-loop clients until its graph was usable (`bench/players/sf1_ids.sh`; raw results in `bench/players/results/sf1/`). q/s is the median
+of three runs of the first 2,000 NQ queries (top_k 10) at each client count; p50 is one client over 1,000 warm queries.
+
+| Consistency | Clients | q/s, v0.1.126 | q/s, this change | Ratio | p50 ms, before / after |
+| --- | ---: | ---: | ---: | ---: | --- |
+| eventual | 1 | 673 | 1,333 | 1.98 | 1.3 / 0.7 |
+| eventual | 4 | 2,301 | 4,707 | 2.05 | |
+| eventual | 16 | 3,581 | 7,452 | **2.08** | |
+| strong | 1 | 82.6 | 81.1 | 0.98 | 10.4 / 10.4 |
+| strong | 4 | 329 | 329 | 1.00 | |
+| strong | 16 | 1,150 | 1,286 | 1.12 | |
+
+The bar (1.15 times the q/s at 16 clients, eventual) is passed by a wide margin. Strong queries are unchanged at one and four clients:
+the roughly 9 ms bucket probe dominates and the path saves only the general path's CPU. At 16 clients the three runs are noisy (1,098 to
+1,200 before, 1,059 to 1,346 after).
+
+**Server CPU per query** (the server process's user plus system time from `/proc`, over a whole run of 2,000 queries, divided by 2,000). It
+includes the graph's background work and idle time between runs, so read it as an upper bound that shrinks as the run gets
+busier. Eventual: 6.9 before and 4.9 after at 1 client, 5.0 and 3.8 at 4, 4.9 and 4.2 at 16 (3.2 against 5.2 over the 2,000
+latency queries). Strong: 4.7 and 4.5, 2.6 and 2.1, 1.9 and 1.5. I did not measure it with `perf stat`.
+
+**Answers.** The graph is built separately on each server, so two servers' answers are not comparable: the digests of all 3,452 NQ
+queries differ between the two arms (and between two runs of one server, before and after its graph went live). The comparison that
+holds is on one server and one graph (`sf1_same_graph.sh`, on the candidate): a request forced onto the general path (a
+`distance_metric` field the typed path declines) against the typed path, for `["id"]`, `[]`, and no list, eventual and strong. On the settled graph all eight
+combinations, over two rounds, give one digest (`e5aab5bf`), and so do the four eventual combinations
+before it. Strong answers shifted once during the first round, while the graph went live (three digests), so those cannot be compared. The unit tests above
+are the byte-for-byte check.
+
+**wal_probe flake.** `exists_switching_between_cheap_and_tick_paths_never_misses_an_acknowledged_write` asserted that the tick path ran at
+least once, which depends on scheduling under load. It now forces one tick-path probe first (a crowd waiting, the cheap path off) and
+asserts that the tick state was set, then runs the same race as before. It passed 3 of 3 alone.
+
+Cleanup: the instance was terminated, and the key pair, security group, and `tmp/sf1/` prefix were deleted.

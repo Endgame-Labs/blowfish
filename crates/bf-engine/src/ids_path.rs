@@ -48,10 +48,13 @@ fn plain_shape(request: &QueryRequest) -> Option<(&str, &[f32], usize)> {
         return None;
     };
     let k = request.top_k?;
-    let ids_only = matches!(
-        request.include_attributes,
-        None | Some(IncludeAttributes::All(false))
-    );
+    // `["id"]` (and `[]`, and `["id", "id"]`) project the ID the response always has, so they
+    // answer as no attribute does; any other name returns a column and takes the general path.
+    let ids_only = match &request.include_attributes {
+        None | Some(IncludeAttributes::All(false)) => true,
+        Some(IncludeAttributes::Names(names)) => names.iter().all(|name| name == "id"),
+        Some(IncludeAttributes::All(true)) => false,
+    };
     (ids_only
         && (1..=256).contains(&k)
         && request.limit.is_none()
