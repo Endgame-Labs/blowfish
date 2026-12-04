@@ -1562,7 +1562,7 @@ async fn filtered_scan_hides_shadowed_rows_inside_the_allowed_set() {
 /// null on some rows and missing on others, and a name that sorts before `id`.
 fn attribute_columns(id: usize) -> serde_json::Map<String, Value> {
     let mut row = serde_json::Map::new();
-    if id % 5 != 0 {
+    if !id.is_multiple_of(5) {
         row.insert(
             "title".into(),
             json!(format!(
