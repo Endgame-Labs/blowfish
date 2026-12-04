@@ -51,7 +51,7 @@ struct Counting {
     wal_active: AtomicUsize,
     wal_max_active: AtomicUsize,
     /// Downloads of WAL payload objects.
-    payload_reads: AtomicUsize,
+    wal_body_reads: Mutex<Vec<String>>,
 }
 impl fmt::Display for Counting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -265,8 +265,8 @@ impl ObjectStore for Counting {
             },
         ));
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if !opts.head && path.as_ref().contains("/wal-data/") {
-            self.payload_reads.fetch_add(1, Ordering::SeqCst);
+        if !opts.head && path.as_ref().contains("/wal/") {
+            self.wal_body_reads.lock().unwrap().push(path.to_string());
         }
         if opts.head
             && path.as_ref().contains("/wal/")
@@ -1389,10 +1389,10 @@ async fn manifest_republication_keeps_the_resident_tail() {
     engine.index_namespace("gc", true).await.unwrap();
     write(1000, 1000).await.unwrap();
     engine.index_namespace("gc", true).await.unwrap();
-    // An unindexed tail, big enough to live in its own payload object.
+    // Slot 3 holds the unindexed tail.
     write(2000, 1000).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    backend.payload_reads.store(0, Ordering::SeqCst);
+    backend.wal_body_reads.lock().unwrap().clear();
     let removed = engine.collect_garbage("gc").await.unwrap();
     assert!(removed > 0, "garbage collection published nothing");
     let request =
@@ -1401,8 +1401,11 @@ async fn manifest_republication_keeps_the_resident_tail() {
     let result = engine.query("gc", request).await.unwrap();
     assert_eq!(result.result.rows.as_ref().unwrap()[0]["id"], 2500);
     write(3000, 10).await.unwrap();
-    let payload_reads = backend.payload_reads.load(Ordering::SeqCst);
-    assert_eq!(payload_reads, 0, "the tail was downloaded again");
+    let wal = bf_wal::Wal::new(engine.storage().clone(), "gc").unwrap();
+    assert!(
+        !backend.wal_body_reads.lock().unwrap().contains(&wal.key(3)),
+        "the tail was downloaded again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1680,7 +1683,7 @@ async fn maintenance_file_replacements_do_not_download_the_known_wal_tail() {
     file.key = "ns/maintenance/docs-replacement.bfc".into();
     storage.create_unique(&file.key, bytes).await.unwrap();
     wal.publish_fenced(seq, m.indexer_epoch, &m).await.unwrap();
-    backend.payload_reads.store(0, Ordering::SeqCst);
+    backend.wal_body_reads.lock().unwrap().clear();
     let result = engine
         .query(
             "maintenance",
@@ -1690,9 +1693,8 @@ async fn maintenance_file_replacements_do_not_download_the_known_wal_tail() {
         .await
         .unwrap();
     assert_eq!(result.result.rows.unwrap()[0]["id"], 1500);
-    assert_eq!(
-        backend.payload_reads.load(Ordering::SeqCst),
-        0,
+    assert!(
+        !backend.wal_body_reads.lock().unwrap().contains(&wal.key(2)),
         "an immutable-file replacement must retain the resident overlay"
     );
 }

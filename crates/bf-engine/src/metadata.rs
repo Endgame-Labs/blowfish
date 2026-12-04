@@ -9,6 +9,9 @@ struct Settings {
     read_only: bool,
     pinning: Option<Value>,
 }
+#[derive(Default)]
+pub(super) struct SettingsCache(std::sync::Mutex<Option<(u64, Arc<Settings>)>>);
+
 impl Engine {
     pub(crate) async fn settings_for_copy(
         &self,
@@ -34,6 +37,18 @@ impl Engine {
     }
 
     async fn settings(&self, ns: &str, incarnation: &str) -> Result<(u64, Settings), ApiError> {
+        let (seq, settings) = self.latest_settings(ns).await?;
+        Ok((
+            seq,
+            if settings.incarnation == incarnation {
+                settings
+            } else {
+                Settings::default()
+            },
+        ))
+    }
+
+    async fn latest_settings(&self, ns: &str) -> Result<(u64, Settings), ApiError> {
         validate_namespace(ns)?;
         let objects = self
             .0
@@ -56,52 +71,77 @@ impl Engine {
         let Some((seq, key)) = latest else {
             return Ok((0, Settings::default()));
         };
-        let settings: Settings =
-            serde_json::from_slice(&self.0.store.get(key).await.map_err(storage_error)?)
-                .map_err(|_| ApiError::new(500, "stored namespace settings are corrupt"))?;
-        Ok((
-            seq,
-            if settings.incarnation == incarnation {
-                settings
-            } else {
-                Settings::default()
-            },
-        ))
+        let settings = serde_json::from_slice(&self.0.store.get(key).await.map_err(storage_error)?)
+            .map_err(|_| ApiError::new(500, "stored namespace settings are corrupt"))?;
+        Ok((seq, settings))
     }
-    pub(crate) async fn check_writable(&self, ns: &str) -> Result<(), ApiError> {
-        // Every write asks. A strong snapshot copies the whole unindexed tail under the state
-        // lock, which a bulk load pays on every request; the namespace's incarnation is all this
-        // needs, and the published state gives it once it is known to be current.
-        let created_at = match self.fresh_state(ns).await? {
-            Some(state) => {
-                // The probe found no newer slot: that is what lets the commit worker skip its
-                // own WAL listing before a write (see `refreshed`), as the snapshot did.
-                if state.refreshed.elapsed() >= std::time::Duration::from_secs(1) {
-                    let handle = self.handle(ns).await?;
-                    let mut current = handle.state.lock().await;
-                    if current.seq == state.seq {
-                        current.refreshed = std::time::Instant::now();
-                    }
-                }
-                state.created_at
+
+    async fn write_settings(
+        &self,
+        ns: &str,
+        cache: &SettingsCache,
+    ) -> Result<Arc<Settings>, ApiError> {
+        let cached = cache.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((seq, settings)) = cached {
+            // Metadata generations are immutable and contiguous across namespace incarnations.
+            match self.0.store.head(&settings_key(ns, seq + 1)).await {
+                Err(bf_storage::Error::NotFound) => return Ok(settings),
+                Err(error) => return Err(storage_error(error)),
+                Ok(_) => {}
             }
-            None => match self.snapshot(ns, &Consistency::Strong).await {
-                Ok((s, _)) => s.created_at,
-                Err(e) if e.status == 404 => return Ok(()),
-                Err(e) => return Err(e),
-            },
+        }
+        let (seq, settings) = self.latest_settings(ns).await?;
+        let settings = Arc::new(settings);
+        let mut cached = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cached.as_ref().is_none_or(|(known, _)| *known < seq) {
+            *cached = Some((seq, settings.clone()));
+        }
+        Ok(settings)
+    }
+
+    pub(super) async fn check_writable(&self, ns: &str, handle: &Handle) -> Result<(), ApiError> {
+        // Validation can reject a request before the WAL's conditional PUT. Refresh the
+        // namespace as before, and read the independent metadata generation in parallel.
+        let (created_at, settings) = tokio::join!(
+            self.writable_incarnation(ns, handle),
+            self.write_settings(ns, &handle.settings),
+        );
+        let Some(created_at) = created_at? else {
+            return Ok(());
         };
-        if self
-            .settings(ns, &created_at.to_rfc3339())
-            .await?
-            .1
-            .read_only
-        {
+        let settings = settings?;
+        if settings.read_only && settings.incarnation == created_at.to_rfc3339() {
             return Err(ApiError::bad(
                 "💔 Writes not permitted. This namespace is read-only.",
             ));
         }
         Ok(())
+    }
+
+    /// Refresh a cold or aging checkpoint, or resolve the incarnation of read-only settings.
+    async fn writable_incarnation(
+        &self,
+        ns: &str,
+        handle: &Handle,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, ApiError> {
+        match self.fresh_state(ns).await? {
+            Some(state) => {
+                // The probe found no newer slot: that is what lets the commit worker skip its
+                // own WAL listing before a write (see `refreshed`), as the snapshot did.
+                if state.refreshed.elapsed() >= std::time::Duration::from_secs(1) {
+                    let mut current = handle.state.lock().await;
+                    if current.seq == state.seq {
+                        current.refreshed = std::time::Instant::now();
+                    }
+                }
+                Ok(Some(state.created_at))
+            }
+            None => match self.snapshot(ns, &Consistency::Strong).await {
+                Ok((s, _)) => Ok(Some(s.created_at)),
+                Err(e) if e.status == 404 => Ok(None),
+                Err(e) => Err(e),
+            },
+        }
     }
     pub(crate) async fn decorate_metadata(
         &self,
@@ -164,7 +204,7 @@ impl Engine {
             if let Some(value) = &pinning {
                 settings.pinning = value.clone();
             }
-            let key = format!("ns/{ns}/metadata/{:020}.json", seq + 1);
+            let key = settings_key(ns, seq + 1);
             match self
                 .0
                 .store
@@ -181,4 +221,8 @@ impl Engine {
         }
         self.metadata(ns).await
     }
+}
+
+fn settings_key(ns: &str, seq: u64) -> String {
+    format!("ns/{ns}/metadata/{seq:020}.json")
 }

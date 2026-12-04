@@ -83,6 +83,7 @@ pub struct WalEntry {
 /// crossover is about 20 MiB. The multipart path pays a create and a complete round trip.
 const WAL_MULTIPART_MIN: usize = 20 << 20;
 const WAL_PART: usize = 5 << 20;
+const LEGACY_INLINE_PAYLOAD_BYTES: usize = 64 << 10;
 impl WalEntry {
     /// A new group-commit entry with a stable identity for ambiguous retries.
     pub fn new(batches: Vec<WriteBatch>) -> Self {
@@ -102,11 +103,13 @@ impl WalEntry {
     pub fn json_len(&self) -> u64 {
         packed::json_len(self)
     }
-    /// The entry's JSON and the encoding version that reads it back: f16 vectors are packed
-    /// when the entry is too large to stay inline and every one of them packs exactly.
+    /// The entry's JSON and its encoding version. Pack larger sets of f16 vectors when every
+    /// vector packs exactly.
     fn to_json(&self) -> Result<(Vec<u8>, u8), Error> {
+        // Preserve the packing cutoff from the legacy writer: it packed vectors only
+        // once their estimated JSON size exceeded the 64 KiB raw inline allowance.
         if !self.tombstone
-            && packed::candidate_bytes(self) > INLINE_PAYLOAD_BYTES
+            && packed::candidate_bytes(self) > LEGACY_INLINE_PAYLOAD_BYTES
             && let Some(packed) = packed::pack_entry(self)
         {
             return Ok((serde_json::to_vec(&packed)?, PACKED_FORMAT_VERSION));
@@ -171,20 +174,44 @@ fn off_reactor<R>(work: impl FnOnce() -> R) -> R {
 fn encode_payload(json: &[u8], version: u8) -> Result<Vec<u8>, Error> {
     // One-shot compression reads the contiguous JSON in place; the streaming encoder copies it
     // through a small buffer, which costs about 20% more on payloads zstd can barely shrink.
-    let compressed = zstd::bulk::compress(json, 3)?;
+    // Round the measured PL1 WAL sizes outward to whole MiB: 5.59 MiB for a 1,000-row
+    // write and up to 5.82 MiB for two grouped 519-row writes. Level 2 trades 7% more
+    // stored bytes on the 1,000-row sample for less compression time in this size range.
+    let level = if (5 << 20..=6 << 20).contains(&json.len()) {
+        2
+    } else {
+        3
+    };
+    let compressed = zstd::bulk::compress(json, level)?;
     let mut out = Vec::with_capacity(compressed.len() + 1);
     out.push(version);
     out.extend_from_slice(&compressed);
     Ok(out)
 }
-// Slot occupancy and retry identities are permanent. Small payloads transition only
-// from inline to redacted; atomic replacement never makes an old slot writable.
+// Slot occupancy and retry identities are permanent. Inline payloads can be redacted to a
+// version 3 record, preserving both the slot and its write ID.
 const SLOT_VERSION: u8 = 3;
-/// Maximum uncompressed entry size stored directly in a commit slot (64 KiB).
-pub const INLINE_PAYLOAD_BYTES: usize = 64 * 1024;
-/// Out-of-line payloads `tail_bounded` fetches at once, at most. 32 reads a 32-entry cold tail's
+const COMPRESSED_SLOT_VERSION: u8 = 4;
+// The original v4 writer could store a 5 MiB body. Keep accepting that size independently
+// of the current writer's inline cap and the storage upload part size.
+const V4_MAX_PAYLOAD_BYTES: u64 = 5 * 1024 * 1024;
+// A v4 header contains only identity, slot, time, and flags. This window covers it in
+// one request, including the five-byte framing, with room for the longest scalar values.
+const SLOT_PREFIX_BYTES: u64 = 256;
+/// Maximum encoded payload in a new commit slot. The U1 68-row PL1 batch occupied
+/// 264 KiB and took 34 ms to PUT, versus 28 ms for the separate slot PUT. Round that
+/// measured workload up in units of the previous writer's 64 KiB inline budget.
+pub const INLINE_PAYLOAD_BYTES: usize =
+    (264 * 1024_usize).next_multiple_of(LEGACY_INLINE_PAYLOAD_BYTES);
+// One current frame, including its maximum header, or one legacy JSON-inline slot.
+// The previous writer allowed 64 KiB of entry JSON, with at most 2x vector expansion
+// if the packing estimate qualified an entry for JSON inlining.
+const SLOT_READ_BYTES: u64 = INLINE_PAYLOAD_BYTES as u64 + SLOT_PREFIX_BYTES;
+/// Payloads `tail_bounded` fetches at once, at most. 32 reads a 32-entry cold tail's
 /// bodies in one round; 16 took two, which cost a cold strong lookup about 35 ms (Round C49).
 const TAIL_FETCH_CONCURRENCY: usize = 32;
+/// A scan can keep one replay wave of maximum-size inline slots without growing with the tail.
+const INLINE_SCAN_BYTES: u64 = TAIL_FETCH_CONCURRENCY as u64 * SLOT_READ_BYTES;
 /// Stored (compressed) payload bytes `tail_bounded` keeps in flight. A single payload larger than
 /// this still proceeds, alone.
 const TAIL_FETCH_BYTES: u64 = 64 * 1024 * 1024;
@@ -207,20 +234,26 @@ struct CommitRecord {
     /// which older readers also ignore (this struct does not deny unknown fields).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payload_bytes: Option<u64>,
+    #[serde(skip)]
+    compressed_inline: Option<CompressedInline>,
 }
-/// The slot encoded in a staged payload key (`wal-data/<20-digit slot>-<write id>.wal`).
+#[derive(Debug, Clone)]
+struct CompressedInline {
+    len: u64,
+    object: bf_storage::ObjectIdentity,
+    body: Option<bytes::Bytes>,
+}
+fn commit_slot(key: &str) -> Option<u64> {
+    let number = key.rsplit('/').next()?.strip_suffix(".wal")?;
+    (number.len() == 20).then(|| number.parse().ok()).flatten()
+}
 /// The last slot of the contiguous run of listed commit records that continues from slot
 /// `after`, or `after` when none does. Keys sort by zero-padded sequence; listed slots at or below
 /// `after` are skipped, and a gap or a stray key ends the run.
 fn listed_run_end(listing: &[bf_storage::ObjectInfo], after: u64) -> u64 {
     let mut run_end = after;
     for object in listing {
-        let listed_seq = object
-            .key
-            .rsplit('/')
-            .next()
-            .and_then(|name| name.strip_suffix(".wal"))
-            .and_then(|n| n.parse::<u64>().ok());
+        let listed_seq = commit_slot(&object.key);
         match listed_seq {
             Some(n) if n == run_end + 1 => run_end = n,
             Some(n) if n <= run_end => {}
@@ -229,6 +262,7 @@ fn listed_run_end(listing: &[bf_storage::ObjectInfo], after: u64) -> u64 {
     }
     run_end
 }
+/// The slot encoded in a staged payload key (`wal-data/<20-digit slot>-<write id>.wal`).
 fn payload_slot(key: &str) -> Option<u64> {
     let (slot, id) = key
         .rsplit('/')
@@ -239,10 +273,12 @@ fn payload_slot(key: &str) -> Option<u64> {
         .then(|| slot.parse().ok())
         .flatten()
 }
-/// Bytes a record's fetch holds in flight: zero when nothing is fetched, its recorded stored size,
-/// or the whole budget when the size is unknown.
+/// Bytes to reserve until replay consumes the payload. Inline compressed bytes count even
+/// when the slot GET already supplied them, bounding how many bodies can decode ahead.
 fn fetch_cost(record: &CommitRecord) -> u64 {
-    if record.tombstone || record.redacted || record.inline.is_some() {
+    if let Some(frame) = &record.compressed_inline {
+        frame.len
+    } else if record.tombstone || record.redacted || record.inline.is_some() {
         0
     } else {
         record.payload_bytes.unwrap_or(TAIL_FETCH_BYTES)
@@ -341,24 +377,19 @@ impl Drop for FetchPermit {
         self.budget.freed.notify_waiters();
     }
 }
-/// A payload body requested from a listing before any commit record confirmed it. It is used only
-/// by a record naming exactly this key, and aborted when dropped.
 struct Speculative {
     size: u64,
-    /// Resolves to the body and the permit paying for it; dropping this drops both at once.
-    task: tokio::task::JoinHandle<(Result<bytes::Bytes, bf_storage::Error>, FetchPermit)>,
+    task: tokio::task::JoinHandle<Option<bytes::Bytes>>,
+    // Keep the reservation if the task fails, so the ordered fallback can use it immediately.
+    _permit: std::sync::Arc<FetchPermit>,
 }
 impl Drop for Speculative {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
-/// Speculative bodies by payload key.
-/// Ordered by key, so by slot: permits are requested in slot order and unused bodies are dropped
-/// by slot.
-type Speculation = std::collections::BTreeMap<String, Speculative>;
-/// Listed payloads started at most, so a huge listed run does not spawn a task per slot.
-const SPECULATIVE_BODIES: usize = 256;
+/// Ordered by slot, then staged object key.
+type Speculation = std::collections::BTreeMap<(u64, String), Speculative>;
 /// Keys kept from the t=0 listing of a namespace's `wal-data/` prefix (one S3 page, so a longer
 /// prefix costs no second request). A longer prefix is truncated, and its listing is not used.
 const PRELIST_KEYS: usize = 999;
@@ -409,7 +440,56 @@ impl CommitRecord {
         bytes.extend(serde_json::to_vec(self)?);
         Ok(bytes)
     }
-    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    // Version 4 is a length-prefixed JSON header followed by the ordinary versioned WAL payload.
+    // The header lets probes and GC identify the slot without decompressing documents.
+    fn encode_compressed(&self, payload: &[u8]) -> Result<bytes::Bytes, Error> {
+        let header = serde_json::to_vec(self)?;
+        let len = u32::try_from(header.len()).map_err(|_| Error::Format)?;
+        if 5 + u64::from(len) > SLOT_PREFIX_BYTES {
+            return Err(Error::Format);
+        }
+        let mut out = Vec::with_capacity(5 + header.len() + payload.len());
+        out.push(COMPRESSED_SLOT_VERSION);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(payload);
+        Ok(out.into())
+    }
+    fn has_inline(&self) -> bool {
+        self.inline.is_some() || self.compressed_inline.is_some()
+    }
+    fn has_external(&self) -> bool {
+        !self.tombstone && !self.redacted && !self.has_inline()
+    }
+    fn decode(
+        bytes: bytes::Bytes,
+        size: u64,
+        object: bf_storage::ObjectIdentity,
+    ) -> Result<Self, Error> {
+        if bytes.first() == Some(&COMPRESSED_SLOT_VERSION) {
+            let (len, _) = bytes
+                .get(1..)
+                .and_then(|s| s.split_first_chunk::<4>())
+                .ok_or(Error::Format)?;
+            let end = 5usize
+                .checked_add(u32::from_be_bytes(*len) as usize)
+                .ok_or(Error::Format)?;
+            let header = bytes.get(5..end).ok_or(Error::Format)?;
+            let mut record: Self = serde_json::from_slice(header)?;
+            let len = size.checked_sub(end as u64).ok_or(Error::Format)?;
+            if record.payload_seq.is_none()
+                || record.tombstone
+                || record.redacted
+                || record.inline.is_some()
+                || record.payload_bytes.is_some()
+                || !(1..=V4_MAX_PAYLOAD_BYTES).contains(&len)
+            {
+                return Err(Error::Format);
+            }
+            let body = (bytes.len() as u64 == size).then(|| bytes.slice(end..));
+            record.compressed_inline = Some(CompressedInline { len, object, body });
+            return Ok(record);
+        }
         if !matches!(bytes.first(), Some(2) | Some(&SLOT_VERSION)) {
             return Err(Error::Format);
         }
@@ -725,21 +805,45 @@ fn record_stage(stage: &'static str, since: std::time::Instant) {
         .record(since.elapsed().as_secs_f64());
 }
 
-/// A payload made durable by `Wal::stage`, awaiting its slot's commit.
-#[derive(Debug, Clone, Copy)]
-pub struct Staged {
-    inline: bool,
-    uploaded: bool,
-    payload_bytes: Option<u64>,
+/// A prepared payload awaiting its slot's commit.
+#[derive(Debug, Clone)]
+pub struct Staged(StagedPayload);
+#[derive(Debug, Clone)]
+enum StagedPayload {
+    Inline(bytes::Bytes),
+    External(Option<u64>),
+    Tombstone,
 }
 impl Staged {
+    /// Whether committing this entry sends a slot referencing an out-of-line payload.
+    pub fn is_external(&self) -> bool {
+        matches!(self.0, StagedPayload::External(_))
+    }
+
     /// A completed upload with an unknown outcome: `discard` attempts the delete regardless.
     /// The caller must wait for an abandoned upload to finish before discarding its payload.
     pub fn maybe_uploaded() -> Self {
-        Self {
-            inline: false,
-            uploaded: true,
-            payload_bytes: None,
+        Self(StagedPayload::External(None))
+    }
+}
+struct LocalPayload {
+    seq: u64,
+    entry: std::sync::Arc<WalEntry>,
+    bytes: u64,
+}
+/// Keeps an in-flight entry available to readers of the same log until it is applied locally.
+pub struct LocalReplay<'a> {
+    wal: &'a Wal,
+    id: Uuid,
+}
+impl Drop for LocalReplay<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.wal.local_payload.lock().expect("local WAL payload");
+        if pending
+            .as_ref()
+            .is_some_and(|p| p.entry.write_id == self.id)
+        {
+            *pending = None;
         }
     }
 }
@@ -748,6 +852,7 @@ impl Staged {
 pub struct Wal {
     store: Storage,
     namespace: String,
+    local_payload: std::sync::Arc<std::sync::Mutex<Option<LocalPayload>>>,
 }
 impl Wal {
     /// The namespace this log belongs to.
@@ -760,7 +865,21 @@ impl Wal {
         Ok(Self {
             store,
             namespace: namespace.into(),
+            local_payload: Default::default(),
         })
+    }
+    /// Let readers sharing this handle reuse an uploaded entry after a slot read confirms its
+    /// identity. One commit worker offers its front entry and retains the guard through replay.
+    pub fn offer_local_replay(
+        &self,
+        seq: u64,
+        entry: std::sync::Arc<WalEntry>,
+        bytes: u64,
+    ) -> LocalReplay<'_> {
+        let id = entry.write_id;
+        *self.local_payload.lock().expect("local WAL payload") =
+            Some(LocalPayload { seq, entry, bytes });
+        LocalReplay { wal: self, id }
     }
     /// Deterministic contiguous-slot object key.
     pub fn key(&self, seq: u64) -> String {
@@ -778,7 +897,7 @@ impl Wal {
             .map(|seq| self.staged_payload_key(seq, record.write_id))
             .unwrap_or_else(|| self.payload_key(record.write_id))
     }
-    /// Attempt a slot. Small entries use one create-only PUT; larger payloads are
+    /// Attempt a slot. Inline entries use one create-only PUT; larger payloads are
     /// durable before the slot's conditional commit.
     /// Callers must catch up and revalidate after `Conflict`.
     pub async fn append(&self, seq: u64, entry: &WalEntry) -> Result<CreateResult, Error> {
@@ -791,57 +910,50 @@ impl Wal {
         let staged = self.stage(seq, entry).await?;
         self.commit(seq, entry, &staged).await
     }
-    /// First half of an append: make the entry's payload durable under a key unique to this
-    /// attempt (nothing references it yet, so readers cannot see it). Small entries stay inline
-    /// in the slot and upload nothing. Staging several slots concurrently and committing them in
-    /// order with `commit` keeps many uploads in flight at once.
+    /// Encode the payload and stage it under a unique key if it exceeds the inline cap.
+    /// Inline payloads stay in memory until `commit`. Staging concurrently and committing
+    /// in order keeps multiple large uploads in flight at once.
     pub async fn stage(&self, seq: u64, entry: &WalEntry) -> Result<Staged, Error> {
         self.store.cached_bucket_format()?;
-        let payload_key = self.staged_payload_key(seq, entry.write_id);
-        let started = std::time::Instant::now();
-        let (json, version) = if entry.tombstone {
-            (vec![], FORMAT_VERSION)
-        } else {
-            off_reactor(|| entry.to_json())?
-        };
-        record_stage("serialize", started);
-        metrics::histogram!("blowfish_wal_uncompressed_bytes").record(json.len() as f64);
-        let inline = !entry.tombstone && json.len() <= INLINE_PAYLOAD_BYTES;
-        let mut uploaded = false;
-        let mut payload_bytes = None;
-        if !entry.tombstone && !inline {
-            let started = std::time::Instant::now();
-            let payload = off_reactor(|| encode_payload(&json, version))?;
-            record_stage("compress", started);
-            let len = payload.len();
-            payload_bytes = Some(len as u64);
-            // The key carries this attempt's UUID, so no other writer can use it: a large
-            // payload goes up as concurrent parts (one PUT stream moves about 5 MB/s).
-            let started = std::time::Instant::now();
-            let result = if len >= WAL_MULTIPART_MIN && self.store.is_conditional() {
-                self.store
-                    .create_unique_sized(&payload_key, payload, WAL_MULTIPART_MIN, WAL_PART)
-                    .await?
-            } else {
-                self.store
-                    .create_with_id(&payload_key, payload, entry.write_id)
-                    .await?
-            };
-            record_stage("payload_put", started);
-            if result == CreateResult::Created {
-                metrics::counter!("blowfish_wal_bytes_written_total").increment(len as u64);
-            }
-            uploaded = true;
+        if entry.tombstone {
+            return Ok(Staged(StagedPayload::Tombstone));
         }
-        Ok(Staged {
-            inline,
-            uploaded,
-            payload_bytes,
-        })
+        let payload = off_reactor(|| {
+            let started = std::time::Instant::now();
+            let (json, version) = entry.to_json()?;
+            record_stage("serialize", started);
+            metrics::histogram!("blowfish_wal_uncompressed_bytes").record(json.len() as f64);
+            let started = std::time::Instant::now();
+            let payload = encode_payload(&json, version)?;
+            record_stage("compress", started);
+            Ok::<_, Error>(payload)
+        })?;
+        let len = payload.len();
+        if len <= INLINE_PAYLOAD_BYTES {
+            return Ok(Staged(StagedPayload::Inline(payload.into())));
+        }
+        // The key carries this attempt's UUID, so large uploads can use concurrent parts.
+        let key = self.staged_payload_key(seq, entry.write_id);
+        let started = std::time::Instant::now();
+        let result = if len >= WAL_MULTIPART_MIN && self.store.is_conditional() {
+            self.store
+                .create_unique_sized(&key, payload, WAL_MULTIPART_MIN, WAL_PART)
+                .await?
+        } else {
+            self.store
+                .create_with_id(&key, payload, entry.write_id)
+                .await?
+        };
+        record_stage("payload_put", started);
+        if result == CreateResult::Created {
+            metrics::counter!("blowfish_wal_bytes_written_total").increment(len as u64);
+        }
+        Ok(Staged(StagedPayload::External(Some(len as u64))))
     }
-    /// Delete a staged payload that will never be committed (a failed or abandoned pipeline slot).
+    /// Delete a staged payload whose slot was never attempted or is known to reference
+    /// a different write. Leave ambiguous commits for the orphan sweep.
     pub async fn discard(&self, seq: u64, entry: &WalEntry, staged: &Staged) -> Result<(), Error> {
-        if staged.uploaded {
+        if staged.is_external() {
             self.store
                 .delete(&self.staged_payload_key(seq, entry.write_id))
                 .await?;
@@ -893,7 +1005,8 @@ impl Wal {
                     self.record(seq).await?.ok_or(Error::Format)?
                 }
             };
-            let referenced = (!record.tombstone && !record.redacted && record.inline.is_none())
+            let referenced = record
+                .has_external()
                 .then(|| self.record_payload_key(&record));
             for key in keys {
                 if referenced.as_ref() != Some(&key) {
@@ -914,18 +1027,25 @@ impl Wal {
         staged: &Staged,
     ) -> Result<CreateResult, Error> {
         self.store.cached_bucket_format()?;
-        let inline = staged.inline;
+        let payload_bytes = match staged.0 {
+            StagedPayload::External(bytes) => bytes,
+            _ => None,
+        };
         let record = CommitRecord {
             write_id: entry.write_id,
             payload_seq: Some(seq),
             committed_at: entry.committed_at,
             tombstone: entry.tombstone,
-            inline: inline.then(|| entry.clone()),
+            inline: None,
             redacted: false,
-            payload_bytes: staged.payload_bytes,
+            payload_bytes,
+            compressed_inline: None,
         };
         let started = std::time::Instant::now();
-        let record = record.encode()?;
+        let record = match &staged.0 {
+            StagedPayload::Inline(payload) => record.encode_compressed(payload)?,
+            _ => record.encode()?.into(),
+        };
         record_stage("slot_encode", started);
         let record_len = record.len();
         let started = std::time::Instant::now();
@@ -950,9 +1070,45 @@ impl Wal {
         Ok(result)
     }
     async fn record(&self, seq: u64) -> Result<Option<CommitRecord>, Error> {
-        match self.store.get(&self.key(seq)).await {
-            Ok(bytes) => {
-                let record = CommitRecord::decode(&bytes)?;
+        self.read_record(seq, SLOT_PREFIX_BYTES).await
+    }
+    async fn replay_record(
+        &self,
+        seq: u64,
+        retained_inline: &std::sync::atomic::AtomicU64,
+    ) -> Result<Option<CommitRecord>, Error> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut record = self.read_record(seq, SLOT_READ_BYTES).await?;
+        if let Some(frame) = record.as_mut().and_then(|r| r.compressed_inline.as_mut())
+            && frame.body.is_some()
+            && retained_inline
+                .try_update(Relaxed, Relaxed, |used| {
+                    let total = used + frame.object.size;
+                    (total <= INLINE_SCAN_BYTES).then_some(total)
+                })
+                .is_err()
+        {
+            // Long scans can still keep every commit header. Fetch overflow bodies in WAL
+            // order under the ordinary replay budget, after establishing the tombstone.
+            frame.body = None;
+        }
+        Ok(record)
+    }
+    async fn read_record(
+        &self,
+        seq: u64,
+        prefix_bytes: u64,
+    ) -> Result<Option<CommitRecord>, Error> {
+        let key = self.key(seq);
+        match self.store.get_prefix(&key, prefix_bytes).await {
+            Ok((mut bytes, size, object)) => {
+                // Legacy inline entries embed their documents in the JSON record itself.
+                if matches!(bytes.first(), Some(2) | Some(&SLOT_VERSION))
+                    && size > bytes.len() as u64
+                {
+                    bytes = self.store.get(&key).await?;
+                }
+                let record = CommitRecord::decode(bytes, size, object)?;
                 if record.payload_seq.is_some_and(|attempt| attempt != seq) {
                     return Err(Error::Format);
                 }
@@ -1001,9 +1157,28 @@ impl Wal {
             }
             return Ok((entry.clone(), json_len(entry)));
         }
-        let bytes = match prefetched {
-            Some(bytes) => bytes,
-            None => match self.store.get(&self.record_payload_key(record)).await {
+        if record.has_external() {
+            // The slot read is authoritative. A pending local write with a different
+            // sequence, identity, or timestamp cannot stand in for its external payload.
+            let local = self
+                .local_payload
+                .lock()
+                .expect("local WAL payload")
+                .as_ref()
+                .filter(|p| {
+                    Some(p.seq) == record.payload_seq
+                        && p.entry.write_id == record.write_id
+                        && p.entry.committed_at == record.committed_at
+                })
+                .map(|p| (p.entry.clone(), p.bytes));
+            if let Some((entry, bytes)) = local {
+                return Ok(((*entry).clone(), bytes));
+            }
+        }
+        let bytes = match (prefetched, &record.compressed_inline) {
+            (Some(bytes), _) => bytes,
+            (None, Some(frame)) => self.inline_body(record, frame).await?,
+            (None, None) => match self.store.get(&self.record_payload_key(record)).await {
                 Ok(bytes) => bytes,
                 Err(bf_storage::Error::NotFound) => return Err(Error::Pruned),
                 Err(e) => return Err(e.into()),
@@ -1025,14 +1200,43 @@ impl Wal {
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(_) => return Err(Error::Format),
         };
-        if entry.write_id != record.write_id || entry.tombstone {
+        if entry.write_id != record.write_id
+            || entry.tombstone
+            || (record.compressed_inline.is_some() && entry.committed_at != record.committed_at)
+        {
             return Err(Error::Format);
         }
         Ok((entry, size))
     }
+    async fn inline_body(
+        &self,
+        record: &CommitRecord,
+        frame: &CompressedInline,
+    ) -> Result<bytes::Bytes, Error> {
+        if let Some(body) = &frame.body {
+            return Ok(body.clone());
+        }
+        let seq = record.payload_seq.ok_or(Error::Format)?;
+        if let Some(body) = self
+            .store
+            .get_suffix_if_unchanged(&self.key(seq), frame.len, &frame.object)
+            .await?
+        {
+            return Ok(body);
+        }
+        // Checkpoint GC may replace the header's object between the two ranged reads.
+        let reloaded = self.record(seq).await?.ok_or(Error::Format)?;
+        if reloaded.write_id != record.write_id || reloaded.committed_at != record.committed_at {
+            return Err(Error::Format);
+        }
+        if reloaded.redacted {
+            return Err(Error::Pruned);
+        }
+        Err(Error::Format)
+    }
     /// Read a slot. A reclaimed pre-tombstone payload returns `Error::Pruned`.
     pub async fn read(&self, seq: u64) -> Result<Option<WalEntry>, Error> {
-        match self.record(seq).await? {
+        match self.read_record(seq, SLOT_READ_BYTES).await? {
             Some(record) => Ok(Some(self.materialize(&record, None).await?)),
             None => Ok(None),
         }
@@ -1057,6 +1261,33 @@ impl Wal {
                 }
             }),
         }
+    }
+    /// Reuse the early payload listing when it finds a run. When the prefix is empty, list the
+    /// commit slots after the checkpoint while the first two slot reads are in flight. Starting
+    /// after the checkpoint keeps old commit fences out of this bounded page.
+    async fn cold_run(
+        &self,
+        after: u64,
+        prelisted: &mut TailListing,
+    ) -> Option<(u64, Vec<bf_storage::ObjectInfo>)> {
+        let payloads = prelisted.wait().await?;
+        if let Some(end) = payload_run_end(&payloads, after) {
+            return Some((end, payloads));
+        }
+        if !payloads.is_empty() {
+            return None;
+        }
+        let (slots, _) = self
+            .store
+            .list_page_after(
+                &format!("ns/{}/wal/", self.namespace),
+                &self.key(after),
+                PRELIST_KEYS,
+            )
+            .await
+            .ok()?;
+        let end = listed_run_end(&slots, after);
+        (end > after.saturating_add(1)).then_some((end, slots))
     }
     /// Replay a contiguous tail after `after`, stopping at the first missing slot.
     /// Tombstones let cold and stale nodes skip safely reclaimed document payloads.
@@ -1085,73 +1316,57 @@ impl Wal {
         prelisted: Option<TailListing>,
     ) -> Result<(Vec<(u64, CommitRecord)>, Speculation), Error> {
         let mut speculation = Speculation::new();
-        let mut previous: Option<tokio::sync::oneshot::Receiver<()>> = None;
+        let retained_inline = std::sync::atomic::AtomicU64::new(0);
         let mut records = vec![];
         let mut seq = after + 1;
         let mut window = 2u64;
         let mut listed = None;
-        let mut listed_payloads = None;
+        let mut listed_bodies = None;
         // The listed run's records, when the listing arrived while the first wave was in flight.
         let mut early_run = None;
-        // The run end a t=0 `wal-data/` listing shows (the highest staged payload slot).
+        // The run end shown by the cold listing.
         let mut hinted: Option<u64> = None;
         let mut prelisted = prelisted;
         'scan: loop {
             let slots = seq..seq + window;
+            let reads = slots.map(|s| self.replay_record(s, &retained_inline));
             let found = if let Some(mut pre) = prelisted.take().filter(|_| records.is_empty()) {
-                // A cold open's `wal-data/` listing began before the manifest. The first wave (the
-                // two slots after the checkpoint) starts now exactly as without it, and the
-                // listing is used as soon as both are in hand: when it arrives first, the commit
-                // records up to its highest staged payload slot, the fence after it, and the
-                // payload bodies are read in this same wave; when the first wave returns first,
-                // the listing is awaited (it is nearly done) and that run is read next, in place
-                // of the 4-slot probe wave and the second listing. A first wave that finds a
-                // missing slot ends the tail and the listing is dropped, so a short tail pays
-                // nothing for it. A listing with no payload past the checkpoint (only inline
-                // entries, or none) is not used: the probes run.
-                let first = futures::future::try_join_all(slots.map(|s| self.record(s)));
+                // Race the first two slot reads with the listing hint. Use the hinted run before
+                // the usual four-slot wave. A miss in the first wave ends a short tail immediately.
+                let first = futures::future::try_join_all(reads);
                 tokio::pin!(first);
-                let lists = pre.wait();
+                let lists = self.cold_run(after, &mut pre);
                 tokio::pin!(lists);
                 tokio::select! {
                     found = &mut first => {
                         let found = found?;
-                        if found.iter().all(Option::is_some) {
-                            let lists = tokio::time::timeout(PRELIST_GRACE, &mut lists)
-                                .await
-                                .ok()
-                                .flatten();
-                            hinted = lists.as_deref().and_then(|l| payload_run_end(l, after));
-                            if hinted.is_some() {
-                                listed_payloads = lists;
-                            }
+                        if found.iter().all(Option::is_some)
+                            && let Ok(Some((end, bodies))) =
+                                tokio::time::timeout(PRELIST_GRACE, &mut lists).await
+                        {
+                            hinted = Some(end);
+                            listed_bodies = Some(bodies);
                         }
                         found
                     }
                     lists = &mut lists => match lists {
-                        Some(lists) => {
-                            let run_end = payload_run_end(&lists, after);
-                            if let Some(run_end) = run_end {
-                                self.start_bodies(
-                                    lists,
-                                    after,
-                                    run_end,
-                                    budget,
-                                    &mut speculation,
-                                    &mut previous,
-                                );
-                                // `seq + 2` is where the first wave ends: the run begins there.
-                                let (found, run) = futures::future::join(
-                                    first,
-                                    self.read_run(seq + 2, run_end, PRELIST_FENCE),
-                                )
-                                .await;
-                                early_run = Some(run);
-                                hinted = Some(run_end);
-                                found?
-                            } else {
-                                first.await?
-                            }
+                        Some((run_end, bodies)) => {
+                            self.start_bodies(
+                                bodies,
+                                after,
+                                run_end,
+                                budget,
+                                &mut speculation,
+                            );
+                            // `seq + 2` is where the first wave ends: the run begins there.
+                            let (found, run) = futures::future::join(
+                                first,
+                                self.read_run(seq + 2, run_end, PRELIST_FENCE, &retained_inline),
+                            )
+                            .await;
+                            early_run = Some(run);
+                            hinted = Some(run_end);
+                            found?
                         }
                         None => first.await?,
                     },
@@ -1159,7 +1374,7 @@ impl Wal {
             } else if window == 4 && records.len() == 2 {
                 let prefix = format!("ns/{}/wal/", self.namespace);
                 let (found, listing, payloads) = futures::future::join3(
-                    futures::future::try_join_all(slots.map(|s| self.record(s))),
+                    futures::future::try_join_all(reads),
                     self.store.list_after(&prefix, &self.key(after)),
                     self.store.list_after(
                         &format!("ns/{}/wal-data/", self.namespace),
@@ -1169,10 +1384,10 @@ impl Wal {
                 )
                 .await;
                 listed = listing.ok();
-                listed_payloads = payloads.ok();
+                listed_bodies = payloads.ok();
                 found?
             } else {
-                futures::future::try_join_all(slots.map(|s| self.record(s))).await?
+                futures::future::try_join_all(reads).await?
             };
             for record in found {
                 match record {
@@ -1201,16 +1416,15 @@ impl Wal {
                         // Start the bodies of the listed payloads in the run now, before the
                         // reads below confirm their slots.
                         self.start_bodies(
-                            listed_payloads.take().into_iter().flatten().collect(),
+                            listed_bodies.take().unwrap_or_default(),
                             after,
                             run_end,
                             budget,
                             &mut speculation,
-                            &mut previous,
                         );
                         // The run's slots, then one more: it confirms where the tail ends or, when
                         // the listing was stale, finds a slot the listing missed.
-                        self.read_run(seq, run_end, fence).await
+                        self.read_run(seq, run_end, fence, &retained_inline).await
                     }
                 };
                 for record in found {
@@ -1237,6 +1451,7 @@ impl Wal {
         from: u64,
         run_end: u64,
         fence: u64,
+        retained_inline: &std::sync::atomic::AtomicU64,
     ) -> Vec<Result<Option<CommitRecord>, Error>> {
         use futures::StreamExt;
         // Results come in slot order; the tail ends at the first missing slot (or error), so
@@ -1244,7 +1459,7 @@ impl Wal {
         // whole run.
         let mut reads = std::pin::pin!(
             futures::stream::iter(from..=run_end.saturating_add(fence))
-                .map(|s| self.record(s))
+                .map(|s| self.replay_record(s, retained_inline))
                 .buffered(64)
         );
         let mut out = Vec::new();
@@ -1257,44 +1472,53 @@ impl Wal {
         }
         out
     }
-    /// Start a body GET for every listed payload in `(after, run_end + 1]`, while the commit
-    /// reads that confirm their slots are still in flight. Bounded like every other fetch.
+    /// Start payload reads while confirming the commit records. Every speculative read reserves
+    /// the listed physical bytes before issuing its GET.
     fn start_bodies(
         &self,
-        payloads: Vec<bf_storage::ObjectInfo>,
+        bodies: Vec<bf_storage::ObjectInfo>,
         after: u64,
         run_end: u64,
         budget: &std::sync::Arc<FetchBudget>,
         speculation: &mut Speculation,
-        previous: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) {
-        for object in payloads {
+        let local_key = self
+            .local_payload
+            .lock()
+            .expect("local WAL payload")
+            .as_ref()
+            .map(|p| self.staged_payload_key(p.seq, p.entry.write_id));
+        for object in bodies {
+            if local_key.as_ref() == Some(&object.key) {
+                continue;
+            }
             let Some(slot) = payload_slot(&object.key) else {
                 continue;
             };
             if slot <= after || slot > run_end + 1 {
                 continue;
             }
-            if speculation.len() >= SPECULATIVE_BODIES {
-                break;
-            }
-            let (wal, budget, key) = (self.clone(), budget.clone(), object.key.clone());
             let size = object.size;
-            // Permits are requested in slot order (each task waits until the previous one
-            // has its permit, or was dropped): the bodies holding the budget are always a
-            // prefix of the unconsumed ones, so the replay's next body is never starved
-            // by later ones waiting to be consumed.
-            let (acquired, next) = tokio::sync::oneshot::channel();
-            let before = previous.replace(next);
+            // Reserve in slot order, before spawning, so an earlier speculative read cannot
+            // wait behind later reads that keep their permits until ordered replay reaches them.
+            let Some(permit) = budget.try_acquire(size) else {
+                break;
+            };
+            let permit = std::sync::Arc::new(permit);
+            let (store, key) = (self.store.clone(), object.key.clone());
+            let task_permit = permit.clone();
             let task = tokio::spawn(async move {
-                if let Some(before) = before {
-                    let _ = before.await;
-                }
-                let permit = budget.acquire(size).await;
-                let _ = acquired.send(());
-                (wal.store.get(&key).await, permit)
+                let _permit = task_permit;
+                store.get(&key).await.ok()
             });
-            speculation.insert(object.key, Speculative { size, task });
+            speculation.insert(
+                (slot, object.key),
+                Speculative {
+                    size,
+                    task,
+                    _permit: permit,
+                },
+            );
         }
     }
     /// Replay at most `max_bytes` of decoded logical WAL entries. Atomic entries
@@ -1428,8 +1652,8 @@ impl Wal {
             // `scan_slots` started, holds a share of one `FetchBudget`: at most
             // `TAIL_FETCH_CONCURRENCY` of them, and their summed stored sizes under
             // `TAIL_FETCH_BYTES` (the first always proceeds). A record without a size (older
-            // releases) counts as the whole budget, so it fetches alone. Inline entries and
-            // tombstones cost nothing.
+            // releases) counts as the whole budget, so it fetches alone. Inline compressed
+            // bodies also reserve a share through ordered decode, with or without another GET.
             //
             // A share is held until the replay has consumed the entry (not merely until the GET
             // finishes), so fetched bodies waiting for their turn count against the budget.
@@ -1450,48 +1674,55 @@ impl Wal {
                     let cost = fetch_cost(record);
                     // Speculative bodies of this slot or an earlier one that this record does not
                     // use (a losing write, a size mismatch) go now, freeing their shares.
-                    let claimed = speculation.remove(&key);
+                    let claimed = speculation.remove(&(seq, key));
                     while speculation
                         .first_key_value()
-                        .is_some_and(|(k, _)| payload_slot(k).is_none_or(|slot| slot <= seq))
+                        .is_some_and(|((slot, _), _)| *slot <= seq)
                     {
                         speculation.pop_first();
                     }
                     // A speculative body counts only for a record whose payload key is exactly
                     // the listed one, and whose recorded size (when it has one) agrees.
-                    let speculative = (cost > 0)
-                        .then_some(claimed)
-                        .flatten()
-                        .filter(|s| record.payload_bytes.is_none_or(|n| n == s.size));
+                    let mut speculative = claimed.filter(|s| {
+                        record.has_external() && record.payload_bytes.is_none_or(|n| n <= s.size)
+                    });
                     let permit = if cost == 0 || speculative.is_some() {
                         None
                     } else {
-                        // This record fetches on its own, so later speculative bodies must not
-                        // hold budget it may need: drop them (a later record then fetches too).
-                        speculation.clear();
                         match budget.try_acquire(cost) {
                             Some(permit) => Some(permit),
-                            None if in_flight.is_empty() => Some(budget.acquire(cost).await),
-                            // Wait for the replay to consume entries and free room.
-                            None => break,
+                            None => {
+                                // Later speculative reads must yield room to this slot.
+                                speculation.clear();
+                                if in_flight.is_empty() {
+                                    Some(budget.acquire(cost).await)
+                                } else {
+                                    // Wait for ordered replay to consume entries.
+                                    break;
+                                }
+                            }
                         }
                     };
                     let (_, record) = pending.next().expect("peeked");
                     in_flight.push_back(async move {
-                        let (body, permit) = match speculative {
-                            // A failed speculative GET (including a payload deleted since the
-                            // listing) falls back to the record's own fetch, under the same share.
-                            Some(mut s) => match (&mut s.task).await {
-                                Ok((Ok(body), permit)) => (Some(body), Some(permit)),
-                                Ok((Err(_), permit)) => (None, Some(permit)),
-                                Err(_) => (None, None),
-                            },
-                            None => (None, permit),
+                        let body = match &mut speculative {
+                            // A failed or panicked speculative GET falls back under its original
+                            // reservation, even while later reads hold the remainder of the budget.
+                            Some(s) => (&mut s.task).await.ok().flatten().filter(|bytes| {
+                                record.payload_bytes.is_none_or(|n| n == bytes.len() as u64)
+                            }),
+                            None => None,
                         };
-                        (seq, self.materialize_sized(&record, body).await, permit)
+                        (
+                            seq,
+                            self.materialize_sized(&record, body).await,
+                            permit,
+                            speculative,
+                        )
                     });
                 }
-                let Some((seq, materialized, _permit)) = in_flight.next().await else {
+                let Some((seq, materialized, _permit, _speculative)) = in_flight.next().await
+                else {
                     break;
                 };
                 match materialized {
@@ -1689,7 +1920,9 @@ impl Wal {
                     && !record.tombstone
                     && !record.redacted
                 {
-                    if record.inline.take().is_some() {
+                    if record.has_inline() {
+                        record.inline = None;
+                        record.compressed_inline = None;
                         record.redacted = true;
                         if !self
                             .store
