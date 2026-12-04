@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.131] - 2026-12-04
+
 ### Changed
 
 - **Warm filtered vector scans reuse bounded node lists in code order.** NB1 throughput at 16 clients rose 43% for `bucket < 50`, 35% for `lang = de`, and 37% for `bucket < 10`. A list is built only when a filter mask repeats and never under a lock, so changing masks (a write stream) scan no slower than before. The scan checks returned identical ranked IDs and distances. See [Round F4](docs/benchmarks.md#round-f4-where-filtered-warm-vector-queries-spend-cpu-ec2) and [Round F4b](docs/benchmarks.md#round-f4b-review-fixes-admit-on-the-second-sighting-no-build-under-the-lock).
@@ -943,7 +945,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.130...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.131...HEAD
+[0.1.131]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.131
 [0.1.130]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.130
 [0.1.129]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.129
 [0.1.128]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.128
