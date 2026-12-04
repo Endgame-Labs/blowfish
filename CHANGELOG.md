@@ -4,18 +4,19 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Cold BM25 `Sum` queries that ask for IDs only no longer read the documents file for their winners.** A `Sum` of BM25 clauses with no bonus or attribute term now hydrates without attribute columns, as a plain BM25 rank already did, and a segment of consecutive IDs computes the winners' IDs instead of reading them. On the NQ store (2.68M rows) on S3 in the same region, cold p50 fell from 68.2 to 21.8 ms (3.1×) and p90 from 191 to 140 ms for the title-and-text `Sum`, and hybrid cold p50 fell from 121.4 to 104.3 ms (1.16×), with identical IDs and `$dist` and warm throughput 1.015× and 1.04×. See [Round CB1](docs/benchmarks.md#round-cb1-cold-bm25-and-hybrid-first-answers-on-s3-profile-and-fix).
+
 ### Fixed
 
 - **Broad filtered ANN queries can recover a short warm-graph walk by scanning the graph's allowed codes within the existing walk budgets.** Both query paths rerank the shortlist exactly. `blowfish_warm_filtered_scan_fallback_total{outcome}` tracks these scans. See [Round F7](docs/benchmarks.md#round-f7-broad-filtered-walks-crowd-out-allowed-rows-ec2).
+- **A multi-query request's top-level `limit.per` no longer collapses its fused rows into one group.** Each leg of a request with `rerank_by: ["RRF"]` and `limit: {per: {...}}` used to decide on its own whether it needed documents, so a leg asked for IDs only dropped the attribute columns the grouping reads, and every row got the same group key (one row returned instead of five). Plain BM25, `Sum` of BM25, and ANN legs now keep those columns. A cold IDs-only `Sum` query also no longer prefetches the documents file it does not read: the cold open and execution share one IDs-only decision. Round CB1b: cold BM25 p50 65.7 to 24.1 ms on the NQ store on S3 (2.7 times) holds, with identical answers. See [Round CB1b](docs/benchmarks.md#round-cb1b-review-fixes-and-a-paired-re-measure).
 
 ### Added
 
 - **`blowfish_query_permits_held{path}` shows how many query permits each plan kind holds.** `general` is the plan that keeps its permit across storage awaits, and `columnar` is the typed resident scan. Round MX1 used it to show that cold requests at 20 a second hold about 1.2 of 12 permits, and cost a concurrent warm scan 3.9% of its throughput (at 50 a second, 13.9%, from CPU use rather than permits), so the permit scope is unchanged.
 - **Two counters explain why a warm-graph query reaches IVF.** `blowfish_warm_graph_shed_total{site}` counts walks that found no free slot, and `blowfish_warm_filtered_declined_total{reason}` counts filtered queries the graph declined. Round F6 found the first at zero under 32 clients and the second at about 3% of `len_bucket < 50` queries. See [Round F6](docs/benchmarks.md#round-f6-warm-graph-walks-are-not-shed-to-ivf-under-load-ec2).
-
-### Fixed
-
-- **A multi-query request's top-level `limit.per` no longer collapses its fused rows into one group.** Each leg of a request with `rerank_by: ["RRF"]` and `limit: {per: {...}}` used to decide on its own whether it needed documents, so a leg asked for IDs only dropped the attribute columns the grouping reads, and every row got the same group key (one row returned instead of five). Plain BM25, `Sum` of BM25, and ANN legs now keep those columns. A cold IDs-only `Sum` query also no longer prefetches the documents file it does not read: the cold open and execution share one IDs-only decision. Round CB1b: cold BM25 p50 65.7 to 24.1 ms on the NQ store on S3 (2.7 times) holds, with identical answers. See [Round CB1b](docs/benchmarks.md#round-cb1b-review-fixes-and-a-paired-re-measure).
 
 ## [0.1.133] - 2026-12-04
 
@@ -27,7 +28,6 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
-- **Cold BM25 `Sum` queries that ask for IDs only no longer read the documents file for their winners.** A `Sum` of BM25 clauses with no bonus or attribute term now hydrates without attribute columns, as a plain BM25 rank already did, and a segment of consecutive IDs computes the winners' IDs instead of reading them. On the NQ store (2.68M rows) on S3 in the same region, cold p50 fell from 68.2 to 21.8 ms (3.1×) and p90 from 191 to 140 ms for the title-and-text `Sum`, and hybrid cold p50 fell from 121.4 to 104.3 ms (1.16×), with identical IDs and `$dist` and warm throughput 1.015× and 1.04×. See [Round CB1](docs/benchmarks.md#round-cb1-cold-bm25-and-hybrid-first-answers-on-s3-profile-and-fix).
 - **Repeated warm vector filters pack sign codes for four-row NEON scans on AArch64.** The scan keeps the same shortlist and tie order. A walk stop that bought 1.02× on a broad filter was tried and dropped for its recall cost. In the F5 same-box runs, NB1 throughput at 16 clients rose 36% for `bucket < 50` and 18% for `lang = de`, with the stop included. Dead filter masks now release their memory promptly. See [Round F5](docs/benchmarks.md#round-f5--warm-filtered-vector-search-on-nb1-ec2).
 
 ## [0.1.131] - 2026-12-04
