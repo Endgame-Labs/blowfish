@@ -28261,3 +28261,60 @@ Walk plus rerank, us at matched recall (`ef` in brackets):
 **Decision.** Both ideas are below the kill line (under 1.15x at 0.99; the advisor's bar was 1.3x, and the brief's was 10 percent): the shift is slower or lower in recall at every point, and the edges are flat. Nothing ships, and no production change was made. The gap is not a global offset between question and passage space that a shift can remove, and a bank of a few thousand real queries cannot cover the neighbor sets of new ones. What stays open: a much larger query bank at build time (RoarGraph's setting), which GR1 already noted does not exist in this fixture, and Sol's edge-interior scoring idea, which this round did not test.
 
 **Kept:** `gr2_sweep` and `HotGraph::diag_add_links` (behind the `diag` feature). Cost: one m7gd.2xlarge on demand for about 0.6 hours (under $0.50); the instance is terminated, and the key pair and security group are deleted. Nothing was written to the bucket (the fixture was read only).
+
+## Round F4: where filtered warm vector queries spend CPU (EC2)
+
+NB1's 1,000,000 multilingual, 1,024-dimensional f16 rows were loaded into S3 and reclustered into 32 slabs.
+The baseline was the SF2/SF2b merge on local main (`479c790`). One on-demand
+`m7gd.2xlarge` in us-west-2 ran both arms, with servers pinned to CPUs 0–5 and clients to 6–7.
+Both used the SF2 probe setting (48), eventual consistency, `top_k: 10`, and `include_attributes: ["id"]`.
+Release builds targeted Neoverse V1 and retained frame pointers for profiling. Each baseline stat run sent
+20,000 queries at 16 clients. Separate `perf record` runs used 32,000 queries per filter, with cycles as
+the sampling event. The `diag` replay counted Hamming evaluations and SQ8 score evaluations on 500
+held-out queries per filter. The diagnostic binary's logging was outside the timed runs.
+
+| Filter | Rows in mask | Typed replies | q/s | M cycles/query | M instructions/query | Recall@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 51,035 | 20,000 | 2,160 | 6.53 | 13.53 | 0.9998 |
+| `lang = de` | 200,000 | 20,000 | 1,209 | 11.89 | 36.38 | 0.9984 |
+| `bucket < 10` | 11,057 | 20,000 | 3,581 | 3.75 | 5.75 | 1.0000 |
+| `len_bucket < 50` | 500,000 | 19,320 | 1,388 | 10.36 | 13.46 | 0.9966 |
+| Unfiltered | 1,000,000 | 20,000 | 4,334 | 3.11 | 3.71 | 0.9930 |
+
+The diagnostic counts below describe graph invocations. A 500-request replay can produce extra
+invocations when the general path retries a walk or recall sampling repeats a query.
+
+| Filter and path | Invocations | Beam | Median Hamming evaluations | Median SQ8 score evaluations |
+| --- | ---: | ---: | ---: | ---: |
+| `bucket < 50`, scan | 502 | — | 51,035 | 2,000 |
+| `lang = de`, pilot | 503 | 64 | 1,906 | 662 |
+| `lang = de`, scan after pilot | 391 | — | 200,000 | 2,000 |
+| `lang = de`, walk after pilot | 112 | 420 median, 400–1,280 | 9,192 | 2,961 |
+| `bucket < 10`, scan | 502 | — | 11,057 | 2,000 |
+| `len_bucket < 50`, walk | 519 | 800 | 14,046 | 4,391 |
+
+The scans send 30 rows to exact f16 reranking. The German query mix went to a scan after
+about 78% of pilots.
+
+On `bucket < 50`, Hamming screening and its histogram take 30% of cycle samples, bitmap iteration
+and node-list construction take about 16%, and SQ8 rescoring and shortlist selection take about 12%.
+On `lang = de`, the corresponding scan-stage screen and node-list shares are 38% and 17%. The mixed
+profile also has 8% in the navigation function, and 5% in the SQ8 dot kernel across the walk and scan.
+On `bucket < 10`, the screen is 14%, the node-list work is about 7%, and the SQ8 stage takes about
+18%. Node-list work includes vector growth. Direct allocator symbols accounted for roughly 1–2% on
+the three scans, with another 2–6% in the Rust vector growth path.
+
+The broad `len_bucket < 50` row takes a sorted-beam graph walk. Hamming hot spots account for at
+least 12%, SQ8 scoring accounts for around 15%, and binary search for the beam's insert position
+accounts for 2.4%. A sorted vector stores the beam. Post-filter
+mask checks are only applied to candidates from the beam and were below 1% of samples. The libc
+category is 8.7% and includes memory moves and copies. A small share of requests fall through to the
+general path, so the broad row's counters include some IVF work. Kernel PCs were unresolved.
+
+An ascending Hamming-bucket stop using a binomial tail would change the candidate set on some
+inputs. A mismatch in one sign bit places no lower bound on the corresponding coordinate's
+magnitude. A coarse centroid radius bounds cosine distance. Membership in
+the Hamming shortlist needs a bound in Hamming space, and the
+later SQ8 cutoff needs a bound on SQ8 scores. Pilot reuse can remove only a fraction of the
+German row’s cost, as most of its cycles are in the scan. The trials keep the shortlist budget,
+tier-row tie order, SQ8 arithmetic, and walk beam policy.
