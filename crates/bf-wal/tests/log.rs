@@ -404,10 +404,62 @@ async fn scan_gc_and_conflict_identity_read_only_prefixes_of_legacy_large_v4_slo
         gc_reads
             .iter()
             .filter(|op| op.operation.starts_with("get"))
-            .all(|op| op.bytes == 0 || (op.operation == "get_range" && op.bytes < 512)),
+            .all(|op| op.bytes == 0
+                || (op.operation == "get_range" && op.bytes <= INLINE_PAYLOAD_BYTES as u64 + 1024)),
         "{gc_reads:?}"
     );
     assert!(matches!(wal.read(1).await, Err(Error::Pruned)));
+}
+
+/// A legacy JSON-inline slot over the 256-byte prefix is read once by GC, not as a prefix and then
+/// again in full.
+#[tokio::test]
+async fn gc_reads_a_legacy_inline_slot_with_one_get() {
+    for through_tombstone in [false, true] {
+        let (store, wal) = memory_wal("legacy-gc").await;
+        let legacy = document_entry(common::incompressible(8 * 1024));
+        let mut slot = vec![3];
+        slot.extend(
+            serde_json::to_vec(&serde_json::json!({
+                "write_id": legacy.write_id,
+                "payload_seq": 1,
+                "committed_at": legacy.committed_at,
+                "tombstone": false,
+                "inline": legacy,
+            }))
+            .unwrap(),
+        );
+        assert!(slot.len() > 256);
+        store
+            .create_with_id(&wal.key(1), slot, legacy.write_id)
+            .await
+            .unwrap();
+        let mut tombstone = WalEntry::new(vec![]);
+        tombstone.tombstone = true;
+        wal.append(2, &tombstone).await.unwrap();
+
+        let stats = std::sync::Arc::new(bf_storage::BackendStats::default());
+        if through_tombstone {
+            stats.scope("gc", wal.cleanup_deleted(2)).await.unwrap();
+        } else {
+            stats.scope("gc", wal.prune_payloads(1)).await.unwrap();
+        }
+        let reads = stats.snapshot();
+        // No whole-object GET (zero-byte ones are heads): the slot's first ranged read already holds the full record.
+        assert!(
+            !reads.iter().any(|op| op.operation == "get" && op.bytes > 0),
+            "{reads:?}"
+        );
+        // The slot is read once to decode it and once more by the redaction's own identity check
+        // (a small read); a tombstone check adds one more small read.
+        let ranges: u64 = reads
+            .iter()
+            .filter(|op| op.operation == "get_range")
+            .map(|op| op.requests)
+            .sum();
+        assert_eq!(ranges, if through_tombstone { 3 } else { 2 }, "{reads:?}");
+        assert!(matches!(wal.read(1).await, Err(Error::Pruned)));
+    }
 }
 
 #[tokio::test]
