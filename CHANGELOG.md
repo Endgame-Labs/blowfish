@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.129] - 2026-12-03
+
 ### Changed
 
 - **A hybrid request's vector leg now heats, calibrates, and is served by the warm graph, so a namespace queried only with hybrid requests earns its graph.** Hybrid 50 plus 50 on NQ 2.68M costs 1.95 times less server CPU at 16 clients (28 against 55 CPU-ms, eventual, paired on one m7gd.2xlarge), with nDCG@10 0.5171 against 0.5170 and no plain-vector regression. Round HV1 in [docs/benchmarks.md](docs/benchmarks.md).
@@ -931,7 +933,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.128...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.129...HEAD
+[0.1.129]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.129
 [0.1.128]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.128
 [0.1.127]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.127
 [0.1.126]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.126
