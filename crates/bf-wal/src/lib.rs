@@ -102,11 +102,12 @@ impl WalEntry {
     pub fn json_len(&self) -> u64 {
         packed::json_len(self)
     }
-    /// The entry's JSON and the encoding version that reads it back: f16 vectors are packed
-    /// when the entry is too large to stay inline and every one of them packs exactly.
+    /// The entry's JSON and its encoding version. Pack larger sets of f16 vectors when every
+    /// vector packs exactly.
     fn to_json(&self) -> Result<(Vec<u8>, u8), Error> {
+        const PACK_VECTORS_ABOVE_BYTES: usize = 64 * 1024;
         if !self.tombstone
-            && packed::candidate_bytes(self) > INLINE_PAYLOAD_BYTES
+            && packed::candidate_bytes(self) > PACK_VECTORS_ABOVE_BYTES
             && let Some(packed) = packed::pack_entry(self)
         {
             return Ok((serde_json::to_vec(&packed)?, PACKED_FORMAT_VERSION));
@@ -171,17 +172,24 @@ fn off_reactor<R>(work: impl FnOnce() -> R) -> R {
 fn encode_payload(json: &[u8], version: u8) -> Result<Vec<u8>, Error> {
     // One-shot compression reads the contiguous JSON in place; the streaming encoder copies it
     // through a small buffer, which costs about 20% more on payloads zstd can barely shrink.
-    let compressed = zstd::bulk::compress(json, 3)?;
+    // Between one and two upload parts of JSON, level 1 saves CPU when the result still fits
+    // in a slot. Use level 3 if the fast encoding would send the write to the two-PUT path.
+    let try_fast = (WAL_PART + 1..=2 * WAL_PART).contains(&json.len());
+    let mut compressed = zstd::bulk::compress(json, if try_fast { 1 } else { 3 })?;
+    if try_fast && compressed.len() >= INLINE_PAYLOAD_BYTES {
+        compressed = zstd::bulk::compress(json, 3)?;
+    }
     let mut out = Vec::with_capacity(compressed.len() + 1);
     out.push(version);
     out.extend_from_slice(&compressed);
     Ok(out)
 }
-// Slot occupancy and retry identities are permanent. Small payloads transition only
-// from inline to redacted; atomic replacement never makes an old slot writable.
+// Slot occupancy and retry identities are permanent. Inline payloads can be redacted to a
+// version 3 record, preserving both the slot and its write ID.
 const SLOT_VERSION: u8 = 3;
-/// Maximum uncompressed entry size stored directly in a commit slot (64 KiB).
-pub const INLINE_PAYLOAD_BYTES: usize = 64 * 1024;
+const COMPRESSED_SLOT_VERSION: u8 = 4;
+/// Maximum encoded payload stored directly in a commit slot, limited to one WAL upload part.
+pub const INLINE_PAYLOAD_BYTES: usize = WAL_PART;
 /// Out-of-line payloads `tail_bounded` fetches at once, at most. 32 reads a 32-entry cold tail's
 /// bodies in one round; 16 took two, which cost a cold strong lookup about 35 ms (Round C49).
 const TAIL_FETCH_CONCURRENCY: usize = 32;
@@ -207,6 +215,14 @@ struct CommitRecord {
     /// which older readers also ignore (this struct does not deny unknown fields).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payload_bytes: Option<u64>,
+    #[serde(skip)]
+    compressed_inline: Option<CompressedInline>,
+}
+#[derive(Debug, Clone)]
+struct CompressedInline {
+    len: usize,
+    // Long scans may release a frame and retrieve it again under the tail fetch budget.
+    body: Option<bytes::Bytes>,
 }
 /// The slot encoded in a staged payload key (`wal-data/<20-digit slot>-<write id>.wal`).
 /// The last slot of the contiguous run of listed commit records that continues from slot
@@ -242,7 +258,13 @@ fn payload_slot(key: &str) -> Option<u64> {
 /// Bytes a record's fetch holds in flight: zero when nothing is fetched, its recorded stored size,
 /// or the whole budget when the size is unknown.
 fn fetch_cost(record: &CommitRecord) -> u64 {
-    if record.tombstone || record.redacted || record.inline.is_some() {
+    if let Some(frame) = &record.compressed_inline {
+        if frame.body.is_some() {
+            0
+        } else {
+            frame.len as u64
+        }
+    } else if record.tombstone || record.redacted || record.inline.is_some() {
         0
     } else {
         record.payload_bytes.unwrap_or(TAIL_FETCH_BYTES)
@@ -409,7 +431,51 @@ impl CommitRecord {
         bytes.extend(serde_json::to_vec(self)?);
         Ok(bytes)
     }
-    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    // Version 4 is a length-prefixed JSON header followed by the ordinary versioned WAL payload.
+    // The header lets probes and GC identify the slot without decompressing documents.
+    fn encode_compressed(&self, payload: &[u8]) -> Result<bytes::Bytes, Error> {
+        let header = serde_json::to_vec(self)?;
+        let len = u32::try_from(header.len()).map_err(|_| Error::Format)?;
+        let mut out = Vec::with_capacity(5 + header.len() + payload.len());
+        out.push(COMPRESSED_SLOT_VERSION);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(payload);
+        Ok(out.into())
+    }
+    fn has_inline(&self) -> bool {
+        self.inline.is_some() || self.compressed_inline.is_some()
+    }
+    fn has_external(&self) -> bool {
+        !self.tombstone && !self.redacted && !self.has_inline()
+    }
+    fn decode(bytes: bytes::Bytes) -> Result<Self, Error> {
+        if bytes.first() == Some(&COMPRESSED_SLOT_VERSION) {
+            let (len, _) = bytes
+                .get(1..)
+                .and_then(|s| s.split_first_chunk::<4>())
+                .ok_or(Error::Format)?;
+            let end = 5usize
+                .checked_add(u32::from_be_bytes(*len) as usize)
+                .ok_or(Error::Format)?;
+            let header = bytes.get(5..end).ok_or(Error::Format)?;
+            let mut record: Self = serde_json::from_slice(header)?;
+            let len = bytes.len() - end;
+            if record.payload_seq.is_none()
+                || record.tombstone
+                || record.redacted
+                || record.inline.is_some()
+                || record.payload_bytes.is_some()
+                || !(1..=INLINE_PAYLOAD_BYTES).contains(&len)
+            {
+                return Err(Error::Format);
+            }
+            record.compressed_inline = Some(CompressedInline {
+                len,
+                body: Some(bytes.slice(end..)),
+            });
+            return Ok(record);
+        }
         if !matches!(bytes.first(), Some(2) | Some(&SLOT_VERSION)) {
             return Err(Error::Format);
         }
@@ -725,22 +791,20 @@ fn record_stage(stage: &'static str, since: std::time::Instant) {
         .record(since.elapsed().as_secs_f64());
 }
 
-/// A payload made durable by `Wal::stage`, awaiting its slot's commit.
-#[derive(Debug, Clone, Copy)]
-pub struct Staged {
-    inline: bool,
-    uploaded: bool,
-    payload_bytes: Option<u64>,
+/// A prepared payload awaiting its slot's commit.
+#[derive(Debug, Clone)]
+pub struct Staged(StagedPayload);
+#[derive(Debug, Clone)]
+enum StagedPayload {
+    Inline(bytes::Bytes),
+    External(Option<u64>),
+    Tombstone,
 }
 impl Staged {
     /// A completed upload with an unknown outcome: `discard` attempts the delete regardless.
     /// The caller must wait for an abandoned upload to finish before discarding its payload.
     pub fn maybe_uploaded() -> Self {
-        Self {
-            inline: false,
-            uploaded: true,
-            payload_bytes: None,
-        }
+        Self(StagedPayload::External(None))
     }
 }
 /// WAL operations scoped to one validated namespace.
@@ -778,7 +842,7 @@ impl Wal {
             .map(|seq| self.staged_payload_key(seq, record.write_id))
             .unwrap_or_else(|| self.payload_key(record.write_id))
     }
-    /// Attempt a slot. Small entries use one create-only PUT; larger payloads are
+    /// Attempt a slot. Inline entries use one create-only PUT; larger payloads are
     /// durable before the slot's conditional commit.
     /// Callers must catch up and revalidate after `Conflict`.
     pub async fn append(&self, seq: u64, entry: &WalEntry) -> Result<CreateResult, Error> {
@@ -791,57 +855,49 @@ impl Wal {
         let staged = self.stage(seq, entry).await?;
         self.commit(seq, entry, &staged).await
     }
-    /// First half of an append: make the entry's payload durable under a key unique to this
-    /// attempt (nothing references it yet, so readers cannot see it). Small entries stay inline
-    /// in the slot and upload nothing. Staging several slots concurrently and committing them in
-    /// order with `commit` keeps many uploads in flight at once.
+    /// Encode the payload and stage it under a unique key if it exceeds the inline cap.
+    /// Inline payloads stay in memory until `commit`. Staging concurrently and committing
+    /// in order keeps multiple large uploads in flight at once.
     pub async fn stage(&self, seq: u64, entry: &WalEntry) -> Result<Staged, Error> {
         self.store.cached_bucket_format()?;
-        let payload_key = self.staged_payload_key(seq, entry.write_id);
-        let started = std::time::Instant::now();
-        let (json, version) = if entry.tombstone {
-            (vec![], FORMAT_VERSION)
-        } else {
-            off_reactor(|| entry.to_json())?
-        };
-        record_stage("serialize", started);
-        metrics::histogram!("blowfish_wal_uncompressed_bytes").record(json.len() as f64);
-        let inline = !entry.tombstone && json.len() <= INLINE_PAYLOAD_BYTES;
-        let mut uploaded = false;
-        let mut payload_bytes = None;
-        if !entry.tombstone && !inline {
-            let started = std::time::Instant::now();
-            let payload = off_reactor(|| encode_payload(&json, version))?;
-            record_stage("compress", started);
-            let len = payload.len();
-            payload_bytes = Some(len as u64);
-            // The key carries this attempt's UUID, so no other writer can use it: a large
-            // payload goes up as concurrent parts (one PUT stream moves about 5 MB/s).
-            let started = std::time::Instant::now();
-            let result = if len >= WAL_MULTIPART_MIN && self.store.is_conditional() {
-                self.store
-                    .create_unique_sized(&payload_key, payload, WAL_MULTIPART_MIN, WAL_PART)
-                    .await?
-            } else {
-                self.store
-                    .create_with_id(&payload_key, payload, entry.write_id)
-                    .await?
-            };
-            record_stage("payload_put", started);
-            if result == CreateResult::Created {
-                metrics::counter!("blowfish_wal_bytes_written_total").increment(len as u64);
-            }
-            uploaded = true;
+        if entry.tombstone {
+            return Ok(Staged(StagedPayload::Tombstone));
         }
-        Ok(Staged {
-            inline,
-            uploaded,
-            payload_bytes,
-        })
+        let payload = off_reactor(|| {
+            let started = std::time::Instant::now();
+            let (json, version) = entry.to_json()?;
+            record_stage("serialize", started);
+            metrics::histogram!("blowfish_wal_uncompressed_bytes").record(json.len() as f64);
+            let started = std::time::Instant::now();
+            let payload = encode_payload(&json, version)?;
+            record_stage("compress", started);
+            Ok::<_, Error>(payload)
+        })?;
+        let len = payload.len();
+        if len <= INLINE_PAYLOAD_BYTES {
+            return Ok(Staged(StagedPayload::Inline(payload.into())));
+        }
+        // The key carries this attempt's UUID, so large uploads can use concurrent parts.
+        let key = self.staged_payload_key(seq, entry.write_id);
+        let started = std::time::Instant::now();
+        let result = if len >= WAL_MULTIPART_MIN && self.store.is_conditional() {
+            self.store
+                .create_unique_sized(&key, payload, WAL_MULTIPART_MIN, WAL_PART)
+                .await?
+        } else {
+            self.store
+                .create_with_id(&key, payload, entry.write_id)
+                .await?
+        };
+        record_stage("payload_put", started);
+        if result == CreateResult::Created {
+            metrics::counter!("blowfish_wal_bytes_written_total").increment(len as u64);
+        }
+        Ok(Staged(StagedPayload::External(Some(len as u64))))
     }
     /// Delete a staged payload that will never be committed (a failed or abandoned pipeline slot).
     pub async fn discard(&self, seq: u64, entry: &WalEntry, staged: &Staged) -> Result<(), Error> {
-        if staged.uploaded {
+        if matches!(staged.0, StagedPayload::External(_)) {
             self.store
                 .delete(&self.staged_payload_key(seq, entry.write_id))
                 .await?;
@@ -893,7 +949,8 @@ impl Wal {
                     self.record(seq).await?.ok_or(Error::Format)?
                 }
             };
-            let referenced = (!record.tombstone && !record.redacted && record.inline.is_none())
+            let referenced = record
+                .has_external()
                 .then(|| self.record_payload_key(&record));
             for key in keys {
                 if referenced.as_ref() != Some(&key) {
@@ -914,18 +971,25 @@ impl Wal {
         staged: &Staged,
     ) -> Result<CreateResult, Error> {
         self.store.cached_bucket_format()?;
-        let inline = staged.inline;
+        let payload_bytes = match staged.0 {
+            StagedPayload::External(bytes) => bytes,
+            _ => None,
+        };
         let record = CommitRecord {
             write_id: entry.write_id,
             payload_seq: Some(seq),
             committed_at: entry.committed_at,
             tombstone: entry.tombstone,
-            inline: inline.then(|| entry.clone()),
+            inline: None,
             redacted: false,
-            payload_bytes: staged.payload_bytes,
+            payload_bytes,
+            compressed_inline: None,
         };
         let started = std::time::Instant::now();
-        let record = record.encode()?;
+        let record = match &staged.0 {
+            StagedPayload::Inline(payload) => record.encode_compressed(payload)?,
+            _ => record.encode()?.into(),
+        };
         record_stage("slot_encode", started);
         let record_len = record.len();
         let started = std::time::Instant::now();
@@ -952,7 +1016,7 @@ impl Wal {
     async fn record(&self, seq: u64) -> Result<Option<CommitRecord>, Error> {
         match self.store.get(&self.key(seq)).await {
             Ok(bytes) => {
-                let record = CommitRecord::decode(&bytes)?;
+                let record = CommitRecord::decode(bytes)?;
                 if record.payload_seq.is_some_and(|attempt| attempt != seq) {
                     return Err(Error::Format);
                 }
@@ -961,6 +1025,24 @@ impl Wal {
             Err(bf_storage::Error::NotFound) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+    /// Keep the compressed bodies encountered during a scan within a fixed budget, independent
+    /// of the length of the log. The scan still needs the headers to find the last tombstone.
+    async fn scan_record(
+        &self,
+        seq: u64,
+        remaining: &std::sync::atomic::AtomicU64,
+    ) -> Result<Option<CommitRecord>, Error> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut record = self.record(seq).await?;
+        if let Some(frame) = record.as_mut().and_then(|r| r.compressed_inline.as_mut())
+            && remaining
+                .try_update(Relaxed, Relaxed, |n| n.checked_sub(frame.len as u64))
+                .is_err()
+        {
+            frame.body = None;
+        }
+        Ok(record)
     }
     /// Decode a record's entry. `prefetched` is a body already fetched from this record's own
     /// payload key; otherwise the body is fetched here (the caller holds any budget permit).
@@ -1001,12 +1083,15 @@ impl Wal {
             }
             return Ok((entry.clone(), json_len(entry)));
         }
-        let bytes = match prefetched {
-            Some(bytes) => bytes,
-            None => match self.store.get(&self.record_payload_key(record)).await {
-                Ok(bytes) => bytes,
-                Err(bf_storage::Error::NotFound) => return Err(Error::Pruned),
-                Err(e) => return Err(e.into()),
+        let bytes = match &record.compressed_inline {
+            Some(frame) => self.inline_body(record, frame).await?,
+            None => match prefetched {
+                Some(bytes) => bytes,
+                None => match self.store.get(&self.record_payload_key(record)).await {
+                    Ok(bytes) => bytes,
+                    Err(bf_storage::Error::NotFound) => return Err(Error::Pruned),
+                    Err(e) => return Err(e.into()),
+                },
             },
         };
         let permit = DECODERS.acquire().await.map_err(|_| Error::Format)?;
@@ -1025,10 +1110,35 @@ impl Wal {
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(_) => return Err(Error::Format),
         };
-        if entry.write_id != record.write_id || entry.tombstone {
+        if entry.write_id != record.write_id
+            || entry.tombstone
+            || (record.compressed_inline.is_some() && entry.committed_at != record.committed_at)
+        {
             return Err(Error::Format);
         }
         Ok((entry, size))
+    }
+    async fn inline_body(
+        &self,
+        record: &CommitRecord,
+        frame: &CompressedInline,
+    ) -> Result<bytes::Bytes, Error> {
+        if let Some(bytes) = &frame.body {
+            return Ok(bytes.clone());
+        }
+        let seq = record.payload_seq.ok_or(Error::Format)?;
+        let reloaded = self.record(seq).await?.ok_or(Error::Format)?;
+        if reloaded.write_id != record.write_id || reloaded.committed_at != record.committed_at {
+            return Err(Error::Format);
+        }
+        if reloaded.redacted {
+            return Err(Error::Pruned);
+        }
+        reloaded
+            .compressed_inline
+            .filter(|other| other.len == frame.len)
+            .and_then(|other| other.body)
+            .ok_or(Error::Format)
     }
     /// Read a slot. A reclaimed pre-tombstone payload returns `Error::Pruned`.
     pub async fn read(&self, seq: u64) -> Result<Option<WalEntry>, Error> {
@@ -1096,8 +1206,11 @@ impl Wal {
         // The run end a t=0 `wal-data/` listing shows (the highest staged payload slot).
         let mut hinted: Option<u64> = None;
         let mut prelisted = prelisted;
+        let retain_bytes = budget.window.lock().expect("fetch window").limit;
+        let inline_remaining = std::sync::atomic::AtomicU64::new(retain_bytes);
         'scan: loop {
             let slots = seq..seq + window;
+            let reads = slots.map(|s| self.scan_record(s, &inline_remaining));
             let found = if let Some(mut pre) = prelisted.take().filter(|_| records.is_empty()) {
                 // A cold open's `wal-data/` listing began before the manifest. The first wave (the
                 // two slots after the checkpoint) starts now exactly as without it, and the
@@ -1109,7 +1222,7 @@ impl Wal {
                 // missing slot ends the tail and the listing is dropped, so a short tail pays
                 // nothing for it. A listing with no payload past the checkpoint (only inline
                 // entries, or none) is not used: the probes run.
-                let first = futures::future::try_join_all(slots.map(|s| self.record(s)));
+                let first = futures::future::try_join_all(reads);
                 tokio::pin!(first);
                 let lists = pre.wait();
                 tokio::pin!(lists);
@@ -1143,7 +1256,7 @@ impl Wal {
                                 // `seq + 2` is where the first wave ends: the run begins there.
                                 let (found, run) = futures::future::join(
                                     first,
-                                    self.read_run(seq + 2, run_end, PRELIST_FENCE),
+                                    self.read_run(seq + 2, run_end, PRELIST_FENCE, &inline_remaining),
                                 )
                                 .await;
                                 early_run = Some(run);
@@ -1159,7 +1272,7 @@ impl Wal {
             } else if window == 4 && records.len() == 2 {
                 let prefix = format!("ns/{}/wal/", self.namespace);
                 let (found, listing, payloads) = futures::future::join3(
-                    futures::future::try_join_all(slots.map(|s| self.record(s))),
+                    futures::future::try_join_all(reads),
                     self.store.list_after(&prefix, &self.key(after)),
                     self.store.list_after(
                         &format!("ns/{}/wal-data/", self.namespace),
@@ -1172,7 +1285,7 @@ impl Wal {
                 listed_payloads = payloads.ok();
                 found?
             } else {
-                futures::future::try_join_all(slots.map(|s| self.record(s))).await?
+                futures::future::try_join_all(reads).await?
             };
             for record in found {
                 match record {
@@ -1210,7 +1323,7 @@ impl Wal {
                         );
                         // The run's slots, then one more: it confirms where the tail ends or, when
                         // the listing was stale, finds a slot the listing missed.
-                        self.read_run(seq, run_end, fence).await
+                        self.read_run(seq, run_end, fence, &inline_remaining).await
                     }
                 };
                 for record in found {
@@ -1237,6 +1350,7 @@ impl Wal {
         from: u64,
         run_end: u64,
         fence: u64,
+        inline_remaining: &std::sync::atomic::AtomicU64,
     ) -> Vec<Result<Option<CommitRecord>, Error>> {
         use futures::StreamExt;
         // Results come in slot order; the tail ends at the first missing slot (or error), so
@@ -1244,7 +1358,7 @@ impl Wal {
         // whole run.
         let mut reads = std::pin::pin!(
             futures::stream::iter(from..=run_end.saturating_add(fence))
-                .map(|s| self.record(s))
+                .map(|s| self.scan_record(s, inline_remaining))
                 .buffered(64)
         );
         let mut out = Vec::new();
@@ -1428,8 +1542,8 @@ impl Wal {
             // `scan_slots` started, holds a share of one `FetchBudget`: at most
             // `TAIL_FETCH_CONCURRENCY` of them, and their summed stored sizes under
             // `TAIL_FETCH_BYTES` (the first always proceeds). A record without a size (older
-            // releases) counts as the whole budget, so it fetches alone. Inline entries and
-            // tombstones cost nothing.
+            // releases) counts as the whole budget, so it fetches alone. Inline frames dropped
+            // during the scan are fetched under the same budget.
             //
             // A share is held until the replay has consumed the entry (not merely until the GET
             // finishes), so fetched bodies waiting for their turn count against the budget.
@@ -1459,7 +1573,8 @@ impl Wal {
                     }
                     // A speculative body counts only for a record whose payload key is exactly
                     // the listed one, and whose recorded size (when it has one) agrees.
-                    let speculative = (cost > 0)
+                    let speculative = record
+                        .has_external()
                         .then_some(claimed)
                         .flatten()
                         .filter(|s| record.payload_bytes.is_none_or(|n| n == s.size));
@@ -1689,7 +1804,9 @@ impl Wal {
                     && !record.tombstone
                     && !record.redacted
                 {
-                    if record.inline.take().is_some() {
+                    if record.has_inline() {
+                        record.inline = None;
+                        record.compressed_inline = None;
                         record.redacted = true;
                         if !self
                             .store

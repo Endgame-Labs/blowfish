@@ -2,6 +2,8 @@ use bf_storage::{BackendStats, Storage, StorageConfig};
 use bf_wal::{INLINE_PAYLOAD_BYTES, Manifest, Wal, WalEntry, WriteBatch};
 use std::sync::Arc;
 
+mod common;
+
 #[tokio::test]
 async fn steady_state_write_request_count() {
     let store = Storage::open(&StorageConfig {
@@ -11,26 +13,26 @@ async fn steady_state_write_request_count() {
     .await
     .unwrap();
     let wal = Wal::new(store, "requests").unwrap();
-    for sequence in 1..=6 {
-        let external = sequence > 3;
-        let entry = if external {
-            let now = chrono::Utc::now();
-            WalEntry::new(vec![WriteBatch {
-                upserts: vec![
-                    serde_json::from_value(serde_json::json!({
-                        "id": 1, "text": "x".repeat(INLINE_PAYLOAD_BYTES + 1)
-                    }))
-                    .unwrap(),
-                ],
-                deletes: vec![],
-                schema: Default::default(),
-                distance_metric: Default::default(),
-                created_at: now,
-                updated_at: now,
-            }])
-        } else {
-            WalEntry::new(vec![])
-        };
+    for (i, (text, puts)) in [
+        ("tiny".into(), 1),
+        ("x".repeat(INLINE_PAYLOAD_BYTES + 1), 1),
+        (common::incompressible(INLINE_PAYLOAD_BYTES * 3 / 2), 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sequence = i as u64 + 1;
+        let now = chrono::Utc::now();
+        let entry = WalEntry::new(vec![WriteBatch {
+            upserts: vec![
+                serde_json::from_value(serde_json::json!({"id": 1, "text": text})).unwrap(),
+            ],
+            deletes: vec![],
+            schema: Default::default(),
+            distance_metric: Default::default(),
+            created_at: now,
+            updated_at: now,
+        }]);
         let stats = Arc::new(BackendStats::default());
         stats
             .scope("write", wal.append(sequence, &entry))
@@ -41,8 +43,7 @@ async fn steady_state_write_request_count() {
             .into_iter()
             .map(|m| (m.operation, m.requests))
             .collect();
-        eprintln!("write {sequence} (external={external}): {counts:?}");
-        assert_eq!(counts, vec![("put".into(), if external { 2 } else { 1 })]);
+        assert_eq!(counts, vec![("put".into(), puts)], "slot {sequence}");
     }
 }
 

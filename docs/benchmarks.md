@@ -28562,3 +28562,97 @@ The ship bar was at least 1.3× on BM25 limit 10 at 16 clients with no shape und
 **Not a lever:** the segment count does not explain the 3× gap to Qdrant. Most of the BM25 cost (about 35 M of 40 to 60 M instructions at limit 10) is independent of it.
 
 **One finding for later:** `default_max_segment_rows` charges every namespace the vector-compaction memory per row, so text-only namespaces stop at about 90,000 rows and a 7 GiB server leaves H4's 30 to 43 segments. It makes BM25 limit 10 about 1.2× more expensive in instructions than a 12-segment layout (52 against 41 M). If that ever matters, deriving the cap from the namespace's schema (no vector means a far smaller per-row cost) is the smallest change, and it would need to be checked against limit 50 and the boost shapes, which got worse with larger segments here.
+
+## Round U1 — one conditional S3 PUT for an inline WAL commit
+
+The baseline was main `9347b1e` (v0.1.131), built in release mode on an on-demand m7i.2xlarge in
+us-west-2. The benchmark used the PL1 generator and schema from `bench/players/upsert.py` with
+1,024-dimensional f32 vectors, text with BM25 enabled, and a category. Request bodies were generated
+before timing. A single HTTP client sent sequential batches of 1, 68, and 1,000 rows to a loopback
+server backed by same-region S3. The JSON requests were about 9.7 KiB, 664 KiB, and 9.55 MiB. Both
+servers used the conditional storage mode, with background indexing disabled and a 6 GiB unindexed
+limit to isolate acknowledgment latency from indexing and backpressure.
+
+### Baseline profile
+
+A baseline build with local timers measured 30 writes per shape after two warmups. Times are p50 /
+p90 in milliseconds for each stage. These quantiles describe individual stages and need not add to
+the request quantile.
+
+| Stage | 1 row | 68 rows | 1,000 rows |
+| --- | ---: | ---: | ---: |
+| HTTP receive | 0.013 / 0.016 | 0.533 / 0.923 | 9.748 / 11.430 |
+| HTTP JSON parse | 0.084 / 0.094 | 2.228 / 2.569 | 31.254 / 40.440 |
+| `check_writable` total | 27.306 / 40.552 | 23.076 / 30.296 | 26.052 / 36.630 |
+| ↳ WAL freshness HEAD | 12.649 / 22.207 | 10.718 / 13.949 | 11.830 / 20.878 |
+| ↳ metadata LIST | 13.010 / 19.270 | 12.209 / 17.515 | 13.273 / 18.601 |
+| Pre-submit work, including row normalization | 0.010 / 0.011 | 1.799 / 2.034 | 27.577 / 32.133 |
+| Group commit queue wait | 0.008 / 0.010 | 0.007 / 0.009 | 0.010 / 0.012 |
+| Group assembly | 0.012 / 0.015 | 0.168 / 0.234 | 4.245 / 4.352 |
+| Group validation and preparation | 0.088 / 0.111 | 0.088 / 0.101 | 0.447 / 0.484 |
+| WAL serialization | 0.287 / 0.375 | 0.537 / 0.673 | 4.689 / 6.108 |
+| WAL compression | — | 2.949 / 3.044 | 42.373 / 42.770 |
+| External payload PUT | — | 34.164 / 42.825 | 79.091 / 111.979 |
+| Slot envelope serialization | 0.020 / 0.037 | 0.005 / 0.007 | 0.008 / 0.009 |
+| Conditional slot PUT | 28.077 / 42.356 | 28.400 / 33.985 | 28.707 / 42.117 |
+| Local replay | 0.021 / 0.025 | 0.065 / 0.082 | 0.461 / 0.534 |
+| Client time to durable acknowledgment | 60.148 / 85.775 | 96.290 / 107.331 | 271.261 / 317.361 |
+
+The 68-row baseline stored about 264 KiB in `wal-data/` and sent a second PUT to reserve the slot.
+The 1,000-row baseline stored about 3.70 MiB out of line. Group queue wait took around ten
+microseconds. The WAL freshness and metadata requests were serial even on a warm namespace with
+no metadata. These requests were independent until the engine compared the settings with the
+namespace incarnation.
+
+### Implementation
+
+A version 4 slot holds the existing compressed WAL encoding, including packed f16 when applicable,
+behind a length-prefixed header. A 5 MiB encoded payload cap comes from the existing WAL upload
+part size. Above that cap, the writer stages the payload under its attempt key and commits the
+version 3 slot after the upload. JSON between one and two upload parts tries zstd level 1 first.
+If the faster encoding exceeds the cap, level 3 gets a chance to fit it inside the slot.
+The stable slot and write ID preserve retry and conflict behavior.
+Checkpoint GC redacts an inline frame to a small version 3 slot without reopening the sequence.
+The reader accepts old version 2 and 3 slot records and both existing payload encodings. Mixed
+tails still use `wal-data/` listings as hints. An inline-only replay uses the ordinary slot probes.
+Long scans retain at most 64 MiB of compressed inline frames and read any discarded frames again
+under the tail fetch budget if replay needs them.
+
+The write preflight runs WAL freshness and metadata lookups concurrently. A cached metadata
+generation is checked with a HEAD for its successor. A cache miss or a newer generation lists
+the metadata and reads the latest object if one exists. The WAL check still refreshes the view
+for validation and identifies the namespace incarnation before its read-only setting is applied.
+
+The first 5 MiB candidate used level 3 throughout. Its 68-row p50 fell from 124.3 to 71.2 ms
+and its p90 fell from 436.2 to 222.3 ms, but the 1,000-row p90 rose from 351.1 to 378.7 ms.
+The 1,000-row candidate's slot PUT took 107.8 / 182.2 ms by itself. A separate codec check on
+a stored 1,000-row entry took about 11 ms at level 1 and 38 ms at level 3. Level 1 grew the
+payload from 3.70 MiB to 4.16 MiB, which fit the same inline cap. A 200-write pilot with the
+faster encoder moved 1,000-row latency from 286.2 / 351.6 ms to 212.2 / 275.3 ms on the
+same host.
+
+### Paired results for the final build
+
+The final comparison used independently built release binaries. Each arm received the same
+requests, with the first arm alternating on successive pairs and a fresh namespace per arm and
+run. The first 12 writes per arm per run warmed the client, server, and S3 connections.
+The 68-row and 1,000-row shapes each ran three times to capture S3 latency variation. The
+table pools every timed sample from those runs.
+
+| Rows per batch | Writes per arm | Main p50 / p90 / p99 (ms) | U1 p50 / p90 / p99 (ms) | p50 speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 200 | 57.1 / 166.5 / 245.1 | 49.2 / 145.8 / 237.0 | 1.16× |
+| 68 | 600 | 106.8 / 153.0 / 248.3 | 70.2 / 120.7 / 241.8 | 1.52× |
+| 1,000 | 600 | 278.1 / 338.3 / 486.2 | 220.2 / 287.5 / 578.7 | 1.26× |
+
+The 68-row p50 speedup was 1.39×, 1.70×, and 1.46× in the three runs. All three 68-row p90s
+improved. The 1,000-row p90 went from 340.6 to 366.4 ms, 334.0 to 281.7 ms, and 354.3 to
+260.7 ms. Its pooled p90 improved 15 percent, while pooled p99 rose 19 percent. The slowest
+1,000-row run showed a burst of slow slot PUTs, with a reported 305 ms p90 in the store timer.
+
+All three candidate shapes produced one occupied slot per acknowledged write and zero
+`wal-data/` objects. Main wrote one extra payload object per 68- and 1,000-row write. A cold
+start of the final binary against the baseline's unindexed S3 namespaces returned the same
+nine sampled rows across all three shapes, including their attributes and vectors. The
+local WAL tests also cover version 2 slots, mixed slot versions, bounded tail replay,
+conflicting writers, and a crash after the staged payload PUT.

@@ -466,6 +466,7 @@ pub struct QueryDiagnostics {
 }
 struct Handle {
     state: Arc<Published<NamespaceState>>,
+    settings: metadata::SettingsCache,
     commits: GroupCommit<Operation, Result<WriteResponse, ApiError>>,
     backpressure: Arc<auto_recluster::LoadBackpressure>,
     row_map_probe: std::sync::atomic::AtomicUsize,
@@ -834,6 +835,7 @@ impl Engine {
         let backpressure = Arc::new(auto_recluster::LoadBackpressure::default());
         let handle = Arc::new(Handle {
             state: state.clone(),
+            settings: metadata::SettingsCache::default(),
             commits,
             backpressure: backpressure.clone(),
             row_map_probe: std::sync::atomic::AtomicUsize::new(0),
@@ -1060,9 +1062,9 @@ impl Engine {
             return Err(ApiError::new(403, "server is read-only"));
         }
         let _busy = bf_alloc::busy();
-        self.check_writable(ns).await?;
-        let embedded = self.embed_for_write(ns, &mut request).await?;
         let handle = self.handle(ns).await?;
+        self.check_writable(ns, &handle).await?;
+        let embedded = self.embed_for_write(ns, &mut request).await?;
         let copy = if let Some(source) = request
             .copy_from_namespace
             .as_ref()
@@ -2086,8 +2088,10 @@ async fn commit_front(
             // after the delete. Cleanup owns the handle, independently of the failed writers.
             let (wal, seq, entry, upload) = (wal.clone(), f.seq, f.entry, f.upload);
             tokio::spawn(async move {
-                let _ = upload.await;
-                let staged = bf_wal::Staged::maybe_uploaded();
+                let staged = match upload.await {
+                    Ok(Ok(staged)) => staged,
+                    _ => bf_wal::Staged::maybe_uploaded(),
+                };
                 if let Err(error) = wal.discard(seq, &entry, &staged).await {
                     tracing::warn!(%error, seq, "abandoned WAL payload cleanup deferred to GC");
                 }

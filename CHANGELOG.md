@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+- **Writes with up to 5 MiB of encoded WAL payload now commit in one conditional object-store PUT.** The new reader replays older WAL slots. Upgrade every reader and writer sharing a bucket before enabling the new writers. Blowfish v0.1.131 and earlier cannot replay version 4 slots, so keep a pre-upgrade backup for rollback.
+
 ## [0.1.131] - 2026-12-04
 
 ### Changed

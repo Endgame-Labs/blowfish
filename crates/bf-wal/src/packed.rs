@@ -56,7 +56,7 @@ fn unpack(value: &str) -> Result<String, Error> {
     Ok(STANDARD.encode(out))
 }
 
-/// Total bytes of f16-attribute strings, which cannot be inline when this exceeds the slot limit.
+/// Total bytes of f16-attribute strings, used to decide when vector packing pays for itself.
 pub(crate) fn candidate_bytes(entry: &WalEntry) -> usize {
     entry
         .batches
@@ -360,7 +360,7 @@ mod tests {
             .map(|d| half::f16::from_f32(((i * 31 + d * 7) as f32).sin() * 3.7).to_f32())
             .collect()
     }
-    // 2,000 rows of two vectors exceed the inline limit.
+    // 2,000 rows of two vectors exceed the packing threshold.
     const ROWS: usize = 2000;
 
     #[test]

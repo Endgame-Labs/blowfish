@@ -1,6 +1,8 @@
 use bf_storage::{CreateResult, Storage, StorageConfig};
 use bf_wal::*;
 
+mod common;
+
 #[tokio::test]
 async fn versioned_slots_conflicts_tail_and_manifest() {
     let dir = tempfile::tempdir().unwrap();
@@ -256,18 +258,18 @@ async fn large_external_and_legacy_v2_payloads_remain_readable_and_erasable() {
     .await
     .unwrap();
     let wal = Wal::new(store.clone(), "formats").unwrap();
-    let large = document_entry("x".repeat(INLINE_PAYLOAD_BYTES + 1));
+    let large = document_entry(common::incompressible(INLINE_PAYLOAD_BYTES * 3 / 2));
     wal.append(1, &large).await.unwrap();
     assert_eq!(store.list("ns/formats/wal-data/").await.unwrap().len(), 1);
     assert_eq!(wal.read(1).await.unwrap().unwrap().write_id, large.write_id);
     let legacy = document_entry("legacy document".into());
-    let payload = format!("ns/formats/wal-data/{:020}-{}.wal", 2, legacy.write_id);
+    let payload = format!("ns/formats/wal-data/{}.wal", legacy.write_id);
     store
         .create_with_id(&payload, legacy.encode().unwrap(), legacy.write_id)
         .await
         .unwrap();
     let mut record = vec![2];
-    record.extend(serde_json::to_vec(&serde_json::json!({"write_id":legacy.write_id,"payload_seq":2,"committed_at":legacy.committed_at,"tombstone":false})).unwrap());
+    record.extend(serde_json::to_vec(&serde_json::json!({"write_id":legacy.write_id,"committed_at":legacy.committed_at,"tombstone":false})).unwrap());
     store
         .create_with_id(&wal.key(2), record, legacy.write_id)
         .await
@@ -281,6 +283,64 @@ async fn large_external_and_legacy_v2_payloads_remain_readable_and_erasable() {
     assert!(matches!(wal.read(2).await, Err(Error::Pruned)));
     assert!(store.list("ns/formats/wal-data/").await.unwrap().is_empty());
     assert_eq!(store.list("ns/formats/wal/").await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn legacy_json_inline_and_compressed_slots_replay_together() {
+    let (store, wal) = memory_wal("mixed").await;
+    let legacy = document_entry("legacy inline".into());
+    let mut slot = vec![3];
+    slot.extend(
+        serde_json::to_vec(&serde_json::json!({
+            "write_id": legacy.write_id,
+            "payload_seq": 1,
+            "committed_at": legacy.committed_at,
+            "tombstone": false,
+            "inline": legacy,
+        }))
+        .unwrap(),
+    );
+    store
+        .create_with_id(&wal.key(1), slot, legacy.write_id)
+        .await
+        .unwrap();
+    let modern = document_entry(common::incompressible(128 * 1024));
+    assert_eq!(wal.append(2, &modern).await.unwrap(), CreateResult::Created);
+    assert!(store.list("ns/mixed/wal-data/").await.unwrap().is_empty());
+    assert_eq!(store.get(&wal.key(2)).await.unwrap()[0], 4);
+
+    let (tail, peak) = wal.tail_bounded_measured(0, u64::MAX, 4096).await.unwrap();
+    assert_eq!(
+        peak, 4096,
+        "the inline frame was re-read under the fetch budget"
+    );
+    assert_eq!(tail.len(), 2);
+    for ((seq, entry), expected) in tail.into_iter().zip([legacy, modern]) {
+        assert_eq!(
+            serde_json::to_value(entry).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "slot {seq}"
+        );
+    }
+    wal.prune_payloads(2).await.unwrap();
+    for seq in 1..=2 {
+        assert!(matches!(wal.read(seq).await, Err(Error::Pruned)));
+        assert_eq!(store.get(&wal.key(seq)).await.unwrap()[0], 3);
+    }
+}
+
+#[tokio::test]
+async fn a_truncated_compressed_slot_fails_closed() {
+    let (store, wal) = memory_wal("corrupt").await;
+    wal.append(1, &document_entry("valid".into()))
+        .await
+        .unwrap();
+    let slot = store.get(&wal.key(1)).await.unwrap();
+    let header = u32::from_be_bytes(slot[1..5].try_into().unwrap()) as usize;
+    for end in [3, 5 + header, slot.len() - 1] {
+        store.put(&wal.key(1), slot.slice(..end)).await.unwrap();
+        assert!(wal.read(1).await.is_err());
+    }
 }
 
 #[tokio::test]
@@ -474,7 +534,55 @@ async fn memory_wal(name: &str) -> (Storage, Wal) {
 }
 
 fn external_entry(tag: usize) -> WalEntry {
-    document_entry(format!("{tag}-{}", "x".repeat(INLINE_PAYLOAD_BYTES + 1)))
+    document_entry(format!("{tag}-{}", "x".repeat(64 * 1024)))
+}
+
+/// Legacy out-of-line fixtures exercise existing buckets with small test objects.
+async fn legacy_stage(store: &Storage, wal: &Wal, seq: u64, entry: &WalEntry) -> (String, u64) {
+    let key = format!(
+        "ns/{}/wal-data/{seq:020}-{}.wal",
+        wal.namespace(),
+        entry.write_id
+    );
+    let payload = entry.encode().unwrap();
+    let bytes = payload.len() as u64;
+    assert_eq!(
+        store
+            .create_with_id(&key, payload, entry.write_id)
+            .await
+            .unwrap(),
+        CreateResult::Created,
+    );
+    (key, bytes)
+}
+
+async fn legacy_slot(
+    store: &Storage,
+    wal: &Wal,
+    seq: u64,
+    entry: &WalEntry,
+    payload_bytes: Option<u64>,
+) -> CreateResult {
+    let mut header = serde_json::json!({
+        "write_id": entry.write_id,
+        "payload_seq": seq,
+        "committed_at": entry.committed_at,
+        "tombstone": false
+    });
+    if let Some(bytes) = payload_bytes {
+        header["payload_bytes"] = bytes.into();
+    }
+    let mut slot = vec![3];
+    slot.extend(serde_json::to_vec(&header).unwrap());
+    store
+        .create_with_id(&wal.key(seq), slot, entry.write_id)
+        .await
+        .unwrap()
+}
+
+async fn legacy_append(store: &Storage, wal: &Wal, seq: u64, entry: &WalEntry) -> CreateResult {
+    let (_, len) = legacy_stage(store, wal, seq, entry).await;
+    legacy_slot(store, wal, seq, entry, Some(len)).await
 }
 
 fn tag_of(entry: &WalEntry) -> usize {
@@ -488,15 +596,14 @@ async fn tail_returns_many_external_payloads_in_wal_order() {
     let (store, wal) = memory_wal("ordered").await;
     let total = 40u64;
     for seq in 1..=total {
-        let entry = if seq % 5 == 0 {
-            document_entry(format!("{seq}-small"))
+        let result = if seq % 5 == 0 {
+            wal.append(seq, &document_entry(format!("{seq}-small")))
+                .await
+                .unwrap()
         } else {
-            external_entry(seq as usize)
+            legacy_append(&store, &wal, seq, &external_entry(seq as usize)).await
         };
-        assert_eq!(
-            wal.append(seq, &entry).await.unwrap(),
-            CreateResult::Created
-        );
+        assert_eq!(result, CreateResult::Created);
     }
     assert_eq!(store.list("ns/ordered/wal-data/").await.unwrap().len(), 32);
     let tail = wal.tail(0).await.unwrap();
@@ -514,13 +621,17 @@ async fn tail_returns_many_external_payloads_in_wal_order() {
 /// tombstone entries alike, and the same through the prefix call.
 #[tokio::test]
 async fn sized_tails_carry_the_serialized_length() {
-    let (_store, wal) = memory_wal("sized").await;
+    let (store, wal) = memory_wal("sized").await;
     for seq in 1..=9u64 {
         let entry = match seq {
             4 => document_entry("4-small".into()),
             _ => external_entry(seq as usize),
         };
-        wal.append(seq, &entry).await.unwrap();
+        if seq == 4 {
+            wal.append(seq, &entry).await.unwrap();
+        } else {
+            legacy_append(&store, &wal, seq, &entry).await;
+        }
     }
     let mut tombstone = WalEntry::new(vec![]);
     tombstone.tombstone = true;
@@ -709,14 +820,24 @@ async fn tail_of_nothing_is_empty() {
 /// Reads a slot's JSON record (after the version byte).
 async fn slot_json(store: &Storage, wal: &Wal, seq: u64) -> serde_json::Value {
     let bytes = store.get(&wal.key(seq)).await.unwrap();
-    serde_json::from_slice(&bytes[1..]).unwrap()
+    if bytes[0] == 4 {
+        let len = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        serde_json::from_slice(&bytes[5..5 + len]).unwrap()
+    } else {
+        serde_json::from_slice(&bytes[1..]).unwrap()
+    }
 }
 
 /// A new slot records its payload's stored size; inline slots record none.
 #[tokio::test]
 async fn slots_record_the_stored_payload_size() {
     let (store, wal) = memory_wal("sizes").await;
-    wal.append(1, &external_entry(1)).await.unwrap();
+    wal.append(
+        1,
+        &document_entry(common::incompressible(INLINE_PAYLOAD_BYTES * 3 / 2)),
+    )
+    .await
+    .unwrap();
     wal.append(2, &document_entry("tiny".into())).await.unwrap();
     let payload = store.list("ns/sizes/wal-data/").await.unwrap();
     assert_eq!(payload.len(), 1);
@@ -737,16 +858,12 @@ async fn slots_record_the_stored_payload_size() {
 async fn tail_reads_records_without_payload_sizes() {
     let (store, wal) = memory_wal("nosize").await;
     for seq in 1..=12u64 {
-        wal.append(seq, &external_entry(seq as usize))
-            .await
-            .unwrap();
-    }
-    for seq in 1..=12u64 {
-        let mut record = slot_json(&store, &wal, seq).await;
-        record.as_object_mut().unwrap().remove("payload_bytes");
-        let mut bytes = vec![3];
-        bytes.extend(serde_json::to_vec(&record).unwrap());
-        store.put(&wal.key(seq), bytes).await.unwrap();
+        let entry = external_entry(seq as usize);
+        legacy_stage(&store, &wal, seq, &entry).await;
+        assert_eq!(
+            legacy_slot(&store, &wal, seq, &entry, None).await,
+            CreateResult::Created
+        );
     }
     let tail = wal.tail(0).await.unwrap();
     assert_eq!(tail.len(), 12);
@@ -909,6 +1026,7 @@ mod listing {
 
     struct Fixture {
         inner: Arc<InMemory>,
+        store: Storage,
         backend: Arc<Listing>,
         wal: Wal,
     }
@@ -927,25 +1045,25 @@ mod listing {
         let store = Storage::from_backend(backend.clone(), Path::from(""), false, false)
             .await
             .unwrap();
-        let wal = Wal::new(store, "ns").unwrap();
+        let wal = Wal::new(store.clone(), "ns").unwrap();
         Fixture {
             inner,
+            store,
             backend,
             wal,
         }
     }
 
-    async fn append(wal: &Wal, range: std::ops::RangeInclusive<u64>) {
+    async fn append(store: &Storage, wal: &Wal, range: std::ops::RangeInclusive<u64>) {
         for seq in range {
-            let entry = if seq % 3 == 0 {
-                external_entry(seq as usize)
+            let result = if seq % 3 == 0 {
+                legacy_append(store, wal, seq, &external_entry(seq as usize)).await
             } else {
-                document_entry(format!("{seq}-small"))
+                wal.append(seq, &document_entry(format!("{seq}-small")))
+                    .await
+                    .unwrap()
             };
-            assert_eq!(
-                wal.append(seq, &entry).await.unwrap(),
-                CreateResult::Created
-            );
+            assert_eq!(result, CreateResult::Created);
         }
     }
 
@@ -968,7 +1086,7 @@ mod listing {
     #[tokio::test]
     async fn a_long_tail_is_listed_once_and_a_tiny_one_not_at_all() {
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         assert_contiguous(&f.wal.tail(0).await.unwrap(), 1, 40);
         assert_eq!(f.backend.lists.load(Ordering::SeqCst), 1);
         // A tail after slot 10 lists once; a tail of none or one slot never lists.
@@ -988,7 +1106,7 @@ mod listing {
     async fn an_empty_tail_never_lists() {
         let f = fixture(false, None).await;
         assert!(f.wal.tail(0).await.unwrap().is_empty());
-        append(&f.wal, 1..=1).await;
+        append(&f.store, &f.wal, 1..=1).await;
         assert!(f.wal.tail(1).await.unwrap().is_empty());
         assert_eq!(f.backend.lists.load(Ordering::SeqCst), 0);
     }
@@ -996,7 +1114,7 @@ mod listing {
     #[tokio::test]
     async fn a_gap_ends_the_tail_even_when_later_slots_are_listed() {
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         f.inner
             .delete(&Path::from(f.wal.key(20).as_str()))
             .await
@@ -1020,7 +1138,7 @@ mod listing {
     async fn a_stale_listing_missing_the_newest_slots_loses_nothing() {
         let hide: Hide = Arc::new(|k| slot_number(k) > 33);
         let f = fixture(false, Some(hide)).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         assert_contiguous(&f.wal.tail(0).await.unwrap(), 1, 40);
         assert_eq!(f.backend.lists.load(Ordering::SeqCst), 1);
     }
@@ -1029,7 +1147,7 @@ mod listing {
     async fn a_listing_with_holes_or_nothing_loses_nothing() {
         let hide: Hide = Arc::new(|k| slot_number(k).is_multiple_of(7));
         let f = fixture(false, Some(hide)).await;
-        append(&f.wal, 1..=45).await;
+        append(&f.store, &f.wal, 1..=45).await;
         assert_contiguous(&f.wal.tail(0).await.unwrap(), 1, 45);
         *f.backend.hide.lock().unwrap() = Some(Arc::new(|_| true));
         assert_contiguous(&f.wal.tail(0).await.unwrap(), 1, 45);
@@ -1039,7 +1157,7 @@ mod listing {
     #[tokio::test]
     async fn a_failed_listing_falls_back_to_probing() {
         let f = fixture(true, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         assert_contiguous(&f.wal.tail(0).await.unwrap(), 1, 40);
         assert_eq!(f.backend.lists.load(Ordering::SeqCst), 1);
     }
@@ -1047,7 +1165,7 @@ mod listing {
     #[tokio::test]
     async fn slots_appended_during_the_listing_are_read() {
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         // The listing was taken with 40 slots; two more commit before the tail's reads finish.
         let inner = f.inner.clone();
         let late = {
@@ -1079,7 +1197,7 @@ mod listing {
         tokio::task::spawn_blocking(move || rx.recv().unwrap())
             .await
             .unwrap();
-        append(&late, 41..=42).await;
+        append(&f.store, &late, 41..=42).await;
         let tail = tail.await.unwrap();
         // Whatever the interleaving, the replay is a gapless prefix that holds all 40 slots.
         assert!(tail.len() >= 40 && tail.len() <= 42, "{}", tail.len());
@@ -1101,7 +1219,7 @@ mod listing {
     #[tokio::test]
     async fn a_cold_listing_gives_the_same_tail_for_every_length() {
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         for after in [0, 1, 2, 3, 10, 35, 37, 38, 39, 40] {
             let tail = listed_tail(&f.wal, after).await;
             assert_eq!(tail.len() as u64, 40 - after, "after {after}");
@@ -1116,7 +1234,7 @@ mod listing {
     #[tokio::test]
     async fn a_commit_landing_between_the_listing_and_the_fence_is_read() {
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         let late = {
             let store = Storage::from_backend(f.backend.clone(), Path::from(""), false, false)
                 .await
@@ -1132,7 +1250,7 @@ mod listing {
         tokio::task::spawn_blocking(move || rx.recv().unwrap())
             .await
             .unwrap();
-        append(&late, 41..=42).await;
+        append(&f.store, &late, 41..=42).await;
         let tail = f
             .wal
             .tail_sized_bounded_listed(0, u64::MAX, Some(listing))
@@ -1149,14 +1267,14 @@ mod listing {
         // The listing holds slots 1 to 10; the manifest names a checkpoint at 5 after 11 to 40
         // committed meanwhile (the indexer advanced between the two requests).
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=10).await;
+        append(&f.store, &f.wal, 1..=10).await;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         *f.backend.after.lock().unwrap() = Some(Box::new(move || tx.send(()).unwrap()));
         let listing = f.wal.list_tail();
         tokio::task::spawn_blocking(move || rx.recv().unwrap())
             .await
             .unwrap();
-        append(&f.wal, 11..=40).await;
+        append(&f.store, &f.wal, 11..=40).await;
         for after in [5, 10, 12] {
             let tail = f
                 .wal
@@ -1177,7 +1295,7 @@ mod listing {
     #[tokio::test]
     async fn payloads_reclaimed_after_the_listing_do_not_change_the_tail() {
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         let listing = f.wal.list_tail();
         // Garbage collection reclaims the payloads through slot 20 (the checkpoint) after the
         // listing: its listed keys are no longer there, and none of them is in the tail.
@@ -1197,7 +1315,7 @@ mod listing {
         // same result with a listing as without: the speculative body fails and the record's own
         // fetch decides (here, a missing body: the same error).
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         let listing = f.wal.list_tail();
         f.wal.prune_payloads(30).await.unwrap();
         let listed = f
@@ -1209,12 +1327,10 @@ mod listing {
     }
 
     /// Append external payload entries `range` (each tagged with its slot).
-    async fn append_payloads(wal: &Wal, range: std::ops::RangeInclusive<u64>) {
+    async fn append_payloads(store: &Storage, wal: &Wal, range: std::ops::RangeInclusive<u64>) {
         for seq in range {
             assert_eq!(
-                wal.append(seq, &external_entry(seq as usize))
-                    .await
-                    .unwrap(),
+                legacy_append(store, wal, seq, &external_entry(seq as usize)).await,
                 CreateResult::Created
             );
         }
@@ -1224,7 +1340,7 @@ mod listing {
     async fn a_truncated_listing_is_ignored() {
         let f = fixture(false, None).await;
         // More unreclaimed payloads than one listing page: the page ends before the tail.
-        append_payloads(&f.wal, 1..=1_010).await;
+        append_payloads(&f.store, &f.wal, 1..=1_010).await;
         assert_contiguous(&listed_tail(&f.wal, 1_000).await, 1_001, 1_010);
         assert_contiguous(&listed_tail(&f.wal, 5).await, 6, 1_010);
         assert!(listed_tail(&f.wal, 1_010).await.is_empty());
@@ -1234,7 +1350,7 @@ mod listing {
     /// GC, so `wal/` holds every slot while `wal-data/` is empty again.
     async fn old_fixture(history: u64) -> Fixture {
         let f = fixture(false, None).await;
-        append_payloads(&f.wal, 1..=history).await;
+        append_payloads(&f.store, &f.wal, 1..=history).await;
         f.wal.prune_payloads(history).await.unwrap();
         assert!(f.inner.list(None).count().await > history as usize);
         f
@@ -1245,7 +1361,7 @@ mod listing {
         // 1,200 slots in the log's life: a `wal/` listing page would be truncated, `wal-data/`
         // holds only the tail.
         let f = old_fixture(1_200).await;
-        append_payloads(&f.wal, 1_201..=1_240).await;
+        append_payloads(&f.store, &f.wal, 1_201..=1_240).await;
         for after in [1_200u64, 1_201, 1_202, 1_210, 1_232, 1_239, 1_240] {
             let tail = listed_tail(&f.wal, after).await;
             if after == 1_240 {
@@ -1264,7 +1380,7 @@ mod listing {
         let f = old_fixture(1_200).await;
         // Slots 1,201 to 1,204 stage payloads; 1,205 to 1,240 are inline (the highest listed
         // payload slot is 1,204, so everything after it is found by the fence and the continuation).
-        append_payloads(&f.wal, 1_201..=1_204).await;
+        append_payloads(&f.store, &f.wal, 1_201..=1_204).await;
         for seq in 1_205..=1_240u64 {
             assert_eq!(
                 f.wal
@@ -1284,7 +1400,7 @@ mod listing {
         // writes after the last large one needs no further wave; any count of them is found.
         for trailing in [0u64, 1, 3, 7, 8, 9, 20] {
             let f = old_fixture(1_100).await;
-            append_payloads(&f.wal, 1_101..=1_110).await;
+            append_payloads(&f.store, &f.wal, 1_101..=1_110).await;
             for seq in 1_111..1_111 + trailing {
                 f.wal
                     .append(seq, &document_entry(format!("{seq}-small")))
@@ -1300,12 +1416,14 @@ mod listing {
         let f = old_fixture(1_200).await;
         // Alternating inline and payload entries, then an all-inline stretch.
         for seq in 1_201..=1_220u64 {
-            let entry = if seq % 2 == 0 {
-                external_entry(seq as usize)
+            if seq % 2 == 0 {
+                legacy_append(&f.store, &f.wal, seq, &external_entry(seq as usize)).await;
             } else {
-                document_entry(format!("{seq}-small"))
-            };
-            f.wal.append(seq, &entry).await.unwrap();
+                f.wal
+                    .append(seq, &document_entry(format!("{seq}-small")))
+                    .await
+                    .unwrap();
+            }
         }
         assert_contiguous(&listed_tail(&f.wal, 1_200).await, 1_201, 1_220);
         // A checkpoint past the last payload: nothing listed is used, the probes find the rest.
@@ -1321,7 +1439,7 @@ mod listing {
     #[tokio::test]
     async fn a_payload_commit_landing_after_the_listing_is_read() {
         let f = old_fixture(1_200).await;
-        append_payloads(&f.wal, 1_201..=1_230).await;
+        append_payloads(&f.store, &f.wal, 1_201..=1_230).await;
         let late = {
             let store = Storage::from_backend(f.backend.clone(), Path::from(""), false, false)
                 .await
@@ -1336,7 +1454,7 @@ mod listing {
             .unwrap();
         // The listing shows payloads up to slot 1,230; slots 1,231 (payload) and 1,232 (inline)
         // commit after it, and the fence on 1,231 finds the first.
-        append_payloads(&late, 1_231..=1_231).await;
+        append_payloads(&f.store, &late, 1_231..=1_231).await;
         late.append(1_232, &document_entry("1232-small".into()))
             .await
             .unwrap();
@@ -1352,7 +1470,7 @@ mod listing {
     #[tokio::test]
     async fn a_stray_payload_naming_a_far_slot_does_not_flood_the_reads() {
         let f = old_fixture(100).await;
-        append_payloads(&f.wal, 101..=110).await;
+        append_payloads(&f.store, &f.wal, 101..=110).await;
         // An abandoned attempt that staged a payload for a slot far past the log's end.
         let stray = format!(
             "ns/ns/wal-data/{:020}-{}.wal",
@@ -1369,7 +1487,7 @@ mod listing {
     #[tokio::test]
     async fn an_empty_tail_does_not_wait_for_the_listing() {
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         f.backend.stall.store(2, Ordering::SeqCst);
         let listing = f.wal.list_tail();
         // The listing never returns, yet the fence on slot 41 alone ends the tail.
@@ -1386,7 +1504,7 @@ mod listing {
     #[tokio::test]
     async fn a_stalled_listing_costs_a_grace_period_and_nothing_else() {
         let f = fixture(false, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         // The first listing (the cold one) stalls; the probe waves finish the tail themselves.
         f.backend.stall.store(1, Ordering::SeqCst);
         let listing = f.wal.list_tail();
@@ -1404,7 +1522,7 @@ mod listing {
     #[tokio::test]
     async fn a_failed_cold_listing_falls_back_to_probing() {
         let f = fixture(true, None).await;
-        append(&f.wal, 1..=40).await;
+        append(&f.store, &f.wal, 1..=40).await;
         assert_contiguous(&listed_tail(&f.wal, 0).await, 1, 40);
     }
 }
@@ -1520,6 +1638,7 @@ mod speculative {
     }
 
     struct Fixture {
+        store: Storage,
         inner: Arc<InMemory>,
         spy: Arc<Spy>,
         wal: Wal,
@@ -1542,14 +1661,15 @@ mod speculative {
         Fixture {
             inner,
             spy,
-            wal: Wal::new(store, "ns").unwrap(),
+            wal: Wal::new(store.clone(), "ns").unwrap(),
+            store,
         }
     }
 
-    async fn append_external(wal: &Wal, range: std::ops::RangeInclusive<u64>) {
+    async fn append_external(f: &Fixture, range: std::ops::RangeInclusive<u64>) {
         for seq in range {
-            let created = wal.append(seq, &external_entry(seq as usize)).await;
-            assert_eq!(created.unwrap(), CreateResult::Created);
+            let created = legacy_append(&f.store, &f.wal, seq, &external_entry(seq as usize)).await;
+            assert_eq!(created, CreateResult::Created);
         }
     }
 
@@ -1579,7 +1699,7 @@ mod speculative {
     #[tokio::test]
     async fn every_listed_body_is_fetched_once_and_the_tail_is_unchanged() {
         let f = fixture(false, None).await;
-        append_external(&f.wal, 1..=40).await;
+        append_external(&f, 1..=40).await;
         f.spy.gets.lock().unwrap().clear();
         let tail = f.wal.tail(0).await.unwrap();
         assert_eq!(tail.len(), 40);
@@ -1605,7 +1725,7 @@ mod speculative {
             (true, None),
         ] {
             let f = fixture(fail, hide).await;
-            append_external(&f.wal, 1..=40).await;
+            append_external(&f, 1..=40).await;
             f.spy.gets.lock().unwrap().clear();
             let tail = f.wal.tail(0).await.unwrap();
             assert_eq!(tail.len(), 40);
@@ -1617,12 +1737,12 @@ mod speculative {
     #[tokio::test]
     async fn a_losing_writes_body_under_a_reused_slot_is_never_accepted() {
         let f = fixture(false, None).await;
-        append_external(&f.wal, 1..=4).await;
+        append_external(&f, 1..=4).await;
         // A loser staged a body for slot 5 (and 9) that never committed; the winner took the slot.
         let loser = external_entry(999);
-        let staged = f.wal.stage(5, &loser).await.unwrap();
-        f.wal.stage(9, &loser).await.unwrap();
-        append_external(&f.wal, 5..=40).await;
+        let (losing_key, _) = legacy_stage(&f.store, &f.wal, 5, &loser).await;
+        legacy_stage(&f.store, &f.wal, 9, &loser).await;
+        append_external(&f, 5..=40).await;
         let tail = f.wal.tail(0).await.unwrap();
         assert_eq!(tail.len(), 40);
         for (seq, entry) in &tail {
@@ -1630,16 +1750,16 @@ mod speculative {
             assert_ne!(entry.write_id, loser.write_id);
         }
         // The loser's own writer discards it; the tail is the same.
-        f.wal.discard(5, &loser, &staged).await.unwrap();
+        f.store.delete(&losing_key).await.unwrap();
         assert_eq!(f.wal.tail(0).await.unwrap().len(), 40);
     }
 
     #[tokio::test]
     async fn a_body_staged_for_an_empty_slot_is_not_an_entry() {
         let f = fixture(false, None).await;
-        append_external(&f.wal, 1..=40).await;
-        f.wal.stage(41, &external_entry(41)).await.unwrap();
-        f.wal.stage(60, &external_entry(60)).await.unwrap();
+        append_external(&f, 1..=40).await;
+        legacy_stage(&f.store, &f.wal, 41, &external_entry(41)).await;
+        legacy_stage(&f.store, &f.wal, 60, &external_entry(60)).await;
         let tail = f.wal.tail(0).await.unwrap();
         assert_eq!(tail.len(), 40);
         assert_eq!(tail.last().unwrap().0, 40);
@@ -1647,21 +1767,11 @@ mod speculative {
 
     /// Slot bytes in the record shape older releases wrote: no `payload_bytes`.
     async fn put_sizeless_slot(f: &Fixture, seq: u64, entry: &WalEntry, size: Option<u64>) {
-        let mut record = vec![3u8];
-        let mut json = serde_json::json!({"write_id":entry.write_id,"payload_seq":seq,"committed_at":entry.committed_at,"tombstone":false});
-        if let Some(size) = size {
-            json["payload_bytes"] = size.into();
-        }
-        record.extend(serde_json::to_vec(&json).unwrap());
-        f.wal.stage(seq, entry).await.unwrap();
-        f.inner
-            .put_opts(
-                &Path::from(f.wal.key(seq).as_str()),
-                PutPayload::from(record),
-                PutOptions::default(),
-            )
-            .await
-            .unwrap();
+        legacy_stage(&f.store, &f.wal, seq, entry).await;
+        assert_eq!(
+            legacy_slot(&f.store, &f.wal, seq, entry, size).await,
+            CreateResult::Created,
+        );
     }
 
     #[tokio::test]
@@ -1686,7 +1796,7 @@ mod speculative {
     #[tokio::test]
     async fn tombstones_and_conflicts_replay_like_serial_reads() {
         let f = fixture(false, None).await;
-        append_external(&f.wal, 1..=20).await;
+        append_external(&f, 1..=20).await;
         let mut tombstone = WalEntry::new(vec![]);
         tombstone.tombstone = true;
         assert_eq!(
@@ -1699,7 +1809,7 @@ mod speculative {
             f.wal.append(21, &loser).await.unwrap(),
             CreateResult::Conflict
         );
-        append_external(&f.wal, 22..=45).await;
+        append_external(&f, 22..=45).await;
         let tail = assert_same_as_serial(&f.wal, 45).await;
         assert_eq!(tail.len(), 25);
         assert!(tail[0].1.tombstone);
@@ -1726,7 +1836,7 @@ mod speculative {
     #[tokio::test]
     async fn fetched_bodies_waiting_for_the_replay_stay_inside_the_byte_budget() {
         let f = fixture(false, None).await;
-        append_external(&f.wal, 1..=60).await;
+        append_external(&f, 1..=60).await;
         let size = body_size(&f).await;
         // Slot 1's body is slow, so every later body finishes first and waits for its turn.
         *f.spy.slow.lock().unwrap() = Some("wal-data/00000000000000000001-".into());
@@ -1749,17 +1859,14 @@ mod speculative {
     #[tokio::test]
     async fn the_budget_holds_with_unused_speculative_bodies_and_never_stalls() {
         let f = fixture(false, None).await;
-        append_external(&f.wal, 1..=4).await;
+        append_external(&f, 1..=4).await;
         // Losing writes' bodies under slots later committed by others, and a wrong-size record.
         for slot in [5u64, 6, 7] {
-            f.wal
-                .stage(slot, &external_entry(900 + slot as usize))
-                .await
-                .unwrap();
+            legacy_stage(&f.store, &f.wal, slot, &external_entry(900 + slot as usize)).await;
         }
-        append_external(&f.wal, 5..=30).await;
+        append_external(&f, 5..=30).await;
         put_sizeless_slot(&f, 31, &external_entry(31), Some(1)).await;
-        append_external(&f.wal, 32..=40).await;
+        append_external(&f, 32..=40).await;
         let size = body_size(&f).await;
         *f.spy.slow.lock().unwrap() = Some("wal-data/00000000000000000005-".into());
         for bodies in [1u64, 2, 4] {
