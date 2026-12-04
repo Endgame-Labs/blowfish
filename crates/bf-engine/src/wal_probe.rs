@@ -944,6 +944,16 @@ mod tests {
     async fn exists_switching_between_cheap_and_tick_paths_never_misses_an_acknowledged_write() {
         let store = store().await;
         let probe = Arc::new(WalProbe::default());
+        // Force one tick-path probe in a known state (a crowd waiting, the cheap path off), so the
+        // assertion at the end does not depend on how the tasks below happen to be scheduled.
+        probe.waiting.store(SHARE_FROM, Ordering::Relaxed);
+        probe.cheap.store(false, Ordering::Relaxed);
+        assert!(!probe.exists(&store, "wal/6").await.unwrap());
+        assert!(
+            probe.state.lock().unwrap().last_start.is_some(),
+            "the forced probe did not take the tick path"
+        );
+        probe.cheap.store(true, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let acked = Arc::new(AtomicBool::new(false));
         let noise: Vec<_> = (0..64)
@@ -989,9 +999,5 @@ mod tests {
             task.await.unwrap();
         }
         assert_eq!(probe.waiting.load(Ordering::Relaxed), SHARE_FROM);
-        assert!(
-            probe.state.lock().unwrap().last_start.is_some(),
-            "the tick path was never used"
-        );
     }
 }
