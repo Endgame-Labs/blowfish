@@ -663,6 +663,24 @@ async fn legacy_append(store: &Storage, wal: &Wal, seq: u64, entry: &WalEntry) -
     legacy_slot(store, wal, seq, entry, Some(len)).await
 }
 
+#[tokio::test]
+async fn local_replay_requires_a_matching_durable_slot() {
+    let (store, wal) = memory_wal("local-replay").await;
+    let offered = std::sync::Arc::new(external_entry(1));
+    legacy_stage(&store, &wal, 1, &offered).await;
+    let _in_flight = wal.offer_local_replay(1, offered.clone(), offered.json_len());
+    assert!(wal.read(1).await.unwrap().is_none());
+
+    let winner = external_entry(2);
+    assert_eq!(
+        legacy_append(&store, &wal, 1, &winner).await,
+        CreateResult::Created
+    );
+    let entry = wal.read(1).await.unwrap().unwrap();
+    assert_eq!(entry.write_id, winner.write_id);
+    assert_eq!(tag_of(&entry), 2);
+}
+
 fn tag_of(entry: &WalEntry) -> usize {
     let text = entry.batches[0].upserts[0]["text"].as_str().unwrap();
     text.split('-').next().unwrap().parse().unwrap()

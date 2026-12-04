@@ -824,7 +824,7 @@ enum StagedPayload {
     Tombstone,
 }
 impl Staged {
-    /// The payload was staged out of line, so the ordered commit only sends a slot header.
+    /// Whether committing this entry sends a slot referencing an out-of-line payload.
     pub fn is_external(&self) -> bool {
         matches!(self.0, StagedPayload::External(_))
     }
@@ -835,11 +835,33 @@ impl Staged {
         Self(StagedPayload::External(None))
     }
 }
+struct LocalPayload {
+    seq: u64,
+    entry: std::sync::Arc<WalEntry>,
+    bytes: u64,
+}
+/// Keeps an in-flight entry available to readers of the same log until it is applied locally.
+pub struct LocalReplay<'a> {
+    wal: &'a Wal,
+    id: Uuid,
+}
+impl Drop for LocalReplay<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.wal.local_payload.lock().expect("local WAL payload");
+        if pending
+            .as_ref()
+            .is_some_and(|p| p.entry.write_id == self.id)
+        {
+            *pending = None;
+        }
+    }
+}
 /// WAL operations scoped to one validated namespace.
 #[derive(Clone)]
 pub struct Wal {
     store: Storage,
     namespace: String,
+    local_payload: std::sync::Arc<std::sync::Mutex<Option<LocalPayload>>>,
 }
 impl Wal {
     /// The namespace this log belongs to.
@@ -852,7 +874,21 @@ impl Wal {
         Ok(Self {
             store,
             namespace: namespace.into(),
+            local_payload: Default::default(),
         })
+    }
+    /// Let readers sharing this handle reuse an uploaded entry after a slot read confirms its
+    /// identity. One commit worker offers its front entry and retains the guard through replay.
+    pub fn offer_local_replay(
+        &self,
+        seq: u64,
+        entry: std::sync::Arc<WalEntry>,
+        bytes: u64,
+    ) -> LocalReplay<'_> {
+        let id = entry.write_id;
+        *self.local_payload.lock().expect("local WAL payload") =
+            Some(LocalPayload { seq, entry, bytes });
+        LocalReplay { wal: self, id }
     }
     /// Deterministic contiguous-slot object key.
     pub fn key(&self, seq: u64) -> String {
@@ -1099,6 +1135,24 @@ impl Wal {
                 return Err(Error::Format);
             }
             return Ok((entry.clone(), json_len(entry)));
+        }
+        if record.has_external() {
+            // The slot read is authoritative. A pending local write with a different
+            // sequence, identity, or timestamp cannot stand in for its external payload.
+            let local = self
+                .local_payload
+                .lock()
+                .expect("local WAL payload")
+                .as_ref()
+                .filter(|p| {
+                    Some(p.seq) == record.payload_seq
+                        && p.entry.write_id == record.write_id
+                        && p.entry.committed_at == record.committed_at
+                })
+                .map(|p| (p.entry.clone(), p.bytes));
+            if let Some((entry, bytes)) = local {
+                return Ok(((*entry).clone(), bytes));
+            }
         }
         let bytes = match (prefetched, &record.compressed_inline) {
             (Some(bytes), _) => bytes,
@@ -1402,7 +1456,16 @@ impl Wal {
         budget: &std::sync::Arc<FetchBudget>,
         speculation: &mut Speculation,
     ) {
+        let local_key = self
+            .local_payload
+            .lock()
+            .expect("local WAL payload")
+            .as_ref()
+            .map(|p| self.staged_payload_key(p.seq, p.entry.write_id));
         for object in bodies {
+            if local_key.as_ref() == Some(&object.key) {
+                continue;
+            }
             let (slot, inline) = match (payload_slot(&object.key), commit_slot(&object.key)) {
                 (Some(slot), _) => (slot, false),
                 // The legacy writer limited JSON inline entries to 64 KiB. Above that plus

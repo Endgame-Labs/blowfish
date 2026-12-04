@@ -26,6 +26,7 @@ use std::{
 struct Slow {
     inner: Arc<object_store::memory::InMemory>,
     uploads: AtomicUsize,
+    payload_reads: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     fail_slot: AtomicU64,
@@ -164,6 +165,9 @@ impl ObjectStore for Slow {
         self.inner.put_multipart_opts(path, opts).await
     }
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+        if !opts.head && path.as_ref().contains("/wal-data/") {
+            self.payload_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.get_opts(path, opts).await
     }
     fn delete_stream(
@@ -584,55 +588,65 @@ async fn a_losing_inline_writer_retries_the_next_slot() {
 }
 
 #[tokio::test]
-async fn strong_snapshot_can_replay_an_inline_write_while_its_slot_put_awaits_ack() {
+async fn strong_snapshot_replays_the_local_write_while_its_slot_put_awaits_ack() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let gate = Arc::new(CommitGate {
-            land_before_release: true,
-            ..Default::default()
-        });
-        let backend = Arc::new(Slow {
-            commit_gate: Some(gate.clone()),
-            payload_delay: Some(Duration::ZERO),
-            ..Default::default()
-        });
-        let (engine, store) = engine(&backend).await;
-        engine
-            .write(
-                "read-during-commit",
-                serde_json::from_value(json!({
-                    "schema": {"pad": {"type": "string", "filterable": false}},
-                    "upsert_rows": [{"id": 1, "pad": "first"}],
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let writer = tokio::spawn({
-            let engine = engine.clone();
-            async move {
-                let request =
-                    serde_json::from_value(json!({"upsert_rows": [{"id": 2, "pad": "next"}]}))
-                        .unwrap();
-                engine.write("read-during-commit", request).await
-            }
-        });
-        gate.entered.notified().await;
-        assert_eq!(payload_objects(&store, "read-during-commit").await, 0);
-        assert!(
-            !writer.is_finished(),
-            "the conditional PUT is still waiting"
-        );
-        assert_eq!(
-            ids(&engine, "read-during-commit").await,
-            BTreeSet::from([1, 2])
-        );
-        gate.finish.notify_one();
-        writer.await.unwrap().unwrap();
-        assert_eq!(slots(&store, "read-during-commit").await, 2);
-        assert_eq!(
-            ids(&engine, "read-during-commit").await,
-            BTreeSet::from([1, 2])
-        );
+        for (pad, external_objects) in [("next", 0), (external_pad(), 1)] {
+            let gate = Arc::new(CommitGate {
+                land_before_release: true,
+                ..Default::default()
+            });
+            let backend = Arc::new(Slow {
+                commit_gate: Some(gate.clone()),
+                payload_delay: Some(Duration::ZERO),
+                ..Default::default()
+            });
+            let (engine, store) = engine(&backend).await;
+            engine
+                .write(
+                    "read-during-commit",
+                    serde_json::from_value(json!({
+                        "schema": {"pad": {"type": "string", "filterable": false}},
+                        "upsert_rows": [{"id": 1, "pad": "first"}],
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let writer = tokio::spawn({
+                let engine = engine.clone();
+                async move {
+                    let request =
+                        serde_json::from_value(json!({"upsert_rows": [{"id": 2, "pad": pad}]}))
+                            .unwrap();
+                    engine.write("read-during-commit", request).await
+                }
+            });
+            gate.entered.notified().await;
+            assert_eq!(
+                payload_objects(&store, "read-during-commit").await,
+                external_objects
+            );
+            assert!(
+                !writer.is_finished(),
+                "the conditional PUT is still waiting"
+            );
+            assert_eq!(
+                ids(&engine, "read-during-commit").await,
+                BTreeSet::from([1, 2])
+            );
+            assert_eq!(
+                backend.payload_reads.load(Ordering::SeqCst),
+                0,
+                "the reader reused our staged entry"
+            );
+            gate.finish.notify_one();
+            writer.await.unwrap().unwrap();
+            assert_eq!(slots(&store, "read-during-commit").await, 2);
+            assert_eq!(
+                ids(&engine, "read-during-commit").await,
+                BTreeSet::from([1, 2])
+            );
+        }
     })
     .await
     .expect("the strong snapshot finished before the slot PUT was released");

@@ -466,6 +466,7 @@ pub struct QueryDiagnostics {
 }
 struct Handle {
     state: Arc<Published<NamespaceState>>,
+    wal: Wal,
     settings: metadata::SettingsCache,
     commits: GroupCommit<Operation, Result<WriteResponse, ApiError>>,
     backpressure: Arc<auto_recluster::LoadBackpressure>,
@@ -835,6 +836,7 @@ impl Engine {
         let backpressure = Arc::new(auto_recluster::LoadBackpressure::default());
         let handle = Arc::new(Handle {
             state: state.clone(),
+            wal: wal.clone(),
             settings: metadata::SettingsCache::default(),
             commits,
             backpressure: backpressure.clone(),
@@ -899,7 +901,7 @@ impl Engine {
         if over_cap {
             *state = NamespaceState::default();
         }
-        let wal = Wal::new(self.0.store.clone(), ns).map_err(log_error)?;
+        let wal = &handle.wal;
         // A retained checkpoint remains valid independently of newer index publications.
         // Bound its age separately from WAL freshness, so repeated strong reads cannot
         // keep a reclaimed checkpoint alive indefinitely.
@@ -936,14 +938,7 @@ impl Engine {
             false
         };
         if (refresh || over_cap) && !unchanged {
-            snapshot::catch_up_hinted(
-                &Wal::new(self.0.store.clone(), ns).map_err(log_error)?,
-                &mut state,
-                cap,
-                &self.0.store,
-                hint.as_ref(),
-            )
-            .await?;
+            snapshot::catch_up_hinted(wal, &mut state, cap, &self.0.store, hint.as_ref()).await?;
         }
         if matches!(consistency, Consistency::Strong) && !skipped {
             // A strong catch-up read the log to its head, or a probe found no newer slot.
@@ -954,14 +949,7 @@ impl Engine {
             if let Some(manager) = &self.0.read_cache.staging {
                 manager.remove_namespace(&self.0.read_cache.key(""), ns);
             }
-            if cap.is_some()
-                && Wal::new(self.0.store.clone(), ns)
-                    .map_err(log_error)?
-                    .head()
-                    .await
-                    .map_err(log_error)?
-                    > state.seq
-            {
+            if cap.is_some() && wal.head().await.map_err(log_error)? > state.seq {
                 return Err(ApiError::new(
                     409,
                     "eventual WAL tail exceeds the scan limit; wait for indexing",
@@ -2019,22 +2007,26 @@ async fn commit_front(
             Some(e)
         }
         Ok(staged) => {
-            // A staged entry's large PUT is already finished. Keep its small ordering write
-            // and local replay together so a strong reader cannot seize the lock between them
-            // and download and decode the same large payload from storage.
-            let current = if staged.is_external() {
-                Some(state.lock().await)
-            } else {
-                None
-            };
-            let preceding = current.as_ref().map_or_else(|| state.load().seq, |s| s.seq);
-            if preceding + 1 != front.seq {
+            if state.load().seq + 1 != front.seq {
                 // The state moved (a catch-up replayed someone else's slot): resync and redo.
                 retry = true;
-                drop(current);
                 let _ = wal.discard(front.seq, &front.entry, &staged).await;
                 Some(ApiError::new(503, "WAL position changed"))
             } else {
+                // A same-node reader may see the durable slot before the PUT returns. Share
+                // the uploaded entry with that reader so it can replay after confirming the
+                // slot without downloading the payload that this process already holds.
+                let counted = if staged.is_external() {
+                    Some(
+                        (&mut front.size)
+                            .await
+                            .unwrap_or_else(|_| serialized_size(&front.entry)),
+                    )
+                } else {
+                    None
+                };
+                let local = counted
+                    .map(|bytes| wal.offer_local_replay(front.seq, front.entry.clone(), bytes));
                 let stage = Instant::now();
                 let committed = wal.commit(front.seq, &front.entry, &staged).await;
                 bf_wal::record_commit(&committed, front.start);
@@ -2046,22 +2038,23 @@ async fn commit_front(
                     Ok(_) => {
                         record_stage("append", stage);
                         let stage = Instant::now();
-                        // The payload upload finished, so nothing else holds the entry: move its
-                        // documents into the state instead of cloning them, and use the size
-                        // counted while the upload ran instead of serializing the entry again.
-                        let counted = (&mut front.size).await.ok();
-                        let mut current = match current {
-                            Some(current) => current,
-                            None => state.lock().await,
+                        let bytes = match counted {
+                            Some(bytes) => bytes,
+                            None => (&mut front.size)
+                                .await
+                                .unwrap_or_else(|_| serialized_size(&front.entry)),
                         };
+                        let mut current = state.lock().await;
                         let replayed = if current.seq + 1 == front.seq {
+                            // Readers no longer need the shared copy. Move the entry's
+                            // documents into the state when this is the last reference.
+                            drop(local);
                             let entry = std::mem::replace(
                                 &mut front.entry,
                                 Arc::new(WalEntry::new(vec![])),
                             );
                             let entry =
                                 Arc::try_unwrap(entry).unwrap_or_else(|shared| (*shared).clone());
-                            let bytes = counted.unwrap_or_else(|| serialized_size(&entry));
                             // Copy commits are barriers and never enter the pipeline.
                             current.replay_sized(front.seq, entry, bytes);
                             current.refreshed = Instant::now();
@@ -2099,7 +2092,6 @@ async fn commit_front(
                         }
                     }
                     Err(e) => {
-                        drop(current);
                         let _ = wal.discard(front.seq, &front.entry, &staged).await;
                         Some(log_error(e))
                     }
