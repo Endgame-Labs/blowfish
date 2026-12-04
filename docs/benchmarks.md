@@ -27440,7 +27440,7 @@ H2 left BM25 at limit 10 at 15 to 17 CPU-ms per query on 21 text segments and na
 
 Baseline is v0.1.126 (main at `fbdf46d`). The NQ corpus (2,681,468 rows) was rebuilt from the Hugging Face parquet: a text-only namespace (`title` and `text` full-text, `popularity`) for BM25 and boost, and a second store with the 1,024-dimension f16 `vector` for hybrid (the IVF path; the graph was not built, as in H2). Both have **21 text segments, so 42 readers**. The release server runs pinned to CPUs 0 to 5 in a 12 GiB scope (`bench/nq/serve.sh`), 100 distinct NB2 queries, id only.
 
-Every comparison is paired in the same hour: a baseline server and a new server run at once on the same read-only store, and one client alternates a full 100-query pass on each, 16 times (the first pass is dropped as warm-up). CPU-ms is the server's user plus system time from `/proc` per query, as the mean of the 15 timed passes. The VM carried a load average of 8 to 25 from other workers, so absolute numbers move by 10 percent between hours; the paired ratios are stable. **This VM has no hardware counters** (`perf stat` reports `<not counted>`), so unlike H2 there are no cycle or instruction counts. Each run hashes the ordered ids and `$dist` values of all 100 answers: baseline and new agree in every shape.
+Every comparison is paired in the same hour: a baseline server and a new server run at once on the same read-only store, and one client alternates a full 100-query pass on each, 16 times (the first pass is dropped as warm-up). CPU-ms is the server's user plus system time from `/proc` per query, as the mean of the 15 timed passes. The VM carried a load average of 8 to 25 from other workers, so absolute numbers move by 10 percent between hours; the paired ratios are stable. Cycles and instructions per query come from `perf stat -x, -e cycles,instructions -p <server pid>` around each pass, in a second paired run (below). Each run hashes the ordered ids and `$dist` values of all 100 answers: baseline and new agree in every shape.
 
 ### Step 1: where the CPU goes (v0.1.126, 1 client, wall timers inside `search_unreported`)
 
@@ -27490,10 +27490,25 @@ Final numbers, paired against v0.1.126 in the same hour (load average 8 to 12), 
 | hybrid (50 + 50, RRF), limit 10 | 16 | 38.11 | 26.93 | **1.42** | 137 | 191 | 1.39 |
 | hybrid | 1 | 41.63 | 29.13 | 1.43 | 51 | 66 | 1.29 |
 
+Cycles and instructions per query from `perf stat` around each pass (millions; a second paired run, ten alternating passes, the first dropped, mean of nine; it shared the VM with a debug test build, so its CPU-ms are about 20 percent above the table above, and the ratios agree):
+
+| Shape | Clients | Baseline Mcycles | New Mcycles | Ratio | Baseline Minst | New Minst | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BM25, limit 10 | 16 | 51.4 | 32.1 | 1.60 | 61.3 | 43.9 | 1.40 |
+| BM25, limit 10 | 1 | 59.7 | 37.2 | 1.60 | 61.4 | 43.9 | 1.40 |
+| BM25, limit 50 | 16 | 80.2 | 45.6 | 1.76 | 96.9 | 58.6 | 1.65 |
+| BM25, limit 50 | 1 | 91.2 | 50.4 | 1.81 | 94.7 | 58.9 | 1.61 |
+| boost, limit 10 | 16 | 171.1 | 42.2 | 4.05 | 254.2 | 59.4 | 4.28 |
+| boost, limit 10 | 1 | 187.1 | 49.4 | 3.79 | 254.9 | 59.5 | 4.28 |
+| hybrid | 16 | 124.2 | 91.2 | 1.36 | 139.9 | 100.9 | 1.39 |
+| hybrid | 1 | 150.5 | 107.8 | 1.40 | 142.5 | 104.4 | 1.37 |
+
+Instructions repeat to 0.2 percent between passes (the gate and the lookup memo remove instructions; the prefetch removes stalls, so it shows in cycles and CPU-ms but not in instructions: limit 10 falls 1.40 times in instructions and 1.60 times in cycles).
+
 | Criterion | Result |
 |---|---|
-| BM25 limit 10 at least 1.5 times fewer CPU-ms | **met**: 1.68 times at 16 clients, 1.71 at 1 client |
-| Hybrid at least 1.5 times fewer CPU-ms | **not met**: 1.42 times. The BM25 leg (limit 50) is 1.82 times cheaper, but the vector leg, the fusion, and the fan-out are 14 of the new 27 CPU-ms and are not text paths (the vector leg alone is 13.5 CPU-ms at 16 clients on this IVF store) |
+| BM25 limit 10 at least 1.5 times fewer CPU-ms | **met**: 1.68 times at 16 clients, 1.71 at 1 client (1.60 times in cycles, 1.40 in instructions) |
+| Hybrid at least 1.5 times fewer CPU-ms | **not met**: 1.42 times (1.36 in cycles, 1.39 in instructions). The BM25 leg (limit 50) is 1.82 times cheaper, but the vector leg, the fusion, and the fan-out are 14 of the new 27 CPU-ms and are not text paths (the vector leg alone is 13.5 CPU-ms at 16 clients on this IVF store) |
 | Boost at least 2 times fewer CPU-ms if it was off the staged path | **met**: 4.5 times at 16 clients (it was off the staged path) |
 | No regression on 1M MS MARCO warm BM25 | none (below) |
 | No regression on cold S3 latency | **met**: cold p50 6 percent lower for BM25 and 2 percent lower for hybrid (below) |
