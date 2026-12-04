@@ -1,4 +1,4 @@
-//! Round GR1 measurement hooks (hidden): the adjacency, and a walk that reports what it touched.
+//! Round GR1 and GR2 measurement hooks (hidden): the adjacency, and a walk that reports what it touched.
 use super::*;
 
 /// What one walk did, as node ids.
@@ -20,6 +20,23 @@ impl HotGraph {
     #[doc(hidden)]
     pub fn diag_links(&self) -> (&[[u32; LINKS]], &[u8]) {
         (&self.links, &self.degrees)
+    }
+    /// Append each `(from, to)` edge to `from`'s link row when `to` is not already listed and the
+    /// row has a spare slot (Round GR2: query-aware edges in the free slots, so memory is unchanged).
+    /// Returns how many edges were added.
+    #[doc(hidden)]
+    pub fn diag_add_links(&mut self, edges: &[(u32, u32)]) -> usize {
+        let mut added = 0;
+        for &(from, to) in edges {
+            let (f, d) = (from as usize, self.degrees[from as usize] as usize);
+            if from == to || d >= LINKS || self.links[f][..d].contains(&to) {
+                continue;
+            }
+            self.links[f][d] = to;
+            self.degrees[f] += 1;
+            added += 1;
+        }
+        added
     }
     /// The tier row of each node.
     #[doc(hidden)]

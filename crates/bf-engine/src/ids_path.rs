@@ -1,6 +1,6 @@
 //! The typed query path: a plain approximate vector query that the resident warm graph serves,
 //! answered from the graph's `(row, distance)` hits straight into the response's bytes, with no
-//! `Document`, attribute map, request clone, or second pass of the general result evaluator. It
+//! `Document`, per-row attribute map, or second pass of the general result evaluator. It
 //! is an exact shortcut: whenever any condition of the general path is not plainly met,
 //! [`Engine::query_ids`] returns `None` and the caller runs [`Engine::query`], which produces the
 //! same answer by the long way (the tests compare the two byte for byte).

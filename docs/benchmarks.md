@@ -27821,6 +27821,123 @@ q/s share 61 percent of Qdrant's, p50 within 1.1 times), and BM25 on MS MARCO wi
 
 Cost: one m7gd.2xlarge on demand for about 3.3 hours (about $2). The instance, key pair, security group, and S3 prefix `tmp/pl2` are deleted.
 
+
+## Round H3: BM25, hybrid, and boosted BM25 on BEIR NQ 2.68M, local: a staged round skips the text windows the title bound rules out, and a boost over both fields joins it
+
+H2 left BM25 at limit 10 at 15 to 17 CPU-ms per query on 21 text segments and named the small-term bound pass (about 195 us a list call) as the next target. This round profiles what remains, finds that the bound pass is a sixth of the CPU and the text window loop is bigger, and cuts both without changing an answer or a format. It also moves the NB2 boost query (`Sum` of both fields plus `0.05 * popularity`), the weakest NB2 row, onto the staged path.
+
+### Setup
+
+Baseline is v0.1.126 (main at `fbdf46d`). The NQ corpus (2,681,468 rows) was rebuilt from the Hugging Face parquet: a text-only namespace (`title` and `text` full-text, `popularity`) for BM25 and boost, and a second store with the 1,024-dimension f16 `vector` for hybrid (the IVF path; the graph was not built, as in H2). Both have **21 text segments, so 42 readers**. The release server runs pinned to CPUs 0 to 5 in a 12 GiB scope (`bench/nq/serve.sh`), 100 distinct NB2 queries, id only.
+
+Every comparison is paired in the same hour: a baseline server and a new server run at once on the same read-only store, and one client alternates a full 100-query pass on each, 16 times (the first pass is dropped as warm-up). CPU-ms is the server's user plus system time from `/proc` per query, as the mean of the 15 timed passes. The VM carried a load average of 8 to 25 from other workers, so absolute numbers move by 10 percent between hours; the paired ratios are stable. Cycles and instructions per query come from `perf stat -x, -e cycles,instructions -p <server pid>` around each pass, in a second paired run (below). Each run hashes the ordered ids and `$dist` values of all 100 answers: baseline and new agree in every shape.
+
+### Step 1: where the CPU goes (v0.1.126, 1 client, wall timers inside `search_unreported`)
+
+Per list call, averaged over the calls of a query (about 50: 42 list searches, plus the masked rescores):
+
+| Stage | Limit 10 | Limit 50 |
+|---|---:|---:|
+| setup (lookup, term loads, memo) | 23 us | 25 us |
+| term loop | 150 us (small-term bound pass 110 to 120, other terms 15) | 153 us |
+| exact-bound fold over touched rows | 18 us | 18 us |
+| `Ranked::new` | 10 us | 10 us |
+| window loop | 170 to 230 us (about 380 rows) | 520 to 545 us (1,100 to 1,200 rows) |
+
+Calls split as a `title` list 240 us, a `text` list 590 us, and a masked rescore 75 us (wall time at 1 client on a loaded VM, so about twice the CPU). The `text` clause is 65 percent of the list-search time, the `title` clause 21, and the masked calls 14.
+
+Wall timers on a loaded VM mislead, so I priced the pieces in CPU by running them twice and taking the difference of paired servers: **the small-term bound pass costs 2.7 of 17 CPU-ms (16 percent), the per-term span table 0.6 (4 percent)**. Neither nearly fills the 195 us a list call that H2 measured, and no single piece is above 20 percent: the profile is flat. Ablating parts of the bound pass (answers not checked) showed that all three of its pieces cost: with no length reads it takes 55 us instead of 110, with no row-bound writes 79, and with a constant score instead of the table 40.
+
+Two findings changed the plan:
+
+- **The `text` clause still scores about 124 windows per call, not 21.** I counted the iterations of the window loop that pass the floor check: 124 per `text` call at limit 10 after H2 (I could not reproduce H2's "about 21"). The floor `c` that H2 fixed is the largest the totals allow with the cheap clause at its list cutoff, but a window with no `title` match can add nothing from `title`, and `title` is 3 to 5 tokens: the cheap clause already computes a bound for every window and throws it away.
+- **The boost query is off the staged path.** `SumPlan::shares()` required no row-wise term, and `Product 0.05 * Attribute popularity` is one, so a boost runs the unstaged ladder (first list 256): 5,400 to 5,700 rows scored per `text` call and a 980 us window loop against 380 rows and 200 us staged. It also misses `boosted::select`, which takes one BM25 clause, not a `Sum` of two. It cost 47 to 59 CPU-ms against 15 to 17 for the same query without the boost.
+
+### Step 2: what changed
+
+1. **The cheap clause's window bounds gate the expensive clause** (`bf-text`, `WindowGate`; `bf-engine`, `SharedRound`). Stage 1 (the `title` list) now also returns its bound for every window (`search_prefetched_shared_bounds`: from the window bounds the search prunes by, or from the best row of a window when every term is small, or empty when no term occurs). Stage 3 (the `text` list) takes a gate: a row not in the cheap list scores at most `min(window bound, list cutoff)` under `title`, so a window whose `text` bound plus that cap cannot total the lower bound `L` for the `k`th total holds no row that can reach the top `k`, and is dropped before its windows are ordered; the same test runs for each row that the exact small-term bounds leave competitive. The test is the plan's own `total` of the two caps, so any monotone expression works, and a window that only ties `L` is kept. The answer is unchanged: a dropped row totals strictly under `L`, which is at most the `k`th total, so it cannot be in the answer or tie its `k`th place, and `accept` still needs the `k`th total strictly above the bound of what no list holds. **Windows that pass the starting floor in a `text` call fall from 124 to 11 at limit 10 and to 61 at limit 50 in the final build** (an experiment that applied the title cap alone to the 124 windows counted 31 at limit 10).
+2. **A boost over both fields takes the staged path** (`sum_text.rs`). A `Sum` of two text clauses plus row-wise terms that are each a non-decreasing function of one attribute now stages. The term is bounded by the **largest value in the attribute's dictionary in each segment** (the term at the last number, or at the null entry, which reads 0, when that is larger; also capped by the term's static bound), which is the segment's actual range, not an assumed one; the round's bound for rows outside every list uses the largest over the segments. Row values come from the dictionary (a handful of rows are tested against each value's bitmap) and from the column for rows the dictionary does not hold (a truncated dictionary, or more than 4,096 values). The totals that give `L` include them. In stage 4 a row of the expensive clause only needs its value if it can reach `L` with the term at its largest, and the rest only raise the round's bound by their best total (each is under `L`). A round that cannot prove an answer (the term rivals the text) hands the query to the ladder from its start, where the streams list the rows with the largest values, rather than growing a staged list. A segment without the attribute's dictionary (or a plan with an unsupported term) keeps the ladder. Missing values read as 0, as `Attribute` reads them; a signed attribute is wrapped in `Max` as the API requires. The only minimum a round needs is 0 for a missing value, and it needs no lower bound for the term because every candidate's own value is read.
+3. **The small-term bound pass prefetches 16 postings ahead** (`PREFETCH_AHEAD`): each posting's `lengths[row]` and row-bound slot are random reads over arrays of hundreds of kilobytes, which miss cache, and a hint far enough ahead hides most of the latency (an `asm` `prfm` on aarch64 and `_mm_prefetch` on x86-64, as `bf-vector` already does). Distances 6, 10, 16, and 24 gave 11.3, 10.8, 10.8, and 11.4 CPU-ms against 13.1 with none, so the optimum is flat from 10 to 16 and the hints start to evict each other at 24.
+4. **No per-term span table.** `cache_windows` built a `(first, last)` block span for every window for every term on every call (4 percent of CPU); a span is now found by the two binary searches the scoring windows need (`span` already fell back to them).
+5. **The first staged list is `MAX_LIST / 4` (1,024) for every limit up to 64** (it was 1,024 at limit 10 to 16 and 4,096 from 17). With the gate the cheap clause's list is the better lever: at limit 50 and 16 clients 1,024 costs 13.7 CPU-ms against 15.6 at 4,096, 512 14.4 and 2,048 13.9; at limit 10 512, 1,024, and 2,048 cost 9.0, 9.5, and 10.5 (512 is within the spread, and one constant is simpler). Every one of the 100 queries is decided in round 0 at this length at limit 10, limit 50, and with the boost (counted from the round trace).
+6. **A reader remembers the handle of each term it has looked up** (7 to 8 percent): a query looks each term up in every segment several times (the list searches, then the masked rescores), and each lookup walked the dictionary. The memo holds 1,024 terms (about 64 KiB, below the reader's charge) and resets when full; the same CPU as an unbounded one on the 100-query set.
+7. **The window maxima of the small terms are kept as rows are added** instead of in a second pass over the touched rows (a row's total only grows, so the largest total seen in a window is its largest final total): 3 percent.
+
+No setting was added, and no format changed.
+
+### Results
+
+Final numbers, paired against v0.1.126 in the same hour (load average 8 to 12), 100 NQ queries, id only; CPU-ms is the mean server CPU per query.
+
+| Shape | Clients | Baseline CPU-ms | New CPU-ms | Ratio | Baseline q/s | New q/s | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BM25, limit 10 | 16 | 14.70 | 8.77 | **1.68** | 321 | 510 | 1.59 |
+| BM25, limit 10 | 1 | 16.82 | 9.82 | 1.71 | 120 | 188 | 1.57 |
+| BM25, limit 50 | 16 | 23.44 | 12.85 | **1.82** | 209 | 359 | 1.72 |
+| BM25, limit 50 | 1 | 25.16 | 13.60 | 1.85 | 81 | 139 | 1.72 |
+| boost, limit 10 | 16 | 58.27 | 12.83 | **4.54** | 97 | 341 | 3.52 |
+| boost, limit 10 | 1 | 58.37 | 14.53 | 4.02 | 42 | 104 | 2.48 |
+| hybrid (50 + 50, RRF), limit 10 | 16 | 38.11 | 26.93 | **1.42** | 137 | 191 | 1.39 |
+| hybrid | 1 | 41.63 | 29.13 | 1.43 | 51 | 66 | 1.29 |
+
+Cycles and instructions per query from `perf stat` around each pass (millions; a second paired run, ten alternating passes, the first dropped, mean of nine; it shared the VM with a debug test build, so its CPU-ms are about 20 percent above the table above, and the ratios agree):
+
+| Shape | Clients | Baseline Mcycles | New Mcycles | Ratio | Baseline Minst | New Minst | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BM25, limit 10 | 16 | 51.4 | 32.1 | 1.60 | 61.3 | 43.9 | 1.40 |
+| BM25, limit 10 | 1 | 59.7 | 37.2 | 1.60 | 61.4 | 43.9 | 1.40 |
+| BM25, limit 50 | 16 | 80.2 | 45.6 | 1.76 | 96.9 | 58.6 | 1.65 |
+| BM25, limit 50 | 1 | 91.2 | 50.4 | 1.81 | 94.7 | 58.9 | 1.61 |
+| boost, limit 10 | 16 | 171.1 | 42.2 | 4.05 | 254.2 | 59.4 | 4.28 |
+| boost, limit 10 | 1 | 187.1 | 49.4 | 3.79 | 254.9 | 59.5 | 4.28 |
+| hybrid | 16 | 124.2 | 91.2 | 1.36 | 139.9 | 100.9 | 1.39 |
+| hybrid | 1 | 150.5 | 107.8 | 1.40 | 142.5 | 104.4 | 1.37 |
+
+Instructions repeat to 0.2 percent between passes (the gate and the lookup memo remove instructions; the prefetch removes stalls, so it shows in cycles and CPU-ms but not in instructions: limit 10 falls 1.40 times in instructions and 1.60 times in cycles).
+
+| Criterion | Result |
+|---|---|
+| BM25 limit 10 at least 1.5 times fewer CPU-ms | **met**: 1.68 times at 16 clients, 1.71 at 1 client (1.60 times in cycles, 1.40 in instructions) |
+| Hybrid at least 1.5 times fewer CPU-ms | **not met**: 1.42 times (1.36 in cycles, 1.39 in instructions). The BM25 leg (limit 50) is 1.82 times cheaper, but the vector leg, the fusion, and the fan-out are 14 of the new 27 CPU-ms and are not text paths (the vector leg alone is 13.5 CPU-ms at 16 clients on this IVF store) |
+| Boost at least 2 times fewer CPU-ms if it was off the staged path | **met**: 4.5 times at 16 clients (it was off the staged path) |
+| No regression on 1M MS MARCO warm BM25 | none (below) |
+| No regression on cold S3 latency | **met**: cold p50 6 percent lower for BM25 and 2 percent lower for hybrid (below) |
+
+**Answers.** The digests of all 100 answers (ids and `$dist`) equal the baseline's in every shape and client count (BM25 limit 10 `3cf90196f919`, limit 50 `431ee613a9af`, boost `7430ddffac21`, hybrid `eaf597470d15`). `tests/h1_text_property.rs` (240 sequential and 288 concurrent random requests over five segments plus a WAL tail, both schedules, compared with `query_exhaustive` for rows, order, and score bits) passes with boosts added over both fields on a uint attribute with 389 values and no value on every seventh row, on a 5-value uint, and on a signed attribute wrapped in `Max` (negative values clip to 0, missing ones read 0), and it asserts that a boost takes a staged round. The `sum_text` suite, `sum_round_overlap`, `h2b_share_panic`, `rank_boosted*`, `rank_shapes*`, and `max_text` pass, and so does a new `bf-text` test (`window_gate_keeps_every_row_that_can_reach_the_total`: a cheap clause's window bounds cover every row's score, and a gated search over several totals returns every row that reaches the total, with the exact scores, and skips windows).
+
+**1M MS MARCO, warm BM25** (`tmp/msmarco-1m-v021/`, the 1,000 queries, `concurrent_bm25` validating ids and score bits, 16 clients, six alternating passes each after a one-client warm-up): all 1,000 answers validate in every pass. Server CPU per 1,000 queries: baseline 2.6 to 2.9 s (one pass of 4.0), new 2.2 to 2.9 s; q/s 1,790 to 2,085 and 1,660 to 2,275. This single-field path takes no staged round, so the small gain is the prefetch and the lookup memo.
+
+**Cold S3 latency** (H2b's `bench/hybrid/cold_latency.py`). One m7i.2xlarge (8 vCPUs, 32 GiB, x86; the binaries are this VM's release builds, stripped of debug info), the NQ store (`title`, `text`, `vector`, `popularity`; 21 text segments, the 13.4 GB the local runs used) in an S3 bucket in the same region, both builds on the same host, each server started fresh with an empty disk cache and `--read-only`. Each run sends the first 100 NQ test queries one after another over one connection (limit 10, ids only; hybrid is a 50-row BM25 leg and a 50-row vector leg, RRF), then the same 100 again (warm). Order per shape: baseline, new, new, baseline, three times (six runs per build and shape). Milliseconds, client wall time; the median of the runs, with the range in brackets.
+
+| Shape | Build | First query | Cold p50 | Cold p90 | Warm p50 | Warm p90 |
+|---|---|---:|---:|---:|---:|---:|
+| BM25 | v0.1.126 | 648 (476 to 1,032) | 57.0 (49.3 to 64.5) | 173 (158 to 253) | 11.8 (10.6 to 14.3) | 14.7 (12.6 to 19.7) |
+| BM25 | H3 | 558 (504 to 717) | 53.4 (50.4 to 54.8) | 160 (150 to 181) | 10.9 (10.7 to 12.1) | 13.0 (11.9 to 14.4) |
+| hybrid | v0.1.126 | 531 (408 to 851) | 125.9 (124.7 to 135.8) | 214 (189 to 241) | 12.7 (12.3 to 13.7) | 19.2 (18.3 to 22.1) |
+| hybrid | H3 | 722 (559 to 965) | 123.7 (119.4 to 134.4) | 225 (209 to 258) | 12.2 (11.8 to 13.9) | 15.8 (15.0 to 22.6) |
+
+**The bar is met: the cold p50 is 6 percent lower than the baseline's for BM25 and 2 percent lower for hybrid** (H2b's bar was no more than 10 percent worse). The BM25 cold p90 is 8 percent lower. The hybrid cold p90 is 5 percent higher, inside the spread of the runs (189 to 241 against 209 to 258), and the hybrid first query is slower in the median (722 against 531 ms) with overlapping ranges: the first query of a fresh process varies from 400 to 1,000 ms in both builds (the snapshot, the manifest, and the vector index dominate it). This is no worse than the barriers' round trips H2b measured: every query is decided in round 0 at list 1,024 (100 of 100 at limit 10, limit 50, and with the boost, counted from the round trace), and the gate only removes windows, so a cold store reads no block it did not read before. The boost was not part of the cold run (the NB2 cold shapes are BM25 and hybrid). Not measured: cold latency at 16 clients, or from another region.
+
+Instance: one m7i.2xlarge on demand for 0.4 hours (about $0.15), terminated; the key pair, security group, and S3 prefix were deleted. The 13.4 GB store upload from this VM took about 15 minutes.
+
+### What did not work
+
+- **Restricting the exact small-term pass to the windows a coarse bound keeps** (each window's largest frequency scored at its block's shortest length, summed over the small terms, with the title cap and `L` deciding which windows are alive, and exact row totals only in those): the same answers and slightly more CPU (9.14 against 8.93 at limit 10, 14.1 against 13.0 at limit 50, 12.0 against 11.3 for the boost). A bound that reads no row length keeps too many windows even with the cap, as H2 found without it. Reverted.
+- **A window-major small pass** (merge the small terms' postings by window into a 128-entry local sum, writing a sorted list of row totals in place of the dense row-bound array and the fold): the same CPU as the term-major pass (16.9 against 16.9 CPU-ms), so the random row-bound writes are not what costs. Reverted. The length reads are (a prefetch fixed them).
+- **The u8 quantized window maxima and fused NEON accumulation** (advisor idea): its premise, a 260 us per-term window loop plus 40 us in `Ranked::new` for 8.8 of 19 CPU-ms, does not hold on this profile: the term loop over the non-small terms is 15 us a call (the maxima are cached) and `Ranked::new` 10 us.
+- **Prefetching the window loop's `lengths` and row bounds at the start of each window**, and **prefetching the masked scorer's random `lengths` reads**: no change (11.48 against 11.48 CPU-ms; 9.88 against 9.91).
+- **Dropping from the list each scored row that cannot reach `L` with the cheap clause at its window's cap** (a row-level gate on the exact score): no change in hybrid CPU (28.29 against 28.31). Reverted.
+- **A first list of 256**: behind 512 at 1 client (11.1 against 10.4 CPU-ms at limit 10, 18.6 against 16.2 at limit 50).
+
+### What remains (the profile after the fix, limit 10, 1 client, `text` list)
+
+A `text` call takes about 220 us (wall) and 11 windows: setup 15, the small-term pass 127 (the largest piece, and the prefetch is already in it), the fold 31 (now folded into the pass), `Ranked::new` 6, the window loop 45. At limit 50 a call takes about 500 us: the window loop is 300 (61 windows, 5 us a window) and the small-term pass 134. The `title` list is a fifth of the CPU and was not touched. The next levers are in the window loop at limit 50 (per-window candidate selection and the binary searches that score each competitive row), the small-term pass (a per-posting score cached beside the decoded postings would remove its length reads and table lookups for repeated terms), and the hybrid's vector leg.
+
+### Known behavior and limits
+
+- A boost stages when the plan is two text clauses combined by a monotone expression plus row-wise terms that are each a non-decreasing function of one attribute (`Product` by a non-negative weight, `Saturate`, `Max`, `Sum`), and every segment holds that attribute's dictionary (a filterable numeric attribute). Otherwise it keeps the ladder. A boost the text cannot dominate-prove (the term rivals the text) pays one failed staged round, then the ladder: on NQ none did.
+- **A pre-existing difference found on v0.1.126 (not caused by this round):** a hybrid (`queries` with `rerank_by`) whose text leg is a boost over two fields that matches no text (`absent`), with a filter, answers differently from `query_exhaustive` (the boost-ranked text leg loses its top row in the fusion), while the same leg alone is exact. I reproduced it on an unmodified v0.1.126 tree with `h1_text_property`'s namespace (seed `0x9E3779B97F4A7C15`, attribute `p`), so the property test keeps boosts out of hybrid legs. It needs its own round.
+
 ## Round SF1: the typed ID path takes `include_attributes: ["id"]`: 2.08 times the q/s at 16 clients (eventual), and the same answers
 
 `bench/nq/measure.py`, which produced PL2's warm NQ rows, sends `"include_attributes": ["id"]`. The typed ID-only path
@@ -27922,7 +28039,9 @@ timing, and the dispatch and graph answer counters reflect the work that ran and
 The expanded parity test checks each cached predicate bitmap against the hydrated predicate before comparing response bytes. It covers
 nulls, missing values, `NotEq` and `NotIn`, `Glob`, ranges with integer and float inputs, and array `Contains`. A predicate on a
 stored column absent from the snapshot schema declines to general validation. The regression tests also simulate an idle sweep, hold
-all query permits while ineligible requests decline, and cover nonadjacent duplicate IDs and a winning tail row.
+all query permits while ineligible requests decline, and cover nonadjacent duplicate IDs and a winning tail row. A CPU regression test
+burns 80 ms of unrelated reactor CPU while dispatch waits. SF2 charged about 82 ms for the query, and SF2b keeps the charge below
+40 ms in that test.
 
 **Box.** One on-demand `m7gd.2xlarge` (Ubuntu 24.04 arm64, us-west-2), about 1.7 instance-hours (02:09 to 03:52 UTC). Baseline is origin/main (`ea082bb`,
 v0.1.127), candidate is this tree, both release builds with `target-cpu=neoverse-v1`, defaults (`multi_writer`), `BLOWFISH_ANN_NPROBE=48`, the same box, run
@@ -27990,6 +28109,21 @@ median of three 2,000-query runs at 16 clients. Recall is the lowest recall@10 a
 
 The default-calibration comparison missed the all-rows throughput bar on unfiltered ID queries. Main's settled graph used `ef=185`,
 and SF2b's used `ef=232`. The two builds independently trained their graphs and calibrated their search effort.
+
+**Matched-beam control.** Both release trees were rebuilt in scratch with the typed unfiltered ID walk pinned to `ef=232`.
+They independently rebuilt and warmed their graphs on the same host, then repeated the three alternating pairs. Main measured
+4,638.3, 4,602.5, and 4,559.6 q/s. SF2b measured 4,826.4, 4,884.8, and 4,728.9 q/s. The medians were 4,602.5 and 4,826.4
+q/s (+4.9%), with recall@10 of 0.9926 and 0.9928, and server CPU-ms/query of 1.13 and 1.18 over the full runs. The beam pin
+was used only in the control binaries.
+
+**Filtered-only retention.** After the throughput pass, the SF2 heat driver sent `bucket < 50` queries for 2,120 seconds (35 minutes
+20 seconds) at 60 queries per second, with a 3,600-second eventual staleness bound. It completed 127,092 queries, and the filtered
+typed counter increased by exactly 127,092. All 212 ten-second polls found the graph ready and usable, with advancing answer counts.
+The graph's recorded build time and serving beam were identical at the start and finish. The simulated sweep regression also verifies
+that typed filtered queries refresh the original entry's idle deadline without any general-path queries.
+
+The original and controlled runs shared one instance for about 1.22 instance-hours. The instance, root volume, key pair, security
+group, and working S3 prefix were removed after the measurements.
 
 ## Round GR1: the warm graph's misses are neighbors whose in-neighbors the walk never ranks; no build change clears the bar (EC2; nothing ships)
 
@@ -28099,3 +28233,31 @@ Cost of the follow-up: a second m7gd.2xlarge for about 1.25 hours (about $0.65);
 - **Plain vector did not regress:** with the graph ready on both builds, 3.9 to 4.0 CPU-ms (HV1) against 4.3 to 4.4 (control); the difference is within the noise between runs.
 - The hybrid CPU here (55 on main) is about twice H3's 27 because this box runs the BM25 leg on 6 pinned cores with the vector leg on IVF; the ratio is the number to read.
 - Heating took about 18 minutes (10-minute dwell, then a 13-minute build) before the graph was usable.
+
+## Round GR2: query-side steering and query-aware edges do not help the warm graph's off-manifold queries (EC2; nothing ships)
+
+**Question.** GR1 found the graph reaches recall 0.99 at `ef` 64 for corpus rows but needs `ef` about 190 for NQ questions. Can the walk be steered by a query shifted toward the corpus (navigation only, exact rerank on the original query), or can edges learned from real queries close the gap?
+
+**Method.** `crates/bf-vector/examples/gr2_sweep.rs` (run with `--features diag`) builds the production graph in process (NQ 2.68M x 1,024 f16 cosine, one m7gd.2xlarge on demand, Ubuntu 24.04 arm64, 8 build workers, v0.1.127: 152.7 s, resident 3.67 GB), then splits the 3,452 NQ queries into 1,726 fit (even index) and 1,726 held out (odd index). Every figure is on the held-out half: recall@10 at shortlist 30, single-thread walk plus rerank CPU (best of three passes, including the cost of computing the shifted query), matched by linear interpolation. All modes ran on the same build on the same box. One build only: nothing came near the 10 percent bar, so a second build could not change the decision.
+
+Walk plus rerank, us at matched recall (`ef` in brackets):
+
+| Mode (held out) | 0.95 | 0.97 | 0.99 |
+|---|---:|---:|---:|
+| production | 249 (37) | 340 (64) | 779 (207) |
+| shift by the mean residual, alpha 0.5 | 252 (37) | 356 (68) | 978 (274) |
+| alpha 1 | 314 (59) | 890 (245) | not reached (max 0.974) |
+| alpha 1.5 | not reached (max 0.925) | | |
+| alpha 2 | not reached (max 0.848) | | |
+| alpha 1 plus a rank-16 ridge map | 537 (120) | not reached (max 0.961) | |
+| corpus-only shift, alpha 1 | 241 (34) | 362 (65) | 844 (226) |
+| clique edges from the fit queries' top-10 (79,499 added) | 249 (37) | 338 (64) | 799 (207) |
+| clique plus projected edges (341 more) | 249 (37) | 346 (64) | 779 (207) |
+
+- **The residual shift.** Delta is the mean of (normalized mean of a query's exact top-10 rows) minus (the query), fit on the fit half. It is large (norm 0.31 on unit vectors; the mean cosine between a question and its neighbors' mean direction is 0.755), and the walk needs the original query. Shifting steers the walk away from the true neighbors: the larger the shift, the lower the recall plateau. Even half a shift loses recall at high `ef` (0.9877 against 0.9896 at `ef` 200). Rank 16 is worse than the plain shift.
+- **No query log needed, and still no gain.** The corpus-only shift learns from 1,000 corpus rows and their own neighbors (rows excluded), with no stored artifact and no query log. Its delta points the same way as the query-fit one (cosine 0.725, norm 0.106) and gives production's numbers within noise (up to 8 percent slower at 0.99). A symmetric control (300 corpus rows as queries) shows the shift also costs recall there: 0.9887 to 0.9750 at `ef` 32 and 0.9963 to 0.9807 at `ef` 200 at alpha 1.
+- **Query-aware edges.** The fit queries' exact top-10 neighbors, linked pairwise into the spare slots (155,340 offered, 79,499 added, resident memory unchanged), change nothing on held-out queries (340 against 338 us at 0.97). On the fit queries themselves the same edges reach recall 0.99 at `ef` 35: the edges memorize the questions they were built from and do not transfer, because different questions have different neighbor sets (1,726 questions touch under 0.7 percent of the nodes). Projected edges (from the five nodes the walk ranks nearest the query to each true neighbor it misses at `ef` 64) add only 341 edges, since the walk already finds almost all of them at that `ef`, and change nothing either.
+
+**Decision.** Both ideas are below the kill line (under 1.15x at 0.99; the advisor's bar was 1.3x, and the brief's was 10 percent): the shift is slower or lower in recall at every point, and the edges are flat. Nothing ships, and no production change was made. The gap is not a global offset between question and passage space that a shift can remove, and a bank of a few thousand real queries cannot cover the neighbor sets of new ones. What stays open: a much larger query bank at build time (RoarGraph's setting), which GR1 already noted does not exist in this fixture, and Sol's edge-interior scoring idea, which this round did not test.
+
+**Kept:** `gr2_sweep` and `HotGraph::diag_add_links` (behind the `diag` feature). Cost: one m7gd.2xlarge on demand for about 0.6 hours (under $0.50); the instance is terminated, and the key pair and security group are deleted. Nothing was written to the bucket (the fixture was read only).

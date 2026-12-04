@@ -74,9 +74,12 @@ fn rows(rng: &mut Rng, ids: std::ops::Range<u64>) -> Vec<Value> {
         .map(|id| {
             let mut row = json!({"id": id, "title": words(rng, 1, 3), "text": words(rng, 4, 14),
                 "n": id % 5, "vector": vector(rng)});
-            // `p` is missing on every 7th id.
+            // `p` has a few hundred values, and no value at all on every seventh row (read as 0).
+            // `q` is signed, so its term clips the negative values to 0 (`Max` is required around a
+            // signed attribute), and the missing ones read as 0.
             if !id.is_multiple_of(7) {
                 row["p"] = json!((id * 37) % 389);
+                row["q"] = json!((id % 8) as i64 - 3);
             }
             row
         })
@@ -101,15 +104,38 @@ fn bm25(attribute: &str, text: &str) -> Value {
     json!([attribute, "BM25", text])
 }
 /// A random BM25 rank: one field, a `Sum` of both (optionally weighted), or a `Max`.
-fn text_rank(rng: &mut Rng, boosts: bool) -> Value {
+///
+/// `shapes` is how many of the eight shapes may be drawn: 6 is the plain ranks, 7 adds the staged
+/// boost over both fields, and 8 adds the boost over one field or an absent text, which runs
+/// per segment (see `request`).
+fn text_rank(rng: &mut Rng, shapes: u64) -> Value {
     let text = query_text(rng);
     let other = if rng.below(3) == 0 {
         query_text(rng)
     } else {
         text.clone()
     };
-    match rng.below(if boosts { 8 } else { 6 }) {
-        6 | 7 => {
+    let shape = rng.below(shapes);
+    match shape {
+        6 => {
+            // A boost over both fields plus a weighted attribute (the staged round bounds it by
+            // the attribute's largest value).
+            let attribute = *rng.pick(&["p", "p", "n", "q"]);
+            let w = *rng.pick(&[0.05, 0.5, 3.0]);
+            let value = if attribute == "q" {
+                json!(["Max", [["Attribute", "q"]]])
+            } else {
+                json!(["Attribute", attribute])
+            };
+            json!([
+                "Sum",
+                [
+                    ["Sum", [bm25("title", &text), bm25("text", &other)]],
+                    ["Product", w, value]
+                ]
+            ])
+        }
+        7 => {
             // A boost: BM25 (one or two fields, the text sometimes absent) plus a weighted
             // attribute, so rows that match no text still rank by the boost alone.
             let text = if rng.below(3) == 0 {
@@ -158,10 +184,14 @@ fn include(rng: &mut Rng) -> Value {
     }
 }
 /// One random request: a single BM25 query or a hybrid multi-query.
-fn request(rng: &mut Rng, boosts: bool) -> Value {
+///
+/// With `all_boosts` false, only the staged boost (both fields, in a single query) is drawn
+/// besides the plain ranks, so the schedule counters in `check`'s callers stay exact: a boost
+/// leg of a hybrid query and a boost over one field run per segment, outside those counters.
+fn request(rng: &mut Rng, all_boosts: bool) -> Value {
     let limit = *rng.pick(&[1u64, 5, 10, 10, 50, 100]);
     if rng.below(2) == 0 {
-        let mut q = json!({"rank_by": text_rank(rng, boosts), "top_k": limit, "offset": *rng.pick(&[0u64, 0, 0, 3]),
+        let mut q = json!({"rank_by": text_rank(rng, if all_boosts { 8 } else { 7 }), "top_k": limit, "offset": *rng.pick(&[0u64, 0, 0, 3]),
             "include_attributes": include(rng)});
         if let Some(f) = filter(rng) {
             q["filters"] = f;
@@ -169,8 +199,7 @@ fn request(rng: &mut Rng, boosts: bool) -> Value {
         return q;
     }
     let leg = *rng.pick(&[10u64, 50]);
-    let mut text =
-        json!({"rank_by": text_rank(rng, boosts), "limit": leg, "include_attributes": ["id"]});
+    let mut text = json!({"rank_by": text_rank(rng, if all_boosts { 8 } else { 6 }), "limit": leg, "include_attributes": ["id"]});
     if let Some(f) = filter(rng) {
         text["filters"] = f;
     }
@@ -202,7 +231,9 @@ async fn namespace(rng: &mut Rng, schedule: SumSchedule, plain_first: usize) -> 
             "title": {"type": "string", "full_text_search": true},
             "text": {"type": "string", "full_text_search": text_fts},
             "vector": {"type": "[4]f32", "ann": {"distance_metric": "cosine_distance"}},
-            "n": {"type": "uint"}, "p": {"type": "uint"}})
+            "n": {"type": "uint"},
+            "p": {"type": "uint"},
+            "q": {"type": "int"}})
     };
     for (i, start) in [0u64, 220, 440, 660, 880].into_iter().enumerate() {
         let mut body = json!({"schema": schema(i >= plain_first),
@@ -232,12 +263,12 @@ async fn check(
     rng: &mut Rng,
     rounds: usize,
     together: bool,
-    boosts: bool,
+    all_boosts: bool,
     label: &str,
 ) {
     for round in 0..rounds {
         let bodies: Vec<Value> = (0..if together { 48 } else { 40 })
-            .map(|_| request(rng, boosts))
+            .map(|_| request(rng, all_boosts))
             .collect();
         let queries: Vec<QueryRequest> = bodies
             .iter()
@@ -292,8 +323,56 @@ async fn each_schedule_matches_the_exhaustive_path() {
             "the parallel schedule ran no staged round ({label})"
         );
 
-        // Boosts (alone and in hybrid legs, where a leg's rows must keep the attributes the
-        // boost and the filter read) run per segment, so they stay out of the counters above.
+        // A boost over both fields takes the staged path too.
+        let boost: QueryRequest = serde_json::from_value(json!({
+            "rank_by": ["Sum", [["Sum", [bm25("title", "w1 w2"), bm25("text", "w1 w2")]],
+                ["Product", 0.05, ["Attribute", "p"]]]],
+            "top_k": 10, "include_attributes": ["id"]}))
+        .unwrap();
+        let before = sum_outcomes();
+        let fast = e.query("t", boost.clone()).await.unwrap();
+        assert_eq!(shown(&fast), exhaustive(&e, &boost).await, "boost {label}");
+        if plain_first == 0 {
+            assert!(
+                sum_outcomes().staged_rounds > before.staged_rounds,
+                "the boost ran no staged round ({label})"
+            );
+        }
+
+        // A staged boost leg inside a hybrid query: the text leg filters on `n` and boosts by
+        // `p` (the staged round reads both), the ANN leg names no attributes and filters on
+        // `n` too, so a row in both legs merges documents of different widths (HB1) while the
+        // staged leg is the one that must keep `p` and `n`.
+        for (leg, filter) in [
+            (10u64, json!(["n", "NotEq", 2])),
+            (50, json!(["n", "Lt", 4])),
+        ] {
+            let hybrid: QueryRequest = serde_json::from_value(json!({
+                "queries": [
+                    {"rank_by": ["Sum", [["Sum", [bm25("title", "w1 w2"), bm25("text", "w1 w2 w3")]],
+                        ["Product", 0.5, ["Attribute", "p"]]]],
+                     "limit": leg, "filters": filter.clone(), "include_attributes": ["id"]},
+                    {"rank_by": ["vector", "ANN", [0.3, 0.1, 0.9, 0.2]],
+                     "limit": leg, "filters": filter, "include_attributes": ["id"]}],
+                "rerank_by": ["RRF", {"rank_constant": 60}], "limit": 10}))
+            .unwrap();
+            let before = sum_outcomes();
+            let fast = e.query("t", hybrid.clone()).await.unwrap();
+            assert_eq!(
+                shown(&fast),
+                exhaustive(&e, &hybrid).await,
+                "staged boost leg in a hybrid, leg {leg} ({label})"
+            );
+            if plain_first == 0 {
+                assert!(
+                    sum_outcomes().staged_rounds > before.staged_rounds,
+                    "the hybrid's boost leg ran no staged round ({label})"
+                );
+            }
+        }
+
+        // Every boost, alone and in hybrid legs (where a leg's rows must keep the attributes the
+        // boost and the filter read), run per segment: outside the counters above.
         check(
             &e,
             &mut rng,
@@ -337,5 +416,129 @@ async fn each_schedule_matches_the_exhaustive_path() {
             &format!("sequential boosts, {label}"),
         )
         .await;
+    }
+    long_dictionary_boost().await;
+    boost_edges().await;
+}
+
+/// A boost over an attribute whose dictionary is longer than the staged round reads whole (more
+/// than 4,096 values in a segment) takes each row's value from the column, and still answers like
+/// the exhaustive path. (It runs inside the one test above: the round counters are process-wide.)
+async fn long_dictionary_boost() {
+    let mut rng = Rng(0xC2B2_AE3D_27D4_EB4F);
+    let e = node(SumSchedule::Parallel).await;
+    for start in [0u64, 4_500] {
+        let rows: Vec<Value> = (start..start + 4_500)
+            .map(|id| {
+                json!({"id": id, "title": words(&mut rng, 1, 3), "text": words(&mut rng, 4, 14),
+                    "big": (id * 7_919) % 100_003})
+            })
+            .collect();
+        write(
+            &e,
+            json!({"schema": {"title": {"type": "string", "full_text_search": true},
+                "text": {"type": "string", "full_text_search": true}, "big": {"type": "uint"}},
+                "upsert_rows": rows}),
+        )
+        .await;
+        e.index_namespace("t", true).await.unwrap();
+    }
+    let before = sum_outcomes();
+    for _ in 0..30 {
+        let text = query_text(&mut rng);
+        let weight = *rng.pick(&[0.0001, 0.0003]);
+        let q: QueryRequest = serde_json::from_value(json!({
+            "rank_by": ["Sum", [["Sum", [bm25("title", &text), bm25("text", &text)]],
+                ["Product", weight, ["Attribute", "big"]]]],
+            "top_k": *rng.pick(&[1u64, 10, 50]), "include_attributes": ["id"]}))
+        .unwrap();
+        assert_eq!(
+            shown(&e.query("t", q.clone()).await.unwrap()),
+            exhaustive(&e, &q).await,
+            "{q:?}"
+        );
+    }
+    assert!(
+        sum_outcomes().staged_rounds > before.staged_rounds,
+        "no boost ran a staged round"
+    );
+}
+
+/// Edge cases for the staged boost bound, each checked against the exhaustive path (run inside
+/// the one test above for the same reason as `long_dictionary_boost`):
+/// - a `patch_rows` in the WAL tail sets `p` above every segment's dictionary maximum;
+/// - `neg` holds only negative values (and missing ones), so the null entry decides the bound;
+/// - `tie` makes hundreds of rows with the same text and the same `p`, so the `k`th total ties
+///   exactly with the rows after it, across windows and segments.
+async fn boost_edges() {
+    let mut rng = Rng(0x1656_67B1_9E37_79F9);
+    let e = node(SumSchedule::Parallel).await;
+    let schema = json!({"title": {"type": "string", "full_text_search": true},
+        "text": {"type": "string", "full_text_search": true},
+        "p": {"type": "uint"}, "neg": {"type": "int"}, "tie": {"type": "uint"}});
+    for (i, start) in [0u64, 3000, 6000].into_iter().enumerate() {
+        // Each segment spans more windows than the staged round's first batch opens.
+        // IDs descend, so a tie is won by rows in the later windows.
+        let rows: Vec<Value> = (start..start + 3000)
+            .rev()
+            .map(|id| {
+                let mut row = json!({"id": id, "title": words(&mut rng, 1, 3),
+                    "text": words(&mut rng, 4, 14), "p": (id * 37) % 389});
+                if id % 3 != 0 {
+                    row["neg"] = json!(-1 - (id % 4) as i64);
+                }
+                if id % 2 == 0 {
+                    // Identical text and attribute: identical totals.
+                    row["title"] = json!("w0 w1");
+                    row["text"] = json!("w0 w1 w2 w3 w4 w5");
+                    row["tie"] = json!(7);
+                }
+                row
+            })
+            .collect();
+        let mut body = json!({"upsert_rows": rows});
+        if i == 0 {
+            body["schema"] = schema.clone();
+        }
+        write(&e, body).await;
+        e.index_namespace("t", true).await.unwrap();
+    }
+    // The tail raises `p` far above every segment's dictionary maximum (388), on rows whose
+    // text matches weakly and on one that matches not at all.
+    write(
+        &e,
+        json!({"patch_rows": [{"id": 1, "p": 5000}, {"id": 3001, "p": 9000}, {"id": 8999, "p": 7000}]}),
+    )
+    .await;
+    let texts = ["w0 w1", "w1 w2 w3", "w5", "absent", "w0 w9 w40"];
+    let mut cases: Vec<Value> = Vec::new();
+    for text in texts {
+        for weight in [0.0001, 0.05, 3.0] {
+            for k in [1u64, 10, 100] {
+                // Both fields take the staged `Sum` path, one field the single-clause boost path.
+                for both in [
+                    json!(["Sum", [bm25("title", text), bm25("text", text)]]),
+                    bm25("text", text),
+                ] {
+                    for value in [
+                        json!(["Attribute", "p"]),
+                        json!(["Max", [["Attribute", "neg"]]]),
+                        json!(["Attribute", "tie"]),
+                    ] {
+                        cases.push(json!({"rank_by": ["Sum", [both.clone(),
+                            ["Product", weight, value]]],
+                            "top_k": k, "include_attributes": ["id"]}));
+                    }
+                }
+            }
+        }
+    }
+    for body in cases {
+        let q: QueryRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            shown(&e.query("t", q.clone()).await.unwrap()),
+            exhaustive(&e, &q).await,
+            "{body}"
+        );
     }
 }

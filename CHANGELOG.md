@@ -4,10 +4,13 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.129] - 2026-12-03
+
 ### Changed
 
-- **Filtered vector queries and queries that return scalar or string attributes now take the typed path too, 1.25 to 1.30 times the q/s unfiltered with `["lang"]` or `["bucket","lang"]`, and 1.03 to 1.24 times with a filter (NB1, 1M rows, 16 clients, eventual, paired against v0.1.127: `bucket < 50` 2,664 to 3,154 q/s, `lang = de` 1,417 to 1,552, `bucket < 10` 5,130 to 6,353, unfiltered `["lang"]` 4,450 to 5,562).** The path skips the per-hit `Document` and the general evaluator, and writes the winners' attributes into the response bytes. Typed filtered queries keep the graph warm, and tail scoring runs in the same CPU-worker dispatch as graph search. Answers are byte for byte the general path's (tests, and 0 of 6,000 query pairs differ on one live graph). It takes an approximate vector query with any filter and `include_attributes` of up to 8 names (`id` or a non-vector column); every other shape runs the general path, as before. `blowfish_typed_queries_total{shape}` counts the typed answers.
+- **Filtered vector queries and scalar or string projections can use the typed warm-graph path.** It writes the winners' values directly into response bytes and accepts up to eight named attributes. Filtered traffic keeps its graph warm, and graph search, hydration, and tail scoring share a CPU-worker dispatch. In the SF2b NB1 rerun, `bucket < 50`, `lang = de`, and the unfiltered `["bucket","lang"]` projection improved by 11.5%, 4.0%, and 12.0% at 16 clients. Unfiltered `["id"]` was 10.2% slower with a wider independently calibrated beam and 4.9% faster at matched `ef=232`. `blowfish_typed_queries_total{shape}` counts typed answers. See [Round SF2](docs/benchmarks.md).
 - **A hybrid request's vector leg now heats, calibrates, and is served by the warm graph, so a namespace queried only with hybrid requests earns its graph.** Hybrid 50 plus 50 on NQ 2.68M costs 1.95 times less server CPU at 16 clients (28 against 55 CPU-ms, eventual, paired on one m7gd.2xlarge), with nDCG@10 0.5171 against 0.5170 and no plain-vector regression. Round HV1 in [docs/benchmarks.md](docs/benchmarks.md).
+- **BM25 over two fields takes 1.7 to 1.8 times less CPU at limit 10 and limit 50, boosted BM25 takes 4.5 times less, and hybrid (BM25 plus vector, RRF) 1.4 times less, on a namespace of a few dozen segments (BEIR NQ, 2.68M rows, paired against v0.1.126 at 16 clients: BM25 limit 10 8.8 against 14.7 CPU-ms and 510 against 321 q/s, limit 50 12.9 against 23.4 and 359 against 209 q/s, `Sum` of both fields plus `0.05 * popularity` 12.8 against 58.3 and 341 against 97 q/s, hybrid 26.9 against 38.1 and 191 against 137 q/s; every answer is bit-identical).** A staged round now passes the first clause's per-window score bounds to the second: a window (and a row) in which the first clause at its cap plus the second clause's bound cannot reach the lower bound for the `k`th total is skipped, about 10 times fewer windows scored. A boost over both fields (a monotone function of one attribute, bounded by the attribute's actual largest value) takes the staged path instead of the unstaged ladder. The small-term bound pass prefetches the row lengths it reads, a reader memoizes its term lookups, a term no longer builds a per-window span table on every call, and the first staged list is 1,024 rows at every limit up to 64. No setting was added and no format changed.
 
 ## [0.1.128] - 2026-12-03
 
@@ -931,7 +934,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.128...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.129...HEAD
+[0.1.129]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.129
 [0.1.128]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.128
 [0.1.127]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.127
 [0.1.126]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.126
