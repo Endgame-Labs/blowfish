@@ -321,6 +321,7 @@ async fn each_schedule_matches_the_exhaustive_path() {
         );
     }
     long_dictionary_boost().await;
+    boost_edges().await;
 }
 
 /// A boost over an attribute whose dictionary is longer than the staged round reads whole (more
@@ -364,4 +365,83 @@ async fn long_dictionary_boost() {
         sum_outcomes().staged_rounds > before.staged_rounds,
         "no boost ran a staged round"
     );
+}
+
+/// Edge cases for the staged boost bound, each checked against the exhaustive path (run inside
+/// the one test above for the same reason as `long_dictionary_boost`):
+/// - a `patch_rows` in the WAL tail sets `p` above every segment's dictionary maximum;
+/// - `neg` holds only negative values (and missing ones), so the null entry decides the bound;
+/// - `tie` makes hundreds of rows with the same text and the same `p`, so the `k`th total ties
+///   exactly with the rows after it, across windows and segments.
+async fn boost_edges() {
+    let mut rng = Rng(0x1656_67B1_9E37_79F9);
+    let e = node(SumSchedule::Parallel).await;
+    let schema = json!({"title": {"type": "string", "full_text_search": true},
+        "text": {"type": "string", "full_text_search": true},
+        "p": {"type": "uint"}, "neg": {"type": "int"}, "tie": {"type": "uint"}});
+    for (i, start) in [0u64, 3000, 6000].into_iter().enumerate() {
+        // Each segment spans more windows than the staged round's first batch opens.
+        // IDs descend, so a tie is won by rows in the later windows.
+        let rows: Vec<Value> = (start..start + 3000)
+            .rev()
+            .map(|id| {
+                let mut row = json!({"id": id, "title": words(&mut rng, 1, 3),
+                    "text": words(&mut rng, 4, 14), "p": (id * 37) % 389});
+                if id % 3 != 0 {
+                    row["neg"] = json!(-1 - (id % 4) as i64);
+                }
+                if id % 2 == 0 {
+                    // Identical text and attribute: identical totals.
+                    row["title"] = json!("w0 w1");
+                    row["text"] = json!("w0 w1 w2 w3 w4 w5");
+                    row["tie"] = json!(7);
+                }
+                row
+            })
+            .collect();
+        let mut body = json!({"upsert_rows": rows});
+        if i == 0 {
+            body["schema"] = schema.clone();
+        }
+        write(&e, body).await;
+        e.index_namespace("t", true).await.unwrap();
+    }
+    // The tail raises `p` far above every segment's dictionary maximum (388), on rows whose
+    // text matches weakly and on one that matches not at all.
+    write(
+        &e,
+        json!({"patch_rows": [{"id": 1, "p": 5000}, {"id": 3001, "p": 9000}, {"id": 8999, "p": 7000}]}),
+    )
+    .await;
+    let texts = ["w0 w1", "w1 w2 w3", "w5", "absent", "w0 w9 w40"];
+    let mut cases: Vec<Value> = Vec::new();
+    for text in texts {
+        for weight in [0.0001, 0.05, 3.0] {
+            for k in [1u64, 10, 100] {
+                // Both fields take the staged `Sum` path, one field the single-clause boost path.
+                for both in [
+                    json!(["Sum", [bm25("title", text), bm25("text", text)]]),
+                    bm25("text", text),
+                ] {
+                    for value in [
+                        json!(["Attribute", "p"]),
+                        json!(["Max", [["Attribute", "neg"]]]),
+                        json!(["Attribute", "tie"]),
+                    ] {
+                        cases.push(json!({"rank_by": ["Sum", [both.clone(),
+                            ["Product", weight, value]]],
+                            "top_k": k, "include_attributes": ["id"]}));
+                    }
+                }
+            }
+        }
+    }
+    for body in cases {
+        let q: QueryRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            shown(&e.query("t", q.clone()).await.unwrap()),
+            exhaustive(&e, &q).await,
+            "{body}"
+        );
+    }
 }

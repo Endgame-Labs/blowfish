@@ -2482,6 +2482,9 @@ impl SegmentReader {
         }
         let found = self.lookup_dictionary(texts).await?;
         let mut memo = self.term_ids.lock().unwrap();
+        if texts.len() > LOOKUP_MEMO {
+            return Ok(found);
+        }
         if memo.len() + texts.len() > LOOKUP_MEMO {
             memo.clear();
         }
@@ -3053,6 +3056,13 @@ impl SegmentReader {
                     metrics.window_bounds[w] =
                         metrics.window_bounds[w].max(f64::from(scores[row as usize]));
                 }
+                // The caller compares these with sums that `masked_scores` rebuilds in
+                // another order, so they carry the same upward margin as the main path.
+                for bound in &mut metrics.window_bounds {
+                    if *bound > 0.0 {
+                        *bound *= margin;
+                    }
+                }
             }
             let floor = search_floor(&heap, k, threshold);
             for &row in scores.touched() {
@@ -3118,20 +3128,18 @@ impl SegmentReader {
                 let ahead = PREFETCH_AHEAD;
                 for (j, postings) in blocks.iter().enumerate() {
                     for (i, &(row, tf)) in postings.iter().enumerate() {
-                        if ahead > 0 {
-                            let k = i + ahead;
-                            let next = if k < postings.len() {
-                                Some(postings[k])
-                            } else {
-                                blocks
-                                    .get(j + 1)
-                                    .and_then(|b| b.get(k - postings.len()))
-                                    .copied()
-                            };
-                            if let Some((r2, _)) = next {
-                                prefetch_line(lengths.as_ptr().wrapping_add(r2 as usize));
-                                prefetch_line(row_bounds.as_ptr().wrapping_add(r2 as usize));
-                            }
+                        let at = i + ahead;
+                        let next = if at < postings.len() {
+                            Some(postings[at])
+                        } else {
+                            blocks
+                                .get(j + 1)
+                                .and_then(|b| b.get(at - postings.len()))
+                                .copied()
+                        };
+                        if let Some((r2, _)) = next {
+                            prefetch_line(lengths.as_ptr().wrapping_add(r2 as usize));
+                            prefetch_line(row_bounds.as_ptr().wrapping_add(r2 as usize));
                         }
                         let score =
                             term.weight
