@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Filtered vector queries and queries that return scalar or string attributes now take the typed path too, 1.25 to 1.30 times the q/s unfiltered with `["lang"]` or `["bucket","lang"]`, and 1.03 to 1.24 times with a filter (NB1, 1M rows, 16 clients, eventual, paired against v0.1.127: `bucket < 50` 2,664 to 3,154 q/s, `lang = de` 1,417 to 1,552, `bucket < 10` 5,130 to 6,353, unfiltered `["lang"]` 4,450 to 5,562).** The path skips the `Document` per hit, the request clone, and the general evaluator, and writes the winners' attributes into the response bytes. Answers are byte for byte the general path's (tests, and 0 of 6,000 query pairs differ on one live graph). It takes an approximate vector query with any filter and `include_attributes` of up to 8 names (`id` or a non-vector column); every other shape runs the general path, as before. `blowfish_typed_queries_total{shape}` counts the typed answers.
+
 ### Fixed
 
 - **A hybrid (RRF) query could lose a row from one leg when the other leg returned the same row.** The legs read different columns (an ANN leg that names no attributes reads none), and when both returned an ID the later leg's narrower document replaced the earlier one's, so the first leg was ranked again without the attributes its filter or boost reads (a boosted BM25 leg with a filter lost its top rows, which then ranked once instead of twice in the fusion). The legs' documents are now merged, keeping every attribute either read. The same leg alone, plain BM25, an attribute-only rank, and a filtered ANN leg were never affected on their own. The property test now includes boosts and a filtered ANN leg.

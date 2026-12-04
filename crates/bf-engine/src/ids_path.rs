@@ -414,19 +414,38 @@ impl Engine {
             columnar.then(|| crate::read_cache::ReadContext::new(self.0.read_cache.clone()));
         let stats = context.as_ref().map(|c| c.stats.clone());
         let search = {
-            let (shape, mut context) = (&shape, context);
+            let mut context = context;
             let cpu = cpu.clone();
             let state = &state;
             async move {
                 let started = warm_graph::thread_cpu();
                 let result = async {
                     if let Some(context) = context.take() {
-                        return crate::read_cache::scope(
-                            context,
-                            self.columnar(ns, state, shape, &sets[0]),
-                        )
-                        .await
-                        .map(Found::Columns);
+                        // A filtered or projected query reads column blocks and may scan codes:
+                        // it runs on the fixed CPU workers, counted in flight, as the general
+                        // path runs it (so the scan's fan-out and the query limit see it).
+                        let (engine, ns, state, request) =
+                            (self.clone(), ns.to_owned(), state.clone(), request.clone());
+                        let set = sets[0].clone();
+                        let permit = self.0.queries.clone().acquire_owned().await.ok()?;
+                        let cpu = cpu.clone();
+                        let work = Box::pin(async move {
+                            let _permit = permit;
+                            let _in_flight = crate::InFlight::enter();
+                            let shape = plain_shape(&state, &request)?;
+                            warm_graph::measure_cpu(
+                                cpu,
+                                crate::read_cache::scope(
+                                    context,
+                                    engine.columnar(&ns, &state, &shape, &set),
+                                ),
+                            )
+                            .await
+                        });
+                        return crate::query_worker::run(work, false)
+                            .await
+                            .ok()?
+                            .map(Found::Columns);
                     }
                     let mut covered = vec![false; state.segments.len()];
                     let mut found: Vec<(IdRef, f32)> = Vec::new();

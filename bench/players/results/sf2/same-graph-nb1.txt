@@ -1,0 +1,31 @@
+{"kind": "nb1", "include": ["id"], "filter": "bucket_lt50", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "96cdef2a42eed253"}
+{"kind": "nb1", "include": ["id"], "filter": "bucket_lt50", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "96cdef2a42eed253"}
+{"kind": "nb1", "include": ["id"], "filter": "lang_de", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "1fab102c9f7d3fb6"}
+{"kind": "nb1", "include": ["id"], "filter": "lang_de", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "1fab102c9f7d3fb6"}
+{"kind": "nb1", "include": ["id"], "filter": "len50", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "cf4bb5f3f82ec33f"}
+{"kind": "nb1", "include": ["id"], "filter": "len50", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "cf4bb5f3f82ec33f"}
+{"kind": "nb1", "include": ["id"], "filter": "bucket_lt10", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "e8cc476e94e9f5a7"}
+{"kind": "nb1", "include": ["id"], "filter": "bucket_lt10", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "e8cc476e94e9f5a7"}
+{"kind": "nb1", "include": ["id"], "filter": "all", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "49a8e7d8153548b6"}
+{"kind": "nb1", "include": ["id"], "filter": "all", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "49a8e7d8153548b6"}
+{"kind": "nb1", "include": ["lang"], "filter": "bucket_lt50", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "ac9c1abd7dc5fd63"}
+{"kind": "nb1", "include": ["lang"], "filter": "bucket_lt50", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "ac9c1abd7dc5fd63"}
+{"kind": "nb1", "include": ["lang"], "filter": "lang_de", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "539e95bf198a048a"}
+{"kind": "nb1", "include": ["lang"], "filter": "lang_de", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "539e95bf198a048a"}
+{"kind": "nb1", "include": ["lang"], "filter": "len50", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "871df9e433829c31"}
+{"kind": "nb1", "include": ["lang"], "filter": "len50", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "871df9e433829c31"}
+{"kind": "nb1", "include": ["lang"], "filter": "bucket_lt10", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "51d78bddef861d58"}
+{"kind": "nb1", "include": ["lang"], "filter": "bucket_lt10", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "51d78bddef861d58"}
+{"kind": "nb1", "include": ["lang"], "filter": "all", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "a4ed45f8fcda544b"}
+{"kind": "nb1", "include": ["lang"], "filter": "all", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "a4ed45f8fcda544b"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "bucket_lt50", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "0158c44f828f5f24"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "bucket_lt50", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "0158c44f828f5f24"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "lang_de", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "825aeecdf4de3ac0"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "lang_de", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "825aeecdf4de3ac0"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "len50", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "3b282ace59301850"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "len50", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "3b282ace59301850"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "bucket_lt10", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "094c85fdf2fe0707"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "bucket_lt10", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "094c85fdf2fe0707"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "all", "consistency": "eventual", "queries": 200, "differ": 0, "sha256": "47ac9528e3f53726"}
+{"kind": "nb1", "include": ["bucket", "lang"], "filter": "all", "consistency": "strong", "queries": 200, "differ": 0, "sha256": "47ac9528e3f53726"}
+IDENTICAL
