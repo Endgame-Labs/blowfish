@@ -28846,6 +28846,27 @@ Hybrid improved less because its vector leg is untouched: a late hybrid query st
 
 Not measured: 16-client cold latency, other regions, and queries with attributes returned (they still read the columns they ask for).
 
+### Round CB1b: review fixes and a paired re-measure
+
+An independent review of CB1 found two things, both fixed in `crates/bf-engine`.
+
+1. **A multi-query request's top-level `limit.per` was ignored by each leg's IDs-only decision.** `rrf` groups the fused rows by attributes it reads from the candidate documents, but a leg that dropped its columns (a plain BM25, `Sum` of BM25, or ANN leg with no `include_attributes`) left every row's group key `Null`, so everything collapsed into one group. Two Sum-of-BM25 legs under `rerank_by: ["RRF"]` with `limit: {total: 5, per: {attributes: ["n"], limit: 1}}` returned 1 row against the exhaustive answer's 5. The plain BM25 and ANN legs already did this on main; CB1 widened it to `Sum`. Now `Outer::of(request)` says whether the outer merge groups by attributes, and the one `ids_only` function and `projection_columns` both honor it, for BM25, `Sum`, and ANN legs alike. `tests/cb1b_rrf_per.rs` runs BM25, `Sum`, ANN, hybrid BM25 plus ANN, and hybrid `Sum` plus ANN legs, each with no projection, `["id"]`, and `false`, and asserts the full indexed response equals the exhaustive one (it fails on the old code).
+2. **The cold prefetch hint warmed what an IDs-only `Sum` no longer reads.** The hint called only `text_ids_only`, so a `Sum` with `include_attributes: ["id"]` or `false` still warmed the documents file and the small `ids` files. The hint and execution now call the same `ids_only` function. `cold_sum_ids_only_warms_and_reads_no_documents` in `tests/read_cache.rs` counts the backend GETs of a cold `Sum` IDs-only query: zero `docs.bfc` reads with the fix (it was above zero with the old hint), and an attribute projection still reads them.
+
+**Re-measure.** The same setup as CB1 (one m7i.2xlarge on demand in us-west-2, NQ 2.68M rebuilt through `bench/hybrid/load.py` into a temporary prefix with the IVF tier installed, 100 cold then 100 warm queries per fresh read-only server with an empty disk cache, then a 12 s pass at 16 client processes). Base is origin/main (v0.1.133 with F6); candidate is this branch with it merged. Six fresh starts per arm and shape, alternating base and candidate (base, candidate, candidate, base, and so on). About 0.3 instance-hours of measuring in a session of about 0.5 hours (about $0.25); the prefix, instance, key pair, and security group are deleted.
+
+| Shape | Arm | First query ms | Cold p50 ms | Cold p90 ms | Warm p50 ms | 16-client q/s |
+|---|---|---:|---:|---:|---:|---:|
+| BM25 | main | 503 (406 to 1,186) | 65.7 (61.3 to 68.9) | 208 (180 to 240) | 11.7 (9.8 to 16.6) | 775 (767 to 779) |
+| BM25 | CB1b | 535 (432 to 1,049) | **24.1 (20.6 to 29.1)** | 137 (116 to 174) | 12.7 (10.2 to 13.7) | 790 (778 to 792) |
+| hybrid | main | 623 (480 to 1,162) | 110.1 (104.9 to 133.9) | 230 (213 to 281) | 12.6 (12.0 to 13.4) | 344 (333 to 351) |
+| hybrid | CB1b | 769 (603 to 950) | **91.1 (83.8 to 97.2)** | 188 (173 to 213) | 13.1 (11.5 to 14.6) | 344 (339 to 351) |
+
+- **CB1's cold gain holds:** BM25 cold p50 is 2.73 times lower (65.7 to 24.1 ms; the bar was 2.5 times) and its p90 1.52 times lower. Hybrid cold p50 is 1.21 times lower and p90 1.23 times lower. CB1 measured 3.13 times on its own instance and store; the cold gain varies by run (candidate range 20.6 to 29.1 ms).
+- **Answers are identical:** the digests of the ids and `$dist` of the 100 queries (taken over HTTP) are `b091571c6f244826` for BM25 and `1a32635721a7d099` for hybrid, equal on main and the candidate.
+- **Warm 16-client throughput** is 1.02 times (BM25) and 1.00 times (hybrid). **The one-client warm p50 medians sit at 0.92 times (BM25) and 0.96 times (hybrid), below the 0.98 bar**, but the runs are within one millisecond-resolution noise band of each other (main's six BM25 runs span 9.8 to 16.6 ms, the candidate's 10.2 to 13.7), and the 16-client rate, which averages over 12 s, shows no loss. The change adds one comparison of the request to each query and nothing to the warm read path. I did not re-run to shave the number; a quieter warm-only paired run would settle it.
+- The first query of a fresh process is not improved (it is the snapshot and the first touch of every segment) and its range is wide in both arms.
+
 ## Round U1 — one conditional S3 PUT for an inline WAL commit
 
 The baseline was main `9347b1e` (v0.1.131), built in release mode on an on-demand m7i.2xlarge in

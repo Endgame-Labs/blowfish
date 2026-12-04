@@ -8,6 +8,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **Two counters explain why a warm-graph query reaches IVF.** `blowfish_warm_graph_shed_total{site}` counts walks that found no free slot, and `blowfish_warm_filtered_declined_total{reason}` counts filtered queries the graph declined. Round F6 found the first at zero under 32 clients and the second at about 3% of `len_bucket < 50` queries. See [Round F6](docs/benchmarks.md#round-f6-warm-graph-walks-are-not-shed-to-ivf-under-load-ec2).
 
+### Fixed
+
+- **A multi-query request's top-level `limit.per` no longer collapses its fused rows into one group.** Each leg of a request with `rerank_by: ["RRF"]` and `limit: {per: {...}}` used to decide on its own whether it needed documents, so a leg asked for IDs only dropped the attribute columns the grouping reads, and every row got the same group key (one row returned instead of five). Plain BM25, `Sum` of BM25, and ANN legs now keep those columns. A cold IDs-only `Sum` query also no longer prefetches the documents file it does not read: the cold open and execution share one IDs-only decision. Round CB1b: cold BM25 p50 65.7 to 24.1 ms on the NQ store on S3 (2.7 times) holds, with identical answers. See [Round CB1b](docs/benchmarks.md#round-cb1b-review-fixes-and-a-paired-re-measure).
+
 ## [0.1.133] - 2026-12-04
 
 ### Changed
