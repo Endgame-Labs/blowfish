@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Writes with up to 320 KiB of encoded WAL payload now commit in one conditional object-store PUT.** Shut down older readers and writers before starting a writable server against the shared bucket. Any writable startup with this release raises the bucket format marker to 7, even if the server never receives a write. The new reader accepts older WAL slots. Earlier releases since v0.1.14 refuse to open a generation 7 bucket, including after checkpointing and GC redact all version 4 slots. After a writable startup, rolling back to an older release requires restoring a pre-upgrade backup compatible with that release.
+
 ## [0.1.132] - 2026-12-04
 
 ### Changed

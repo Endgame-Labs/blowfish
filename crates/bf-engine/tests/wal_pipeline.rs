@@ -26,12 +26,16 @@ use std::{
 struct Slow {
     inner: Arc<object_store::memory::InMemory>,
     uploads: AtomicUsize,
+    payload_reads: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     fail_slot: AtomicU64,
+    lose_slot_response: AtomicU64,
+    fail_identity_read: AtomicU64,
     payload_delay: Option<Duration>,
     late: Option<Arc<LateUpload>>,
     commit_gate: Option<Arc<CommitGate>>,
+    overlap: Option<Arc<UploadOverlap>>,
 }
 
 #[derive(Debug, Default)]
@@ -39,6 +43,14 @@ struct CommitGate {
     entered: tokio::sync::Notify,
     finish: tokio::sync::Notify,
     attempts: AtomicUsize,
+    land_before_release: bool,
+}
+
+#[derive(Debug, Default)]
+struct UploadOverlap {
+    first_started: tokio::sync::Notify,
+    second_started: tokio::sync::Notify,
+    release_first: tokio::sync::Notify,
 }
 
 /// A remote PUT can outlive its canceled client future. On cancellation, force it to land
@@ -98,16 +110,32 @@ impl ObjectStore for Slow {
             let n = self.uploads.fetch_add(1, Ordering::SeqCst);
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            if let Some(overlap) = &self.overlap {
+                if n == 0 {
+                    overlap.first_started.notify_one();
+                    overlap.release_first.notified().await;
+                } else if n == 1 {
+                    overlap.second_started.notify_one();
+                }
+            }
             let delay = self
                 .payload_delay
                 .unwrap_or(Duration::from_millis(5 + 12 * (7 - (n % 8)) as u64));
-            tokio::time::sleep(delay).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
         } else if name.contains("/wal/") {
             if name.ends_with("/00000000000000000002.wal")
                 && let Some(gate) = &self.commit_gate
                 && gate.attempts.fetch_add(1, Ordering::SeqCst) == 0
             {
+                if gate.land_before_release {
+                    let result = self.inner.put_opts(path, payload, opts).await;
+                    gate.entered.notify_one();
+                    gate.finish.notified().await;
+                    return result;
+                }
                 gate.entered.notify_one();
                 gate.finish.notified().await;
             }
@@ -129,7 +157,17 @@ impl ObjectStore for Slow {
                 });
             }
         }
-        self.inner.put_opts(path, payload, opts).await
+        let result = self.inner.put_opts(path, payload, opts).await;
+        let lose = self.lose_slot_response.load(Ordering::SeqCst);
+        if result.is_ok() && lose != 0 && name.ends_with(&format!("/wal/{lose:020}.wal")) {
+            self.lose_slot_response.store(0, Ordering::SeqCst);
+            self.fail_identity_read.store(lose, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "slow",
+                source: "injected timeout after durable slot PUT".into(),
+            });
+        }
+        result
     }
     async fn put_multipart_opts(
         &self,
@@ -139,6 +177,20 @@ impl ObjectStore for Slow {
         self.inner.put_multipart_opts(path, opts).await
     }
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+        let fail = self.fail_identity_read.load(Ordering::SeqCst);
+        if fail != 0
+            && path.as_ref().ends_with(&format!("/wal/{fail:020}.wal"))
+            && matches!(&opts.range, Some(object_store::GetRange::Bounded(range)) if *range == (0..24))
+        {
+            self.fail_identity_read.store(0, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "slow",
+                source: "injected identity reread failure".into(),
+            });
+        }
+        if !opts.head && path.as_ref().contains("/wal-data/") {
+            self.payload_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.get_opts(path, opts).await
     }
     fn delete_stream(
@@ -183,13 +235,31 @@ async fn engine(backend: &Arc<Slow>) -> (Engine, Storage) {
         .unwrap();
     (Engine::with_config(store.clone(), config()), store)
 }
-/// A row big enough that its group's payload is staged as its own object (over 64 KiB).
 fn row(id: u64, extra: serde_json::Value) -> serde_json::Value {
     let mut row = json!({"id": id, "pad": "x".repeat(70_000)});
     row.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     row
+}
+/// A deterministic high-entropy string whose compressed size exceeds the inline cap.
+fn external_pad() -> &'static str {
+    static PAD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        (0..bf_wal::INLINE_PAYLOAD_BYTES * 3 / 2)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ALPHABET[state as usize % ALPHABET.len()] as char
+            })
+            .collect()
+    });
+    &PAD
+}
+fn external_row(id: u64) -> serde_json::Value {
+    json!({"id": id, "pad": external_pad()})
 }
 async fn ids(engine: &Engine, ns: &str) -> BTreeSet<u64> {
     let response = engine
@@ -220,36 +290,63 @@ async fn slots(store: &Storage, ns: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_groups_upload_together_and_commit_in_order() {
-    let backend = Arc::new(Slow::default());
+    let overlap = Arc::new(UploadOverlap::default());
+    let backend = Arc::new(Slow {
+        overlap: Some(overlap.clone()),
+        payload_delay: Some(Duration::ZERO),
+        ..Default::default()
+    });
     let (engine, store) = engine(&backend).await;
-    let mut tasks = vec![];
-    for i in 0..24u64 {
-        // Staggered, so later writes form new groups while earlier payloads are still uploading.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        tasks.push({
-            let engine = engine.clone();
-            tokio::spawn(async move {
-                engine
-                    .write(
-                        "ordered",
-                        serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[row(i, json!({}))]})).unwrap(),
-                    )
-                    .await
-            })
-        });
-    }
-    for t in tasks {
-        t.await.unwrap().unwrap();
-    }
+    engine
+        .write(
+            "ordered",
+            serde_json::from_value(json!({
+                "schema": {"pad": {"type": "string", "filterable": false}},
+                "upsert_rows": [{"id": 0, "pad": "seed"}],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let start = |id| {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .write(
+                    "ordered",
+                    serde_json::from_value(json!({
+                        "schema": {"pad": {"type": "string", "filterable": false}},
+                        "upsert_rows": [external_row(id)],
+                    }))
+                    .unwrap(),
+                )
+                .await
+        })
+    };
+    let first = start(1);
+    tokio::time::timeout(Duration::from_secs(15), overlap.first_started.notified())
+        .await
+        .expect("the first group started its payload PUT");
+    let second = start(2);
+    tokio::time::timeout(Duration::from_secs(15), overlap.second_started.notified())
+        .await
+        .expect("the second group started while the first payload PUT was held");
+    let visible = tokio::time::timeout(Duration::from_secs(15), ids(&engine, "ordered"))
+        .await
+        .expect("a strong snapshot finished while the first large payload PUT was held");
+    assert_eq!(visible, BTreeSet::from([0]));
+    overlap.release_first.notify_one();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
     assert!(
         backend.max_in_flight.load(Ordering::SeqCst) > 1,
         "payload uploads overlapped"
     );
     // A fresh node replays the log: every acknowledged write is there, with contiguous slots.
     let (fresh, _) = engine_fresh(&backend).await;
-    assert_eq!(ids(&fresh, "ordered").await, (0..24).collect());
+    assert_eq!(ids(&fresh, "ordered").await, BTreeSet::from([0, 1, 2]));
     let n = slots(&store, "ordered").await;
-    assert_eq!(payload_objects(&store, "ordered").await, n);
+    assert_eq!(payload_objects(&store, "ordered").await, n - 1);
 }
 async fn engine_fresh(backend: &Arc<Slow>) -> (Engine, Storage) {
     engine(backend).await
@@ -273,7 +370,7 @@ async fn abandoned_upload_finishes_before_its_payload_is_deleted() {
                     "late",
                     serde_json::from_value(json!({
                         "schema":{"pad":{"type":"string","filterable":false}},
-                        "upsert_rows":[row(id, json!({}))]
+                        "upsert_rows":[external_row(id)]
                     }))
                     .unwrap(),
                 )
@@ -294,7 +391,7 @@ async fn abandoned_upload_finishes_before_its_payload_is_deleted() {
         assert_eq!(ids(&engine, "late").await, BTreeSet::from([1]));
         assert_eq!(
             payload_objects(&store, "late").await,
-            1,
+            2,
             "the abandoned remote PUT was deleted after landing"
         );
         assert_eq!(
@@ -302,6 +399,14 @@ async fn abandoned_upload_finishes_before_its_payload_is_deleted() {
             BTreeSet::from([1])
         );
         write(engine, 4).await.unwrap();
+        let wal = bf_wal::Wal::new(store.clone(), "late").unwrap();
+        assert_eq!(
+            wal.collect_orphan_payloads(chrono::Utc::now())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(payload_objects(&store, "late").await, 2);
     })
     .await
     .expect("the gated upload and cleanup completed");
@@ -360,20 +465,20 @@ async fn conditional_writes_see_groups_that_are_still_in_flight() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_slot_fails_every_later_group_and_leaves_no_visible_or_orphaned_writes() {
+async fn a_failed_slot_fails_later_groups_and_its_unreferenced_payload_is_swept() {
     let backend = Arc::new(Slow::default());
     let (engine, store) = engine(&backend).await;
     engine
         .write(
             "crash",
-            serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[row(1000, json!({}))]})).unwrap(),
+            serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[external_row(1000)]})).unwrap(),
         )
         .await
         .unwrap();
     // The commit of the first slot of the burst fails once, while later groups are in flight.
     backend.fail_slot.store(2, Ordering::SeqCst);
     let mut tasks = vec![];
-    for i in 0..12u64 {
+    for i in 0..6u64 {
         tokio::time::sleep(Duration::from_millis(10)).await;
         tasks.push({
             let engine = engine.clone();
@@ -381,7 +486,7 @@ async fn a_failed_slot_fails_every_later_group_and_leaves_no_visible_or_orphaned
                 let r = engine
                     .write(
                         "crash",
-                        serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[row(i, json!({}))]})).unwrap(),
+                        serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[external_row(i)]})).unwrap(),
                     )
                     .await;
                 (i, r.is_ok())
@@ -410,27 +515,81 @@ async fn a_failed_slot_fails_every_later_group_and_leaves_no_visible_or_orphaned
     engine
         .write(
             "crash",
-            serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[row(2000, json!({}))]})).unwrap(),
+            serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[external_row(2000)]})).unwrap(),
         )
         .await
         .unwrap();
-    // Abandoned payloads are removed in the background; poll with a deadline instead of a fixed
-    // sleep, so a busy machine doesn't fail the test.
+    // In-flight groups that never attempted their slots clean up in the background. Wait
+    // until only the failed attempt remains before sweeping, so GC need not fence later slots.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let (payloads, slots) = (
             payload_objects(&store, "crash").await,
             slots(&store, "crash").await,
         );
-        if payloads == slots || tokio::time::Instant::now() >= deadline {
+        if payloads == slots + 1 || tokio::time::Instant::now() >= deadline {
             assert_eq!(
-                payloads, slots,
-                "abandoned payloads of the failed groups were removed"
+                payloads,
+                slots + 1,
+                "only the failed slot attempt is left for the orphan sweep"
             );
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let wal = bf_wal::Wal::new(store.clone(), "crash").unwrap();
+    assert_eq!(
+        wal.collect_orphan_payloads(chrono::Utc::now())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        payload_objects(&store, "crash").await,
+        slots(&store, "crash").await
+    );
+}
+
+#[tokio::test]
+async fn an_ambiguous_slot_put_preserves_the_durable_payload() {
+    let backend = Arc::new(Slow {
+        payload_delay: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let (writer, store) = engine(&backend).await;
+    let ns = "ambiguous";
+    writer
+        .write(
+            ns,
+            serde_json::from_value(json!({
+                "schema":{"pad":{"type":"string","filterable":false}},
+                "upsert_rows":[{"id":1,"pad":"seed"}]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend.lose_slot_response.store(2, Ordering::SeqCst);
+    let result = writer
+        .write(
+            ns,
+            serde_json::from_value(json!({"upsert_rows":[external_row(2)]})).unwrap(),
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(backend.fail_identity_read.load(Ordering::SeqCst), 0);
+    assert_eq!(slots(&store, ns).await, 2);
+    assert_eq!(payload_objects(&store, ns).await, 1);
+
+    let wal = bf_wal::Wal::new(store, ns).unwrap();
+    assert_eq!(
+        wal.collect_orphan_payloads(chrono::Utc::now())
+            .await
+            .unwrap(),
+        0
+    );
+    let (reader, _) = engine_fresh(&backend).await;
+    assert_eq!(ids(&reader, ns).await, BTreeSet::from([1, 2]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -470,6 +629,144 @@ async fn two_writers_racing_lose_nothing() {
     assert!(acked.len() > 20, "most writes succeed: {}", acked.len());
 }
 
+#[tokio::test]
+async fn a_losing_inline_writer_retries_the_next_slot() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let gate = Arc::new(CommitGate::default());
+        let backend = Arc::new(Slow {
+            commit_gate: Some(gate.clone()),
+            ..Default::default()
+        });
+        let (a, store) = engine(&backend).await;
+        let (b, _) = engine(&backend).await;
+        let request = |id| {
+            serde_json::from_value(json!({
+                "schema": {"pad": {"type": "string", "filterable": false}},
+                "upsert_rows": [row(id, json!({}))],
+            }))
+            .unwrap()
+        };
+        a.write("inline-race", request(1)).await.unwrap();
+        assert_eq!(ids(&b, "inline-race").await, BTreeSet::from([1]));
+        let first = tokio::spawn(async move { a.write("inline-race", request(2)).await });
+        gate.entered.notified().await;
+        b.write("inline-race", request(3)).await.unwrap();
+        gate.finish.notify_one();
+        first.await.unwrap().unwrap();
+
+        let (fresh, _) = engine_fresh(&backend).await;
+        assert_eq!(ids(&fresh, "inline-race").await, BTreeSet::from([1, 2, 3]));
+        assert_eq!(slots(&store, "inline-race").await, 3);
+        assert_eq!(payload_objects(&store, "inline-race").await, 0);
+        let wal = bf_wal::Wal::new(store, "inline-race").unwrap();
+        assert_eq!(
+            wal.read(2).await.unwrap().unwrap().batches[0].upserts[0]["id"],
+            3
+        );
+        assert_eq!(
+            wal.read(3).await.unwrap().unwrap().batches[0].upserts[0]["id"],
+            2
+        );
+    })
+    .await
+    .expect("both racing writers reached their slot");
+}
+
+#[tokio::test]
+async fn strong_snapshot_replays_the_local_write_while_its_slot_put_awaits_ack() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for (pad, external_objects) in [("next", 0), (external_pad(), 1)] {
+            let gate = Arc::new(CommitGate {
+                land_before_release: true,
+                ..Default::default()
+            });
+            let backend = Arc::new(Slow {
+                commit_gate: Some(gate.clone()),
+                payload_delay: Some(Duration::ZERO),
+                ..Default::default()
+            });
+            let (engine, store) = engine(&backend).await;
+            engine
+                .write(
+                    "read-during-commit",
+                    serde_json::from_value(json!({
+                        "schema": {"pad": {"type": "string", "filterable": false}},
+                        "upsert_rows": [{"id": 1, "pad": "first"}],
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let writer = tokio::spawn({
+                let engine = engine.clone();
+                async move {
+                    let request =
+                        serde_json::from_value(json!({"upsert_rows": [{"id": 2, "pad": pad}]}))
+                            .unwrap();
+                    engine.write("read-during-commit", request).await
+                }
+            });
+            gate.entered.notified().await;
+            assert_eq!(
+                payload_objects(&store, "read-during-commit").await,
+                external_objects
+            );
+            assert!(
+                !writer.is_finished(),
+                "the conditional PUT is still waiting"
+            );
+            assert_eq!(
+                ids(&engine, "read-during-commit").await,
+                BTreeSet::from([1, 2])
+            );
+            assert_eq!(
+                backend.payload_reads.load(Ordering::SeqCst),
+                0,
+                "the reader reused our staged entry"
+            );
+            gate.finish.notify_one();
+            writer.await.unwrap().unwrap();
+            assert_eq!(slots(&store, "read-during-commit").await, 2);
+            assert_eq!(
+                ids(&engine, "read-during-commit").await,
+                BTreeSet::from([1, 2])
+            );
+        }
+    })
+    .await
+    .expect("the strong snapshot finished before the slot PUT was released");
+}
+
+#[tokio::test]
+async fn cached_write_settings_follow_remote_metadata_and_namespace_recreation() {
+    let backend = Arc::new(Slow::default());
+    let (a, _) = engine(&backend).await;
+    let (b, _) = engine(&backend).await;
+    let ns = "read-only";
+    let request = |id| serde_json::from_value(json!({"upsert_rows": [{"id": id}]})).unwrap();
+    b.write(ns, request(1)).await.unwrap();
+    b.write(ns, request(2)).await.unwrap();
+    a.patch_metadata(ns, json!({"read_only": true}))
+        .await
+        .unwrap();
+    let error = b.write(ns, request(3)).await.unwrap_err();
+    assert_eq!(error.status, 400);
+    assert!(error.message.contains("read-only"));
+
+    a.delete_namespace(ns).await.unwrap();
+    a.write(ns, request(4)).await.unwrap();
+    b.write(ns, request(5)).await.unwrap();
+    a.patch_metadata(ns, json!({"read_only": true}))
+        .await
+        .unwrap();
+    assert_eq!(b.write(ns, request(6)).await.unwrap_err().status, 400);
+    a.patch_metadata(ns, json!({"read_only": false}))
+        .await
+        .unwrap();
+    b.write(ns, request(7)).await.unwrap();
+    assert_eq!(ids(&a, ns).await, BTreeSet::from([4, 5, 7]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_uncommitted_staged_payload_is_reclaimed_once_its_slot_is_checkpointed() {
     let backend = Arc::new(Slow::default());
@@ -477,24 +774,22 @@ async fn an_uncommitted_staged_payload_is_reclaimed_once_its_slot_is_checkpointe
     engine
         .write(
             "orphan",
-            serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[row(1, json!({}))]})).unwrap(),
+            serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[external_row(1)]})).unwrap(),
         )
         .await
         .unwrap();
     // A crashed pipeline leaves a payload staged for slot 2, which another write then takes.
     let wal = bf_wal::Wal::new(store.clone(), "orphan").unwrap();
-    let lost = bf_wal::WalEntry::new(vec![]);
-    wal.stage(2, &{
-        let mut e = lost.clone();
-        e.batches = wal_batch();
-        e
-    })
-    .await
-    .unwrap();
+    let lost = bf_wal::WalEntry::new(wal_batch());
+    wal.stage(2, &lost).await.unwrap();
+    assert_eq!(payload_objects(&store, "orphan").await, 2);
+    assert!(wal.read(2).await.unwrap().is_none());
+    let (restarted, _) = engine_fresh(&backend).await;
+    assert_eq!(ids(&restarted, "orphan").await, BTreeSet::from([1]));
     engine
         .write(
             "orphan",
-            serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[row(2, json!({}))]})).unwrap(),
+            serde_json::from_value(json!({"schema":{"pad":{"type":"string","filterable":false}},"upsert_rows":[external_row(2)]})).unwrap(),
         )
         .await
         .unwrap();
@@ -509,7 +804,7 @@ async fn an_uncommitted_staged_payload_is_reclaimed_once_its_slot_is_checkpointe
 fn wal_batch() -> Vec<bf_wal::WriteBatch> {
     use bf_types::*;
     vec![bf_wal::WriteBatch {
-        upserts: vec![serde_json::from_value(json!({"id": 5, "pad": "y".repeat(70_000)})).unwrap()],
+        upserts: vec![serde_json::from_value(external_row(5)).unwrap()],
         deletes: vec![],
         schema: serde_json::from_value(json!({
             "id":{"type":"uint"}, "pad":{"type":"string","filterable":false}
@@ -531,7 +826,7 @@ async fn restart_gc_reclaims_expired_orphans_without_checkpointing_live_payloads
             "restart",
             serde_json::from_value(json!({
                 "schema":{"pad":{"type":"string","filterable":false}},
-                "upsert_rows":[row(5, json!({}))]
+                "upsert_rows":[external_row(5)]
             }))
             .unwrap(),
         )
@@ -591,7 +886,7 @@ async fn restart_gc_reclaims_expired_orphans_without_checkpointing_live_payloads
             "restart",
             serde_json::from_value(json!({
                 "schema":{"pad":{"type":"string","filterable":false}},
-                "upsert_rows":[row(6, json!({}))]
+                "upsert_rows":[external_row(6)]
             }))
             .unwrap(),
         )
@@ -667,12 +962,21 @@ async fn byte_bounded_backlog_obeys_pipeline_depth_and_replays_exactly() {
         )
         .await
         .unwrap();
-    let pad = "x".repeat(40_000);
+    // Even with the smaller external row fixture, each request needs over half the
+    // 32 MiB grouping allowance and its compressible padding keeps the test cheap.
+    let pad = "x".repeat(34_000);
     // Build every body before releasing the concurrent writers.
     let mut requests: Vec<bf_types::WriteRequest> = Vec::with_capacity(4);
     for group in 0..4u64 {
         let rows: Vec<_> = (0..512u64)
-            .map(|row| json!({"id": 1 + group * 512 + row, "pad": pad}))
+            .map(|row| {
+                let id = 1 + group * 512 + row;
+                if row == 0 {
+                    external_row(id)
+                } else {
+                    json!({"id": id, "pad": pad})
+                }
+            })
             .collect();
         requests.push(serde_json::from_value(json!({"upsert_rows": rows})).unwrap());
     }
@@ -703,7 +1007,12 @@ async fn byte_bounded_backlog_obeys_pipeline_depth_and_replays_exactly() {
             for doc in batch.upserts {
                 let id = doc["id"].as_u64().unwrap();
                 assert!(replayed.insert(id));
-                assert_eq!(doc["pad"].as_str(), Some(if id == 0 { "" } else { &pad }));
+                let expected = match id {
+                    0 => "",
+                    _ if (id - 1) % 512 == 0 => external_pad(),
+                    _ => &pad,
+                };
+                assert_eq!(doc["pad"].as_str(), Some(expected));
             }
         }
     }
