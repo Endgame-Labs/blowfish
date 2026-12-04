@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.133] - 2026-12-04
+
 ### Changed
 
 - **Writes with up to 320 KiB of encoded WAL payload now commit in one conditional object-store PUT.** Shut down older readers and writers before starting a writable server against the shared bucket. Any writable startup with this release raises the bucket format marker to 7, even if the server never receives a write. The new reader accepts older WAL slots. Earlier releases since v0.1.14 refuse to open a generation 7 bucket, including after checkpointing and GC redact all version 4 slots. After a writable startup, rolling back to an older release requires restoring a pre-upgrade backup compatible with that release.
@@ -955,7 +957,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.132...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.133...HEAD
+[0.1.133]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.133
 [0.1.132]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.132
 [0.1.131]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.131
 [0.1.130]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.130
