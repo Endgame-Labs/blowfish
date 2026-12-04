@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.128] - 2026-12-03
+
 ### Fixed
 
 - **Under a 12 GiB memory limit or less, queries on a large namespace ran on the plain reader instead of the compiled tier, because the tier (0.9 GB for 2.68M 1,024-dimension rows) was held to three eighths of the decoded cache and refused.** The compiled tier now lives in its own pool of the decoded cache's size (a quarter of the limit), and its exact-vector cache takes what is left beside the codes. On 2.68M NQ rows at 16 clients, 8 GiB goes from 300 q/s to 1,520 and 4 GiB from 268 to 1,504, the same as with 24 GiB (1,513), with the same top 10 for 1,000 queries. The pool shares one allowance with the general cache, so a tier cannot sit beside a hot set of text readers in a small limit (BM25 and hybrid at 4 GiB were killed by the kernel in the first draft; now they match the numbers without the tier, 43 to 45 q/s BM25 and 26 q/s hybrid, against 39 and 26). A new version of a tier replaces the old one at once, and the pool's resident bytes count against the warm graph and slab builds. Details are in [Round MC1b](docs/benchmarks.md).
@@ -924,7 +926,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.127...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.128...HEAD
+[0.1.128]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.128
 [0.1.127]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.127
 [0.1.126]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.126
 [0.1.125]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.125
