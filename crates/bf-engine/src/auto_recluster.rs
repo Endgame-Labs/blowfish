@@ -901,9 +901,27 @@ pub(crate) async fn building_prefixes(
 pub(crate) fn building() -> bool {
     BASE_RUNNING.load(Ordering::Acquire) || DELTA_RUNNING.load(Ordering::Acquire)
 }
+/// Whether a new compiled view must wait for a running build (see `DecodedCache::reserve_view`).
+/// In tests only the thread's own override counts: the flags are process-wide, and unrelated
+/// tests of other engines run builds in the same process.
+pub(crate) fn blocks_views() -> bool {
+    #[cfg(test)]
+    return FORCE_BUILDING.with(|f| f.get());
+    #[cfg(not(test))]
+    building()
+}
+#[cfg(test)]
+thread_local! {
+    static FORCE_BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Make `building()` true on this thread only (tests of what a running build keeps out).
+#[cfg(test)]
+pub(crate) fn force_building(on: bool) {
+    FORCE_BUILDING.with(|f| f.set(on));
+}
 
-/// Memory a slab build may use: the budget after the block cache, the decoded cache, the
-/// unindexed limit, and a segment build if one is running, as rows of a slab; `None` below the floor.
+/// Memory a slab build may use: the budget after the block cache, the decoded cache, the views
+/// resident beside it (a compiled tier), the unindexed limit, and a segment build if one is running, as rows of a slab; `None` below the floor.
 pub(crate) fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
     let config = &engine.0.config;
     let (cache, _) = engine.0.store.cache_limits();
@@ -915,6 +933,7 @@ pub(crate) fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
     let available = bf_alloc::memory_limit_bytes()
         .saturating_sub(cache)
         .saturating_sub(config.decoded_cache_bytes)
+        .saturating_sub(engine.0.read_cache.view_bytes())
         .saturating_sub(config.max_unindexed_bytes)
         .saturating_sub(crate::warm_graph::reserved_bytes())
         .saturating_sub(in_flight);

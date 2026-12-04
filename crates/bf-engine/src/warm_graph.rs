@@ -68,6 +68,15 @@ const TEST_ENGINE_FOREGROUND: u64 = 256 << 20;
 static FOREGROUND: AtomicU64 = AtomicU64::new(0);
 static CACHES: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<Cache>>>> =
     std::sync::LazyLock::new(Default::default);
+/// Add (or, negative, release) memory a foreground cache holds beyond its nominal budget: the
+/// decoded cache's view pool, charged by what is resident.
+pub(crate) fn charge_foreground(delta: i64) {
+    if delta >= 0 {
+        FOREGROUND.fetch_add(delta as u64, Ordering::AcqRel);
+    } else {
+        FOREGROUND.fetch_sub(delta.unsigned_abs(), Ordering::AcqRel);
+    }
+}
 struct Foreground(u64);
 impl Foreground {
     fn new(bytes: u64) -> Self {

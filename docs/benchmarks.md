@@ -26540,6 +26540,396 @@ No engine here loads the whole collection before its first answer.
 3. **Warm BM25:** 10 ms p50 versus 1.7 ms for OpenSearch and 1.2 ms for Qdrant.
 4. **Upsert:** 112 ms p50 against 2 to 25 ms for the local-disk engines (a design cost; the p90 of 285 ms is worth a look).
 
+## Round MC1: throughput under a memory cap (EC2, Graviton3)
+
+PL1 found blowfish at 954 q/s with 16 GiB, 277 with 8 GiB, and 271 with 4 GiB, on 2.68M NQ vectors. Round MC1 (2026-12-03)
+measured why and fixed it. **The compiled tier was refused under 12 GiB, so every query took the plain reader. The tier now
+has its own pool, and with 8 GiB and with 4 GiB blowfish holds 1,489 q/s, the same as with 24 GiB (1,482), with the same
+answers.**
+
+**Box and method:** one on-demand `m7gd.2xlarge` (about 4 hours), PL1's harness (`bench/players/`, blowfish only, systemd
+scope with `MemoryMax` and no swap, engine on CPUs 0 to 5, clients on 6 and 7). The store is S3 in the same region in
+single-writer mode (so a strong query makes no bucket round trip), with the NVMe disk cache. The data is NQ 2,681,468 rows,
+1,024 dimensions, `f16`, cosine, loaded fresh and reclustered. Probes 48, recall@10 0.9506 on every run. Each cap is a fresh
+server start with a cold disk cache, one 3,452-query warm-up pass, then the 1,000-query latency run and 1, 4, and 16 client
+throughput (about 5 minutes per run). `bench/players/mc1_run.sh` is the PL1 `run_nq.sh` flow plus memory snapshots
+(`memory.stat`, `smaps_rollup`, `/metrics`) around each phase, and `bench/players/digest.py` hashes the ids and order of the
+first 1,000 queries' top 10 so two runs can be compared exactly. Both builds are release builds with `target-cpu=neoverse-v1`
+on the same instance: **main** is v0.1.122 (`ab080c8`) and **the fix** is the same tree plus this round's change.
+
+### Where the memory went (diagnosis run: main `adc6b1d`, v0.1.121)
+
+| Cap | q/s at 16 | cgroup peak | anon | page cache | `memory.events` max | tier |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 24 GiB | 1,104 / 1,183 / 1,145 | 5.4 GiB | 4.8 GiB | 0.5 GiB | 0 | admitted |
+| 16 GiB | 800 | 5.5 GiB | 4.9 GiB | 0.5 GiB | 0 | admitted |
+| 8 GiB | 294 / 295 | 4.5 GiB | 3.9 GiB | 0.5 GiB | 0 | refused |
+| 4 GiB | 264 / 269 | 4.0 GiB | 2.7 GiB | 1.1 GiB | 14,830 | refused |
+
+- **The cgroup limit is read.** `bf_alloc::memory_limit_bytes()` takes the smaller of host RAM and the process's own cgroup
+  `memory.max`. Block cache is a quarter of that (8 GiB at most), and the decoded cache is a quarter (512 MiB to 4 GiB).
+- **The working set here is about 5 GiB, not 10.** Unconstrained, anon is 4.8 GiB: block cache 2.3 GB (the heap copy of
+  blocks), the compiled tier 0.8 GB (413 MB of codes plus a 408 MB exact-vector cache, and metadata), and about 1.2 GB of
+  other decoded pools and allocator slack. PL1's 10.4 GiB was one server's peak through five settings in a row. The three-way
+  duplication (block cache, decoded cache, tier) is real, but it is not what costs 8 GiB, since the cgroup peak at 8 GiB was only
+  4.5 GiB.
+- **The tier gate is.** The compiled tier needs its codes (413 MB), its metadata, and an exact-vector cache of the same size
+  as the codes, about 0.9 GB in all. `WarmTier::for_tier` reserved that in the general decoded LRU, which is three eighths of
+  the decoded cache: 1.5 GiB at 16 GiB and above, 768 MiB at 8 GiB, and 384 MiB at 4 GiB. At 8 and 4 GiB it refused the tier
+  once and for all (`blowfish_warm_declined_total{reason="no_tier"}` 11,474), and every query took the plain reader
+  (`query_cpu_dispatch` "yielded" and "ready"; at 16 and 24 GiB, 8,000 ran on the compiled tier, "inline"). So the cliff sits
+  between 16 and 8 GiB, exactly where 0.9 GB stops fitting in three eighths of a quarter.
+- **The warm graph never built.** A run is about 5 minutes and the graph needs about 16 of query traffic, so no run here used
+  it. Round F2 (earlier promotion) is the way it joins this table.
+
+### The fix
+
+Budgets still derive from the cgroup limit, and there is no new setting. `DecodedCache` has a pool for complete resident
+views (the compiled tier) with the decoded cache's whole budget (`limit / 4`, 512 MiB to 4 GiB) instead of the general LRU's
+three eighths, so a tier is no longer refused for being larger than a pool that holds small entries. When the codes fit but
+the codes and a code-sized exact-vector cache do not, the cache takes what the pool has left instead of the whole tier being
+refused: the codes are what make a query fast, and an exact row that is missing only falls back to the ordinary reader.
+A tier whose codes alone do not fit is still refused. The change is in `read_cache.rs` and `warm_ann.rs`, and the lookup in
+`inline_plan` moved to the new pool (a first build missed it, which a unit test caught; its runs are tagged `c2` and `cand` in
+`results/mc1/nq.jsonl` and are not used here).
+
+### Results, main against the fix, same instance (16 clients, q/s)
+
+| Cap | main (v0.1.122) | the fix | Fix, 1-client p50 / p90 ms | Fix, cgroup peak | `memory.events` max |
+| --- | ---: | ---: | --- | ---: | ---: |
+| 24 GiB | 1,537 / 1,507 / 1,527 | 1,457 / 1,492 / 1,430 / 1,548 | 3.5 / 3.9 | 5.4 GiB | 0 |
+| 16 GiB | 1,516 / 1,434 | 1,388 / 1,511 / 1,520 | 3.6 / 3.9 | 5.6 GiB | 0 |
+| 8 GiB | 308 / 295 | 1,505 / 1,481 / 1,481 | 3.2 / 3.5 | 5.3 GiB | 0 |
+| 4 GiB | 280 / 277 | 1,387 / 1,511 / 1,565 | 3.5 / 3.9 | 4.0 GiB (the cap) | 2,165 to 2,311 |
+
+- **Pass:** at 8 GiB the fix holds 1,489 against 1,482 unconstrained (1.00 times, and 0.98 times main's unconstrained mean of
+  1,524), and at 4 GiB 1,488 (1.00 and 0.98 times), against targets of 0.8 and 0.6. 1-client p50 at 8 and 4 GiB goes from 7.3 and
+  7.7 ms (the plain reader) to 3.2 and 3.5 ms.
+- **Unconstrained is no worse within noise:** 1,482 on average (1,430 to 1,548) against 1,524 (1,507 to 1,537). The spread
+  between runs on this box is about 5 percent here, and 3 percent is inside it.
+- **Identical results.** The digest of the top 10 ids (in order) for 1,000 queries is `b4661b62…` on main at 24 and 8 GiB (the
+  compiled tier and the plain reader), and on the fix at 24, 16, 8, and 4 GiB. The compiled path and the plain reader agree here,
+  and the fix does not change an answer.
+- **4 GiB is tight, not broken.** Anon is 3.2 GiB and the cgroup reached its limit 2,165 to 2,311 times (reclaiming page cache,
+  14,830 times on main), with no OOM. The exact vectors that miss the tier's cache come from the NVMe disk cache.
+- **Not enough alone at 4 GiB:** in an earlier build, with only five eighths of the decoded budget as the view pool, 4 GiB
+  admitted the tier with a 147 MB exact-vector cache (66k rows of the 180k that the queries reach), so half the queries declined
+  and fell back to the plain reader. The whole-budget pool fixes it.
+
+### A smaller block cache, not shipped
+
+At 4 GiB, a 256 MiB heap block cache (`BLOWFISH_CACHE_MEMORY_BYTES`) gave 984 q/s against 742 with the default 1 GiB in one
+pair of earlier-build runs, because the block cache is the heap copy of blocks that the NVMe disk cache and the page cache
+already hold. It did nothing before the pool change (363 against 380). With the final build 4 GiB already matches 24 GiB, so it
+is not needed to pass. A rule for it needs to know that a disk cache directory is set, which `CacheConfig::default` does not,
+so it would be a configuration change. I left it for a decision (hypothesis 1 in the round brief), and the cold paths use that
+cache and would need checking first.
+
+**Cost:** one `m7gd.2xlarge` for about 4 hours (about $2.10 with the root volume). Raw results are in
+`bench/players/results/mc1/nq.jsonl`.
+
+## Round MC1b: the compiled tier's pool after review, and a tier beside BM25 at 4 GiB (EC2, Graviton3)
+
+The review of MC1 found that the tier's new pool added a second decoded budget (about twice the planned memory), that two large tiers
+in one process evict each other, that an old tier version lingers after a reindex, and that `compiled_benchmark` looked in the wrong
+pool. Merging with H1 (which fixed the text readers and the tier evicting each other in one LRU) then showed a fifth problem the
+review could not have seen: **with the tier in its own pool, the tier and a hot set of text readers no longer compete, so both stay
+resident, and in a 4 GiB cgroup BM25 plus hybrid (BM25 and vector, RRF) on the 2.68M-row NQ namespace was killed by the kernel
+twice** (anonymous memory 3.9 and 3.8 GiB at the kill; the same run without the tier ends at 3.1 to 3.6 GiB, and the tier adds about 0.8 GB).
+
+**Box and method:** one on-demand `m7gd.2xlarge` (about 2 hours 10 minutes), the MC1 harness (`bench/players/mc1_run.sh`: systemd
+scope with `MemoryMax`, no swap, engine on CPUs 0 to 5, clients on 6 and 7, S3 in the same region in single-writer mode, a cold NVMe
+disk cache for each run) on one store loaded with NB2's loader: `title` and `text` full-text, a `[1024]f16` cosine `vector`, and
+`popularity`, 2,681,468 rows, reclustered (32 slabs). So vector runs here are not MC1's vector-only store, and their top-10 digest
+(`d81fccc4…`) differs from MC1's; it is the same for every run below. BM25 and hybrid use `bench/hybrid/measure.py` (`bench/players/mc1b_hybrid.sh`:
+400 latency and 1,000 throughput queries at 16 clients, ids only, 50 candidates from each leg for hybrid). Both builds are release
+builds with `target-cpu=neoverse-v1` on that instance: **main** is `1bb673d` (H1 and v0.1.122) and **the fix** is this branch at
+the commit before main's v0.1.123 merge. (v0.1.123's changes, an ordered shutdown and the ID-only fast path, do not touch the cache.)
+
+### What changed
+
+- **One allowance, and the pool counts as memory (review item 1).** The view pool is the decoded cache's whole budget, as in MC1 (a
+  tier does not fit in less at 4 GiB), but it is no longer a hidden second budget. I chose option (b), charging the pool's
+  **resident bytes** (not its nominal size) to the warm graph's foreground memory and subtracting them in `slab_rows`. Charging the
+  nominal budget would have taken 2 GiB at 8 GiB and 1 GiB at 4 GiB from boxes that hold no tier at all: a slab build at 4 GiB would
+  get 43,000 rows against its 50,000-row floor and never run, and the warm graph would lose most of its headroom at 8 and 16 GiB.
+  Option (a) would have left 0.1 GiB for clusters and text at 4 GiB (a tier needs 0.84 GB of a 1 GiB budget). On top of that, the
+  general LRU and the view pool now share one allowance of `view_budget`: the general LRU's cap is the smaller of its own
+  three eighths and the allowance less the views resident, a tier is admitted only beside the general entries used in the last 1,024
+  accesses, and the exact-vector cache is sized against what is left.
+- **A tier gives way to hot entries (the 4 GiB kill).** Admission alone was not enough, because a cold start admits the tier before
+  the readers arrive (second draft, `f2h4`, still killed). Now a general-LRU insert that would evict an entry used lately, or find no
+  room, because a view holds part of the allowance drops the views, and none is admitted again for 16,384 view-pool accesses.
+  A view helps one query shape and the entries are another's working set, and a small cgroup holds one of them. It never fires where
+  the pools fit (8 GiB and up).
+- **No thrash (item 2).** H1's quarter-of-the-pool recency rule is in the view pool, parameterized on `(entries, budget)`, and
+  `admits_view` checks the view pool (never the general pool alone), with its own `refused` memo per pool family. Two tiers larger than
+  half the pool: the one in use stays, and the other is not built (`two_tiers_larger_than_half_the_pool_do_not_thrash`).
+- **A new version replaces its predecessor (item 3).** A view carries a family (the attribute, in its namespace's scope); installing a
+  version drops the family's other versions at once, and admission counts their bytes as free, so a reindex does not wait 1,024
+  accesses behind the old tier (`a_new_tier_version_replaces_its_predecessor_at_once`).
+- **Dead code gone (one way per thing).** H1's large-view rule in the general LRU, `admits`, and the general-pool check in
+  `insert_once` are deleted: nothing large goes there now. `compiled_benchmark` reads `get_view` (item 4).
+
+### Results, same instance, paired (16 clients, q/s)
+
+| Cap | main (v0.1.122 + H1) | the fix | Fix 1-client p50 / p90 ms | Fix anon / peak | `oom_kill` |
+| --- | ---: | ---: | --- | --- | ---: |
+| 24 GiB | 1,461 / 1,538 | 1,513 / 1,513 | 3.2 / 3.4 | 5.2 GiB / 10.4 GiB | 0 |
+| 8 GiB | not run (300 in MC1) | 1,512 / 1,527 | 3.2 / 3.5 | 4.9 GiB / 8.0 GiB (the cap) | 0 |
+| 4 GiB | 268 | 1,520 / 1,487 | 3.3 / 3.6 | 3.3 to 3.5 GiB / 4.0 GiB (the cap) | 0 |
+
+- **Speed bars:** at 8 GiB the fix holds 1.00 times its own unconstrained run (1,520 against 1,513), and at 4 GiB 0.99 times
+  (1,504 against 1,513), against targets of 0.8 and 0.6. **Unconstrained is no worse:** 1,513 against main's 1,499, inside the
+  5 percent spread between runs on this box.
+- **Answers:** the top-10 digest of the first 1,000 queries is `d81fccc4…` on every run, main and fix, at 24, 8, and 4 GiB.
+- Two earlier drafts of the pool change (the resident-bytes charge alone, and the allowance without the drop) gave 1,488 and 1,413 at
+  8 and 4 GiB, and 1,455 and 1,538; those runs are tagged `fix*` and `f2*` in `results/mc1b/nq.jsonl` and are not used above.
+
+### BM25 and hybrid at 4 GiB (the kill, and the bar)
+
+| Run | BM25 p50 / p90 ms | BM25 q/s | Hybrid p50 / p90 ms | Hybrid q/s | nDCG@10 hybrid | `oom_kill`, anon at end |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| main | 50.9 / 75.1; 48.4 / 73.2 | 39.4; 42.3 | 87.2 / 127.0; 83.8 / 119.4 | 25.8; 25.2 | 0.5199 | 0; 3.1 and 3.6 GiB |
+| first draft (view pool, no allowance) | 44.0 | | killed in the hybrid pass | | | 1, anon 3.9 GiB at the kill |
+| second draft (allowance, no drop) | 44.6 | | killed in the hybrid pass | | | 1, anon 3.8 GiB at the kill |
+| **the fix** | 47.7 / 70.1; 48.5 / 75.1 | 44.8; 43.3 | 76.8 / 108.3; 81.7 / 116.9 | 26.2; 26.1 | 0.5199 | 0; 3.6 and 3.3 GiB |
+
+- **No OOM, and no loss:** BM25 is 43 to 45 q/s against main's 39 to 42 (within noise, and the fix is not lower), and hybrid is
+  26.1 to 26.2 against 25.2 to 25.8. nDCG@10 and recall are equal to the digit. The tier is built at cold start, dropped when the
+  readers arrive (`blowfish_warm_declined_total{reason="no_tier"}` 6,281 at the end), and not rebuilt, so the hybrid
+  runs on the plain reader exactly as main does. At 8 GiB and up the tier and the readers both fit and nothing is dropped.
+- **4 GiB is still tight, not broken:** the cgroup reaches its limit (`memory.events` `max` 242,000 to 399,000 reclaims, against 195,000
+  to 358,000 on main) with no kill. Only the block cache, a heap copy of blocks that the NVMe disk cache and the page cache already
+  hold, could give the tier real room beside the readers; MC1's note on a smaller block cache still stands.
+
+### Not done
+
+- A slab build that starts before a tier is admitted can overshoot by up to the tier: `slab_rows` subtracts the views resident when
+  it starts. Builds and tiers are not gated against each other beyond the warm graph's overcommit check.
+- Hybrid at 8 GiB was not measured (the readers and tier fit there by the arithmetic above); only 4 GiB was.
+
+**Cost:** one `m7gd.2xlarge` for about 2 hours 10 minutes (about $1.20 with the root volume), terminated, with its key pair and security
+group deleted and its S3 prefix emptied. Raw results are in `bench/players/results/mc1b/` (`nq.jsonl` for the vector runs by tag,
+`hybrid.jsonl` for BM25 and hybrid).
+
+## Round MC1c: the re-review's fixes to the view pool (local tests only)
+
+The re-review of MC1b found one critical bug and five medium ones. Every fix has a unit test in `read_cache.rs` (`warm_ann.rs`
+keeps its own); no EC2 run, because the admission rule is unchanged and the drop rule keeps its behavior where the 4 GiB hybrid
+bar depends on it (see item 1). The MC1b table above describes the earlier design, and this section replaces its rules where they differ.
+
+- **Critical: the family key collided across namespaces.** The family was the attribute in the engine's scope, so two namespaces
+  indexing `"vector"` were one family: installing B's tier dropped A's, and admission counted A's tier as replaced. It is now the
+  namespace plus the attribute, from the tier object's key (`view_family`: `ns/<name>/...`), so a reindex (a new object key) is
+  still the same family. Test: `the_same_attribute_in_two_namespaces_is_two_families` (two tiers resident, 128 alternating
+  lookups, two builds in all).
+- **A reservation replaces `admits_view`.** `reserve_view` checks admission and charges the tier's bytes at once, before it is
+  built; the tier embeds the reservation, and the charge lasts until the last `Arc` drops. That settles three items together:
+  - *TOCTOU.* The reservation holds its room against entries that arrive during the build (the general LRU is trimmed to leave it
+    and held to the new cap as they come), so the install seconds later trims nothing, and `trim_general` needs no recency rule.
+    The cap is read under the entries lock in `trim_general`, `install`, and `recharge`. Test:
+    `a_reservation_holds_its_room_against_entries_that_arrive_during_the_build`.
+  - *Uncharged memory.* A build in progress, a version a newer one replaced, and a tier dropped from the pool that a query still
+    holds are all charged (`view_bytes` and the foreground charge are the bytes held, not the bytes resident). Tests:
+    `a_build_is_charged_from_its_reservation_and_one_runs_per_family` and the replacement test.
+  - *One build per family.* A second reservation for a family with one pending returns `None` (the query takes the ordinary path).
+- **A tier no longer drops itself.** The drop rule counted any eviction of a recently used entry, so a vector-only workload whose
+  own general entries were a little larger than `budget - tier` dropped its tier. It now counts the *distinct* recently used
+  entries (each once per 1,024-access window) that the views' room evicted or refused, and drops the views when their bytes reach
+  the smaller of the views' resident bytes and half the general LRU's own share. A few entries that churn beside the tier stay
+  below that however often they are fetched; a hybrid query's hot text readers, which fill the general LRU's share, reach it, so
+  the 4 GiB cold-start case (tier built first, readers arrive, tier dropped) still behaves as MC1b measured. I chose this over
+  tracking which entries the tier displaced, which would never fire for readers that arrive after the tier. Test:
+  `a_vector_only_workload_does_not_drop_its_own_tier`; the drop itself is in
+  `the_general_pool_and_the_view_pool_share_one_allowance`.
+- **`VIEW_COOLDOWN` is deleted** (and `dropped_at` with it, which also settles the two low items: `clear()` and small views no
+  longer differ). After a drop, admission refuses the tier while the entries that displaced it are within the recency window,
+  and the window is the hysteresis: general accesses move it (every query reads the `Seen` marker), so it ends when the entries
+  stop being used. One rule where there were two.
+- **A slab build keeps new views out.** `reserve_view` refuses while `auto_recluster::building()` (a base or delta build is
+  running; the flag is set before `slab_rows` reads the pool). The reservation is charged before the flag is read, and a build sets
+  the flag before it reads the pool, so one of the two always sees the other and a tier cannot be admitted after a build sized its
+  slabs. Slab sizing still subtracts the bytes held, so 4 GiB keeps building slabs (the nominal charge left 43,000 rows against the
+  50,000 floor). The cost: a new tier (a reindexed namespace) waits for a running build to end, which a long build makes long; the
+  tier already resident is untouched. Test: `a_slab_build_keeps_new_views_out`.
+
+**Not measured:** vector q/s at 8 and 4 GiB, and BM25 and hybrid at 4 GiB, were not rerun. The tier-first hybrid case relies on the
+half-share threshold above, which the unit tests exercise with entries sized in the same proportions but which has not seen the real
+readers; the coordinator should decide whether to spend the 2 hours of EC2 on it.
+
+## Round MC1d: the memory-cap branch re-measured on EC2 after the MC1c fixes (Graviton3)
+
+MC1c changed the tier's drop rule and did not run on hardware. This round re-ran MC1b's bars on the branch (MC1c plus origin/main at
+v0.1.125) against origin/main (v0.1.125), paired on one box. **Everything passes except the tier-first and cold-start hybrid cases at
+4 GiB, which passed the speed bar but rebuilt the tier about four times a second (1,416 and 1,498 builds in seven minutes). A cooldown of
+16,384 view lookups after a drop (MC1b's rule, which MC1c had deleted) takes that to one build, and the same hybrid load runs faster.**
+
+**Box and method:** one on-demand `m7gd.2xlarge` (about 2 hours 15 minutes), MC1b's harness unchanged (`bench/players/mc1_run.sh` and
+`mc1d_hybrid.sh`, which is `mc1b_hybrid.sh` with the results in `~/results/mc1d`): systemd scope with `MemoryMax`, no swap, engine on CPUs
+0 to 5, clients on 6 and 7, S3 in the same region in single-writer mode, a cold NVMe disk cache for each run, the NB2 store (`title` and
+`text` full-text, `[1024]f16` cosine `vector`, `popularity`; 2,681,468 rows, reclustered to 32 slabs; loaded fresh). Both builds are release
+builds with `target-cpu=neoverse-v1`. **main** is `1abbad2` (v0.1.125) and **the branch** is `wt/mc1` merged with it, plus one counter
+(`blowfish_warm_tier_builds_total`, in `warm_ann.rs`, added so builds can be counted). **The fix** is the branch plus the cooldown below.
+Raw results are in `bench/players/results/mc1d/`.
+
+### Vector q/s at 16 clients (bars: 0.8 times unconstrained at 8 GiB, 0.6 times at 4 GiB, identical answers)
+
+| Cap | main | the branch | Branch 1-client p50 / p90 ms | Branch anon / cgroup peak | `oom_kill` |
+| --- | ---: | ---: | --- | --- | ---: |
+| 24 GiB | 1,485 (this box, last) | 1,028 (first run) / 1,565 (repeat) | 4.2 / 5.1; 3.2 / 3.5 | 6.0 / 12.0 GiB; 5.1 / 7.0 GiB | 0 |
+| 8 GiB | 267 | 1,366 | 3.5 / 3.8 | 4.7 / 5.2 GiB | 0 |
+| 4 GiB | 268 | 1,438 | 3.5 / 3.8 | 3.3 / 4.0 GiB (the cap) | 0 |
+
+- **Pass:** 8 GiB is 0.87 times and 4 GiB 0.92 times the branch's repeat unconstrained run (1,565), and 0.92 and 0.97 times main's
+  unconstrained 1,485. The first 24 GiB run (1,028) was a cold outlier (the box's first run after the load; its 16-client number was low
+  while its latency was 4.2 ms), so I repeated it. Spread between runs here is about 5 percent apart from that run.
+- **Identical answers:** the top-10 digest of the first 1,000 queries is `6df0223c…` on every run (main at 24, 8, and 4 GiB; the branch at 24,
+  8, and 4 GiB).
+- Main at 8 and 4 GiB runs the plain reader (267 q/s), as in MC1.
+
+### BM25 and hybrid (bar: within noise of main at 4 GiB, no OOM)
+
+| Run | BM25 p50 / p90 ms | BM25 q/s | Hybrid p50 / p90 ms | Hybrid q/s | nDCG@10 hybrid | `oom_kill`, anon at end | Tier builds |
+| --- | --- | ---: | --- | ---: | ---: | --- | ---: |
+| 4 GiB main | 50.1 / 71.4 | 41.3 | 72.4 / 102.8 | 22.8 | 0.5180 | 0, 3.6 GiB | 0 |
+| 4 GiB branch, cold start | 48.9 / 71.9 | 41.9 | 71.4 / 103.1 | 22.2 | 0.5180 | 0, 3.3 GiB | **1,416** |
+| 8 GiB main | 18.7 / 31.3 | 118.2 | 35.4 / 55.2 | 51.5 | 0.5180 | 0, 5.3 GiB | 0 |
+| 8 GiB branch | 16.8 / 28.6 | 129.4 | 25.0 / 42.6 | 64.3 | 0.5180 | 0, 6.4 GiB | 1 |
+
+- **4 GiB: no OOM, within noise of main** (BM25 41.9 against 41.3, hybrid 22.2 against 22.8). But the tier was built, dropped, and built again
+  1,416 times (`blowfish_warm_tier_builds_total`, against one in MC1b's cooldown design).
+- **8 GiB hybrid (new): the branch is 25 percent faster than main** (64.3 against 51.5 q/s, p50 25.0 against 35.4 ms), because the tier and the
+  text readers both stay resident (one build, no drop, no OOM); main runs the vector leg on the plain reader.
+
+### The tier-first case at 4 GiB
+
+Start the server in 4 GiB, warm the vector tier with the 3,452 quality queries (tier built, exact-vector cache full at 409 MB of 413 MB), then
+start the hybrid load without a restart. `bench/players/mc1d_tierfirst.sh` samples the cgroup and the counters every 2 seconds.
+
+| Run | When the tier drops | Peak anon | `oom_kill` | Tier builds | Hybrid p50 / p90 ms | Hybrid q/s |
+| --- | --- | --- | ---: | ---: | --- | ---: |
+| MC1c rules (the branch) | 2 seconds into the hybrid load, then rebuilt about 4 times a second | 3.8 GiB (cap 4.0) | 0 | **1,498** | 74.5 / 103.9 | 21.2 |
+| with the cooldown (the fix) | 4 seconds in, and not rebuilt | 3.8 GiB | 0 | 1 | 68.8 / 96.7 | **28.6** |
+
+- **Not OOM-killed either way**, and the tier drops as soon as the readers arrive (the half-share threshold fires, so MC1c's drop rule
+  works on real readers). The problem was after the drop.
+- **Why it rebuilt:** admission asks whether the tier fits beside the general entries used in the last 1,024 accesses (the bytes in use); the
+  drop asks whether the entries the tier denied reach half the general share (the bytes denied). A tier that fits beside the first and not the
+  second is admitted again the moment it is dropped. MC1c's note ("the recency window is the hysteresis") does not hold: a window of 1,024
+  accesses is under a second of hybrid traffic. Each build allocates and fills about 0.4 GB of codes, so the churn costs a quarter of
+  hybrid throughput against the fix (21.2 against 28.6 q/s), and 7 percent against main's plain reader (22.8). nDCG@10 in the two tier-first
+  runs is 0.5167 against 0.5180 elsewhere: the early queries ran on the warm tier, not the plain reader, and the two differ in a few answers.
+- **The fix, as measured here** (a cooldown of 16,384 view lookups after a drop) stopped the loop, but that constant was derived from
+  nothing. **MC1e replaces it** with the pressure the drop saw (below); the EC2 numbers above are the cooldown's.
+- **MC1e: admission sees what the drop saw** (`read_cache.rs`; local, unit-level, no EC2 rerun). When the pool drops its views for hot
+  general entries, it records the working set that drop saw: the general bytes used lately plus the bytes denied. `reserve_view` counts that
+  as the general bytes in use (the larger of it and the resident bytes) while the general LRU keeps evicting recently used entries, and it
+  lapses after a whole window (1,024 general accesses) without such an eviction. So a tier that would be dropped again is not admitted, and
+  one that fits once the load is gone is. `VIEW_COOLDOWN` is deleted. Admission also counts every byte charged (`held`: resident, building,
+  and a dropped tier a query still holds), less only the family's resident predecessors and views nobody used lately that the install
+  displaces, so `held` cannot reach two tiers; the slab-build check now runs inside the views lock right after the charge.
+- **Replay of the tier-first pattern** (`a_tier_dropped_for_hot_entries_is_not_rebuilt_while_they_stay_hot`: a tier resident, a hot set four
+  times the general pool cycled for 8,192 accesses, the tier offered whenever none is resident): **8,174 builds without the memo** (the loop)
+  and **at most 2 (the first build plus one rebuild) with it**. The vector-only test still keeps its tier, and the two-namespace test passes.
+- Not measured with the fix: the cold-start BM25 plus hybrid run (`hfix4`) and the vector bars; the cooldown only follows a drop, and the
+  vector runs never drop (one build each).
+
+### Two namespaces on the same attribute at 8 GiB
+
+A genuine second namespace: `nq2` was loaded fresh with the same loader (a first attempt copied `nq`'s objects in S3, and the copy shared `nq`'s
+tier, one build for both, so those runs are discarded). Two measure processes, one per namespace, ran the 3,452 quality queries at once to warm
+both, then 8 clients each for throughput (8 GiB cgroup, the branch and the fix).
+
+| Run | q/s, `nq` + `nq2` (8 clients each) | Combined | Tier builds | Anon at end | `oom_kill` |
+| --- | --- | ---: | ---: | --- | ---: |
+| the branch | 669 + 692 | 1,361 | 2 | 6.1 GiB | 0 |
+| the fix | 720 + 697 | 1,417 | 2 | 6.1 GiB | 0 |
+
+- **Both tiers stay resident and neither is rebuilt:** the build counter is 2 after the warm-up and still 2 after the throughput pass, in both
+  runs. Combined throughput is about 0.9 times one namespace alone at 8 GiB (1,366 to 1,566 q/s), on a box whose clients now share CPUs 6 and
+  7 across two processes. Cgroup peak is the cap (page cache), with no kill.
+
+### Not done
+
+- The fix's cold-start hybrid at 4 GiB (the tier-first run is the same drop path) and its vector bars were not re-run (I ran out of time
+  budget after the second-namespace load).
+- Whether the drop (not just the rebuild) is needed for a vector-only workload that shares the box with hybrid readers was not tested.
+
+**Cost:** one `m7gd.2xlarge` for about 2 hours 15 minutes (about $1.30 with the root volume), terminated, with its key pair and security
+group deleted and its S3 prefix emptied.
+
+## Round MC1f: pressure follows the tier family and the readers it displaced
+
+Admission counts recent resident general entries, up to the general LRU's full share. A family dropped under pressure can be
+readmitted if it leaves the general LRU its full share. Only refusals or extra evictions caused by the reduced cap supply the
+keys for that record. Later requests for those exact keys keep the record live, including hits after the general share has
+grown again. A full window of 1,024 general accesses without a request for those keys clears the record.
+
+The pressure drop records its evidence under the same locks that remove the resident views. Admission retires the stale views
+it counted as reclaimable before the new reservation can shrink the general LRU. A dropped view stays charged for as long as
+a query holds it. The same admission check applies to small and large views.
+
+Eight cache regressions failed against MC1e's implementation at `27359c9` with the new tests in place. They cover the tier-first
+replay (31 rebuilds on MC1e), expiry followed by unrelated churn, separate namespace families, ordinary vector LRU churn,
+two resident namespaces on one attribute, a dropped view still held by a query, stale-view eviction, and pressure capped at
+the general share.
+
+The MC1g review follow-up retires resident tiers in least recently used order until the full general share fits beside the
+remaining resident tiers. Each retired family from that drop shares the same set of denied keys. Sizing and reservation
+read the same family-specific room, so a pressured family can build a smaller exact-vector cache beside the full general
+share. A build reserved before its family's pressure drop cannot become resident while that record is active. Local
+regressions cover two resident families, a late replacement install, and sizing a smaller tier against an active record.
+The EC2 measurements below are from MC1f.
+
+### EC2 method
+
+One on-demand `m7gd.2xlarge` in us-west-2 ran both builds, paired against origin/main v0.1.126 (`fbdf46d`). Both were Ubuntu ARM64
+release builds with `target-cpu=neoverse-v1` and Clang 19. The two independently loaded S3 namespaces each contained 2,681,468 NQ
+rows with 1,024-dimensional cosine f16 vectors, indexed title and text, and 32 installed ANN slabs. The server used single-writer
+mode, CPUs 0 to 5, a local NVMe cache, and no swap. The clients used CPUs 6 and 7, with 16 connections for throughput and
+48 ANN probes. `mc1_run.sh` measured the vector passes, `mc1d_tierfirst.sh` sampled the cgroup and counters every two seconds,
+and `mc1f_mixed.sh` ran five minutes of hybrid traffic in `nq` before running vectors in `nq2` on the same server.
+
+The first draft admitted views using the sum of the resident readers and the displaced readers still missing from the LRU.
+The tier-first hybrid run rebuilt five times before settling, with 25.6 q/s and a sampled peak of 3.91 GiB anonymous memory.
+The final rule reserves the full general share for the life of the pressure record.
+
+### Tier-first hybrid at 4 GiB
+
+| Build | Hybrid q/s, 16 clients | p50 / p90 ms | Peak anon, GiB | OOM kills | Tier builds before / during hybrid |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| origin/main | 47.3 | 42.2 / 58.0 | 3.23 | 0 | — |
+| MC1f | 46.2 | 42.2 / 56.9 | 3.81 | 0 | 1 / 0 |
+
+The vector warm-up built one tier. `blowfish_warm_tier_builds_total` stayed at 1 for the 237 sampled seconds of hybrid
+traffic (0 rebuilds per minute). Main lacks that counter. MC1f reached 0.98 times main's throughput, and both scored
+0.5167 nDCG@10.
+
+### Vector-only at 16 clients
+
+| Cap, GiB | origin/main q/s | MC1f q/s | Fraction of MC1f at 24 GiB |
+| ---: | ---: | ---: | ---: |
+| 24 | 1,365.3 | 1,464.6 | 1.000 |
+| 8 | 285.8 | 1,437.8 | 0.982 |
+| 4 | 262.1 | 1,412.4 | 0.964 |
+
+Both caps passed their throughput bars. Across all six runs, the ordered IDs in the top ten for the first 1,000 queries had
+SHA-256 `6df0223ce87e4722a9bfd6a96e3452bd493fd53ffb6cc6b75cb04fdf70f2b210`.
+
+### Hybrid in one namespace, followed by vectors in another at 8 GiB
+
+| Build | Hybrid in `nq`, q/s | Vector in `nq2`, q/s at 16 clients | `nq2` p50, ms | OOM kills |
+| --- | ---: | ---: | ---: | ---: |
+| origin/main | 82.0 | 278.5 | 8.7 | 0 |
+| MC1f | 83.7 | 1,441.3 | 3.4 | 0 |
+
+After five minutes of hybrid traffic, MC1f had built one tier. After the vector phase, the counter was 2. Each namespace got
+its own tier, and `nq2` reached 0.984 times the unconstrained vector throughput. Both builds returned 0.9494 exact recall@10
+in `nq2`. Its 16-client measurement used the vector-only warm-up sequence, including the latency and lower-concurrency passes.
+The earlier run went from the quality pass straight to the 16-client measurement and reached 1,118.7 q/s for MC1f and
+221.8 q/s for main.
+
 ## Round H1: BM25 and hybrid (BM25 plus vector, RRF) on BEIR NQ 2.68M, local: the decoded cache was evicting the text readers on every query
 
 NB2 (m7gd.2xlarge, S3 strong) found two losses on BEIR NQ with `title` and `text` full-text and 1,024-dimension f16 vectors, id only,
@@ -27573,3 +27963,89 @@ larger one would have to come from the scan, not from the answer assembly.
 lost the cache bookkeeping it never used (the context is empty there).
 
 Cleanup: the instance was terminated, and the key pair, security group, and `tmp/sf2/` prefix were deleted.
+
+## Round GR1: the warm graph's misses are neighbors whose in-neighbors the walk never ranks; no build change clears the bar (EC2; nothing ships)
+
+**Question.** RK1 showed the warm graph's misses are neighbors the walk never reaches. Why does it not reach them, and can a build or walk change reach them at a smaller `ef`? Keep line: at least 10 percent more q/s at matched recall 0.97 or 0.99, build within 1.3 times, resident memory within 10 percent.
+
+**Method.** `crates/bf-vector/examples/gr1_sweep.rs` (new; run with `--features diag`) builds the production graph in process from the NQ fixture (2,681,468 rows x 1,024, f16 cosine; 3,452 queries, exact top-10 truth), on one m7gd.2xlarge (Ubuntu 24.04 arm64), 8 build workers, v0.1.126. A hidden hook, `HotGraph::diag_walk`, runs the production walk and reports the final beam, every node scored, every neighbor seen, and every node expanded. The sweep is RK1's: recall@10 at shortlist 30 with the exact f16 rerank, single-thread walk plus rerank CPU (best of three passes), and an 8-thread throughput over the same queries. Every variant is a separate build on the same box. The matched-recall figures interpolate linearly between sweep points.
+
+### Step 1: where the misses are (production build, 153.6 s: pass 1 95.4 s, pass 2 44.9 s)
+
+Recall@10 against `ef`: 0.9452 at 32, 0.9626 at 48, 0.9727 at 64, 0.9829 at 96, 0.9864 at 128, 0.9903 at 200, and 0.9947 at 363. Walk plus rerank costs 259 us at recall 0.95 (`ef` 36), 332 us at 0.97 (`ef` 57), and 743 us at 0.99 (`ef` 189).
+
+Every missed true neighbor, classified by what the walk did (missed: 1,290 at `ef` 48, 602 at 94, and 184 at 363, of 34,520):
+
+| Why it was missed | `ef` 48 | `ef` 94 | `ef` 363 |
+|---|---:|---:|---:|
+| (a) unreachable: no in-edges | 0 | 0 | 0 |
+| In the beam but cut by the exact rerank | 0.1% | 0.3% | 1.1% |
+| Scored, then evicted from the beam | 0 | 0 | 0 |
+| Seen, rejected by the one-bit screen | 0.6% | 0 | 0.5% |
+| (c) unseen; an in-neighbor was scored but dropped from the beam before it was expanded | 41.2% | 44.4% | 53.8% |
+| (b) unseen; no in-neighbor was ever scored | 58.1% | 55.3% | 44.6% |
+
+- **Nothing is unreachable and nothing stops early.** The walk expands `ef` plus about 8 nodes and ends because the whole beam is expanded. A missed neighbor has a normal in-degree (31.6 to 36.9, against a mean of 35.5): none of its in-neighbors ranked among the `ef` nodes closest to the query.
+- **In-degree** (all links): mean 35.5, p1 14, p10 21, p50 32, p90 52. In-degree 0 to 2 is 0.01 percent of nodes (0.03 percent without the two ring links), 3 to 5 is 0.05 percent, 6 to 11 is 0.43 percent, 12 to 23 is 16.6 percent, 24 to 47 is 68.2 percent, and 48 or more is 14.8 percent. One node has in-degree 767,614 (29 percent of the nodes list it). Mean out-degree is 35.5 of 48, and 16.4 percent of rows are full, so 12.5 slots per node are unused.
+- **Misses concentrate only mildly at low in-degree, and not in the tail.** Miss rate by in-degree (without ring links) at `ef` 94: 4.5 percent at 6 to 11 (0.25 percent of the true neighbors), 2.6 percent at 12 to 23, 1.65 percent at 24 to 47, and 1.24 percent at 48 or more. At `ef` 363: 3.4, 1.0, 0.47, and 0.27 percent. No node of in-degree 0 was ever a miss. Nodes below in-degree 24 are 17 percent of the true neighbors and 26 to 31 percent of the misses.
+- **SQ8 is not the limit.** Steering the walk by exact f16 distances instead of SQ8 gives the same recall (`ef` 48: 0.9673 and 0.9664; 94: 0.9832 and 0.9832; 200: 0.9917 and 0.9917).
+- **The queries are why the walk needs a wide beam.** The same graph with 300 corpus rows as queries (truth by brute force, the row itself excluded) reads 0.9847 at `ef` 32, 0.9900 at 64, and 0.9960 at 200, against NQ's queries at 0.9478, 0.9727, and 0.9894. A document query reaches 0.99 at `ef` 64; an NQ question needs `ef` 190. The 10th neighbor sits at cosine distance 0.37 for a document and 0.44 for an NQ question. The graph is built from document-to-document searches, so the in-edges of a true neighbor come from nodes near it, not from nodes near an off-manifold query.
+- **`effort.rs`.** PL2's server settled at `ef` 94 with recall 0.963 against IVF 48's 0.951, 0.012 above IVF. Here the recall slope near there is 0.0004 per `ef`, so an `ef` that only just matched IVF would be about 60, and walk plus rerank at `ef` 60 is about 345 us against 453 us at 94 (24 percent less). The controller's step-down rule (a lower bound above -0.002 at WINDOW 512) cannot step down until the graph is about 0.009 above IVF, which is the calibration margin the 17:30 advisor note describes. That is policy and not reach, so I did not change it in step 2. The server run in the follow-up below did not reproduce `ef` 94.
+
+### Step 2: build variants, paired on the same box
+
+Each variant changed only construction. Build-to-build spread matters here: two production builds read 332 and 327 us at recall 0.97 (`ef` 57, 57) and 743 and 767 us at 0.99 (`ef` 189, 210). A second build of the best-looking variant (bridge 1.0, 4 edges) reads 332 and 785 us, against 298 and 655 us for its first build. Treat differences under about 5 percent as noise.
+
+| Build | Build s | `ef` / us at 0.97 | `ef` / us at 0.99 | Mean out-degree |
+|---|---:|---:|---:|---:|
+| production (two builds) | 153.6, 151.7 | 57 / 332, 57 / 327 | 189 / 743, 210 / 767 | 35.5 |
+| reverse edges into every node's spare slots | 157.5 | 62 / 349 | 235 / 888 | 37.5 |
+| the same for nodes with in-degree below 24 | 156.4 | 60 / 327 | 193 / 736 | 36.0 |
+| second pass at beam 48 (was 24) | 176.8 | 52 / 310 | 196 / 775 | 40.7 |
+| third pass fills spare slots from a beam-32 walk | 182.8 | 53 / 313 | 170 / 684 | 48.5 |
+| the same at beam 64 | 202.1 | 52 / 309 | 173 / 697 | 48.9 |
+| bridge pass, sigma 1.0, 4 edges, skip 2 (two builds) | 185.9, 194.6 | 52 / 298, 57 / 332 | 171 / 655, 199 / 785 | 39.3 |
+| the same at sigma 0.5, 1.5, 2.0, and 3.0 | 212.4*, 191.0, 193.7, 196.5 | 57 / 329, 54 / 328, 54 / 323, 55 / 331 | 192 / 757, 192 / 759, 197 / 788, 179 / 736 | 39.3 |
+| the same at 8 edges, and at skip 0 | 189.5, 186.6 | 55 / 325, 56 / 323 | 180 / 734, 190 / 765 | 42.0 |
+
+\* This build ran while I compiled on the same box, so its times are inflated; its recalls are not.
+
+- **Reverse edges** fill the spare slots with the nodes that list a node but are not listed back. They change nothing at low `ef` and hurt at 0.99 when applied to every node (235 against 189). This is the advisor's reach audit in its simplest form, and it fails the diagnosis too: the in-neighbors of a missed neighbor are plentiful (35), they are just not near the query.
+- **A wider second beam** buys 6 percent at 0.97 and nothing at 0.99, for 1.15 times the build.
+- **Filling spare slots** with the nearest nodes a third walk finds is the one variant that moves both points the same way, in two builds: 5 to 7 percent at 0.97 and 8 to 9 percent at 0.99 against the production mean (330 and 755 us), for 1.19 times the build (1.32 times at beam 64, over the 1.3 line). Resident memory is unchanged (the link rows are fixed-width), but it is under the 10 percent line.
+- **Bridges toward a perturbed copy of each point** (the advisor's off-manifold idea, built as a third pass that gives each point extra in-edges from the nodes nearest a noised copy of it) are noise: one lucky build looked 10 and 13 percent better, and its repeat and the six other settings read 0 to 4 percent either way. Isotropic noise does not look like an NQ question.
+- The advisors' **in-degree-weighted alpha** and low-in-degree bridges target the tail that the diagnosis found empty (0.04 percent of nodes under in-degree 6, none of them a miss), so I did not build them.
+
+**Decision.** No variant raises q/s at matched recall by 10 percent, so nothing ships: no engine change, no format change (the graph is in memory and rebuilt, so any change would have rebuilt on its own), no CHANGELOG line. The in-process figures overstate an HTTP gain: at PL2's 3,521 q/s on six cores a query costs about 1.7 ms of server CPU, against 0.45 ms for the walk and rerank in process, so even a 10 percent cheaper walk would be a few percent of q/s. I did not run the paired HTTP measurement for that reason.
+
+**What would move it:** a graph that knows the query distribution. The control shows the gap is the query side, and a per-namespace replay bank of real queries (the controller already keeps 512) could steer a third pass the way RoarGraph does, but a held-out test needs far more queries than the 3,452 here, and a bank of that size does not exist at build time.
+
+**Kept:** `gr1_sweep` (the miss classification, the in-distribution control, the exact-steering control, and the `ef` sweep) and the `HotGraph::diag_walk` hooks, behind the `bf-vector` feature `diag`. The variant builds are in commit 5a81aea and were removed from the library afterward.
+
+Cost of steps 1 and 2: one m7gd.2xlarge on demand for about 1.3 hours.
+
+### Follow-up: verified-cover pruning, and an effort controller that reads more evidence
+
+The coordinator added two items after step 1 (its notes reached me after I had run the reverse-edge and wide-beam tests). Both ran on a second m7gd.2xlarge. Neither ships; the code is in commit bdeba3e and was reverted in the next commit.
+
+**Verified-cover pruning** (the advisor's 2-hop idea). In the second pass, `Work::prune` lets a pick occlude a candidate only when the pick itself links to the candidate; a candidate whose occluder has no edge to it survives, which fills spare slots with edges the occlusion rule wrongly called redundant. A pick whose list is being written counts as covering, so no two points wait on each other's lists. Three builds, paired with one production build on the same box:
+
+| Build | Build s | `ef` / us at 0.97 | `ef` / us at 0.99 | Mean out-degree |
+|---|---:|---:|---:|---:|
+| production | 145.1 | 57 / 297 | 207 / 736 | 35.5 |
+| verified cover, three builds | 156.0, 151.3, 153.1 | 56 / 303, 58 / 310, 55 / 300 | 174 / 660, 195 / 724, 193 / 718 | 38.7 |
+
+At 0.97 it is 2 percent slower (mean 304 us against 297); at 0.99 it is 5 percent faster (mean 701 against 736, and 7 percent against the first instance's production mean of 755). That is under the 10 percent line, and it is inside the spread between builds that a single lucky draw (660 us) shows. Resident memory is unchanged, and the build is 1.04 to 1.08 times (pass 2 takes 6 to 10 s longer). The advisor expected 1.33 to 1.43 times; the sibling test (filling every spare slot, `fill-32`) already showed that more edges do not buy that much, because the cost of a hop grows with its degree.
+
+**An effort controller that reads more evidence.** The step-down rule needs a lower bound above -0.002 at 1.96 standard errors, and at 512 samples (standard error 0.0055) that is a gap of 0.0088 over IVF. The change gave a step *below* a serving effort a window of eight windows (4,096 samples, the replay bank, so `BANK` derives from it): the same bound, with a standard error of 0.002, so a graph 0.004 above IVF passes more than twice as often, and a deficit of 0.0104 or 0.0032 is still accepted no more than 1 and 5 times in 100 windows. Every G32 test passes, and the step-below test is rewritten for the deeper window (the effort tests pass: 14 of 14). Real NQ, base against change, on the fixture's file store copy (format 4, v0.1.126), `BLOWFISH_ANN_NPROBE` 48, server on CPUs 0 to 5, four closed-loop clients on CPUs 6 and 7 for about 20 minutes (the finished graph swaps in about 14 minutes after the first query, and the replay settles in 5 more), then `bench/nq/measure.py` at top 10, eventual consistency:
+
+| Arm | Serving `ef` | Recall@10 against exact | Last paired window, graph / IVF (samples) | p50 / p90 ms | q/s at 1 / 4 / 16 clients |
+|---|---:|---:|---|---|---|
+| base (main 5b2f418) | 60 | 0.9626 | 0.9707 / 0.9588 (393) | 0.7 / 0.8 | 1,463 / 5,270 / 6,872 |
+| deep step-down window | 60 | 0.9625 | 0.9582 / 0.9491 (55) | 0.7 / 0.8 | 1,465 / 5,324 / 8,297 |
+
+The same change-arm server measured again twice at the same `ef` read 6,784 and 7,780 q/s at 16 clients, so a 10 percent swing at 16 clients is run-to-run noise and the table shows no difference. Both arms followed the same path: the first-pass graph was accepted at `ef` 60 on its first look (32 samples); the finished graph stepped down to 48 (window 0.969 against IVF's 0.958); a trial at 43 was rejected (0.951 against 0.958); and the 48 and 60 rungs were re-tested back and forth around parity (48: 0.958 against 0.959). So on this fixture **PL2's `ef` 94 did not reproduce**: v0.1.126 serves 48 to 60, and the gap above IVF at the serving rung is the rung spacing (a step is 0.8 to 0.9 times, and the recall between 43 and 48 moves 0.007) and not the confidence bound. The deeper window never had a rung to unlock. I did not ship it: it changes nothing here, it makes a namespace whose bank holds fewer than 4,096 queries (vectors over about 1,100 dimensions) wait for live samples to step down, and the PL2 setting (S3 store, 12 GiB cgroup, strong reads) that produced 94 is not one I could rebuild in the time. If PL2's 94 returns, this is the change to try first.
+
+**Not run.** Two coordinator notes arrived too late for the time box: excluding the entry node from pruned lists (it sits in 29 percent of lists, but the walk marks it visited before reading any edges, so its slot costs no query time and the slot is not binding at mean degree 35.5) with random-anchor second-pass starts, and a second chance for evicted bridges (class (c) above, 44 to 54 percent of the misses, which `gr1_sweep --diag` already counts, so a walk prototype can be measured against it).
+
+Cost of the follow-up: a second m7gd.2xlarge for about 1.25 hours (about $0.65); both instances are terminated, and the key pairs and security groups are deleted. Nothing was written to the bucket.

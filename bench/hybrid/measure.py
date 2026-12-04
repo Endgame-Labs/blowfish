@@ -8,9 +8,13 @@ leg, then a second pass with 100 per leg for recall@100), one warm-up pass over 
 1,000 at one client (p50 and p90), then 2,000 queries at 16 client processes (q/s). Then the same latency and
 throughput with `title` and `text` returned at limit 10. Peak RSS of the engine is sampled throughout.
 Each shape appends one JSON line to --out.
+
+For a sustained blowfish load, pass `--shapes hybrid --heat-seconds 300`. This cycles the
+queries for five minutes and appends their throughput without running the other passes.
 """
 
 import argparse
+import itertools
 import json
 import multiprocessing as mp
 import os
@@ -119,21 +123,31 @@ def latency(eng, prepared):
     return out
 
 
-def _worker(eng, prepared, cpus, start, out):
+def _worker(eng, prepared, cpus, start, out, seconds):
     try:
         pin(cpus)
         c = eng.client()
         c.run(prepared[0])
         while time.time() < start:
             time.sleep(0.0005)
-        for p in prepared:
-            c.run(p)
-        out.put((True, time.time()))
+        if seconds:
+            end = start + seconds
+            count = 0
+            for p in itertools.cycle(prepared):
+                if time.time() >= end:
+                    break
+                c.run(p)
+                count += 1
+        else:
+            for p in prepared:
+                c.run(p)
+            count = len(prepared)
+        out.put((True, (time.time(), count)))
     except Exception as e:
         out.put((False, repr(e)))
 
 
-def throughput(eng, prepared, clients, cpus):
+def throughput(eng, prepared, clients, cpus, seconds=0):
     if eng.threads:
         parts = [prepared[k::clients] for k in range(clients)]
         bar = threading.Barrier(clients + 1)
@@ -155,7 +169,7 @@ def throughput(eng, prepared, clients, cpus):
     ctx = mp.get_context("fork")
     out = ctx.Queue()
     start = time.time() + 1.0 + 0.05 * clients
-    ps = [ctx.Process(target=_worker, args=(eng, prepared[k::clients], cpus, start, out)) for k in range(clients)]
+    ps = [ctx.Process(target=_worker, args=(eng, prepared[k::clients], cpus, start, out, seconds)) for k in range(clients)]
     for p in ps:
         p.start()
     ends = []
@@ -176,7 +190,7 @@ def throughput(eng, prepared, clients, cpus):
             if p.is_alive():
                 p.terminate()
             p.join()
-    return round(len(prepared) / (max(ends) - start), 1)
+    return round(sum(count for _, count in ends) / (max(end for end, _ in ends) - start), 1)
 
 
 def main():
@@ -202,6 +216,7 @@ def main():
     p.add_argument("--no-leg100", action="store_true", help="skip the 100-candidate hybrid pass")
     p.add_argument("--no-qps-warm", action="store_true", help="no discarded throughput warm-up pass")
     p.add_argument("--no-hydrate", action="store_true")
+    p.add_argument("--heat-seconds", type=int, default=0, help="cycle one blowfish query shape for this long and report q/s")
     p.add_argument("--out", type=Path, default=Path("results.jsonl"))
     a = p.parse_args()
     cpus = {int(x) for x in a.cpus.split(",") if x}
@@ -211,6 +226,25 @@ def main():
         data.q, data.qtext = data.q[: a.nq], data.qtext[: a.nq]
     opts = dict(x.split("=", 1) for x in a.opt)
     eng = make(a.engine, data, url=a.url, ns=a.ns, api_key=a.api_key, **opts)
+    if a.heat_seconds:
+        if a.engine != "blowfish" or "," in a.shapes or a.heat_seconds < 0:
+            p.error("--heat-seconds needs a positive duration and one blowfish query shape")
+        if not 0 < a.clients <= len(data.q):
+            p.error("--heat-seconds needs at least one query per client")
+        prepared = [eng.prepare(a.shapes, i, 10, False) for i in range(len(data.q))]
+        qps = throughput(eng, prepared, a.clients, cpus, seconds=a.heat_seconds)
+        result = {
+            "engine": a.tag,
+            "namespace": a.ns,
+            "shape": a.shapes,
+            "seconds": a.heat_seconds,
+            "clients": a.clients,
+            "qps": qps,
+        }
+        with open(a.out, "a") as f:
+            f.write(json.dumps(result) + "\n")
+        print(json.dumps(result), flush=True)
+        return
     rss = Rss(pids_for(a), cgroup_of(a))
     for shape in a.shapes.split(","):
         res = {"engine": a.tag, "shape": shape, "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "rows": a.rows_label}

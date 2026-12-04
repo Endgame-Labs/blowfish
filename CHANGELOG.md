@@ -8,8 +8,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **Filtered vector queries and queries that return scalar or string attributes now take the typed path too, 1.25 to 1.30 times the q/s unfiltered with `["lang"]` or `["bucket","lang"]`, and 1.03 to 1.24 times with a filter (NB1, 1M rows, 16 clients, eventual, paired against v0.1.127: `bucket < 50` 2,664 to 3,154 q/s, `lang = de` 1,417 to 1,552, `bucket < 10` 5,130 to 6,353, unfiltered `["lang"]` 4,450 to 5,562).** The path skips the `Document` per hit, the request clone, and the general evaluator, and writes the winners' attributes into the response bytes. Answers are byte for byte the general path's (tests, and 0 of 6,000 query pairs differ on one live graph). It takes an approximate vector query with any filter and `include_attributes` of up to 8 names (`id` or a non-vector column); every other shape runs the general path, as before. `blowfish_typed_queries_total{shape}` counts the typed answers.
 
+## [0.1.128] - 2026-12-03
+
 ### Fixed
 
+- **Under a 12 GiB memory limit or less, queries on a large namespace ran on the plain reader instead of the compiled tier, because the tier (0.9 GB for 2.68M 1,024-dimension rows) was held to three eighths of the decoded cache and refused.** The compiled tier now lives in its own pool of the decoded cache's size (a quarter of the limit), and its exact-vector cache takes what is left beside the codes. On 2.68M NQ rows at 16 clients, 8 GiB goes from 300 q/s to 1,520 and 4 GiB from 268 to 1,504, the same as with 24 GiB (1,513), with the same top 10 for 1,000 queries. The pool shares one allowance with the general cache, so a tier cannot sit beside a hot set of text readers in a small limit (BM25 and hybrid at 4 GiB were killed by the kernel in the first draft; now they match the numbers without the tier, 43 to 45 q/s BM25 and 26 q/s hybrid, against 39 and 26). A new version of a tier replaces the old one at once, and the pool's resident bytes count against the warm graph and slab builds. Details are in [Round MC1b](docs/benchmarks.md).
 - **A hybrid (RRF) query could lose a row from one leg when the other leg returned the same row.** The legs read different columns (an ANN leg that names no attributes reads none), and when both returned an ID the later leg's narrower document replaced the earlier one's, so the first leg was ranked again without the attributes its filter or boost reads (a boosted BM25 leg with a filter lost its top rows, which then ranked once instead of twice in the fusion). The legs' documents are now merged, keeping every attribute either read. The same leg alone, plain BM25, an attribute-only rank, and a filtered ANN leg were never affected on their own. The property test now includes boosts and a filtered ANN leg.
 
 ## [0.1.127] - 2026-12-03
@@ -927,7 +930,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.127...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.128...HEAD
+[0.1.128]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.128
 [0.1.127]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.127
 [0.1.126]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.126
 [0.1.125]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.125
