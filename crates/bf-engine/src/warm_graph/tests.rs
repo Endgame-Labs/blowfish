@@ -1791,6 +1791,15 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                 // `include_attributes: false` and a query that only names no attribute are the same.
                 let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":false});
                 assert_eq!(typed(body.clone()).await.unwrap(), general(body).await);
+                // Round SF1: naming only `id` returns the same rows as naming nothing.
+                for names in [json!(["id"]), json!([]), json!(["id", "id"])] {
+                    let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":names});
+                    assert_eq!(typed(body.clone()).await.expect("served"), general(body).await, "include_attributes {names}");
+                }
+                for names in [json!(["id", "group"]), json!(["$dist"]), json!(["nope"])] {
+                    let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"include_attributes":names});
+                    assert!(typed(body).await.is_none(), "must decline {names}");
+                }
                 // `vector_encoding` only shapes returned vectors, and an ID-only answer has none.
                 let body = json!({"rank_by":["vector","ANN",queries[5]],"top_k":10,"vector_encoding":"base64"});
                 assert_eq!(typed(body.clone()).await.unwrap(), general(body).await);
@@ -1805,6 +1814,9 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                         let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":25,"consistency":consistency});
                         let got = typed(body.clone()).await.expect("the typed path serves it");
                         assert_eq!(got, general(body).await, "consistency {consistency} query {i}");
+                        let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":25,"include_attributes":["id"],"consistency":consistency});
+                        let got = typed(body.clone()).await.expect("the typed path serves it");
+                        assert_eq!(got, general(body).await, "id-only {consistency} query {i}");
                     }
                 }
                 // Shapes the typed path must not take.
@@ -1871,7 +1883,7 @@ async fn typed_ids_path_trusts_a_sole_writer_like_the_general_path() {
                     json!({"level":"eventual","max_staleness_seconds":5}),
                 ] {
                     for i in [1, 700, 2000] {
-                        let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":30,"consistency":consistency});
+                        let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":30,"include_attributes":["id"],"consistency":consistency});
                         let request: QueryRequest = serde_json::from_value(body).unwrap();
                         let mut general = engine.query("hot", request.clone()).await.unwrap();
                         general.performance.server_total_ms = 0;

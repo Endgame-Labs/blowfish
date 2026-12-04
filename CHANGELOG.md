@@ -8,6 +8,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **A hybrid (RRF) query could lose a row from one leg when the other leg returned the same row.** The legs read different columns (an ANN leg that names no attributes reads none), and when both returned an ID the later leg's narrower document replaced the earlier one's, so the first leg was ranked again without the attributes its filter or boost reads (a boosted BM25 leg with a filter lost its top rows, which then ranked once instead of twice in the fusion). The legs' documents are now merged, keeping every attribute either read. The same leg alone, plain BM25, an attribute-only rank, and a filtered ANN leg were never affected on their own. The property test now includes boosts and a filtered ANN leg.
 
+## [0.1.127] - 2026-12-03
+
+### Changed
+
+- **A plain vector query that sends `include_attributes: ["id"]` (or `[]`) now takes the typed ID-only path, about 2.1 times the q/s with eventual consistency on a warm graph (BEIR NQ, 2.68M rows, 16 clients, paired against v0.1.126: 7,452 against 3,581 q/s; p50 at one client 0.7 against 1.3 ms).** The benchmark client sends this list, and it used to run the general path. Answers are identical (byte for byte in tests, strong and eventual). Strong queries are unchanged, since the bucket check dominates them. No setting and no format change. See Round SF1 in `docs/benchmarks.md`.
+
 ## [0.1.126] - 2026-12-03
 
 ### Changed
@@ -917,7 +923,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.126...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.127...HEAD
+[0.1.127]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.127
 [0.1.126]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.126
 [0.1.125]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.125
 [0.1.124]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.124

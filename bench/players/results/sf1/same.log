@@ -1,0 +1,23 @@
+blowfish up on 18100
+{"t": 910, "queries": 607278, "p50_ms": 3.2, "graphs": [{"building": true, "heat_seconds": 909.887890433, "query_rate": 433.73543906789064, "ivf_cpu_seconds": 0.0033076493509621692, "retry_seconds": 0.0, "ready": true, "usable": true}], "answered": 28877}
+id {"general": false, "queries": 3452, "consistency": "eventual", "sha256": "6c3dfca2e0d01bb25d22a19c61205d36f9dac13be178c7d7bf7877f56228c0d3"}
+empty {"general": false, "queries": 3452, "consistency": "eventual", "sha256": "6c3dfca2e0d01bb25d22a19c61205d36f9dac13be178c7d7bf7877f56228c0d3"}
+id {"general": true, "queries": 3452, "consistency": "eventual", "sha256": "6c3dfca2e0d01bb25d22a19c61205d36f9dac13be178c7d7bf7877f56228c0d3"}
+empty {"general": true, "queries": 3452, "consistency": "eventual", "sha256": "6c3dfca2e0d01bb25d22a19c61205d36f9dac13be178c7d7bf7877f56228c0d3"}
+id {"general": false, "queries": 3452, "consistency": "strong", "sha256": "6c3dfca2e0d01bb25d22a19c61205d36f9dac13be178c7d7bf7877f56228c0d3"}
+empty {"general": false, "queries": 3452, "consistency": "strong", "sha256": "ba78959a444ecd8b0ad5538325463bb5dbea6984459b475383a97586d78585e2"}
+id {"general": true, "queries": 3452, "consistency": "strong", "sha256": "935afee02687a9007ded905245bf2104bcab674624ad4bb54bd9c456df94d786"}
+empty {"general": true, "queries": 3452, "consistency": "strong", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+id {"general": false, "queries": 3452, "consistency": "eventual", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+empty {"general": false, "queries": 3452, "consistency": "eventual", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+id {"general": true, "queries": 3452, "consistency": "eventual", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+empty {"general": true, "queries": 3452, "consistency": "eventual", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+id {"general": false, "queries": 3452, "consistency": "strong", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+empty {"general": false, "queries": 3452, "consistency": "strong", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+id {"general": true, "queries": 3452, "consistency": "strong", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+empty {"general": true, "queries": 3452, "consistency": "strong", "sha256": "e5aab5bf4175b12f62f06d4f9c62b2916a7be69abbe9a0d86027eaf5781a768a"}
+blowfish_query_cpu_dispatch_total{path="inline_yielded"} 3513
+blowfish_query_cpu_dispatch_total{path="yielded"} 2942
+blowfish_query_cpu_dispatch_total{path="ready"} 9852
+blowfish_query_cpu_dispatch_total{path="inline"} 658998
+SAME-DONE
