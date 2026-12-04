@@ -519,8 +519,10 @@ struct MaskCacheInner<V> {
     /// Masks seen once and not yet admitted, oldest first.
     seen: VecDeque<Weak<RoaringBitmap>>,
 }
-/// How many masks wait for a second sighting.
-const MASK_SEEN: usize = 8;
+/// How many masks wait for a second sighting: twice the admitted capacity
+/// (`SCAN_FALLBACK_SHARE`), so a repeating mask is still remembered when as many one-off masks
+/// arrive between its sightings as the cache holds. Each costs one `Weak` pointer.
+const MASK_SEEN: usize = 2 * SCAN_FALLBACK_SHARE;
 impl<V> MaskCache<V> {
     fn new() -> Self {
         Self {
