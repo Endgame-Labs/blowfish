@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-04
+
+- **Experimental Postgres metadata catalog (`storage.catalog_url`), with DuckLake-style commits (MW1).** Off by default. Metadata keys (WAL commit records, manifests, leases, settings, branch records, and `_system/`) live in one Postgres table and data stays in the bucket, behind an `ObjectStore` that routes by key. WAL slots are allocated under a per-namespace lock, so commits queue instead of racing, and unconditional upserts that keep the schema commit at the next free slot after the writer's position (a per-entry schema fingerprint refuses the rebase across a schema change). The bucket and catalog are paired by an ID, a reclaimed rebasable payload is fenced so its write can never commit, and the catalog schema is versioned. Checked with catalog tests in bf-storage, bf-wal, and bf-engine against a local Postgres and over verified TLS to Cloud SQL, and with MW1: on GCS and Cloud SQL in us-central1, 8 writers commit 367 small writes/s (32 bucket-only) with p99 371 ms (9.4 s) and no lost slot races (493).
+
 ## 2026-12-03
 
 - **v0.1.127: a plain vector query that asks only for `id` takes the typed ID path, about 2 times the warm q/s (SF1).** `include_attributes: ["id"]` (and `[]`) returns the same payload as omitting it, but it used to send every such query through the general path (a request clone, a document per hit, the general evaluator, and a JSON DOM). On NQ 2.68M on S3 with the warm graph serving, eventual, m7gd.2xlarge: 3,581 to 7,452 q/s at 16 clients (2.08 times; Qdrant measured 4,441 at lower recall), and p50 at 1 client from 1.3 to 0.7 ms. The wal_probe switching test no longer depends on scheduling. Checked with byte-for-byte parity against the general path under strong, eventual, and sole-writer consistency, and the full suite (994 passed).
