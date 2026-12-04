@@ -55,6 +55,22 @@ fn plan(k: usize, calibrated: usize) -> (usize, usize) {
     }
     (calibrated.max(k * 2), (k * 3).div_ceil(2))
 }
+/// The query a graph would answer in `q`: `q` itself, or for a multi-query (hybrid) request its
+/// first approximate vector leg. That leg is a plain vector query in every respect the graph
+/// cares about (its own `limit`, filters, and attribute), so heat, banking, calibration, and
+/// serving treat it as one (Round HV1). Any other request is returned unchanged.
+pub(crate) fn graph_leg(q: &QueryRequest) -> &QueryRequest {
+    q.queries
+        .iter()
+        .flatten()
+        .find(|leg| {
+            matches!(
+                leg.rank_by,
+                Some(RankBy::Vector { exact: false, .. }) if leg.queries.is_none()
+            )
+        })
+        .unwrap_or(q)
+}
 pub(crate) mod cost;
 mod effort;
 #[cfg(all(test, target_os = "macos"))]
@@ -1146,6 +1162,7 @@ impl Cache {
     /// Whether a ready, usable graph would answer this plain vector query. Used to let a query
     /// larger than the usual inline limit stay on the HTTP reactor.
     pub(crate) fn serves(&self, ns: &str, state: &NamespaceState, q: &QueryRequest) -> bool {
+        let q = graph_leg(q);
         let Some(RankBy::Vector {
             attribute, vector, ..
         }) = &q.rank_by
@@ -1177,6 +1194,41 @@ impl Cache {
             })
         })
     }
+    /// Check the mask-independent parts of the typed columnar plan before dispatch. A scan can
+    /// serve as soon as a graph is built, even while its walk is still calibrating.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn columnar_ready(
+        &self,
+        ns: &str,
+        state: &NamespaceState,
+        set: &SlabSet,
+        attribute: &str,
+        vector: &[f32],
+        k: usize,
+        filtered: bool,
+    ) -> bool {
+        if overcommitted() {
+            return false;
+        }
+        self.ready(ns, state, attribute, set).is_some_and(|entry| {
+            vector.len() == entry.graph.dims()
+                && vector.iter().any(|x| *x != 0.)
+                && ((filtered && k <= SCAN_MAX_K && entry.graph.can_scan())
+                    || (k <= if filtered { WALK_MAX_K } else { MAX_K }
+                        && k <= entry.graph.len()
+                        && entry
+                            .calibration
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .usable))
+        })
+    }
+
+    /// Count graph results only after the typed path accepts the full answer.
+    pub(crate) fn record_answers(&self, count: u64) {
+        self.answers.fetch_add(count, Ordering::Relaxed);
+    }
+
     /// Keep a uniform sample of the graph-eligible queries a namespace's attribute serves. The
     /// locks are short and nothing is copied under them: the reservoir picks its slot, the query
     /// is copied with no lock held, and then it is placed.
@@ -1312,6 +1364,10 @@ impl Cache {
         if crate::read_cache::is_priming() {
             return;
         }
+        // A hybrid request's vector leg is demand like a plain vector query (Round HV1).
+        let q = graph_leg(q);
+        #[cfg(test)]
+        tests::OBSERVED_QUERY_CPU.set(seconds);
         trim();
         let cache = &engine.0.hot_graph;
         let now = Instant::now();
@@ -3494,7 +3550,6 @@ async fn typed_rows(
         .await
         .ok()??;
     drop(_permit);
-    cache.answers.fetch_add(1, Ordering::Relaxed);
     Some((entry, exact))
 }
 /// [`typed_rows`] without the entry: the rows of the typed projected path.
@@ -3546,7 +3601,6 @@ pub(crate) async fn filtered_rows(
         )
         && let Ok(Some(rows)) = ranked_rows(vector, Some(live), k, &entry, ef, false).await
     {
-        cache.answers.fetch_add(1, Ordering::Relaxed);
         return Some((rows, k));
     }
     if scan && scan_eligible_in(cache, namespace, state, attribute, set, vector, k, live) {
@@ -3554,7 +3608,6 @@ pub(crate) async fn filtered_rows(
             .await
             .ok()??;
         // A scan never feeds the beam calibration: its recall does not depend on the beam.
-        cache.answers.fetch_add(1, Ordering::Relaxed);
         return Some((rows, k.min(live.len() as usize)));
     }
     None
@@ -3595,7 +3648,7 @@ pub(crate) async fn search_ids(
             .total_cmp(&f64::from(b.1))
             .then(a.0.cmp(&b.0))
     });
-    if hits.windows(2).any(|w| w[0].0 == w[1].0) {
+    if crate::ids_path::duplicate_ids(hits.iter().map(|(id, _)| id)) {
         return None;
     }
     Some(hits)

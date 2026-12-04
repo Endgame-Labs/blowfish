@@ -1406,6 +1406,8 @@ impl Engine {
         request: &QueryRequest,
         graph_scope: impl FnOnce() -> Option<warm_graph::Scope>,
     ) {
+        // A hybrid request is sampled through its vector leg (Round HV1).
+        let request = warm_graph::graph_leg(request);
         if matches!(request.rank_by, Some(RankBy::Vector { exact: false, .. }))
             && !read_cache::is_priming()
             && self.0.config.recall_sample_rate > 0.0

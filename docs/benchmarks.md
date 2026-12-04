@@ -27893,7 +27893,7 @@ column, and a name the schema lacks (the general path reports it) decline, and s
 - **Hydrate into the bytes.** The `k` winners' attributes come from the decoded column blocks the general path shares
   (`segment::decoded_blocks`, which `projected_rows` now calls too), and each value is written straight into the response with
   `serde_json`, in the sorted key order of the document map (`$dist`, `id`, and the names by byte order: a column `Aux` sorts before
-  `id`). No `Document`, no `BTreeMap`, no request clone on the unfiltered path.
+  `id`). The ID-only path uses the original request and the resident ID table.
 - **Tail.** The unindexed tail still competes: its documents are scored with the filter, and a query where any tail row wins declines to the
   general path. A winner from the segments is hydrated from the segments. A row patched, overwritten, or deleted in the tail is hidden from
   the walk by the shadow mask, as before.
@@ -27909,10 +27909,20 @@ column, and a name the schema lacks (the general path reports it) decline, and s
   emoji; floats (`1.5e300`, `2.5e-12`, `-0.0`, ordinary ones); integers past 2^53; a column that is null on some rows and missing on others;
   and a column that sorts before `id`. Declines for `["nope"]`, `["vector"]`, `["$dist"]`, `true`, `group_by`, `exclude_attributes`, `limit`,
   `offset`, and `compute_attributes` are asserted.
-- `typed_columnar_path_matches_the_general_path_on_random_shapes_over_a_tail`: 250 random shapes (query, `top_k` 1 to 64, up to four names, one of 7 filters
+- `typed_columnar_path_matches_the_general_path_on_random_shapes_over_a_tail`: 250 random shapes (query, `top_k` 1 to 64, up to four names, one of 15 filters
   or none, strong or eventual) at each of three stages: a clean namespace, then with tail upserts, overwrites, patches, and deletes among the
   winners, then with more patches and deletes. Every answer the typed path gives equals the general path's; each stage must serve at least 40 of the 250.
 - The two SF1 tests changed only where a shape moved from "declines" to "served".
+
+The SF2b review fixes give each filtered graph search a measured vector-stage cost and the allowed-row count. A served filtered query
+refreshes the tier's idle deadline. The typed entry point checks graph readiness and the scan and walk limits before acquiring a query
+permit. It keeps graph search, hydration, filtered tail scoring, and row serialization in one dispatch. CPU accounting uses per-poll
+timing, and the dispatch and graph answer counters reflect the work that ran and the answer the typed path accepted.
+
+The expanded parity test checks each cached predicate bitmap against the hydrated predicate before comparing response bytes. It covers
+nulls, missing values, `NotEq` and `NotIn`, `Glob`, ranges with integer and float inputs, and array `Contains`. A predicate on a
+stored column absent from the snapshot schema declines to general validation. The regression tests also simulate an idle sweep, hold
+all query permits while ineligible requests decline, and cover nonadjacent duplicate IDs and a winning tail row.
 
 **Box.** One on-demand `m7gd.2xlarge` (Ubuntu 24.04 arm64, us-west-2), about 1.7 instance-hours (02:09 to 03:52 UTC). Baseline is origin/main (`ea082bb`,
 v0.1.127), candidate is this tree, both release builds with `target-cpu=neoverse-v1`, defaults (`multi_writer`), `BLOWFISH_ANN_NPROBE=48`, the same box, run
@@ -27963,6 +27973,23 @@ larger one would have to come from the scan, not from the answer assembly.
 lost the cache bookkeeping it never used (the context is empty there).
 
 Cleanup: the instance was terminated, and the key pair, security group, and `tmp/sf2/` prefix were deleted.
+
+### SF2b review rerun
+
+Paired on one on-demand m7gd.2xlarge (Ubuntu 24.04 arm64, us-west-2) against main `6d8c437`. Both arms used NB1's 1M rows,
+32 slabs, eventual consistency, `BLOWFISH_ANN_NPROBE=48`, and the SF2 measurement script's recall, latency, and throughput passes.
+Each server had a 15 GiB cap and CPUs 0–5, and clients used CPUs 6 and 7. The arms alternated within each pair. Throughput is the
+median of three 2,000-query runs at 16 clients. Recall is the lowest recall@10 across the three trials.
+
+| Include | Filter | Main q/s | SF2b q/s | Ratio | Recall@10 main / SF2b | Server CPU-ms/query main / SF2b |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `["id"]` | `bucket < 50` | 2,401.7 | 2,677.4 | 1.115 | 0.9998 / 0.9998 | 2.70 / 2.43 |
+| `["id"]` | `lang = de` | 1,397.1 | 1,453.0 | 1.040 | 0.9986 / 0.9986 | 4.45 / 4.33 |
+| `["bucket","lang"]` | none | 4,267.4 | 4,777.8 | 1.120 | 0.9886 / 0.9896 | 1.29 / 1.29 |
+| `["id"]` | none | 5,279.4 | 4,743.0 | 0.898 | 0.9886 / 0.9896 | 1.03 / 1.14 |
+
+The default-calibration comparison missed the all-rows throughput bar on unfiltered ID queries. Main's settled graph used `ef=185`,
+and SF2b's used `ef=232`. The two builds independently trained their graphs and calibrated their search effort.
 
 ## Round GR1: the warm graph's misses are neighbors whose in-neighbors the walk never ranks; no build change clears the bar (EC2; nothing ships)
 
@@ -28049,3 +28076,26 @@ The same change-arm server measured again twice at the same `ef` read 6,784 and 
 **Not run.** Two coordinator notes arrived too late for the time box: excluding the entry node from pruned lists (it sits in 29 percent of lists, but the walk marks it visited before reading any edges, so its slot costs no query time and the slot is not binding at mean degree 35.5) with random-anchor second-pass starts, and a second chance for evicted bridges (class (c) above, 44 to 54 percent of the misses, which `gr1_sweep --diag` already counts, so a walk prototype can be measured against it).
 
 Cost of the follow-up: a second m7gd.2xlarge for about 1.25 hours (about $0.65); both instances are terminated, and the key pairs and security groups are deleted. Nothing was written to the bucket.
+
+
+## Round HV1: a hybrid request's vector leg heats, calibrates, and is served by the warm graph (EC2): hybrid costs 1.95 times less CPU at 16 clients
+
+**Cause.** `Cache::observe`, `Cache::serves`, and `sample_recall` read only the top-level `rank_by`. In a `multi_query` request that is `None` and the vector leg sits in `queries`, so a namespace queried only by hybrid requests never earned heat, a query bank, or a calibrated graph, and its vector leg stayed on IVF. (A graph that was already ready did serve a hybrid leg, because the leg runs the ordinary tier plan.) A unit test confirms it: with the old code a ready, usable graph is not reported as serving a hybrid request, and a hybrid-only stream leaves no heat or bank; both fail before the change and pass after.
+
+**Change.** `warm_graph::graph_leg` returns the request itself, or for a multi-query its first approximate vector leg (that leg is a plain vector query in every way the graph cares about: its own `limit`, filters, and attribute). `observe`, `serves`, and `sample_recall` use it, so the leg heats, banks, calibrates against IVF, and is served under the same eventual and strong rules and the same `overcommitted()` and read-cache admission gates as a plain query. There is no second path. The graph's beam and shortlist already scale with the leg's `k` (`plan(50, ef)` keeps the calibrated beam and a shortlist of 75).
+
+**Not done, and why.** (3) Handing IDs and distances straight to RRF: the fused request still goes through the general candidate path, and the leg's hydration with `id` only is already narrow, so I left it. (4) `narrow_columns` per subquery: an unfiltered leg is already narrowed by `projection_columns`; for a filtered leg the flag is off because RRF merges the legs' documents by ID, and a narrower leg could replace a fuller one. Not safe without changing the merge, so unchanged.
+
+**Measurement.** One m7gd.2xlarge on demand (about 1.3 hours, about $0.70, terminated; key pair, security group, and S3 prefix deleted), BEIR NQ 2,681,468 rows with `title`, `text`, and a 1,024-d f16 `vector`, loaded in 218 s and reclustered. Release builds with `target-cpu=neoverse-v1`: main `ea082bb` (v0.1.127, with SF1) and this branch, each on a fresh server (24 GiB cgroup, CPUs 0 to 5, clients on 6 and 7), eventual consistency, `id` only, limit 10, hybrid is 50 plus 50 with RRF. CPU-ms is the server's utime plus stime per query over a pass; ranges are three passes after a discarded one. Driver: `bench/players/hv1_cpu.py`; raw lines in `bench/players/results/hv1/`.
+
+| Run | Heat traffic | Graph usable | Hybrid 1 client q/s, CPU-ms | Hybrid 16 clients q/s, CPU-ms | Hybrid nDCG@10 | Vector 16 clients q/s, CPU-ms |
+|---|---|---|---:|---:|---:|---:|
+| main | hybrid only, 11 min | **no** (no heat, no graph) | 45, 72.5 to 73.0 | 109, 55.0 to 55.5 | 0.5170 | 1,327, 4.6 to 4.9 (IVF) |
+| HV1 | hybrid only, 18 min | **yes** (ef 148, about 13 min build) | 84 to 88, 50.0 to 53.7 | 224 to 226, 28.1 to 28.3 | 0.5171 | 3,053 to 3,176, 3.9 to 4.0 |
+| main (control) | plain vector, 15 min | yes | 81 to 83, 53.8 to 54.7 | 208 to 214, 29.9 to 30.6 | 0.5133 | 3,102 to 3,155, 4.3 to 4.4 |
+
+- **Pass:** hybrid CPU-ms at 16 clients is **1.95 times lower** than main under the same hybrid-only traffic (55.1 to 28.2), above the 1.6 bar, and nDCG@10 differs by 0.0001 (bar 0.005). The graph promoted and calibrated under hybrid-only traffic (320 samples, paired recall 0.953 against IVF 0.961). One client: 1.36 times lower CPU and 1.9 times the q/s.
+- **The gain is the graph, and HV1 is what lets hybrid-only traffic earn it.** The control row shows main with a graph warmed by plain vector queries already serves hybrid legs at 30 CPU-ms; HV1 gets there with no vector-only traffic at all.
+- **Plain vector did not regress:** with the graph ready on both builds, 3.9 to 4.0 CPU-ms (HV1) against 4.3 to 4.4 (control); the difference is within the noise between runs.
+- The hybrid CPU here (55 on main) is about twice H3's 27 because this box runs the BM25 leg on 6 pinned cores with the vector leg on IVF; the ratio is the number to read.
+- Heating took about 18 minutes (10-minute dwell, then a 13-minute build) before the graph was usable.

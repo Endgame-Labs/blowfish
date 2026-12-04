@@ -1591,6 +1591,18 @@ fn attribute_columns(id: usize) -> serde_json::Map<String, Value> {
     }
     row.insert("tag".into(), json!((id % 8).to_string()));
     row.insert("Aux".into(), json!(id % 11));
+    row.insert(
+        "labels".into(),
+        json!([format!("label{}", id % 8), "all".to_owned()]),
+    );
+    row.insert(
+        "mixed".into(),
+        if id.is_multiple_of(2) {
+            json!(id % 11)
+        } else {
+            json!((id % 11) as f64 + 0.5)
+        },
+    );
     row
 }
 /// A 2,500-row, 16-d namespace with a recluster tier, a ready and usable graph, and its ID table
@@ -1719,9 +1731,9 @@ async fn typed_fixture_writer(
         })
         .collect::<Vec<_>>();
     let schema = if uuids {
-        json!({"id":{"type":"uuid"},"vector":{"type":"[16]f16","ann":true}})
+        json!({"id":{"type":"uuid"},"vector":{"type":"[16]f16","ann":true},"mixed":{"type":"float"}})
     } else {
-        json!({"vector":{"type":"[16]f16","ann":true}})
+        json!({"vector":{"type":"[16]f16","ann":true},"mixed":{"type":"float"}})
     };
     e.write(
         "hot",
@@ -5100,7 +5112,7 @@ async fn typed_columnar_path_matches_the_general_path_on_random_shapes_over_a_ta
     };
     let queries = vectors.clone();
     let columns = [
-        "title", "score", "big", "maybe", "tag", "Aux", "group", "id",
+        "title", "score", "big", "maybe", "tag", "Aux", "group", "id", "mixed", "labels",
     ];
     let filters = [
         json!(["group", "Eq", 1]),
@@ -5110,7 +5122,52 @@ async fn typed_columnar_path_matches_the_general_path_on_random_shapes_over_a_ta
         json!(["And", [["tag", "NotEq", "3"], ["group", "Eq", 0]]]),
         json!(["title", "Eq", null]),
         json!(["maybe", "NotEq", null]),
+        json!(["maybe", "Eq", null]),
+        json!(["maybe", "NotEq", "m2"]),
+        json!(["maybe", "NotIn", ["m2", "m3"]]),
+        json!(["maybe", "NotIn", [null, "m2"]]),
+        json!(["title", "Glob", "t1*"]),
+        json!(["mixed", "Lt", 2]),
+        json!(["mixed", "Gte", 9.5]),
+        json!(["labels", "Contains", "label3"]),
     ];
+    // Check the full predicate masks against hydrated rows so both search paths cannot
+    // agree merely because they share a bitmap that omits the same matching rows.
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let context = read_cache::ReadContext::new(e.0.read_cache.clone());
+    read_cache::scope(context, async {
+        let mut segments = Vec::new();
+        for seg in state.segments.iter() {
+            let rows = segment::all_live(seg);
+            let docs = crate::segment::documents(&e.0.store, seg, &rows)
+                .await
+                .unwrap();
+            let ids = crate::segment::ids(&e.0.store, seg).await.unwrap();
+            segments.push((docs, ids));
+        }
+        for raw in &filters {
+            let filter = serde_json::from_value(raw.clone()).unwrap();
+            let masks = crate::ann_dir::live_masks(&e.0.store, &state, Some(&filter))
+                .await
+                .unwrap();
+            for ((docs, ids), mask) in segments.iter().zip(masks) {
+                let mask = mask.unwrap();
+                for (row, id) in ids.iter().enumerate() {
+                    let matches =
+                        crate::filter::matches(&filter, docs.get(id), None, &state.schema).unwrap();
+                    assert_eq!(
+                        mask.contains(row as u32),
+                        matches,
+                        "filter {raw}, ID {id:?}"
+                    );
+                }
+            }
+        }
+    })
+    .await;
     for stage in 0..3 {
         match stage {
             1 => {
@@ -5143,6 +5200,20 @@ async fn typed_columnar_path_matches_the_general_path_on_random_shapes_over_a_ta
                 (seed % n as u64) as usize
             };
             let mut served = 0;
+            // Ensure each predicate actually takes the typed path even if its random k is too
+            // large for the walk, or its closest result comes from the tail.
+            if stage == 0 {
+                for filter in &filters {
+                    let body = json!({"rank_by":["vector","ANN",queries[400]],"top_k":5,
+                        "include_attributes":["title","maybe","mixed","labels"],"filters":filter});
+                    assert!(typed(body.clone()).await.is_some(), "declined {filter}");
+                    assert_eq!(
+                        typed(body.clone()).await.unwrap(),
+                        general(body).await,
+                        "{filter}"
+                    );
+                }
+            }
             for _ in 0..250 {
                 let i = [0, 17, 400, 1003, 1999, 2499, 5, 1][next(8)];
                 let k = [1, 2, 5, 10, 25, 64][next(6)];
@@ -5180,4 +5251,492 @@ async fn typed_columnar_path_matches_the_general_path_on_random_shapes_over_a_ta
     e.delete_namespace("hot").await.unwrap();
     drop(held);
     assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Old column blocks can contain integer and float JSON values in the same numeric column.
+#[tokio::test]
+async fn typed_range_masks_agree_with_hydration_for_mixed_numeric_blocks() {
+    let store = Storage::open(&StorageConfig {
+        url: "memory://".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let schema = serde_json::from_value(json!({
+        "id":{"type":"uint","filterable":true},
+        "mixed":{"type":"float","filterable":true}
+    }))
+    .unwrap();
+    let values = [
+        json!(null),
+        json!(1),
+        json!(1.0),
+        json!(1.5),
+        json!(2),
+        json!(9_007_199_254_740_992u64),
+        json!(9_007_199_254_740_993u64),
+        json!(9_007_199_254_740_992.0),
+    ];
+    let docs = values
+        .into_iter()
+        .enumerate()
+        .map(|(id, value)| {
+            let id = Id::Uint(id as u64);
+            (
+                id.clone(),
+                Document::from_iter([("id".into(), id.value()), ("mixed".into(), value)]),
+            )
+        })
+        .collect();
+    let segment = segment::build_with(
+        &store,
+        "mixed",
+        &schema,
+        DistanceMetric::CosineDistance,
+        &docs,
+        BTreeMap::new(),
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    let hydrated = segment::documents(&store, &segment, &segment::all_live(&segment))
+        .await
+        .unwrap();
+    assert!(hydrated[&Id::Uint(1)]["mixed"].is_u64());
+    assert!(hydrated[&Id::Uint(2)]["mixed"].is_f64());
+
+    let state = NamespaceState {
+        segments: vec![segment].into(),
+        schema,
+        ..Default::default()
+    };
+    for raw in [
+        json!(["mixed", "Lt", 2]),
+        json!(["mixed", "Gte", 1.5]),
+        json!(["mixed", "Lte", 9_007_199_254_740_992u64]),
+        json!(["mixed", "Gt", 9_007_199_254_740_992.0]),
+    ] {
+        let filter = serde_json::from_value(raw.clone()).unwrap();
+        let masks = crate::ann_dir::live_masks(&store, &state, Some(&filter))
+            .await
+            .unwrap();
+        let expected: RoaringBitmap = hydrated
+            .values()
+            .enumerate()
+            .filter_map(|(row, doc)| {
+                crate::filter::matches(&filter, Some(doc), None, &state.schema)
+                    .unwrap()
+                    .then_some(row as u32)
+            })
+            .collect();
+        assert_eq!(masks[0].as_deref(), Some(&expected), "{raw}");
+    }
+}
+
+/// A typed-only filter workload refreshes the same heat entry the general path earned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columnar_filters_refresh_heat_past_the_original_idle_deadline() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    e.0.hot_graph.banks.lock().unwrap().clear();
+    let original = Instant::now() - IDLE + Duration::from_secs(60);
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .get_mut(&key)
+        .unwrap()
+        .last = original;
+
+    on_reactor_typed_and_general(&e, move |_, typed, _| async move {
+        for vector in &vectors[..4] {
+            let body = json!({"rank_by":["vector","ANN",vector],"top_k":10,
+                "filters":["tag","Eq","3"],"consistency":{"level":"eventual"}});
+            assert!(typed(body).await.is_some());
+        }
+    })
+    .await;
+
+    e.0.hot_graph
+        .sweep_idle(original + IDLE + Duration::from_secs(1));
+    assert!(
+        e.0.hot_graph
+            .ready("hot", &state, "vector", set)
+            .is_some_and(|entry| Arc::ptr_eq(&entry, &held))
+    );
+    assert_eq!(
+        e.0.hot_graph
+            .banked("hot", "vector", state.created_at)
+            .len(),
+        4
+    );
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Ineligible columnar requests never wait on the typed attempt's CPU permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columnar_ineligible_queries_decline_before_the_permit() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    on_reactor_typed_and_general(&e, move |engine, typed, _| async move {
+        let permit = engine
+            .0
+            .queries
+            .clone()
+            .acquire_many_owned(engine.0.queries.available_permits().try_into().unwrap())
+            .await
+            .unwrap();
+        let body = json!({"rank_by":["vector","ANN",vectors[17]],"top_k":101,
+            "filters":["tag","Eq","3"],"consistency":{"level":"eventual"}});
+        let mut future = typed(body.clone());
+        assert!(
+            matches!(futures::poll!(&mut future), std::task::Poll::Ready(None)),
+            "top_k exceeds both graph limits"
+        );
+
+        engine.0.hot_graph.entries.lock().unwrap().clear();
+        let mut body = body;
+        body["top_k"] = json!(10);
+        let mut future = typed(body);
+        assert!(
+            matches!(futures::poll!(&mut future), std::task::Poll::Ready(None)),
+            "there is no ready graph"
+        );
+        drop(permit);
+    })
+    .await;
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columnar_dispatch_is_counted_only_by_the_worker_dispatcher() {
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
+    #[derive(Default)]
+    struct DispatchCounts {
+        inline: Arc<AtomicU64>,
+        worker: Arc<AtomicU64>,
+    }
+    impl Recorder for DispatchCounts {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+            if key.name() == "blowfish_query_cpu_dispatch_total" {
+                match key.labels().find(|l| l.key() == "path").map(|l| l.value()) {
+                    Some("inline" | "inline_yielded") => {
+                        return Counter::from_arc(self.inline.clone());
+                    }
+                    Some("ready" | "yielded") => return Counter::from_arc(self.worker.clone()),
+                    _ => {}
+                }
+            }
+            Counter::noop()
+        }
+        fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+            Gauge::noop()
+        }
+        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+            Histogram::noop()
+        }
+    }
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    on_reactor_typed_and_general(&e, move |_, typed, _| async move {
+        let counts = DispatchCounts::default();
+        let _guard = metrics::set_default_local_recorder(&counts);
+        let body = json!({"rank_by":["vector","ANN",vectors[3]],"top_k":10,
+            "filters":["tag","Eq","3"],"consistency":{"level":"eventual"}});
+        assert!(typed(body).await.is_some());
+        assert_eq!(counts.worker.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.inline.load(Ordering::Relaxed), 0);
+    })
+    .await;
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+thread_local! {
+    pub(super) static OBSERVED_QUERY_CPU: std::cell::Cell<f64> = const { std::cell::Cell::new(0.) };
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columnar_heat_excludes_other_cpu_work_while_dispatch_waits() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    on_reactor_typed_and_general(&e, move |engine, typed, _| async move {
+        let body = json!({"rank_by":["vector","ANN",vectors[3]],"top_k":10,
+            "filters":["tag","Eq","3"],"consistency":{"level":"eventual"}});
+        assert!(
+            typed(body.clone()).await.is_some(),
+            "warm the query's columns"
+        );
+        let permits = engine
+            .0
+            .queries
+            .clone()
+            .acquire_many_owned(engine.0.queries.available_permits().try_into().unwrap())
+            .await
+            .unwrap();
+        let mut query = typed(body);
+        assert!(futures::poll!(&mut query).is_pending());
+
+        // Burn reactor CPU while the typed request is waiting for its dispatch permit.
+        let started = thread_cpu();
+        while thread_cpu() - started < 0.08 {}
+        drop(permits);
+        assert!(query.await.is_some());
+        let charged = OBSERVED_QUERY_CPU.get();
+        assert!(
+            (f64::EPSILON..0.04).contains(&charged),
+            "charged {charged}s for the worker's query"
+        );
+    })
+    .await;
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Rejected typed candidates leave the graph's answer count unchanged, including when the
+/// worker found a complete page and a tail winner makes the query fall back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columnar_counts_only_answers_that_survive_the_tail_merge() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let vector: Vec<_> = vectors[3].iter().map(|x| -x).collect();
+    e.write(
+        "hot",
+        serde_json::from_value(json!({"upsert_rows":[
+            {"id":9000,"vector":vector,"tag":"3"}
+        ]}))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    on_reactor_typed_and_general(&e, move |engine, typed, general| async move {
+        let before = engine.0.hot_graph.answers.load(Ordering::Relaxed);
+        let mut body = json!({"rank_by":["vector","ANN",vector],"top_k":10,"filters":["tag","Eq","3"],
+            "consistency":{"level":"eventual"}});
+        assert!(typed(body.clone()).await.is_none());
+        assert_eq!(engine.0.hot_graph.answers.load(Ordering::Relaxed), before);
+        let result: Value = serde_json::from_slice(&general(body.clone()).await).unwrap();
+        assert_eq!(result["rows"][0]["id"], 9000);
+
+        let before = engine.0.hot_graph.answers.load(Ordering::Relaxed);
+        body["filters"] = json!(["tag","Eq","4"]);
+        assert!(typed(body).await.is_some());
+        assert_eq!(engine.0.hot_graph.answers.load(Ordering::Relaxed), before + 1);
+    }).await;
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Two graph winners with the same on-disk ID can be separated by hits at other distances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columnar_declines_nonadjacent_duplicate_ids_without_counting_an_answer() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let at = crate::lineage::place_memoized(&e.0.store, &state, set)
+        .await
+        .unwrap()
+        .unwrap();
+    let vector = vectors[3].clone();
+    let rows = ranked_rows(&vector, None, 10, &held, calibrated_beam(&held), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rows[1].1 < rows[9].1);
+    let id_at = |row| held.ids.get().unwrap().get(row).unwrap().to_id();
+    let repeated_id = id_at(rows[0].0);
+    let target_id = id_at(rows[9].0);
+    let (segment_index, _) = at.real(&set.covered, rows[9].0).unwrap();
+    let original = &state.segments[segment_index];
+
+    // Replace just the document columns, keeping the segment's positions and vectors intact.
+    let mut docs = segment::documents(&e.0.store, original, &segment::all_live(original))
+        .await
+        .unwrap();
+    docs.get_mut(&target_id)
+        .unwrap()
+        .insert("id".into(), repeated_id.value());
+    let mut schema = original.schema.clone();
+    schema.remove("vector");
+    let replacement = segment::build_with(
+        &e.0.store,
+        "hot",
+        &schema,
+        state.metric,
+        &docs,
+        BTreeMap::new(),
+        original.wal_start,
+        original.wal_end,
+    )
+    .await
+    .unwrap();
+    let handle = e.0.namespaces.load()["hot"].clone();
+    handle.state.lock().await.segments[segment_index]
+        .files
+        .insert("docs".into(), replacement.files["docs"].clone());
+
+    on_reactor_typed_and_general(&e, move |engine, typed, _| async move {
+        let before = engine.0.hot_graph.answers.load(Ordering::Relaxed);
+        let body = json!({"rank_by":["vector","ANN",vector],"top_k":10,
+            "include_attributes":["tag"],"consistency":{"level":"eventual"}});
+        assert!(typed(body).await.is_none());
+        assert_eq!(engine.0.hot_graph.answers.load(Ordering::Relaxed), before);
+    })
+    .await;
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Older segment blocks can hold a column absent from the snapshot schema. Query validation
+/// still declines its predicate before the typed path can rely on the column's dictionary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_filters_decline_columns_absent_from_the_snapshot_schema() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let handle = e.0.namespaces.load()["hot"].clone();
+    {
+        let mut state = handle.state.lock().await;
+        assert!(
+            state
+                .segments
+                .iter()
+                .any(|segment| segment.schema.contains_key("tag"))
+        );
+        assert!(state.schema.remove("tag").is_some());
+    }
+
+    on_reactor_typed_and_general(&e, move |engine, typed, _| async move {
+        let body = json!({"rank_by":["vector","ANN",vectors[3]],"top_k":10,
+            "filters":["Not",["tag","NotIn",["3"]]],"consistency":{"level":"eventual"}});
+        assert!(typed(body.clone()).await.is_none());
+        let error = engine
+            .query("hot", serde_json::from_value(body).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+    })
+    .await;
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// A hybrid request of two ANN legs (the fixture has no text, so a second vector leg stands in for
+/// the BM25 one: the graph sees only the vector legs either way), each asking for `leg` rows.
+fn hybrid_body(vectors: &[Vec<f32>], a: usize, b: usize, leg: usize) -> Value {
+    json!({
+        "queries": [
+            {"rank_by": ["vector", "ANN", vectors[a]], "limit": leg},
+            {"rank_by": ["vector", "ANN", vectors[b]], "limit": leg},
+        ],
+        "rerank_by": ["RRF"],
+        "limit": 10,
+    })
+}
+fn hybrid_ids(response: &bf_types::QueryResponse) -> Vec<String> {
+    serde_json::to_value(&response.results.as_ref().expect("fused result")[0].rows)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].to_string())
+        .collect()
+}
+
+/// Round HV1: a hybrid request's vector leg is graph traffic. A namespace queried only by hybrid
+/// requests heats, banks its leg's vector, and is served by the graph, like a plain vector query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hybrid_vector_leg_heats_banks_and_is_served_like_a_plain_query() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let hybrid = |i: usize| -> QueryRequest {
+        serde_json::from_value(hybrid_body(&vectors, i, i + 1, 50)).unwrap()
+    };
+    // The graph picks the leg out of the request, and only an approximate vector leg.
+    let request = hybrid(3);
+    let leg = graph_leg(&request);
+    assert!(matches!(leg.rank_by, Some(RankBy::Vector { .. })) && leg.total() == Some(50));
+    // A plain query is its own leg.
+    let plain = vector_query(&vectors[0]);
+    assert!(std::ptr::eq(graph_leg(&plain), &plain));
+    // The fixture's graph is ready and calibrated: the hybrid request is served by it.
+    assert!(e.0.hot_graph.serves("hot", &state, &request));
+    let trial = Scope::new(e.0.hot_graph.clone(), "hot").trial();
+    let context = read_cache::ReadContext {
+        hot_graph: Some(trial.clone()),
+        ..read_cache::ReadContext::new(e.0.read_cache.clone())
+    };
+    let walked = read_cache::scope(
+        context,
+        crate::indexed::execute(&e.0.store, &state, &request, &e.0.config, false),
+    )
+    .await
+    .unwrap();
+    assert!(
+        trial.used_graph(),
+        "the graph never answered the hybrid leg"
+    );
+    // The fused answer agrees with the exhaustive one (the graph is approximate).
+    let exact = e.query_exhaustive("hot", hybrid(3)).await.unwrap();
+    let (got, want) = (hybrid_ids(&walked), hybrid_ids(&exact));
+    assert_eq!(got.len(), want.len());
+    let shared = got.iter().filter(|id| want.contains(id)).count();
+    assert!(shared >= 9, "{shared} of 10 fused rows match exhaustive");
+    // Strong reads take the same path.
+    let mut strong = hybrid(5);
+    strong.consistency = bf_types::Consistency::Strong;
+    let strong = e.query("hot", strong).await.unwrap();
+    assert_eq!(strong.results.unwrap()[0].rows.as_ref().unwrap().len(), 10);
+
+    // Hybrid-only traffic earns the heat and the bank with no plain query in sight.
+    e.0.hot_graph.entries.lock().unwrap().clear();
+    e.0.hot_graph.banks.lock().unwrap().clear();
+    assert!(e.0.hot_graph.entries.lock().unwrap().is_empty());
+    for i in 0..20 {
+        e.query("hot", hybrid(i)).await.unwrap();
+    }
+    let rate =
+        e.0.hot_graph
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|h| h.rate)
+            .fold(0., f64::max);
+    assert!(rate > 0., "hybrid traffic left no heat");
+    assert!(
+        !e.0.hot_graph
+            .banked("hot", "vector", state.created_at)
+            .is_empty(),
+        "hybrid traffic banked no query for calibration"
+    );
+    drop(held);
 }
