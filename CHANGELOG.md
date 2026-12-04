@@ -6,7 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
-- **Warm filtered vector scans reuse bounded node lists in code order.** NB1 throughput at 16 clients rose 43% for `bucket < 50`, 35% for `lang = de`, and 37% for `bucket < 10`. The scan checks returned identical ranked IDs and distances. See [Round F4](docs/benchmarks.md#round-f4-where-filtered-warm-vector-queries-spend-cpu-ec2).
+- **Warm filtered vector scans reuse bounded node lists in code order.** NB1 throughput at 16 clients rose 43% for `bucket < 50`, 35% for `lang = de`, and 37% for `bucket < 10`. A list is built only when a filter mask repeats and never under a lock, so changing masks (a write stream) scan no slower than before. The scan checks returned identical ranked IDs and distances. See [Round F4](docs/benchmarks.md#round-f4-where-filtered-warm-vector-queries-spend-cpu-ec2) and [Round F4b](docs/benchmarks.md#round-f4b-review-fixes-admit-on-the-second-sighting-no-build-under-the-lock).
 
 ## [0.1.130] - 2026-12-03
 
