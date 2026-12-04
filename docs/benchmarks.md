@@ -27541,7 +27541,7 @@ Each variant changed only construction. Build-to-build spread matters here: two 
 
 **What would move it:** a graph that knows the query distribution. The control shows the gap is the query side, and a per-namespace replay bank of real queries (the controller already keeps 512) could steer a third pass the way RoarGraph does, but a held-out test needs far more queries than the 3,452 here, and a bank of that size does not exist at build time.
 
-**Kept:** `gr1_sweep` (the miss classification, the in-distribution control, the exact-steering control, and the `ef` sweep) and the hidden `HotGraph::diag_walk` hook. The variant builds are in commit 5a81aea and were removed from the library afterward.
+**Kept:** `gr1_sweep` (the miss classification, the in-distribution control, the exact-steering control, and the `ef` sweep) and the `HotGraph::diag_walk` hooks, behind the `bf-vector` feature `diag`. The variant builds are in commit 5a81aea and were removed from the library afterward.
 
 Cost of steps 1 and 2: one m7gd.2xlarge on demand for about 1.3 hours.
 
