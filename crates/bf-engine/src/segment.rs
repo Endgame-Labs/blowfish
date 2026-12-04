@@ -1643,11 +1643,13 @@ pub(crate) async fn projected_rows_with(
     if rows.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // A consecutive run holds the ID `first + row` at each row, so the winners' IDs need no read at
-    // all; otherwise a stage's derived row-to-ID map may hold them.
+    // A consecutive run holds the ID `first + row` at each row, so an ID-only projection needs no
+    // read at all (a projection that also reads columns keeps reading the `id` column beside them,
+    // which verifies it); otherwise a stage's derived row-to-ID map may hold the IDs.
+    let ids_only = columns.is_some_and(|c| c.iter().all(|name| name == "id"));
     let staged_ids = (!bypass)
         .then(|| {
-            if let Some(first) = segment.consecutive_ids_from {
+            if ids_only && let Some(first) = segment.consecutive_ids_from {
                 return rows
                     .iter()
                     .map(|row| {
