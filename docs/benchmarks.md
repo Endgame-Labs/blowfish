@@ -28720,7 +28720,7 @@ the packed scan on and off left the broad walk on the same code path, and its me
 throughput still varied by 5.3%. This round could not isolate the source of that
 variance. The broad-filter guard ruled out shipping the scan-only arm on those results.
 
-The second pair combines the four-row scan with the 75% walk stop. Each filter ran
+The second pair combines the four-row scan with the 75% walk stop, which F5b later dropped. Its scan rows stand for the packed scan alone. Each filter ran
 three alternating 24,000-request passes per arm after a 3,000-request warmup. These
 are medians of the separate passes with 16 clients. The Qdrant sweep above ran on the
 same instance in a separate window.
@@ -28750,7 +28750,45 @@ Packing applies to AArch64 warm graphs with 1,024-bit padded codes and at least 
 8,192-row scan chunk. It reserves 128 extra bytes per allowed row under the existing
 memory cap. At most four masks of up to one quarter of a graph each stay in the cache,
 and an evicted mask held by a query retains its reservation. If the copy does not fit,
-the cache can use the ordered node list alone. The walk stop derives its quota from
-the full beam and the fraction of allowed rows. It applies to single-graph filtered
-walks above one third and up to three quarters allowed. Its recall was measured on
-NB1's 50% filter. No persisted format or configuration changed.
+the cache can use the ordered node list alone. No persisted format or configuration
+changed. The walk stop measured above was dropped in Round F5b (below), so the shipped
+change is the packed scan alone.
+
+### Round F5b — the walk quota is dropped, and the packed build is measured
+
+A review of F5 found the four-row packed scan exact and shipped it. It did not ship the
+75% allowed-expansion walk quota, for three reasons:
+
+- Its constants (the three-quarters share and the band's upper edge of three quarters
+  allowed) were hand-picked from one workload, not derived.
+- It cost 0.0012 recall at the 50% filter, the trade the `WALK_BEAM_PER_ROW` comment
+  already rejects for 30 rows, and it bought 1.02× on `len_bucket < 50`.
+- Nothing measured filters at 34 to 49%, 51 to 75%, or clustered filters.
+
+The quota and its stop plumbing are gone, and the walk is main's byte for byte.
+
+Dead scan masks now release their charge on every cache `get`, and from the periodic
+stitch sweep. Before, only a miss cleared them, so after filtered scans stopped, up to
+four packed copies (128 bytes per allowed row) stayed charged. Pruning before the lookup
+also keeps a dead entry from matching a new mask allocated at the same address.
+
+`packed_scan_matches_the_node_list_scan_across_chunks_and_tails` compares the packed and
+node-list scans on a 1,024-dimension graph at chunks of 1, 7, 333, and 1,000 rows and
+allowed counts that leave 1 to 3 rows after the last four-row batch. It passed on x86_64
+(per-row path) and on AArch64 (NEON, on gizmo).
+
+**Second-sighting build cost.** `gather_cost_at_2_5m_allowed_rows` (ignored; release)
+copies half of a synthetic 5,000,000-row graph's codes (2,500,000 allowed rows, 320 MB)
+and screens them on one thread:
+
+| Machine | Gather (wall = CPU) | Node-list screen | Packed screen |
+| --- | ---: | ---: | ---: |
+| gizmo, Apple silicon | 36 ms | 24.7 ms | 9.0 ms |
+| This VM, x86_64 (does not pack) | 234 ms | 20.7 ms | 20.0 ms |
+
+Only AArch64 packs, so the 36 ms line applies. The build costs about 1.5 single-thread
+screens of the same rows, once per mask, and the packed screen saves 16 ms on each later
+query. The build stays on the request thread: it is under a few query times, it holds no
+lock, and the existing rule already drops a rare duplicate build. This is a screen-stage
+measurement, not an end-to-end query latency. The x86_64 row is an unused path and shows
+only that fresh-page copying dominates there.

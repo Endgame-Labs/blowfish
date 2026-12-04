@@ -426,7 +426,7 @@ struct Entry {
     stitched: Mutex<Vec<Arc<stitched::Stitched>>>,
 }
 
-/// Prepared nodes and optional packed sign codes for one filtered scan.
+/// Prepared nodes and optional packed sign codes for one filter mask's filtered scan.
 ///
 /// The cache that holds these (`MaskCache`) keys on the mask's `Arc` pointer, so it relies on a
 /// mask never being changed in place: every mask must be a new `Arc`, and a mask that may be cached
@@ -539,6 +539,29 @@ impl<V> MaskCache<V> {
             }),
         }
     }
+    /// Drop the values and sightings of masks that no longer exist, moving the values to `dead`
+    /// so the caller frees them outside the lock. Pruning first also keeps a dead entry from
+    /// matching a new mask allocated at the same address.
+    fn prune(inner: &mut MaskCacheInner<V>, dead: &mut Vec<Arc<V>>) {
+        let mut i = 0;
+        while i < inner.values.len() {
+            if inner.values[i].0.strong_count() == 0 {
+                dead.extend(inner.values.remove(i).map(|(_, v)| v));
+            } else {
+                i += 1;
+            }
+        }
+        inner.seen.retain(|w| w.strong_count() != 0);
+    }
+    /// Release the charge of values whose masks are gone, for the periodic sweep: a cache nobody
+    /// asks any more would otherwise keep them until its next `get`.
+    fn sweep(&self) {
+        let mut dead = Vec::new();
+        Self::prune(
+            &mut self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut dead,
+        );
+    }
     /// The value for `allowed`, holding at most `capacity` values. `None` means the caller takes
     /// the plain path: the mask is new, or `build` refused.
     fn get(
@@ -548,16 +571,17 @@ impl<V> MaskCache<V> {
         build: impl FnOnce() -> Option<V>,
     ) -> Option<Arc<V>> {
         let key = Arc::as_ptr(allowed);
+        // Values of dropped masks leave on the way in, hit or miss, and are freed after the lock.
+        let mut dead = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune(&mut inner, &mut dead);
             if let Some(pos) = inner.values.iter().position(|(w, _)| w.as_ptr() == key) {
                 let entry = inner.values.remove(pos).unwrap();
                 let value = entry.1.clone();
                 inner.values.push_back(entry);
                 return Some(value);
             }
-            inner.values.retain(|(w, _)| w.strong_count() != 0);
-            inner.seen.retain(|w| w.strong_count() != 0);
             match inner.seen.iter().position(|w| w.as_ptr() == key) {
                 Some(pos) => {
                     inner.seen.remove(pos);
@@ -1238,6 +1262,7 @@ impl Cache {
         };
         for entry in ready {
             stitched::sweep(&entry);
+            entry.scan_masks.sweep();
         }
     }
     fn prune_locked(
@@ -3025,16 +3050,6 @@ fn pilot_beam(
     }
     Some((need.ceil().min(usize::MAX as f64) as usize).clamp(calibrated, beam_full.max(calibrated)))
 }
-/// The allowed-expansion budget for a broad filtered walk. The full beam predicts
-/// `ef * allowed / rows` passing rows. Use three quarters of that budget for masks between
-/// one third and three quarters allowed. Round F5 measured this stop at the original beam of 800.
-fn allowed_expansions(ef: usize, allowed: u64, rows: usize, shortlist: usize) -> Option<usize> {
-    let rows = rows as u64;
-    (allowed * PILOT_SHARE as u64 > rows && allowed * 4 <= rows * 3).then(|| {
-        let target = (ef as u64 * allowed * 3) / (rows * 4);
-        (target as usize).max(shortlist)
-    })
-}
 /// Whether a ready graph over `rows` rows can answer a filtered query for `wanted` rows when the
 /// filter allows `allowed` of them: the code scan serves up to `SCAN_MAX_K` rows of a filter under
 /// `SCAN_FALLBACK_SHARE`, and the post-filter walk serves up to `WALK_MAX_K` rows of a broader one.
@@ -3220,7 +3235,7 @@ pub(crate) async fn walk(
         columns,
         &entry,
         ef,
-        SearchPath::FilteredWalk,
+        false,
     )
     .await
     {
@@ -3271,7 +3286,7 @@ pub(crate) async fn scan(
         columns,
         &entry,
         0,
-        SearchPath::Scan,
+        true,
     )
     .await
     {
@@ -3353,17 +3368,7 @@ pub(crate) async fn search(
         ));
     }
     let result = search_entry(
-        store,
-        state,
-        set,
-        at,
-        vector,
-        navigate,
-        k,
-        columns,
-        &entry,
-        ef,
-        SearchPath::Walk,
+        store, state, set, at, vector, navigate, k, columns, &entry, ef, false,
     )
     .await;
     match result {
@@ -3389,13 +3394,6 @@ pub(crate) async fn search(
         }
     }
 }
-#[derive(Clone, Copy)]
-enum SearchPath {
-    Walk,
-    FilteredWalk,
-    Scan,
-}
-
 /// The graph's exactly reranked top `k` as `(row, distance)`, nearest first, or `None` when the
 /// graph cannot supply `k` rows. Shared by the document path and the typed ID-only path.
 async fn ranked_rows(
@@ -3404,7 +3402,7 @@ async fn ranked_rows(
     k: usize,
     entry: &Entry,
     ef: usize,
-    path: SearchPath,
+    scan: bool,
 ) -> Result<Option<Vec<(u32, f32)>>, ApiError> {
     entry.searches.fetch_add(1, Ordering::Relaxed);
     let navigation_started = thread_cpu();
@@ -3421,15 +3419,8 @@ async fn ranked_rows(
         scratch: Some(scratch),
     };
     let (ef, shortlist) = plan(k, ef);
-    let scan = matches!(path, SearchPath::Scan);
-    let expansions = match (path, mask) {
-        (SearchPath::FilteredWalk, Some(mask)) => {
-            allowed_expansions(ef, mask.len(), entry.graph.len(), shortlist)
-        }
-        _ => None,
-    };
-    let (hits, evaluations) = match (scan, mask, expansions) {
-        (true, Some(allowed), _) => {
+    let (hits, evaluations) = match (scan, mask) {
+        (true, Some(allowed)) => {
             let parallel = crate::fan_out();
             let (count, keep) = (scan_shortlist(k), scan_screen(k));
             match entry.scan_mask(allowed) {
@@ -3440,19 +3431,8 @@ async fn ranked_rows(
             }
             .map_err(segment::index_error)?
         }
-        (true, None, _) => return Ok(None),
-        (false, Some(allowed), Some(expansions)) => entry
-            .graph
-            .filtered_candidates_with_norms(
-                vector,
-                ef,
-                shortlist,
-                allowed,
-                expansions,
-                loan.scratch.as_mut().unwrap(),
-            )
-            .map_err(segment::index_error)?,
-        (false, _, _) => entry
+        (true, None) => return Ok(None),
+        (false, _) => entry
             .graph
             .candidates_with_norms(
                 vector,
@@ -3527,13 +3507,13 @@ async fn search_entry(
     columns: &BTreeSet<String>,
     entry: &Entry,
     ef: usize,
-    path: SearchPath,
+    scan: bool,
 ) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
-    let Some(exact) = ranked_rows(vector, mask.as_ref(), k, entry, ef, path).await? else {
+    let Some(exact) = ranked_rows(vector, mask.as_ref(), k, entry, ef, scan).await? else {
         return Ok(None);
     };
-    let need = match (path, mask.as_deref()) {
-        (SearchPath::Scan, Some(allowed)) => k.min(allowed.len() as usize),
+    let need = match (scan, mask.as_deref()) {
+        (true, Some(allowed)) => k.min(allowed.len() as usize),
         _ => k,
     };
     hydrate(
@@ -3704,7 +3684,7 @@ async fn typed_rows(
         entry.ids.get()?;
     }
     let _permit = entry.slots.try_acquire().ok()?;
-    let exact = ranked_rows(vector, navigate, k, &entry, ef, SearchPath::Walk)
+    let exact = ranked_rows(vector, navigate, k, &entry, ef, false)
         .await
         .ok()??;
     drop(_permit);
@@ -3757,13 +3737,12 @@ pub(crate) async fn filtered_rows(
         && let Some(ef) = walk_beam_for(
             cache, namespace, state, attribute, set, vector, live, k, &entry,
         )
-        && let Ok(Some(rows)) =
-            ranked_rows(vector, Some(live), k, &entry, ef, SearchPath::FilteredWalk).await
+        && let Ok(Some(rows)) = ranked_rows(vector, Some(live), k, &entry, ef, false).await
     {
         return Some((rows, k));
     }
     if scan && scan_eligible_in(cache, namespace, state, attribute, set, vector, k, live) {
-        let rows = ranked_rows(vector, Some(live), k, &entry, 0, SearchPath::Scan)
+        let rows = ranked_rows(vector, Some(live), k, &entry, 0, true)
             .await
             .ok()??;
         // A scan never feeds the beam calibration: its recall does not depend on the beam.

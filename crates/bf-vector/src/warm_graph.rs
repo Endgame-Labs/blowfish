@@ -450,38 +450,6 @@ impl HotGraph {
             evaluations,
         ))
     }
-
-    /// Walk at the supplied beam and stop after expanding the requested number of allowed rows.
-    /// The stop takes effect after the current expansion and only once the beam is full.
-    pub fn filtered_candidates_with_norms(
-        &self,
-        query: &[f32],
-        ef: usize,
-        count: usize,
-        allowed: &RoaringBitmap,
-        expansions: usize,
-        scratch: &mut HotScratch,
-    ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
-        let mut remaining = expansions.max(count);
-        let (hits, evaluations) = Stitch::single().candidates_with_stop(
-            &[self],
-            query,
-            ef,
-            count,
-            &[Some(allowed)],
-            scratch,
-            |node| {
-                if allowed.contains(self.rows[node as usize]) {
-                    remaining = remaining.saturating_sub(1);
-                }
-                remaining == 0
-            },
-        )?;
-        Ok((
-            hits.into_iter().map(|(_, row, norm)| (row, norm)).collect(),
-            evaluations,
-        ))
-    }
 }
 /// A cancellation flag usable by source streaming and CPU construction alike.
 #[derive(Clone, Default)]
@@ -801,6 +769,71 @@ mod tests {
         rows.sort_unstable();
         rows.dedup();
         assert_eq!(rows.len(), 50);
+    }
+    /// The packed four-row scan (NEON on AArch64, the per-row path elsewhere) must give the same
+    /// answer as the node-list scan at every chunk size, including the `index * chunk` offsets
+    /// and the one to three rows each chunk leaves after its last full batch.
+    #[test]
+    fn packed_scan_matches_the_node_list_scan_across_chunks_and_tails() {
+        let (dims, n) = (1024, 900);
+        let mut seed = 99u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / 16777216. * 2. - 1.
+        };
+        let centres = (0..9)
+            .map(|_| (0..dims).map(|_| next()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let source = (0..n)
+            .map(|i| {
+                (0..dims)
+                    .map(|d| centres[i % 9][d] + next() * 0.5)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let bytes = source
+            .iter()
+            .flatten()
+            .flat_map(|x| f16::from_f32(*x).to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut b = HotGraphBuilder::new(dims, n).unwrap();
+        b.append(&(0..n as u32).collect::<Vec<_>>(), &bytes, &|| false)
+            .unwrap();
+        let graph = b.finish(&|| false).unwrap();
+        // Allowed counts of 4k + 1, 4k + 2, 4k + 3, and 4k, so the whole-list tail takes each size.
+        for allowed_rows in [601, 602, 603, 604] {
+            let allowed = (0..n as u32)
+                .filter(|r| r % 3 != 1)
+                .take(allowed_rows)
+                .collect::<RoaringBitmap>();
+            let plain = graph.scan_rows(&allowed);
+            let nodes = plain.nodes.clone();
+            let packed = HotScanRows {
+                graph: plain.graph.clone(),
+                nodes: nodes.clone(),
+                packed: Some(graph.bits.gather(&nodes)),
+            };
+            for q in (0..6).map(|i| &source[i * 131]) {
+                for keep in [10, 77, 400] {
+                    let want = graph
+                        .scan_chunked(q, 10, keep, &nodes, Some(&plain), usize::MAX)
+                        .unwrap();
+                    for chunk in [1, 7, 333, 1000] {
+                        let got = graph
+                            .scan_chunked(q, 10, keep, &nodes, Some(&packed), chunk)
+                            .unwrap();
+                        assert_eq!(want.1, got.1);
+                        assert_eq!(
+                            want.0.iter().map(|h| h.0).collect::<Vec<_>>(),
+                            got.0.iter().map(|h| h.0).collect::<Vec<_>>(),
+                            "rows {allowed_rows} keep {keep} chunk {chunk}"
+                        );
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn prepared_scan_breaks_hamming_ties_by_tier_row_across_chunks() {

@@ -293,6 +293,46 @@ mod tests {
             assert_eq!(actual, expected);
         }
     }
+    /// Round F5b measurement, not a check: `cargo test --release -p bf-vector gather_cost -- --ignored --nocapture`.
+    /// Times the second-sighting gather of half of a 5M-row graph's 128-byte codes (2.5M allowed
+    /// rows, 320 MB) against one screening pass over the same rows.
+    #[test]
+    #[ignore]
+    fn gather_cost_at_2_5m_allowed_rows() {
+        use std::time::Instant;
+        let rows = 5_000_000usize;
+        let mut seed = 5u64;
+        let words = (0..rows * PACKED_WORDS)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            })
+            .collect::<Vec<_>>();
+        let bits = Bits::from_words(words, PACKED_WORDS);
+        // A random half, in node order: the sorted list the build gathers.
+        let nodes = (0..rows as u32)
+            .filter(|n| (n.wrapping_mul(2654435761) >> 7) & 1 == 0)
+            .collect::<Vec<_>>();
+        let query = [0x5555_5555_5555_5555u64; PACKED_WORDS];
+        let started = Instant::now();
+        let packed = bits.gather(&nodes);
+        let gather = started.elapsed();
+        let (mut sum, mut list) = (0u64, std::time::Duration::ZERO);
+        let started = Instant::now();
+        for &node in &nodes {
+            sum += u64::from(bits.hamming(&query, node));
+        }
+        list += started.elapsed();
+        let started = Instant::now();
+        packed.packed_distances(&query, 0, nodes.len(), |d| sum += u64::from(d));
+        let scan = started.elapsed();
+        println!(
+            "allowed {} gather {gather:?} node-list screen {list:?} packed screen {scan:?} ({sum})",
+            nodes.len()
+        );
+    }
     #[test]
     fn hamming_distance_tracks_cosine_on_centered_codes() {
         let dims = 256;

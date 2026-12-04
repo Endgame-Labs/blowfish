@@ -181,17 +181,16 @@ impl Scratch {
             ef,
             score,
             prefetch,
-            |_| false,
+            |_| {},
             screen,
         );
         (self.beam.iter().map(|b| b.hit).collect(), evaluations)
     }
     /// The shared beam search, for serving and for graph construction. `adjacent` copies one
     /// node's neighbors into the buffer and returns their count (at most [`MAX_LINKS`]).
-    /// `expanded` sees every node in expansion order and may request a stop. A stop takes effect
-    /// after the current expansion when the beam is full. Returns the number of scores. The
-    /// sorted beam remains in the scratch until the next search. With a `screen`, neighbors it
-    /// rejects are visited but never scored.
+    /// `expanded` sees every node in the order the search expands it, with its score. Returns
+    /// the number of scores. The sorted beam remains in the scratch until the next search. With
+    /// a `screen`, neighbors it rejects are visited but never scored.
     #[allow(clippy::too_many_arguments)]
     pub fn search_with(
         &mut self,
@@ -200,7 +199,7 @@ impl Scratch {
         ef: usize,
         mut score: impl FnMut(u32) -> f32,
         mut prefetch: impl FnMut(u32),
-        mut expanded: impl FnMut(Hit) -> bool,
+        mut expanded: impl FnMut(Hit),
         screen: Option<Screen>,
     ) -> usize {
         self.visited.begin();
@@ -227,7 +226,7 @@ impl Scratch {
             let current = self.beam[next].hit;
             self.beam[next].expanded = true;
             next += 1;
-            let stop = expanded(current);
+            expanded(current);
             // Every unseen neighbor is scored before selecting another expansion. Collecting
             // that same ordered batch lets future code rows arrive while scoring this one.
             let degree = adjacent(current.id, &mut pending);
@@ -291,9 +290,6 @@ impl Scratch {
                         tail = self.tail_hamming();
                     }
                 }
-            }
-            if stop && self.beam.len() == ef {
-                break;
             }
         }
         evaluations
@@ -382,38 +378,6 @@ mod tests {
             }
             (self.nearest.clone().into_sorted_vec(), evaluations)
         }
-    }
-
-    #[test]
-    fn a_stop_finishes_the_current_expansion_and_waits_for_a_full_beam() {
-        let mut scratch = Scratch::new(6);
-        let mut expanded = Vec::new();
-        let scores = scratch.search_with(
-            |node, neighbors| {
-                if node == 0 {
-                    neighbors[0] = 1;
-                    1
-                } else {
-                    neighbors[..4].copy_from_slice(&[2, 3, 4, 5]);
-                    4
-                }
-            },
-            0,
-            4,
-            |node| -(node as f32),
-            |_| {},
-            |hit| {
-                expanded.push(hit.id);
-                true
-            },
-            None,
-        );
-        assert_eq!(expanded, [0, 1]);
-        assert_eq!(scores, 6);
-        assert_eq!(
-            scratch.hits().map(|hit| hit.id).collect::<Vec<_>>(),
-            [5, 4, 3, 2]
-        );
     }
 
     #[test]

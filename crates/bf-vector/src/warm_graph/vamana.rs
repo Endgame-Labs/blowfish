@@ -359,10 +359,7 @@ pub(super) fn build(
                         beam,
                         |id| bits.distance(own, id),
                         |id| bits.prefetch(id),
-                        |hit| {
-                            expanded.push(hit);
-                            false
-                        },
+                        |hit| expanded.push(hit),
                         None,
                     );
                     m.local.scores += scored as u64;

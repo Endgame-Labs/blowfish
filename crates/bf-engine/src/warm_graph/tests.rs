@@ -2487,14 +2487,6 @@ async fn typed_ids_path_serves_a_staged_engine_byte_identically() {
 // Round G27: the post-filter walk's beam widens with the filter's narrowness and leaves narrow
 // filters to the code scan.
 #[test]
-fn broad_filtered_walk_expansion_budget_preserves_the_shortlist_floor() {
-    assert_eq!(allowed_expansions(800, 500_000, 1_000_000, 30), Some(300));
-    assert_eq!(allowed_expansions(20, 500_000, 1_000_000, 30), Some(30));
-    assert_eq!(allowed_expansions(800, 200_000, 1_000_000, 30), None);
-    assert_eq!(allowed_expansions(800, 800_000, 1_000_000, 30), None);
-}
-
-#[test]
 fn walk_beam_widens_with_the_filter_and_leaves_narrow_filters_to_the_scan() {
     let rows = 1_000_000;
     // Narrower than 1 in 8 (and exactly 1 in 8): the scan answers.
@@ -5575,17 +5567,10 @@ async fn typed_columnar_declines_nonadjacent_duplicate_ids_without_counting_an_a
         .unwrap()
         .unwrap();
     let vector = vectors[3].clone();
-    let rows = ranked_rows(
-        &vector,
-        None,
-        10,
-        &held,
-        calibrated_beam(&held),
-        SearchPath::Walk,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let rows = ranked_rows(&vector, None, 10, &held, calibrated_beam(&held), false)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(rows[1].1 < rows[9].1);
     let id_at = |row| held.ids.get().unwrap().get(row).unwrap().to_id();
     let repeated_id = id_at(rows[0].0);
@@ -5815,6 +5800,31 @@ fn a_dropped_mask_leaves_a_dead_entry_that_is_pruned() {
     let inner = cache.inner.lock().unwrap();
     assert!(inner.values.is_empty(), "the dead entry is dropped");
     assert_eq!(inner.seen.len(), 1);
+}
+
+#[test]
+fn a_dead_value_is_released_on_a_hit_and_by_the_sweep() {
+    let cache = MaskCache::<Arc<()>>::new();
+    let (dying, live) = (mask(&[1]), mask(&[2]));
+    let (probe_a, probe_b) = (Arc::new(()), Arc::new(()));
+    for (m, probe) in [(&dying, &probe_a), (&live, &probe_b)] {
+        cache.get(m, 4, || None);
+        cache.get(m, 4, || Some(probe.clone())).unwrap();
+    }
+    assert_eq!(Arc::strong_count(&probe_a), 2);
+    drop(dying);
+    // A hit on another mask frees the dead mask's value.
+    cache.get(&live, 4, || panic!("hit")).unwrap();
+    assert_eq!(Arc::strong_count(&probe_a), 1);
+    // With no further `get`, the sweep frees it.
+    let gone = mask(&[3]);
+    cache.get(&gone, 4, || None);
+    cache.get(&gone, 4, || Some(probe_a.clone())).unwrap();
+    drop(gone);
+    assert_eq!(Arc::strong_count(&probe_a), 2);
+    cache.sweep();
+    assert_eq!(Arc::strong_count(&probe_a), 1);
+    assert_eq!(cache.inner.lock().unwrap().values.len(), 1);
 }
 
 #[test]

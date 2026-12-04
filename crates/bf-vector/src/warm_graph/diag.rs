@@ -95,10 +95,7 @@ impl HotGraph {
                 }
             },
             |id| self.codes.prefetch(id),
-            |h| {
-                expanded.push(h.id);
-                false
-            },
+            |h| expanded.push(h.id),
             Some(screen),
         );
         out.beam = scratch.0.hits().map(|h| (h.id, h.distance)).collect();
