@@ -26864,8 +26864,7 @@ group deleted and its S3 prefix emptied.
 Admission counts recent resident general entries, up to the general LRU's full share. A family dropped under pressure can be
 readmitted if it leaves the general LRU its full share. Only refusals or extra evictions caused by the reduced cap supply the
 keys for that record. Later requests for those exact keys keep the record live, including hits after the general share has
-grown again. A full window of 1,024 general accesses without a request for those keys clears the record. Exact-vector cache
-sizing uses the recent resident general bytes.
+grown again. A full window of 1,024 general accesses without a request for those keys clears the record.
 
 The pressure drop records its evidence under the same locks that remove the resident views. Admission retires the stale views
 it counted as reclaimable before the new reservation can shrink the general LRU. A dropped view stays charged for as long as
@@ -26875,6 +26874,13 @@ Eight cache regressions failed against MC1e's implementation at `27359c9` with t
 replay (31 rebuilds on MC1e), expiry followed by unrelated churn, separate namespace families, ordinary vector LRU churn,
 two resident namespaces on one attribute, a dropped view still held by a query, stale-view eviction, and pressure capped at
 the general share.
+
+The MC1g review follow-up retires resident tiers in least recently used order until the full general share fits beside the
+remaining resident tiers. Each retired family from that drop shares the same set of denied keys. Sizing and reservation
+read the same family-specific room, so a pressured family can build a smaller exact-vector cache beside the full general
+share. A build reserved before its family's pressure drop cannot become resident while that record is active. Local
+regressions cover two resident families, a late replacement install, and sizing a smaller tier against an active record.
+The EC2 measurements below are from MC1f.
 
 ### EC2 method
 

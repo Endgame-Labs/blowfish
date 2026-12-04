@@ -196,7 +196,6 @@ impl WarmTier {
         if capacity == 0 {
             return None;
         }
-        let room = read_cache::view_room();
         let seen = read_cache::get::<Seen>(key, 0)
             .or_else(|| read_cache::insert_once(key, 64, Seen(AtomicU8::new(0))))?;
         if seen.0.load(Ordering::Relaxed) == 2
@@ -231,10 +230,11 @@ impl WarmTier {
         // alone are what make a query fast, and a miss only falls back to the ordinary reader.
         let code_bytes = CompiledTier::code_bytes(&directory);
         let fit = |room: u64| {
-            if code_reservation.saturating_add(all_vectors) <= room {
-                all_vectors.max(code_bytes)
+            let remaining = room.saturating_sub(code_reservation);
+            if all_vectors <= remaining {
+                all_vectors.max(code_bytes).min(remaining)
             } else {
-                code_bytes.min(room.saturating_sub(code_reservation))
+                code_bytes.min(remaining)
             }
         };
         if listed != total || total <= 2048 || fit(capacity) == 0 {
@@ -243,7 +243,8 @@ impl WarmTier {
         }
         // Not now: hot general entries (a hybrid query's text readers) leave no room. Retried
         // on a later query, once they are no longer in use.
-        let vector_budget = fit(room);
+        let family = read_cache::view_family(attribute, key);
+        let vector_budget = fit(read_cache::view_room(&family, key));
         let sparse = vector_budget < all_vectors;
         let reservation = code_reservation.saturating_add(vector_budget);
         if vector_budget == 0 {
@@ -252,7 +253,6 @@ impl WarmTier {
         // The compiled view is expensive to build: build it only if the cache would keep it
         // (hot entries that do not leave room, such as a hybrid query's text readers, win). The
         // reservation charges the build as it runs, and allows one build per namespace attribute.
-        let family = read_cache::view_family(attribute, key);
         let charge = read_cache::reserve_view(&family, key, reservation)?;
         let codes = match CompiledTier::new(directory) {
             Ok(codes) => codes,
