@@ -220,6 +220,7 @@ async fn same_graph_navigation_cpu() {
         locations,
         scratch: Mutex::new(Vec::new()),
         mask_live: Mutex::new(None),
+        scan_masks: MaskCache::new(),
         slots: tokio::sync::Semaphore::new(workers),
         calibration: Mutex::new(Calibration {
             quality,
