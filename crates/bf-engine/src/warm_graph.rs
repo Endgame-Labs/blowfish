@@ -402,7 +402,7 @@ struct Entry {
     locations: Arc<Locations>,
     scratch: Mutex<Vec<HotScratch>>,
     mask_live: Mutex<Option<(std::sync::Weak<RoaringBitmap>, usize)>>,
-    scan_masks: Mutex<VecDeque<Arc<ScanMask>>>,
+    scan_masks: MaskCache<ScanMask>,
     slots: tokio::sync::Semaphore,
     calibration: Mutex<Calibration>,
     _reservation: Reservation,
@@ -426,8 +426,12 @@ struct Entry {
     stitched: Mutex<Vec<Arc<stitched::Stitched>>>,
 }
 
+/// The node list of one filter mask for the filtered scan.
+///
+/// The cache that holds these (`MaskCache`) keys on the mask's `Arc` pointer, so it relies on a
+/// mask never being changed in place: every mask must be a new `Arc`, and a mask that may be cached
+/// must never be `Arc::make_mut`ed or otherwise mutated.
 struct ScanMask {
-    allowed: Weak<RoaringBitmap>,
     rows: HotScanRows,
     _charge: Reservation,
 }
@@ -460,7 +464,7 @@ impl Entry {
             locations,
             scratch: Mutex::new(Vec::new()),
             mask_live: Mutex::new(None),
-            scan_masks: Mutex::new(VecDeque::new()),
+            scan_masks: MaskCache::new(),
             slots: tokio::sync::Semaphore::new(workers),
             calibration: Mutex::new(Calibration {
                 quality: effort::Effort::new(),
@@ -488,32 +492,88 @@ impl Entry {
     }
 
     fn scan_mask(&self, allowed: &Arc<RoaringBitmap>) -> Option<Arc<ScanMask>> {
-        let mut masks = self.scan_masks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = masks
-            .iter()
-            .position(|m| m.allowed.as_ptr() == Arc::as_ptr(allowed))
+        self.scan_masks.get(allowed, SCAN_FALLBACK_SHARE, || {
+            let bytes = allowed.len() * size_of::<u32>() as u64 + size_of::<ScanMask>() as u64;
+            let cap = (bf_alloc::memory_limit_bytes().saturating_mul(4) / 5)
+                .saturating_sub(FOREGROUND.load(Ordering::Acquire));
+            let charge = Reservation::new(bytes, cap)?;
+            Some(ScanMask {
+                rows: self.graph.scan_rows(allowed),
+                _charge: charge,
+            })
+        })
+    }
+}
+/// A small cache of values derived from a filter mask, keyed by the mask's `Arc` pointer.
+///
+/// The lock covers only list operations, never a build: a miss releases it, builds, and inserts
+/// (a rare duplicate build is dropped). A mask is admitted only when it is seen a second time, so
+/// the masks that never repeat (a write stream's shadowed masks, a speculative snapshot's) cost one
+/// pointer and no sort.
+struct MaskCache<V> {
+    inner: Mutex<MaskCacheInner<V>>,
+}
+struct MaskCacheInner<V> {
+    /// Admitted values, least recently used first.
+    values: VecDeque<(Weak<RoaringBitmap>, Arc<V>)>,
+    /// Masks seen once and not yet admitted, oldest first.
+    seen: VecDeque<Weak<RoaringBitmap>>,
+}
+/// How many masks wait for a second sighting.
+const MASK_SEEN: usize = 8;
+impl<V> MaskCache<V> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(MaskCacheInner {
+                values: VecDeque::new(),
+                seen: VecDeque::new(),
+            }),
+        }
+    }
+    /// The value for `allowed`, holding at most `capacity` values. `None` means the caller takes
+    /// the plain path: the mask is new, or `build` refused.
+    fn get(
+        &self,
+        allowed: &Arc<RoaringBitmap>,
+        capacity: usize,
+        build: impl FnOnce() -> Option<V>,
+    ) -> Option<Arc<V>> {
+        let key = Arc::as_ptr(allowed);
         {
-            let mask = masks.remove(pos).unwrap();
-            masks.push_back(mask.clone());
-            return Some(mask);
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = inner.values.iter().position(|(w, _)| w.as_ptr() == key) {
+                let entry = inner.values.remove(pos).unwrap();
+                let value = entry.1.clone();
+                inner.values.push_back(entry);
+                return Some(value);
+            }
+            inner.values.retain(|(w, _)| w.strong_count() != 0);
+            inner.seen.retain(|w| w.strong_count() != 0);
+            match inner.seen.iter().position(|w| w.as_ptr() == key) {
+                Some(pos) => {
+                    inner.seen.remove(pos);
+                }
+                None => {
+                    if inner.seen.len() == MASK_SEEN {
+                        inner.seen.pop_front();
+                    }
+                    inner.seen.push_back(Arc::downgrade(allowed));
+                    return None;
+                }
+            }
         }
-        masks.retain(|m| m.allowed.strong_count() != 0);
-        // A scan covers at most 1 / SCAN_FALLBACK_SHARE of the graph. This many masks
-        // retain at most one node index per graph row in total.
-        if masks.len() == SCAN_FALLBACK_SHARE {
-            masks.pop_front();
+        let value = Arc::new(build()?);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, existing)) = inner.values.iter().find(|(w, _)| w.as_ptr() == key) {
+            return Some(existing.clone());
         }
-        let bytes = allowed.len() * size_of::<u32>() as u64 + size_of::<ScanMask>() as u64;
-        let cap = (bf_alloc::memory_limit_bytes().saturating_mul(4) / 5)
-            .saturating_sub(FOREGROUND.load(Ordering::Acquire));
-        let charge = Reservation::new(bytes, cap)?;
-        let mask = Arc::new(ScanMask {
-            allowed: Arc::downgrade(allowed),
-            rows: self.graph.scan_rows(allowed),
-            _charge: charge,
-        });
-        masks.push_back(mask.clone());
-        Some(mask)
+        if inner.values.len() >= capacity {
+            inner.values.pop_front();
+        }
+        inner
+            .values
+            .push_back((Arc::downgrade(allowed), value.clone()));
+        Some(value)
     }
 }
 struct Heat {
