@@ -75,7 +75,7 @@ fn rows(rng: &mut Rng, ids: std::ops::Range<u64>) -> Vec<Value> {
             let mut row = json!({"id": id, "title": words(rng, 1, 3), "text": words(rng, 4, 14),
                 "n": id % 5, "vector": vector(rng)});
             // `p` is missing on every 7th id.
-            if id % 7 != 0 {
+            if !id.is_multiple_of(7) {
                 row["p"] = json!((id * 37) % 389);
             }
             row

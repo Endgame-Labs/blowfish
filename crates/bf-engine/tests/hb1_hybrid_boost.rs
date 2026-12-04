@@ -27,7 +27,7 @@ async fn node() -> Engine {
 fn row(id: u64) -> Value {
     let mut r = json!({"id": id, "title": format!("w{}", id % 3), "text": format!("w{} w{}", id % 5, id % 7),
         "n": id % 5, "vector": [(id % 11) as f32 / 10.0 + 0.1, (id % 13) as f32 / 10.0, 0.3, 0.2]});
-    if id % 7 != 0 {
+    if !id.is_multiple_of(7) {
         r["p"] = json!((id * 37) % 389);
     }
     r
