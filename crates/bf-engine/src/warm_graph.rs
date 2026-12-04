@@ -545,7 +545,7 @@ pub(crate) struct Cache {
 /// effort). A banked query is its f32 vector and a few parameters (4,096 bytes of vector at
 /// 1,024 dimensions), so a full bank is about 16 MB there and 12 MB at 768, and it is charged
 /// against the warm memory budget.
-const BANK: usize = 4096;
+const BANK: usize = effort::DEEP;
 /// The most bytes one bank holds (Round G41c). The count bound alone let a bank of very wide
 /// vectors (10,000 dimensions) hold 160 MB, and 16 banks 2.8 GB, all charged with `force`. A bank
 /// stops at whichever comes first: 4,096 queries (about 17 MiB at 1,024 dimensions, so nothing

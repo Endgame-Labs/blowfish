@@ -41,15 +41,34 @@ impl Work {
     /// Round G33 swept the second-pass alpha on the 2.68M NQ fixture (1.0, 1.2, 1.44, 1.6, 1.75):
     /// raising it only keeps more redundant short edges (mean degree 30.96 at 1.2, 31.90 at 1.44)
     /// and recall@10 at a fixed `ef` fell monotonically, so 1.2 stays.
-    fn prune(&mut self, v: &Codes, center: u32, degree: usize, alpha: f32) {
+    ///
+    /// With `cover` (Round GR1), a candidate the pick would occlude survives when the pick does not
+    /// itself link to it: the occlusion rule assumes a walk can go from the center to the pick and
+    /// on to the candidate, which holds only if the pick has that edge. A pick whose list is being
+    /// written right now counts as covering (it is not waited for, so no two points can wait on each
+    /// other's lists).
+    fn prune(
+        &mut self,
+        v: &Codes,
+        cover: Option<&[RwLock<Neighbors>]>,
+        center: u32,
+        degree: usize,
+        alpha: f32,
+    ) {
         self.pool.retain(|p| p.id != center);
         self.pool.sort_unstable();
         self.picked.clear();
         while !self.pool.is_empty() && self.picked.len() < degree {
             let picked = self.pool[0];
             self.picked.push(picked.id);
-            self.pool
-                .retain(|p| p.id != picked.id && alpha * v.between(picked.id, p.id) > p.distance);
+            let links = cover.and_then(|all| all[picked.id as usize].try_read());
+            self.pool.retain(|p| {
+                p.id != picked.id
+                    && (alpha * v.between(picked.id, p.id) > p.distance
+                        || links
+                            .as_ref()
+                            .is_some_and(|row| !row.as_slice().contains(&p.id)))
+            });
         }
     }
 }
@@ -159,6 +178,9 @@ pub struct Pass {
     pub from: f64,
     /// The end of that slice.
     pub to: f64,
+    /// Whether the point's prune verifies cover: a candidate survives when the neighbor that would
+    /// occlude it does not itself link to it (see `Work::prune`).
+    pub verify: bool,
 }
 impl Pass {
     /// A pass over every row.
@@ -168,6 +190,7 @@ impl Pass {
             beam,
             from: 0.,
             to: 1.,
+            verify: false,
         }
     }
 }
@@ -389,7 +412,13 @@ pub(super) fn build(
                             });
                         }
                     }
-                    w.prune(v, point, degree, pass.alpha);
+                    w.prune(
+                        v,
+                        pass.verify.then_some(&links[..]),
+                        point,
+                        degree,
+                        pass.alpha,
+                    );
                     current.replace(&w.picked);
                     drop(current);
                     m.local.own += ns(t);
@@ -416,7 +445,7 @@ pub(super) fn build(
                                 id,
                                 distance: v.between(neighbor, id),
                             }));
-                        w.prune(v, neighbor, degree, pass.alpha);
+                        w.prune(v, None, neighbor, degree, pass.alpha);
                         incoming.replace(&w.picked);
                         m.local.overflow += ns(over);
                         m.local.overflows += 1;
@@ -442,7 +471,7 @@ pub(super) fn build(
                         id,
                         distance: v.between(point as u32, id),
                     }));
-                    w.prune(v, point as u32, degree, pass.alpha);
+                    w.prune(v, None, point as u32, degree, pass.alpha);
                     row.replace(&w.picked);
                     cleanup_ns.fetch_add(ns(t), Ordering::Relaxed);
                 }
@@ -507,13 +536,60 @@ mod tests {
                     distance: codes.between(0, id),
                 })
                 .collect();
-            w.prune(&codes, 0, DEGREE, alpha);
+            w.prune(&codes, None, 0, DEGREE, alpha);
             w.picked.clone()
         };
         // Node 2 (40 degrees) is 0.0603 from the pick and 0.234 from the center: alpha 1.0 occludes it.
         assert_eq!(run(1.0), vec![1, 3]);
         // At alpha 4 the same node survives: 4 * 0.0603 > 0.234. The pruning compares squared scales.
         assert_eq!(run(4.0), vec![1, 2, 3]);
+    }
+    /// Round GR1: a candidate the pick occludes survives when the pick has no edge to it, and is
+    /// occluded as before when it does (or when the pick's list is being written).
+    #[test]
+    fn verified_cover_keeps_a_candidate_its_occluder_does_not_link_to() {
+        let dims = 16;
+        let transform = crate::rabitq::RaBitQ::new(dims, 42).unwrap();
+        let mut codes = Codes {
+            dims,
+            values: Vec::new(),
+            scales: Vec::new(),
+            dot: super::super::quant::dot_kernel(),
+        };
+        for degrees in [0f32, 20., 40., 200.] {
+            let r = degrees.to_radians();
+            let mut row = vec![0.; dims];
+            row[0] = r.cos();
+            row[1] = r.sin();
+            let (code, scale) = super::super::quant::encode(&transform.rotate(&row));
+            codes.values.extend(code);
+            codes.scales.push(scale);
+        }
+        let links = (0..4)
+            .map(|_| RwLock::new(Neighbors::empty()))
+            .collect::<Vec<_>>();
+        let run = |cover: Option<&[RwLock<Neighbors>]>| {
+            let mut w = Work::new(4);
+            w.pool = (1..4u32)
+                .map(|id| Hit {
+                    id,
+                    distance: codes.between(0, id),
+                })
+                .collect();
+            w.prune(&codes, cover, 0, DEGREE, 1.0);
+            w.picked.clone()
+        };
+        // Node 1 does not link to node 2: nothing covers it, so it stays.
+        assert_eq!(run(None), vec![1, 3]);
+        assert_eq!(run(Some(&links)), vec![1, 2, 3]);
+        // Once node 1 links to node 2 it covers it, and the occlusion applies again.
+        links[1].write().push(2);
+        assert_eq!(run(Some(&links)), vec![1, 3]);
+        // A list that is being written is not waited for, and counts as covering.
+        links[1].write().replace(&[]);
+        let held = links[1].write();
+        assert_eq!(run(Some(&links)), vec![1, 3]);
+        drop(held);
     }
     #[test]
     fn fixed_adjacency_cancels_mid_build_and_finishes_at_degree_bound() {

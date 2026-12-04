@@ -11,6 +11,14 @@ const START: usize = 48;
 const MAX: usize = 4096;
 const FIRST: usize = 32;
 pub(super) const WINDOW: usize = 512;
+/// The window of a step *below* a serving effort: the replay bank, eight full windows (Round GR1).
+/// A window of [`WINDOW`] has a standard error near 0.0055, so its 95 percent lower bound clears
+/// -0.002 only when the graph is already about 0.009 above IVF, and a graph at parity passes one
+/// window in twenty: the controller floored at an effort 0.009 to 0.012 above IVF (PL2 served
+/// `ef` 94 at recall 0.963 against IVF's 0.951, where the recall slope says about 60 matches it).
+/// Eight windows cut the standard error by a factor of 2.8, to about 0.002, and the same bound and
+/// the same rules decide.
+pub(super) const DEEP: usize = 8 * WINDOW;
 
 #[derive(Clone)]
 pub(super) struct Effort {
@@ -69,6 +77,15 @@ impl Effort {
     }
     pub fn len(&self) -> usize {
         self.samples.len()
+    }
+    /// How many samples the current trial's decision reads: [`DEEP`] for a step below a serving
+    /// effort, [`WINDOW`] otherwise (a first look, a climb, or the serving effort itself, whose
+    /// withdrawal needs evidence at any length and whose recovery should stay quick).
+    fn window(&self) -> usize {
+        match self.serving {
+            Some(serving) if self.trial < serving => DEEP,
+            _ => WINDOW,
+        }
     }
     /// Means and an approximate 95% interval for paired query recall differences.
     /// Query units preserve correlation among a query's neighbors. A variance floor prevents
@@ -139,7 +156,7 @@ impl Effort {
         if graph.is_finite() && ivf.is_finite() {
             self.samples
                 .push_back((graph.clamp(0., 1.), ivf.clamp(0., 1.)));
-            if self.len() > WINDOW {
+            if self.len() > self.window() {
                 self.samples.pop_front();
             }
         }
@@ -156,7 +173,7 @@ impl Effort {
                 let (_, _, lo, up) = self.statistics();
                 (up - lo) / 8.
             };
-            if upper < 0. || (self.len() == WINDOW && g - i < -band) {
+            if upper < 0. || (self.len() == self.window() && g - i < -band) {
                 self.bad = self.bad.max(self.trial);
                 if upper < 0. && self.serving == Some(self.trial) {
                     self.serving = None;
@@ -172,14 +189,16 @@ impl Effort {
                 } else {
                     self.trial = (self.trial * 5).div_ceil(4).min(MAX);
                 }
-            } else if lower > 0. || (self.len() == WINDOW && g >= i && self.proves_parity(g, i)) {
+            } else if lower > 0.
+                || (self.len() == self.window() && g >= i && self.proves_parity(g, i))
+            {
                 // Accept on a positive lower bound, or on a full window with no deficit. A
                 // shorter window's mean alone is too noisy: at 150 queries the interval is
                 // about +-0.022, and a 0.015 deficit passed on luck (Round G26).
                 // Preserve a validated serving effort while cheaper trials explore below it.
                 self.serving = Some(self.trial);
                 self.validated = true;
-                if self.len() == WINDOW && lower > 0. {
+                if self.len() == self.window() && lower > 0. {
                     self.bad = 0; // Revisit an old lower bound after sustained excess quality.
                 }
                 self.trial = self.lower();
@@ -226,7 +245,7 @@ mod tests {
             let update = e.observe(graph / 10., ivf / 10.);
             changes += usize::from(update.changed);
             assert!(!update.exhausted);
-            assert!(e.len() <= WINDOW);
+            assert!(e.len() <= DEEP);
         }
         (e, changes)
     }
@@ -378,18 +397,22 @@ mod tests {
         );
     }
 
+    /// Round GR1: a step below a serving effort reads [`DEEP`] samples, so the same bound (a lower
+    /// bound above -0.002 at 1.96 standard errors) is tight enough for a graph a few thousandths
+    /// above IVF to pass, while a true deficit still fails.
     #[test]
     fn a_step_below_a_serving_effort_needs_a_margin_over_ivf() {
-        // The share of full windows that accept a step whose graph is `deficit` below IVF.
-        let accepted = |deficit: f64| {
+        // The share of deep windows that accept a step whose graph is `deficit` below IVF, and how
+        // many samples the accepted ones read.
+        let accepted = |deficit: f64, window: usize| {
             let mut passed = 0;
-            for seed in 1..=300u64 {
+            for seed in 1..=100u64 {
                 let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
                 let mut e = Effort::new();
                 e.validated = true;
                 e.serving = Some(125);
                 e.trial = 112;
-                for _ in 0..WINDOW {
+                for _ in 0..window {
                     let hard = uniform(&mut rng) < 0.04;
                     // Per-query luck for each plan (a paired deviation near 0.125).
                     let pg = 0.96 - deficit + (uniform(&mut rng) - 0.5) * 0.28;
@@ -411,22 +434,30 @@ mod tests {
             }
             passed
         };
-        let (large, small, parity, better) = (
-            accepted(0.0104),
-            accepted(0.0032),
-            accepted(0.),
-            accepted(-0.01),
+        let (large, small, parity, near, better) = (
+            accepted(0.0104, DEEP),
+            accepted(0.0032, DEEP),
+            accepted(0., DEEP),
+            accepted(-0.004, DEEP),
+            accepted(-0.01, DEEP),
         );
-        // Before this round a bare `g >= i` accepted 39 of 300 draws of the first.
-        assert!(large <= 2, "{large} of 300 accepted a 0.0104 deficit");
-        assert!(small <= 12, "{small} of 300 accepted a 0.0032 deficit");
+        // Before this round a bare `g >= i` accepted 13 of 100 draws of the first.
+        assert!(large <= 1, "{large} of 100 accepted a 0.0104 deficit");
+        assert!(small <= 5, "{small} of 100 accepted a 0.0032 deficit");
         assert!(
-            better > parity,
-            "a real gain must pass more often ({better} vs {parity})"
+            near > parity && better > near,
+            "more gain must pass more often ({parity}, {near}, {better})"
         );
         assert!(
-            better >= 60,
-            "a gain of 0.01 must usually pass: {better} of 300"
+            better >= 90,
+            "a gain of 0.01 must nearly always pass: {better} of 100"
+        );
+        // A graph 0.004 above IVF passed about one window in four at [`WINDOW`] samples.
+        let shallow = accepted(-0.004, WINDOW);
+        assert!(
+            near >= 2 * shallow.max(1),
+            "reading {DEEP} samples must at least double the passes of a graph 0.004 above IVF \
+             ({near} against {shallow} at {WINDOW})"
         );
     }
 
