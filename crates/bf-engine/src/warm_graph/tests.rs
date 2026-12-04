@@ -5101,6 +5101,52 @@ async fn typed_columnar_path_is_byte_identical_to_the_general_path() {
     assert!(e.shutdown(Duration::from_secs(5)).await);
 }
 
+/// A broad filter can exclude every row in the first walk's beam. The typed and document paths
+/// must both recover the full page from the graph and return the same ranked rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broad_filtered_walk_recovers_when_the_first_beam_has_no_matches() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let vector = &vectors[17];
+    let k = 10;
+    let count = held.graph.len() / 2;
+    let ef = walk_beam(k, count as u64, held.graph.len(), calibrated_beam(&held)).unwrap();
+    let (first, _) = held
+        .graph
+        .candidates(vector, ef, ef, None, &mut held.graph.scratch())
+        .unwrap();
+    assert_eq!(first.len(), ef);
+    let denied = first.into_iter().collect::<RoaringBitmap>();
+    let ids = held.ids.get().unwrap();
+    let allowed = (0..held.graph.len() as u32)
+        .filter(|&row| !denied.contains(row))
+        .take(count)
+        .map(|row| ids.get(row).unwrap().to_id().value())
+        .collect::<Vec<_>>();
+    assert_eq!(allowed.len(), count);
+    let body = json!({
+        "rank_by":["vector","ANN",vector], "top_k":k,
+        "filters":["id","In",allowed], "include_attributes":["id"],
+    });
+    on_reactor_typed_and_general(&e, move |engine, typed, general| async move {
+        let graph = &engine.0.hot_graph;
+        let before = graph.answers.load(Ordering::Relaxed);
+        let got = typed(body.clone()).await.expect("typed path recovered");
+        assert_eq!(graph.answers.load(Ordering::Relaxed), before + 1);
+        let general: Value = serde_json::from_slice(&general(body).await).unwrap();
+        assert_eq!(graph.answers.load(Ordering::Relaxed), before + 2);
+        let decoded: Value = serde_json::from_slice(&got).unwrap();
+        assert_eq!(decoded["rows"], general["rows"]);
+        let rows = decoded["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), k);
+        assert!(rows.iter().all(|row| allowed.contains(&row["id"])));
+    })
+    .await;
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
 /// Round SF2: with rows patched, overwritten, and deleted in the unindexed tail, every filtered
 /// and projected answer the typed path gives is the general path's (it declines when a tail row
 /// wins), over random shapes.

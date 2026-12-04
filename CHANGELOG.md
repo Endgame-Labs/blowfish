@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Broad filtered ANN queries can recover a short warm-graph walk by scanning the graph's allowed codes within the existing walk budgets.** Both query paths rerank the shortlist exactly. `blowfish_warm_filtered_scan_fallback_total{outcome}` tracks these scans. See [Round F7](docs/benchmarks.md#round-f7-broad-filtered-walks-crowd-out-allowed-rows-ec2).
+
 ### Added
 
 - **Two counters explain why a warm-graph query reaches IVF.** `blowfish_warm_graph_shed_total{site}` counts walks that found no free slot, and `blowfish_warm_filtered_declined_total{reason}` counts filtered queries the graph declined. Round F6 found the first at zero under 32 clients and the second at about 3% of `len_bucket < 50` queries. See [Round F6](docs/benchmarks.md#round-f6-warm-graph-walks-are-not-shed-to-ivf-under-load-ec2).
