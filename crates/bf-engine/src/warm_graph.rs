@@ -3744,20 +3744,18 @@ pub(crate) async fn filtered_rows(
     let Some(entry) = cache.ready(namespace, state, attribute, set) else {
         return filtered_declined("not_ready");
     };
-    if walk {
-        if let Some(_permit) = take_slot(&entry, "filtered") {
-            match walk_beam_for(
-                cache, namespace, state, attribute, set, vector, live, k, &entry,
-            ) {
-                Some(ef) => match ranked_rows(vector, Some(live), k, &entry, ef, false).await {
-                    Ok(Some(rows)) => return Some((rows, k)),
-                    _ => {
-                        filtered_declined::<()>("walk_failed");
-                    }
-                },
-                None => {
-                    filtered_declined::<()>("no_beam");
+    if walk && let Some(_permit) = take_slot(&entry, "filtered") {
+        match walk_beam_for(
+            cache, namespace, state, attribute, set, vector, live, k, &entry,
+        ) {
+            Some(ef) => match ranked_rows(vector, Some(live), k, &entry, ef, false).await {
+                Ok(Some(rows)) => return Some((rows, k)),
+                _ => {
+                    filtered_declined::<()>("walk_failed");
                 }
+            },
+            None => {
+                filtered_declined::<()>("no_beam");
             }
         }
     }
