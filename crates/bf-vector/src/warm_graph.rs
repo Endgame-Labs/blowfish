@@ -81,6 +81,13 @@ pub struct HotScanRows {
     graph: Weak<binary::Bits>,
     nodes: Vec<u32>,
 }
+/// Which rows win the ties at the screen's Hamming cutoff.
+enum Ties {
+    /// The first rows of each chunk, in a chunk's share (ids in tier-row order).
+    Quotas(Vec<usize>),
+    /// Every row up to this tier row (ids in any order).
+    Row(u32),
+}
 impl HotGraph {
     /// How long each construction phase took.
     pub fn phases(&self) -> BuildPhases {
@@ -159,7 +166,7 @@ impl HotGraph {
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         self.validate_scan(query, count)?;
         let nodes = self.allowed_nodes(allowed);
-        self.scan_nodes(query, count, keep, &nodes, parallel)
+        self.scan_nodes(query, count, keep, &nodes, true, parallel)
     }
     /// Prepare the nodes selected by the tier-row bitmap for repeated scans of this graph.
     pub fn scan_rows(&self, allowed: &RoaringBitmap) -> HotScanRows {
@@ -200,7 +207,7 @@ impl HotGraph {
                 "scan rows belong to another graph".into(),
             ));
         }
-        self.scan_nodes(query, count, keep, &rows.nodes, parallel)
+        self.scan_nodes(query, count, keep, &rows.nodes, false, parallel)
     }
     fn validate_scan(&self, query: &[f32], count: usize) -> Result<()> {
         crate::distance::validate(query, self.dims)?;
@@ -215,6 +222,7 @@ impl HotGraph {
         count: usize,
         keep: usize,
         nodes: &[u32],
+        row_ordered: bool,
         parallel: bool,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         let chunk = if parallel {
@@ -222,7 +230,7 @@ impl HotGraph {
         } else {
             usize::MAX
         };
-        self.scan_chunked(query, count, keep, nodes, chunk)
+        self.scan_chunked(query, count, keep, nodes, row_ordered, chunk)
     }
     /// [`Self::scan`] with the allowed rows split into chunks of `chunk` rows, screened and
     /// rescored on the current rayon pool. The result does not depend on `chunk`: the screen's
@@ -234,6 +242,7 @@ impl HotGraph {
         count: usize,
         keep: usize,
         ids: &[u32],
+        row_ordered: bool,
         chunk: usize,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
         let rotated = rabitq::RaBitQ::new(query.len(), 42)?.rotate(&vectors::normalized(query));
@@ -265,9 +274,10 @@ impl HotGraph {
         } else {
             (Vec::new(), Vec::new())
         };
-        // Get the global Hamming cutoff, then select the smallest tier rows at the boundary.
-        // Codes are visited by node, so tier-row order at a tie has to be resolved separately.
-        let (cutoff, tie_row) = if screen {
+        // Get the global Hamming cutoff, then decide which rows win the ties at it. Ids in tier-row
+        // order (an uncached scan) give each chunk the share of ties that falls inside it. Ids in
+        // node order (a cached list) are not in row order, so the boundary row is found instead.
+        let (cutoff, ties) = if screen {
             let mut total = vec![0usize; self.codes.dims + 1];
             for h in &histograms {
                 total.iter_mut().zip(h).for_each(|(t, x)| *t += x);
@@ -277,8 +287,19 @@ impl HotGraph {
                 below += total[cutoff];
                 cutoff += 1;
             }
-            let ties = keep - below;
-            let tie_row = if ties < total[cutoff] {
+            let mut wanted = keep - below;
+            let ties = if row_ordered {
+                Ties::Quotas(
+                    histograms
+                        .iter()
+                        .map(|h| {
+                            let q = wanted.min(h[cutoff]);
+                            wanted -= q;
+                            q
+                        })
+                        .collect(),
+                )
+            } else if wanted < total[cutoff] {
                 let mut boundary: Vec<u32> = ids
                     .par_chunks(chunk)
                     .zip(&distances)
@@ -289,13 +310,13 @@ impl HotGraph {
                             .map(|(&node, _)| self.rows[node as usize])
                     })
                     .collect();
-                *boundary.select_nth_unstable(ties - 1).1
+                Ties::Row(*boundary.select_nth_unstable(wanted - 1).1)
             } else {
-                u32::MAX
+                Ties::Row(u32::MAX)
             };
-            (cutoff, tie_row)
+            (cutoff, ties)
         } else {
-            (0, u32::MAX)
+            (0, Ties::Row(u32::MAX))
         };
         let order = |a: &(f32, u32), b: &(f32, u32)| {
             a.0.total_cmp(&b.0)
@@ -314,11 +335,25 @@ impl HotGraph {
             .enumerate()
             .map(|(c, part)| {
                 let survivors: Vec<u32> = if screen {
+                    let mut quota = match &ties {
+                        Ties::Quotas(q) => q[c],
+                        Ties::Row(_) => 0,
+                    };
                     part.iter()
                         .zip(&distances[c])
                         .filter(|(id, d)| {
                             let d = usize::from(**d);
-                            d < cutoff || (d == cutoff && self.rows[**id as usize] <= tie_row)
+                            d < cutoff
+                                || (d == cutoff
+                                    && match &ties {
+                                        Ties::Row(row) => self.rows[**id as usize] <= *row,
+                                        Ties::Quotas(_) => {
+                                            quota > 0 && {
+                                                quota -= 1;
+                                                true
+                                            }
+                                        }
+                                    })
                         })
                         .map(|(id, _)| *id)
                         .collect()
@@ -683,11 +718,11 @@ mod tests {
         for q in (0..10).map(|i| &source[i * 211]) {
             for keep in [10, 50, 600, 1100] {
                 let whole = graph
-                    .scan_chunked(q, 10, keep, &prepared.nodes, usize::MAX)
+                    .scan_chunked(q, 10, keep, &prepared.nodes, false, usize::MAX)
                     .unwrap();
                 for chunk in [1, 7, 64, 333, 1499] {
                     let split = graph
-                        .scan_chunked(q, 10, keep, &prepared.nodes, chunk)
+                        .scan_chunked(q, 10, keep, &prepared.nodes, false, chunk)
                         .unwrap();
                     assert_eq!(whole.1, split.1);
                     assert_eq!(whole.0.len(), split.0.len());
@@ -720,7 +755,7 @@ mod tests {
         let prepared = graph.scan_rows(&allowed);
         for chunk in [1, 2, 4, usize::MAX] {
             let (hits, scanned) = graph
-                .scan_chunked(&query, 3, 3, &prepared.nodes, chunk)
+                .scan_chunked(&query, 3, 3, &prepared.nodes, false, chunk)
                 .unwrap();
             assert_eq!(scanned, 7);
             assert_eq!(

@@ -28404,3 +28404,29 @@ remains open.
 One on-demand `m7gd.2xlarge` used 1.51 instance-hours, about $0.64 for compute. Cleanup verified
 the terminated instance, zero F4 volumes, security groups, and key pairs, and zero objects and
 multipart uploads under `tmp/f4/`.
+
+### Round F4b: review fixes (admit on the second sighting, no build under the lock)
+
+An independent review found that a miss built the ordered node list while holding the entry's mask lock, so every
+filtered scan on the entry waited behind it, and that a write stream (a new mask `Arc` per snapshot) and speculative
+snapshots could never hit. The cache now holds its lock only for list operations. A mask is admitted when it is seen
+a second time, the list is built outside the lock, and a duplicate build from a race is dropped. The first sighting
+takes the plain scan with row-ordered tie quotas, the same tie rule as main, so a miss costs one lock and one `Weak`.
+The cache keys on `Arc` pointers, so a cached mask must never be changed in place (commented at `ScanMask`).
+Unit tests cover admission, eviction, a dead `Weak`, a refused build, hits proceeding while a miss builds (structural,
+no sleeps), a duplicate build, and a cached scan matching a cold scan in IDs and distances.
+
+Measurement: release builds on the shared 8-vCPU VM, one in-process warm graph of 200,000 rows at 32 dimensions, 400
+scans per cell, thread CPU ms per scan, `count` 30 and `keep` 300, arms alternating, median of 6 runs (the first
+version of this fix, which resolved ties by boundary row on every scan, measured 14 to 20% slower than main on a miss
+and was changed before this table).
+
+| Mask share | Case | main (ms/scan) | F4b (ms/scan) |
+| ---: | --- | ---: | ---: |
+| 10% | static mask (hit) | 0.29 | 0.17 |
+| 10% | a new mask per scan (miss; includes building the 20K-row mask) | 0.56 | 0.55 |
+| 20% | static mask (hit) | 0.55 | 0.31 |
+| 20% | a new mask per scan (miss; includes building the 40K-row mask) | 0.94 | 0.87 |
+
+Hits keep F4's gain (1.7 times), and a miss is no slower than main. The VM is shared, so the numbers are noisy
+(single runs varied by up to 25%); the benchmark is not committed.
