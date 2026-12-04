@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Documentation
+
+- [Round H4](docs/benchmarks.md#round-h4--bm25-bound-experiments-on-beir-nq-268m) records the NQ BM25 profiles and five prototypes. None met the full performance gate.
+
 ## [0.1.130] - 2026-12-03
 
 ### Changed
