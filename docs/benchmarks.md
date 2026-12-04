@@ -28345,3 +28345,51 @@ The row-exact cache lowered cold BM25 p50 by 3.8% and raised cold hybrid p50 by 
 ### Decision
 
 The first group-bound build reached 1.31× on BM25 at limit 10 and 16 clients, with 0.88× at limit 50 and 0.83× on hybrid at limit 10. The exact frequency and length grouping cleared the secondary warm comparisons and reached 1.04× for the primary one. No build cleared the full shipping gate, so H4 is a measurement-only round.
+
+## Round H5: does BM25's cost follow the segment count? (local, NQ 2.68M text store)
+
+Measurement only. Main is v0.1.130 (`3d3c022`). The hypothesis was that BM25 CPU per query grows close to linearly with the segment count, so merging NQ's text segments into a few large ones would beat any bound trick. It does not hold, and no code shipped.
+
+### Setup
+
+- **Stores.** Five text-only NQ stores (`title` and `text` full-text, `popularity`; all 2,681,468 rows; `bench/h5/load_text.py`), each built by a fresh server from the same data. The only difference is the existing `BF_MAX_SEGMENT_ROWS` setting, so no production setting was added: 550,000, 270,000, 130,000, 90,000, and 70,000 rows gave **6, 12, 21, 31, and 40 segments** once indexing was idle (`bench/h5/segments.py` reads the manifest). The 31-segment store is what main builds on its own at this memory size (H4's 30). The 12-segment store kept a 6,468-row remainder, and the 6-segment store ranged from 260,000 to 550,000 rows.
+- **Why main lands at about 30.** `default_max_segment_rows` is memory / 80,000 rows within 25,000 to 200,000, from the 30 KB per row a 1,024-dimension vector compaction needs (`SEGMENT_ROW_BYTES`). A text-only namespace pays none of that, but the cap is the same, so tiering stops at about 90,000 rows. `pick` in `indexer.rs` never merges past that cap.
+- **Measurement.** A read-only release server pinned to cores 0 to 5 in an 8 GiB scope, clients on cores 6 and 7, the first 100 NQ test queries (limit 10 and 50, id only), and the shapes BM25 (`Sum` of both fields) and boost (`+ 0.05 * popularity`). One discarded pass, then three timed passes of 500 queries per cell, medians reported. `perf stat` counted instructions and cycles on the server PID. The load average on the shared VM was 2 to 7, so wall-clock q/s moved by 20 percent between runs of the same store; instructions and cycles are the signal. Hybrid was not measured: its vector leg dominates (H4: 165 of 170 M instructions at limit 10), and its segment count is set by the vector cap, not the text cap.
+
+### Step 1: cost against segment count
+
+Millions of instructions, then millions of cycles, per query, at 16 clients (one client is within 1 to 3 percent):
+
+| Shape | Limit | 6 seg | 12 seg | 21 seg | 31 seg | 40 seg |
+|---|---:|---:|---:|---:|---:|---:|
+| BM25 | 10 | 40.4 / 33.3 | 41.1 / 28.1 | 44.6 / 30.8 | 52.2 / 32.0 | 59.2 / 37.8 |
+| BM25 | 50 | 57.2 / 48.8 | 56.4 / 41.5 | 57.5 / 43.3 | 60.7 / 40.4 | 65.9 / 42.3 |
+| Boost | 10 | 55.3 / 44.3 | 56.7 / 40.0 | 59.4 / 41.8 | 65.6 / 42.2 | 72.4 / 46.7 |
+| Boost | 50 | 105.2 / 86.0 | 105.1 / 79.0 | 96.0 / 69.0 | 88.7 / 59.7 | 92.1 / 62.1 |
+
+- **The fit is not a line.** For BM25 limit 10, a straight line gives 35.0 M instructions fixed plus 0.57 M per segment (R² 0.95), which is 10 percent of the cost at 6 segments and 0.14 CPU-ms per segment. The data are flat from 6 to 12 segments (40.4 to 41.1), then climb (44.6, 52.2, 59.2), so the per-segment cost grows with the count, from about 0.3 M per segment between 6 and 21 to 0.8 M between 21 and 40. The per-row part cannot be split out by this sweep, because the total row count is fixed: it is the roughly 35 M instructions that do not move with the count, about 13 instructions per corpus row.
+- **Limit 50 and the boost depend less on it, and the boost at 50 goes the other way.** BM25 limit 50 is flat (57 M) from 6 to 21 segments. Boost limit 50 costs more with *fewer* segments: 105 M at 6 and 12, 89 M at 31. Fewer, larger segments leave more windows alive at that limit, so the saving per segment is paid back in scored rows. I did not chase the cause further.
+- **Cycles do not track instructions.** The 6-segment store spends fewer instructions than the 12-segment one at BM25 limit 10 (40.4 against 41.1 M) but more cycles (33.3 against 28.1 M): its instructions retire more slowly, which fits larger per-segment working sets missing cache, though I did not isolate it.
+
+### Paired comparison
+
+Three alternating rounds of the 31-, 12-, and 6-segment stores (each a fresh server), 16 clients, medians. Ratios are queries per second against the 31-segment store (main's own result at this size), with instructions and cycles per query in millions.
+
+| Shape | Limit | 31 seg q/s | 12 seg | 6 seg | Instructions 31 / 12 / 6 | Cycles 31 / 12 / 6 |
+|---|---:|---:|---:|---:|---|---|
+| BM25 | 10 | 451 | 1.07× | 0.87× | 52.2 / 41.8 / 41.3 | 32.5 / 28.0 / 34.3 |
+| BM25 | 50 | 372 | 0.89× | 0.82× | 60.6 / 57.6 / 59.7 | 40.2 / 41.8 / 49.1 |
+| Boost | 10 | 359 | 1.11× | 0.92× | 65.5 / 57.3 / 56.9 | 41.7 / 38.3 / 45.9 |
+| Boost | 50 | 247 | 0.81× | 0.75× | 88.5 / 107.2 / 109.0 | 58.9 / 78.1 / 87.2 |
+
+### Exactness
+
+The ordered ids and `$dist` values of all 100 queries hash identically at every segment count, in each of the four shapes (sha256 prefixes `b091571c6f24` for BM25 limit 10, `ff2939f8f3e1` for BM25 limit 50, `2806fb47b528` for boost limit 10, `8b7c2ab52b85` for boost limit 50; these hash this round's `[id, $dist]` lists, so they differ from H3 and H4's digests). Merging does not change an answer. The 1,000 MS MARCO validations were not run, because no engine code changed.
+
+### Decision
+
+The ship bar was at least 1.3× on BM25 limit 10 at 16 clients with no shape under 0.98×. From the 31 segments main builds, the best reachable count (12) gives 1.16× in cycles and 1.07× in q/s on BM25 limit 10, and 0.81 to 0.89× on the limit-50 shapes. Going to 6 segments is slower on every shape. The only 1.3× in the data is the instruction count between the 6- and 40-segment extremes (1.47×), and a 40-segment layout is not what main builds. By the brief's rule (a fit of 1.3× or more at a count compaction could reach), Step 2 does not apply, so I did not prototype a merge policy or measure merge cost, S3 bytes rewritten, or cold first-query latency. For reference, building the 6-segment store rewrote 465,000 rows after the initial segments (3,146,468 built for 2,681,468 loaded, 17 percent extra), with the whole ingest still taking about 95 seconds.
+
+**Not a lever:** the segment count does not explain the 3× gap to Qdrant. Most of the BM25 cost (about 35 M of 40 to 60 M instructions at limit 10) is independent of it.
+
+**One finding for later:** `default_max_segment_rows` charges every namespace the vector-compaction memory per row, so text-only namespaces stop at about 90,000 rows and a 7 GiB server leaves H4's 30 to 43 segments. It makes BM25 limit 10 about 1.2× more expensive in instructions than a 12-segment layout (52 against 41 M). If that ever matters, deriving the cap from the namespace's schema (no vector means a far smaller per-row cost) is the smallest change, and it would need to be checked against limit 50 and the boost shapes, which got worse with larger segments here.
