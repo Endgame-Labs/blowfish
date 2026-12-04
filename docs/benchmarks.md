@@ -27874,3 +27874,89 @@ least once, which depends on scheduling under load. It now forces one tick-path 
 asserts that the tick state was set, then runs the same race as before. It passed 3 of 3 alone.
 
 Cleanup: the instance was terminated, and the key pair, security group, and `tmp/sf1/` prefix were deleted.
+
+## Round GR1: the warm graph's misses are neighbors whose in-neighbors the walk never ranks; no build change clears the bar (EC2; nothing ships)
+
+**Question.** RK1 showed the warm graph's misses are neighbors the walk never reaches. Why does it not reach them, and can a build or walk change reach them at a smaller `ef`? Keep line: at least 10 percent more q/s at matched recall 0.97 or 0.99, build within 1.3 times, resident memory within 10 percent.
+
+**Method.** `crates/bf-vector/examples/gr1_sweep.rs` (new; run with `--features diag`) builds the production graph in process from the NQ fixture (2,681,468 rows x 1,024, f16 cosine; 3,452 queries, exact top-10 truth), on one m7gd.2xlarge (Ubuntu 24.04 arm64), 8 build workers, v0.1.126. A hidden hook, `HotGraph::diag_walk`, runs the production walk and reports the final beam, every node scored, every neighbor seen, and every node expanded. The sweep is RK1's: recall@10 at shortlist 30 with the exact f16 rerank, single-thread walk plus rerank CPU (best of three passes), and an 8-thread throughput over the same queries. Every variant is a separate build on the same box. The matched-recall figures interpolate linearly between sweep points.
+
+### Step 1: where the misses are (production build, 153.6 s: pass 1 95.4 s, pass 2 44.9 s)
+
+Recall@10 against `ef`: 0.9452 at 32, 0.9626 at 48, 0.9727 at 64, 0.9829 at 96, 0.9864 at 128, 0.9903 at 200, and 0.9947 at 363. Walk plus rerank costs 259 us at recall 0.95 (`ef` 36), 332 us at 0.97 (`ef` 57), and 743 us at 0.99 (`ef` 189).
+
+Every missed true neighbor, classified by what the walk did (missed: 1,290 at `ef` 48, 602 at 94, and 184 at 363, of 34,520):
+
+| Why it was missed | `ef` 48 | `ef` 94 | `ef` 363 |
+|---|---:|---:|---:|
+| (a) unreachable: no in-edges | 0 | 0 | 0 |
+| In the beam but cut by the exact rerank | 0.1% | 0.3% | 1.1% |
+| Scored, then evicted from the beam | 0 | 0 | 0 |
+| Seen, rejected by the one-bit screen | 0.6% | 0 | 0.5% |
+| (c) unseen; an in-neighbor was scored but dropped from the beam before it was expanded | 41.2% | 44.4% | 53.8% |
+| (b) unseen; no in-neighbor was ever scored | 58.1% | 55.3% | 44.6% |
+
+- **Nothing is unreachable and nothing stops early.** The walk expands `ef` plus about 8 nodes and ends because the whole beam is expanded. A missed neighbor has a normal in-degree (31.6 to 36.9, against a mean of 35.5): none of its in-neighbors ranked among the `ef` nodes closest to the query.
+- **In-degree** (all links): mean 35.5, p1 14, p10 21, p50 32, p90 52. In-degree 0 to 2 is 0.01 percent of nodes (0.03 percent without the two ring links), 3 to 5 is 0.05 percent, 6 to 11 is 0.43 percent, 12 to 23 is 16.6 percent, 24 to 47 is 68.2 percent, and 48 or more is 14.8 percent. One node has in-degree 767,614 (29 percent of the nodes list it). Mean out-degree is 35.5 of 48, and 16.4 percent of rows are full, so 12.5 slots per node are unused.
+- **Misses concentrate only mildly at low in-degree, and not in the tail.** Miss rate by in-degree (without ring links) at `ef` 94: 4.5 percent at 6 to 11 (0.25 percent of the true neighbors), 2.6 percent at 12 to 23, 1.65 percent at 24 to 47, and 1.24 percent at 48 or more. At `ef` 363: 3.4, 1.0, 0.47, and 0.27 percent. No node of in-degree 0 was ever a miss. Nodes below in-degree 24 are 17 percent of the true neighbors and 26 to 31 percent of the misses.
+- **SQ8 is not the limit.** Steering the walk by exact f16 distances instead of SQ8 gives the same recall (`ef` 48: 0.9673 and 0.9664; 94: 0.9832 and 0.9832; 200: 0.9917 and 0.9917).
+- **The queries are why the walk needs a wide beam.** The same graph with 300 corpus rows as queries (truth by brute force, the row itself excluded) reads 0.9847 at `ef` 32, 0.9900 at 64, and 0.9960 at 200, against NQ's queries at 0.9478, 0.9727, and 0.9894. A document query reaches 0.99 at `ef` 64; an NQ question needs `ef` 190. The 10th neighbor sits at cosine distance 0.37 for a document and 0.44 for an NQ question. The graph is built from document-to-document searches, so the in-edges of a true neighbor come from nodes near it, not from nodes near an off-manifold query.
+- **`effort.rs`.** PL2's server settled at `ef` 94 with recall 0.963 against IVF 48's 0.951, 0.012 above IVF. Here the recall slope near there is 0.0004 per `ef`, so an `ef` that only just matched IVF would be about 60, and walk plus rerank at `ef` 60 is about 345 us against 453 us at 94 (24 percent less). The controller's step-down rule (a lower bound above -0.002 at WINDOW 512) cannot step down until the graph is about 0.009 above IVF, which is the calibration margin the 17:30 advisor note describes. That is policy and not reach, so I did not change it in step 2. The server run in the follow-up below did not reproduce `ef` 94.
+
+### Step 2: build variants, paired on the same box
+
+Each variant changed only construction. Build-to-build spread matters here: two production builds read 332 and 327 us at recall 0.97 (`ef` 57, 57) and 743 and 767 us at 0.99 (`ef` 189, 210). A second build of the best-looking variant (bridge 1.0, 4 edges) reads 332 and 785 us, against 298 and 655 us for its first build. Treat differences under about 5 percent as noise.
+
+| Build | Build s | `ef` / us at 0.97 | `ef` / us at 0.99 | Mean out-degree |
+|---|---:|---:|---:|---:|
+| production (two builds) | 153.6, 151.7 | 57 / 332, 57 / 327 | 189 / 743, 210 / 767 | 35.5 |
+| reverse edges into every node's spare slots | 157.5 | 62 / 349 | 235 / 888 | 37.5 |
+| the same for nodes with in-degree below 24 | 156.4 | 60 / 327 | 193 / 736 | 36.0 |
+| second pass at beam 48 (was 24) | 176.8 | 52 / 310 | 196 / 775 | 40.7 |
+| third pass fills spare slots from a beam-32 walk | 182.8 | 53 / 313 | 170 / 684 | 48.5 |
+| the same at beam 64 | 202.1 | 52 / 309 | 173 / 697 | 48.9 |
+| bridge pass, sigma 1.0, 4 edges, skip 2 (two builds) | 185.9, 194.6 | 52 / 298, 57 / 332 | 171 / 655, 199 / 785 | 39.3 |
+| the same at sigma 0.5, 1.5, 2.0, and 3.0 | 212.4*, 191.0, 193.7, 196.5 | 57 / 329, 54 / 328, 54 / 323, 55 / 331 | 192 / 757, 192 / 759, 197 / 788, 179 / 736 | 39.3 |
+| the same at 8 edges, and at skip 0 | 189.5, 186.6 | 55 / 325, 56 / 323 | 180 / 734, 190 / 765 | 42.0 |
+
+\* This build ran while I compiled on the same box, so its times are inflated; its recalls are not.
+
+- **Reverse edges** fill the spare slots with the nodes that list a node but are not listed back. They change nothing at low `ef` and hurt at 0.99 when applied to every node (235 against 189). This is the advisor's reach audit in its simplest form, and it fails the diagnosis too: the in-neighbors of a missed neighbor are plentiful (35), they are just not near the query.
+- **A wider second beam** buys 6 percent at 0.97 and nothing at 0.99, for 1.15 times the build.
+- **Filling spare slots** with the nearest nodes a third walk finds is the one variant that moves both points the same way, in two builds: 5 to 7 percent at 0.97 and 8 to 9 percent at 0.99 against the production mean (330 and 755 us), for 1.19 times the build (1.32 times at beam 64, over the 1.3 line). Resident memory is unchanged (the link rows are fixed-width), but it is under the 10 percent line.
+- **Bridges toward a perturbed copy of each point** (the advisor's off-manifold idea, built as a third pass that gives each point extra in-edges from the nodes nearest a noised copy of it) are noise: one lucky build looked 10 and 13 percent better, and its repeat and the six other settings read 0 to 4 percent either way. Isotropic noise does not look like an NQ question.
+- The advisors' **in-degree-weighted alpha** and low-in-degree bridges target the tail that the diagnosis found empty (0.04 percent of nodes under in-degree 6, none of them a miss), so I did not build them.
+
+**Decision.** No variant raises q/s at matched recall by 10 percent, so nothing ships: no engine change, no format change (the graph is in memory and rebuilt, so any change would have rebuilt on its own), no CHANGELOG line. The in-process figures overstate an HTTP gain: at PL2's 3,521 q/s on six cores a query costs about 1.7 ms of server CPU, against 0.45 ms for the walk and rerank in process, so even a 10 percent cheaper walk would be a few percent of q/s. I did not run the paired HTTP measurement for that reason.
+
+**What would move it:** a graph that knows the query distribution. The control shows the gap is the query side, and a per-namespace replay bank of real queries (the controller already keeps 512) could steer a third pass the way RoarGraph does, but a held-out test needs far more queries than the 3,452 here, and a bank of that size does not exist at build time.
+
+**Kept:** `gr1_sweep` (the miss classification, the in-distribution control, the exact-steering control, and the `ef` sweep) and the `HotGraph::diag_walk` hooks, behind the `bf-vector` feature `diag`. The variant builds are in commit 5a81aea and were removed from the library afterward.
+
+Cost of steps 1 and 2: one m7gd.2xlarge on demand for about 1.3 hours.
+
+### Follow-up: verified-cover pruning, and an effort controller that reads more evidence
+
+The coordinator added two items after step 1 (its notes reached me after I had run the reverse-edge and wide-beam tests). Both ran on a second m7gd.2xlarge. Neither ships; the code is in commit bdeba3e and was reverted in the next commit.
+
+**Verified-cover pruning** (the advisor's 2-hop idea). In the second pass, `Work::prune` lets a pick occlude a candidate only when the pick itself links to the candidate; a candidate whose occluder has no edge to it survives, which fills spare slots with edges the occlusion rule wrongly called redundant. A pick whose list is being written counts as covering, so no two points wait on each other's lists. Three builds, paired with one production build on the same box:
+
+| Build | Build s | `ef` / us at 0.97 | `ef` / us at 0.99 | Mean out-degree |
+|---|---:|---:|---:|---:|
+| production | 145.1 | 57 / 297 | 207 / 736 | 35.5 |
+| verified cover, three builds | 156.0, 151.3, 153.1 | 56 / 303, 58 / 310, 55 / 300 | 174 / 660, 195 / 724, 193 / 718 | 38.7 |
+
+At 0.97 it is 2 percent slower (mean 304 us against 297); at 0.99 it is 5 percent faster (mean 701 against 736, and 7 percent against the first instance's production mean of 755). That is under the 10 percent line, and it is inside the spread between builds that a single lucky draw (660 us) shows. Resident memory is unchanged, and the build is 1.04 to 1.08 times (pass 2 takes 6 to 10 s longer). The advisor expected 1.33 to 1.43 times; the sibling test (filling every spare slot, `fill-32`) already showed that more edges do not buy that much, because the cost of a hop grows with its degree.
+
+**An effort controller that reads more evidence.** The step-down rule needs a lower bound above -0.002 at 1.96 standard errors, and at 512 samples (standard error 0.0055) that is a gap of 0.0088 over IVF. The change gave a step *below* a serving effort a window of eight windows (4,096 samples, the replay bank, so `BANK` derives from it): the same bound, with a standard error of 0.002, so a graph 0.004 above IVF passes more than twice as often, and a deficit of 0.0104 or 0.0032 is still accepted no more than 1 and 5 times in 100 windows. Every G32 test passes, and the step-below test is rewritten for the deeper window (the effort tests pass: 14 of 14). Real NQ, base against change, on the fixture's file store copy (format 4, v0.1.126), `BLOWFISH_ANN_NPROBE` 48, server on CPUs 0 to 5, four closed-loop clients on CPUs 6 and 7 for about 20 minutes (the finished graph swaps in about 14 minutes after the first query, and the replay settles in 5 more), then `bench/nq/measure.py` at top 10, eventual consistency:
+
+| Arm | Serving `ef` | Recall@10 against exact | Last paired window, graph / IVF (samples) | p50 / p90 ms | q/s at 1 / 4 / 16 clients |
+|---|---:|---:|---|---|---|
+| base (main 5b2f418) | 60 | 0.9626 | 0.9707 / 0.9588 (393) | 0.7 / 0.8 | 1,463 / 5,270 / 6,872 |
+| deep step-down window | 60 | 0.9625 | 0.9582 / 0.9491 (55) | 0.7 / 0.8 | 1,465 / 5,324 / 8,297 |
+
+The same change-arm server measured again twice at the same `ef` read 6,784 and 7,780 q/s at 16 clients, so a 10 percent swing at 16 clients is run-to-run noise and the table shows no difference. Both arms followed the same path: the first-pass graph was accepted at `ef` 60 on its first look (32 samples); the finished graph stepped down to 48 (window 0.969 against IVF's 0.958); a trial at 43 was rejected (0.951 against 0.958); and the 48 and 60 rungs were re-tested back and forth around parity (48: 0.958 against 0.959). So on this fixture **PL2's `ef` 94 did not reproduce**: v0.1.126 serves 48 to 60, and the gap above IVF at the serving rung is the rung spacing (a step is 0.8 to 0.9 times, and the recall between 43 and 48 moves 0.007) and not the confidence bound. The deeper window never had a rung to unlock. I did not ship it: it changes nothing here, it makes a namespace whose bank holds fewer than 4,096 queries (vectors over about 1,100 dimensions) wait for live samples to step down, and the PL2 setting (S3 store, 12 GiB cgroup, strong reads) that produced 94 is not one I could rebuild in the time. If PL2's 94 returns, this is the change to try first.
+
+**Not run.** Two coordinator notes arrived too late for the time box: excluding the entry node from pruned lists (it sits in 29 percent of lists, but the walk marks it visited before reading any edges, so its slot costs no query time and the slot is not binding at mean degree 35.5) with random-anchor second-pass starts, and a second chance for evicted bridges (class (c) above, 44 to 54 percent of the misses, which `gr1_sweep --diag` already counts, so a walk prototype can be measured against it).
+
+Cost of the follow-up: a second m7gd.2xlarge for about 1.25 hours (about $0.65); both instances are terminated, and the key pairs and security groups are deleted. Nothing was written to the bucket.

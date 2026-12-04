@@ -5,6 +5,8 @@
 //! defines a bucket format. Construction runs on the caller's rayon pool.
 mod binary;
 mod builder;
+#[cfg(feature = "diag")]
+mod diag;
 mod navigation;
 mod quant;
 mod stitch;
@@ -12,6 +14,8 @@ mod vamana;
 mod vectors;
 use crate::{Error, Result, RoaringBitmap, rabitq};
 pub use builder::HotGraphBuilder;
+#[cfg(feature = "diag")]
+pub use diag::DiagWalk;
 pub use quant::dot_i8;
 use rayon::prelude::*;
 use std::sync::{

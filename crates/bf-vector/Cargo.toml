@@ -8,6 +8,8 @@ repository.workspace = true
 [features]
 # Test-only: `downgrade_layout`, which writes the row-major layout an older release used.
 legacy-fixtures = []
+# Measurement only: the warm graph's adjacency and a walk that reports what it touched (Round GR1).
+diag = []
 
 [dependencies]
 parking_lot = "=0.12.5"
@@ -27,3 +29,7 @@ bf-vector = { path = ".", features = ["legacy-fixtures"] }
 hnsw_rs = "=0.3.5"
 proptest = "=1.12.0"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
+
+[[example]]
+name = "gr1_sweep"
+required-features = ["diag"]
