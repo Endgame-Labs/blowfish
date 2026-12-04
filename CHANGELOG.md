@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.130] - 2026-12-03
+
 ### Changed
 
 - **Filtered vector queries and scalar or string projections can use the typed warm-graph path.** It writes the winners' values directly into response bytes and accepts up to eight named attributes. Filtered traffic keeps its graph warm, and graph search, hydration, and tail scoring share a CPU-worker dispatch. In the SF2b NB1 rerun, `bucket < 50`, `lang = de`, and the unfiltered `["bucket","lang"]` projection improved by 11.5%, 4.0%, and 12.0% at 16 clients. Unfiltered `["id"]` was 10.2% slower with a wider independently calibrated beam and 4.9% faster at matched `ef=232`. `blowfish_typed_queries_total{shape}` counts typed answers. See [Round SF2](docs/benchmarks.md).
@@ -937,7 +939,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.129...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.130...HEAD
+[0.1.130]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.130
 [0.1.129]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.129
 [0.1.128]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.128
 [0.1.127]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.127
