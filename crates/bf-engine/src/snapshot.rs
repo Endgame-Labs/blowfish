@@ -156,6 +156,7 @@ impl OpenHint {
             only_text_ids: true,
             filters: Vec::new(),
         };
+        let outer = crate::indexed::Outer::of(request);
         for q in request
             .queries
             .as_deref()
@@ -191,10 +192,11 @@ impl OpenHint {
                 }
                 None => {}
             }
-            let text_ids = crate::indexed::text_ids_only(q);
+            let text_ids = crate::indexed::ids_only(q, outer);
             hint.only_text_ids &= text_ids;
             hint.docs |= !text_ids
-                && (q.include_attributes.is_some()
+                && (outer.groups
+                    || q.include_attributes.is_some()
                     || q.exclude_attributes.is_some()
                     || q.compute_attributes.is_some()
                     || q.filters.is_some());

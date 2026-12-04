@@ -162,6 +162,7 @@ async fn execute_body(
         result
     }
     .shared();
+    let outer = Outer::of(request);
     let mut candidates = result_state(state);
     // Subqueries (for example the ANN and BM25 halves of a hybrid query) read independent
     // files, so they run concurrently. Results merge in request order.
@@ -179,27 +180,12 @@ async fn execute_body(
                         text_clauses(rank, &mut text);
                     }
                     if text.is_empty() {
-                        prepare(
-                            store,
-                            state,
-                            q,
-                            config,
-                            force_exact,
-                            request.queries.is_none(),
-                        )
-                        .await
+                        prepare(store, state, q, config, force_exact, outer).await
                     } else {
                         let mut prepared = state.clone();
                         let stats = statistics.await?;
                         prepared.corpus = stats.corpus;
-                        let work = prepare(
-                            store,
-                            &prepared,
-                            q,
-                            config,
-                            force_exact,
-                            request.queries.is_none(),
-                        );
+                        let work = prepare(store, &prepared, q, config, force_exact, outer);
                         if (stats.shadowed.is_some() || stats.tail.is_some())
                             && let Some(mut context) = crate::read_cache::context()
                         {
@@ -357,7 +343,7 @@ async fn prepare(
     q: &QueryRequest,
     config: &EngineConfig,
     force_exact: bool,
-    narrow_columns: bool,
+    outer: Outer,
 ) -> Result<NamespaceState, ApiError> {
     let no_per = q.limit.as_ref().and_then(Limit::per).is_none();
     let threshold = if matches!(q.rank_by, Some(RankBy::Bm25 { .. })) && no_per {
@@ -404,7 +390,7 @@ async fn prepare(
         && !(state.metric == DistanceMetric::CosineDistance && vector.iter().all(|x| *x == 0.0))
     {
         let k = q.total().unwrap_or(10) + q.offset;
-        let columns = projection_columns(state, q, narrow_columns);
+        let columns = projection_columns(state, q, outer);
         if let Some((scores, docs)) =
             crate::ann::search(store, state, q, attribute, vector, config, k, &columns).await?
         {
@@ -453,7 +439,7 @@ async fn prepare(
                 q,
                 config,
                 force_exact,
-                narrow_columns,
+                outer,
                 None,
                 Some(GlobalSum {
                     segments,
@@ -477,7 +463,7 @@ async fn prepare(
             q,
             config,
             force_exact,
-            narrow_columns,
+            outer,
             threshold.as_deref(),
             None,
         )
@@ -522,7 +508,7 @@ async fn prepare(
                                 &q,
                                 &config,
                                 force_exact,
-                                narrow_columns,
+                                outer,
                                 threshold.as_deref(),
                                 None,
                             ),
@@ -554,7 +540,7 @@ async fn prepare(
         q,
         config,
         force_exact,
-        narrow_columns,
+        outer,
         threshold.as_deref(),
         None,
     )
@@ -566,11 +552,7 @@ async fn prepare(
     trim_candidates(&mut out, q);
     Ok(out)
 }
-fn projection_columns(
-    state: &NamespaceState,
-    q: &QueryRequest,
-    narrow_columns: bool,
-) -> BTreeSet<String> {
+fn projection_columns(state: &NamespaceState, q: &QueryRequest, outer: Outer) -> BTreeSet<String> {
     let mut columns: BTreeSet<String> = state
         .schema
         .iter()
@@ -602,12 +584,13 @@ fn projection_columns(
         && q.exclude_attributes.is_none()
         && q.compute_attributes.is_none()
         && q.limit.as_ref().and_then(Limit::per).is_none()
+        && !outer.groups
     {
         match &q.filters {
             // Scoring already supplied distances: only the projected attributes need reading
             // (a top-10 query naming `id` used to parse every text column of its results).
             None => columns.retain(|name| projected.contains(name)),
-            Some(filter) if narrow_columns && q.extra.is_empty() => {
+            Some(filter) if outer.narrow && q.extra.is_empty() => {
                 // The filter needs its attributes' document values too.
                 let mut needed = BTreeSet::new();
                 filter_columns(filter, &mut needed);
@@ -628,7 +611,7 @@ async fn prepare_one(
     q: &QueryRequest,
     config: &EngineConfig,
     force_exact: bool,
-    narrow_columns: bool,
+    outer: Outer,
     threshold: Option<&Floors>,
     sum: Option<GlobalSum>,
 ) -> Result<NamespaceState, ApiError> {
@@ -641,7 +624,7 @@ async fn prepare_one(
         },
     ) = &q.rank_by
     else {
-        return prepare_scalar(store, state, q, threshold, sum).await;
+        return prepare_scalar(store, state, q, outer, threshold, sum).await;
     };
     if state.metric == DistanceMetric::CosineDistance && vector.iter().all(|x| *x == 0.0) {
         return snapshot::materialize(store, state).await;
@@ -651,7 +634,7 @@ async fn prepare_one(
     let k = q.total().unwrap_or(10) + q.offset;
     let mut out = result_state(state);
     let mut scores = BTreeMap::new();
-    let columns = projection_columns(state, q, narrow_columns);
+    let columns = projection_columns(state, q, outer);
     for seg in &state.segments {
         let file = seg.files.get(&format!("annv2:{attribute}"));
         let (allowed, index, ids) = tokio::try_join!(
@@ -1036,26 +1019,51 @@ impl Floors {
 /// ID indexes above this size are not read whole by BM25 queries.
 pub(crate) const RANGED_IDS_BYTES: u64 = 128 << 10;
 /// A plain BM25 query whose response needs only IDs and scores.
-pub(crate) fn text_ids_only(q: &QueryRequest) -> bool {
+fn text_ids_only(q: &QueryRequest, outer: Outer) -> bool {
     (matches!(q.rank_by, Some(RankBy::Bm25 { .. })) || max_of_text(q.rank_by.as_ref()))
-        && ids_response(q)
+        && ids_response(q, outer)
+}
+/// What the request around a leg needs from the leg's candidate documents. A single query is its
+/// own request. A multi-query request's top-level merge (`rerank_by` with `limit.per`) reads
+/// attributes of every candidate, which no leg's own projection names.
+#[derive(Clone, Copy)]
+pub(crate) struct Outer {
+    /// The filter of a leg may narrow its columns (only a single query has no outer merge).
+    pub(crate) narrow: bool,
+    /// The outer merge groups rows by attributes read from the candidate documents.
+    pub(crate) groups: bool,
+}
+impl Outer {
+    pub(crate) fn of(request: &QueryRequest) -> Self {
+        let multi = request.queries.is_some();
+        Self {
+            narrow: !multi,
+            groups: multi && request.limit.as_ref().and_then(Limit::per).is_some(),
+        }
+    }
+}
+/// The one IDs-only decision of a leg: the winners are hydrated without any attribute column.
+/// Execution and the cold open's prefetch hint both call it, so neither warms what the other skips.
+pub(crate) fn ids_only(q: &QueryRequest, outer: Outer) -> bool {
+    text_ids_only(q, outer) || sum_text_ids_only(q, outer)
 }
 /// A `Sum` of BM25 clauses and nothing else (no bonus filter, attribute term, or distance) whose
 /// response needs only IDs and scores: the winners are hydrated without any attribute column.
-fn sum_text_ids_only(q: &QueryRequest) -> bool {
+fn sum_text_ids_only(q: &QueryRequest, outer: Outer) -> bool {
     sum_text::sum_of_text(q.rank_by.as_ref())
         && sum_text::shape_of(q.rank_by.as_ref())
             .is_some_and(|s| s.bonuses.is_empty() && s.docs.is_empty() && s.dist.is_none())
-        && ids_response(q)
+        && ids_response(q, outer)
 }
 /// A response of IDs and scores alone: no attribute, filter, exclusion, computed value, or grouping.
-fn ids_response(q: &QueryRequest) -> bool {
+fn ids_response(q: &QueryRequest, outer: Outer) -> bool {
     let ids = match &q.include_attributes {
         None | Some(IncludeAttributes::All(false)) => true,
         Some(IncludeAttributes::Names(names)) => names.iter().all(|name| name == "id"),
         _ => false,
     };
-    ids && q.filters.is_none()
+    ids && !outer.groups
+        && q.filters.is_none()
         && q.exclude_attributes.is_none()
         && q.compute_attributes.is_none()
         && q.limit.as_ref().and_then(Limit::per).is_none()
@@ -1894,6 +1902,7 @@ async fn prepare_scalar(
     store: &Storage,
     state: &NamespaceState,
     q: &QueryRequest,
+    outer: Outer,
     threshold: Option<&Floors>,
     global: Option<GlobalSum>,
 ) -> Result<NamespaceState, ApiError> {
@@ -1928,7 +1937,7 @@ async fn prepare_scalar(
         })
         .map(|(name, _)| name.clone())
         .collect();
-    if text_ids_only(q) || sum_text_ids_only(q) {
+    if ids_only(q, outer) {
         columns.clear();
     }
     for clause in &clauses {
@@ -2167,16 +2176,57 @@ mod rank_key_tests {
         let mut none = default.clone();
         none.include_attributes = Some(IncludeAttributes::All(false));
         for narrow in [false, true] {
-            assert!(projection_columns(&state, &none, narrow).is_empty());
-            assert!(projection_columns(&state, &default, narrow).is_empty());
+            assert!(
+                projection_columns(
+                    &state,
+                    &none,
+                    Outer {
+                        narrow,
+                        groups: false
+                    }
+                )
+                .is_empty()
+            );
+            assert!(
+                projection_columns(
+                    &state,
+                    &default,
+                    Outer {
+                        narrow,
+                        groups: false
+                    }
+                )
+                .is_empty()
+            );
             assert_eq!(
-                projection_columns(&state, &default, narrow),
-                projection_columns(&state, &named, narrow)
+                projection_columns(
+                    &state,
+                    &default,
+                    Outer {
+                        narrow,
+                        groups: false
+                    }
+                ),
+                projection_columns(
+                    &state,
+                    &named,
+                    Outer {
+                        narrow,
+                        groups: false
+                    }
+                )
             );
         }
         named.include_attributes = Some(IncludeAttributes::Names(vec!["id".into(), "text".into()]));
         assert_eq!(
-            projection_columns(&state, &named, true),
+            projection_columns(
+                &state,
+                &named,
+                Outer {
+                    narrow: true,
+                    groups: false
+                }
+            ),
             BTreeSet::from(["text".into()])
         );
     }
