@@ -426,7 +426,7 @@ struct Entry {
     stitched: Mutex<Vec<Arc<stitched::Stitched>>>,
 }
 
-/// The node list of one filter mask for the filtered scan.
+/// Prepared nodes and optional packed sign codes for one filter mask's filtered scan.
 ///
 /// The cache that holds these (`MaskCache`) keys on the mask's `Arc` pointer, so it relies on a
 /// mask never being changed in place: every mask must be a new `Arc`, and a mask that may be cached
@@ -496,9 +496,16 @@ impl Entry {
             let bytes = allowed.len() * size_of::<u32>() as u64 + size_of::<ScanMask>() as u64;
             let cap = (bf_alloc::memory_limit_bytes().saturating_mul(4) / 5)
                 .saturating_sub(FOREGROUND.load(Ordering::Acquire));
-            let charge = Reservation::new(bytes, cap)?;
+            let code_bytes = self.graph.scan_code_bytes(allowed.len());
+            let (charge, pack) = if code_bytes > 0
+                && let Some(charge) = Reservation::new(bytes + code_bytes, cap)
+            {
+                (charge, true)
+            } else {
+                (Reservation::new(bytes, cap)?, false)
+            };
             Some(ScanMask {
-                rows: self.graph.scan_rows(allowed),
+                rows: self.graph.scan_rows_with_codes(allowed, pack),
                 _charge: charge,
             })
         })
@@ -532,6 +539,29 @@ impl<V> MaskCache<V> {
             }),
         }
     }
+    /// Drop the values and sightings of masks that no longer exist, moving the values to `dead`
+    /// so the caller frees them outside the lock. Pruning first also keeps a dead entry from
+    /// matching a new mask allocated at the same address.
+    fn prune(inner: &mut MaskCacheInner<V>, dead: &mut Vec<Arc<V>>) {
+        let mut i = 0;
+        while i < inner.values.len() {
+            if inner.values[i].0.strong_count() == 0 {
+                dead.extend(inner.values.remove(i).map(|(_, v)| v));
+            } else {
+                i += 1;
+            }
+        }
+        inner.seen.retain(|w| w.strong_count() != 0);
+    }
+    /// Release the charge of values whose masks are gone, for the periodic sweep: a cache nobody
+    /// asks any more would otherwise keep them until its next `get`.
+    fn sweep(&self) {
+        let mut dead = Vec::new();
+        Self::prune(
+            &mut self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut dead,
+        );
+    }
     /// The value for `allowed`, holding at most `capacity` values. `None` means the caller takes
     /// the plain path: the mask is new, or `build` refused.
     fn get(
@@ -541,16 +571,17 @@ impl<V> MaskCache<V> {
         build: impl FnOnce() -> Option<V>,
     ) -> Option<Arc<V>> {
         let key = Arc::as_ptr(allowed);
+        // Values of dropped masks leave on the way in, hit or miss, and are freed after the lock.
+        let mut dead = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune(&mut inner, &mut dead);
             if let Some(pos) = inner.values.iter().position(|(w, _)| w.as_ptr() == key) {
                 let entry = inner.values.remove(pos).unwrap();
                 let value = entry.1.clone();
                 inner.values.push_back(entry);
                 return Some(value);
             }
-            inner.values.retain(|(w, _)| w.strong_count() != 0);
-            inner.seen.retain(|w| w.strong_count() != 0);
             match inner.seen.iter().position(|w| w.as_ptr() == key) {
                 Some(pos) => {
                     inner.seen.remove(pos);
@@ -1231,6 +1262,7 @@ impl Cache {
         };
         for entry in ready {
             stitched::sweep(&entry);
+            entry.scan_masks.sweep();
         }
     }
     fn prune_locked(

@@ -6,6 +6,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **Writes with up to 320 KiB of encoded WAL payload now commit in one conditional object-store PUT.** Shut down older readers and writers before starting a writable server against the shared bucket. Any writable startup with this release raises the bucket format marker to 7, even if the server never receives a write. The new reader accepts older WAL slots. Earlier releases since v0.1.14 refuse to open a generation 7 bucket, including after checkpointing and GC redact all version 4 slots. After a writable startup, rolling back to an older release requires restoring a pre-upgrade backup compatible with that release.
 
+## [0.1.132] - 2026-12-04
+
+### Changed
+
+- **Repeated warm vector filters pack sign codes for four-row NEON scans on AArch64.** The scan keeps the same shortlist and tie order. A walk stop that bought 1.02× on a broad filter was tried and dropped for its recall cost. In the F5 same-box runs, NB1 throughput at 16 clients rose 36% for `bucket < 50` and 18% for `lang = de`, with the stop included. Dead filter masks now release their memory promptly. See [Round F5](docs/benchmarks.md#round-f5--warm-filtered-vector-search-on-nb1-ec2).
+
 ## [0.1.131] - 2026-12-04
 
 ### Changed
@@ -947,7 +953,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.131...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.132...HEAD
+[0.1.132]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.132
 [0.1.131]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.131
 [0.1.130]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.130
 [0.1.129]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.129
