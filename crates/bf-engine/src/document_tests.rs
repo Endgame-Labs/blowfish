@@ -358,6 +358,52 @@ async fn idfilter_rejects_absent_ids_without_opening_the_id_list() {
 }
 
 #[tokio::test]
+async fn winners_of_a_consecutive_run_take_their_ids_without_reading_the_documents() {
+    let store = Storage::open(&StorageConfig {
+        url: "memory://".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (schema, docs) = input(700);
+    let mut segment = build_with(
+        &store,
+        "t",
+        &schema,
+        DistanceMetric::CosineDistance,
+        &docs,
+        BTreeMap::new(),
+        0,
+        1,
+    )
+    .await
+    .unwrap();
+    let first = segment.consecutive_ids_from.expect("a consecutive run");
+    let rows: RoaringBitmap = [0, 5, 255, 256, 699].into_iter().collect();
+    let none = BTreeSet::new();
+    // The documents file holds the ID column too: reading it is the answer to compare with.
+    let read = projected_rows(&store, &segment, &rows, Some(&none))
+        .await
+        .unwrap();
+    segment.files.get_mut("docs").unwrap().key = "deliberately-unreadable-docs".into();
+    let computed = projected_rows(&store, &segment, &rows, Some(&none))
+        .await
+        .unwrap();
+    assert_eq!(computed.len() as u64, rows.len());
+    for (row, doc) in &computed {
+        assert_eq!(doc["id"], json!(first + u64::from(*row)));
+    }
+    assert_eq!(computed, read);
+    // A row outside the segment is corrupt, not an invented ID.
+    let outside: RoaringBitmap = [700].into_iter().collect();
+    assert!(
+        projected_rows(&store, &segment, &outside, Some(&none))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn compressed_block_corruption_fails_before_decode() {
     let store = Storage::open(&StorageConfig {
         url: "memory://".into(),

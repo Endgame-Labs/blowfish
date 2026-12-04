@@ -1037,14 +1037,25 @@ impl Floors {
 pub(crate) const RANGED_IDS_BYTES: u64 = 128 << 10;
 /// A plain BM25 query whose response needs only IDs and scores.
 pub(crate) fn text_ids_only(q: &QueryRequest) -> bool {
+    (matches!(q.rank_by, Some(RankBy::Bm25 { .. })) || max_of_text(q.rank_by.as_ref()))
+        && ids_response(q)
+}
+/// A `Sum` of BM25 clauses and nothing else (no bonus filter, attribute term, or distance) whose
+/// response needs only IDs and scores: the winners are hydrated without any attribute column.
+fn sum_text_ids_only(q: &QueryRequest) -> bool {
+    sum_text::sum_of_text(q.rank_by.as_ref())
+        && sum_text::shape_of(q.rank_by.as_ref())
+            .is_some_and(|s| s.bonuses.is_empty() && s.docs.is_empty() && s.dist.is_none())
+        && ids_response(q)
+}
+/// A response of IDs and scores alone: no attribute, filter, exclusion, computed value, or grouping.
+fn ids_response(q: &QueryRequest) -> bool {
     let ids = match &q.include_attributes {
         None | Some(IncludeAttributes::All(false)) => true,
         Some(IncludeAttributes::Names(names)) => names.iter().all(|name| name == "id"),
         _ => false,
     };
-    (matches!(q.rank_by, Some(RankBy::Bm25 { .. })) || max_of_text(q.rank_by.as_ref()))
-        && ids
-        && q.filters.is_none()
+    ids && q.filters.is_none()
         && q.exclude_attributes.is_none()
         && q.compute_attributes.is_none()
         && q.limit.as_ref().and_then(Limit::per).is_none()
@@ -1917,7 +1928,7 @@ async fn prepare_scalar(
         })
         .map(|(name, _)| name.clone())
         .collect();
-    if text_ids_only(q) {
+    if text_ids_only(q) || sum_text_ids_only(q) {
         columns.clear();
     }
     for clause in &clauses {

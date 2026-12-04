@@ -1643,8 +1643,20 @@ pub(crate) async fn projected_rows_with(
     if rows.is_empty() {
         return Ok(BTreeMap::new());
     }
+    // A consecutive run holds the ID `first + row` at each row, so the winners' IDs need no read at
+    // all; otherwise a stage's derived row-to-ID map may hold them.
     let staged_ids = (!bypass)
         .then(|| {
+            if let Some(first) = segment.consecutive_ids_from {
+                return rows
+                    .iter()
+                    .map(|row| {
+                        (row < segment.row_count)
+                            .then(|| first.checked_add(u64::from(row)))
+                            .flatten()
+                    })
+                    .collect::<Option<Vec<u64>>>();
+            }
             let file = segment.files.get("ids")?;
             crate::local_ann::staged_row_ids(&file.key, rows)
         })
