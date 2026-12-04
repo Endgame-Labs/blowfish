@@ -5147,6 +5147,268 @@ async fn broad_filtered_walk_recovers_when_the_first_beam_has_no_matches() {
     assert!(e.shutdown(Duration::from_secs(5)).await);
 }
 
+/// The graph rows of `held` outside the first `ef` candidates for `vector`: a mask that a walk of
+/// beam `ef` finds nothing in, taking `count` of them.
+fn mask_beyond_first_beam(held: &Entry, vector: &[f32], ef: usize, count: usize) -> RoaringBitmap {
+    let (first, _) = held
+        .graph
+        .candidates(vector, ef, ef, None, &mut held.graph.scratch())
+        .unwrap();
+    assert_eq!(first.len(), ef);
+    let denied = first.into_iter().collect::<RoaringBitmap>();
+    let mask = (0..held.graph.len() as u32)
+        .filter(|row| !denied.contains(*row))
+        .take(count)
+        .collect::<RoaringBitmap>();
+    assert_eq!(mask.len() as usize, count);
+    mask
+}
+
+/// Round SF4: `broad_scan_affordable` at each of its edges. The function reads only the counts, so
+/// the allowed totals here are numbers, not masks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broad_scan_affordable_holds_at_its_edges() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, _vectors, held, _cleanup) = typed_fixture().await;
+    let rows = held.graph.len() as u64;
+    assert!(
+        held.graph.can_scan(),
+        "the fixture's graph must be scannable"
+    );
+    let (k, beam) = (10usize, 800usize);
+    // Share: the scan takes a filter wider than one row in SCAN_FALLBACK_SHARE only.
+    let quarter = rows / SCAN_FALLBACK_SHARE as u64;
+    assert_eq!(
+        quarter * SCAN_FALLBACK_SHARE as u64,
+        rows,
+        "the fixture's rows divide by the share"
+    );
+    assert!(
+        !broad_scan_affordable(&held, quarter, k, beam),
+        "exactly 25 percent"
+    );
+    assert!(
+        !broad_scan_affordable(&held, quarter - 1, k, beam),
+        "below 25 percent"
+    );
+    assert!(
+        broad_scan_affordable(&held, quarter + 1, k, beam),
+        "just over 25 percent"
+    );
+    assert!(
+        broad_scan_affordable(&held, rows, k, beam),
+        "every row allowed"
+    );
+    // A page that cannot fill: fewer allowed rows than `k`, even when the share is wide.
+    let wide = quarter + 100;
+    assert!(
+        !broad_scan_affordable(&held, wide - 1, wide as usize, beam),
+        "live < k"
+    );
+    assert!(
+        broad_scan_affordable(&held, wide, wide as usize, beam),
+        "live == k"
+    );
+    // Budget: one beam plus the crossover beam, capped like the walk, at SCAN_ROWS_PER_BEAM each.
+    // The fixture is far smaller than any budget, so a stand-in for a larger graph checks the
+    // limit: the share test passes for any count above a quarter of the rows.
+    let budget = |k: usize, beam: usize| {
+        ((beam as f64 + WALK_BEAM_PER_ROW * k as f64 * SCAN_SHARE as f64).min(WALK_BEAM_MAX as f64)
+            * SCAN_ROWS_PER_BEAM) as u64
+    };
+    assert_eq!(budget(10, 800), 600_000, "the documented example");
+    for (k, beam) in [(10, 800), (10, 50), (1, 100), (100, 800), (10, 8000)] {
+        let limit = budget(k, beam);
+        assert!(
+            broad_scan_affordable(&held, limit, k, beam),
+            "at the budget: k {k} beam {beam}"
+        );
+        assert!(
+            !broad_scan_affordable(&held, limit + 1, k, beam),
+            "just over the budget: k {k} beam {beam}"
+        );
+    }
+    // The walk's own cap bounds the budget however wide the beam.
+    assert_eq!(budget(10, 100_000), budget(10, 8192));
+    assert!(!broad_scan_affordable(
+        &held,
+        budget(10, 100_000) + 1,
+        10,
+        100_000
+    ));
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Round SF4: a walk whose beam holds no allowed row falls back to one scan only when the filter
+/// is broad (and the page can fill); a narrow filter, or fewer allowed rows than `k`, leaves it
+/// to the caller. The fallback's answer is the exact filtered top-k.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missed_filtered_walk_scans_only_when_broad_and_matches_brute_force() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let vector = &vectors[17];
+    let (k, ef) = (10usize, 64usize);
+    let rows = held.graph.len();
+    let rows_of = |count: usize| mask_beyond_first_beam(&held, vector, ef, count);
+    let walk = |mask: RoaringBitmap| {
+        let held = held.clone();
+        let vector = vector.clone();
+        async move {
+            ranked_filtered_walk(&vector, &Arc::new(mask), k, &held, ef)
+                .await
+                .unwrap()
+        }
+    };
+    // Broad: the scan answers with exactly the allowed rows nearest the query, in order.
+    let mask = rows_of(rows / 2);
+    let got = walk(mask.clone())
+        .await
+        .expect("a broad miss falls back to the scan");
+    assert_eq!(got.len(), k);
+    assert!(got.iter().all(|(row, _)| mask.contains(*row)));
+    assert!(got.windows(2).all(|w| w[0].1 <= w[1].1), "ranked");
+    // The scan ranks by quantized codes and reranks a shortlist exactly: it matches the brute-force
+    // filtered top-k to the repo's recall bar (9 of 10), and its own order is by exact distance.
+    let brute = {
+        let mut all = mask
+            .iter()
+            .map(|row| {
+                let id = held.ids.get().unwrap().get(row).unwrap().to_id().value();
+                (
+                    cosine_distance(
+                        &f16_rounded(vector),
+                        &stored_vector(&vectors, id.as_u64().unwrap()),
+                    ),
+                    row,
+                )
+            })
+            .collect::<Vec<_>>();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        all.into_iter()
+            .take(k)
+            .map(|(_, row)| row)
+            .collect::<Vec<_>>()
+    };
+    let hit = got.iter().filter(|(row, _)| brute.contains(row)).count();
+    assert!(hit >= 9, "recall {hit}/10: {got:?} against {brute:?}");
+    // Narrow (20 percent) and starved (fewer than k) filters decline instead of scanning.
+    assert!(
+        walk(rows_of(rows / 5)).await.is_none(),
+        "a narrow miss is the caller's"
+    );
+    assert!(
+        walk(rows_of(k - 1)).await.is_none(),
+        "fewer than k allowed rows"
+    );
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// The vector the fixture stored for `id` (rows 1000 to 1049 copy rows 0 to 49), as f16 keeps it.
+fn stored_vector(vectors: &[Vec<f32>], id: u64) -> Vec<f32> {
+    let at = if (1000..1050).contains(&id) {
+        id - 1000
+    } else {
+        id
+    };
+    f16_rounded(&vectors[at as usize])
+}
+/// A vector as the f16 column stores it.
+fn f16_rounded(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect()
+}
+
+/// Round SF4: the fallback's answer to a broad filter the first beam misses, as a query, matches
+/// the brute-force filtered top-k, before and after rows of the allowed set are deleted and
+/// shadowed (overwritten away) in the unindexed tail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broad_fallback_answers_match_brute_force_with_deleted_and_shadowed_rows() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let vector = vectors[17].clone();
+    let k = 10;
+    let count = held.graph.len() / 2;
+    let ef = walk_beam(k, count as u64, held.graph.len(), calibrated_beam(&held)).unwrap();
+    let mask = mask_beyond_first_beam(&held, &vector, ef, count);
+    let ids = held.ids.get().unwrap();
+    let allowed = mask
+        .iter()
+        .map(|row| ids.get(row).unwrap().to_id().value().as_u64().unwrap())
+        .collect::<Vec<_>>();
+    let mut live: BTreeMap<u64, Vec<f32>> = allowed
+        .iter()
+        .map(|id| (*id, stored_vector(&vectors, *id)))
+        .collect();
+    let filter = json!(["id", "In", allowed]);
+    let ask = |e: Engine, vector: Vec<f32>| {
+        let filter = filter.clone();
+        async move {
+            query(
+                &e,
+                "hot",
+                json!({"rank_by":["vector","ANN",vector],"top_k":k,"filters":filter,"include_attributes":["id"]}),
+            )
+            .await
+        }
+    };
+    let answers = || e.0.hot_graph.answers.load(Ordering::Relaxed);
+    let before = answers();
+    let rows = ask(e.clone(), vector.clone()).await;
+    assert_eq!(answers(), before + 1, "the graph answered the broad miss");
+    let recall = |got: &[u64], live: &BTreeMap<u64, Vec<f32>>| {
+        let truth = exact_ids(live, &f16_rounded(&vector), k);
+        let hit = got.iter().filter(|id| truth.contains(id)).count();
+        assert!(hit >= 9, "recall {hit}/10: {got:?} against {truth:?}");
+    };
+    recall(&answer_ids(&rows), &live);
+    // Delete the three nearest allowed rows, move the next two far away (shadowing their indexed
+    // rows), and add one new allowed row at the query's own vector.
+    let nearest = exact_ids(&live, &f16_rounded(&vector), 5);
+    let far = |id: u64| -> Vec<f32> { stored_vector(&vectors, id).iter().map(|x| -x).collect() };
+    let new_id = 9000u64;
+    let mut upserts = nearest[3..5]
+        .iter()
+        .map(|id| json!({"id":id,"vector":far(*id),"group":0}))
+        .collect::<Vec<_>>();
+    upserts.push(json!({"id":new_id,"vector":vector,"group":0}));
+    e.write(
+        "hot",
+        serde_json::from_value::<WriteRequest>(
+            json!({"deletes":&nearest[..3],"upsert_rows":upserts}),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    for id in &nearest[..3] {
+        live.remove(id);
+    }
+    for id in &nearest[3..5] {
+        live.insert(*id, f16_rounded(&far(*id)));
+    }
+    live.insert(new_id, f16_rounded(&vector));
+    // The new row is in the allowed set too.
+    let filter_with_new = json!(["id", "In", live.keys().collect::<Vec<_>>()]);
+    let rows = query(
+        &e,
+        "hot",
+        json!({"rank_by":["vector","ANN",vector],"top_k":k,"filters":filter_with_new,"include_attributes":["id"]}),
+    )
+    .await;
+    let got = answer_ids(&rows);
+    recall(&got, &live);
+    assert_eq!(got[0], new_id);
+    for id in &nearest[..3] {
+        assert!(!got.contains(id), "deleted row {id} came back");
+    }
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
 /// Round SF2: with rows patched, overwritten, and deleted in the unindexed tail, every filtered
 /// and projected answer the typed path gives is the general path's (it declines when a tail row
 /// wins), over random shapes.
