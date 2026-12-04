@@ -682,10 +682,9 @@ pub(crate) async fn search_ids_plan(
             .total_cmp(&f64::from(b.1))
             .then(a.0.cmp(&b.0))
     });
-    if hits.windows(2).any(|w| w[0].0 == w[1].0) {
+    if crate::ids_path::duplicate_ids(hits.iter().map(|(id, _)| id)) {
         return None;
     }
-    cache.answers.fetch_add(1, Ordering::Relaxed);
     Some(hits)
 }
 /// The plan of `sets` with this `entry` standing in for the tier `key` (a replay's), stitched in

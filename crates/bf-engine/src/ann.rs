@@ -1141,7 +1141,7 @@ fn cache_predicate(
     );
     rows
 }
-fn filtered_tier_mask(
+pub(crate) fn filtered_tier_mask(
     set: &bf_wal::SlabSet,
     at: &crate::lineage::Placement,
     allowed: &[Option<Arc<RoaringBitmap>>],

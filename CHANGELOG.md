@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **Filtered vector queries and scalar or string projections can use the typed warm-graph path.** It writes the winners' values directly into response bytes and accepts up to eight named attributes. Filtered traffic keeps its graph warm, and graph search, hydration, and tail scoring share a CPU-worker dispatch. In the SF2b NB1 rerun, `bucket < 50`, `lang = de`, and the unfiltered `["bucket","lang"]` projection improved by 11.5%, 4.0%, and 12.0% at 16 clients. Unfiltered `["id"]` was 10.2% slower with a wider independently calibrated beam and 4.9% faster at matched `ef=232`. `blowfish_typed_queries_total{shape}` counts typed answers. See [Round SF2](docs/benchmarks.md).
+
 ## [0.1.129] - 2026-12-03
 
 ### Changed

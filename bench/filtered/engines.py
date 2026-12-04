@@ -126,7 +126,9 @@ class Blowfish(Engine):
         self.h, self.path = Http(url, headers), f"/v2/namespaces/{ns}/query"
 
     def prep(self, vec, fname):
-        body = {"rank_by": ["vector", "ANN", [float(x) for x in vec]], "top_k": 10, "include_attributes": ["id"]}
+        # NB1_INCLUDE: a JSON list of attributes to return (Round SF2); the default is the IDs alone.
+        include = json.loads(os.environ.get("NB1_INCLUDE", '["id"]'))
+        body = {"rank_by": ["vector", "ANN", [float(x) for x in vec]], "top_k": 10, "include_attributes": include}
         if TPUF[fname] is not None:
             body["filters"] = TPUF[fname]
         if os.environ.get("NB1_CONSISTENCY") == "eventual":  # a diagnostic arm; the main tables use the default (strong)

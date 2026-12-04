@@ -222,33 +222,50 @@ impl QueryResponse {
         rows: &[(crate::IdRef, f64)],
         performance: &QueryPerformance,
     ) -> bool {
+        Self::write_rows_with(out, performance, |out| {
+            for (i, (id, distance)) in rows.iter().enumerate() {
+                if !distance.is_finite() {
+                    return false;
+                }
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"$dist\":");
+                serde_json::to_writer(&mut *out, distance).expect("a number serializes");
+                out.extend_from_slice(b",\"id\":");
+                match id {
+                    crate::IdRef::Uint(id) => {
+                        serde_json::to_writer(&mut *out, id).expect("a number serializes")
+                    }
+                    crate::IdRef::Uuid(id) => {
+                        out.push(b'"');
+                        out.extend_from_slice(&crate::IdRef::uuid_text(*id));
+                        out.push(b'"');
+                    }
+                    crate::IdRef::Str(text) => {
+                        serde_json::to_writer(&mut *out, &**text).expect("a string serializes")
+                    }
+                }
+                out.push(b'}');
+            }
+            true
+        })
+    }
+    /// Append the JSON body of a ranked response to `out` whose rows `rows` writes (the rows'
+    /// objects separated by commas, no brackets): the same bytes as serializing a
+    /// [`QueryResponse`] with those rows and zero billing. `rows` returns `false` when a row has
+    /// no JSON form (a non-finite distance, which the general path reports as an error), and then
+    /// `out` is truncated back and this returns `false`.
+    pub fn write_rows_with(
+        out: &mut Vec<u8>,
+        performance: &QueryPerformance,
+        rows: impl FnOnce(&mut Vec<u8>) -> bool,
+    ) -> bool {
         let start = out.len();
         out.extend_from_slice(b"{\"rows\":[");
-        for (i, (id, distance)) in rows.iter().enumerate() {
-            if !distance.is_finite() {
-                out.truncate(start);
-                return false;
-            }
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(b"{\"$dist\":");
-            serde_json::to_writer(&mut *out, distance).expect("a number serializes");
-            out.extend_from_slice(b",\"id\":");
-            match id {
-                crate::IdRef::Uint(id) => {
-                    serde_json::to_writer(&mut *out, id).expect("a number serializes")
-                }
-                crate::IdRef::Uuid(id) => {
-                    out.push(b'"');
-                    out.extend_from_slice(&crate::IdRef::uuid_text(*id));
-                    out.push(b'"');
-                }
-                crate::IdRef::Str(text) => {
-                    serde_json::to_writer(&mut *out, &**text).expect("a string serializes")
-                }
-            }
-            out.push(b'}');
+        if !rows(out) {
+            out.truncate(start);
+            return false;
         }
         out.extend_from_slice(b"],\"performance\":");
         serde_json::to_writer(&mut *out, performance).expect("performance serializes");

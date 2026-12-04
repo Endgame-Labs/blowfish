@@ -1,26 +1,53 @@
-//! The typed ID-only query path: a plain approximate vector query that the resident warm graph
-//! serves, answered from the graph's `(row, distance)` hits to the response's `(ID, distance)`
-//! pairs with no `Document`, attribute map, request clone, or second pass of the general result
-//! evaluator. It is an exact shortcut: whenever any condition of the general path is not
-//! plainly met, [`Engine::query_ids`] returns `None` and the caller runs [`Engine::query`], which
-//! produces the same answer by the long way (the tests compare the two byte for byte).
+//! The typed query path: a plain approximate vector query that the resident warm graph serves,
+//! answered from the graph's `(row, distance)` hits straight into the response's bytes, with no
+//! `Document`, per-row attribute map, or second pass of the general result evaluator. It
+//! is an exact shortcut: whenever any condition of the general path is not plainly met,
+//! [`Engine::query_ids`] returns `None` and the caller runs [`Engine::query`], which produces the
+//! same answer by the long way (the tests compare the two byte for byte).
+//!
+//! **Which shapes it takes.** An approximate vector `rank_by` with `top_k` from 1 to 256, no
+//! `limit`, `offset`, `exclude_attributes`, `compute_attributes`, `aggregate_by`, `group_by`,
+//! `queries`, `rerank_by`, `distance_metric`, or unknown fields, and
+//! - `filters`: none, or any filter (one tier of the namespace's graph answers it, by the code
+//!   scan or the post-filter walk, from the allowed rows the general path computes and caches);
+//! - `include_attributes`: none, `false`, or at most [`MAX_COLUMNS`] distinct names, each `id` or a
+//!   non-vector column of the schema. `true`, a vector column, and a name the schema lacks (the
+//!   general path reports it) take the general path.
+//!
+//! A query with no filter and no attribute but `id` answers from the graph's resident ID table
+//! (several tiers and small uncovered segments included). Every other taken shape needs a single
+//! tier covering every segment, and hydrates the `k` winners' attributes from the decoded column
+//! blocks the general path shares. Any winner that comes from the unindexed tail declines.
 use crate::{Engine, NamespaceState, lineage, query_worker, storage_error, warm_graph};
 use bf_types::{
-    ApiError, Consistency, DistanceMetric, IdRef, IncludeAttributes, QueryPerformance,
+    ApiError, Consistency, DistanceMetric, Filter, Id, IdRef, IncludeAttributes, QueryPerformance,
     QueryRequest, RankBy,
 };
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 /// The answer of [`Engine::query_ids`]: the rows and the measured performance. Write it with
 /// [`IdsAnswer::write_json`].
 pub struct IdsAnswer {
-    pub(crate) hits: Vec<(IdRef, f64)>,
+    pub(crate) rows: Rows,
     pub(crate) performance: QueryPerformance,
 }
+/// The rows of an [`IdsAnswer`].
+pub(crate) enum Rows {
+    /// `(ID, distance)` pairs, nearest first.
+    Ids(Vec<(IdRef, f64)>),
+    /// Rows already written as JSON objects separated by commas.
+    Json { bytes: Vec<u8>, count: usize },
+}
 impl IdsAnswer {
-    /// The `(ID, distance)` of every row, nearest first.
-    pub fn rows(&self) -> &[(IdRef, f64)] {
-        &self.hits
+    /// How many rows the answer has.
+    pub fn row_count(&self) -> usize {
+        match &self.rows {
+            Rows::Ids(hits) => hits.len(),
+            Rows::Json { count, .. } => *count,
+        }
     }
     /// The measured performance.
     pub fn performance(&self) -> &QueryPerformance {
@@ -29,15 +56,42 @@ impl IdsAnswer {
     /// Append the response body: the bytes [`Engine::query`]'s response serializes to.
     /// `false` (with `out` unchanged) when a distance is not a finite number.
     pub fn write_json(&self, out: &mut Vec<u8>) -> bool {
-        bf_types::QueryResponse::write_id_rows(out, &self.hits, &self.performance)
+        match &self.rows {
+            Rows::Ids(hits) => bf_types::QueryResponse::write_id_rows(out, hits, &self.performance),
+            Rows::Json { bytes, .. } => {
+                bf_types::QueryResponse::write_rows_with(out, &self.performance, |out| {
+                    out.extend_from_slice(bytes);
+                    true
+                })
+            }
+        }
     }
 }
 
 /// The most tiers (a base and its deltas) the typed path merges.
 const MAX_TIERS: usize = 4;
+/// The most attributes besides `id` a typed query may return.
+const MAX_COLUMNS: usize = 8;
 
-/// The parts of a plain ID-only request the typed path reads: `(attribute, vector, k)`.
-fn plain_shape(request: &QueryRequest) -> Option<(&str, &[f32], usize)> {
+/// The parts of a plain request the typed path reads.
+struct Shape<'a> {
+    attribute: &'a str,
+    vector: &'a [f32],
+    k: usize,
+    filter: Option<&'a Filter>,
+    /// The distinct attributes besides `id` to return, sorted.
+    columns: Vec<&'a str>,
+}
+
+/// One field of a typed row, in the order the general path's sorted map writes them.
+enum Field {
+    Dist,
+    Id,
+    Column(usize),
+}
+
+/// The typed shape of a request, or `None` when it takes the general path (see the module docs).
+fn plain_shape<'a>(state: &NamespaceState, request: &'a QueryRequest) -> Option<Shape<'a>> {
     let Some(RankBy::Vector {
         attribute,
         exact: false,
@@ -49,17 +103,34 @@ fn plain_shape(request: &QueryRequest) -> Option<(&str, &[f32], usize)> {
     };
     let k = request.top_k?;
     // `["id"]` (and `[]`, and `["id", "id"]`) project the ID the response always has, so they
-    // answer as no attribute does; any other name returns a column and takes the general path.
-    let ids_only = match &request.include_attributes {
-        None | Some(IncludeAttributes::All(false)) => true,
-        Some(IncludeAttributes::Names(names)) => names.iter().all(|name| name == "id"),
-        Some(IncludeAttributes::All(true)) => false,
+    // answer as no attribute does.
+    let mut columns: Vec<&str> = match &request.include_attributes {
+        None | Some(IncludeAttributes::All(false)) => Vec::new(),
+        Some(IncludeAttributes::Names(names)) => names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| *n != "id")
+            .collect(),
+        Some(IncludeAttributes::All(true)) => return None,
     };
-    (ids_only
-        && (1..=256).contains(&k)
+    columns.sort_unstable();
+    columns.dedup();
+    if columns.len() > MAX_COLUMNS
+        || !columns.iter().all(|name| {
+            // The general path reports a name the schema lacks, and `$dist` is the row's own key.
+            *name != "$dist"
+                && state.schema.get(*name).is_some_and(|cfg| {
+                    cfg.data_type
+                        .as_ref()
+                        .is_none_or(|t| t.dimensions().is_none() && !t.is_vector())
+                })
+        })
+    {
+        return None;
+    }
+    ((1..=256).contains(&k)
         && request.limit.is_none()
         && request.offset == 0
-        && request.filters.is_none()
         && request.exclude_attributes.is_none()
         && request.compute_attributes.is_none()
         && request.aggregate_by.is_none()
@@ -68,7 +139,7 @@ fn plain_shape(request: &QueryRequest) -> Option<(&str, &[f32], usize)> {
         && request.rerank_by.is_none()
         && request.distance_metric.is_none()
         && request.extra.is_empty()
-        // `vector_encoding` names how returned vectors are encoded, and an ID-only answer returns none.
+        // `vector_encoding` names how returned vectors are encoded, and no vector is returned.
         && match request.consistency {
             Consistency::Strong => true,
             // The general path rejects any other bound; it reports the error.
@@ -76,7 +147,49 @@ fn plain_shape(request: &QueryRequest) -> Option<(&str, &[f32], usize)> {
                 (1..=3600).contains(&max_staleness_seconds)
             }
         })
-    .then_some((attribute.as_str(), vector.as_slice(), k))
+    .then_some(Shape {
+        attribute: attribute.as_str(),
+        vector: vector.as_slice(),
+        k,
+        filter: request.filters.as_ref(),
+        columns,
+    })
+}
+
+/// The best `k` of the graph's rows and the state's tail documents that pass `filter`, in the
+/// general path's order (distance, then ID). `None` on a tail error (the general path reports it).
+fn tail_winners(
+    state: &NamespaceState,
+    filter: Option<&Filter>,
+    attribute: &str,
+    vector: &[f32],
+    k: usize,
+    hits: impl Iterator<Item = (Id, f64)>,
+    tail: &crate::tail::VectorCache,
+) -> Option<Vec<crate::indexed::HitKey>> {
+    debug_assert!(
+        filter.is_none() || !query_worker::is_reactor(),
+        "filtered tail scoring belongs to the columnar worker"
+    );
+    let mut heap = std::collections::BinaryHeap::new();
+    for (id, distance) in hits {
+        crate::indexed::offer(&mut heap, &id, distance, false, k);
+    }
+    crate::indexed::score_tail(
+        state,
+        filter,
+        attribute,
+        vector,
+        false,
+        k,
+        Some((tail, true)),
+        &mut heap,
+        &mut std::collections::BTreeMap::new(),
+    )
+    .ok()?;
+    let mut winners = heap.into_vec();
+    winners.sort_unstable();
+    Some(winners)
 }
 
 /// The best `k` of the graph's rows and the state's tail documents, as the general path's
@@ -91,26 +204,18 @@ fn merge_tail(
     hits: Vec<(IdRef, f64)>,
     tail: &crate::tail::VectorCache,
 ) -> Option<Vec<(IdRef, f64)>> {
-    let mut heap = std::collections::BinaryHeap::new();
     // A table of strings that are not all UUIDs keeps every string as text, tail included.
     let text = hits.iter().any(|(id, _)| matches!(id, IdRef::Str(_)));
-    for (id, distance) in hits {
-        crate::indexed::offer(&mut heap, &id.to_id(), distance, false, k);
-    }
-    crate::indexed::score_tail(
+    let winners = tail_winners(
         state,
         None,
         attribute,
         vector,
-        false,
         k,
-        Some((tail, true)),
-        &mut heap,
-        &mut std::collections::BTreeMap::new(),
-    )
-    .ok()?;
-    let mut winners = heap.into_vec();
-    winners.sort_unstable();
+        hits.into_iter()
+            .map(|(id, distance)| (id.to_id(), distance)),
+        tail,
+    )?;
     let merged = winners
         .into_iter()
         .map(|hit| {
@@ -121,9 +226,14 @@ fn merge_tail(
             }
         })
         .collect::<Option<Vec<_>>>()?;
-    let mut ids: Vec<&IdRef> = merged.iter().map(|(id, _)| id).collect();
+    (!duplicate_ids(merged.iter().map(|(id, _)| id))).then_some(merged)
+}
+
+/// Candidates ordered by distance can repeat an ID at different distances.
+pub(super) fn duplicate_ids<'a, T: Ord + 'a>(ids: impl Iterator<Item = &'a T>) -> bool {
+    let mut ids: Vec<_> = ids.collect();
     ids.sort_unstable();
-    (!ids.windows(2).any(|w| w[0] == w[1])).then_some(merged)
+    ids.windows(2).any(|w| w[0] == w[1])
 }
 
 /// `last_included_write_at` for a state, formatted once per timestamp on each thread.
@@ -145,22 +255,88 @@ fn write_stamp(at: chrono::DateTime<chrono::Utc>) -> String {
     })
 }
 
+/// One winning row of a columnar query, located in its segment.
+struct TypedHit {
+    id: Id,
+    distance: f64,
+    segment: usize,
+    row: u32,
+}
+/// The winners of a columnar query, nearest first, and the decoded column blocks that hold their
+/// values: column 0 is `id`, then the request's columns in order.
+struct Hydrated {
+    hits: Vec<TypedHit>,
+    blocks: std::collections::BTreeMap<usize, crate::segment::RowColumns>,
+}
+
+/// Write the winners as the rows the general path serializes: each row's keys in sorted order
+/// (`$dist`, `id`, and the attributes by name), a value the row lacks left out.
+fn render(shape: &Shape, found: &Hydrated) -> Option<(Vec<u8>, usize)> {
+    let mut fields: Vec<(&str, Field)> = vec![("$dist", Field::Dist), ("id", Field::Id)];
+    fields.extend(
+        shape
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (*name, Field::Column(i + 1))),
+    );
+    fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let keys: Vec<Vec<u8>> = fields
+        .iter()
+        .map(|(name, _)| {
+            let mut key = serde_json::to_vec(name).expect("a string serializes");
+            key.push(b':');
+            key
+        })
+        .collect();
+    let mut out = Vec::with_capacity(found.hits.len() * (64 + 48 * shape.columns.len()));
+    for (n, hit) in found.hits.iter().enumerate() {
+        if !hit.distance.is_finite() {
+            return None;
+        }
+        out.push(if n == 0 { b'{' } else { b',' });
+        if n > 0 {
+            out.push(b'{');
+        }
+        let mut first = true;
+        for ((_, field), key) in fields.iter().zip(&keys) {
+            let value = match field {
+                Field::Dist | Field::Id => None,
+                Field::Column(c) => match found.blocks[&hit.segment].value(*c, hit.row) {
+                    Some(value) => Some(value),
+                    None => continue,
+                },
+            };
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            out.extend_from_slice(key);
+            match (field, value) {
+                (Field::Dist, _) => serde_json::to_writer(&mut out, &hit.distance),
+                (Field::Id, _) => serde_json::to_writer(&mut out, &hit.id),
+                (_, Some(value)) => serde_json::to_writer(&mut out, value),
+                (_, None) => unreachable!("a missing value skips its key above"),
+            }
+            .expect("a value serializes");
+        }
+        out.push(b'}');
+    }
+    Some((out, found.hits.len()))
+}
+
 impl Engine {
-    /// Answer a plain ID-only approximate vector query from the resident warm graph without
-    /// building documents, or `None` when this path does not apply and [`Engine::query`] must run
-    /// (another request shape, a namespace with an unindexed tail or deleted rows still shadowing
-    /// the index, a graph that is not ready or not yet holding its ID table, a changed
-    /// snapshot, or any decline). Never returns a different answer from `query`.
+    /// Answer a supported approximate vector query through its warm graph and serialize its rows
+    /// without building documents. Returns `None` when [`Engine::query`] should handle the request,
+    /// for example when no graph can serve it or a columnar answer needs a winning tail document.
     ///
-    /// It runs only on an HTTP reactor, where graph queries already run inline.
+    /// The entry point runs on an HTTP reactor. Columnar search, tail scoring, and serialization run
+    /// in one CPU-worker dispatch.
     pub async fn query_ids(
         &self,
         ns: &str,
         request: &QueryRequest,
     ) -> Result<Option<IdsAnswer>, ApiError> {
-        let Some((attribute, vector, k)) = plain_shape(request) else {
-            return Ok(None);
-        };
         if !query_worker::is_reactor() {
             return Ok(None);
         }
@@ -169,6 +345,12 @@ impl Engine {
             return Ok(None);
         };
         let state = handle.state.load();
+        let Some(shape) = plain_shape(&state, request) else {
+            return Ok(None);
+        };
+        let (attribute, vector, k) = (shape.attribute, shape.vector, shape.k);
+        // Filtered and projected queries read attributes of one tier's rows.
+        let columnar = shape.filter.is_some() || !shape.columns.is_empty();
         let fresh = |state: &NamespaceState| {
             state.exists
                 && state.seq > 0
@@ -188,10 +370,24 @@ impl Engine {
             .get(attribute)
             .map(Vec::as_slice)
             .filter(|sets| (1..=MAX_TIERS).contains(&sets.len()))
+            .filter(|sets| !columnar || sets.len() == 1)
         else {
             return Ok(None);
         };
-        if sets.len() > 1 && !self.0.hot_graph.serves(ns, &state, request) {
+        if columnar {
+            // Readiness and the graph's k limits are independent of placement and masks.
+            if !self.0.hot_graph.columnar_ready(
+                ns,
+                &state,
+                &sets[0],
+                attribute,
+                vector,
+                k,
+                shape.filter.is_some(),
+            ) {
+                return Ok(None);
+            }
+        } else if sets.len() > 1 && !self.0.hot_graph.serves(ns, &state, request) {
             return Ok(None);
         }
         // Freshness follows `snapshot_hinted`: an eventual query answers from the state while it
@@ -230,179 +426,65 @@ impl Engine {
                 Err(error) => Err(storage_error(error)),
             }
         };
-        let cpu = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let search = {
-            let cpu = cpu.clone();
-            let state = &state;
-            async move {
-                let started = warm_graph::thread_cpu();
-                let result = async {
-                    let mut covered = vec![false; state.segments.len()];
-                    let mut found: Vec<(IdRef, f32)> = Vec::new();
-                    let mut parts = Vec::with_capacity(sets.len());
-                    for set in sets {
-                        let at = lineage::place_memoized(&self.0.store, state, set)
-                            .await
-                            .ok()??;
-                        for i in at.positions() {
-                            covered[i] = true;
-                        }
-                        let mask = crate::ann::tier_mask(&self.0.store, state, set, &at)
-                            .await
-                            .ok()?;
-                        // The walk hides the rows the unindexed tail shadows (overwritten or
-                        // deleted IDs) while still navigating through them, as the general
-                        // path's does.
-                        let navigate =
-                            crate::ann::graph_mask(&self.0.store, state, set, &at, mask.as_ref())
-                                .await
-                                .ok()?;
-                        parts.push((set, at, mask, navigate));
-                    }
-                    // A plan of several stitched tiers answers from one walk (Round G50); until
-                    // its bridges are built, each tier answers from its own graph.
-                    let whole = if sets.len() > 1 {
-                        warm_graph::search_ids_plan(
-                            &self.0.hot_graph,
-                            ns,
-                            state,
-                            attribute,
-                            sets,
-                            &parts.iter().map(|p| &*p.1).collect::<Vec<_>>(),
-                            vector,
-                            &parts.iter().map(|p| p.2.as_ref()).collect::<Vec<_>>(),
-                            &parts.iter().map(|p| p.3.as_ref()).collect::<Vec<_>>(),
-                            k,
-                        )
-                        .await
-                    } else {
-                        None
-                    };
-                    if let Some(whole) = whole {
-                        found = whole;
-                    } else {
-                        for (set, at, mask, navigate) in &parts {
-                            let hits = warm_graph::search_ids(
-                                &self.0.hot_graph,
-                                ns,
-                                state,
-                                attribute,
-                                set,
-                                at,
-                                vector,
-                                mask.as_ref(),
-                                navigate.as_ref(),
-                                k,
-                            )
-                            .await?;
-                            if found.is_empty() {
-                                found = hits;
-                            } else {
-                                found.extend(hits);
-                            }
-                        }
-                    }
-                    // Segments no tier covers (the indexer's recent flushes) are scored exactly from
-                    // resident blocks; any other uncovered segment declines.
-                    let outside: Vec<&bf_wal::Segment> = state
-                        .segments
-                        .iter()
-                        .zip(&covered)
-                        .filter(|(_, c)| !**c)
-                        .map(|(s, _)| s)
-                        .collect();
-                    let scanned = !outside.is_empty();
-                    if scanned {
-                        if !outside
-                            .iter()
-                            .all(|s| crate::uncovered::small(s, attribute))
-                        {
-                            return None;
-                        }
-                        let context =
-                            crate::read_cache::ReadContext::new(self.0.read_cache.clone());
-                        let extra = crate::read_cache::scope(
-                            context,
-                            crate::uncovered::ids(
-                                &self.0.store,
-                                state,
-                                &outside,
-                                attribute,
-                                vector,
-                                k,
-                            ),
-                        )
-                        .await
-                        .ok()??;
-                        let text = found.iter().any(|(id, _)| matches!(id, IdRef::Str(_)));
-                        for (id, distance) in extra {
-                            let id = if text {
-                                IdRef::from_id_text(&id)
-                            } else {
-                                IdRef::from_id(&id)?
-                            };
-                            found.push((id, distance));
-                        }
-                    }
-                    if sets.len() > 1 || scanned {
-                        // The general path keys candidates by ID, so an ID in two tiers declines.
-                        found.sort_unstable_by(|a, b| {
-                            f64::from(a.1)
-                                .total_cmp(&f64::from(b.1))
-                                .then(a.0.cmp(&b.0))
-                        });
-                        let mut ids: Vec<&IdRef> = found.iter().map(|(id, _)| id).collect();
-                        ids.sort_unstable();
-                        if ids.windows(2).any(|w| w[0] == w[1]) {
-                            return None;
-                        }
-                        found.truncate(k);
-                    }
-                    Some(found)
-                }
-                .await;
-                let seconds = (warm_graph::thread_cpu() - started).max(0.);
-                cpu.fetch_add((seconds * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
-                result
+        // Columnar work runs on the CPU workers. The read context accounts for their polls,
+        // any fan-out, and the vector stage's own cost. The ID-table path stays inline.
+        let context =
+            columnar.then(|| crate::read_cache::ReadContext::new(self.0.read_cache.clone()));
+        let cpu = context
+            .as_ref()
+            .map_or_else(Arc::default, |c| c.cpu_nanos.clone());
+        let search = async {
+            if let Some(context) = &context {
+                self.dispatch_columnar(ns, &state, request, &sets[0], context.clone())
+                    .await
+            } else {
+                warm_graph::measure_cpu(cpu.clone(), self.inline_ids(ns, &state, &shape, sets))
+                    .await
             }
         };
         let (probed, found) = tokio::join!(probe, search);
-        let (true, Some(hits)) = (probed?, found) else {
+        let (true, Some((rows, graph_answers))) = (probed?, found) else {
             return Ok(None);
         };
-        let hits: Vec<(IdRef, f64)> = hits
-            .into_iter()
-            .map(|(id, distance)| (id, f64::from(distance)))
-            .collect();
-        // The unindexed tail: every live tail document is scored with the general path's
-        // kernel and competes with the graph's rows, in the evaluator's order.
-        let hits = if state.docs.is_empty() {
-            hits
+        self.0.hot_graph.record_answers(graph_answers);
+        // Which shapes the typed path answers (a filtered or projected query that misses it
+        // shows in the general path's counters instead).
+        static SHAPES: std::sync::OnceLock<[metrics::Counter; 3]> = std::sync::OnceLock::new();
+        SHAPES.get_or_init(|| {
+            ["ids", "projected", "filtered"]
+                .map(|shape| metrics::counter!("blowfish_typed_queries_total", "shape" => shape))
+        })[match (shape.filter.is_some(), shape.columns.is_empty()) {
+            (true, _) => 2,
+            (false, false) => 1,
+            (false, true) => 0,
+        }]
+        .increment(1);
+        if !columnar {
+            static INLINE: std::sync::OnceLock<metrics::Counter> = std::sync::OnceLock::new();
+            INLINE
+                .get_or_init(
+                    || metrics::counter!("blowfish_query_cpu_dispatch_total", "path" => "inline"),
+                )
+                .increment(1);
+        }
+        let seconds = cpu.load(Ordering::Relaxed) as f64 / 1e9;
+        let stats = if let Some(context) = context {
+            warm_graph::Cache::observe(
+                self,
+                ns,
+                &state,
+                request,
+                seconds,
+                &context.tier_costs.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            context.stats.snapshot()
         } else {
-            let tail = self.0.read_cache.tail_vectors.clone();
-            let Some(merged) = merge_tail(&state, attribute, vector, k, hits, &tail) else {
-                return Ok(None);
-            };
-            merged
+            warm_graph::Cache::observe(self, ns, &state, request, seconds, &[]);
+            bf_storage::CacheStats::default().snapshot()
         };
-        static INLINE: std::sync::OnceLock<metrics::Counter> = std::sync::OnceLock::new();
-        INLINE
-            .get_or_init(
-                || metrics::counter!("blowfish_query_cpu_dispatch_total", "path" => "inline"),
-            )
-            .increment(1);
-        warm_graph::Cache::observe(
-            self,
-            ns,
-            &state,
-            request,
-            cpu.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-            &[],
-        );
         self.sample_recall(&state, request, || {
             Some(warm_graph::Scope::new(self.0.hot_graph.clone(), ns))
         });
-        let stats = bf_storage::CacheStats::default().snapshot();
         let elapsed = start.elapsed().as_millis() as u64;
         let performance = QueryPerformance {
             cache_hit_ratio: stats.cache_hit_ratio(),
@@ -416,6 +498,314 @@ impl Engine {
             embedding_ms: None,
             rerank_ms: None,
         };
-        Ok(Some(IdsAnswer { hits, performance }))
+        Ok(Some(IdsAnswer { rows, performance }))
+    }
+
+    async fn inline_ids(
+        &self,
+        ns: &str,
+        state: &NamespaceState,
+        shape: &Shape<'_>,
+        sets: &[bf_wal::SlabSet],
+    ) -> Option<(Rows, u64)> {
+        let (attribute, vector, k) = (shape.attribute, shape.vector, shape.k);
+        let mut covered = vec![false; state.segments.len()];
+        let mut found: Vec<(IdRef, f32)> = Vec::new();
+        let mut parts = Vec::with_capacity(sets.len());
+        for set in sets {
+            let at = lineage::place_memoized(&self.0.store, state, set)
+                .await
+                .ok()??;
+            for i in at.positions() {
+                covered[i] = true;
+            }
+            let mask = crate::ann::tier_mask(&self.0.store, state, set, &at)
+                .await
+                .ok()?;
+            // The walk hides the rows the unindexed tail shadows (overwritten or
+            // deleted IDs) while still navigating through them, as the general
+            // path's does.
+            let navigate = crate::ann::graph_mask(&self.0.store, state, set, &at, mask.as_ref())
+                .await
+                .ok()?;
+            parts.push((set, at, mask, navigate));
+        }
+        // A plan of several stitched tiers answers from one walk (Round G50); until
+        // its bridges are built, each tier answers from its own graph.
+        let whole = if sets.len() > 1 {
+            warm_graph::search_ids_plan(
+                &self.0.hot_graph,
+                ns,
+                state,
+                attribute,
+                sets,
+                &parts.iter().map(|p| &*p.1).collect::<Vec<_>>(),
+                vector,
+                &parts.iter().map(|p| p.2.as_ref()).collect::<Vec<_>>(),
+                &parts.iter().map(|p| p.3.as_ref()).collect::<Vec<_>>(),
+                k,
+            )
+            .await
+        } else {
+            None
+        };
+        let graph_answers = if let Some(whole) = whole {
+            found = whole;
+            1
+        } else {
+            for (set, at, mask, navigate) in &parts {
+                let hits = warm_graph::search_ids(
+                    &self.0.hot_graph,
+                    ns,
+                    state,
+                    attribute,
+                    set,
+                    at,
+                    vector,
+                    mask.as_ref(),
+                    navigate.as_ref(),
+                    k,
+                )
+                .await?;
+                if found.is_empty() {
+                    found = hits;
+                } else {
+                    found.extend(hits);
+                }
+            }
+            sets.len() as u64
+        };
+        // Segments no tier covers (the indexer's recent flushes) are scored exactly from
+        // resident blocks; any other uncovered segment declines.
+        let outside: Vec<&bf_wal::Segment> = state
+            .segments
+            .iter()
+            .zip(&covered)
+            .filter(|(_, c)| !**c)
+            .map(|(s, _)| s)
+            .collect();
+        let scanned = !outside.is_empty();
+        if scanned {
+            if !outside
+                .iter()
+                .all(|s| crate::uncovered::small(s, attribute))
+            {
+                return None;
+            }
+            let context = crate::read_cache::ReadContext::new(self.0.read_cache.clone());
+            let extra = crate::read_cache::scope(
+                context,
+                crate::uncovered::ids(&self.0.store, state, &outside, attribute, vector, k),
+            )
+            .await
+            .ok()??;
+            let text = found.iter().any(|(id, _)| matches!(id, IdRef::Str(_)));
+            for (id, distance) in extra {
+                let id = if text {
+                    IdRef::from_id_text(&id)
+                } else {
+                    IdRef::from_id(&id)?
+                };
+                found.push((id, distance));
+            }
+        }
+        if sets.len() > 1 || scanned {
+            // The general path keys candidates by ID, so an ID in two tiers declines.
+            found.sort_unstable_by(|a, b| {
+                f64::from(a.1)
+                    .total_cmp(&f64::from(b.1))
+                    .then(a.0.cmp(&b.0))
+            });
+            if duplicate_ids(found.iter().map(|(id, _)| id)) {
+                return None;
+            }
+            found.truncate(k);
+        }
+        let hits = found
+            .into_iter()
+            .map(|(id, distance)| (id, f64::from(distance)))
+            .collect();
+        let hits = if state.docs.is_empty() {
+            hits
+        } else {
+            merge_tail(
+                state,
+                attribute,
+                vector,
+                k,
+                hits,
+                &self.0.read_cache.tail_vectors,
+            )?
+        };
+        Some((Rows::Ids(hits), graph_answers))
+    }
+
+    async fn dispatch_columnar(
+        &self,
+        ns: &str,
+        state: &NamespaceState,
+        request: &QueryRequest,
+        set: &bf_wal::SlabSet,
+        context: crate::read_cache::ReadContext,
+    ) -> Option<(Rows, u64)> {
+        let permit = self.0.queries.clone().acquire_owned().await.ok()?;
+        let (engine, ns, state, request, set) = (
+            self.clone(),
+            ns.to_owned(),
+            state.clone(),
+            request.clone(),
+            set.clone(),
+        );
+        let work = Box::pin(async move {
+            let _permit = permit;
+            let _in_flight = crate::InFlight::enter();
+            warm_graph::measure_cpu(
+                context.cpu_nanos.clone(),
+                crate::read_cache::scope(context, async {
+                    let shape = plain_shape(&state, &request)?;
+                    engine.columnar(&ns, &state, &shape, &set).await
+                }),
+            )
+            .await
+        });
+        query_worker::run(work, false).await.ok()?
+    }
+
+    /// Rank, hydrate, and serialize winners from one tier. Decline when any segment lies outside
+    /// the tier or a winning tail row needs hydration by the general path.
+    async fn columnar(
+        &self,
+        ns: &str,
+        state: &NamespaceState,
+        shape: &Shape<'_>,
+        set: &bf_wal::SlabSet,
+    ) -> Option<(Rows, u64)> {
+        let store = &self.0.store;
+        let cache = &*self.0.hot_graph;
+        let (attribute, vector, k) = (shape.attribute, shape.vector, shape.k);
+        let at = lineage::place_memoized(store, state, set).await.ok()??;
+        let mut covered = vec![false; state.segments.len()];
+        for i in at.positions() {
+            covered[i] = true;
+        }
+        if covered.contains(&false) {
+            return None;
+        }
+        // The rows the graph ranks, the rows it may return, and how many make the answer whole.
+        let (rows, live, need, graph_answers) = match shape.filter {
+            Some(filter) => {
+                // The general path validates before it reads any index; a failure is its to report.
+                crate::filter::validate(filter, &state.schema, false).ok()?;
+                crate::pattern::ready(filter, &state.schema, &state.segments).ok()?;
+                // The filter is evaluated once, here, and cached by `live_masks` for the next query.
+                let allowed = crate::ann_dir::live_masks(store, state, Some(filter))
+                    .await
+                    .ok()?;
+                let mask = crate::ann::filtered_tier_mask(set, &at, &allowed);
+                if mask.is_empty() {
+                    (Vec::new(), None, 0, 0)
+                } else {
+                    let live = crate::ann::graph_mask(store, state, set, &at, Some(&mask))
+                        .await
+                        .ok()??;
+                    let (rows, need) = warm_graph::meter_tier(
+                        0,
+                        Some(mask.len()),
+                        warm_graph::filtered_rows(
+                            cache, ns, state, attribute, set, vector, &mask, &live, k,
+                        ),
+                    )
+                    .await?;
+                    (rows, Some(live), need, 1)
+                }
+            }
+            None => {
+                let mask = crate::ann::tier_mask(store, state, set, &at).await.ok()?;
+                let navigate = crate::ann::graph_mask(store, state, set, &at, mask.as_ref())
+                    .await
+                    .ok()?;
+                let rows = warm_graph::meter_tier(
+                    0,
+                    None,
+                    warm_graph::search_rows(
+                        cache,
+                        ns,
+                        state,
+                        attribute,
+                        set,
+                        vector,
+                        mask.as_ref(),
+                        navigate.as_ref(),
+                        k,
+                    ),
+                )
+                .await?;
+                (rows, navigate, k, 1)
+            }
+        };
+        let mut located = Vec::with_capacity(rows.len());
+        let mut wanted: std::collections::BTreeMap<usize, bf_vector::RoaringBitmap> =
+            std::collections::BTreeMap::new();
+        for (row, distance) in rows {
+            if live.as_ref().is_some_and(|m| !m.contains(row)) {
+                continue;
+            }
+            let (segment, local) = at.real(&set.covered, row)?;
+            wanted.entry(segment).or_default().insert(local);
+            located.push((distance, segment, local));
+        }
+        if located.len() < need {
+            return None;
+        }
+        let mut names = Vec::with_capacity(shape.columns.len() + 1);
+        names.push("id");
+        names.extend(shape.columns.iter().copied());
+        let names = &names;
+        let blocks =
+            futures::future::try_join_all(wanted.iter().map(|(&segment, rows)| async move {
+                crate::segment::row_columns(store, &state.segments[segment], rows, names)
+                    .await
+                    .map(|columns| (segment, columns))
+            }))
+            .await
+            .ok()?
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut hits = Vec::with_capacity(located.len());
+        for (distance, segment, row) in located {
+            let id = match blocks[&segment].value(0, row)? {
+                serde_json::Value::Number(n) => Id::Uint(n.as_u64()?),
+                serde_json::Value::String(text) => Id::String(text.clone()),
+                _ => return None,
+            };
+            hits.push(TypedHit {
+                id,
+                distance: f64::from(distance),
+                segment,
+                row,
+            });
+        }
+        // The general path orders by distance, then ID, and keys its candidates by ID: an ID on
+        // two rows would collapse to one.
+        hits.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
+        if duplicate_ids(hits.iter().map(|hit| &hit.id)) {
+            return None;
+        }
+        if !state.docs.is_empty() {
+            let winners = tail_winners(
+                state,
+                shape.filter,
+                attribute,
+                vector,
+                k,
+                hits.iter().map(|hit| (hit.id.clone(), hit.distance)),
+                &self.0.read_cache.tail_vectors,
+            )?;
+            if winners.iter().any(|hit| state.docs.contains_key(&hit.id)) {
+                return None;
+            }
+        }
+        let (bytes, count) = render(shape, &Hydrated { hits, blocks })?;
+        Some((Rows::Json { bytes, count }, graph_answers))
     }
 }

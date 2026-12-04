@@ -27992,6 +27992,139 @@ asserts that the tick state was set, then runs the same race as before. It passe
 
 Cleanup: the instance was terminated, and the key pair, security group, and `tmp/sf1/` prefix were deleted.
 
+
+## Round SF2: the typed path takes filtered and projected warm vector queries: 1.25 to 1.30 times the q/s unfiltered with attributes, 1.03 to 1.24 times filtered, and the same bytes
+
+SF1 sent `["id"]` queries through the typed path (`ids_path.rs`). Two common shapes still went through `Engine::query`: a vector query with
+a `filters`, and one that returns scalar or string attributes (the usual RAG shape). The typed path now takes both. The rule is one
+paragraph in the module docs: an approximate vector `rank_by` with `top_k` 1 to 256, none of `limit`, `offset`, `exclude_attributes`,
+`compute_attributes`, `aggregate_by`, `group_by`, `queries`, `rerank_by`, `distance_metric`, or unknown fields; `filters` none or any
+filter; `include_attributes` none, `false`, or at most 8 distinct names, each `id` or a non-vector column of the schema. `true`, a vector
+column, and a name the schema lacks (the general path reports it) decline, and so does every other shape, to `Engine::query` unchanged.
+
+**How.**
+- **Filter once.** A filtered query computes its allowed rows with the same cached `live_masks`, tier mask, and `graph_mask` that
+  `from_slabs` uses, then asks the warm graph for the walk or the code scan the document path would choose. `walk` and `scan`
+  share their beam rule (`walk_beam_for`) and eligibility (`walk_eligible_in`, `scan_eligible_in`) with the typed path, so nothing is
+  evaluated twice and there is one policy. A filter that matches nothing answers an empty row list, as the document path does.
+- **Hydrate into the bytes.** The `k` winners' attributes come from the decoded column blocks the general path shares
+  (`segment::decoded_blocks`, which `projected_rows` now calls too), and each value is written straight into the response with
+  `serde_json`, in the sorted key order of the document map (`$dist`, `id`, and the names by byte order: a column `Aux` sorts before
+  `id`). The ID-only path uses the original request and the resident ID table.
+- **Tail.** The unindexed tail still competes: its documents are scored with the filter, and a query where any tail row wins declines to the
+  general path. A winner from the segments is hydrated from the segments. A row patched, overwritten, or deleted in the tail is hidden from
+  the walk by the shadow mask, as before.
+- **Scheduling.** My first build ran the filtered work inline on the HTTP reactor, as the ID-only path does. It was 16 percent *slower* at 16
+  clients on `bucket < 50` and `lang = de` (1.0 and 0.84 times) while using less CPU: the scan's fan-out reads the in-flight query count, which the inline path
+  never raised, so 16 concurrent scans each fanned out across the pool. A filtered or projected typed query now takes the query permit, counts
+  itself in flight, and runs on the fixed CPU workers, as the general path runs it. The unfiltered `["id"]` shape stays inline.
+- **Counters.** `blowfish_typed_queries_total{shape="ids"|"projected"|"filtered"}` counts what the path answers.
+
+**Tests (all byte for byte against `Engine::query`).**
+- `typed_columnar_path_is_byte_identical_to_the_general_path`: 7 attribute lists, 8 filters (walk, scan, a filter nothing passes, `Eq null`),
+  five queries, strong and eventual. The fixture rows now carry strings with quotes, backslashes, a control character, accents, CJK, and an
+  emoji; floats (`1.5e300`, `2.5e-12`, `-0.0`, ordinary ones); integers past 2^53; a column that is null on some rows and missing on others;
+  and a column that sorts before `id`. Declines for `["nope"]`, `["vector"]`, `["$dist"]`, `true`, `group_by`, `exclude_attributes`, `limit`,
+  `offset`, and `compute_attributes` are asserted.
+- `typed_columnar_path_matches_the_general_path_on_random_shapes_over_a_tail`: 250 random shapes (query, `top_k` 1 to 64, up to four names, one of 15 filters
+  or none, strong or eventual) at each of three stages: a clean namespace, then with tail upserts, overwrites, patches, and deletes among the
+  winners, then with more patches and deletes. Every answer the typed path gives equals the general path's; each stage must serve at least 40 of the 250.
+- The two SF1 tests changed only where a shape moved from "declines" to "served".
+
+The SF2b review fixes give each filtered graph search a measured vector-stage cost and the allowed-row count. A served filtered query
+refreshes the tier's idle deadline. The typed entry point checks graph readiness and the scan and walk limits before acquiring a query
+permit. It keeps graph search, hydration, filtered tail scoring, and row serialization in one dispatch. CPU accounting uses per-poll
+timing, and the dispatch and graph answer counters reflect the work that ran and the answer the typed path accepted.
+
+The expanded parity test checks each cached predicate bitmap against the hydrated predicate before comparing response bytes. It covers
+nulls, missing values, `NotEq` and `NotIn`, `Glob`, ranges with integer and float inputs, and array `Contains`. A predicate on a
+stored column absent from the snapshot schema declines to general validation. The regression tests also simulate an idle sweep, hold
+all query permits while ineligible requests decline, and cover nonadjacent duplicate IDs and a winning tail row. A CPU regression test
+burns 80 ms of unrelated reactor CPU while dispatch waits. SF2 charged about 82 ms for the query, and SF2b keeps the charge below
+40 ms in that test.
+
+**Box.** One on-demand `m7gd.2xlarge` (Ubuntu 24.04 arm64, us-west-2), about 1.7 instance-hours (02:09 to 03:52 UTC). Baseline is origin/main (`ea082bb`,
+v0.1.127), candidate is this tree, both release builds with `target-cpu=neoverse-v1`, defaults (`multi_writer`), `BLOWFISH_ANN_NPROBE=48`, the same box, run
+side by side (22 GiB each, CPUs 0 to 5, clients on 6 and 7) with the arms alternating for every configuration. Both servers were heated with the six-filter mix
+until the graph was usable (`bench/players/sf2_heat.sh`, `sf2_measure.sh`, `sf2_round2.sh`; raw rows in `bench/players/results/sf2/`). NB1's 1M
+rows, eventual consistency. q/s is the median of three runs of 2,000 queries at 16 clients; p50 and p90 are one client over 500 queries; CPU-ms is the server process's
+user plus system time from `/proc` over a whole run (a recall pass of 500, the latency pass of 500, and 2,000 queries), so an upper bound.
+
+| Include | Filter | q/s at 16, v0.1.127 | q/s at 16, this change | Ratio | p50 ms at 1, before / after | p90 ms | CPU-ms per query, before / after |
+| --- | --- | ---: | ---: | ---: | --- | --- | --- |
+| `["id"]` | none (unfiltered) | 5,469 | 5,766 | **1.05** | 1.0 / 1.0 | 1.2 / 1.1 | 1.03 / 0.95 |
+| `["id"]` | `bucket < 50` (5.1%) | 2,664 | 3,154 | **1.18** | 1.4 / 1.2 | 1.5 / 1.2 | 2.26 / 2.03 |
+| `["id"]` | `lang = de` (20%) | 1,417 | 1,552 | **1.10** | 2.5 / 2.2 | 2.7 / 2.4 | 4.31 / 3.98 |
+| `["id"]` | `len_bucket < 50` (50%) | 1,646 | 1,698 | **1.03** | 2.6 / 2.5 | 3.3 / 3.2 | 3.79 / 3.67 |
+| `["id"]` | `bucket < 10` (1.1%) | 5,130 | 6,353 | **1.24** | 1.0 / 0.9 | 1.1 / 0.9 | 1.21 / 1.00 |
+| `["lang"]` | none (unfiltered) | 4,450 | 5,562 | **1.25** | 1.2 / 1.1 | 1.4 / 1.2 | 1.21 / 1.10 |
+| `["lang"]` | `bucket < 50` (5.1%) | 2,758 | 3,172 | **1.15** | 1.4 / 1.2 | 1.5 / 1.3 | 2.26 / 2.02 |
+| `["lang"]` | `lang = de` (20%) | 1,423 | 1,532 | **1.08** | 2.5 / 2.3 | 2.7 / 2.4 | 4.31 / 3.99 |
+| `["lang"]` | `len_bucket < 50` (50%) | 1,619 | 1,719 | **1.06** | 2.6 / 2.5 | 3.3 / 3.2 | 3.82 / 3.65 |
+| `["lang"]` | `bucket < 10` (1.1%) | 5,094 | 6,181 | **1.21** | 1.0 / 0.9 | 1.1 / 0.9 | 1.19 / 1.03 |
+| `["bucket","lang"]` | none (unfiltered) | 4,251 | 5,542 | **1.30** | 1.2 / 1.1 | 1.4 / 1.3 | 1.24 / 1.10 |
+| `["bucket","lang"]` | `bucket < 50` (5.1%) | 2,749 | 3,150 | **1.15** | 1.4 / 1.2 | 1.5 / 1.3 | 2.27 / 2.03 |
+| `["bucket","lang"]` | `lang = de` (20%) | 1,413 | 1,542 | **1.09** | 2.6 / 2.3 | 2.7 / 2.4 | 4.35 / 3.98 |
+| `["bucket","lang"]` | `len_bucket < 50` (50%) | 1,585 | 1,702 | **1.07** | 2.7 / 2.5 | 3.4 / 3.2 | 3.84 / 3.67 |
+| `["bucket","lang"]` | `bucket < 10` (1.1%) | 5,059 | 6,078 | **1.20** | 1.1 / 0.9 | 1.2 / 1.0 | 1.21 / 1.02 |
+
+**Where NQ went.** The retained 2.68M-row NQ store holds vectors only (a request for `["title"]` answers `unknown attribute 'title'`), so the
+projected rows ran on NB1's unfiltered query instead: `["lang"]` is the string column and `["bucket","lang"]` a scalar plus a string. NQ with
+`["id"]` ran only on the first candidate build (before the context fix below): 1 client 1,190 against 1,260 q/s (3 runs each), 16 clients 6,863 against
+5,545 (median; three runs each of 6,863, 6,053, and 6,912 against 5,433, 6,873, and 5,545), too noisy to read. That build created a read context for every query. The unfiltered `["id"]` row in the
+table (NB1, final build) is the no-regression check: 1.05 times the q/s.
+
+**Verdict.** Neither the pass bar nor the kill bar.
+- Projected, unfiltered (NB1 in place of NQ): 1.25 times with `["lang"]` and 1.30 times with `["bucket","lang"]` at 16 clients, against a bar of 1.35 (kill below 1.15).
+- NB1 filters: 1.15 to 1.18 times on `bucket < 50` (bar 1.25), 1.08 to 1.10 on `lang = de`, 1.20 to 1.24 on `bucket < 10`, 1.03 to 1.07 on `len_bucket < 50`.
+  The advisor's arithmetic took about 145 microseconds out of each query. A filtered query here costs 2.0 to 4.0 ms of CPU (the code scan or the post-filter walk),
+  so the saving is 3 to 10 percent of it, and the ratio follows: the cheapest filters gain the most, and the one that costs 4 ms gains 8 to 10 percent.
+  The remaining time is the scan itself. The p50 at one client falls 0.1 to 0.3 ms.
+- The answers are identical. On one server and one graph (`sf2_same_graph.py`, the candidate), 200 queries for each of 15 shapes (3 include lists by
+  5 filters), eventual and strong, each answered by the typed path and again with a `distance_metric` field that forces the general path: the row bytes differ in 0 of 6,000 pairs.
+  The counters afterwards read 186,900 filtered, 18,896 projected, and 9,448 ID-only typed answers.
+- The two graphs differ by build (recall 0.9910 against 0.9890 unfiltered, otherwise within 0.0005), so only the same-graph check compares answers.
+
+Recommendation: ship it. It is exact, not slower than the baseline in any measured row, and 1.03 to 1.30 times faster; the filtered gain is smaller than the brief hoped for because the scan dominates, and a
+larger one would have to come from the scan, not from the answer assembly.
+
+**Fixed along the way.** `segment::projected_rows` decoded blocks through the cache in two places; both now use `decoded_blocks`, and its maintenance-scan branch
+lost the cache bookkeeping it never used (the context is empty there).
+
+Cleanup: the instance was terminated, and the key pair, security group, and `tmp/sf2/` prefix were deleted.
+
+### SF2b review rerun
+
+Paired on one on-demand m7gd.2xlarge (Ubuntu 24.04 arm64, us-west-2) against main `6d8c437`. Both arms used NB1's 1M rows,
+32 slabs, eventual consistency, `BLOWFISH_ANN_NPROBE=48`, and the SF2 measurement script's recall, latency, and throughput passes.
+Each server had a 15 GiB cap and CPUs 0–5, and clients used CPUs 6 and 7. The arms alternated within each pair. Throughput is the
+median of three 2,000-query runs at 16 clients. Recall is the lowest recall@10 across the three trials.
+
+| Include | Filter | Main q/s | SF2b q/s | Ratio | Recall@10 main / SF2b | Server CPU-ms/query main / SF2b |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `["id"]` | `bucket < 50` | 2,401.7 | 2,677.4 | 1.115 | 0.9998 / 0.9998 | 2.70 / 2.43 |
+| `["id"]` | `lang = de` | 1,397.1 | 1,453.0 | 1.040 | 0.9986 / 0.9986 | 4.45 / 4.33 |
+| `["bucket","lang"]` | none | 4,267.4 | 4,777.8 | 1.120 | 0.9886 / 0.9896 | 1.29 / 1.29 |
+| `["id"]` | none | 5,279.4 | 4,743.0 | 0.898 | 0.9886 / 0.9896 | 1.03 / 1.14 |
+
+The default-calibration comparison missed the all-rows throughput bar on unfiltered ID queries. Main's settled graph used `ef=185`,
+and SF2b's used `ef=232`. The two builds independently trained their graphs and calibrated their search effort.
+
+**Matched-beam control.** Both release trees were rebuilt in scratch with the typed unfiltered ID walk pinned to `ef=232`.
+They independently rebuilt and warmed their graphs on the same host, then repeated the three alternating pairs. Main measured
+4,638.3, 4,602.5, and 4,559.6 q/s. SF2b measured 4,826.4, 4,884.8, and 4,728.9 q/s. The medians were 4,602.5 and 4,826.4
+q/s (+4.9%), with recall@10 of 0.9926 and 0.9928, and server CPU-ms/query of 1.13 and 1.18 over the full runs. The beam pin
+was used only in the control binaries.
+
+**Filtered-only retention.** After the throughput pass, the SF2 heat driver sent `bucket < 50` queries for 2,120 seconds (35 minutes
+20 seconds) at 60 queries per second, with a 3,600-second eventual staleness bound. It completed 127,092 queries, and the filtered
+typed counter increased by exactly 127,092. All 212 ten-second polls found the graph ready and usable, with advancing answer counts.
+The graph's recorded build time and serving beam were identical at the start and finish. The simulated sweep regression also verifies
+that typed filtered queries refresh the original entry's idle deadline without any general-path queries.
+
+The original and controlled runs shared one instance for about 1.22 instance-hours. The instance, root volume, key pair, security
+group, and working S3 prefix were removed after the measurements.
+
 ## Round GR1: the warm graph's misses are neighbors whose in-neighbors the walk never ranks; no build change clears the bar (EC2; nothing ships)
 
 **Question.** RK1 showed the warm graph's misses are neighbors the walk never reaches. Why does it not reach them, and can a build or walk change reach them at a smaller `ef`? Keep line: at least 10 percent more q/s at matched recall 0.97 or 0.99, build within 1.3 times, resident memory within 10 percent.

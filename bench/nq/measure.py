@@ -55,7 +55,8 @@ def body(vec, top_k):
         return json.dumps(
             {"vector": v, "limit": top_k, "params": {"hnsw_ef": int(os.environ.get("QDRANT_EF", "64"))}}
         ).encode()
-    b = {"rank_by": ["vector", "ANN", v], "top_k": top_k, "include_attributes": ["id"]}
+    # NQ_INCLUDE: a JSON list of attributes to return (Round SF2); the default is the IDs alone.
+    b = {"rank_by": ["vector", "ANN", v], "top_k": top_k, "include_attributes": json.loads(os.environ.get("NQ_INCLUDE", '["id"]'))}
     if os.environ.get("NQ_CONSISTENCY") == "eventual":  # blowfish only; the default is strong
         b["consistency"] = {"level": "eventual"}
     return json.dumps(b).encode()
