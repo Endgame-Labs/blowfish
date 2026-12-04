@@ -10,6 +10,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Added
 
+- **`blowfish_query_permits_held{path}` shows how many query permits each plan kind holds.** `general` is the plan that keeps its permit across storage awaits, and `columnar` is the typed resident scan. Round MX1 used it to show that cold requests at 20 a second hold about 1.2 of 12 permits, and cost a concurrent warm scan 3.9% of its throughput (at 50 a second, 13.9%, from CPU use rather than permits), so the permit scope is unchanged.
 - **Two counters explain why a warm-graph query reaches IVF.** `blowfish_warm_graph_shed_total{site}` counts walks that found no free slot, and `blowfish_warm_filtered_declined_total{reason}` counts filtered queries the graph declined. Round F6 found the first at zero under 32 clients and the second at about 3% of `len_bucket < 50` queries. See [Round F6](docs/benchmarks.md#round-f6-warm-graph-walks-are-not-shed-to-ivf-under-load-ec2).
 
 ### Fixed
