@@ -29202,3 +29202,108 @@ Both counters stay in the build. Raw results: `bench/players/results/f6/step1.js
 server and heat scripts `f6_serve.sh`, `f6_heat.sh`, and `f6_measure.sh` (the last two are unchanged copies of SF2's,
 kept for the next paired run). Cost: one `m7gd.2xlarge` for 0.5 hours, about $0.5; the instance, key pair, security group, and
 bucket prefix are deleted.
+
+## Round F7: broad filtered walks crowd out allowed rows (EC2)
+
+NB1 has 1,000,000 multilingual, 1,024-dimensional f16 vectors and 500 held-out queries. The
+`len_bucket < 50` filter allows 500,000 rows. One on-demand `m7gd.2xlarge` in us-west-2 served
+from 32 installed slabs with probe 48, eventual consistency, `top_k: 10`, and `include_attributes: ["id"]`.
+The server used CPUs 0–5 and a 15 GiB cgroup. Clients used CPUs 6–7. The ARM release build targeted Neoverse V1.
+
+### Why the walks declined
+
+A separate diagnostic build of the F6 serving code (`351c1f0`) recorded the actual first walk's
+outcome and replayed its navigation with `bf-vector`'s `diag` feature. The resident graph's
+unfiltered beam was 261. The post-filter beam was 800. All 17 declines in the serial 500-query
+pass and all 136 in the 4,000-request pass at 16 clients were `Ok(None)` with fewer than ten
+allowed rows in the final beam. Both runs had zero walk errors and zero slot sheds. The following
+counts are min / median / max over the 500 distinct queries. Visited counts deduplicate the entry
+and all neighbors seen, including rows rejected by the one-bit screen.
+
+| First walk metric | 483 successes | 17 declines |
+| --- | ---: | ---: |
+| Beam slots filled | 800 / 800 / 800 | 800 / 800 / 800 |
+| Allowed rows in final beam | 23 / 394 / 800 | 0 / 1 / 3 |
+| Unique rows visited | 6,696 / 14,303 / 23,824 | 7,092 / 7,450 / 7,683 |
+| Allowed rows visited | 2,255 / 7,000 / 16,157 | 1,666 / 1,815 / 1,983 |
+| Rows scored with SQ8 | 2,067 / 4,468 / 8,951 | 2,951 / 3,167 / 3,582 |
+| Allowed rows scored with SQ8 | 371 / 2,391 / 6,002 | 199 / 232 / 431 |
+| Rows expanded | 800 / 804 / 820 | 803 / 806 / 811 |
+
+Disallowed rows take 797 to 800 of the 800 final slots in each decline. The walk already reaches
+hundreds of eligible SQ8 candidates, and the graph's ring links connect the full traversal. The
+mask applies only to the returned beam. This makes the local concentration of disallowed rows
+an issue even when half of the corpus passes. The same 17 vectors declined at both client counts.
+
+### Recovery trials
+
+One untimed quality pass over the 500 vectors and one 2,000-request timing pass per client count
+compared retries on the same graph. The diagnostic logging was off during timing. A 1,600-slot
+retry recovered zero misses. A 2,400-slot retry recovered 3, and a 3,200-slot retry recovered 13.
+Each reduced recall@10 from 0.9966 to 0.9956. The existing 8,192-slot cap recovered all 17 at
+0.9966, but raised one-client p99 from 13.59 to 17.37 ms. At that width the failed walks visited
+46,425 rows and kept 2,325 allowed rows in the final beam at the median.
+
+The graph's filtered code scan recovered all 17 with the same ranked IDs and distances as IVF,
+and each of those replies matched all ten exact ground-truth IDs. It screens allowed rows by their
+one-bit codes, scores the shortlist with SQ8, and reranks the best candidates exactly from f16.
+It reached 4.35 ms p99 at one client and 12.99 ms at 16, against 13.59 and 51.67 ms for the control.
+The scan remains an approximate ANN search with exact reranking.
+
+The candidate shares this fallback between the typed and document paths. It runs only after a
+short walk, above the existing 25% scan share, with at least `top_k` allowed live rows. The scan
+cost bound uses the first beam (already floored at the calibrated beam) plus the beam the existing
+`WALK_BEAM_PER_ROW` rule gives at the scan crossover, capped by `WALK_BEAM_MAX`. Using the measured
+`SCAN_ROWS_PER_BEAM` conversion, the NB1 budget is `(800 + 3,200) × 150 = 600,000` screened rows.
+Successful first walks preserve their candidate list and results. The fallback counter records
+`answered`, `short`, or `error`, and the typed decline counter distinguishes short walks from errors.
+
+### Paired production results
+
+The production fallback was rebuilt with the F6 serving code and the U1 changes from main
+(`8aca35d`), using the same loaded NB1 store and a fresh graph. A temporary switch bypassed the
+new scan on the control arm. That kept the graph, its calibrated beam of 232, and the existing
+walk and scan implementations common to both arms. The control therefore ran main's search and
+fallback behavior on the same graph. Each cell is the median of three 8,000-request runs per arm.
+Each client pre-encoded its requests, warmed one keep-alive connection, and waited at a barrier.
+Arms alternated within each pair, with the starting arm reversed for the second pair.
+
+| Filter | Clients | Main q/s | F7 q/s | F7 / main | Main p99 (ms) | F7 p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `len_bucket < 50` | 1 | 298.7 | 340.2 | 1.139× | 14.12 | 4.05 |
+| `len_bucket < 50` | 16 | 1,491.8 | 1,812.5 | 1.215× | 46.35 | 13.74 |
+| `lang = de` | 1 | 490.9 | 492.2 | 1.003× | 4.33 | 4.34 |
+| `lang = de` | 16 | 1,936.2 | 1,954.0 | 1.009× | 10.67 | 10.42 |
+| `bucket < 50` | 1 | 859.8 | 822.4 | 0.956× | 1.49 | 1.55 |
+| `bucket < 50` | 16 | 3,786.7 | 3,744.1 | 0.989× | 5.51 | 5.64 |
+| `bucket < 10` | 1 | 939.7 | 929.3 | 0.989× | 1.30 | 1.34 |
+| `bucket < 10` | 16 | 5,239.1 | 5,186.4 | 0.990× | 5.32 | 5.38 |
+| `bucket = 7` | 1 | 1,233.8 | 1,226.6 | 0.994× | 0.98 | 0.99 |
+| `bucket = 7` | 16 | 7,646.5 | 7,450.0 | 0.974× | 4.48 | 4.55 |
+| `lang = de` and `bucket < 50` | 1 | 879.9 | 870.6 | 0.989× | 1.41 | 1.42 |
+| `lang = de` and `bucket < 50` | 16 | 5,120.5 | 5,154.8 | 1.007× | 5.49 | 5.47 |
+| Unfiltered `["id"]` | 1 | 923.6 | 882.5 | 0.955× | 1.45 | 1.53 |
+| Unfiltered `["id"]` | 16 | 5,019.1 | 5,027.2 | 1.002× | 5.19 | 5.08 |
+
+Every `len_bucket < 50` control repetition had 272 short walks. F7 recovered all 272 and every
+request received a typed answer. The recovery counter covers the document path too. It recorded
+272 scans in five repetitions and 273 in one. Recall@10 was 0.9964 in both arms. Across all seven
+shapes, all 3,500 ranked row arrays matched byte for byte, including the 17 replies recovered by the scan.
+The first graph, calibrated at 261, had the same 17 misses and 0.9966 recall@10 in both arms.
+The first graph's three-pair throughput was 282.6 to 310.8 q/s at one client and 1,450.1 to
+1,832.3 q/s at 16. Its p99 went from 13.16 to 4.34 ms and from 47.36 to 12.75 ms. Every unaffected
+first-graph throughput ratio was at least 0.990× when rounded to three decimals.
+
+Three control cells in the production matrix fell below 0.98×. All three used the same code
+and returned the same rows in both arms, with zero fallback scans. Repeating the one-client
+cells with the client pinned to CPU 6, and giving the 16-client cell a longer sample, produced
+these three-pair medians on the same graph.
+
+| Control follow-up | Clients | Requests per run | Main q/s | F7 q/s | F7 / main | Main / F7 p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Unfiltered `["id"]` | 1 | 16,000 | 872.0 | 917.4 | 1.052× | 1.54 / 1.47 |
+| `bucket < 50` | 1 | 16,000 | 900.5 | 895.2 | 0.994× | 1.38 / 1.39 |
+| `bucket = 7` | 16 | 32,000 | 7,712.1 | 7,713.4 | 1.000× | 4.50 / 4.51 |
+
+The instance ran for 0.98 hours, about $0.42 in compute. Cleanup verified that the instance,
+EBS volume, key pair, security group, and benchmark prefix were gone.

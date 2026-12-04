@@ -2947,11 +2947,12 @@ fn scan_screen(k: usize) -> usize {
 /// faster at 10% and ties at 20%, and 16 clients match the serial scan at every filter (3.4x to
 /// 8x IVF up to 10%). Above the share the IVF tier answers.
 const SCAN_SHARE: usize = 8;
-/// The widest filter the code scan will answer when the walk cannot (Round F3): 1 in 4. Below
+/// The widest filter eligible for the regular scan after a walk declines (Round F3): 1 in 4. Below
 /// `SCAN_SHARE` the scan is the answer. Between the two the post-filter walk answers a query whose
 /// neighbors mostly pass the filter, and the scan answers one it would starve on (a filter
 /// correlated with the vectors, `lang = de` for a query in another language), where the walk would
 /// have run its whole beam, found fewer than `k` rows, and sent the query to the IVF probes.
+/// A short walk above this share has a separate cost limit for using the same scan (Round F7).
 const SCAN_FALLBACK_SHARE: usize = 4;
 /// Whether a ready graph answers a filtered query by scanning the codes of its `allowed` rows.
 pub(crate) fn scan_eligible(
@@ -3197,9 +3198,8 @@ fn walk_beam_for(
         Some(ef)
     }
 }
-/// Answer a filtered query from the unfiltered walk: a beam widened by the filter's share, the
-/// filter applied to the beam, the survivors reranked exactly. `None` when fewer than `k`
-/// survive, so the caller takes the filtered path.
+/// Answer a filtered query from the post-filter walk or, if its beam is short and a scan is
+/// affordable, from the graph's filtered codes. Rerank the shortlist exactly in either case.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn walk(
     store: &Storage,
@@ -3244,8 +3244,7 @@ pub(crate) async fn walk(
         k,
         columns,
         &entry,
-        ef,
-        false,
+        GraphSearch::FilteredWalk(ef),
     )
     .await
     {
@@ -3295,8 +3294,7 @@ pub(crate) async fn scan(
         k,
         columns,
         &entry,
-        0,
-        true,
+        GraphSearch::Scan,
     )
     .await
     {
@@ -3378,7 +3376,16 @@ pub(crate) async fn search(
         ));
     }
     let result = search_entry(
-        store, state, set, at, vector, navigate, k, columns, &entry, ef, false,
+        store,
+        state,
+        set,
+        at,
+        vector,
+        navigate,
+        k,
+        columns,
+        &entry,
+        GraphSearch::Walk(ef),
     )
     .await;
     match result {
@@ -3505,6 +3512,52 @@ async fn ranked_rows(
     }
     Ok(Some(exact))
 }
+
+/// Above the regular scan share, give an unsuccessful walk one scan if it costs at most a
+/// wider walk. Allow one additional beam at the walk/scan crossover (one allowed row in
+/// `SCAN_SHARE`), with the same absolute cap as the walk. At k=10 and half the rows allowed,
+/// the first beam is 800, the crossover beam is 3,200, and the combined budget covers
+/// 600,000 screened rows. A scan of a narrower filter is already the caller's fallback.
+fn broad_scan_affordable(entry: &Entry, allowed: u64, k: usize, beam: usize) -> bool {
+    let crossover = WALK_BEAM_PER_ROW * k as f64 * SCAN_SHARE as f64;
+    let budget = (beam as f64 + crossover).min(WALK_BEAM_MAX as f64) * SCAN_ROWS_PER_BEAM;
+    allowed >= k as u64
+        && allowed.saturating_mul(SCAN_FALLBACK_SHARE as u64) > entry.graph.len() as u64
+        && allowed as f64 <= budget
+        && entry.graph.can_scan()
+}
+
+/// Keep the first walk's answer when complete. A short beam can contain almost entirely
+/// disallowed rows even though the walk scores hundreds of allowed ones (Round F7).
+async fn ranked_filtered_walk(
+    vector: &[f32],
+    live: &Arc<RoaringBitmap>,
+    k: usize,
+    entry: &Entry,
+    ef: usize,
+) -> Result<Option<Vec<(u32, f32)>>, ApiError> {
+    let found = ranked_rows(vector, Some(live), k, entry, ef, false).await?;
+    if found.is_some() || !broad_scan_affordable(entry, live.len(), k, ef) {
+        return Ok(found);
+    }
+    let scanned = ranked_rows(vector, Some(live), k, entry, 0, true).await;
+    let outcome = match &scanned {
+        Ok(Some(_)) => "answered",
+        Ok(None) => "short",
+        Err(_) => "error",
+    };
+    metrics::counter!("blowfish_warm_filtered_scan_fallback_total", "outcome" => outcome)
+        .increment(1);
+    scanned
+}
+
+#[derive(Clone, Copy)]
+enum GraphSearch {
+    Walk(usize),
+    FilteredWalk(usize),
+    Scan,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn search_entry(
     store: &Storage,
@@ -3516,14 +3569,21 @@ async fn search_entry(
     k: usize,
     columns: &BTreeSet<String>,
     entry: &Entry,
-    ef: usize,
-    scan: bool,
+    search: GraphSearch,
 ) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
-    let Some(exact) = ranked_rows(vector, mask.as_ref(), k, entry, ef, scan).await? else {
+    let result = match (search, mask.as_ref()) {
+        (GraphSearch::Walk(ef), mask) => ranked_rows(vector, mask, k, entry, ef, false).await,
+        (GraphSearch::FilteredWalk(ef), Some(live)) => {
+            ranked_filtered_walk(vector, live, k, entry, ef).await
+        }
+        (GraphSearch::Scan, mask) => ranked_rows(vector, mask, k, entry, 0, true).await,
+        (GraphSearch::FilteredWalk(_), None) => return Ok(None),
+    }?;
+    let Some(exact) = result else {
         return Ok(None);
     };
-    let need = match (scan, mask.as_deref()) {
-        (true, Some(allowed)) => k.min(allowed.len() as usize),
+    let need = match (search, mask.as_deref()) {
+        (GraphSearch::Scan, Some(allowed)) => k.min(allowed.len() as usize),
         _ => k,
     };
     hydrate(
@@ -3748,10 +3808,13 @@ pub(crate) async fn filtered_rows(
         match walk_beam_for(
             cache, namespace, state, attribute, set, vector, live, k, &entry,
         ) {
-            Some(ef) => match ranked_rows(vector, Some(live), k, &entry, ef, false).await {
+            Some(ef) => match ranked_filtered_walk(vector, live, k, &entry, ef).await {
                 Ok(Some(rows)) => return Some((rows, k)),
-                _ => {
-                    filtered_declined::<()>("walk_failed");
+                Ok(None) => {
+                    filtered_declined::<()>("walk_short");
+                }
+                Err(_) => {
+                    filtered_declined::<()>("walk_error");
                 }
             },
             None => {
