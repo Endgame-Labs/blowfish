@@ -28261,3 +28261,87 @@ Walk plus rerank, us at matched recall (`ef` in brackets):
 **Decision.** Both ideas are below the kill line (under 1.15x at 0.99; the advisor's bar was 1.3x, and the brief's was 10 percent): the shift is slower or lower in recall at every point, and the edges are flat. Nothing ships, and no production change was made. The gap is not a global offset between question and passage space that a shift can remove, and a bank of a few thousand real queries cannot cover the neighbor sets of new ones. What stays open: a much larger query bank at build time (RoarGraph's setting), which GR1 already noted does not exist in this fixture, and Sol's edge-interior scoring idea, which this round did not test.
 
 **Kept:** `gr2_sweep` and `HotGraph::diag_add_links` (behind the `diag` feature). Cost: one m7gd.2xlarge on demand for about 0.6 hours (under $0.50); the instance is terminated, and the key pair and security group are deleted. Nothing was written to the bucket (the fixture was read only).
+
+## Round H4 — BM25 bound experiments on BEIR NQ 2.68M
+
+Main is v0.1.130 (`3d3c022`). I rebuilt H3's text-only and hybrid stores with its loaders, using the shared NQ vectors, the matching query parquet, and all 2,681,468 rows. The ingest memory cap was 7 GiB, so the final manifests had 30 text segments and 43 hybrid segments, compared with H3's 21. The rebuilt hybrid store had no installed ANN slabs and used the IVF path. Both arms read the same rebuilt store for each comparison. Servers were pinned to six cores on this VM, and each measurement used the same 100 ordered queries. I discarded a warm-up pass and report the medians of three alternating passes. Hybrid combined two 50-row legs with RRF at both output limits.
+
+### Main profile
+
+Separate `perf record` and `perf stat` runs attributed CPU work and counted retired instructions in the server. The table is the initial profile run on the shared VM. Later comparisons use the main arm from the same paired run.
+
+| Shape | Limit | Clients | Queries/s | CPU-ms/query | M cycles/query | M instructions/query |
+|---|---:|---:|---:|---:|---:|---:|
+| BM25 | 10 | 1 | 90 | 14.10 | 40.7 | 52.2 |
+| BM25 | 10 | 16 | 203 | 13.30 | 35.1 | 51.5 |
+| BM25 | 50 | 1 | 75 | 17.25 | 48.8 | 61.1 |
+| BM25 | 50 | 16 | 262 | 14.25 | 41.9 | 60.5 |
+| Boost | 10 | 1 | 88 | 16.95 | 52.2 | 65.5 |
+| Boost | 10 | 16 | 202 | 16.75 | 45.1 | 65.0 |
+| Boost | 50 | 1 | 57 | 25.00 | 72.3 | 89.7 |
+| Boost | 50 | 16 | 160 | 24.10 | 65.8 | 89.2 |
+| Hybrid | 10 | 1 | 34 | 59.15 | 140.8 | 170.6 |
+| Hybrid | 10 | 16 | 109 | 37.85 | 131.6 | 165.8 |
+| Hybrid | 50 | 1 | 34 | 57.70 | 143.7 | 170.7 |
+| Hybrid | 50 | 16 | 113 | 37.20 | 127.5 | 165.8 |
+
+At limit 10 the sparse partial-bound loop accounted for about 35% of the cycle samples at 1 client and 23% at 16 clients. The hot instructions multiplied the cached normalization by the query weight and touched the row accumulator. Clearing that accumulator accounted for a further 2% in the 16-client sample. At limit 50 the sparse loop still accounted for about 25% of the 16-client samples, and scoring inside windows took about 10%. Dense window bound construction and window ordering together accounted for under 3% in these text-only profiles. At the 16-client sample mix, eliminating only the sparse pass would leave about 77% of the cycles, an upper limit of roughly 1.30× before replacement work. The hybrid cycle samples were dominated by other work, including the vector leg.
+
+### Experiments
+
+- **Exact title support census.** The median NQ query matched 346,741 titles, or 12.9% of the corpus. Only 23 of 100 queries had at most 8,192 title matches per segment on average over H3's 21 segments, and only 19 met a budget of 4,096 on the same basis. The support census ruled out a small complete title support for most queries in this workload.
+- **Sparse score bounds in 16-row groups.** For each sparse term, the memo stores the maximum normalization factor among its postings in each group. Term weights are nonnegative, and these maxima are overestimates for every row in that group. Summing across terms and adding the existing bound for the other terms gives a conservative score ceiling, including ties. On the gated text search this removes the per-row sparse pass. BM25 limit 10 at 16 clients reached 461 q/s against 353 for main, with 39.6 million instructions/query against 51.5. BM25 limit 50 fell to 324 q/s against 368. A one-client hybrid trace opened 427,950 windows in the group arm against 241,098 on main over 200 requests. Both arms accepted the first staged round throughout the trace. The extra windows came from different rows in a group supplying different term maxima.
+- **Refined group bounds.** A second build rounded normalization factors upward into four-byte values, deferred sparse posting reads while the factors were cached, applied the group mask before scoring rows, checked the actual row score before admitting it to the expensive list, and scored selective masks before prefetching entire small lists. It recovered BM25 limit 50 (336 q/s against 297) and improved boosted BM25 limit 10 (338 against 293). BM25 limit 10 reached 437 q/s against 368, and hybrid limit 10 fell to 116 against 133 on the paired runs. The narrower representation and the later row check did not recover the pruning lost between rows.
+- **Cached normalization with row-exact bounds.** I kept one upward-rounded saturation factor per posting and reconstructed the sparse sum on the original row, preserving co-occurrence. At limit 10, 16 clients reached 475 q/s against 412 (1.15 times), with 44.5 million instructions/query against 51.7. Limit 50 improved from 323 to 359 q/s, and both boost workloads improved. Hybrid limit 10 fell from 114 to 102 q/s (166.8 to 200.0 million instructions/query), and hybrid limit 50 fell from 106 to 98. A diagnostic increased the existing decoded cache allowance from 2 to 3 GiB in both arms. Hybrid limit 10 then took 158.3 million instructions/query in the row-cache arm versus 166.4 on main. This points to cache pressure in the combined text and vector workload.
+- **Apply the scalar segment ceiling and the window gate before sparse scoring.** The maximum of a term's block ceilings bounds the term anywhere in its segment. After that segment check, each sparse term adds to exact row partials only in surviving windows. A window can be dropped when its largest partial plus the other terms' ceilings fails the gate. Bounds retain ties and carry the existing rounding margin. This took 61.2 million instructions/query against 51.5 for BM25 limit 10 and fell from 414 to 400 q/s. BM25 limit 50 fell from 362 to 317 q/s, boosted limit 10 from 355 to 306, and hybrid limit 50 from 154 to 140. The setup and repeated ceiling checks cost more than the posting work they skipped. I prioritized frequency and length grouping over the suggested top-ceiling-first schedule. That schedule uses similar term ceilings and adds a synchronization point, while the sparse scoring loop remains the larger measured cost.
+- **Exact frequency and length groups.** The follow-up transposed sparse postings into groups with the same term frequency and document length, and computed the exact query-weighted score once per group. A row occurs once per term, so the transposition keeps its original term-addition order and the row-level bound. The reader admitted a group memo only when its payload was smaller than an eight-byte pair per posting. Limit-10 BM25 reached 516 q/s against 494, and instructions fell from 51.5 to 48.3 million per query. Hybrid limit 10 improved from 150 to 165 q/s. The compact memo avoided the earlier hybrid regression on this workload, while the limit-10 BM25 gain was 1.04 times.
+- **Raise the MaxScore floor inside each surviving window.** The proposed floor would use the first clause’s window cap before partitioning terms for row scoring. I kept this as a profile comparison. At 16 clients, window scoring represented 10.0% and 10.2% of cycle samples for BM25 at limits 10 and 50, and 9.6% for boost at limit 10. The change acts on a subset of this work, below the roughly 1.11× direct CPU speedup from eliminating the whole loop in these profiles. The sparse bound pass runs before this point.
+
+Throughput ratios against main at 16 clients.
+
+| Prototype | BM25 10 | BM25 50 | Boost 10 | Boost 50 | Hybrid 10 | Hybrid 50 |
+|---|---:|---:|---:|---:|---:|---:|
+| Groups | 1.31× | 0.88× | 1.13× | 0.91× | 0.83× | 0.74× |
+| Refined groups | 1.19× | 1.13× | 1.15× | 0.99× | 0.87× | 0.88× |
+| Row-exact cache | 1.15× | 1.11× | 1.10× | 1.07× | 0.89× | 0.93× |
+| Earlier ceilings | 0.97× | 0.88× | 0.86× | 0.85× | 1.02× | 0.91× |
+| Frequency and length groups | 1.04× | 1.06× | 1.05× | 1.01× | 1.10× | 1.04× |
+
+Millions of retired instructions per query at 16 clients in the same runs. Each cell gives main followed by the prototype.
+
+| Prototype | BM25 10 | BM25 50 | Boost 10 | Boost 50 | Hybrid 10 | Hybrid 50 |
+|---|---:|---:|---:|---:|---:|---:|
+| Groups | 51.5 → 39.6 | 60.5 → 53.6 | 64.9 → 54.9 | 89.1 → 96.2 | 165.9 → 229.6 | 165.8 → 228.9 |
+| Refined groups | 51.8 → 38.9 | 60.6 → 51.5 | 65.1 → 54.0 | 89.3 → 79.2 | 166.7 → 192.5 | 166.4 → 191.8 |
+| Row-exact cache | 51.7 → 44.5 | 60.6 → 53.6 | 65.1 → 58.1 | 89.3 → 82.6 | 166.8 → 200.0 | 166.5 → 201.6 |
+| Earlier ceilings | 51.5 → 61.2 | 60.4 → 78.5 | 64.9 → 85.5 | 89.1 → 119.5 | 166.1 → 181.8 | 165.9 → 181.6 |
+| Frequency and length groups | 51.5 → 48.3 | 60.4 → 57.2 | 64.9 → 61.8 | 89.0 → 86.0 | 166.0 → 163.0 | 165.8 → 162.6 |
+
+### Exactness
+
+All builds agreed on the ordered IDs and `$dist` values for all 100 NQ queries in each shape. The two BM25 digests and the boost limit-10 digest match the published H3 values. Replaying the archived H3 worker build (`2395b6a`) on the rebuilt stores gave the same six digests. The rebuilt hybrid limit-10 digest differs from the published H3 digest (`eaf597470d15`), which came from H3's 21-segment store.
+
+| Shape | Limit 10 | Limit 50 |
+|---|---|---|
+| BM25 | `3cf90196f919` | `431ee613a9af` |
+| Boost | `7430ddffac21` | `d6df8b47543c` |
+| Hybrid | `5d8186cebfd2` | `40673e813664` |
+
+All 1,000 MS MARCO results validated their IDs and score bits at both one and 16 clients in every arm. Tests kept rows that needed the sum of two sparse terms to tie the floor. Halving the segment ceiling, halving the ceiling of unvisited terms, substituting the maximum term bound for the sum of group bounds, and replacing upward factor rounding with nearest rounding each failed its corresponding test.
+
+### Cold S3
+
+I ran H2b’s `bench/hybrid/cold_latency.py` against one temporary copy of the rebuilt hybrid store in S3 with main and the row-exact cache build. Each run started a fresh read-only server with an empty disk cache, then replayed 100 sequential queries twice over one connection. Both arms ran on the same VM, with six runs per arm per shape in ABBA order repeated three times. Values are medians of runs in milliseconds. The temporary prefix was deleted and verified empty.
+
+| Shape | Arm | First query | Cold p50 (range) | Cold p90 | Warm p50 | Warm p90 |
+|---|---|---:|---:|---:|---:|---:|
+| bm25 | Main | 5237.0 | 230.1 (111.3–269.3) | 1325.8 | 40.2 | 43.2 |
+| bm25 | Row-exact cache | 5855.6 | 221.2 (127.7–299.1) | 1337.8 | 39.9 | 44.2 |
+| hybrid | Main | 6114.9 | 752.3 (715.2–755.5) | 1645.8 | 40.2 | 44.4 |
+| hybrid | Row-exact cache | 6490.2 | 771.3 (736.2–784.2) | 1737.8 | 41.0 | 46.5 |
+
+The row-exact cache lowered cold BM25 p50 by 3.8% and raised cold hybrid p50 by 2.5%. Both were inside the cold p50 guard.
+
+### Decision
+
+The first group-bound build reached 1.31× on BM25 at limit 10 and 16 clients, with 0.88× at limit 50 and 0.83× on hybrid at limit 10. The exact frequency and length grouping cleared the secondary warm comparisons and reached 1.04× for the primary one. No build cleared the full shipping gate, so H4 is a measurement-only round.
