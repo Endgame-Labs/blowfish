@@ -8,6 +8,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
+- **Cold BM25 `Sum` queries that ask for IDs only no longer read the documents file for their winners.** A `Sum` of BM25 clauses with no bonus or attribute term now hydrates without attribute columns, as a plain BM25 rank already did, and a segment of consecutive IDs computes the winners' IDs instead of reading them. On the NQ store (2.68M rows) on S3 in the same region, cold p50 fell from 68.2 to 21.8 ms (3.1×) and p90 from 191 to 140 ms for the title-and-text `Sum`, and hybrid cold p50 fell from 121.4 to 104.3 ms (1.16×), with identical IDs and `$dist` and warm throughput 1.015× and 1.04×. See [Round CB1](docs/benchmarks.md#round-cb1-cold-bm25-and-hybrid-first-answers-on-s3-profile-and-fix).
 - **Repeated warm vector filters pack sign codes for four-row NEON scans on AArch64.** The scan keeps the same shortlist and tie order. A walk stop that bought 1.02× on a broad filter was tried and dropped for its recall cost. In the F5 same-box runs, NB1 throughput at 16 clients rose 36% for `bucket < 50` and 18% for `lang = de`, with the stop included. Dead filter masks now release their memory promptly. See [Round F5](docs/benchmarks.md#round-f5--warm-filtered-vector-search-on-nb1-ec2).
 
 ## [0.1.131] - 2026-12-04

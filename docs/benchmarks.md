@@ -28792,3 +28792,56 @@ query. The build stays on the request thread: it is under a few query times, it 
 lock, and the existing rule already drops a rare duplicate build. This is a screen-stage
 measurement, not an end-to-end query latency. The x86_64 row is an unused path and shows
 only that fresh-page copying dominates there.
+
+
+## Round CB1: cold BM25 and hybrid first answers on S3, profile and fix
+
+Goal: make a cold BM25 or hybrid query on S3 at least 1.25 times faster at p50, with the other shape no slower, warm p50 and throughput within 0.98 times, and identical answers. Main was v0.1.131 plus the F5 merge (`5d4a02c`).
+
+**Setup.** One m7i.2xlarge (8 vCPUs, x86, Ubuntu 24.04) on demand in us-west-2, next to the bucket, for about 2.1 hours (about $0.90). I rebuilt the H3 store on it from the Cohere NQ files (2,681,468 rows, `title`, `text`, `vector`, and `popularity`, BM25 on both text fields, loaded through `bench/hybrid/load.py` into a temporary prefix, with the IVF tier installed). Its text segments hold 170,000 to 200,000 rows each. The client is H2b's `bench/hybrid/cold_latency.py`: a fresh read-only server with an empty disk cache per run, the first 100 NQ queries one after another (limit 10, ids only; hybrid is a 50-row BM25 leg and a 50-row vector leg, RRF), then the same 100 warm. A 16-client throughput pass (12 s, the same 100 bodies, warm) follows each run. Per shape, the arms ran base, candidate, candidate, base, base, candidate, candidate, base, and so on: six fresh starts per arm. The temporary prefix, the instance, its key pair, and its security group are deleted.
+
+### Profile (main, one fresh start)
+
+`bench/hybrid` bodies through `crates/bf-engine/examples/cb1_cold.rs` (`query_with_diagnostics`, new in this round) and the existing `BF_TRACE_STAGES` stage and hydration traces. Medians per group of queries, sequential, cold:
+
+| Shape | Queries | p50 ms | S3 requests per query | MB per query |
+|---|---|---:|---:|---:|
+| BM25 | 1 to 10 | 435 | 109 | 29.1 |
+| BM25 | 11 to 40 | 139 | 21 | 3.4 |
+| BM25 | 41 to 100 | 62 | 10 | 0.7 |
+| Hybrid | 1 to 10 | 363 | 315 | 44.0 |
+| Hybrid | 11 to 40 | 234 | 207 | 10.6 |
+| Hybrid | 41 to 100 | 157 | 161 | 6.5 |
+
+The cold p50 is set by queries 41 to 100, so the question is what a late cold BM25 query waits for. The stage trace (`BF_TRACE_STAGES`) gives, from the query's start: corpus statistics resolved at 0.2 ms (they are resident after the first 10 queries); the `Sum` round 0 decided the answer at about 4 ms; then the winners' hydration took 52 to 56 ms. That hydration was one dependent S3 read per segment holding a winner, of the documents file's `id` column (22 to 77 ms for 1 to 8 rows each; the query waits for the slowest of 1 to 4 reads). The column directory was already cached. The text searches of the segments took the other few milliseconds (a few cache misses on late queries also took 20 to 50 ms, in parallel with each other).
+
+Why it read at all: these segments have `consecutive_ids_from` (the ID of row `r` is `first + r`, so the IDs need no read), but the id-only shortcuts did not apply. `text_ids_only` accepted only a plain BM25 rank or a `Max` of plain clauses, so a `Sum` of two BM25 clauses (this benchmark's shape, and the NQ benchmark's title and text) kept every attribute column in the projection (`title`, `text`, and `popularity`, even with `include_attributes: ["id"]`), and `projected_rows` had no consecutive-run shortcut (`projected_documents` had one, for id-only columns).
+
+### The fix
+
+1. A `Sum` of BM25 clauses with no bonus filter, attribute term, or distance, asked for IDs only (`include_attributes` of `["id"]`, `false`, or none; no filter, exclusion, computed value, or `limit.per`), now clears its projection columns, as a plain BM25 rank already did. `text_ids_only` and the new `sum_text_ids_only` share one `ids_response` test.
+2. `projected_rows` takes the IDs of a consecutive run as `first + row` (checked against the segment's row count) without reading the documents file, so the id-only projection returns before any column read. Other columns are still read for the requested attributes, and the `id` column is skipped.
+
+No setting, constant, or background task is added. The answers are exact: the 100 NQ queries return the same rows and `$dist` in the same order (engine-level digests `6952f6222f6f4ea0` for BM25 and `b8828a6093beec8d` for hybrid, equal on main, the other candidates, and the fix).
+
+### Results (six fresh starts per arm, medians, with the range in brackets)
+
+| Shape | Arm | First query ms | Cold p50 ms | Cold p90 ms | Warm p50 ms | 16-client q/s |
+|---|---|---:|---:|---:|---:|---:|
+| BM25 | main | 611 (455 to 735) | 68.2 (62.8 to 71.6) | 190.8 (164.9 to 209.1) | 11.0 (9.4 to 13.5) | 855 (852 to 858) |
+| BM25 | CB1 | 694 (467 to 1,166) | **21.8 (17.0 to 28.1)** | 140.4 (135.9 to 159.3) | 11.2 (10.6 to 13.4) | 867 (858 to 873) |
+| hybrid | main | 680 (636 to 1,143) | 121.4 (107.4 to 138.1) | 233.8 (202.4 to 292.1) | 11.7 (10.4 to 14.6) | 364 (355 to 373) |
+| hybrid | CB1 | 677 (569 to 894) | **104.3 (91.9 to 117.6)** | 224.2 (192.8 to 284.5) | 11.9 (11.3 to 12.8) | 379 (376 to 395) |
+
+**The bar is met.** BM25 cold p50 is 3.1 times faster (68.2 to 21.8 ms) and its p90 1.36 times; hybrid cold p50 is 1.16 times faster, p90 4 percent lower, and no shape is slower. Warm p50 is level and warm throughput is 1.015 times (BM25) and 1.04 times (hybrid), above 0.98. The first query of a fresh process is unchanged (it is the snapshot, the manifest, and the first touch of every segment, and its range is wide in both arms). In an engine-level run of the same 100 queries, late BM25 queries (41 to 100) fell from 10 requests and 0.73 MB to 2 requests and 0.34 MB per query, and from 62 to 10 ms at p50.
+
+Hybrid improved less because its vector leg is untouched: a late hybrid query still makes about 145 S3 requests (5.5 MB) for the ANN leaves, and the legs run concurrently, so the text leg's saving shows only where the text leg was the slower one. The next lever for hybrid is the cold ANN leg, not text.
+
+### What the profile ruled out
+
+- **Dense frequency arrays built on the query path** (the advisor's 16:30 note, `earn_dense` and `build_dense`). Moving the build into one bounded background task per reader (the array appears on the following query; answers identical) gave BM25 cold p50 72.9 against main's 67.7 ms, hybrid 137 against 146, and the first query 416 against 586 ms, all inside the range of the runs except the first query. A build with arrays disabled entirely gave BM25 cold p50 72.2 against 67.9 and hybrid 126.8 against 127.8, and lost a third of warm throughput (479 against 679 q/s at 16 clients). So the array does not cost the cold p50, and it should stay. Reverted; not shipped.
+- **Corpus statistics ahead of the text search** (resolving the query terms' dictionary entries and records while the statistics wave is in flight). The statistics are resident after the first ten queries, so there is no wave to hide. One engine-level run of an early variant showed late queries at 45 against 62 ms, but its paired server run used a stale binary (see below), so I have no valid server number for it; the profile above shows the hydration read, not the statistics, was the wait. Not shipped.
+
+**A build pitfall that cost an hour:** `cargo build --release -p blowfish -p bf-engine --example cb1_cold` builds only the example, not the `blowfish` binary. Three of my paired server arms (the warm-up, and two variants of this fix) ran a stale server binary and showed no gain or a throughput loss; their numbers are discarded, and the table above comes from a server rebuilt with `cargo build --release -p blowfish` alone (binary timestamp checked).
+
+Not measured: 16-client cold latency, other regions, and queries with attributes returned (they still read the columns they ask for).
