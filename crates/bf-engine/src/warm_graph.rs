@@ -4,14 +4,14 @@ use bf_storage::Storage;
 use bf_types::{ApiError, DistanceMetric, Document, Id, IdRef, QueryRequest, RankBy};
 use bf_vector::{
     CosineQuery, Index, RoaringBitmap, VectorType,
-    warm_graph::{HotCancellation, HotGraph, HotGraphBuilder, HotScratch},
+    warm_graph::{HotCancellation, HotGraph, HotGraphBuilder, HotScanRows, HotScratch},
 };
 use bf_wal::{SlabSet, Wal};
 use futures::StreamExt;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -402,6 +402,7 @@ struct Entry {
     locations: Arc<Locations>,
     scratch: Mutex<Vec<HotScratch>>,
     mask_live: Mutex<Option<(std::sync::Weak<RoaringBitmap>, usize)>>,
+    scan_masks: Mutex<VecDeque<Arc<ScanMask>>>,
     slots: tokio::sync::Semaphore,
     calibration: Mutex<Calibration>,
     _reservation: Reservation,
@@ -423,6 +424,12 @@ struct Entry {
     /// G50). Derived: it goes with this entry, and one for each live plan it serves in
     /// (at most two), and a stale one is dropped when it is found, swept, or trimmed.
     stitched: Mutex<Vec<Arc<stitched::Stitched>>>,
+}
+
+struct ScanMask {
+    allowed: Weak<RoaringBitmap>,
+    rows: HotScanRows,
+    _charge: Reservation,
 }
 /// The row-to-ID table of a tier, its build flag, and its extra charge: the same for every graph
 /// built over one tier, so the finished graph that replaces a first-pass graph keeps them (Round G41).
@@ -453,6 +460,7 @@ impl Entry {
             locations,
             scratch: Mutex::new(Vec::new()),
             mask_live: Mutex::new(None),
+            scan_masks: Mutex::new(VecDeque::new()),
             slots: tokio::sync::Semaphore::new(workers),
             calibration: Mutex::new(Calibration {
                 quality: effort::Effort::new(),
@@ -477,6 +485,35 @@ impl Entry {
             pending_cost: Mutex::default(),
             stitched: Mutex::new(Vec::new()),
         }
+    }
+
+    fn scan_mask(&self, allowed: &Arc<RoaringBitmap>) -> Option<Arc<ScanMask>> {
+        let mut masks = self.scan_masks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = masks
+            .iter()
+            .position(|m| m.allowed.as_ptr() == Arc::as_ptr(allowed))
+        {
+            let mask = masks.remove(pos).unwrap();
+            masks.push_back(mask.clone());
+            return Some(mask);
+        }
+        masks.retain(|m| m.allowed.strong_count() != 0);
+        // A scan covers at most 1 / SCAN_FALLBACK_SHARE of the graph. This many masks
+        // retain at most one node index per graph row in total.
+        if masks.len() == SCAN_FALLBACK_SHARE {
+            masks.pop_front();
+        }
+        let bytes = allowed.len() * size_of::<u32>() as u64 + size_of::<ScanMask>() as u64;
+        let cap = (bf_alloc::memory_limit_bytes().saturating_mul(4) / 5)
+            .saturating_sub(FOREGROUND.load(Ordering::Acquire));
+        let charge = Reservation::new(bytes, cap)?;
+        let mask = Arc::new(ScanMask {
+            allowed: Arc::downgrade(allowed),
+            rows: self.graph.scan_rows(allowed),
+            _charge: charge,
+        });
+        masks.push_back(mask.clone());
+        Some(mask)
     }
 }
 struct Heat {
@@ -3267,7 +3304,7 @@ pub(crate) async fn search(
 /// graph cannot supply `k` rows. Shared by the document path and the typed ID-only path.
 async fn ranked_rows(
     vector: &[f32],
-    mask: Option<&RoaringBitmap>,
+    mask: Option<&Arc<RoaringBitmap>>,
     k: usize,
     entry: &Entry,
     ef: usize,
@@ -3289,20 +3326,27 @@ async fn ranked_rows(
     };
     let (ef, shortlist) = plan(k, ef);
     let (hits, evaluations) = match (scan, mask) {
-        (true, Some(allowed)) => entry
-            .graph
-            .scan(
-                vector,
-                scan_shortlist(k),
-                scan_screen(k),
-                allowed,
-                crate::fan_out(),
-            )
-            .map_err(segment::index_error)?,
+        (true, Some(allowed)) => {
+            let parallel = crate::fan_out();
+            let (count, keep) = (scan_shortlist(k), scan_screen(k));
+            match entry.scan_mask(allowed) {
+                Some(mask) => entry
+                    .graph
+                    .scan_prepared(vector, count, keep, &mask.rows, parallel),
+                None => entry.graph.scan(vector, count, keep, allowed, parallel),
+            }
+            .map_err(segment::index_error)?
+        }
         (true, None) => return Ok(None),
         (false, _) => entry
             .graph
-            .candidates_with_norms(vector, ef, shortlist, mask, loan.scratch.as_mut().unwrap())
+            .candidates_with_norms(
+                vector,
+                ef,
+                shortlist,
+                mask.map(Arc::as_ref),
+                loan.scratch.as_mut().unwrap(),
+            )
             .map_err(segment::index_error)?,
     };
     drop(loan);
@@ -3371,7 +3415,7 @@ async fn search_entry(
     ef: usize,
     scan: bool,
 ) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
-    let Some(exact) = ranked_rows(vector, mask.as_deref(), k, entry, ef, scan).await? else {
+    let Some(exact) = ranked_rows(vector, mask.as_ref(), k, entry, ef, scan).await? else {
         return Ok(None);
     };
     let need = match (scan, mask.as_deref()) {
@@ -3546,7 +3590,7 @@ async fn typed_rows(
         entry.ids.get()?;
     }
     let _permit = entry.slots.try_acquire().ok()?;
-    let exact = ranked_rows(vector, navigate.map(|m| &**m), k, &entry, ef, false)
+    let exact = ranked_rows(vector, navigate, k, &entry, ef, false)
         .await
         .ok()??;
     drop(_permit);

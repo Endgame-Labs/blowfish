@@ -28318,3 +28318,89 @@ the Hamming shortlist needs a bound in Hamming space, and the
 later SQ8 cutoff needs a bound on SQ8 scores. Pilot reuse can remove only a fraction of the
 German row’s cost, as most of its cycles are in the scan. The trials keep the shortlist budget,
 tier-row tie order, SQ8 arithmetic, and walk beam policy.
+
+### Paired trials
+
+Each cell compares 16-client medians from three 24,000-request runs per arm on one box. Arms alternated
+within each repetition, and the starting arm flipped in the middle repetition. Each trial had its own
+main measurements. Both experiments kept the Hamming shortlist and the SQ8 score calculation exact.
+
+- **Bulk bitmap and NEON.** Decode the allowed bitmap in a batch, translate its rows to nodes in place,
+  and reduce a 1,024-bit code in eight 128-bit NEON loads. A byte lane accumulates at most 64 set bits
+  before the final widening reduction.
+- **Ordered nodes.** Reuse the filter's node list in code-storage order. Resolve ties at the Hamming
+  cutoff by tier row, and keep scoring the whole shortlist with SQ8. The graph reuses plans only for
+  the same immutable filter bitmap.
+
+| Filter | Trial | Main q/s | Trial q/s | Ratio | M cycles/query, main / trial | M instructions/query, main / trial |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | Bulk bitmap and NEON | 2,119 | 2,719 | 1.28 | 6.62 / 5.07 | 13.53 / 8.52 |
+| `lang = de` | Bulk bitmap and NEON | 1,216 | 1,410 | 1.16 | 11.96 / 10.23 | 36.38 / 24.88 |
+| `bucket < 10` | Bulk bitmap and NEON | 3,516 | 4,749 | 1.35 | 3.81 / 2.77 | 5.75 / 3.55 |
+| `len_bucket < 50` | Bulk bitmap and NEON | 1,363 | 1,552 | 1.14 | 10.53 / 9.18 | 13.47 / 10.83 |
+| Unfiltered | Bulk bitmap and NEON | 4,277 | 4,640 | 1.08 | 3.15 / 2.91 | 3.72 / 3.32 |
+| `bucket < 50` | Ordered nodes | 2,142 | 3,062 | 1.43 | 6.55 / 4.46 | 13.53 / 9.10 |
+| `lang = de` | Ordered nodes | 1,215 | 1,692 | 1.39 | 12.00 / 8.46 | 36.37 / 25.01 |
+| `bucket < 10` | Ordered nodes | 3,553 | 5,230 | 1.47 | 3.77 / 2.48 | 5.76 / 3.67 |
+| `len_bucket < 50` | Ordered nodes | 1,366 | 1,542 | 1.13 | 10.53 / 9.26 | 13.46 / 11.27 |
+| Unfiltered | Ordered nodes | 4,285 | 4,542 | 1.06 | 3.16 / 2.98 | 3.72 / 3.49 |
+
+Both trials returned identical ranked IDs and distances for the 500 queries under each bucket filter
+and for `lang = de` at `top_k: 11`, which forces that filter to scan. Both graphs for the independent
+trials calibrated the unfiltered beam to 261, against main's 290. The `len_bucket < 50` walks used
+beam 800 on every arm. Recall@10 for `len_bucket < 50` was 0.9966 on main, 0.9968 for bulk bitmap and
+NEON, and 0.9962 for ordered nodes. At `top_k: 10`, the `lang = de` mix was 0.9984, 0.9984, and 0.9978.
+
+The third trial combined ordered nodes with bulk decoding and the fixed-width NEON kernel. All three
+scan checks again returned identical ranked rows and distances. The combined arm served unfiltered
+queries at a separately calibrated beam of 232 and recall@10 of 0.9912. Its `len_bucket < 50` and
+`lang = de` recall@10 were 0.9978 and 0.9988.
+
+| Filter | Main q/s | Combined q/s | Ratio | M cycles/query, main / combined | M instructions/query, main / combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 1,979 | 2,971 | 1.50 | 7.10 / 4.64 | 13.53 / 7.92 |
+| `lang = de` | 1,203 | 1,529 | 1.27 | 12.13 / 9.43 | 36.37 / 21.31 |
+| `bucket < 10` | 3,510 | 5,032 | 1.43 | 3.83 / 2.61 | 5.76 / 3.42 |
+| `len_bucket < 50` | 1,341 | 1,525 | 1.14 | 10.74 / 9.38 | 13.46 / 10.90 |
+| Unfiltered | 4,145 | 4,762 | 1.15 | 3.26 / 2.83 | 3.73 / 3.12 |
+
+The ordered-node trial had the highest absolute throughput on the three scan-heavy filters.
+The combination retired fewer instructions, but it spent more cycles per query than ordered nodes
+on those filters. The graphs were independently constructed, so the measurements include variation
+in navigation and calibration. The two bucket filters took the scan on both arms.
+
+The bulk-decoding trials also exposed a correctness issue in Roaring 0.12.0. Its run-container
+`next_many` computes the length in `u16`. A full 65,536-row container overflows in debug and is
+skipped in release. A mask spanning rows 0 through 99,999 reproduced both outcomes. The ordered-node
+implementation uses ordinary iteration, with a regression test for a mask wider than the node table.
+
+### Confirmation of the selected change
+
+The final build uses ordered nodes and ordinary bitmap iteration. It ran as a fresh server on the ordered
+trial's immutable dataset and reused that server's disk cache during promotion. Measurements began
+after the graph finished building and was serving. The cache holds at most four prepared filters per
+graph, derived from the scan's existing one-quarter eligibility cap. This limits retained node indices
+to one `u32` per graph row. The process memory reservation follows each list through eviction and
+in-flight use. The ordinary scan entry point uses the same scorer with a transient list.
+
+| Filter | Main q/s | Final q/s | Ratio | M cycles/query, main / final | M instructions/query, main / final | Recall@10, main / final |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 1,942 | 2,781 | 1.43 | 7.26 / 4.96 | 13.53 / 9.49 | 0.9998 / 0.9998 |
+| `lang = de` | 1,174 | 1,584 | 1.35 | 12.38 / 9.04 | 36.38 / 26.13 | 0.9984 / 0.9982 |
+| `bucket < 10` | 3,409 | 4,655 | 1.37 | 3.95 / 2.81 | 5.76 / 3.75 | 1.0000 / 1.0000 |
+| `len_bucket < 50` | 1,314 | 1,493 | 1.14 | 10.91 / 9.56 | 13.47 / 11.28 | 0.9966 / 0.9972 |
+| Unfiltered | 3,998 | 5,061 | 1.27 | 3.35 / 2.69 | 3.73 / 3.07 | 0.9930 / 0.9910 |
+
+The final build clears the 1.15× bar on three filters. Both bucket filters and the German
+`top_k: 11` scan returned identical ranked rows and distances on all 500 queries per shape.
+The broad walk used beam 800 on both arms. The unfiltered throughput comparison includes the effect
+of independently calibrated beams, 290 on main and 208 on the final build.
+
+The historical NB1 Qdrant rates at its first setting with recall@10 of at least 0.95 were 4,191,
+1,978, 5,461, and 2,169 q/s on the four filters in table order. The final arm reached 66%, 80%, 85%,
+and 69% of those rates. The comparison uses the earlier NB1 Qdrant run. The all-filter Qdrant target
+remains open.
+
+One on-demand `m7gd.2xlarge` used 1.51 instance-hours, about $0.64 for compute. Cleanup verified
+the terminated instance, zero F4 volumes, security groups, and key pairs, and zero objects and
+multipart uploads under `tmp/f4/`.
