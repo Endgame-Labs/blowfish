@@ -29152,3 +29152,53 @@ Strong ID lookup p90 during the eight-writer runs moved from 59.97 to
 shape. In the initial level-3-only run, the 519-row write p90 was 649.00 ms
 against 588.92 ms on main, and throughput was 15.03 against 15.00 writes per
 second. Each table compares builds paired in the same run.
+
+## Round F6: warm-graph walks are not shed to IVF under load (EC2)
+
+The advisor's claim was that a warm-graph walk that cannot take one of `entry.slots`' permits at once is shed to IVF, and
+that this explains `len_bucket < 50`'s low NB1 gain at 16 clients (19,320 of 20,000 typed replies in F4). **Refuted: no
+walk was shed at any concurrency, so the bounded await was not built.**
+
+**Why it cannot happen.** `slots` is sized to `query_concurrency` (twice the cores the process may use, 12 on the pinned
+six-core server), the same number as the engine's `queries` semaphore. Every serving path takes a `queries` permit
+before it reaches a walk (`dispatch_columnar` in `ids_path.rs`, and the two query entries in `lib.rs`), and the permit
+outlives the slot. So at most `query_concurrency` walks run, and `try_acquire` always finds a slot. The advisor counted
+six permits; it is twelve here, and the upstream cap makes the count moot anyway.
+
+**Measured.** One on-demand `m7gd.2xlarge` (us-west-2), v0.1.132 plus a counter, NB1 1M, f16 cosine, probe 48, eventual
+consistency, `top_k: 10`, `["id"]`. The server used CPUs 0 to 5 with a 15 GiB cgroup, and the clients used CPUs 6 and 7. The
+server was heated with the six-filter mix until its graph was usable. Each cell is 4,000 requests (1,500 at one client).
+`blowfish_warm_graph_shed_total{site}` counts every failed `try_acquire`, and it **never appeared**: 0 of 12 runs, about
+42,000 queries, at 1, 4, 16, and 32 clients.
+
+| Filter | Clients | q/s | p50 / p90 / p99 (ms) | Typed replies |
+| --- | ---: | ---: | --- | ---: |
+| Unfiltered | 1 | 799 | 1.12 / 1.33 / 1.49 | 100.0% |
+| Unfiltered | 4 | 3,162 | 1.23 / 1.46 / 1.66 | 100.0% |
+| Unfiltered | 16 | 4,290 | 3.16 / 3.86 / 6.52 | 100.0% |
+| Unfiltered | 32 | 4,818 | 5.75 / 6.94 / 10.03 | 100.0% |
+| `len_bucket < 50` | 1 | 137 | 2.87 / 12.38 / 100.76 | 96.7% |
+| `len_bucket < 50` | 4 | 1,019 | 2.99 / 3.93 / 28.47 | 96.7% |
+| `len_bucket < 50` | 16 | 1,559 | 8.46 / 12.15 / 46.98 | 97.0% |
+| `len_bucket < 50` | 32 | 1,558 | 17.26 / 27.81 / 70.50 | 97.4% |
+| `bucket < 50` (scan) | 1 | 147 | 1.02 / 27.23 / 91.24 | 100.0% |
+| `bucket < 50` (scan) | 4 | 2,392 | 1.50 / 2.42 / 4.01 | 100.0% |
+| `bucket < 50` (scan) | 16 | 4,465 | 3.51 / 4.13 / 5.02 | 100.0% |
+| `bucket < 50` (scan) | 32 | 4,430 | 6.96 / 7.80 / 9.81 | 100.0% |
+
+(Typed replies are above 100% by a handful at times: the driver's one warm-up request per client. The one-client rows
+include the first sightings of each filter's mask, which is why their p90 and p99 are high.)
+
+**The real source of the `len_bucket < 50` misses.** About 3% of its queries leave the typed path at *every* client count,
+including one, so the cause is not contention. A second counter on `filtered_rows` (`blowfish_warm_filtered_declined_total
+{reason}`), over a 4,000-query run at 16 clients, showed all 136 declines (3.4%) as `walk_failed`: the walk's
+`ranked_rows` returned no answer, which the code documents as fewer than `k` allowed rows surviving the beam (I did not
+split that from a read error). Those queries then take the general IVF path, about 40 times costlier, so 3.4% of queries
+carry roughly 1.4 times the CPU of the other 96.6%, and they set the p99 (47 ms against a 12 ms p90). That is where the
+F4 kernel share and run-to-run variance came from. A follow-up could retry such a query at a wider beam before falling
+back, with a recall check. This round did not try it.
+
+Both counters stay in the build. Raw results: `bench/players/results/f6/step1.jsonl`; driver `bench/players/f6_drive.py`;
+server and heat scripts `f6_serve.sh`, `f6_heat.sh`, and `f6_measure.sh` (the last two are unchanged copies of SF2's,
+kept for the next paired run). Cost: one `m7gd.2xlarge` for 0.5 hours, about $0.5; the instance, key pair, security group, and
+bucket prefix are deleted.
