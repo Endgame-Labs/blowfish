@@ -1811,8 +1811,8 @@ async fn catch_up(wal: &Wal, state: &mut NamespaceState, store: &Storage) -> Res
 /// How long a sole writer's state counts as the whole log without asking the bucket. A query
 /// older than this takes the ordinary probe once, which refreshes the state's clock.
 const SOLE_WRITER_TRUST: std::time::Duration = std::time::Duration::from_secs(5);
-/// The original one-group-at-a-time commit: validate, append, and replay under the state lock.
-/// Deletes, copies, and filter writes use it, after the pipeline has drained.
+/// The original one-group-at-a-time commit for deletes, copies, and filter writes, after the
+/// pipeline has drained. The conditional slot create protects validation while the lock is free.
 async fn commit_sync(
     wal: &Wal,
     state: &Published<NamespaceState>,
@@ -1845,17 +1845,28 @@ async fn commit_sync(
             }
             let mut entry = WalEntry::new(vec![]);
             entry.tombstone = true;
-            match wal.append(current.seq + 1, &entry).await {
+            let seq = current.seq + 1;
+            drop(current);
+            let appended = wal.append(seq, &entry).await;
+            current = state.lock().await;
+            match appended {
                 Ok(CreateResult::Conflict) => continue,
                 Ok(_) => {
-                    let seq = current.seq + 1;
-                    current.replay(seq, &entry);
+                    if current.seq + 1 == seq {
+                        current.replay(seq, &entry);
+                    } else if current.seq < seq {
+                        catch_up(wal, &mut current, store).await?;
+                    }
+                    drop(current);
                     if let Err(e) = wal.cleanup_deleted(seq).await {
                         tracing::warn!(error=?e,"namespace cleanup deferred");
                     }
-                    break Ok(vec![Ok(WriteResponse::default())]);
+                    return Ok(vec![Ok(WriteResponse::default())]);
                 }
-                Err(e) => break Err(log_error(e)),
+                Err(e) => {
+                    current.sole_verified = None;
+                    break Err(log_error(e));
+                }
             }
         }
         if current.tail_bytes >= config.max_unindexed_bytes {
@@ -1896,21 +1907,31 @@ async fn commit_sync(
         if batches.is_empty() {
             break Ok(results);
         }
+        let seq = current.seq + 1;
+        drop(current);
         let mut entry = WalEntry::new(batches);
         if let Operation::Write(_, Some(source), _activity, ..) = &pending[0].request
             && let Err(e) = branch::stage(store, wal, &mut entry, source).await
         {
-            break Err(e);
+            return Err(e);
         }
         let stage = Instant::now();
-        let appended = wal.append(current.seq + 1, &entry).await;
+        let appended = wal.append(seq, &entry).await;
         record_stage("append", stage);
+        current = state.lock().await;
         match appended {
             Ok(CreateResult::Conflict) => continue,
             Ok(_) => {
-                let seq = current.seq + 1;
                 let stage = Instant::now();
-                if let Err(e) = branch::replay(store, wal, seq, &entry, &mut current).await {
+                let replayed = if current.seq + 1 == seq {
+                    branch::replay(store, wal, seq, &entry, &mut current).await
+                } else if current.seq < seq {
+                    catch_up(wal, &mut current, store).await
+                } else {
+                    // A concurrent snapshot already replayed or checkpointed the slot.
+                    break Ok(results);
+                };
+                if let Err(e) = replayed {
                     // Committed but not applied locally: force a catch-up from the log.
                     current.sole_verified = None;
                     current.refreshed = Instant::now()
@@ -1998,8 +2019,7 @@ async fn commit_front(
             Some(e)
         }
         Ok(staged) => {
-            let mut current = state.lock().await;
-            if current.seq + 1 != front.seq {
+            if state.load().seq + 1 != front.seq {
                 // The state moved (a catch-up replayed someone else's slot): resync and redo.
                 retry = true;
                 let _ = wal.discard(front.seq, &front.entry, &staged).await;
@@ -2019,28 +2039,32 @@ async fn commit_front(
                         // The payload upload finished, so nothing else holds the entry: move its
                         // documents into the state instead of cloning them, and use the size
                         // counted while the upload ran instead of serializing the entry again.
-                        // Await the size task first: it holds a clone of the `Arc`, so unwrapping
-                        // before it finishes would deep-clone the entry under the state lock.
+                        // The size task holds an entry clone, so let it finish before locking.
                         let counted = (&mut front.size).await.ok();
-                        let entry =
-                            std::mem::replace(&mut front.entry, Arc::new(WalEntry::new(vec![])));
-                        let entry =
-                            Arc::try_unwrap(entry).unwrap_or_else(|shared| (*shared).clone());
-                        let bytes = counted.unwrap_or_else(|| serialized_size(&entry));
-                        match branch::replay_sized(
-                            store,
-                            wal,
-                            front.seq,
-                            entry,
-                            bytes,
-                            &mut current,
-                        )
-                        .await
-                        {
+                        let mut current = state.lock().await;
+                        let replayed = if current.seq + 1 == front.seq {
+                            let entry = std::mem::replace(
+                                &mut front.entry,
+                                Arc::new(WalEntry::new(vec![])),
+                            );
+                            let entry =
+                                Arc::try_unwrap(entry).unwrap_or_else(|shared| (*shared).clone());
+                            let bytes = counted.unwrap_or_else(|| serialized_size(&entry));
+                            // Copy commits are barriers and never enter the pipeline.
+                            current.replay_sized(front.seq, entry, bytes);
+                            current.refreshed = Instant::now();
+                            current.sole_verified = Some(Instant::now());
+                            Ok(())
+                        } else if current.seq < front.seq {
+                            // An eventual snapshot can reset the state to a capped view.
+                            catch_up(wal, &mut current, store).await
+                        } else {
+                            // A concurrent snapshot already replayed or checkpointed the slot.
+                            Ok(())
+                        };
+                        match replayed {
                             Ok(()) => {
                                 record_stage("replay", stage);
-                                current.refreshed = Instant::now();
-                                current.sole_verified = Some(Instant::now());
                                 drop(current);
                                 for (p, result) in front.pending.into_iter().zip(front.results) {
                                     let result = result.map(|mut r| {

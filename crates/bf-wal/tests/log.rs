@@ -312,7 +312,7 @@ async fn legacy_json_inline_and_compressed_slots_replay_together() {
     let (tail, peak) = wal.tail_bounded_measured(0, u64::MAX, 4096).await.unwrap();
     assert_eq!(
         peak, 4096,
-        "the inline frame was re-read under the fetch budget"
+        "the inline body was fetched under the byte budget"
     );
     assert_eq!(tail.len(), 2);
     for ((seq, entry), expected) in tail.into_iter().zip([legacy, modern]) {
@@ -327,6 +327,84 @@ async fn legacy_json_inline_and_compressed_slots_replay_together() {
         assert!(matches!(wal.read(seq).await, Err(Error::Pruned)));
         assert_eq!(store.get(&wal.key(seq)).await.unwrap()[0], 3);
     }
+}
+
+/// Construct a frame from the original v4 writer, whose size can exceed today's writer cap.
+async fn append_v4_fixture(store: &Storage, wal: &Wal, seq: u64, entry: &WalEntry) -> u64 {
+    let header = serde_json::to_vec(&serde_json::json!({
+        "write_id": entry.write_id,
+        "payload_seq": seq,
+        "committed_at": entry.committed_at,
+        "tombstone": false,
+    }))
+    .unwrap();
+    let body = entry.encode().unwrap();
+    let mut slot = vec![4];
+    slot.extend((header.len() as u32).to_be_bytes());
+    slot.extend(header);
+    slot.extend(&body);
+    store
+        .create_with_id(&wal.key(seq), slot, entry.write_id)
+        .await
+        .unwrap();
+    body.len() as u64
+}
+
+#[tokio::test]
+async fn scan_gc_and_conflict_identity_read_only_prefixes_of_legacy_large_v4_slots() {
+    let (store, wal) = memory_wal("v4-prefix").await;
+    let entry = document_entry(common::incompressible(1024 * 1024));
+    let body = append_v4_fixture(&store, &wal, 1, &entry).await;
+    assert!(body > INLINE_PAYLOAD_BYTES as u64);
+    assert_eq!(wal.read(1).await.unwrap().unwrap().write_id, entry.write_id);
+    let mut tombstone = WalEntry::new(vec![]);
+    tombstone.tombstone = true;
+    wal.append(2, &tombstone).await.unwrap();
+
+    let scan = std::sync::Arc::new(bf_storage::BackendStats::default());
+    let tail = scan.scope("scan", wal.tail(0)).await.unwrap();
+    assert_eq!(tail.len(), 1);
+    assert!(tail[0].1.tombstone);
+    let scan_reads: Vec<_> = scan
+        .snapshot()
+        .into_iter()
+        .filter(|op| op.operation.starts_with("get"))
+        .collect();
+    assert_eq!(scan_reads.len(), 1);
+    assert_eq!(scan_reads[0].operation, "get_range");
+    assert!(scan_reads[0].bytes < 512, "{scan_reads:?}");
+
+    let conflict = std::sync::Arc::new(bf_storage::BackendStats::default());
+    let competing = WalEntry::new(vec![]);
+    assert_eq!(
+        conflict
+            .scope("retry", wal.append(1, &competing))
+            .await
+            .unwrap(),
+        CreateResult::Conflict
+    );
+    let conflict_reads = conflict.snapshot();
+    assert_eq!(
+        conflict_reads
+            .iter()
+            .find(|op| op.operation == "get_range")
+            .unwrap()
+            .bytes,
+        24
+    );
+    assert!(!conflict_reads.iter().any(|op| op.operation == "get"));
+
+    let gc = std::sync::Arc::new(bf_storage::BackendStats::default());
+    gc.scope("gc", wal.prune_payloads(1)).await.unwrap();
+    let gc_reads = gc.snapshot();
+    assert!(
+        gc_reads
+            .iter()
+            .filter(|op| op.operation.starts_with("get"))
+            .all(|op| op.bytes == 0 || (op.operation == "get_range" && op.bytes < 512)),
+        "{gc_reads:?}"
+    );
+    assert!(matches!(wal.read(1).await, Err(Error::Pruned)));
 }
 
 #[tokio::test]
@@ -1555,6 +1633,15 @@ mod speculative {
         fail: bool,
         /// Payload keys containing this text take 200 ms (a slow first slot makes later bodies wait).
         slow: Mutex<Option<String>>,
+        inline: Mutex<Option<Arc<InlineReads>>>,
+        inline_prefetches: AtomicUsize,
+        inline_suffixes: AtomicUsize,
+    }
+    struct InlineReads {
+        started: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+        bytes: AtomicUsize,
+        peak: AtomicUsize,
     }
     impl std::fmt::Debug for Spy {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1584,6 +1671,31 @@ mod speculative {
             self.inner.put_multipart_opts(p, o).await
         }
         async fn get_opts(&self, p: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            if p.as_ref().contains("/wal/") {
+                match &o.range {
+                    Some(object_store::GetRange::Bounded(r)) if r.end > 512 => {
+                        self.inline_prefetches.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Some(object_store::GetRange::Suffix(_)) => {
+                        self.inline_suffixes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+            let inline = self.inline.lock().unwrap().clone();
+            if p.as_ref().contains("/wal/")
+                && let Some(object_store::GetRange::Suffix(len)) = o.range
+                && let Some(inline) = inline
+            {
+                let len = len as usize;
+                let active = inline.bytes.fetch_add(len, Ordering::SeqCst) + len;
+                inline.peak.fetch_max(active, Ordering::SeqCst);
+                inline.started.add_permits(1);
+                inline.release.acquire().await.unwrap().forget();
+                let result = self.inner.get_opts(p, o).await;
+                inline.bytes.fetch_sub(len, Ordering::SeqCst);
+                return result;
+            }
             if p.as_ref().contains("/wal-data/") {
                 self.gets.lock().unwrap().push(p.to_string());
                 let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1654,6 +1766,9 @@ mod speculative {
             hide: Mutex::new(hide),
             fail,
             slow: Mutex::new(None),
+            inline: Mutex::new(None),
+            inline_prefetches: AtomicUsize::new(0),
+            inline_suffixes: AtomicUsize::new(0),
         });
         let store = Storage::from_backend(spy.clone(), Path::from(""), false, false)
             .await
@@ -1664,6 +1779,91 @@ mod speculative {
             wal: Wal::new(store.clone(), "ns").unwrap(),
             store,
         }
+    }
+
+    #[tokio::test]
+    async fn cold_listing_finds_an_inline_tail_after_an_old_checkpoint() {
+        let f = fixture(false, None).await;
+        let historical = WalEntry::new(vec![]);
+        for seq in 1..=1_200 {
+            legacy_slot(&f.store, &f.wal, seq, &historical, Some(100)).await;
+        }
+        let entry = document_entry(common::incompressible(128 * 1024));
+        for seq in 1_201..=1_232 {
+            f.wal.append(seq, &entry).await.unwrap();
+        }
+        let tail = f
+            .wal
+            .tail_sized_bounded_listed(1_200, u64::MAX, Some(f.wal.list_tail()))
+            .await
+            .unwrap();
+        assert_eq!(tail.len(), 32);
+        assert!(
+            tail.iter()
+                .all(|item| item.entry.write_id == entry.write_id)
+        );
+        assert_eq!(f.spy.inline_prefetches.load(Ordering::SeqCst), 32);
+        assert_eq!(f.spy.inline_suffixes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn inline_body_requests_reserve_bytes_before_the_store_can_answer() {
+        let f = fixture(false, None).await;
+        let reads = Arc::new(InlineReads {
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            bytes: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        *f.spy.inline.lock().unwrap() = Some(reads.clone());
+        let entry = document_entry(common::incompressible(640 * 1024));
+        let mut body = 0;
+        for seq in 1..=6 {
+            body = append_v4_fixture(&f.store, &f.wal, seq, &entry).await;
+        }
+        let limit = body * 2;
+        let replay =
+            tokio::spawn(async move { f.wal.tail_bounded_measured(0, u64::MAX, limit).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            reads.started.acquire_many(2),
+        )
+        .await
+        .expect("two inline reads started together")
+        .unwrap()
+        .forget();
+        assert_eq!(reads.bytes.load(Ordering::SeqCst) as u64, limit);
+        reads.release.add_permits(6);
+        let (entries, peak) = replay.await.unwrap().unwrap();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(peak, limit);
+        assert_eq!(reads.peak.load(Ordering::SeqCst) as u64, limit);
+    }
+
+    #[tokio::test]
+    async fn inline_body_range_handles_redaction_after_the_header_read() {
+        let f = fixture(false, None).await;
+        let reads = Arc::new(InlineReads {
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            bytes: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        *f.spy.inline.lock().unwrap() = Some(reads.clone());
+        f.wal
+            .append(1, &document_entry(common::incompressible(128 * 1024)))
+            .await
+            .unwrap();
+        let log = f.wal.clone();
+        let read = tokio::spawn(async move { log.read(1).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), reads.started.acquire())
+            .await
+            .expect("the body request started after the header")
+            .unwrap()
+            .forget();
+        f.wal.prune_payloads(1).await.unwrap();
+        reads.release.add_permits(1);
+        assert!(matches!(read.await.unwrap(), Err(Error::Pruned)));
     }
 
     async fn append_external(f: &Fixture, range: std::ops::RangeInclusive<u64>) {

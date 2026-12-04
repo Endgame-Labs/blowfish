@@ -3602,7 +3602,12 @@ mod tests {
         let stats = Arc::new(bf_storage::BackendStats::default());
         stats.scope("adopt", manager.recover(&store)).await;
         assert_eq!(manager.state.lock().unwrap().used, charged);
-        assert!(stats.snapshot().iter().all(|m| m.operation != "get_range"));
+        assert!(
+            stats
+                .snapshot()
+                .iter()
+                .all(|m| m.operation != "get_range" || m.bytes == 0)
+        );
         let ranges = [
             codes - 1..codes + 65,
             file.base + file.len - 64..file.base + file.len,
@@ -3677,7 +3682,10 @@ mod tests {
                 .unwrap();
             assert_eq!(&data[0][..], &ann[..end as usize]);
             assert!(
-                stats.snapshot().iter().all(|m| m.operation != "get_range"),
+                stats
+                    .snapshot()
+                    .iter()
+                    .all(|m| m.operation != "get_range" || m.bytes == 0),
                 "adoption reads only the manifest and HEAD metadata"
             );
             assert!(bytes <= manager.capacity);

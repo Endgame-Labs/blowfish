@@ -142,6 +142,11 @@ async fn reserved_header_and_empty_objects_roundtrip() {
     assert_eq!(store.get_range("binary", 0..8).await.unwrap(), "BFPUT001");
     store.put("empty", Bytes::new()).await.unwrap();
     assert_eq!(store.get_range("empty", 0..0).await.unwrap(), Bytes::new());
+    assert!(store.get_prefix("empty", 24).await.unwrap().0.is_empty());
+    assert_eq!(
+        store.create("empty", "occupied").await.unwrap(),
+        CreateResult::Conflict
+    );
 }
 
 #[tokio::test]

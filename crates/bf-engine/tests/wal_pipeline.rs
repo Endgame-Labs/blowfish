@@ -40,6 +40,7 @@ struct CommitGate {
     entered: tokio::sync::Notify,
     finish: tokio::sync::Notify,
     attempts: AtomicUsize,
+    land_before_release: bool,
 }
 
 #[derive(Debug, Default)]
@@ -117,13 +118,21 @@ impl ObjectStore for Slow {
             let delay = self
                 .payload_delay
                 .unwrap_or(Duration::from_millis(5 + 12 * (7 - (n % 8)) as u64));
-            tokio::time::sleep(delay).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
         } else if name.contains("/wal/") {
             if name.ends_with("/00000000000000000002.wal")
                 && let Some(gate) = &self.commit_gate
                 && gate.attempts.fetch_add(1, Ordering::SeqCst) == 0
             {
+                if gate.land_before_release {
+                    let result = self.inner.put_opts(path, payload, opts).await;
+                    gate.entered.notify_one();
+                    gate.finish.notified().await;
+                    return result;
+                }
                 gate.entered.notify_one();
                 gate.finish.notified().await;
             }
@@ -206,7 +215,7 @@ fn row(id: u64, extra: serde_json::Value) -> serde_json::Value {
         .extend(extra.as_object().unwrap().clone());
     row
 }
-/// A deterministic high-entropy string whose compressed size exceeds one WAL upload part.
+/// A deterministic high-entropy string whose compressed size exceeds the inline cap.
 fn external_pad() -> &'static str {
     static PAD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -257,6 +266,7 @@ async fn concurrent_groups_upload_together_and_commit_in_order() {
     let overlap = Arc::new(UploadOverlap::default());
     let backend = Arc::new(Slow {
         overlap: Some(overlap.clone()),
+        payload_delay: Some(Duration::ZERO),
         ..Default::default()
     });
     let (engine, store) = engine(&backend).await;
@@ -559,6 +569,60 @@ async fn a_losing_inline_writer_retries_the_next_slot() {
 }
 
 #[tokio::test]
+async fn strong_snapshot_can_replay_a_large_write_while_its_slot_put_awaits_ack() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let gate = Arc::new(CommitGate {
+            land_before_release: true,
+            ..Default::default()
+        });
+        let backend = Arc::new(Slow {
+            commit_gate: Some(gate.clone()),
+            payload_delay: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let (engine, store) = engine(&backend).await;
+        engine
+            .write(
+                "read-during-commit",
+                serde_json::from_value(json!({
+                    "schema": {"pad": {"type": "string", "filterable": false}},
+                    "upsert_rows": [{"id": 1, "pad": "first"}],
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let writer = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                let request =
+                    serde_json::from_value(json!({"upsert_rows": [external_row(2)]})).unwrap();
+                engine.write("read-during-commit", request).await
+            }
+        });
+        gate.entered.notified().await;
+        assert_eq!(payload_objects(&store, "read-during-commit").await, 1);
+        assert!(
+            !writer.is_finished(),
+            "the conditional PUT is still waiting"
+        );
+        assert_eq!(
+            ids(&engine, "read-during-commit").await,
+            BTreeSet::from([1, 2])
+        );
+        gate.finish.notify_one();
+        writer.await.unwrap().unwrap();
+        assert_eq!(slots(&store, "read-during-commit").await, 2);
+        assert_eq!(
+            ids(&engine, "read-during-commit").await,
+            BTreeSet::from([1, 2])
+        );
+    })
+    .await
+    .expect("the strong snapshot finished before the slot PUT was released");
+}
+
+#[tokio::test]
 async fn cached_write_settings_follow_remote_metadata_and_namespace_recreation() {
     let backend = Arc::new(Slow::default());
     let (a, _) = engine(&backend).await;
@@ -783,7 +847,9 @@ async fn byte_bounded_backlog_obeys_pipeline_depth_and_replays_exactly() {
         )
         .await
         .unwrap();
-    let pad = "x".repeat(27_000);
+    // Even with the smaller external row fixture, each request needs over half the
+    // 32 MiB grouping allowance and its compressible padding keeps the test cheap.
+    let pad = "x".repeat(34_000);
     // Build every body before releasing the concurrent writers.
     let mut requests: Vec<bf_types::WriteRequest> = Vec::with_capacity(4);
     for group in 0..4u64 {

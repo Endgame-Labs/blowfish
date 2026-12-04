@@ -15,7 +15,9 @@ use bytes::Bytes;
 pub use cache::{CacheConfig, CacheStats, CacheStatsSnapshot, RangeReader};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, path::Path};
+use object_store::{
+    GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, path::Path,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     ops::Range,
@@ -561,11 +563,120 @@ impl Storage {
     /// Read an entire object, removing any portable create header.
     pub async fn get(&self, key: &str) -> Result<Bytes, Error> {
         let bytes = self.0.backend.get(&self.path(key)).await?.bytes().await?;
-        Ok(if bytes.starts_with(MAGIC) && bytes.len() >= HEADER {
-            bytes.slice(HEADER..)
+        Ok(strip_create_header(bytes))
+    }
+    /// Read an object whose physical size is known from a listing. Reads at most that many
+    /// bytes and returns its identity for comparison with a subsequently confirmed header.
+    pub async fn get_if_size(
+        &self,
+        key: &str,
+        size: u64,
+    ) -> Result<Option<(Bytes, ObjectIdentity)>, Error> {
+        let (bytes, identity) = self.read_raw_prefix(&self.path(key), size).await?;
+        Ok((size == identity.size).then(|| (strip_create_header(bytes), identity)))
+    }
+    /// Read at most `len` logical bytes from the start of an object in one ranged request.
+    /// Returns the prefix, the total logical length, and the object's physical identity.
+    pub async fn get_prefix(
+        &self,
+        key: &str,
+        len: u64,
+    ) -> Result<(Bytes, u64, ObjectIdentity), Error> {
+        let physical_limit = len
+            .checked_add(HEADER as u64)
+            .ok_or(Error::Config("invalid object range"))?;
+        let (bytes, identity) = self
+            .read_raw_prefix(&self.path(key), physical_limit)
+            .await?;
+        let start = if bytes.starts_with(MAGIC) && bytes.len() >= HEADER {
+            HEADER
         } else {
-            bytes
-        })
+            0
+        };
+        let end = start + (bytes.len() - start).min(len.try_into().unwrap_or(usize::MAX));
+        Ok((
+            bytes.slice(start..end),
+            identity.size - start as u64,
+            identity,
+        ))
+    }
+    /// Read the last `len` bytes in one ranged request, returning `None` if the object changed
+    /// or disappeared since the prefix read. The suffix must lie past any portable create header.
+    pub async fn get_suffix_if_unchanged(
+        &self,
+        key: &str,
+        len: u64,
+        identity: &ObjectIdentity,
+    ) -> Result<Option<Bytes>, Error> {
+        let result = self
+            .0
+            .backend
+            .get_opts(
+                &self.path(key),
+                GetOptions {
+                    range: Some(GetRange::Suffix(len)),
+                    if_match: identity.etag.clone(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match result {
+            Ok(found)
+                if found.meta.size == identity.size
+                    && found.meta.e_tag == identity.etag
+                    && found.meta.version == identity.version
+                    && found.range.end == identity.size
+                    && found.range.end - found.range.start == len =>
+            {
+                Ok(Some(found.bytes().await?))
+            }
+            Ok(_)
+            | Err(
+                object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. },
+            ) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    async fn raw_prefix(&self, path: &Path, len: usize) -> object_store::Result<Bytes> {
+        self.read_raw_prefix(path, len as u64)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+    async fn read_raw_prefix(
+        &self,
+        path: &Path,
+        end: u64,
+    ) -> object_store::Result<(Bytes, ObjectIdentity)> {
+        let result = self
+            .0
+            .backend
+            .get_opts(
+                path,
+                GetOptions {
+                    range: Some(GetRange::Bounded(0..end)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let (meta, bytes) = match result {
+            Ok(found) => (found.meta.clone(), found.bytes().await?),
+            Err(e @ object_store::Error::NotFound { .. }) => return Err(e),
+            Err(e) => {
+                // A nonempty range cannot be served for a zero-byte, unwrapped object.
+                match self.0.backend.head(path).await {
+                    Ok(meta) if meta.size == 0 => (meta, Bytes::new()),
+                    _ => return Err(e),
+                }
+            }
+        };
+        Ok((
+            bytes,
+            ObjectIdentity {
+                size: meta.size,
+                etag: meta.e_tag,
+                version: meta.version,
+            },
+        ))
     }
     /// Read an exact logical byte range (header offsets are hidden).
     pub async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, Error> {
@@ -731,11 +842,9 @@ impl Storage {
         payload.extend_from_slice(write_id.as_bytes());
         payload.extend_from_slice(&value);
         if self.0.mode == StorageMode::SingleWriter {
-            match self.0.backend.get(&path).await {
+            match self.raw_prefix(&path, HEADER).await {
                 Ok(found) => {
-                    return self
-                        .recovered_identity(&path, &found.bytes().await?, write_id)
-                        .await;
+                    return self.recovered_identity(&path, &found, write_id).await;
                 }
                 Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(e.into()),
@@ -764,20 +873,13 @@ impl Storage {
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
             ) => {
-                self.recovered_identity(
-                    &path,
-                    &self.0.backend.get(&path).await?.bytes().await?,
-                    write_id,
-                )
-                .await
+                self.recovered_identity(&path, &self.raw_prefix(&path, HEADER).await?, write_id)
+                    .await
             }
             Err(e) => {
                 // Resolve a lost response before reporting failure; retry once with the same identity.
-                match self.0.backend.get(&path).await {
-                    Ok(found) => {
-                        self.recovered_identity(&path, &found.bytes().await?, write_id)
-                            .await
-                    }
+                match self.raw_prefix(&path, HEADER).await {
+                    Ok(found) => self.recovered_identity(&path, &found, write_id).await,
                     Err(object_store::Error::NotFound { .. }) => Err(e.into()),
                     Err(_) => Err(e.into()),
                 }
@@ -805,20 +907,23 @@ impl Storage {
         };
         let path = self.path(key);
         self.prepare_local(&path).await?;
-        let current = match self.0.backend.get(&path).await {
-            Ok(found) => found.bytes().await?,
-            Err(object_store::Error::NotFound { .. }) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        };
-        if identity(&current, write_id) != CreateResult::AlreadyCommitted {
-            return Ok(false);
-        }
         let value = value.into();
         let mut encoded = Vec::with_capacity(HEADER + value.len());
         encoded.extend_from_slice(MAGIC);
         encoded.extend_from_slice(write_id.as_bytes());
         encoded.extend_from_slice(&value);
         let encoded = Bytes::from(encoded);
+        // Read one byte beyond the final value so equality cannot mistake the prefix of
+        // a longer object for a completed redaction.
+        let read_len = encoded.len() + 1;
+        let current = match self.raw_prefix(&path, read_len).await {
+            Ok(found) => found,
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if identity(&current, write_id) != CreateResult::AlreadyCommitted {
+            return Ok(false);
+        }
         if current == encoded {
             self.recover_local(&path).await?;
             return Ok(true);
@@ -827,8 +932,10 @@ impl Storage {
             Ok(_) => Ok(true),
             Err(e) => {
                 // A lost overwrite response is successful only when the final body is visible.
-                if let Ok(found) = self.0.backend.get(&path).await
-                    && found.bytes().await.is_ok_and(|bytes| bytes == encoded)
+                if self
+                    .raw_prefix(&path, read_len)
+                    .await
+                    .is_ok_and(|bytes| bytes == encoded)
                 {
                     self.recover_local(&path).await?;
                     return Ok(true);
@@ -878,7 +985,24 @@ impl Storage {
         prefix: &str,
         limit: usize,
     ) -> Result<(Vec<ObjectInfo>, bool), Error> {
-        let mut objects = self.list_bounded(prefix, None, Some(limit + 1)).await?;
+        self.list_page_from(prefix, None, limit).await
+    }
+    /// List one bounded page, starting strictly after a relative object key.
+    pub async fn list_page_after(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<(Vec<ObjectInfo>, bool), Error> {
+        self.list_page_from(prefix, Some(after), limit).await
+    }
+    async fn list_page_from(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectInfo>, bool), Error> {
+        let mut objects = self.list_bounded(prefix, after, Some(limit + 1)).await?;
         let more = objects.len() > limit;
         objects.truncate(limit);
         Ok((objects, more))
@@ -973,6 +1097,13 @@ impl Storage {
         })
         .expect("heartbeat serializes");
         self.put("_system/writer.json", bytes).await
+    }
+}
+fn strip_create_header(bytes: Bytes) -> Bytes {
+    if bytes.starts_with(MAGIC) && bytes.len() >= HEADER {
+        bytes.slice(HEADER..)
+    } else {
+        bytes
     }
 }
 fn identity(bytes: &[u8], id: Uuid) -> CreateResult {
