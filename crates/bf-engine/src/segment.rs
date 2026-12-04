@@ -1643,8 +1643,22 @@ pub(crate) async fn projected_rows_with(
     if rows.is_empty() {
         return Ok(BTreeMap::new());
     }
+    // A consecutive run holds the ID `first + row` at each row, so an ID-only projection needs no
+    // read at all (a projection that also reads columns keeps reading the `id` column beside them,
+    // which verifies it); otherwise a stage's derived row-to-ID map may hold the IDs.
+    let ids_only = columns.is_some_and(|c| c.iter().all(|name| name == "id"));
     let staged_ids = (!bypass)
         .then(|| {
+            if ids_only && let Some(first) = segment.consecutive_ids_from {
+                return rows
+                    .iter()
+                    .map(|row| {
+                        (row < segment.row_count)
+                            .then(|| first.checked_add(u64::from(row)))
+                            .flatten()
+                    })
+                    .collect::<Option<Vec<u64>>>();
+            }
             let file = segment.files.get("ids")?;
             crate::local_ann::staged_row_ids(&file.key, rows)
         })

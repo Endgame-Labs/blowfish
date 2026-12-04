@@ -937,11 +937,17 @@ async fn cold_ann_over_twenty_segments_uses_the_directory() {
         backend.ranges.lock().unwrap().clear();
         backend.paths.lock().unwrap().clear();
         // This fixed fixture issues three directory hints, 22 parallel scan and column
-        // prefetch reads, and 14 rerank and winner-column reads. Holding each whole batch
-        // proves that the query needs at most three sequential read rounds. In particular,
-        // a fourth dependent read round cannot sneak through because a CPU stall split a
-        // timing window. The generous timeout only detects a blocked or changed plan.
-        let rounds = Arc::new(ReadRounds::new(&[3, 22, 14]));
+        // prefetch reads, and then the rerank and winner-column reads: 14 when an attribute is
+        // returned, and one when only IDs are (this fixture's IDs are consecutive runs, so the
+        // winners' IDs need no read). Holding each whole batch proves that the query needs at
+        // most three sequential read rounds. In particular, a fourth dependent read round
+        // cannot sneak through because a CPU stall split a timing window. The generous timeout
+        // only detects a blocked or changed plan.
+        let rounds = Arc::new(ReadRounds::new(if ids_only {
+            &[3, 22, 1][..]
+        } else {
+            &[3, 22, 14][..]
+        }));
         *backend.read_rounds.lock().unwrap() = Some(rounds.clone());
         let cold = tokio::time::timeout(
             Duration::from_secs(120),
@@ -1568,6 +1574,90 @@ async fn compact_text_keys_remove_winner_id_column_reads() {
     // The ordinary background pass backfills the optional file and then reaches a no-op.
     assert!(e.index_namespace("keys", false).await.unwrap());
     assert!(!e.index_namespace("keys", true).await.unwrap());
+}
+
+/// A cold `Sum` of BM25 clauses asked for IDs only reads no documents file: the cold open's
+/// prefetch hint makes the same IDs-only decision as execution, so it does not warm what the
+/// query then skips. A projection that names an attribute still reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_sum_ids_only_warms_and_reads_no_documents() {
+    let backend = Arc::new(Counting::default());
+    let storage = Storage::from_backend(backend.clone(), Path::default(), false, false)
+        .await
+        .unwrap();
+    let e = Engine::with_config(storage.clone(), config());
+    let rows: Vec<_> = (0..4000u64)
+        .map(|row| {
+            let filler = format!("{:016x}", row.wrapping_mul(0x9e3779b97f4a7c15)).repeat(4);
+            let text = if row % 400 == 0 {
+                format!("needle {filler}")
+            } else {
+                filler
+            };
+            json!({"id":1000000000+row,"text":text,"title":format!("needle {}", row % 9)})
+        })
+        .collect();
+    e.write(
+        "sumids",
+        serde_json::from_value(json!({
+            "schema":{"text":{"type":"string","full_text_search":true},
+                      "title":{"type":"string","full_text_search":true}},"upsert_rows":rows
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    e.index_namespace("sumids", true).await.unwrap();
+    let sum = json!([
+        "Sum",
+        [["text", "BM25", "needle"], ["title", "BM25", "needle"]]
+    ]);
+    let docs_gets = |backend: &Counting| {
+        backend
+            .all_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.contains("docs.bfc"))
+            .count()
+    };
+    let mut answers = vec![];
+    for projection in [json!(["id"]), json!(false)] {
+        e.drop_caches().await;
+        backend.all_paths.lock().unwrap().clear();
+        let request = serde_json::from_value(
+            json!({"rank_by": sum, "top_k": 10, "include_attributes": projection}),
+        )
+        .unwrap();
+        answers.push(
+            e.query("sumids", request)
+                .await
+                .unwrap()
+                .result
+                .rows
+                .unwrap(),
+        );
+        assert_eq!(docs_gets(&backend), 0, "{projection}");
+    }
+    assert_eq!(answers[0], answers[1]);
+    e.drop_caches().await;
+    backend.all_paths.lock().unwrap().clear();
+    let request = serde_json::from_value(
+        json!({"rank_by": sum, "top_k": 10, "include_attributes": ["title"]}),
+    )
+    .unwrap();
+    let named = e
+        .query("sumids", request)
+        .await
+        .unwrap()
+        .result
+        .rows
+        .unwrap();
+    assert!(
+        docs_gets(&backend) > 0,
+        "an attribute projection reads documents"
+    );
+    assert!(named.iter().all(|row| row.get("title").is_some()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
