@@ -559,16 +559,41 @@ fn sample_roll() -> f64 {
     })
 }
 
-struct InFlight;
+/// Query permits held by the general plan (which holds its permit across every storage await) and
+/// by the columnar resident scan (which does not await storage). The general count is the capacity
+/// that requests waiting on storage take from resident scans; `blowfish_query_permits_held{path}`
+/// exports both.
+static PERMITS_HELD: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+struct InFlight(usize);
 impl InFlight {
-    fn enter() -> Self {
+    fn enter(general: bool) -> Self {
         QUERIES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self
+        let kind = usize::from(general);
+        let held = PERMITS_HELD[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        Self::publish(kind, held);
+        Self(kind)
+    }
+    fn publish(kind: usize, held: usize) {
+        // Resolved once: this runs twice per query, on the typed ID path included.
+        static GAUGES: std::sync::OnceLock<[metrics::Gauge; 2]> = std::sync::OnceLock::new();
+        GAUGES.get_or_init(|| {
+            [
+                metrics::gauge!("blowfish_query_permits_held", "path" => "columnar"),
+                metrics::gauge!("blowfish_query_permits_held", "path" => "general"),
+            ]
+        })[kind]
+            .set(held as f64);
     }
 }
 impl Drop for InFlight {
     fn drop(&mut self) {
         QUERIES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let held = PERMITS_HELD[self.0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1;
+        Self::publish(self.0, held);
     }
 }
 
@@ -1587,7 +1612,7 @@ impl Engine {
         // saved I/O continuation does not multiply its stack footprint in the caller's future.
         let query = Box::pin(async move {
             let _permit = permit;
-            let _in_flight = InFlight::enter();
+            let _in_flight = InFlight::enter(true);
             warm_graph::measure_cpu(
                 context.cpu_nanos.clone(),
                 read_cache::scope(

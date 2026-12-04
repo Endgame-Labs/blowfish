@@ -69,3 +69,11 @@ The vector bars use `mc1_run.sh` on the same store. Results are in `docs/benchma
 `mc1d_tierfirst.sh LABEL MEM_GIB` warms the vector tier, then starts the hybrid load without a restart, sampling the cgroup and the tier counters
 (`blowfish_warm_tier_builds_total`) every 2 seconds. `mc1d_twons.sh LABEL MEM_GIB` queries two namespaces (`nq` and `nq2`, loaded separately:
 a copy of the objects shares the first namespace's tier) at once. Results are in `docs/benchmarks.md`, "Round MC1d".
+
+## MX1: a warm scan beside a fixed-rate cold stream
+
+`mx1_drive.py DATA --url U --seconds 40 --cold-rate R` runs 16 closed-loop clients on `bucket < 50` (namespace `nb1`) and an open-loop
+cold stream at R requests a second on a second namespace (`cold`, the same rows, behind a small cache so it misses to S3). It prints
+warm q/s and p50/p90/p99, cold p50/p90/p99, the mean `blowfish_query_permits_held` gauges, and per-request answer digests for paired
+comparison. Run it from `bench/filtered` with `uv run python -I ../players/mx1_drive.py ...`. `mx_serve.sh` starts an arm.
+Results are in `docs/benchmarks.md`, "Round MX1".

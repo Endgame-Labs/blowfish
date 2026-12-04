@@ -29202,3 +29202,42 @@ Both counters stay in the build. Raw results: `bench/players/results/f6/step1.js
 server and heat scripts `f6_serve.sh`, `f6_heat.sh`, and `f6_measure.sh` (the last two are unchanged copies of SF2's,
 kept for the next paired run). Cost: one `m7gd.2xlarge` for 0.5 hours, about $0.5; the instance, key pair, security group, and
 bucket prefix are deleted.
+
+## Round MX1: cold queries waiting on S3 do not starve warm ones (EC2)
+
+The advisor's claim was that a request waiting on storage holds a query permit that a resident scan could use, so in a mixed
+workload warm throughput collapses. **Refuted at the bar the brief set: warm q/s fell 3.9% at 20 cold q/s (the stop line was
+10%), so I did not change the permit scope.**
+
+**Why the permits are not the limit.** The general plan (`search_snapshot`) takes a `queries` permit and keeps it across every
+storage await, as the claim says. But the semaphore holds `query_concurrency` permits (twice the cores the process may use:
+12 on the pinned six-core server), the warm scan holds about 5.6 of them at 16 clients, and a cold request is short. By
+Little's law, 20 cold q/s at about 60 ms hold 1.2 permits, and 50 q/s hold 2.6. The permits in use never reach 12, so no
+request waits for one.
+
+**Measured.** One on-demand `m7gd.2xlarge` (us-west-2), main at v0.1.133 plus a gauge, `blowfish_query_permits_held{path}`
+(`general` for `search_snapshot`, `columnar` for the typed resident scan). NB1 1M (`nb1`, f16 cosine, 1,024-d), heated with
+`bucket < 50` until the graph was usable, probe 48, eventual consistency, `top_k: 10`, `["id"]`. A second namespace (`cold`) holds
+the same 1M rows. The server ran on CPUs 0 to 5 in a 15 GiB cgroup, with a 1 GiB memory cache and a 2 GiB disk cache, so the
+6 GB cold namespace misses to S3 (cold p50 about 60 ms against 3.4 ms for a warm scan). The clients ran on CPUs 6 and 7. The warm
+load is 16 closed-loop client processes on `bucket < 50`. The cold load is open-loop at a fixed rate: unfiltered ANN from random
+corpus rows, so each request reads different clusters. Each cell is 40 s, and the rates alternate in the order 0, 5, 20, and 50, three times;
+the cells are medians of three.
+
+| Cold q/s | Warm q/s | Warm p50 / p99 (ms) | Cold p50 / p99 (ms) | Permits held: general / columnar |
+| ---: | ---: | --- | --- | --- |
+| 0 | 4,749 | 3.36 / 4.84 | none | 0.0 / 5.7 |
+| 5 | 4,724 (−0.5%) | 3.37 / 5.11 | 63.2 / 117.4 | 0.4 / 5.8 |
+| 20 | 4,562 (−3.9%) | 3.43 / 6.56 | 59.4 / 123.4 | 1.2 / 5.6 |
+| 50 | 4,091 (−13.9%) | 3.69 / 8.12 | 55.8 / 133.5 | 2.6 / 5.6 |
+
+The 50 q/s drop is real, but it is not permit starvation: 8.2 of 12 permits were held, none queued. The cold requests also use
+CPU (decode, the cluster scans, and the network), and the six cores are shared. Releasing a permit across the await would not give
+that CPU back, so a candidate could not reach the 1.2× bar. The warm scan alone ran at 4,749 q/s (4,465 in F6; this client
+is a different Python driver).
+
+Answers were not compared, because no code changed.
+
+The gauge stays in the build (the brief asked for an occupancy metric if one is worth keeping). Driver `bench/players/mx1_drive.py`,
+raw results `bench/players/results/mx1/step1.jsonl`. Cost: one `m7gd.2xlarge` for under one hour, about $0.4. The instance, key pair,
+security group, and bucket prefix are deleted.

@@ -658,7 +658,7 @@ impl Engine {
         );
         let work = Box::pin(async move {
             let _permit = permit;
-            let _in_flight = crate::InFlight::enter();
+            let _in_flight = crate::InFlight::enter(false);
             warm_graph::measure_cpu(
                 context.cpu_nanos.clone(),
                 crate::read_cache::scope(context, async {
