@@ -1,0 +1,27 @@
+== smaps_rollup
+Rss:             3526740 kB
+Pss_Anon:        3499568 kB
+Pss_File:          25392 kB
+Shared_Clean:       1952 kB
+Shared_Dirty:          0 kB
+Anonymous:       3499568 kB
+Shared_Hugetlb:        0 kB
+== cgroup
+4272750592
+4295237632
+anon 3584401408
+file 623910912
+kernel 63385600
+shmem 0
+file_mapped 25825280
+inactive_file 612986880
+active_file 40804352
+slab 47635960
+== events
+low 0
+high 0
+max 2510
+oom 0
+oom_kill 0
+oom_group_kill 0
+sock_throttled 6984

@@ -82,6 +82,8 @@ pub(crate) struct WarmTier {
     ready: AtomicBool,
     gate: Gate,
     pub rows: usize,
+    /// The tier's memory stays charged to the cache until the last query using it is done.
+    _charge: read_cache::ViewReservation,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
 }
@@ -150,7 +152,7 @@ pub(crate) fn inline_plan(
     };
     tiers.len() == 1
         && cache
-            .get::<WarmTier>(&tiers[0].dir.key)
+            .view::<WarmTier>(&tiers[0].dir.key)
             .is_some_and(|warm| {
                 warm.ready.load(Ordering::Acquire)
                     && warm.rows as u64
@@ -165,17 +167,22 @@ pub(crate) fn inline_plan(
 impl WarmTier {
     /// `for_tier` for a query's own run. A speculative run (see `snapshot::SearchSpec`) may use a
     /// tier that already exists, but is never a sighting: it leaves the admission count alone.
-    pub fn for_query(key: &str, directory: Arc<Directory>, speculative: bool) -> Option<Arc<Self>> {
+    pub fn for_query(
+        attribute: &str,
+        key: &str,
+        directory: Arc<Directory>,
+        speculative: bool,
+    ) -> Option<Arc<Self>> {
         if speculative {
-            read_cache::get::<Self>(key, 0)
+            read_cache::get_view::<Self>(key)
         } else {
-            Self::for_tier(key, directory)
+            Self::for_tier(attribute, key, directory)
         }
     }
     /// A first query uses only the normal cold path. A second query can reserve a compiled
     /// view if its complete code working set and exact-vector cache fit the decoded budget.
-    pub fn for_tier(key: &str, directory: Arc<Directory>) -> Option<Arc<Self>> {
-        if let Some(warm) = read_cache::get::<Self>(key, 0) {
+    pub fn for_tier(attribute: &str, key: &str, directory: Arc<Directory>) -> Option<Arc<Self>> {
+        if let Some(warm) = read_cache::get_view::<Self>(key) {
             return Some(warm);
         }
         // Eligibility can race eviction. Rebuilding metadata for a large tier belongs
@@ -183,7 +190,10 @@ impl WarmTier {
         if crate::query_worker::is_reactor() {
             return None;
         }
-        if read_cache::capacity() == 0 {
+        // `capacity` is what the cache can ever give a view; `room` is what it can give now,
+        // beside the general entries in use. Only capacity makes a refusal final.
+        let capacity = read_cache::view_capacity();
+        if capacity == 0 {
             return None;
         }
         let seen = read_cache::get::<Seen>(key, 0)
@@ -214,24 +224,36 @@ impl WarmTier {
         });
         // A code-sized sparse cache can thrash even on a fully memory-resident small
         // namespace. Retain every validated row when the entire tier fits the budget;
-        // large tiers keep the bounded sparse policy and ordinary miss fallback.
-        let vector_budget =
-            if code_reservation.saturating_add(all_vectors) <= read_cache::capacity() {
-                all_vectors.max(CompiledTier::code_bytes(&directory))
+        // large tiers keep the bounded sparse policy and ordinary miss fallback. When even a
+        // code-sized cache does not fit beside the codes (a small cgroup), the cache takes
+        // what is left of the view budget instead of the whole tier being refused: the codes
+        // alone are what make a query fast, and a miss only falls back to the ordinary reader.
+        let code_bytes = CompiledTier::code_bytes(&directory);
+        let fit = |room: u64| {
+            let remaining = room.saturating_sub(code_reservation);
+            if all_vectors <= remaining {
+                all_vectors.max(code_bytes).min(remaining)
             } else {
-                CompiledTier::code_bytes(&directory)
-            };
-        let sparse = vector_budget < all_vectors;
-        let reservation = code_reservation.saturating_add(vector_budget);
-        if listed != total || total <= 2048 || reservation > read_cache::capacity() {
+                code_bytes.min(remaining)
+            }
+        };
+        if listed != total || total <= 2048 || fit(capacity) == 0 {
             seen.0.store(2, Ordering::Relaxed);
             return None;
         }
-        // The compiled view is expensive to build: build it only if the cache would keep it
-        // (hot entries that do not leave room, such as a hybrid query's text readers, win).
-        if !read_cache::admits(reservation) {
+        // Not now: hot general entries (a hybrid query's text readers) leave no room. Retried
+        // on a later query, once they are no longer in use.
+        let family = read_cache::view_family(attribute, key);
+        let vector_budget = fit(read_cache::view_room(&family, key));
+        let sparse = vector_budget < all_vectors;
+        let reservation = code_reservation.saturating_add(vector_budget);
+        if vector_budget == 0 {
             return None;
         }
+        // The compiled view is expensive to build: build it only if the cache would keep it
+        // (hot entries that do not leave room, such as a hybrid query's text readers, win). The
+        // reservation charges the build as it runs, and allows one build per namespace attribute.
+        let charge = read_cache::reserve_view(&family, key, reservation)?;
         let codes = match CompiledTier::new(directory) {
             Ok(codes) => codes,
             Err(_) => {
@@ -239,6 +261,7 @@ impl WarmTier {
                 return None;
             }
         };
+        metrics::counter!("blowfish_warm_tier_builds_total").increment(1);
         let stats = Arc::new(Stats::new(vector_budget));
         let (ordinary_bytes, bulk_bytes) =
             (Arc::new(AtomicI64::new(0)), Arc::new(AtomicI64::new(0)));
@@ -266,10 +289,11 @@ impl WarmTier {
             seq: AtomicUsize::new(0),
             trimming: AtomicBool::new(false),
         });
-        read_cache::insert_once(
+        read_cache::insert_view(
+            &charge.clone(),
             key,
-            reservation,
-            Self {
+            Arc::new(Self {
+                _charge: charge,
                 codes,
                 vectors,
                 bulk,
@@ -279,7 +303,7 @@ impl WarmTier {
                 rows: total,
                 #[cfg(test)]
                 hits: std::sync::atomic::AtomicUsize::new(0),
-            },
+            }),
         )
     }
 
@@ -625,7 +649,7 @@ mod tests {
     async fn current(engine: &Engine, key: &str) -> Option<Arc<WarmTier>> {
         read_cache::scope(
             read_cache::ReadContext::new(engine.0.read_cache.clone()),
-            async { read_cache::get(key, 0) },
+            async { read_cache::get_view(key) },
         )
         .await
     }
@@ -645,8 +669,10 @@ mod tests {
                     read_cache::scope(context, async move {
                         // Model eviction of the large tier while its small admission marker stays.
                         read_cache::insert_once(&reactor_key, 64, Seen(AtomicU8::new(1))).unwrap();
-                        assert!(WarmTier::for_tier(&reactor_key, reactor_directory).is_none());
-                        assert!(read_cache::get::<WarmTier>(&reactor_key, 0).is_none());
+                        assert!(
+                            WarmTier::for_tier("vector", &reactor_key, reactor_directory).is_none()
+                        );
+                        assert!(read_cache::get_view::<WarmTier>(&reactor_key).is_none());
                     }),
                 ));
         })
@@ -654,7 +680,7 @@ mod tests {
         .unwrap();
         read_cache::scope(read_cache::ReadContext::new(cache), async move {
             // The shared path can still rebuild that same admissible generation.
-            assert!(WarmTier::for_tier(&key, directory).is_some());
+            assert!(WarmTier::for_tier("vector", &key, directory).is_some());
         })
         .await;
     }
@@ -804,7 +830,9 @@ mod tests {
             read_cache::ReadContext::new(tiny.0.read_cache.clone()).speculative(),
             async move {
                 for _ in 0..3 {
-                    assert!(WarmTier::for_query(&spec_key, directory.clone(), true).is_none());
+                    assert!(
+                        WarmTier::for_query("vector", &spec_key, directory.clone(), true).is_none()
+                    );
                 }
                 assert!(read_cache::get::<Seen>(&spec_key, 0).is_none());
             },
@@ -840,6 +868,33 @@ mod tests {
             assert_eq!(marker.0.load(Ordering::Relaxed), 2);
             assert!(current(&tiny, key).await.is_none());
         }
+        // A decoded cache whose general pool (three eighths) is smaller than the tier's
+        // reservation, but whose view pool (all of the budget) is not, still admits the tier: it was
+        // refused here before, which cost every query the compiled path in a cgroup under 12 GiB.
+        // The exact-vector cache takes what the view pool has left (never more than that), and
+        // answers stay identical.
+        let sized = crate::ann_dir::load(&store, &manifest.ann_tiers["vector"][0].dir, None)
+            .await
+            .unwrap();
+        let reservation = CompiledTier::reservation(&sized);
+        let squeezed = engine(&store, reservation * 2);
+        assert!(
+            squeezed.0.read_cache.general_budget() < reservation,
+            "the general pool must be too small for the tier"
+        );
+        for id in [17, 2111, 5999] {
+            let want = query(&normal, request(id)).await;
+            for _ in 0..4 {
+                assert_eq!(query(&squeezed, request(id)).await, want);
+            }
+        }
+        let admitted = current(&squeezed, key)
+            .await
+            .expect("the view pool admits a tier larger than the general pool");
+        assert!(
+            reservation + admitted.vectors.policy().max_capacity().unwrap() <= reservation * 2,
+            "the exact-vector cache must fit in the view pool beside the codes"
+        );
         // A varied small working set must stay compiled when all exact rows fit. A
         // code-sized vector cache loses these rows between queries, despite ample budget.
         // Keep zero-vector/all-tie queries in the correctness checks above: their
