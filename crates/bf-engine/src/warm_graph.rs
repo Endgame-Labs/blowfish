@@ -55,6 +55,22 @@ fn plan(k: usize, calibrated: usize) -> (usize, usize) {
     }
     (calibrated.max(k * 2), (k * 3).div_ceil(2))
 }
+/// The query a graph would answer in `q`: `q` itself, or for a multi-query (hybrid) request its
+/// first approximate vector leg. That leg is a plain vector query in every respect the graph
+/// cares about (its own `limit`, filters, and attribute), so heat, banking, calibration, and
+/// serving treat it as one (Round HV1). Any other request is returned unchanged.
+pub(crate) fn graph_leg(q: &QueryRequest) -> &QueryRequest {
+    q.queries
+        .iter()
+        .flatten()
+        .find(|leg| {
+            matches!(
+                leg.rank_by,
+                Some(RankBy::Vector { exact: false, .. }) if leg.queries.is_none()
+            )
+        })
+        .unwrap_or(q)
+}
 pub(crate) mod cost;
 mod effort;
 #[cfg(all(test, target_os = "macos"))]
@@ -1137,6 +1153,7 @@ impl Cache {
     /// Whether a ready, usable graph would answer this plain vector query. Used to let a query
     /// larger than the usual inline limit stay on the HTTP reactor.
     pub(crate) fn serves(&self, ns: &str, state: &NamespaceState, q: &QueryRequest) -> bool {
+        let q = graph_leg(q);
         let Some(RankBy::Vector {
             attribute, vector, ..
         }) = &q.rank_by
@@ -1303,6 +1320,8 @@ impl Cache {
         if crate::read_cache::is_priming() {
             return;
         }
+        // A hybrid request's vector leg is demand like a plain vector query (Round HV1).
+        let q = graph_leg(q);
         trim();
         let cache = &engine.0.hot_graph;
         let now = Instant::now();
