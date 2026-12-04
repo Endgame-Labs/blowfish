@@ -217,7 +217,9 @@ async fn execute_body(
     // RRF clauses can project different fields on overlapping candidates.
     // Keep their common candidate hydration intact when merging the clauses.
     for part in parts {
-        candidates.docs.extend(part.docs);
+        for (id, doc) in part.docs {
+            merge_doc(&mut candidates.docs, id, doc);
+        }
         for (rank, scores) in part.scores {
             candidates.scores.entry(rank).or_default().extend(scores);
         }
@@ -231,6 +233,29 @@ async fn execute_body(
         crate::ann::stage(started, "bm25 merge");
     }
     result
+}
+/// Add a leg's candidate document, keeping every attribute either leg read for the row. Legs
+/// project different columns (an ANN leg naming no attributes reads none), and each leg is ranked
+/// again over these documents: replacing a document with the other leg's narrower one would drop
+/// the attributes a filter or a boost reads.
+fn merge_doc(
+    docs: &mut imbl::OrdMap<Id, std::sync::Arc<Document>>,
+    id: Id,
+    doc: std::sync::Arc<Document>,
+) {
+    match docs.get(&id) {
+        Some(have) if doc.keys().any(|k| !have.contains_key(k)) => {
+            let mut merged = (**have).clone();
+            for (name, value) in doc.iter() {
+                merged.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            docs.insert(id, std::sync::Arc::new(merged));
+        }
+        Some(_) => {}
+        None => {
+            docs.insert(id, doc);
+        }
+    }
 }
 /// Candidate assembly needs only the evaluator's inputs. Copying the resident documents,
 /// shadow set, and replay history here only to clear them multiplies tail work per query.
