@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- Strong ID-only ANN queries fall back to the general search before probing the WAL when the warm graph is unavailable. On NQ at 8 GiB, median strong p50 fell from 20.38 to 12.13 ms and throughput rose from 726 to 1,167 queries/s at 16 clients, with one WAL HEAD per query and identical ordered rows. See [Round SP1](docs/benchmarks.md#round-sp1).
+
 ## [0.1.137] - 2026-12-04
 
 ### Changed
