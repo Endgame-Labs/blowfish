@@ -1439,10 +1439,10 @@ impl SegmentSum {
                 if known[j].contains_key(&row) {
                     continue;
                 }
-                if let Some(&code) = codes.codes.get(row as usize) {
-                    if let Some(score) = self.entry_score(state, plan, j, usize::from(code))? {
-                        known[j].insert(row, score);
-                    }
+                if let Some(&code) = codes.codes.get(row as usize)
+                    && let Some(score) = self.entry_score(state, plan, j, usize::from(code))?
+                {
+                    known[j].insert(row, score);
                 }
             }
         }
