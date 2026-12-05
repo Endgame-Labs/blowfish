@@ -1,0 +1,7 @@
+    30.16%  tokio-rt-worker  blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     3.97%  bf-query-0       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     3.64%  bf-query-1       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     3.49%  bf-query-2       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     3.37%  bf-query-3       blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     2.55%  tokio-rt-worker  blowfish           [.] <core::iter::adapters::map::Map<core::slice::iter::Iter<bf_text::segment::BlockMeta>, <bf_text::segment::SegmentReader>::search_unreported::{closure#0}::{closure#3}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<core::option::Option<bf_text::segment::Postings>, <alloc::vec::Vec<core::option::Option<bf_text::segment::Postings>>>::extend_trusted<core::iter::adapters::map::Map<core::slice::iter::Iter<bf_text::segment::BlockMeta>, <bf_text::segment::SegmentReader>::search_unreported::{closure#0}::{closure#3}>>::{closure#0}>::{closure#0}>
+     1.65%  tokio-rt-worker  blowfish           [.] <bf_text::scratch::Rows as core::ops::drop::Drop>::drop

@@ -27795,20 +27795,21 @@ from a 1,100 to 1,450 q/s plateau, and the same flat curve below it. Consistency
 
 ### Gaps against the best engine
 
-A row is a gap if blowfish's q/s is below half of the best engine's, or its p50 is above twice. Ranked by how far below, with the likely cause. "Best" is from the earlier round named.
+Refreshed by Round PL3 (below) on blowfish v0.1.137 (main at `076a07a`), measured against Qdrant 1.20.0 on the same instance. A row is a gap if blowfish's q/s is below half of the
+best engine's, or its p50 is above twice. Ranked by how far below, with the likely cause. "Best" is Qdrant, run on the same box in PL3, unless a row says otherwise. The PL2 version of this table (v0.1.125) is in the git history.
 
-| Rank | Row | blowfish v0.1.125 | Best other engine | Likely cause |
+| Rank | Row | blowfish v0.1.137 | Best other engine (PL3) | Likely cause |
 | --- | --- | --- | --- | --- |
-| 1 | Hybrid, NQ (eventual or strong) | 25.6 to 26.4 ms p50, 78 to 81 q/s | Qdrant 5.8 ms, 906 q/s (NB2): 4.4 times the p50, 9 percent of the q/s | The BM25 scoring loop is most of the CPU (above), run once per leg of every query on NQ's long, common-word questions; the vector leg is IVF because the graph never built under hybrid's low query rate |
-| 2 | Boost, NQ | 12.7 ms, 123 q/s (eventual) | Qdrant 3.8 ms, 1,365 q/s (NB2): 3.3 times, 9 percent | The same BM25 loop, plus a popularity lookup per candidate |
-| 3 | BM25, NQ | 8.1 ms, 219 q/s (eventual); 11.3 ms, 230 q/s (strong) | Qdrant 3.6 ms, 1,487 q/s (NB2): 2.3 times, 15 percent | The same loop; the 2.5 to 3 times gain from H1 (86 q/s before) is real but leaves the scoring cost |
-| 4 | Memory cap, 8 GiB | 280 q/s | Qdrant 4,836 q/s (PL1): 6 percent | The working set (about 8 GiB of cgroup) does not fit; MC1 targets it |
-| 5 | Upsert | 101.8 ms p50 | LanceDB 2.2 ms, Qdrant 9.5 ms, OpenSearch 25 ms (PL1): 4 to 46 times | An S3 PUT per acknowledged write; the design |
-| 6 | Every strong-consistency row (the default on a multi-writer store) | NQ vector 10.9 ms, 1,219 q/s; NB1 filters 10.8 to 14.5 ms, 12 to 35 percent of Qdrant's q/s; MS MARCO BM25 11.2 to 13.2 ms, 1,040 to 1,205 q/s; NB3 hot 11.9 ms | Qdrant 1.0 ms, 4,441 q/s (NQ); 1.2 ms, 3,437 q/s (BM25); 1.43 ms (NB3 hot): 8 to 11 times the p50 | A bucket check on every query (about 9 ms in-region). `--single-writer` (SC1) skips it; I did not measure it here, and the shipped default stays multi-writer |
-| 7 | Memory caps, 4 GiB | 278 q/s | Qdrant 450 q/s (PL1): 62 percent, so not a gap | |
+| 1 | Hybrid, NQ (eventual or strong) | 22.9 ms p50, 122 q/s (eventual); 19.7 ms, 124 q/s (strong) | Qdrant 6.1 ms, 902 q/s: 3.8 and 3.2 times the p50, 14 percent of the q/s | No hot loop. A profile of the running server puts the BM25 scoring loop at 11 percent, with 39 percent in the kernel (copies out of the cache, page clearing) and the rest spread over the vector leg's scan and rerank, CRC checks, and cache lookups: both legs are read, decoded, and scored per query |
+| 2 | Every strong-consistency row (the default on a multi-writer store) | NQ vector 10.7 ms, 1,335 q/s at recall 0.948 and 11.3 ms, 990 q/s at 0.976; NB1 filters 8.9 to 10.5 ms, 1,344 to 1,642 q/s; NQ BM25 11.9 ms, 663 q/s | Qdrant, same recall: 1.5 ms, 3,130 q/s and 2.4 ms, 2,001 q/s; NB1 0.6 to 2.6 ms, 2,002 to 8,028 q/s; BM25 3.7 ms, 1,430 q/s: 3 to 17 times the p50, 20 to 73 percent of the q/s | A bucket check on every query, about 10 ms in-region: the same graph query takes 0.7 ms with eventual consistency. `--single-writer` skips it; I did not measure it, and the shipped default stays multi-writer |
+| 3 | Upsert (68 rows, S3) | 61.5 ms p50, 91.4 ms p90 | LanceDB 2.1 ms, Qdrant 9.8 ms, OpenSearch 28.1 ms: 6.3 times Qdrant, 29 times LanceDB | An S3 PUT per acknowledged write; the design |
+| 4 | Boost, NQ | 8.0 ms, 359 q/s (eventual); 11.0 ms, 386 q/s (strong) | Qdrant 4.0 ms, 1,306 q/s: 2.0 and 2.8 times the p50, 27 and 30 percent of the q/s | The same BM25 scoring loop (47 percent of CPU in a profile of BM25), over both fields, plus a popularity lookup per candidate. Qdrant's boost reranks the head of its BM25 list, so it does less work; blowfish's nDCG@10 is higher (0.2943 against 0.2787) |
+| 5 | Memory cap, 8 GiB | 1,448 q/s eventual (3.4 ms), 703 q/s strong (20.8 ms) | Qdrant 4,836 q/s (PL1's float16 collection; not re-measured: today's float32 collection gives Qdrant 103 q/s at 8 GiB) | The working set (about 8 GiB of cgroup) leaves little room. The gap is to a number from an earlier day, not a same-box pair |
+| 6 | BM25, NQ | 5.4 ms, 525 q/s (eventual); 11.9 ms, 663 q/s (strong) | Qdrant 3.7 ms, 1,430 q/s: 1.5 and 3.2 times the p50, 37 and 46 percent of the q/s | The scoring loop again: 47 percent of CPU in `SegmentReader::search_unreported` |
 
-Not gaps any more: NQ vector with eventual consistency (1.4 times Qdrant's p50 and 79 percent of its q/s at recall 0.95; ahead at 0.97), every NB1 filter with eventual consistency (lowest
-q/s share 61 percent of Qdrant's, p50 within 1.1 times), and BM25 on MS MARCO with eventual consistency (1.2 ms, 83 percent of Qdrant's q/s). Ranks 4 and 5 are unchanged since PL1.
+Not gaps: NQ vector with eventual consistency (ahead of Qdrant at both recall targets: 0.7 ms and 5,775 q/s at recall 0.948 against 1.5 ms and 3,130 q/s at 0.953, and 1.0 ms and 5,551 q/s at 0.976 against
+2.4 ms and 2,001 q/s at 0.973), and every NB1 filter with eventual consistency (1.10 to 1.84 times Qdrant's q/s, and a p50 equal or lower). The 8 GiB cap is no longer 280 q/s, and 4 GiB was not run.
+Ranks 1, 4, and 6 are the same BM25-heavy path that PL2 ranked 1, 2, and 3; they sped up 1.5 to 3.2 times and Qdrant did not move, so they are still gaps.
 
 ### What I did not do
 
@@ -27820,6 +27821,157 @@ q/s share 61 percent of Qdrant's, p50 within 1.1 times), and BM25 on MS MARCO wi
 - The 12 to 13 GiB RSS on the hybrid server (against 5 to 6.5 GiB in NB2) was not investigated (see the note under the table).
 
 Cost: one m7gd.2xlarge on demand for about 3.3 hours (about $2). The instance, key pair, security group, and S3 prefix `tmp/pl2` are deleted.
+
+
+## Round PL3: the gap table re-measured against Qdrant on the same box (EC2): eventual vector and filtered search are ahead, hybrid is still 3.8 times slower
+
+PL2 re-measured only blowfish, so its gap table compared v0.1.125 with other engines' numbers from earlier days. Since then H3 (BM25 1.7 times faster), HV1 (hybrid CPU 1.95 times lower), F4 to F8 (filtered vectors,
+including 10M broad filters), U1 (upsert 1.55 times faster), MC1 (memory caps), and CB1 and CF2 (cold queries) landed. This round re-measures the table's rows on current main, with blowfish and Qdrant on the same
+instance, a median of three runs where the harness allows. Raw results are in `bench/players/results/pl3/`, the scripts (`pl3_*.sh`, and `pl3_report.py` for the tables) in `bench/players/`.
+
+**Box and builds.** One on-demand `m7gd.2xlarge` (8 Graviton3 vCPUs, 32 GB, local NVMe), Ubuntu 24.04 arm64, us-west-2, for 3.95 instance-hours (about $1.7). blowfish is main at `076a07a`, which is
+v0.1.136 plus nine commits. v0.1.137 (`788da55`, a later main) only bumps the version and adds notes and examples, and no `crates/*/src` file differs, so the numbers are v0.1.137's (the server's status reports 0.1.136, because the build predates the bump). A release build with
+`target-cpu=neoverse-v1` and debug info, defaults (`multi_writer`, no `--single-writer`), an S3 bucket in the same region, and a local NVMe cache. The server is pinned to CPUs 0 to 5 in a 24 GiB scope (swap off),
+and the Python clients to CPUs 6 and 7. Qdrant 1.20.0 runs in Docker with the same pinning and cap, HNSW `m=16` and `ef_construct=100`, float32 vectors, one indexed segment, and server-side `Qdrant/bm25`: NB2's
+setup. Qdrant's numbers today are within 0.4 to 5 percent of NB2's on hybrid, BM25, and boost (hybrid 6.1 ms and 902 q/s against 5.8 ms and 906; BM25 3.7 ms and 1,430 q/s against 3.6 ms and 1,487; boost 4.0 ms and 1,306 q/s against 3.8 ms and 1,365),
+so the old cross-day comparisons held.
+
+**What I ran and what I skipped.** Rows 1 to 7 of the brief, all of them. I loaded and measured Qdrant only: OpenSearch, LanceDB, and ParadeDB were the best engine on no row of the table, and an OpenSearch NQ load takes about
+40 minutes, so OpenSearch and LanceDB ran the upsert row alone. MS MARCO BM25 and NB3 are not rows of the gap table and I did not re-run them. The 4 GiB cap was not run.
+The NQ vector rows (4) run on the hybrid store, which holds the same 1,024-d f16 vectors beside the `title` and `text` indexes, so no second namespace was loaded; PL2 used a vector-only namespace.
+
+### 1 to 3. NQ hybrid, BM25, and boost (NB2's harness, 2,681,468 rows)
+
+blowfish loaded in 180 s (Qdrant: 3,622 s to upload and index, in 2 shards). Three runs of each engine, each a fresh server start (a fresh container for Qdrant) with the OS page cache dropped, strong then eventual on one server; Latency is `id` only, p50 and p90 with one client, q/s at 16 clients; in brackets, the three runs.
+nDCG@10 and recall@100 are against the qrels (the hybrid's recall@100 from the 100-per-leg pass). The median is shown first. Quality is the same in all runs.
+
+| Shape | Engine, consistency | nDCG@10 | recall@100 | p50 ms (runs) | p90 ms | q/s at 16 (runs) |
+| --- | --- | ---: | ---: | --- | ---: | --- |
+| BM25 | **blowfish v0.1.137, eventual** | 0.3026 | 0.7287 | 5.4 (5.5, 5.2, 5.4) | 7.0 | 525 (525, 532, 521) |
+| BM25 | blowfish v0.1.137, strong | 0.3026 | 0.7287 | 11.9 (11.9, 11.9, 11.1) | 20.8 | 663 (663, 674, 641) |
+| BM25 | Qdrant | 0.3008 | 0.7545 | 3.7 (3.7, 3.7, 3.7) | 4.2 | 1,430 (1,430, 1,430, 1,449) |
+| BM25 | blowfish v0.1.125 (PL2) | 0.3026 | 0.7287 | 8.1 eventual, 11.3 strong | 12.8 | 219 eventual, 230 strong |
+| Vector (IVF, ef default) | **blowfish v0.1.137, eventual** | 0.6074 | 0.9345 | 4.5 (4.5, 4.7, 4.5) | 5.3 | 1,206 (1,206, 1,200, 1,259) |
+| Vector | blowfish v0.1.137, strong | 0.6074 | 0.9345 | 10.7 (11.2, 10.5, 10.7) | 14.7 | 1,150 (1,048, 1,167, 1,150) |
+| Vector (`hnsw_ef` 100) | Qdrant | 0.6064 | 0.9379 | 2.6 (2.6, 2.5, 2.6) | 2.7 | 1,936 (1,936, 1,936, 1,955) |
+| Hybrid | **blowfish v0.1.137, eventual** | 0.5180 | 0.9392 | 22.9 (22.8, 23.0, 22.9) | 32.0 | 122 (123, 110, 122) |
+| Hybrid | blowfish v0.1.137, strong | 0.5180 | 0.9392 | 19.7 (19.8, 19.7, 19.6) | 28.7 | 124 (125, 123, 124) |
+| Hybrid | Qdrant | 0.5038 | 0.9459 | 6.1 (6.1, 6.1, 6.1) | 6.5 | 902 (903, 902, 891) |
+| Hybrid | blowfish v0.1.125 (PL2) | 0.5180 | 0.9437 | 25.6 eventual, 26.4 strong | 37.2 | 78 eventual, 81 strong |
+| Boost | **blowfish v0.1.137, eventual** | 0.2943 | 0.7213 | 8.0 (8.1, 8.0, 8.0) | 14.4 | 359 (359, 360, 359) |
+| Boost | blowfish v0.1.137, strong | 0.2943 | 0.7213 | 11.0 (10.7, 11.0, 11.5) | 18.8 | 386 (382, 391, 386) |
+| Boost | Qdrant | 0.2787 | 0.7545 | 4.0 (4.0, 4.0, 4.0) | 4.5 | 1,306 (1,306, 1,308, 1,306) |
+| Boost | blowfish v0.1.125 (PL2) | 0.2943 | 0.7213 | 12.7 eventual, 14.0 strong | 17.8 | 123 eventual, 121 strong |
+
+Hydrated queries (`title` and `text` returned) are in the result files (`pl3-hybrid*.jsonl`); I did not tabulate them. Peak RSS is not in the table: blowfish's grows to 13 to 19 GiB over the four shapes on one server (the same
+carry-over PL2 noted), and Qdrant's container figure (1 to 1.5 GiB) leaves out memory-mapped files, so the two are not comparable.
+
+Eventual versus strong: strong costs 6.5 ms more for BM25 and 3 ms for boost, and hybrid shows none (22.9 eventual against 19.7 ms strong), so hybrid's time is compute, not the bucket check. One result I could not explain: a fresh
+server that answers only the hybrid shape (the perf runs below, without the 100-per-leg pass or hydrated queries) gave a 1-client p50 of 9.4 and 10.8 ms and 151 and 139 q/s at 16 clients, against 19.7 to 22.9 ms and 122 to 124 q/s in the full harness. The q/s is close; the p50 is
+twice as high after the other shapes have run on the same server. I did not find out why, and the table uses the full harness because that is what Qdrant's numbers come from.
+
+**What changed since PL2.** BM25 is 2.4 times faster in q/s with eventual consistency (219 to 525) and 2.9 times with strong (230 to 663), and boost 2.9 and 3.2 times (123 to 359 and 121 to 386): H3 staged the scoring over both fields and took
+the boost onto the same path. Hybrid is 1.5 times faster in q/s (78 and 81 to 122 and 124) and 11 to 25 percent lower in p50, after HV1 and H3. Qdrant did not move, so the hybrid gap went from 4.4 times the p50 and 9 percent of the q/s to 3.2 to 3.8 times and 14 percent, BM25 from 15 to 37 percent of the q/s, and
+boost from 9 to 27 percent. The hybrid server answered a part of its vector leg from a graph in each run (its status showed `answered` 1,472 to 2,094 and `ef` 94 to 118), but at 120 q/s the graph never carries most of them.
+
+### 4. NQ vector at recall 0.95 and 0.97 (bench/nq harness, exact top 10)
+
+blowfish on the hybrid store, graph on: one server per setting with `BLOWFISH_ANN_NPROBE` 48 and 96, heated with the NQ queries until the warm graph was usable (about 13 minutes each), then eventual and strong.
+Qdrant on the same collection: `hnsw_ef` swept 32 to 256; one run each. 16 clients, 2,000 queries, `id` only.
+
+| Engine | Consistency | recall@10 | p50 / p90 ms | q/s at 1 / 4 / 16 clients |
+| --- | --- | ---: | --- | --- |
+| **blowfish v0.1.137, graph (48 probes, `ef` 60)** | eventual | 0.9476 | 0.7 / 0.8 | 1,473 / 4,971 / 5,775 |
+| blowfish v0.1.137, graph (48 probes) | strong | 0.9476 | 10.7 / 19.7 | 80 / 321 / 1,335 |
+| Qdrant `hnsw_ef` 32 | n/a | 0.9343 | 1.2 / 1.4 | 806 / 2,781 / 3,880 |
+| Qdrant `hnsw_ef` 48 | n/a | 0.9530 | 1.5 / 1.7 | 643 / 2,269 / 3,130 |
+| Qdrant `hnsw_ef` 64 | n/a | 0.9629 | 1.8 / 2.0 | 534 / 1,914 / 2,623 |
+| **blowfish v0.1.137, graph (96 probes, `ef` 185)** | eventual | 0.9755 | 1.0 / 1.2 | 996 / 3,606 / 5,551 |
+| blowfish v0.1.137, graph (96 probes) | strong | 0.9755 | 11.3 / 21.8 | 62 / 252 / 990 |
+| Qdrant `hnsw_ef` 96 | n/a | 0.9726 | 2.4 / 2.6 | 405 / 1,457 / 2,001 |
+| Qdrant `hnsw_ef` 128 | n/a | 0.9779 | 3.1 / 3.2 | 324 / 1,160 / 1,569 |
+| Qdrant `hnsw_ef` 256 | n/a | 0.9877 | 5.5 / 5.7 | 181 / 667 / 913 |
+| blowfish v0.1.125 (PL2), graph (96 probes) | eventual | 0.968 | 1.4 / 2.1 | 3,597 at 16 |
+| blowfish v0.1.125 (PL2), graph (48 probes) | eventual | 0.95 | 1.4 | 3,521 at 16 |
+
+With eventual consistency blowfish's p50 is 2.1 times lower than Qdrant's at recall 0.95 (0.7 against 1.5 ms, with blowfish a little below the target, 0.948 against 0.953) and 2.4 times lower at 0.97 (1.0 against 2.4 ms),
+and its q/s at 16 clients is 1.8 and 2.8 times higher. Against PL2 it is 1.5 to 1.6 times faster in q/s (3,521 to 5,775 at 0.95 and 3,597 to 5,551 at 0.97), and the p50 fell from 1.4 ms to 0.7 and 1.0 ms. The two blowfish graphs were built from scratch,
+at a calibrated `ef` of 60 and 185 (the 96-probe graph rebuilt once, to `ef` 148, before its strong run, as the status files show). Strong consistency costs the bucket check again: 10.7 and 11.3 ms.
+Qdrant here is float32; PL1's float16 collection at `ef` 64 reached 0.947, today's float32 collection reaches 0.963, so I matched on measured recall and not on the knob.
+
+### 5. NB1 filters (1M multilingual vectors, eventual consistency)
+
+blowfish at defaults, graph on after the six-filter heat (about 6.5 minutes, `ef` 326), two eventual rounds and one strong round, as in PL2. Qdrant is NB1's sweep (`ef` 16 to 256, cheapest setting that reaches 0.95, and 0.99 where it did),
+loaded in 712 s. Strong consistency figures are blowfish's own.
+
+| Filter | blowfish eventual: recall | p50 / p90 ms | q/s (r1 / r2) | blowfish strong: p50 / p90 ms, q/s | Qdrant at recall 0.95: `ef`, recall | p50 ms | q/s | Qdrant at 0.99: recall, q/s | blowfish eventual q/s over Qdrant |
+| --- | ---: | --- | --- | --- | --- | ---: | ---: | --- | ---: |
+| len_bucket < 50 (50%) | 0.9958 | 2.6 / 3.1 | 2,203 / 2,238 | 10.5 / 13.0, 1,388 | 128, 0.9668 | 2.5 | 2,026 | not reached by `ef` 256 | 1.10 |
+| lang = de (20%) | 0.9982 | 1.4 / 2.1 | 2,355 / 2,370 | 9.1 / 12.4, 1,469 | 128, 0.9692 | 2.6 | 2,002 | not reached by `ef` 256 | 1.18 |
+| bucket < 50 (5.1%) | 0.9998 | 0.8 / 0.9 | 4,891 / 5,029 | 8.9 / 11.4, 1,622 | 64, 0.9686 | 1.3 | 3,971 | 0.9968, 1,783 | 1.25 |
+| bucket < 10 (1.1%) | 1.0 | 0.8 / 0.8 | 7,292 / 7,317 | 9.3 / 11.5, 1,496 | 64, 0.9654 | 0.9 | 5,309 | 0.9964, 2,739 | 1.38 |
+| bucket = 7 (0.1%) | 0.9998 | 0.6 / 0.6 | 9,552 / 9,868 | 9.7 / 12.7, 1,642 | 16, 0.998 | 0.6 | 8,028 | same setting | 1.21 |
+| lang = de and bucket < 50 (1.0%) | 0.9998 | 0.8 / 0.8 | 7,205 / 7,140 | 9.4 / 11.9, 1,344 | 64, 0.9676 | 1.3 | 3,904 | 0.9906, 2,930 | 1.84 |
+| none (unfiltered, 500 queries) | 0.9946 | 1.4 / 1.7 | 4,170 / 4,180 | 9.3 / 11.9, 1,446 | not measured | | | | |
+
+With eventual consistency blowfish is ahead of Qdrant's 0.95 setting on all six filters by 1.10 to 1.84 times in q/s, with a p50 equal or lower, and its recall is 0.996 or better where Qdrant's first setting reaches 0.965 to 0.969, so the comparison favors Qdrant.
+At Qdrant's 0.99 setting, blowfish's q/s lead is 2.4 to 2.8 times (against 1,783, 2,739, and 2,930). Against PL2 the eventual q/s rose 1.4 to 1.8 times on five filters (len_bucket 1,329 to 1,548 up to 2,203; lang = de 1,388 to 1,439 up to 2,355; bucket < 50 2,764 to 2,798 up to 4,891; bucket < 10 5,045 to 5,201 up to 7,292;
+the combined filter 5,282 to 5,295 up to 7,205) and 1.1 times on bucket = 7 (8,293 to 8,644 up to 9,552), after F4 to F8. With strong consistency the p50 is 8.9 to 10.5 ms and the q/s is 20 to 73 percent of Qdrant's (len_bucket 69 percent, lang = de 73, bucket < 50 41, bucket < 10 28, bucket = 7 20, combined 34).
+
+### 6. Upsert latency
+
+300 sequential writes of 68 rows (1,024-d vector, about 50 words of text, and a category; the JSON body is 665 KB), timed to the durable acknowledgement. One run per engine, each engine on a fresh start, same box.
+
+| Engine | p50 / p90 / p99 ms | Acknowledgement |
+| --- | --- | --- |
+| blowfish v0.1.137 | 61.5 / 91.4 / 149.3 | WAL object durable in S3 |
+| blowfish v0.1.125 (PL2) | 101.8 / 133.5 / 238.6 | the same |
+| OpenSearch | 28.1 / 36.2 / 48.0 | translog fsync per request |
+| Qdrant | 9.8 / 10.4 / 11.4 | WAL and segment, `wait=true` |
+| LanceDB | 2.1 / 2.3 / 2.5 | local file, no fsync |
+
+The p50 is 1.66 times lower than PL2's (U1's 1.55 times, one run each); the remaining cost is the S3 round trip.
+
+### 7. The 8 GiB memory cap
+
+PL2's method: a restart at the cap with the OS page cache and blowfish's disk cache emptied, 48 probes, 16 clients, no heat (IVF), strong then eventual on one server. The cap run measures latency and throughput only. Peak cgroup 8,139 MiB, no kernel OOM kill,
+the server stayed up.
+
+| Engine | 8 GiB q/s at 16 clients | p50 ms |
+| --- | ---: | ---: |
+| blowfish v0.1.137, eventual | 1,448 | 3.4 |
+| blowfish v0.1.137, strong | 703 | 20.8 |
+| blowfish v0.1.125 (PL2), strong and eventual | 280 and 283 | 10.8 and 8.1 |
+| Qdrant, float32 hybrid collection (PL3) | 103 | 148.4 |
+| Qdrant, float16 collection (PL1, not re-measured) | 4,836 | 1.0 |
+
+MC1 took the 8 GiB row from 280 q/s to 1,448 (eventual) and 703 (strong). The two Qdrant rows differ in the collection: PL1 stored float16 vectors (about 5.5 GiB), and the hybrid collection I use here stores float32 (11 GiB, which cannot be memory-resident under an 8 GiB cap),
+so today's 103 q/s says little about Qdrant at its best, and I did not load a float16 collection (it is a 60-minute load). For the gap table I compare with PL1's number and say so there. The strong p50 (20.8 ms) is higher than PL2's strong p50 (10.8 ms) even though the q/s is 2.5 times higher; I did not investigate that.
+
+### Profiles for the top gaps
+
+`perf record -F 499 -g` for 25 s, 40 s into a fresh server (cache kept) answering the shape at 16 clients with eventual consistency, symbols summed over all threads (`bench/players/results/pl3/pl3-perf-*.txt`).
+
+**NQ BM25 (and boost, the same loop):** 92 percent of the samples are in the `blowfish` binary, and `SegmentReader::search_unreported` is 44.7 percent across the four query workers and the async runtime, plus 2.6 percent in the posting-block fold below it and
+1.7 percent in `Rows::drop`: the scoring loop over the long posting lists of NQ's question-style queries, as in PL2. Qdrant answers the same query at 2.7 times the throughput.
+
+**NQ hybrid:** the profile is flat. By object: blowfish 55 percent, kernel 39, libc 6. By symbol: the BM25 scoring loop 11.2 percent; `__arch_copy_to_user` 5.4 and `_raw_spin_unlock_irqrestore` 3.9 percent (copying cache bytes out, locks); `bf_vector::fastscan::Tables::block_sums` 2.9, `rabitq::PlaneQuery::dot` 1.5, and `rerank_with_norms` 0.8 percent (the vector leg on IVF); `crc32fast` 2.4 (checksums of blocks read
+per query); `__pi_clear_page` 2.3 and `tlb_flush_mmu_tlbonly` 2.1 (anonymous memory freshly allocated and returned per query); `local_ann_codec::encode` 1.2; and the `moka` cache `get` 0.9 percent. No one function is above 12 percent. Read per query, hybrid costs about
+49 CPU-ms if the six server CPUs were saturated (122 q/s), which I did not check; Qdrant's 902 q/s on the same six CPUs is at most 6.7 CPU-ms. The kernel share and the page clearing say that per-query memory churn and cache copies matter as much as scoring. The sample is from the quality pass of a fresh server (the
+hybrid-only run); a profile of the full harness's steady state was not taken. A second hybrid profile taken after the run ended sampled an idle server and is not used.
+
+**Strong consistency** needs no profile: the bucket check is wall time, not CPU. The same graph query is 0.7 ms eventual and 10.7 ms strong (a 10 ms difference), and strong hybrid is no slower than eventual hybrid.
+
+### What I did not do
+
+- I did not run `--single-writer`, so strong-consistency costs are the multi-writer default's.
+- I loaded and measured Qdrant alone as the competitor. OpenSearch and LanceDB ran only the upsert row; ParadeDB did not run. MS MARCO BM25, NB3, and the 4 GiB cap were not re-run.
+- The vector rows (4) run on the hybrid store, and the 8 GiB rows run against a float32 Qdrant collection, which does not match PL1's float16 one (see section 7).
+- NQ vector has one server and one graph per setting (48 and 96 probes) and one pass of each measurement; the three-run medians are the NB2 harness (BM25, vector, hybrid, and boost). NB1 has two eventual rounds and one strong round, and Qdrant's NB1 sweep and the upsert and cap rows are one run each.
+- Matched recall is approximate: blowfish's 0.9476 against Qdrant's 0.953, and 0.9755 against 0.9726. The NB1 comparison is at Qdrant's first setting that reaches 0.95, where Qdrant's recall (0.965 to 0.969) is lower than blowfish's.
+- The hybrid p50 difference between a hybrid-only server (9.4 and 10.8 ms) and the full harness (19.7 to 22.9 ms) is not explained.
+
+Cost: one m7gd.2xlarge on demand for 3.95 hours (about $1.7). The instance, key pair, security group, volume, and S3 prefix `tmp/pl3` are deleted.
 
 
 ## Round H3: BM25, hybrid, and boosted BM25 on BEIR NQ 2.68M, local: a staged round skips the text windows the title bound rules out, and a boost over both fields joins it

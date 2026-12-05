@@ -52,8 +52,11 @@ def body(vec, top_k):
         # `k|vector literal`; the Client runs a prepared statement with it.
         return f"{top_k}|[{','.join(map(repr, v))}]".encode()
     if ENGINE == "qdrant":
+        # QDRANT_VECTOR_NAME: query a named vector (the hybrid loader's collection names its dense vector `dense`).
+        name = os.environ.get("QDRANT_VECTOR_NAME")
         return json.dumps(
-            {"vector": v, "limit": top_k, "params": {"hnsw_ef": int(os.environ.get("QDRANT_EF", "64"))}}
+            {"vector": {"name": name, "vector": v} if name else v, "limit": top_k,
+             "params": {"hnsw_ef": int(os.environ.get("QDRANT_EF", "64"))}}
         ).encode()
     # NQ_INCLUDE: a JSON list of attributes to return (Round SF2); the default is the IDs alone.
     b = {"rank_by": ["vector", "ANN", v], "top_k": top_k, "include_attributes": json.loads(os.environ.get("NQ_INCLUDE", '["id"]'))}

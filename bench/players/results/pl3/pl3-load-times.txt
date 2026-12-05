@@ -1,0 +1,2 @@
+qdrant load 3622 s
+qdrant nb1 load+index 712 s
