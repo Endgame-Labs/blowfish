@@ -100,6 +100,47 @@ where
     })
 }
 
+/// A [`block_on_guarded`] run that its awaiting caller owns: dropping this handle (the caller
+/// was cancelled, or a speculative run was aborted) ends the future at its next await point.
+/// A bare blocking `JoinHandle` detaches instead, which left a cancelled query's fan-out shares
+/// running past their query (holding CPU after the worker permit was released, and polling the
+/// runtime's drivers after the runtime began to drop). Yields `None` when the stop switch or an
+/// abort ended it.
+pub(crate) struct Owned<T> {
+    join: tokio::task::JoinHandle<Option<Result<T, futures::future::Aborted>>>,
+    abort: futures::future::AbortHandle,
+}
+
+impl<T> Future for Owned<T> {
+    type Output = Result<Option<T>, tokio::task::JoinError>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.join)
+            .poll(cx)
+            .map(|done| done.map(|value| value.and_then(Result::ok)))
+    }
+}
+
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+/// [`block_on_guarded`] for a caller that awaits the result and must not leave the work running
+/// if it stops waiting (see [`Owned`]).
+pub(crate) fn block_on_owned<F>(runtime: tokio::runtime::Handle, future: F) -> Owned<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (abort, registration) = futures::future::AbortHandle::new_pair();
+    let join = block_on_guarded(
+        runtime,
+        futures::future::Abortable::new(future, registration),
+    );
+    Owned { join, abort }
+}
+
 /// Wait up to `grace` for the blocking threads that drive queries to finish. Returns whether all
 /// did. A thread that is still running (a long CPU-bound step) is the caller's to abandon by
 /// exiting the process instead of shutting the runtime down.
@@ -228,24 +269,12 @@ where
     let runtime = IO_RUNTIME
         .with(|slot| slot.borrow().clone())
         .unwrap_or(runtime);
-    // Dropping a blocking JoinHandle detaches its task. Abort the async plan when the
-    // caller stops awaiting, so it releases its permits and pending I/O at its next await.
-    struct Cancel(futures::future::AbortHandle);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let (abort, registration) = futures::future::AbortHandle::new_pair();
-    let _cancel = Cancel(abort);
-    block_on_guarded(
-        runtime,
-        futures::future::Abortable::new(future, registration),
-    )
-    .await
-    .map_err(crate::segment::index_error)?
-    .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
-    .map_err(crate::segment::index_error)
+    // Dropping the caller aborts the async plan, so it releases its permits and pending I/O at
+    // its next await.
+    block_on_owned(runtime, future)
+        .await
+        .map_err(crate::segment::index_error)?
+        .ok_or_else(|| ApiError::new(503, "server is shutting down"))
 }
 
 #[cfg(test)]
@@ -686,5 +715,40 @@ mod tests {
             "the step never finished"
         );
         assert!(panics.is_empty(), "a worker step panicked: {panics:#?}");
+    }
+    /// Dropping the awaiting caller must end a blocking run that is parked on something that
+    /// never arrives (a fan-out share whose query was aborted), not leave it running. A bare
+    /// `block_on_guarded` handle detaches, so this future is never dropped and the oneshot
+    /// below never fires (it hung the cb1_sum_ids runtime drop, 1 run in ~30 under load).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_an_owned_run_ends_it_at_its_next_await() {
+        struct Dropped(Option<oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let (started_send, started) = oneshot::channel();
+        let (dropped_send, dropped) = oneshot::channel();
+        let run = block_on_owned(tokio::runtime::Handle::current(), async move {
+            let _dropped = Dropped(Some(dropped_send));
+            let _ = started_send.send(());
+            std::future::pending::<()>().await;
+        });
+        started.await.unwrap();
+        drop(run);
+        tokio::time::timeout(std::time::Duration::from_secs(30), dropped)
+            .await
+            .expect("the dropped caller's run never ended")
+            .unwrap();
+    }
+
+    /// A finished run still yields its value through the owning handle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owned_run_yields_its_value() {
+        let value = block_on_owned(tokio::runtime::Handle::current(), async { 7 })
+            .await
+            .unwrap();
+        assert_eq!(value, Some(7));
     }
 }

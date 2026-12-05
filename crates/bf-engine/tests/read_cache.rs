@@ -172,8 +172,14 @@ fn runnable_threads() -> usize {
 struct ReadRounds {
     batches: Vec<(usize, tokio::sync::Barrier)>,
     issued: AtomicUsize,
+    /// Reads that have passed their gate.
+    passed: AtomicUsize,
     release: tokio::sync::watch::Sender<bool>,
 }
+/// How long a gated query may go without issuing or releasing one read before it counts as
+/// blocked. It bounds a lack of progress, not the query's total time, which a loaded host can
+/// stretch without limit (a debug build opens dozens of segments).
+const STALL_WINDOW: Duration = Duration::from_secs(300);
 impl ReadRounds {
     fn new(sizes: &[usize]) -> Self {
         let mut end = 0;
@@ -187,6 +193,7 @@ impl ReadRounds {
                 })
                 .collect(),
             issued: AtomicUsize::new(0),
+            passed: AtomicUsize::new(0),
             release: tokio::sync::watch::channel(false).0,
         }
     }
@@ -200,6 +207,29 @@ impl ReadRounds {
         tokio::select! {
             _ = released.wait_for(|released| *released) => {},
             _ = gate.wait() => {},
+        }
+        self.passed.fetch_add(1, Ordering::SeqCst);
+    }
+    /// Drive `work` to completion, or give up with `None` when a whole [`STALL_WINDOW`] passes
+    /// with no read issued and none released: a changed plan that never issues a gate's missing
+    /// peer, or a plan blocked behind one. The caller then calls [`ReadRounds::release`].
+    async fn drive<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::pin!(work);
+        let mut seen = None;
+        loop {
+            tokio::select! {
+                done = &mut work => return Some(done),
+                () = tokio::time::sleep(STALL_WINDOW) => {
+                    let now = (
+                        self.issued.load(Ordering::SeqCst),
+                        self.passed.load(Ordering::SeqCst),
+                    );
+                    if seen == Some(now) {
+                        return None;
+                    }
+                    seen = Some(now);
+                }
+            }
         }
     }
     fn issue(&self) -> (usize, &tokio::sync::Barrier) {
@@ -457,12 +487,11 @@ async fn cold_ann_has_three_read_stages_no_heads_and_warm_queries_hit_cache() {
     let request =
         serde_json::from_value(json!({"rank_by":["vector","ANN",docs[0]["vector"]],"top_k":10}))
             .unwrap();
-    // The directory, the leaf scan (two reads), and the rerank: three sequential rounds. The
-    // timeout only detects a blocked or changed plan.
+    // The directory, the leaf scan (two reads), and the rerank: three sequential rounds. A
+    // stall (no read issued or released for a whole window) detects a blocked or changed plan.
     let rounds = Arc::new(ReadRounds::new(&[1, 2, 1]));
     *backend.read_rounds.lock().unwrap() = Some(rounds.clone());
-    let cold =
-        tokio::time::timeout(Duration::from_secs(120), engine.query("stages", request)).await;
+    let cold = rounds.drive(engine.query("stages", request)).await;
     rounds.release();
     *backend.read_rounds.lock().unwrap() = None;
     let cold = cold
@@ -525,8 +554,7 @@ async fn cold_ann_has_three_read_stages_no_heads_and_warm_queries_hit_cache() {
             .unwrap();
     let rounds = Arc::new(ReadRounds::new(&[4, 1]));
     *backend.read_rounds.lock().unwrap() = Some(rounds.clone());
-    let cold =
-        tokio::time::timeout(Duration::from_secs(120), engine.query("stages", request)).await;
+    let cold = rounds.drive(engine.query("stages", request)).await;
     rounds.release();
     *backend.read_rounds.lock().unwrap() = None;
     let cold = cold
@@ -1087,19 +1115,15 @@ async fn cold_ann_over_twenty_segments_uses_the_directory() {
         // returned, and one when only IDs are (this fixture's IDs are consecutive runs, so the
         // winners' IDs need no read). Holding each whole batch proves that the query needs at
         // most three sequential read rounds. In particular, a fourth dependent read round
-        // cannot sneak through because a CPU stall split a timing window. The generous timeout
-        // only detects a blocked or changed plan.
+        // cannot sneak through because a CPU stall split a timing window. A stall (no read
+        // issued or released for a whole window) detects a blocked or changed plan.
         let rounds = Arc::new(ReadRounds::new(if ids_only {
             &[3, 22, 1][..]
         } else {
             &[3, 22, 14][..]
         }));
         *backend.read_rounds.lock().unwrap() = Some(rounds.clone());
-        let cold = tokio::time::timeout(
-            Duration::from_secs(120),
-            engine.query("many", query(ids_only)),
-        )
-        .await;
+        let cold = rounds.drive(engine.query("many", query(ids_only))).await;
         rounds.release();
         *backend.read_rounds.lock().unwrap() = None;
         let cold = cold
