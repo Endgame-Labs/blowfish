@@ -1781,7 +1781,7 @@ impl Cache {
                     engine
                         .0
                         .hot_graph
-                        .record_build(set.rows() as u64, entry.measured_cpu_seconds);
+                        .record_build(set.rows(), entry.measured_cpu_seconds);
                 }
                 while let Ok(entry) = first_rx.try_recv() {
                     first =
