@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **WAL garbage collection reads each slot with replay's first-read size, so a legacy JSON-inline slot takes one request instead of two.** Pruning payloads and cleaning up a deleted namespace used to read a 256-byte prefix and then the whole object for any version 2 or 3 slot over 256 bytes. Current version 4 slots now cost one ranged read of up to 264 KiB instead of 256 bytes, which adds bandwidth but no requests.
+
 ## [0.1.134] - 2026-12-04
 
 ### Changed
