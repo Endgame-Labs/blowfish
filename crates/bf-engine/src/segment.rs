@@ -2365,6 +2365,31 @@ pub(crate) async fn group_codes(
             String | Int | Uint | Bool | Uuid | Datetime
         ))
     );
+    invert_codes(store, segment, attribute, rows, groupable).await
+}
+/// [`group_codes`] for a numeric attribute a boost term reads, floats included: the code is the
+/// dictionary's entry, which is all that caller needs (grouping by float is not offered).
+pub(crate) async fn entry_codes(
+    store: &Storage,
+    segment: &Segment,
+    schema: &Schema,
+    attribute: &str,
+    rows: usize,
+) -> Result<Option<Arc<GroupCodes>>, ApiError> {
+    use bf_types::ScalarType::*;
+    let numeric = matches!(
+        schema.get(attribute).and_then(|s| s.data_type.as_ref()),
+        Some(AttributeType::Scalar(Int | Uint | Float))
+    );
+    invert_codes(store, segment, attribute, rows, numeric).await
+}
+async fn invert_codes(
+    store: &Storage,
+    segment: &Segment,
+    attribute: &str,
+    rows: usize,
+    groupable: bool,
+) -> Result<Option<Arc<GroupCodes>>, ApiError> {
     let Some(file) = segment.files.get("filters") else {
         return Ok(None);
     };
@@ -2412,36 +2437,6 @@ pub(crate) struct TopValues {
     pub values: Vec<(Value, RoaringBitmap)>,
     /// Smaller numbers exist beyond `values`.
     pub truncated: bool,
-    /// Each row's position in `values`, built on first use (see [`TopValues::positions`]).
-    by_row: std::sync::OnceLock<Box<[u16]>>,
-}
-impl TopValues {
-    /// Marks a row that no entry of `values` holds.
-    pub(crate) const NO_POSITION: u16 = u16::MAX;
-    /// The position in `values` of each row's value (`NO_POSITION` for a row no entry holds, and
-    /// for every row past the slice), so a few rows' values cost one read each instead of one
-    /// bitmap intersection per value. Built once per segment; it holds two bytes per row, as much
-    /// as the dictionary's own array containers. `None` when the positions do not fit.
-    pub(crate) fn positions(&self) -> Option<&[u16]> {
-        if self.values.len() >= usize::from(Self::NO_POSITION) {
-            return None;
-        }
-        Some(self.by_row.get_or_init(|| {
-            let rows = self
-                .values
-                .iter()
-                .filter_map(|(_, bitmap)| bitmap.max())
-                .max()
-                .map_or(0, |max| max as usize + 1);
-            let mut out = vec![Self::NO_POSITION; rows];
-            for (position, (_, bitmap)) in self.values.iter().enumerate() {
-                for row in bitmap {
-                    out[row as usize] = position as u16;
-                }
-            }
-            out.into_boxed_slice()
-        }))
-    }
 }
 /// Numbers kept per attribute and segment by [`filter_top`].
 const TOP_VALUES: usize = 1 << 15;
@@ -2455,8 +2450,8 @@ pub(crate) async fn filter_top(
     let Some(file) = segment.files.get("filters") else {
         return Ok(None);
     };
-    // Object keys name immutable bytes, so entries never go stale. The slices are small, and a
-    // process-wide map keeps them out of the shared cache's eviction churn.
+    // Object keys name immutable bytes, so entries never go stale. A slice is at most
+    // `TOP_VALUES` numbers, and a process-wide map keeps them out of the shared cache's churn.
     static TOP: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, Arc<TopValues>>>,
     > = std::sync::LazyLock::new(Default::default);
@@ -2474,7 +2469,6 @@ pub(crate) async fn filter_top(
     let top = Arc::new(TopValues {
         values,
         truncated: from > nulls,
-        by_row: Default::default(),
     });
     let mut map = TOP.lock().expect("top values lock");
     if map.len() >= 4096 {
@@ -2717,54 +2711,6 @@ impl bf_text::RangeRead for ObjectReader {
 pub(crate) fn seg_text_matches(segment: &Segment, schema: &Schema, attribute: &str) -> bool {
     segment.schema.get(attribute).and_then(|s| s.text_config())
         == schema.get(attribute).and_then(|s| s.text_config())
-}
-
-#[cfg(test)]
-mod top_values_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn top(values: Vec<(Value, Vec<u32>)>) -> TopValues {
-        TopValues {
-            values: values
-                .into_iter()
-                .map(|(v, rows)| (v, rows.into_iter().collect()))
-                .collect(),
-            truncated: false,
-            by_row: Default::default(),
-        }
-    }
-
-    #[test]
-    fn positions_name_the_entry_that_holds_each_row() {
-        // A null entry first, then numbers ascending; row 4 is in no entry, and rows past 9 are not listed.
-        let t = top(vec![
-            (Value::Null, vec![0, 5]),
-            (json!(3), vec![1, 7, 9]),
-            (json!(8), vec![2, 3, 6]),
-        ]);
-        let positions = t.positions().expect("fits");
-        assert_eq!(positions.len(), 10);
-        for row in 0..10u32 {
-            let held = t.values.iter().position(|(_, rows)| rows.contains(row));
-            let got = positions[row as usize];
-            match held {
-                Some(at) => assert_eq!(usize::from(got), at, "row {row}"),
-                None => assert_eq!(got, TopValues::NO_POSITION, "row {row}"),
-            }
-        }
-        // The table is built once.
-        assert!(std::ptr::eq(positions, t.positions().unwrap()));
-    }
-
-    #[test]
-    fn an_empty_dictionary_has_no_rows_and_a_huge_one_has_no_table() {
-        assert_eq!(top(vec![]).positions().expect("fits").len(), 0);
-        let many = top((0..usize::from(TopValues::NO_POSITION))
-            .map(|n| (json!(n), vec![]))
-            .collect());
-        assert!(many.positions().is_none());
-    }
 }
 
 #[cfg(test)]

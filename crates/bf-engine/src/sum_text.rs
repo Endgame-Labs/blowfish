@@ -42,6 +42,8 @@ pub struct SumOutcomes {
     pub sequential_rounds: u64,
     /// Rounds that ran as a staged round (see `SharedRound`), whichever schedule drove them.
     pub staged_rounds: u64,
+    /// Rows a staged round's stage 4 ruled out by the cap alone, before the cheap clause scored them.
+    pub cap_dropped: u64,
 }
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static GROWN: AtomicU64 = AtomicU64::new(0);
@@ -49,6 +51,7 @@ static FALLBACK: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PARALLEL_ROUNDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SEQUENTIAL_ROUNDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAGED_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static CAP_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Counts of `Sum` queries accepted at the first list length, accepted after growing, and sent
 /// to the full scorer, for benchmarks that report how often the bound holds.
 pub fn sum_outcomes() -> SumOutcomes {
@@ -59,6 +62,7 @@ pub fn sum_outcomes() -> SumOutcomes {
         parallel_rounds: PARALLEL_ROUNDS.load(Ordering::Relaxed),
         sequential_rounds: SEQUENTIAL_ROUNDS.load(Ordering::Relaxed),
         staged_rounds: STAGED_ROUNDS.load(Ordering::Relaxed),
+        cap_dropped: CAP_DROPPED.load(Ordering::Relaxed),
     }
 }
 /// Record one query's outcome: `Some(round)` for the round (0 first) that accepted, `None` for
@@ -703,9 +707,15 @@ pub(crate) struct SegmentSum {
     pub id_ordered: bool,
     /// For each row-wise term with a stream attribute, the attribute's sorted value dictionary here.
     streams: Vec<Option<Arc<segment::TopValues>>>,
-    /// For each row-wise term, the bits of its value for each entry of the stream's dictionary,
-    /// filled as rows need them (`EMPTY_SCORE` until then): a query asks for a few of the entries,
-    /// again and again. A value is a pure function of its entry, so a racing fill stores the same bits.
+    /// For each row-wise term whose dictionary is short (at most `FILL_VALUES` entries, all of
+    /// them in `streams`): each row's entry in it, so a few rows' values cost one read each. A
+    /// code at or past the entry count means no entry holds the row. This is the table
+    /// `segment::entry_codes` keeps in the decoded cache, which counts its bytes.
+    codes: Vec<Option<Arc<segment::GroupCodes>>>,
+    /// For each row-wise term with `codes`, the bits of its value for each entry of the stream's
+    /// dictionary, filled as rows need them (`EMPTY_SCORE` until then): a query asks for a few of
+    /// the entries, again and again. A value is a pure function of its entry, so a racing fill
+    /// stores the same bits. Empty for a term without `codes`.
     entry_scores: Vec<Vec<AtomicU64>>,
 }
 
@@ -825,10 +835,33 @@ pub(crate) async fn open(
             .flatten()
             .collect();
     }
+    // A short dictionary gives each row's entry in one read. A long or cut one keeps the column
+    // path, and then neither the table nor the score cache is ever read, so neither is built.
+    let codes =
+        futures::future::try_join_all(streams.iter().zip(&plan.docs).map(|(s, d)| async move {
+            match (s, &d.stream) {
+                (Some(s), Some(attribute)) if !s.truncated && s.values.len() <= FILL_VALUES => {
+                    segment::entry_codes(
+                        store,
+                        seg,
+                        &state.schema,
+                        attribute,
+                        seg.row_count as usize,
+                    )
+                    .await
+                }
+                _ => Ok(None),
+            }
+        }))
+        .await?;
     let entry_scores = streams
         .iter()
-        .map(|s| {
-            let entries = s.as_ref().map_or(0, |s| s.values.len());
+        .zip(&codes)
+        .map(|(s, c)| {
+            let entries = match (s, c) {
+                (Some(s), Some(_)) => s.values.len(),
+                _ => 0,
+            };
             (0..entries).map(|_| AtomicU64::new(EMPTY_SCORE)).collect()
         })
         .collect();
@@ -839,6 +872,7 @@ pub(crate) async fn open(
         readers,
         id_ordered,
         streams,
+        codes,
         entry_scores,
     }))
 }
@@ -1394,27 +1428,22 @@ impl SegmentSum {
         }
         // A short dictionary also gives the value of every other row in the union (the rows another
         // term listed), so those rows need no column read either.
-        for (j, doc) in plan.docs.iter().enumerate() {
-            let Some(values) = &self.streams[j] else {
+        for j in 0..plan.docs.len() {
+            let Some(codes) = &self.codes[j] else {
                 continue;
             };
-            if values.truncated
-                || values.values.len() > FILL_VALUES
-                || known[j].len() == union.len() as usize
-            {
+            if known[j].len() == union.len() as usize {
                 continue;
             }
-            for (value, bitmap) in &values.values {
-                let hits: Vec<u32> = if bitmap.len() <= 256 {
-                    bitmap.iter().filter(|r| union.contains(*r)).collect()
-                } else {
-                    (bitmap & &union).iter().collect()
-                };
-                if hits.is_empty() {
+            for row in &union {
+                if known[j].contains_key(&row) {
                     continue;
                 }
-                let score = value_score(state, doc, value)?;
-                known[j].extend(hits.into_iter().map(|r| (r, score)));
+                if let Some(&code) = codes.codes.get(row as usize) {
+                    if let Some(score) = self.entry_score(state, plan, j, usize::from(code))? {
+                        known[j].insert(row, score);
+                    }
+                }
             }
         }
         // A stream that listed every allowed row leaves nothing outside the union.
@@ -1697,6 +1726,8 @@ impl SegmentSum {
         };
         // Only the terms some row still lacks need their columns, and only for the rows that lack one.
         let mut unknown = vec![false; terms];
+        // Which values `known` did not give, in the layout of `out.values`.
+        let mut lacking = vec![false; rows.len() as usize * terms];
         let mut unread = RoaringBitmap::new();
         for row in rows {
             out.rows.push(row);
@@ -1705,8 +1736,9 @@ impl SegmentSum {
                 if value.is_none() {
                     *lacks = true;
                     unread.insert(row);
+                    lacking[out.values.len()] = true;
                 }
-                out.values.push(value.unwrap_or(f64::NAN));
+                out.values.push(value.unwrap_or(0.0));
             }
         }
         if unread.is_empty() {
@@ -1731,7 +1763,7 @@ impl SegmentSum {
                 continue;
             }
             for (j, d) in plan.docs.iter().enumerate() {
-                if out.values[at * terms + j].is_nan() {
+                if lacking[at * terms + j] {
                     let doc = docs.get(row).ok_or_else(segment::corrupt)?;
                     out.values[at * terms + j] = crate::query::score(state, doc, d.rank)?;
                 }
@@ -1891,6 +1923,7 @@ impl SegmentSum {
         let mut dropped = f64::NEG_INFINITY;
         if let (false, Some(&lower)) = (plan.docs.is_empty(), round.lower.get()) {
             let cap = f64::from(cut_a);
+            let before = only_b.len();
             only_b.retain(|row| {
                 let best = plan.total(
                     &|i| if i == a { cap } else { f64::from(sb.get(row)) },
@@ -1902,6 +1935,7 @@ impl SegmentSum {
                 }
                 best >= lower
             });
+            CAP_DROPPED.fetch_add(before - only_b.len(), Ordering::Relaxed);
         }
         let extra = masked_scores(clause_a, reader_a, &only_b).await?;
         let sa_b = Scores::new(extra, reader_a.num_docs());
@@ -1994,48 +2028,39 @@ impl SegmentSum {
         if plan.docs.is_empty() || rows.is_empty() {
             return Ok(RowTerms::default());
         }
-        // A short dictionary gives each row's entry in one read (see `TopValues::positions`).
-        let positions: Vec<Option<&[u16]>> = (0..plan.docs.len())
-            .map(|j| {
-                self.streams
-                    .get(j)
-                    .and_then(Option::as_ref)
-                    .filter(|values| values.values.len() <= FILL_VALUES)
-                    .and_then(|values| values.positions())
-            })
-            .collect();
         self.row_terms(state, plan, rows, &mut |j, row| {
-            let Some(positions) = positions[j] else {
+            let Some(codes) = &self.codes[j] else {
                 return Ok(None);
             };
-            match positions.get(row as usize) {
-                Some(&at) if at != segment::TopValues::NO_POSITION => {
-                    self.entry_score(state, plan, j, usize::from(at)).map(Some)
-                }
-                _ => Ok(None),
+            match codes.codes.get(row as usize) {
+                Some(&at) => self.entry_score(state, plan, j, usize::from(at)),
+                None => Ok(None),
             }
         })
         .await
     }
 
-    /// Term `j`'s value for entry `at` of its stream's dictionary.
+    /// Term `j`'s value for entry `at` of its stream's dictionary, or `None` when no entry holds
+    /// the row (`at` is past the entries).
     fn entry_score(
         &self,
         state: &NamespaceState,
         plan: &SumPlan<'_>,
         j: usize,
         at: usize,
-    ) -> Result<f64, ApiError> {
-        let slot = &self.entry_scores[j][at];
+    ) -> Result<Option<f64>, ApiError> {
+        let Some(slot) = self.entry_scores[j].get(at) else {
+            return Ok(None);
+        };
         let bits = slot.load(Ordering::Relaxed);
         if bits != EMPTY_SCORE {
-            return Ok(f64::from_bits(bits));
+            return Ok(Some(f64::from_bits(bits)));
         }
         let values = self.streams[j].as_ref().expect("stream values");
         let score = value_score(state, &plan.docs[j], &values.values[at].0)?;
         // A NaN score would read as empty and be computed again, which is correct, only slower.
         slot.store(score.to_bits(), Ordering::Relaxed);
-        Ok(score)
+        Ok(Some(score))
     }
 
     /// Proves that row order is ID order in this segment (loads and validates its ID list, cached).
