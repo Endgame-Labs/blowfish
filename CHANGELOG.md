@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- Strong ID-only ANN queries fall back to the general search before probing the WAL when the warm graph is unavailable. On NQ at 8 GiB, median strong p50 fell from 20.38 to 12.13 ms and throughput rose from 726 to 1,167 queries/s at 16 clients, with one WAL HEAD per query and identical ordered rows. See [Round SP1](docs/benchmarks.md#round-sp1).
+
 ### Changed
 
 - **Boosted BM25 (`Sum` of two BM25 clauses and a `Product` of an attribute) reads each row's attribute value from a per-segment position table, not 100 dictionary-bitmap intersections and 100 scorer calls per segment.** On the local NQ text store it takes 1.24 times fewer instructions per query at `k` 10 and 1.15 times at `k` 50, with identical answers; plain BM25 is unchanged. See [Round BP1](docs/benchmarks.md#round-bp1-boosted-bm25s-extra-time-was-popularity-reads-not-scoring-fixing-them-gives-123-times-fewer-instructions-at-k-10-and-115-times-at-k-50-and-the-rest-is-the-popularity-bound).
