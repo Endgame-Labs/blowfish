@@ -6447,3 +6447,102 @@ async fn typed_and_document_paths_both_retry_the_filtered_walk() {
     drop(held);
     assert!(e.shutdown(Duration::from_secs(5)).await);
 }
+
+/// Round GH1: replays of the heat state machine. `legacy` is the gate as it stood before the round
+/// (raw rate, 0.001 s a row); the other is what ships (bias-corrected rate, the cache's estimate).
+mod heat_replay {
+    use super::*;
+    /// Feed `qps` queries a second of `cpu` seconds each for `secs` seconds, and return the second
+    /// at which the build launches, if it does.
+    fn launch(qps: u32, cpu: f64, rows: u64, secs: u64, legacy: bool) -> Option<u64> {
+        let cache = Cache::new(0);
+        let t0 = Instant::now();
+        let mut h = Heat::new(t0);
+        let estimate = if legacy {
+            rows as f64 * 0.001
+        } else {
+            cache.build_estimate(rows)
+        };
+        for s in 1..=secs {
+            for i in 0..qps {
+                let now = t0
+                    + Duration::from_secs(s)
+                    + Duration::from_micros(u64::from(i) * 900_000 / u64::from(qps));
+                h.observe(now, cpu);
+                let rate = if legacy { h.rate } else { h.demand(now) };
+                if h.dwelled(now, estimate) && rate * 86400. * h.ivf_seconds * 0.5 >= 2. * estimate
+                {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+    const NQ: u64 = 2_681_468;
+    #[test]
+    fn nq_launches_in_under_a_third_of_the_old_wait() {
+        // PL3 heat log: about 750 q/s of 3 ms each.
+        let old = launch(750, 0.003, NQ, 900, true).unwrap();
+        let new = launch(750, 0.003, NQ, 900, false).unwrap();
+        assert!((290..=300).contains(&old), "old {old}");
+        assert!((85..=100).contains(&new), "new {new}");
+    }
+    #[test]
+    fn nb1_does_not_launch_later() {
+        // About 300 q/s of 9 ms each on 1M rows.
+        let old = launch(300, 0.009, 1_000_000, 900, true).unwrap();
+        let new = launch(300, 0.009, 1_000_000, 900, false).unwrap();
+        assert!(new <= old, "old {old} new {new}");
+    }
+    #[test]
+    fn a_burst_shorter_than_the_minimum_dwell_never_builds() {
+        // The harness calls `observe` only while queries arrive, as the engine does.
+        for (qps, cpu, rows) in [
+            (750, 0.003, NQ),
+            (2000, 0.009, 1_000_000),
+            (3000, 0.02, 500_000),
+        ] {
+            assert_eq!(launch(qps, cpu, rows, 59, false), None);
+        }
+    }
+    #[test]
+    fn a_trickle_never_builds() {
+        // Per-query IVF costs measured on NQ (3 ms) and NB1 (9 ms), and a slower one.
+        for (qps, cpu) in [(1, 0.003), (1, 0.009), (2, 0.003)] {
+            assert_eq!(
+                launch(qps, cpu, NQ, 3 * 3600, false),
+                None,
+                "{qps} q/s of {cpu} s"
+            );
+            assert_eq!(launch(qps, cpu, 1_000_000, 3 * 3600, false), None);
+        }
+    }
+    #[test]
+    fn the_corrected_rate_reads_the_steady_rate_from_the_first_minute() {
+        let t0 = Instant::now();
+        let mut h = Heat::new(t0);
+        for s in 1..=60u64 {
+            for i in 0..100u64 {
+                h.observe(
+                    t0 + Duration::from_secs(s) + Duration::from_millis(i * 9),
+                    0.001,
+                );
+            }
+        }
+        let now = t0 + Duration::from_secs(60) + Duration::from_millis(900);
+        // Raw: about 6 percent of 100 q/s. Corrected: the true rate.
+        assert!(h.rate_at(now) < 8., "{}", h.rate_at(now));
+        assert!((h.demand(now) - 100.).abs() < 3., "{}", h.demand(now));
+    }
+    #[test]
+    fn the_estimate_follows_the_last_measured_build() {
+        let cache = Cache::new(0);
+        assert!((cache.build_estimate(1_000_000) - 300.).abs() < 1e-9);
+        cache.record_build(2_000_000, 800.);
+        assert!((cache.build_estimate(1_000_000) - 400.).abs() < 1e-9);
+        cache.record_build(0, 5.);
+        cache.record_build(10, f64::NAN);
+        assert!((cache.build_estimate(1_000_000) - 400.).abs() < 1e-9);
+        assert!((cache.scoped().build_estimate(1_000_000) - 400.).abs() < 1e-9);
+    }
+}

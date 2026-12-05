@@ -21,13 +21,23 @@ use std::{
 const DWELL: Duration = Duration::from_secs(600);
 /// The shortest dwell, however hot the tier: a burst shorter than this never starts a build.
 const MIN_DWELL: Duration = Duration::from_secs(60);
-/// A tier whose queries have already cost this share of its build's estimated CPU (a row costs
-/// 0.001 s) has earned the graph without waiting out [`DWELL`] (Round F2). The wait protects against
+/// A tier whose queries have already cost this share of its build's estimated CPU (see
+/// [`BUILD_COST_PRIOR`]) has earned the graph without waiting out [`DWELL`] (Round F2). The wait protects against
 /// building for a burst, and a burst that has spent a quarter of the build is already most of the way
 /// to paying for it; the forecast gate still has to clear. A 1,000,000-row tier under 800 queries a
 /// second of 2.4 ms each spends that in about 2 minutes instead of 10, and a quiet tier still waits the
 /// full dwell.
 const SPEND_SHARE: f64 = 0.25;
+/// The memory of the demand rate, in seconds: [`Heat::rate`] is an exponentially weighted average over it.
+const RATE_WINDOW: f64 = 900.;
+/// CPU seconds one row costs a graph build until this process has measured one (Round GH1). The
+/// recorded builds on 1,024-dimension namespaces cost 0.00028 (2.68M rows, 752 CPU-s) and 0.00039
+/// (1M rows, 393 CPU-s) per row, source reads included; this is the lower one, rounded up. A prior
+/// that is low by up to 1.4x is safe: the estimate gates both the spend share and the payback
+/// forecast (`2 x estimate`), so the worst a low prior does is start a build that pays back 1.4x
+/// instead of 2x, and the first build measured replaces it. Before this round the prior was 0.001,
+/// 3.6x the larger recorded cost, which made a 2.68M-row tier wait 295 s to spend a quarter of 2,681 CPU-s.
+const BUILD_COST_PRIOR: f64 = 0.0003;
 const IDLE: Duration = Duration::from_secs(1800);
 const RETRY: Duration = Duration::from_secs(1800);
 /// How soon a tier that found the one build slot busy (or a recluster running) asks again. Not a
@@ -622,7 +632,10 @@ impl<V> MaskCache<V> {
 struct Heat {
     first: Instant,
     last: Instant,
+    /// Queries per second, averaged over [`RATE_WINDOW`] from zero at `rate_since`: see [`Heat::demand`].
     rate: f64,
+    /// When `rate` started counting from zero.
+    rate_since: Instant,
     ivf_seconds: f64,
     /// CPU seconds the tier's queries have cost since `first` (reset with it).
     spent: f64,
@@ -642,6 +655,7 @@ impl Heat {
             first: now,
             last: now,
             rate: 0.,
+            rate_since: now,
             ivf_seconds: 0.,
             spent: 0.,
             effort: None,
@@ -658,7 +672,20 @@ impl Heat {
         age >= DWELL || (age >= MIN_DWELL && self.spent >= estimate * SPEND_SHARE)
     }
     fn rate_at(&self, now: Instant) -> f64 {
-        self.rate * (-now.saturating_duration_since(self.last).as_secs_f64() / 900.).exp()
+        self.rate * (-now.saturating_duration_since(self.last).as_secs_f64() / RATE_WINDOW).exp()
+    }
+    /// The query rate with the average's start-up bias removed. An average that starts at zero has
+    /// only seen `1 - e^(-age/window)` of a steady rate after `age` seconds (6 percent at 60 s), so
+    /// the raw value starves the payback forecast for the first minutes of any traffic. Dividing by
+    /// that share gives the steady rate exactly, and a tier that has been quiet reads low as before
+    /// because its silence is in the average. The age is never under [`MIN_DWELL`], so a burst that
+    /// has run only seconds is not extrapolated from a handful of samples.
+    fn demand(&self, now: Instant) -> f64 {
+        let age = now
+            .saturating_duration_since(self.rate_since)
+            .max(MIN_DWELL)
+            .as_secs_f64();
+        self.rate_at(now) / (1. - (-age / RATE_WINDOW).exp())
     }
     fn observe(&mut self, now: Instant, seconds: f64) {
         // Concurrent completions can reach the cache lock out of timestamp order.
@@ -669,7 +696,7 @@ impl Heat {
             self.spent = 0.;
         }
         self.spent += seconds;
-        self.rate = self.rate_at(now) + 1. / 900.;
+        self.rate = self.rate_at(now) + 1. / RATE_WINDOW;
         self.ivf_seconds = if self.ivf_seconds == 0. {
             seconds
         } else {
@@ -683,6 +710,7 @@ struct Inherited {
     first: Instant,
     last: Instant,
     rate: f64,
+    rate_since: Instant,
     ivf_seconds: f64,
     spent: f64,
     effort: Option<usize>,
@@ -691,6 +719,9 @@ struct Inherited {
 pub(crate) struct Cache {
     entries: Mutex<BTreeMap<Key, Heat>>,
     answers: AtomicU64,
+    /// CPU seconds per row of the last graph this process built (f64 bits; 0 before the first),
+    /// shared with scoped caches: the estimate of the next build (Round GH1).
+    build_cost: Arc<AtomicU64>,
     foreground: Arc<Foreground>,
     /// Past graph-eligible queries per namespace and attribute (Round G40), kept across tier
     /// replacements so that a new graph is calibrated at once by replaying them.
@@ -1138,10 +1169,29 @@ impl Cache {
             .get(&key as &dyn KeyView)
             .and_then(|h| h.ready.clone())
     }
+    /// CPU seconds a graph over `rows` rows will cost to build: the per-row cost of the last build
+    /// this process finished, or [`BUILD_COST_PRIOR`] before one has.
+    fn build_estimate(&self, rows: u64) -> f64 {
+        let measured = f64::from_bits(self.build_cost.load(Ordering::Relaxed));
+        let per_row = if measured > 0. {
+            measured
+        } else {
+            BUILD_COST_PRIOR
+        };
+        rows as f64 * per_row
+    }
+    /// Remember what a finished build cost per row (source reads included).
+    fn record_build(&self, rows: u64, cpu_seconds: f64) {
+        if rows > 0 && cpu_seconds.is_finite() && cpu_seconds > 0. {
+            self.build_cost
+                .store((cpu_seconds / rows as f64).to_bits(), Ordering::Relaxed);
+        }
+    }
     pub(crate) fn new(foreground: u64) -> Self {
         Self {
             entries: Default::default(),
             answers: AtomicU64::new(0),
+            build_cost: Default::default(),
             foreground: Arc::new(Foreground::new(foreground)),
             banks: Default::default(),
             stitching: Default::default(),
@@ -1153,6 +1203,7 @@ impl Cache {
         Self {
             entries: Default::default(),
             answers: AtomicU64::new(0),
+            build_cost: self.build_cost.clone(),
             foreground: self.foreground.clone(),
             banks: Default::default(),
             stitching: Default::default(),
@@ -1245,6 +1296,7 @@ impl Cache {
                             first: h.first,
                             last: h.last,
                             rate: h.rate,
+                            rate_since: h.rate_since,
                             ivf_seconds: h.ivf_seconds,
                             spent: h.spent,
                             effort: h.effort,
@@ -1602,6 +1654,7 @@ impl Cache {
                         heat.first = old.first;
                         heat.last = old.last;
                         heat.rate = old.rate;
+                        heat.rate_since = old.rate_since;
                         heat.ivf_seconds = old.ivf_seconds;
                         heat.spent = old.spent;
                         heat.effort = old.effort;
@@ -1620,7 +1673,7 @@ impl Cache {
                 h.observe(now, baseline);
                 // Initial scheduling is an estimate. Installation and calibration use the
                 // actual measured construction cost and namespace query costs below.
-                let estimate = set.rows() as f64 * 0.001;
+                let estimate = cache.build_estimate(set.rows());
                 if (h.ready.is_some() && !h.rebuild)
                     || h.building.is_some()
                     || now < h.retry
@@ -1628,7 +1681,7 @@ impl Cache {
                 {
                     continue;
                 }
-                let forecast = h.rate * 86400. * h.ivf_seconds * 0.5;
+                let forecast = h.demand(now) * 86400. * h.ivf_seconds * 0.5;
                 if forecast >= 2. * estimate {
                     let c = HotCancellation::default();
                     h.building = Some(c.clone());
@@ -1722,6 +1775,14 @@ impl Cache {
                         }
                     }
                 };
+                if let Ok(Some(entry)) = &result
+                    && !cancel.cancelled()
+                {
+                    engine
+                        .0
+                        .hot_graph
+                        .record_build(set.rows() as u64, entry.measured_cpu_seconds);
+                }
                 while let Ok(entry) = first_rx.try_recv() {
                     first =
                         install_first_pass(&engine, &ns, &key, &cancel, &state, entry).or(first);
