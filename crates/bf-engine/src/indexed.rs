@@ -492,31 +492,28 @@ async fn prepare(
             let cpu = context.cpu_nanos.clone();
             // Counted and stoppable, on the shared runtime (never a reactor's own, which a
             // query first polled inline would otherwise capture).
-            crate::query_worker::block_on_guarded(
-                crate::query_worker::shared_runtime(),
-                async move {
-                    let _permit = permit;
-                    let mut state = (*base).clone();
-                    state.segments.push(segment);
-                    crate::warm_graph::measure_cpu(
-                        cpu,
-                        crate::read_cache::scope(
-                            context,
-                            prepare_one(
-                                &store,
-                                &state,
-                                &q,
-                                &config,
-                                force_exact,
-                                outer,
-                                threshold.as_deref(),
-                                None,
-                            ),
+            crate::query_worker::block_on_owned(crate::query_worker::shared_runtime(), async move {
+                let _permit = permit;
+                let mut state = (*base).clone();
+                state.segments.push(segment);
+                crate::warm_graph::measure_cpu(
+                    cpu,
+                    crate::read_cache::scope(
+                        context,
+                        prepare_one(
+                            &store,
+                            &state,
+                            &q,
+                            &config,
+                            force_exact,
+                            outer,
+                            threshold.as_deref(),
+                            None,
                         ),
-                    )
-                    .await
-                },
-            )
+                    ),
+                )
+                .await
+            })
             .await
             .map_err(segment::index_error)?
             .ok_or_else(|| ApiError::new(503, "server is shutting down"))?
@@ -1846,7 +1843,7 @@ async fn parallel_round(
                 context.clone(),
                 round.clone(),
             );
-            crate::query_worker::block_on_guarded(runtime.clone(), async move {
+            crate::query_worker::block_on_owned(runtime.clone(), async move {
                 if let Some(round) = &round {
                     round.share_started();
                 }

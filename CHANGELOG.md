@@ -6,6 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Fixed
 
+- A query that is cancelled (a speculative run that the real query outran, or a dropped request) no longer leaves its fan-out threads running: the per-segment shares of a multi-segment `Sum`, the per-segment fan-out, and the request-scoped recall query now stop at their next await when the caller goes. Before, those threads kept their CPU past the query's worker permit, and one that outlived its runtime could hang its shutdown.
 - Strong ID-only ANN queries fall back to the general search before probing the WAL when the warm graph is unavailable. On NQ at 8 GiB, median strong p50 fell from 20.38 to 12.13 ms and throughput rose from 726 to 1,167 queries/s at 16 clients, with one WAL HEAD per query and identical ordered rows. See [Round SP1](docs/benchmarks.md#round-sp1).
 
 ## [0.1.137] - 2026-12-04

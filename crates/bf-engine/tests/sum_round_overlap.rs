@@ -32,6 +32,11 @@ struct Delayed {
     reads: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    /// The deepest finished read chain, where a read's depth is one more than the deepest read
+    /// that had finished when it started: reads that overlap share a depth, reads that wait for
+    /// one another stack. It counts round trips, so the test needs no wall-clock bound.
+    done_depth: AtomicUsize,
+    max_depth: AtomicUsize,
 }
 impl fmt::Display for Delayed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -60,7 +65,10 @@ impl ObjectStore for Delayed {
             self.reads.fetch_add(1, Ordering::SeqCst);
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let depth = self.done_depth.load(Ordering::SeqCst) + 1;
+            self.max_depth.fetch_max(depth, Ordering::SeqCst);
             tokio::time::sleep(DELAY).await;
+            self.done_depth.fetch_max(depth, Ordering::SeqCst);
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
         self.inner.get_opts(path, opts).await
@@ -134,18 +142,21 @@ async fn segments_overlap_their_reads_in_each_round() {
         let engine = Engine::with_config(open(&backend).await, config(schedule));
         backend.reads.store(0, Ordering::SeqCst);
         backend.max_in_flight.store(0, Ordering::SeqCst);
+        backend.done_depth.store(0, Ordering::SeqCst);
+        backend.max_depth.store(0, Ordering::SeqCst);
         backend.slow.store(true, Ordering::SeqCst);
         let started = Instant::now();
         let response = engine.query("t", q.clone()).await.unwrap();
         let elapsed = started.elapsed();
         backend.slow.store(false, Ordering::SeqCst);
-        let (reads, overlap) = (
+        let (reads, overlap, depth) = (
             backend.reads.load(Ordering::SeqCst),
             backend.max_in_flight.load(Ordering::SeqCst),
+            backend.max_depth.load(Ordering::SeqCst),
         );
         eprintln!(
-            "{schedule:?}: {SEGMENTS} segments, {reads} reads, up to {overlap} at once, {} ms \
-             (one at a time: {} ms)",
+            "{schedule:?}: {SEGMENTS} segments, {reads} reads, up to {overlap} at once, \
+             {depth} round trips deep, {} ms (one at a time: {} ms)",
             elapsed.as_millis(),
             reads as u128 * DELAY.as_millis()
         );
@@ -153,10 +164,10 @@ async fn segments_overlap_their_reads_in_each_round() {
             overlap >= SEGMENTS / 2,
             "{schedule:?}: reads were not overlapped across segments (max {overlap} in flight)"
         );
-        // Serial reads would take `reads * DELAY`; overlapped ones a small fraction of that.
+        // Serial reads would chain `reads` deep; overlapped ones a small fraction of that.
         assert!(
-            elapsed < DELAY * reads as u32 / 4,
-            "{schedule:?}: {reads} reads took {elapsed:?}"
+            depth <= reads / 4,
+            "{schedule:?}: {reads} reads were {depth} round trips deep"
         );
         answers.push(serde_json::to_string(&response.result).unwrap());
     }
