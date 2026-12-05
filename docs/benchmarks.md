@@ -30288,3 +30288,78 @@ Main's boost numbers match PL3's (63.6 and 94.6 M against 65.0 and 89.2). The di
 **Verdict.** Killed at step 1: the oracle gives 1.02 times (`k` 10) and 1.16 times (`k` 50) in instructions, under the 1.25 times bar and far under the 1.30 times q/s the round needed. No code shipped and the EC2 step was not
 started (no AWS use, no bucket prefix). A better `L` seed for boost is not worth building; the remaining boost gap lies elsewhere in the staged path (the per-row `total` evaluation, hydration of boosted candidates, and the 14 M
 fixed instructions boost adds even at `k` 10) and needs a profile with symbols first. The local store and server are deleted.
+
+## Round BP1: boosted BM25's extra time was popularity reads, not scoring; fixing them gives 1.23 times fewer instructions at `k` 10 and 1.15 times at `k` 50, and the rest is the popularity bound
+
+**Question.** Boost (`Sum(BM25 title, BM25 text, Product(0.05, popularity))`) costs 58.0 M instructions per query at `k` 10 and 101.6 M at `k` 50 on the local NQ text store, against 41.9 M and 56.8 M for plain BM25 (16 clients). Round BS1 ruled out the `k`th lower bound. Where do the extra 16 M and 45 M go?
+
+**Setup.** Main at `9bd0060` (v0.1.137), the H5 text-only NQ store (`bench/h5/load_text.py`, 2,681,468 rows, `popularity` 0 to 99 by hash, so the boost is at most 4.95; 26 segments), one release server pinned to cores 0 to 5, the first 100 NQ test queries (`id` only), 16 clients, 3 timed passes of 5 reps after a warm-up, medians, `perf stat` instructions and cycles on the server PID. Profiles: `perf record -F 1999 --call-graph fp` on a second release build with `-C force-frame-pointers=yes` (the dwarf call graphs took over 5 minutes per report, so I dropped them), demangled with `rustfilt`. The load average on the shared VM was 11 to 30, so instructions are the signal.
+
+### Step 1: the profile (main, 16 clients)
+
+Inclusive share of cycles, boost against BM25 (cycles per query: BM25 35.3 and 50.9, boost 46.6 and 87.4 at `k` 10 and 50):
+
+| Function | BM25 `k` 10 | Boost `k` 10 | BM25 `k` 50 | Boost `k` 50 |
+|---|---:|---:|---:|---:|
+| `SegmentSum::doc_values` | 0 | **13.2 %** (6.2 M cycles) | 0 | **10.8 %** (9.4 M cycles) |
+| of which roaring `bitand` (SIMD array and bitmap intersections) | 0 | 8.7 % | 0 | 6.2 % |
+| `masked_scores` (stages 2 and 4) | 14.2 % | 11.0 % | 12.3 % | 8.0 % |
+| `search_prefetched` (stages 1 and 3 lists) | 15.7 % | 12.3 % | 15.8 % | 18.5 % |
+| `SumPlan::total` (`go`, self) | 1.1 % | 2.6 % | 2.2 % | 4.7 % |
+
+- **At `k` 10, `doc_values` alone is 6.2 M of the 11.3 M extra cycles (55 %).** For every staged segment and both calls (stage 2's rows and stage 4's), it intersected each of the dictionary's 100 popularity bitmaps with the row set, then built
+  a `Document` and ran the full scorer's `score` for each of the 100 values (a `serde_json::Value` clone and a map each), then a `HashMap<u32, Vec<f64>>` with one `Vec` per row. That is about 2,800 intersections and 2,800 `Document`
+  builds per query (14 staged segment calls, two calls each). The popularity column is never read: the dictionary covers every row, so columns read per query are 0 before and after.
+- **The remaining extra cycles are the BM25 search itself** (`search_unreported`, which holds the window scoring), `total::go` (dyn-closure recursion, 1.5 M cycles at `k` 10 and 3.7 M at `k` 50), and small things (allocation about 2 % of cycles in both shapes;
+  I did not count allocations one by one).
+
+**Rows per query (1 client, a temporary counter build, not kept).**
+
+| Shape | `k` | Cheap-list rows (stage 2) | Stage 3 gate decisions | Expensive-list rows | Rows scored by the cheap clause (stage 4) | Rows needing popularity |
+|---|---:|---:|---:|---:|---:|---:|
+| BM25 | 10 | 1,191 | 10,174 | 28 | 26 | 0 |
+| BM25 | 50 | 1,191 | 22,622 | 276 | 257 | 0 |
+| Boost | 10 | 1,191 | 7,792 | 73 | 69 (after the cap prefilter below) | 6 wanted in stage 4, 1,191 in stage 2 |
+| Boost | 50 | 1,191 | 38,304 | 696 | 654 | 59 wanted in stage 4, 1,191 in stage 2 |
+
+### Step 2: the fix, and what it left
+
+Changes, all in `bf-engine` (nothing in `bf-text`, no new setting, no environment variable, the old path is deleted):
+
+1. `TopValues::positions` (`segment.rs`): a table, built once per segment and kept with the dictionary in the process-wide map, of each row's position in the dictionary (two bytes per row, the same order as the dictionary's own array
+   containers). `doc_values` reads one entry per row, and a per-segment `entry_scores` cache computes each dictionary entry's term value once per query (lock-free, a fill that races stores the same bits). A row the dictionary does not hold still reads its column, as before.
+2. `RowTerms` (a sorted row list and a flat value array) replaces `HashMap<u32, Vec<f64>>`, and `row_terms` takes a lookup closure instead of one hash map per term, so `class_candidates` and the staged round share one path.
+3. `SumPlan::total` takes generic closures, not `&dyn Fn`, so the per-row and per-window evaluations inline (`total::go` self time falls by about half).
+4. Stage 2's totals are computed once and reused in stage 4's row list (they were computed twice).
+5. Stage 4 drops a row of the expensive list that cannot reach `L` even with the cheap clause at its cap (rows outside the cheap list score under `cut_a` there) before the cheap clause scores it. This is exact: the dropped row's cap total goes into `dropped`, which is under `L` and so under the `k`th total. It saved little (the gate has already kept mostly rows with high caps).
+
+**Paired local run (ABBA over four fresh server starts: main, new, new, main; millions per query, 16 clients):**
+
+| Shape | `k` | Instructions main | new | Ratio | Cycles main | new | Ratio | q/s main | new |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Boost | 10 | 58.0 | 47.0 | **1.235** | 48.2 | 38.7 | **1.247** | 298 | 378 |
+| Boost | 50 | 101.6 | 88.1 | **1.153** | 92.3 | 78.2 | **1.181** | 170 | 194 |
+| BM25 | 10 | 41.9 | 41.2 | 1.017 | 34.6 | 36.0 | 0.96 (noise: the two main arms spanned 31.7 to 37.6) | 362 | 352 |
+| BM25 | 50 | 56.8 | 55.5 | 1.022 | 50.5 | 50.0 | 1.01 | 273 | 280 |
+
+The digests of the 100 answers (`id` and `$dist`) are identical to main in every cell and every arm (and in the two earlier ABBA runs of intermediate builds, which gave 47.2 and 88.3 M for boost). Plain BM25 instructions fall 1.7 to 2.2 percent (the shared `total` and the single
+stage 2 total pass); its cycles move within the noise between the two main arms. Hybrid does not take this path (RRF, not `Sum`), and the local store has no vectors, so I did not measure it.
+
+**The rest of the gap is the popularity bound, and it needs a different index.** A temporary, inexact experiment (the staged round's `doc_uppers` forced to 0, so the lower bound and the window gate see no slack; not kept, and the answers differ as expected) gives the ceiling:
+
+| Shape | `k` | Instructions, boost now | Boost with the slack removed | BM25 |
+|---|---:|---:|---:|---:|
+| Boost | 10 | 47.5 | 41.2 | 41.5 |
+| Boost | 50 | 88.8 | 49.2 | 56.0 |
+
+With no slack, boost costs the same as BM25 or less: the expensive list falls from 696 rows per query to 56 and the gate decisions from 38,304 to 7,492 at `k` 50. So everything boost still costs above BM25 is Stage 3 scanning more windows
+and rows under a floor lowered by the largest boost (4.95 of an `L` near 30). Tightening that needs a bound smaller than the segment's maximum, and on this data none of the cheap ones exists:
+
+- A **per-window maximum popularity** is useless: a window is 128 rows (`BLOCK`) and popularity is uniform over 0 to 99, so a window holds a value of 95 or more with probability 99.9 %.
+- A **per-row check inside the search** (the row's exact popularity in place of the maximum) would only skip scoring for candidate rows, not decoding the windows, and the sparse-term `row_bounds` it would ride on exist only for rare terms. I did not build it.
+- **Splitting the search by popularity band** (a mask and a floor per band) repeats the window scan once per band, and every window holds rows of every band.
+- A per-segment copy of the rows **sorted by popularity** would give real per-window bounds, but it is a format change.
+
+**Verdict.** The fix is exact and ships on the branch: boost is 1.235 times fewer instructions and 1.25 times fewer cycles at `k` 10 (1.27 times the q/s, on a noisy VM), and 1.15 times fewer instructions and 1.18 times fewer cycles at `k` 50.
+It misses the 1.25 times bar at `k` 50 (and by 1.2 percent in instructions at `k` 10), so the EC2 confirmation was not started: no AWS use, no bucket prefix. Whether to merge a partial win is for Kyle; the bar's `k` 50 half needs the sorted-by-popularity
+structure above, or a bound that does not live in a window. The local store, data, servers, and profiles are deleted.
