@@ -30334,3 +30334,133 @@ evictions before the timed hybrid pass. On this screening run the strong hybrid
 p50 was 35.6 ms and throughput was 91.1 q/s. The disk cache had already been
 populated, so the absolute comparison is diagnostic. Both hybrid quality
 digests matched main. The prototype was dropped.
+
+### Matched disk-cache screening
+
+Each arm in this screen started a fresh process with the same copy of a primed
+blowfish disk cache and cold OS pages. The eventual pass ran PL3's BM25, vector,
+and hybrid shapes, including both hybrid quality depths and the hydrated
+requests. It omitted boost and the earlier strong pass.
+
+Treating warm, staged codes as resident reduced the number of scan tasks and
+allowed the existing bounded workers to overlap local reranks. The hybrid graph
+was idle for both arms. The number of compiled ANN completions remained 2 of
+2,000 one-client requests. The scheduling change reduced context switches from
+613 to 386 per request and instructions from 238.5M to 217.2M. Minor faults
+were effectively flat at 7.7K and 7.6K. At 16 clients, cycles, instructions,
+and throughput barely moved.
+
+| Arm | Hybrid IDs p50 / p90, ms | Hybrid IDs q/s | Hybrid hydrated p50, ms | Hybrid hydrated q/s |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 26.1 / 36.7 | 102.6 | 26.3 | 123.7 |
+| Staged scheduling | 20.7 / 26.4 | 103.4 | 19.9 | 122.5 |
+| Two code-sized allowances | 8.8 / 12.2 | 144.7 | 9.9 | 165.3 |
+
+All three arms returned identical ordered ID and `$dist` digests in all 3,452
+quality queries for BM25, vector, and the two hybrid depths. The scheduling
+change improved ID-only p50 by 1.26× and hydrated p50 by 1.32× in the screen.
+
+Forcing 50-candidate queries into ordinary admission in the original allowance
+made the first repeated requests compile. Across the larger replay it caused
+over 2.7 million size evictions and reached only 30.6 ms p50. The policy needed
+capacity for the broader exact-row working set as well as permission to replace
+bulk rows.
+
+Sizing the sparse exact-row cache for a code-sized working set from each of its
+two reader classes raised the NQ allowance from 413,075,392 to 826,150,784
+bytes. The two classes still share the allowance, and the existing view and
+general-cache admission checks bound it. The larger allowance also changes
+the existing shortlist share calculation. A 50-candidate query becomes
+ordinary after it is typical, and 100-candidate queries still qualify as bulk
+by bytes. The first quality pass through new 50-candidate queries took the
+fallback and filled the ordinary cache by replacing bulk rows. In the timed
+one-client phase, 1,970 of 2,000 queries completed on compiled ANN. In the
+timed 16-client phase, 1,146 of 2,000 completed, with 870 fallback counter
+increments that include internal retries.
+
+With that capacity, one-client cycles fell from 181.5M to 61.0M per query,
+instructions from 238.5M to 93.3M, minor faults from 7,661 to 122, and context
+switches from 613 to 112. CPU migrations fell from 78.6 to 15.3 per query.
+At 16 clients, CPU migrations held at 5.1 per query, and context switches fell
+from 72 to 57 with the same query concurrency. The largest symbol was BM25's
+scoring loop (27.1% of one-client cycles), followed by the vector fast-scan
+block sums (7.7%).
+Under 16 clients, the BM25 loop was 15.4%, the fast-scan block sums were 4.6%,
+and user copies were 4.0%. The first 100 compiled requests from the diagnostic
+control took 8.27 ms in the text leg, 6.96 ms in the vector leg, and 10.43 ms
+overall at p50. Those overlapping wall-time measurements point to BM25 after
+compiled coverage is restored.
+
+### The shared allowance regressed narrow vector traffic
+
+The shared-capacity prototype fell from 26.5 to 10.7 ms p50 in the first full
+strong hybrid arm, and from 31.2 to 7.9 ms in the eventual arm. Throughput
+rose from 104.5 to 162.1 q/s and from 101.9 to 157.6 q/s, respectively.
+
+The eventual standalone vector row, which ran after the strong hybrid pass,
+fell from 1,227.8 to 617.3 q/s with IDs only and from 1,157.5 to 672.1 q/s
+with hydration. Its timed ID-only phase had 340 ANN fallbacks with the
+prototype and zero on main. Neither graph served answers during that phase.
+The wider workload had displaced exact rows the narrow vector replay needed.
+Both versions returned the same quality digests for every shape. This
+prototype failed the other-row guard.
+
+### A separate wide allowance preserved the narrow working set
+
+The next build kept the original shared allowance for ordinary and bulk
+queries. A typical request above that allowance's shortlist limit could
+record into an additional cache. The additional cache used two code-sized
+allowances, reserved inside the existing view budget only when the full
+general-cache share still fit. Tight view budgets use the single code-sized
+allowance. Bulk traffic can fill unclaimed space in the
+original cache. Exact lookups shared validated rows across the two allowances.
+
+The NQ code-sized allowance was 413,075,392 bytes. The wide allowance was
+826,150,784 bytes. The 50-candidate leg filled the wide allowance and could
+evict its own rows, and the 100-candidate pass still used bulk admission.
+On the first full strong arm, the split completed 1,971 of 2,000 hybrid
+one-client requests on compiled ANN and recorded just two new fallback
+increments during the timed 16-client phase.
+
+In the first full eventual vector replay after the strong hybrid pass, the
+split reached 1,285.7 q/s against 1,227.8 on main, and 1,225.6 against 1,157.5
+with hydration. The timed ID-only vector phase added zero ANN fallbacks.
+This recovered the loss in the shared-capacity prototype.
+
+| First full pair, hybrid | Main ID p50, ms | Split ID p50, ms | Main ID q/s | Split ID q/s |
+| --- | ---: | ---: | ---: | ---: |
+| Strong | 26.5 | 11.1 | 104.5 | 304.2 |
+| Eventual | 31.2 | 8.1 | 101.9 | 301.1 |
+
+Hydrated hybrid improved from 26.0 to 11.4 ms and from 125.0 to 280.0 q/s
+under strong consistency. It improved from 30.9 to 9.1 ms and from 115.3 to
+279.1 q/s under eventual consistency. The split's graph stayed idle during
+both hybrid timings. Both builds agreed on ordered ID and `$dist` digests for
+all four shapes and both hybrid depths under both consistency modes. The
+first pair showed throughput variation in strong BM25 and hydrated vector
+search, so the full regression guard needs the repeated pairs.
+
+### Hybrid-only profile with the separate allowance
+
+A fresh process with an empty disk cache ran the short hybrid-only sequence.
+Hybrid ID p50 was 8.9 ms and p90 was 12.2 ms, compared with main's 12.4 and
+32.4 ms on this host. The split completed 1,968 of 2,000 requests on compiled
+ANN during the one-client phase, with the graph idle. PL3's Qdrant reference
+is 6.1 ms p50.
+
+At one client, the largest sampled symbol was the BM25 scoring loop, at 25.2%
+of cycles. The vector fast-scan block sums were 7.5%, followed by RaBitQ dot
+products at 3.0% and exact-vector cache lookups at 2.7%. The profile counted
+60.1 million cycles, 91.7 million instructions, 85 minor faults, and 101
+context switches per request. The perf counters include the discarded
+one-client warm-up.
+
+At 16 clients, the fresh split served 156.5 q/s against main's 125.3 q/s.
+The BM25 loop accounted for 17.5% of cycles, fast-scan block sums for 5.2%,
+and `__arch_copy_to_user` for 3.6%. Only 1,258 of the 2,000 timed requests
+completed on the compiled path in the short replay. The full first split
+arm benefited from the earlier queries filling the narrow and bulk allowance
+as well, and recorded only six new fallbacks in the equivalent eventual
+phase. The fresh server's exact-row gauge reached 826,149,280 bytes of
+the 1,239,226,176-byte reservation, so the short run exercised primarily
+the wide cache.
