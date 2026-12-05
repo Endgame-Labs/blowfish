@@ -599,11 +599,11 @@ impl SumPlan<'_> {
     /// of bonus `j` for the row's class, and `doc(j)` row-wise term `j`.
     pub(crate) fn total(
         &self,
-        text: &dyn Fn(usize) -> f64,
+        text: &impl Fn(usize) -> f64,
         bonus: &[f64],
-        doc: &dyn Fn(usize) -> f64,
+        doc: &impl Fn(usize) -> f64,
     ) -> f64 {
-        fn go(e: &Expr, t: &dyn Fn(usize) -> f64, b: &[f64], d: &dyn Fn(usize) -> f64) -> f64 {
+        fn go(e: &Expr, t: &impl Fn(usize) -> f64, b: &[f64], d: &impl Fn(usize) -> f64) -> f64 {
             match e {
                 Expr::Text(i) => t(*i),
                 Expr::Bonus(j) => b[*j],
@@ -703,6 +703,24 @@ pub(crate) struct SegmentSum {
     pub id_ordered: bool,
     /// For each row-wise term with a stream attribute, the attribute's sorted value dictionary here.
     streams: Vec<Option<Arc<segment::TopValues>>>,
+    /// For each row-wise term, its value for each entry of the stream's dictionary, filled as
+    /// rows need them (`NAN` until then): a query asks for a few of the entries, again and again.
+    entry_scores: Vec<std::sync::Mutex<Vec<f64>>>,
+}
+
+/// Each row-wise term's value for a set of rows, in the rows' order.
+#[derive(Default)]
+pub(crate) struct RowTerms {
+    rows: Vec<u32>,
+    terms: usize,
+    values: Vec<f64>,
+}
+impl RowTerms {
+    /// Term `j` of `row`, which must be one of the rows this was built for.
+    fn get(&self, row: u32, j: usize) -> f64 {
+        let at = self.rows.binary_search(&row).expect("row has terms");
+        self.values[at * self.terms + j]
+    }
 }
 
 /// Open a segment for `Sum` list searches. `None` when a clause has no usable text index in this
@@ -797,6 +815,13 @@ pub(crate) async fn open(
             .flatten()
             .collect();
     }
+    let entry_scores = streams
+        .iter()
+        .map(|s| {
+            let entries = s.as_ref().map_or(0, |s| s.values.len());
+            std::sync::Mutex::new(vec![f64::NAN; entries])
+        })
+        .collect();
     Ok(Some(SegmentSum {
         store: store.clone(),
         index,
@@ -804,6 +829,7 @@ pub(crate) async fn open(
         readers,
         id_ordered,
         streams,
+        entry_scores,
     }))
 }
 
@@ -1408,12 +1434,16 @@ impl SegmentSum {
                 .map_err(segment::index_error)?;
             exact.push(Scores::new(all, reader.num_docs()));
         }
-        let docs = self.row_terms(state, plan, &union, &known).await?;
+        let docs = self
+            .row_terms(state, plan, &union, &mut |j, row| {
+                Ok(known[j].get(&row).copied())
+            })
+            .await?;
         let mut rows: Vec<(u32, f64)> = union
             .iter()
             .map(|row| {
                 let t = plan.total(&|i| f64::from(exact[i].get(row)), &class.bonus, &|j| {
-                    docs[&row][j]
+                    docs.get(row, j)
                 });
                 (row, t)
             })
@@ -1637,23 +1667,41 @@ impl SegmentSum {
     }
 
     /// Each row's row-wise terms, evaluated exactly as the full scorer would on the row's document.
-    /// `known[j]` holds the attribute value of term `j` for rows a stream listed (read from the
-    /// dictionary), so a row whose every term is known needs no column read.
+    /// `known(j, row)` is the value of term `j` for a row whose attribute a dictionary holds (a term
+    /// reads one attribute), so a row whose every term is known needs no column read.
     async fn row_terms(
         &self,
         state: &NamespaceState,
         plan: &SumPlan<'_>,
         rows: &RoaringBitmap,
-        known: &[HashMap<u32, f64>],
-    ) -> Result<HashMap<u32, Vec<f64>>, ApiError> {
-        if plan.docs.is_empty() || rows.is_empty() {
-            return Ok(HashMap::new());
+        known: &mut (dyn FnMut(usize, u32) -> Result<Option<f64>, ApiError> + Send),
+    ) -> Result<RowTerms, ApiError> {
+        let terms = plan.docs.len();
+        if terms == 0 || rows.is_empty() {
+            return Ok(RowTerms::default());
         }
-        // Only the terms some row still lacks need their columns.
-        let unknown: Vec<bool> = known
-            .iter()
-            .map(|k| k.len() < rows.len() as usize)
-            .collect();
+        let mut out = RowTerms {
+            rows: Vec::with_capacity(rows.len() as usize),
+            terms,
+            values: Vec::with_capacity(rows.len() as usize * terms),
+        };
+        // Only the terms some row still lacks need their columns, and only for the rows that lack one.
+        let mut unknown = vec![false; terms];
+        let mut unread = RoaringBitmap::new();
+        for row in rows {
+            out.rows.push(row);
+            for (j, lacks) in unknown.iter_mut().enumerate() {
+                let value = known(j, row)?;
+                if value.is_none() {
+                    *lacks = true;
+                    unread.insert(row);
+                }
+                out.values.push(value.unwrap_or(f64::NAN));
+            }
+        }
+        if unread.is_empty() {
+            return Ok(out);
+        }
         let columns: std::collections::BTreeSet<String> = plan
             .docs
             .iter()
@@ -1661,42 +1709,23 @@ impl SegmentSum {
             .filter(|(_, u)| **u)
             .flat_map(|(d, _)| d.columns.iter().cloned())
             .collect();
-        let unread: RoaringBitmap = rows
-            .iter()
-            .filter(|row| {
-                known
-                    .iter()
-                    .zip(&unknown)
-                    .any(|(k, u)| *u && !k.contains_key(row))
-            })
-            .collect();
-        let docs = if unread.is_empty() {
-            Default::default()
-        } else {
-            segment::projected_rows(
-                &self.store,
-                &state.segments[self.index],
-                &unread,
-                Some(&columns),
-            )
-            .await?
-        };
-        let mut out = HashMap::with_capacity(rows.len() as usize);
-        for row in rows {
-            let values = plan
-                .docs
-                .iter()
-                .enumerate()
-                .map(|(j, d)| match known[j].get(&row) {
-                    // A streamed term reads one attribute, and the dictionary holds its value.
-                    Some(v) => Ok(*v),
-                    _ => {
-                        let doc = docs.get(&row).ok_or_else(segment::corrupt)?;
-                        crate::query::score(state, doc, d.rank)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            out.insert(row, values);
+        let docs = segment::projected_rows(
+            &self.store,
+            &state.segments[self.index],
+            &unread,
+            Some(&columns),
+        )
+        .await?;
+        for (at, row) in out.rows.iter().enumerate() {
+            if !unread.contains(*row) {
+                continue;
+            }
+            for (j, d) in plan.docs.iter().enumerate() {
+                if out.values[at * terms + j].is_nan() {
+                    let doc = docs.get(row).ok_or_else(segment::corrupt)?;
+                    out.values[at * terms + j] = crate::query::score(state, doc, d.rank)?;
+                }
+            }
         }
         Ok(out)
     }
@@ -1766,18 +1795,22 @@ impl SegmentSum {
             Scores::new(scored, reader_b.num_docs()),
         );
         let docs_a = self.doc_values(state, plan, &rows_a).await?;
-        let total = |sa: &Scores, sb: &Scores, docs: &HashMap<u32, Vec<f64>>, row: u32| {
+        let total = |sa: &Scores, sb: &Scores, docs: &RowTerms, row: u32| {
             plan.total(
                 &|i| f64::from(if i == a { sa.get(row) } else { sb.get(row) }),
                 &[],
-                &|j| docs[&row][j],
+                &|j| docs.get(row, j),
             )
         };
+        let totals_a: Vec<(u32, f64)> = rows_a
+            .iter()
+            .map(|row| (row, total(&sa, &sb_a, &docs_a, row)))
+            .collect();
         round
             .totals
             .lock()
             .expect("totals lock")
-            .extend(rows_a.iter().map(|row| total(&sa, &sb_a, &docs_a, row)));
+            .extend(totals_a.iter().map(|(_, t)| *t));
         {
             let mut all = round.doc_uppers.lock().expect("uppers lock");
             for (all, own) in all.iter_mut().zip(&uppers) {
@@ -1867,9 +1900,8 @@ impl SegmentSum {
             }
         }
         let docs_b = self.doc_values(state, plan, &wanted).await?;
-        let rows: Vec<(u32, f64)> = rows_a
-            .iter()
-            .map(|row| (row, total(&sa, &sb_a, &docs_a, row)))
+        let rows: Vec<(u32, f64)> = totals_a
+            .into_iter()
             .chain(
                 wanted
                     .iter()
@@ -1933,33 +1965,48 @@ impl SegmentSum {
         state: &NamespaceState,
         plan: &SumPlan<'_>,
         rows: &RoaringBitmap,
-    ) -> Result<HashMap<u32, Vec<f64>>, ApiError> {
+    ) -> Result<RowTerms, ApiError> {
         if plan.docs.is_empty() || rows.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(RowTerms::default());
         }
-        let mut known: Vec<HashMap<u32, f64>> = vec![HashMap::new(); plan.docs.len()];
-        for (j, doc) in plan.docs.iter().enumerate() {
-            let Some(values) = self.streams.get(j).and_then(Option::as_ref) else {
-                continue;
+        // A short dictionary gives each row's entry in one read (see `TopValues::positions`).
+        let positions: Vec<Option<&[u16]>> = (0..plan.docs.len())
+            .map(|j| {
+                self.streams
+                    .get(j)
+                    .and_then(Option::as_ref)
+                    .filter(|values| values.values.len() <= FILL_VALUES)
+                    .and_then(|values| values.positions())
+            })
+            .collect();
+        self.row_terms(state, plan, rows, &mut |j, row| {
+            let Some(positions) = positions[j] else {
+                return Ok(None);
             };
-            if values.values.len() > FILL_VALUES {
-                continue;
-            }
-            for (value, bitmap) in &values.values {
-                // A handful of rows are cheaper to test than to intersect.
-                let hits: Vec<u32> = if rows.len() <= 16 {
-                    rows.iter().filter(|r| bitmap.contains(*r)).collect()
-                } else {
-                    (bitmap & rows).iter().collect()
-                };
-                if hits.is_empty() {
-                    continue;
+            match positions.get(row as usize) {
+                Some(&at) if at != segment::TopValues::NO_POSITION => {
+                    self.entry_score(state, plan, j, usize::from(at)).map(Some)
                 }
-                let score = value_score(state, doc, value)?;
-                known[j].extend(hits.into_iter().map(|r| (r, score)));
+                _ => Ok(None),
             }
+        })
+        .await
+    }
+
+    /// Term `j`'s value for entry `at` of its stream's dictionary.
+    fn entry_score(
+        &self,
+        state: &NamespaceState,
+        plan: &SumPlan<'_>,
+        j: usize,
+        at: usize,
+    ) -> Result<f64, ApiError> {
+        let mut scores = self.entry_scores[j].lock().expect("entry scores lock");
+        if scores[at].is_nan() {
+            let values = self.streams[j].as_ref().expect("stream values");
+            scores[at] = value_score(state, &plan.docs[j], &values.values[at].0)?;
         }
-        self.row_terms(state, plan, rows, &known).await
+        Ok(scores[at])
     }
 
     /// Proves that row order is ID order in this segment (loads and validates its ID list, cached).
