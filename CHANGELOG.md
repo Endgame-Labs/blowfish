@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Hybrid ANN keeps a separate exact-vector working set for wider shortlists.** Sparse compiled tiers reserve that space on demand, account for all outstanding views, and preserve the general-cache share when they grow. Hybrid throughput rose 2.31× to 2.63× in the paired full NQ harness, and the mixed workload completed 1,000 timed hybrid queries without a fallback. See [Round HY1](docs/benchmarks.md#round-hy1--the-wide-nq-hybrid-vector-leg-lost-its-compiled-ann-path-after-the-vector-pass).
+
 ## [0.1.137] - 2026-12-04
 
 ### Changed
