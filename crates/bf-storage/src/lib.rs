@@ -150,7 +150,8 @@ struct Inner {
     required_format: AtomicU64,
     writer: Uuid,
     serial: Mutex<()>,
-    activity: Arc<observed::Activity>,
+    /// Owner of the connection warmer's lifetime: it stops once the store is gone.
+    _warmer_alive: Arc<()>,
 }
 /// Cloneable store handle. Creates carry a portable body header with a retry identity.
 #[derive(Clone)]
@@ -338,22 +339,8 @@ impl Storage {
             cache.namespace = Some(namespace);
         }
         let mapped_reads = local.is_some();
-        let store = Self::from_backend_with_local(
-            backend,
-            prefix,
-            config.read_only,
-            config.single_writer,
-            cache,
-            local,
-        )
-        .await?;
-        if cfg!(unix) && url.scheme() == "file" && mapped_reads {
-            let root = url
-                .to_file_path()
-                .map_err(|_| Error::Config("invalid file URL"))?;
-            let _ = store.0.cache.mapped.set(mapped::Mapped::new(root)?);
-        }
-        if url.scheme() == "s3" {
+        // The pool starts warming as soon as the backend exists (see `from_backend_with_local`).
+        let warm = (url.scheme() == "s3").then(|| {
             let fixed = std::env::var("BF_WARM_CONNECTIONS")
                 .ok()
                 .and_then(|v| v.parse().ok());
@@ -361,13 +348,29 @@ impl Storage {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(16);
-            store.spawn_connection_warmer(PoolSizer::new(
+            PoolSizer::new(
                 fixed,
                 config.warm_connections,
                 floor,
                 1024,
                 Duration::from_secs(600),
-            ));
+            )
+        });
+        let store = Self::from_backend_with_local(
+            backend,
+            prefix,
+            config.read_only,
+            config.single_writer,
+            cache,
+            local,
+            warm,
+        )
+        .await?;
+        if cfg!(unix) && url.scheme() == "file" && mapped_reads {
+            let root = url
+                .to_file_path()
+                .map_err(|_| Error::Config("invalid file URL"))?;
+            let _ = store.0.cache.mapped.set(mapped::Mapped::new(root)?);
         }
         Ok(store)
     }
@@ -377,22 +380,26 @@ impl Storage {
     /// grows within seconds of a bigger wave, and decays to a small floor after an idle period, so
     /// an idle server does not pay for hundreds of keepalive HEADs. Refreshes every
     /// [`WARM_REFRESH`], before S3 closes an idle connection.
-    fn spawn_connection_warmer(&self, mut sizer: PoolSizer) {
+    ///
+    /// The warmer stops once `alive` (held by the store) has no owner left. It never holds the
+    /// store itself: if it did, the store's last drop could land in this task, and the caches (and
+    /// their byte gauges) would be released after the owner's drop returned.
+    fn spawn_connection_warmer(
+        alive: std::sync::Weak<()>,
+        backend: Arc<dyn ObjectStore>,
+        activity: Arc<observed::Activity>,
+        prefix: &Path,
+        mut sizer: PoolSizer,
+    ) {
         if sizer.fixed == Some(0) {
             return;
         }
-        // The warmer never holds the store itself, only a weak reference to check that it is
-        // still alive: if it upgraded, the store's last drop could land in this task, and the
-        // caches (and their byte gauges) would be released after the owner's drop returned.
-        let weak = Arc::downgrade(&self.0);
-        let backend = self.0.backend.clone();
-        let activity = self.0.activity.clone();
-        let path = Path::from(format!("{}/.warm", self.0.prefix));
+        let path = Path::from(format!("{prefix}/.warm"));
         tokio::spawn(async move {
             let mut warmed = 0usize;
             let mut last_refresh: Option<std::time::Instant> = None;
             loop {
-                if weak.strong_count() == 0 {
+                if alive.strong_count() == 0 {
                     break;
                 }
                 let peak = activity.take_peak();
@@ -435,7 +442,8 @@ impl Storage {
         force_single: bool,
         cache: CacheConfig,
     ) -> Result<Self, Error> {
-        Self::from_backend_with_local(backend, prefix, read_only, force_single, cache, None).await
+        Self::from_backend_with_local(backend, prefix, read_only, force_single, cache, None, None)
+            .await
     }
     async fn from_backend_with_local(
         backend: Arc<dyn ObjectStore>,
@@ -444,6 +452,7 @@ impl Storage {
         force_single: bool,
         mut cache: CacheConfig,
         local: Option<Arc<local::Local>>,
+        warm: Option<PoolSizer>,
     ) -> Result<Self, Error> {
         if let Some(namespace) = &mut cache.namespace {
             *namespace = serde_json::to_string(&(&namespace, prefix.as_ref()))
@@ -452,6 +461,19 @@ impl Storage {
         let cache = cache::RangeCache::open(cache).await?;
         let activity = Arc::new(observed::Activity::default());
         let backend: Arc<dyn ObjectStore> = Arc::new(observed::Observed(backend, activity.clone()));
+        // Warm the connection pool before the checks below, not after them: the handshakes then
+        // overlap the format check, the write probe, and whatever else the caller starts (a first
+        // query pays one per parallel read otherwise).
+        let warmer_alive = Arc::new(());
+        if let Some(sizer) = warm {
+            Self::spawn_connection_warmer(
+                Arc::downgrade(&warmer_alive),
+                backend.clone(),
+                activity.clone(),
+                &prefix,
+                sizer,
+            );
+        }
         // Refuse newer buckets before even the mutating CAS probe or heartbeat.
         let required_format = format::check(&*backend, &prefix).await?;
         let conditional = if read_only {
@@ -476,7 +498,7 @@ impl Storage {
                 required_format: AtomicU64::new(required_format),
                 writer: Uuid::new_v4(),
                 serial: Mutex::new(()),
-                activity,
+                _warmer_alive: warmer_alive,
             }),
             Arc::from(""),
         );
@@ -1244,5 +1266,105 @@ mod pool_sizer_tests {
         assert_eq!(s.observe(200, t0 + Duration::from_secs(710)), 250);
         let mut f = PoolSizer::new(Some(64), 256, 16, 1024, Duration::from_secs(1));
         assert_eq!(f.observe(900, t0), 64, "override wins");
+    }
+}
+
+#[cfg(test)]
+mod warm_start_tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    /// An in-memory store whose format-marker listing (the first request `open` makes) takes
+    /// 300 ms, counting the connection warmer's HEADs of its missing `.warm` key.
+    #[derive(Debug, Default)]
+    struct SlowFormat {
+        inner: object_store::memory::InMemory,
+        warm_heads: AtomicUsize,
+    }
+    impl std::fmt::Display for SlowFormat {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("slow format store")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowFormat {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
+            self.inner.put_opts(path, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(path, opts).await
+        }
+        async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+            if opts.head && path.as_ref().ends_with("/.warm") {
+                self.warm_heads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(path, opts).await
+        }
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, StoreResult<Path>>,
+        ) -> BoxStream<'static, StoreResult<Path>> {
+            self.inner.delete_stream(paths)
+        }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            let inner = self.inner.list(prefix);
+            futures::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                futures::stream::empty()
+            })
+            .flatten()
+            .chain(inner)
+            .boxed()
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    /// The connection pool warms while the store is still opening, so a first query that follows
+    /// finds its connections already made instead of paying a handshake per parallel read.
+    #[tokio::test]
+    async fn the_pool_warms_while_the_store_opens() {
+        let backend = Arc::new(SlowFormat::default());
+        let store = Storage::from_backend_with_local(
+            backend.clone(),
+            Path::from("p"),
+            true,
+            false,
+            CacheConfig::default(),
+            None,
+            Some(PoolSizer::new(
+                Some(4),
+                256,
+                16,
+                1024,
+                Duration::from_secs(600),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            backend.warm_heads.load(Ordering::SeqCst),
+            4,
+            "all warming HEADs were issued during the 300 ms format check"
+        );
+        drop(store);
     }
 }
