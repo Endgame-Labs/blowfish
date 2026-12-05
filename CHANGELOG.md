@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **The warm graph starts building sooner, and its calibrated beam no longer depends on when the build finishes.** A tier's build-cost estimate now comes from the last measured build's CPU per row (the first uses a prior of 0.0003 s a row, where the old 0.001 was 3.6 times too high), and its query rate is bias-corrected by its age, so NQ's graph is usable in 625 s instead of 835 s on an m7gd.2xlarge. The replay bank is now a bottom-k sample of distinct queries by hash, read in hash order: the old reservoir drew a different window of queries at each dwell, and the controller's 512-query window (a standard error of 0.006) flipped the first-pass beam between 60 and 75 by luck, when only 75 meets IVF's recall. See [Round GH1b](docs/benchmarks.md#round-gh1b-the-calibrated-beam-no-longer-depends-on-when-the-build-finishes-warm_graphbank).
+
 ## [0.1.137] - 2026-12-04
 
 ### Changed

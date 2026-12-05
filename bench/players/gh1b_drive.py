@@ -6,6 +6,7 @@
                                    the exact top 10, latency percentiles, and the server's CPU milliseconds per query.
   closed  --lo A --hi B            4 clients as fast as they go for --seconds; prints q/s (a capacity reading).
   recall  --lo A --hi B            one pass over [A, B) at a gentle rate; prints recall@10 (used for the IVF baseline).
+  perquery --lo A --hi B --out F   one pass over [A, B); saves each query's recall@10 (index i - A) as a .npy file.
 
 Common: --data DIR (queries.npy, truth.npy), --url, --ns, --pid (server PID, for CPU), --seconds.
 Run with `uv run --with numpy python gh1b_drive.py ...`. Read-only against the server except the queries themselves.
@@ -104,7 +105,7 @@ def status(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["heat", "measure", "closed", "recall"])
+    p.add_argument("mode", choices=["heat", "measure", "closed", "recall", "perquery"])
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--url", required=True)
     p.add_argument("--ns", default="nq")
@@ -114,6 +115,7 @@ def main():
     p.add_argument("--seconds", type=float, default=30)
     p.add_argument("--minutes", type=float, default=30)
     p.add_argument("--pid", type=int, default=0)
+    p.add_argument("--out", type=Path)
     a = p.parse_args()
     q = np.load(a.data / "queries.npy")
     truth = np.load(a.data / "truth.npy")
@@ -143,6 +145,29 @@ def main():
         for t in ts:
             t.join()
         print(json.dumps({"mode": "recall", "n": run.n, "recall10": round(float(np.mean(run.hits)), 5)}))
+    elif a.mode == "perquery":
+        hits = np.zeros(a.hi - a.lo)
+        nxt = [a.lo]
+        lock = threading.Lock()
+
+        def pq():
+            h = Http(a.url)
+            while True:
+                with lock:
+                    i = nxt[0]
+                    nxt[0] += 1
+                if i >= a.hi:
+                    return
+                ids = [int(x["id"]) for x in json.loads(h.call("POST", f"/v2/namespaces/{a.ns}/query", body(q[i])))["rows"]]
+                hits[i - a.lo] = len(set(ids[:10]) & set(truth[i, :10].tolist())) / 10
+
+        ts = [threading.Thread(target=pq) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        np.save(a.out, hits)
+        print(json.dumps({"mode": "perquery", "n": len(hits), "recall10": round(float(hits.mean()), 5)}))
     elif a.mode == "measure":
         cpu0 = cpu_seconds(a.pid) if a.pid else 0
         t0 = time.monotonic()

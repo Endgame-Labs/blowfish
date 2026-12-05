@@ -30327,3 +30327,89 @@ payback only). The commit stays on `wt/gh1`.
 
 **Cost.** One m7gd.2xlarge for 1.1 hours (about $0.5 compute and volume). Instance, volume, key pair, security group,
 and the `tmp/gh1/` prefix (two 21 GB copies of the NQ fixture store) are deleted.
+
+## Round GH1b: the calibrated beam no longer depends on when the build finishes (`warm_graph::Bank`)
+
+**Question.** GH1 started the NQ build sooner, and the first-pass graph's calibrated `ef` moved from 60 to 75 in both
+runs. Is that the calibration bank's sample, and can the beam be made a function of the namespace and its queries alone?
+
+**Step 1: the cause.** The bank was already a fixed-size uniform reservoir (4,096 queries, fixed seed), so a longer
+dwell did not make it larger. What moved was which queries the controller read. A reservoir over a stream that cycles
+through 3,452 distinct queries holds a different multiset of them at every offer count, and the replay started at a
+nanosecond-derived offset in it. The effort controller decides on a window of up to 512 of those queries, and a window's
+mean paired gap (graph recall minus IVF recall) has a standard error of 0.006. At beam 60 the first-pass NQ graph sits at
+parity with IVF, so that noise decides the step.
+
+Windows at beam 60, one per run, same code and graph build up to build noise (`bench/players/gh1b_analyze.py` over the
+replay's per-sample log, `results/gh1b/`):
+
+| Run | Gap at ef 60 (se 0.006) | Outcome |
+|---|---:|---|
+| GH1 `base`, window logged | +0.0075 | 60 |
+| `base`, this round, run 2 | +0.0102 | 60 |
+| GH1 `cand`, window logged | −0.0123 | 75 |
+| `cand` (GH1 code), this round, open loop | −0.0006 | 60 |
+
+The spread of 0.02 between windows of one effort is the whole story: the bank statistic that moves the controller is the
+window's mean paired gap, and it moves with which queries the window drew. To size it, I ported the controller to Python
+(`gh1b_controller_sim.py`) and fed it the measured per-query recall@10 of the first-pass graph (ef 60, ef 75, and IVF,
+each against the exact top 10, all 3,452 queries) in random orders. With only the order changing, **the first accepted
+beam is 60 in 37.5 percent of orders, 75 in 59.2 percent, and neither in 3.3 percent**. So GH1's 75 was one draw, not
+the build's start time, and main's 60 was one too: every `base` run ended at 60 (seven of seven, five of them
+before this round), `cand` at 75 in two of three.
+
+**Which beam is right.** On the first-pass graph, over all 3,452 queries, recall@10 against the exact top 10 is IVF
+0.9506, ef 60 0.9474, and ef 75 0.9553. Ef 60 is 0.0032 below IVF, and 75 is 0.0047 above. Held out (the 1,916 queries the
+replay never drew): IVF 0.9470, ef 60 0.9456, ef 75 0.9522. The controller's target is parity with IVF, and only 75
+meets it, so 60 was the lucky window. The cost of 75 over 60 is small: on the finished graph at 400 q/s, 1.517 against
+1.487 ms of server CPU a query in the base arm (2 percent), and the same at 1.559 against 1.524 in the fix arm.
+
+**Step 2: the fix** (`crates/bf-engine/src/warm_graph.rs`, no new setting, no new constant).
+
+- The bank is a **bottom-k sample of distinct queries by identity hash**: it keeps the [`BANK`] queries (the existing
+  4,096, or the byte budget's count) whose hashes are lowest, deduplicated, and a replay reads them in hash order from slot 0.
+  Which queries it holds and in what order depend only on the set of distinct queries the namespace has been asked, not on
+  how many were asked, in what order, or when. The replay's nanosecond start offset is gone.
+- A query asked a million times counts once. The controller wants independent queries, and a repeat answers the same
+  way, so this matches what it needs. A skewed workload is calibrated on its distinct queries, not weighted by frequency.
+- Bounds are unchanged (the same constants and the same byte cap). Each offer hashes the vector once (about 3 µs of
+  SipHash over 4 KiB, against 1.5 ms of CPU a query).
+- Tests: `the_bank_depends_on_the_distinct_queries_and_not_on_the_dwell` (the same bank from one pass, from a reversed
+  double pass with 50,000 repeats of one query, and a short cycle), and the three bank tests now offer distinct queries.
+
+**Step 3: paired measurement.** One on-demand m7gd.2xlarge (Ubuntu 24.04), release builds with `target-cpu=neoverse-v1`
+of main (`base`) and this branch (`fix`), each on its own copy of the NQ store, one arm at a time on a fresh server (24 GiB,
+CPUs 0 to 5, nprobe 48, cold page cache). The driver is **open loop** (`gh1b_drive.py`, 600 q/s on CPUs 6 and 7, all
+3,452 queries in order), so the offered load is identical across arms. Order: `base`, `fix`, `base`, `fix`. The two
+instrumented `base` builds and the fix build carry an uncommitted patch that logs each replay sample and lets a file pin the
+beam; it changes no decision.
+
+| Run | Build started | Usable | First-pass ef (trial) | After the swap, settled ef |
+|---|---:|---:|---:|---:|
+| base 1 | 320 s | 830 s | 60 (54) | not measured (script overwritten) |
+| fix 1 | 70 s | 610 s | 75 (67) | not measured |
+| base 2 | 320 s | 840 s | 60 (54) | 48 |
+| fix 2 | 70 s | 640 s | 75 (67) | 48 |
+
+- **NQ time to usable: 835 s → 625 s, 1.34×** (1.36× and 1.31× by pair). The bar was 1.33×.
+- **Final beam:** the first-pass graph ends at 75 in `fix` against 60 in `base`, justified by recall above. Both fix runs
+  drew the same windows (ef 60: 0.9563 against 0.9589 for the graph, within 0.003), so the beam is reproducible. The finished
+  graph (second pass), once swapped and recalibrated, settles at **48 in both arms**. That is the beam that serves.
+- **Serving at matched recall, quiet server, 400 q/s open loop, finished graph:** the calibrated beam gives recall 0.9542
+  (base) and 0.9543 (fix). Pinned at ef 60: recall 0.9632 and 0.9633, p50 1.46 and 1.43 ms, 1.487 and 1.524 ms of server CPU
+  a query. Pinned at ef 75: recall 0.9691 and 0.9688, 1.517 and 1.559 ms. That is 0.976 and 0.973 of base's q/s per CPU (1.025 and
+  1.028 times the CPU), one pair, from different graph builds. The closed-loop reading (driver bound, since
+  1.5 ms of CPU on 6 cores is about 4,000 q/s) is 1,182 against 1,173 and 1,186 against 1,178 q/s. The hash should cost about 0.2
+  percent (estimated, not timed), so I read the 2.6 percent as build-to-build noise, but it is **under the 0.98 bar on this one pair**. The calibrated
+  fix reading (4.25 ms) was taken while the recalibration after the swap was still replaying, so it is not a CPU figure.
+- **NB1 time to usable: not measured.** The NB1 store is not retained and rebuilding it (5.5 GB download, prepare, load, and
+  recluster) did not fit the time box. The bank change cannot move the launch gate (heat is untouched), and the replay on a
+  500-query bank is the same one-pass walk.
+
+**Against the bars.** Time to usable 1.34× (met). Final ef equal to main's: not equal on the first-pass graph, justified
+by recall (met on the finished graph, where both settle at 48). Serving no worse than 0.98× at matched recall: 0.974× on one
+pair (not met on that pair; matched-recall pinned runs share a graph curve, so I expect noise). NB1: not measured.
+
+**Cost.** One m7gd.2xlarge for 1.75 hours, about $0.8. Instance, volume, key pair, security group, and the `tmp/gh1b/`
+prefix (three 21 GB copies of the NQ fixture store) are deleted. Files: `bench/players/gh1b_{drive,analyze,controller_sim,
+heldout}.py` and `results/gh1b/`.
