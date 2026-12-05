@@ -27800,7 +27800,7 @@ best engine's, or its p50 is above twice. The ranking follows PL3. "Best" is Qdr
 
 | Rank | Row | blowfish | Best other engine (PL3) | Likely cause |
 | --- | --- | --- | --- | --- |
-| 1 | Hybrid, NQ (eventual or strong) | HY1b first pair, 8.0 ms p50 and 298 q/s (eventual), 10.1 ms and 316 q/s (strong) | Qdrant 6.1 ms and 902 q/s. HY1b reaches 33 and 35 percent of its throughput | The wide vector leg previously fell back to the full scan and rerank after the vector pass filled the sparse exact cache. With a wide working set, BM25 scoring led the earlier HY1 hybrid profile at 25 percent of sampled one-client cycles |
+| 1 | Hybrid, NQ (eventual or strong) | VX1 IDs-only pair, 7.9 ms p50 and 315 q/s (eventual), 11.1 ms and 307 q/s (strong) | PL3 Qdrant measured 6.1 ms and 902 q/s. VX1 reaches 35 and 34 percent of that throughput | The wide vector cache clears the 2× bar for IDs in both modes. Hydrated throughput rose 1.94× eventual and 1.91× strong, short of the 2× bar |
 | 2 | Every strong-consistency row (the default on a multi-writer store) | NQ vector 10.7 ms, 1,335 q/s at recall 0.948 and 11.3 ms, 990 q/s at 0.976; NB1 filters 8.9 to 10.5 ms, 1,344 to 1,642 q/s; NQ BM25 11.9 ms, 663 q/s | Qdrant, same recall: 1.5 ms, 3,130 q/s and 2.4 ms, 2,001 q/s; NB1 0.6 to 2.6 ms, 2,002 to 8,028 q/s; BM25 3.7 ms, 1,430 q/s: 3 to 17 times the p50, 20 to 73 percent of the q/s | A bucket check on every query, about 10 ms in-region: the same graph query takes 0.7 ms with eventual consistency. `--single-writer` skips it; I did not measure it, and the shipped default stays multi-writer |
 | 3 | Upsert (68 rows, S3) | 61.5 ms p50, 91.4 ms p90 | LanceDB 2.1 ms, Qdrant 9.8 ms, OpenSearch 28.1 ms: 6.3 times Qdrant, 29 times LanceDB | An S3 PUT per acknowledged write; the design |
 | 4 | Boost, NQ | 8.0 ms, 359 q/s (eventual); 11.0 ms, 386 q/s (strong) | Qdrant 4.0 ms, 1,306 q/s: 2.0 and 2.8 times the p50, 27 and 30 percent of the q/s | The same BM25 scoring loop (47 percent of CPU in a profile of BM25), over both fields, plus a popularity lookup per candidate. Qdrant's boost reranks the head of its BM25 list, so it does less work; blowfish's nDCG@10 is higher (0.2943 against 0.2787) |
@@ -30924,3 +30924,177 @@ The regression test loads one reclustered tier on a reader with a cold
 graph. It verifies that the typed shortcut declines before its HEAD,
 that the general query checks the next WAL slot with one HEAD, and that
 the next query sees a write acknowledged by a separate writer.
+
+## Round VX1 — Joint ARM verification of GH1b and HY1b
+
+One on-demand `m7gd.2xlarge` in us-west-2 served the paired runs. Every
+release binary used `target-cpu=neoverse-v1`. The server had CPUs 0–5 and
+a 24 GiB memory cap, the clients had CPUs 6–7, and the disk cache used
+local ext4 NVMe. Main (M) was `24fd4e7`, GH1b (G) was `1f101c5`, and
+the combined HY1b arm (V) started at `58ca8ca`. All benchmark servers
+opened each frozen S3 layout read-only. NB1 and the full NQ hybrid
+layout were rebuilt once. NQ graph serving used the retained NQ
+fixture, and the hybrid query array matched the fixture byte for byte.
+
+### NB1 heat and the small calibration bank
+
+The six-filter heat used four clients and the original 500 queries.
+Both GH1b arms built their first graph, spent their entire
+1,000-attempt fresh replay budget, and reached trial ef 185 without
+promoting it. The finished graphs also stopped after a 500-query
+verification pass. Before the cutoffs, the live filtered stream added
+no graph calibration samples. Main took 2,314 fresh replay samples
+from its 4,096-entry reservoir, which permits repeated queries.
+
+Increasing the attempt budget to at least the bank's configured
+capacity took V to ef 232. It then exhausted all 500 distinct queries
+at that trial with paired graph and IVF recall of 0.9890 and 0.9914,
+respectively. Its 0.0024 deficit exceeded the dead band, and 500
+samples left it short of the controller's 512-sample decision point.
+
+The replay now recognizes a completed distinct bank at its current
+effort and can make the bounded decision after a short window. Short
+windows still need the controller's existing parity confidence
+bound for acceptance. The per-effort limit still visits each distinct
+query at most once. The absolute maximum replay budget is 8,192
+attempts, and a full-size bank keeps its previous budget. Both
+corrected arms used 2,067 first-pass replay attempts and promoted the
+finished graph. This was one fresh heat per arm, with 10-second polls.
+
+| NB1 heat arm | Build start, s | First usable, s | Effort at cutoff or end |
+|---|---:|---:|---|
+| G, original | 70 | over 480 | 185 trial |
+| V, original | 70 | over 470 | 185 trial |
+| M | 100 | 370 | 261 serving |
+| G, corrected replay | 70 | 360 | 232 serving |
+| V, corrected replay | 70 | 350 | 290 serving |
+
+### NB1 sustained rows
+
+Each row used 24,000 eventual requests over 16 clients, cycling
+through the original 500 pre-encoded held-out queries. Three timed
+samples followed each heat. Process-attached `perf stat` counted
+cycles and instructions during each sample. Exact-cache lookups
+came from the server's measured hit and miss counters.
+
+In the first corrected pair, V stayed at ef 290 and G retuned to
+232 during timing. The deterministic bank supplies the same starting
+queries to both controllers. Parallel Vamana construction traverses
+and updates shared adjacency as its workers run, so the completed
+graphs can return different answers on those queries. The earliest
+ef 48 window in both original arms had IVF recall 0.9907, while graph
+recall was 0.9185 on G and 0.9111 on V.
+
+In the independently calibrated pair, the unfiltered row measured
+4,896 q/s on G and 4,341 q/s on V, with 2.74 and 3.09 million
+cycles per query, respectively. The exact-cache lookups in both
+arms all hit. This comparison includes the serving effort difference.
+
+G retuned during its first unfiltered timing pass, when live samples
+could feed the controller. V kept ef 290. The matched control reversed
+the arm order, used a single Vamana construction worker in each
+temporary build, and pinned serving ef at 290 after the heat. The
+calibration windows reproduced, and every ordered ID-and-distance
+digest agreed across all six timed samples of each row.
+
+| NB1 predicate | G q/s | V q/s | V / G | Recall@10, both | M cycles/query, G / V | M instructions/query, G / V |
+|---|---:|---:|---:|---:|---:|---:|
+| `len50` | 2059.8 | 2072.2 | 1.006× | 0.9960 | 6.891 / 6.841 | 8.642 / 8.648 |
+| `lang_de` | 2195.1 | 2209.7 | 1.007× | 0.9984 | 6.393 / 6.356 | 12.704 / 12.702 |
+| `bucket_lt50` | 4442.9 | 4474.7 | 1.007× | 0.9998 | 2.976 / 2.923 | 5.112 / 5.108 |
+| `bucket_lt10` | 6547.1 | 6616.3 | 1.011× | 1.0000 | 1.934 / 1.915 | 2.816 / 2.815 |
+| `bucket_eq7` | 10283.1 | 10296.7 | 1.001× | 0.9998 | 1.169 / 1.168 | 1.725 / 1.724 |
+| `de_bucket_lt50` | 6679.7 | 6756.0 | 1.011× | 0.9998 | 1.914 / 1.894 | 2.801 / 2.799 |
+| `all` | 4511.8 | 4546.9 | 1.008× | 0.9928 | 2.993 / 2.976 | 3.593 / 3.586 |
+
+Both unfiltered arms had a 100% exact-cache hit rate, with 38,194
+lookups on G and 41,434 on V across the three samples. The filtered
+rows recorded zero exact-cache lookups in both arms. The matched
+control cleared 0.98× on every row with equal recall.
+
+### NQ graph serving
+
+The retained NQ graph store used 48 probes. Both arms heated at 600
+requests/s on all 3,452 queries and reached their finished graph.
+The first pair kept the ordinary live sampler on. G finished all
+nine samples at 400 requests/s, with a calibrated ef of 54. Main
+withdrew its serving ef of 48 during the second calibrated sample,
+and server CPU rose to 3.80 ms/query as traffic fell back to IVF.
+Its next pass required a usable graph and stopped without completing
+the pair.
+
+The repeat reversed arm order, waited for the finished graph's
+replay, and paused live recall sampling for each quiet measurement.
+Both arms used temporary diagnostic copies of the server to pin the
+serving beam and pause the sampler after heat. Each timing sample
+sent 8,000 requests at 400 requests/s, with three samples per beam.
+
+| Serving beam | M q/s | G q/s | M CPU ms/query | G CPU ms/query | G / M q/s per CPU | Recall@10, M / G |
+|---|---:|---:|---:|---:|---:|---:|
+| Calibrated, M 54 and G 48 | 400.0 | 400.0 | 0.709 | 0.636 | 1.114× | 0.9590 / 0.9531 |
+| Pinned ef 60 | 400.0 | 400.0 | 0.728 | 0.659 | 1.104× | 0.9615 / 0.9617 |
+| Pinned ef 75 | 400.0 | 400.0 | 0.759 | 0.709 | 1.071× | 0.9662 / 0.9671 |
+
+G cleared the 0.98× serving bar at both matched beams. The calibrated
+row uses the independently selected beams. The finished graphs
+differed across the rebuilds, so the paired CPU results include the
+cost of traversing each graph.
+
+Banking is on the serving path. Each eligible request hashes its
+vector before the bank decides whether to retain it. On G's same
+finished graph at ef 60, three 6,400-request samples per mode
+alternated ordinary banking with a temporary bypass of the whole
+bank offer. Median CPU was 0.672 ms/query with the offer and
+0.655 ms/query with the bypass, a 2.6% increment. Cycles rose from
+1.571 M to 1.610 M and instructions from 1.727 M to 1.783 M, with
+identical 0.9616 recall@10 and 400 q/s. This measures hashing and
+bank bookkeeping together. The matched M/G comparison above
+includes the offer.
+
+### NQ hybrid and vector sanity
+
+M ran before V on the same rebuilt NQ hybrid layout. Each arm
+started from a copy of the same disk-cache seed with OS pages
+dropped. The harness ran BM25, vector, and hybrid, first strong
+and then eventual. It used 500 latency requests per projection and
+2,000 timed queries at 16 clients after a discarded throughput
+warm-up. The hybrid throughput rows used 50 candidates per leg.
+
+| Shape, consistency, projection | M p50 / p90, ms | V p50 / p90, ms | M q/s | V q/s | V / M |
+|---|---:|---:|---:|---:|---:|
+| vector, strong, id | 9.6 / 12.3 | 10.2 / 14.6 | 1084.8 | 1272.7 | 1.173× |
+| vector, strong, hydrated | 9.7 / 12.0 | 9.9 / 12.7 | 1131.3 | 1176.3 | 1.040× |
+| hybrid, strong, id | 16.7 / 25.9 | 11.1 / 18.5 | 143.9 | 307.0 | 2.133× |
+| hybrid, strong, hydrated | 17.3 / 26.9 | 11.4 / 18.3 | 149.9 | 286.0 | 1.908× |
+| vector, eventual, id | 3.5 / 4.0 | 3.8 / 4.5 | 1582.6 | 1372.3 | 0.867× |
+| vector, eventual, hydrated | 3.6 / 4.0 | 3.9 / 4.7 | 1526.2 | 1466.7 | 0.961× |
+| hybrid, eventual, id | 16.0 / 23.7 | 7.9 / 10.5 | 144.3 | 314.9 | 2.182× |
+| hybrid, eventual, hydrated | 15.6 / 23.3 | 8.5 / 11.6 | 149.5 | 290.7 | 1.944× |
+
+All quality passes matched ordered IDs and distances across all
+3,452 queries on both consistencies. The vector and hybrid SHA-256
+digests were:
+
+| Quality shape | SHA-256 |
+|---|---|
+| Vector | `4f91bf6183c20c65e572556bf28241a9fedbed68619c36107a9893b79984f9fa` |
+| Hybrid, 50 candidates per leg | `b0584bb00d52eee4bade8ab40affff3aa68644b7aa7b78401ec4ce4422ddb094` |
+| Hybrid, 100 candidates per leg | `1adbf92c990742ea78b5e42f3fbcdf311fc1dba5ff850077b2ffcee317fb0eca` |
+
+The IDs-only hybrid rows cleared 2×, and both hydrated hybrid rows
+missed it. Both strong vector rows cleared 0.98×, and both eventual
+vector rows missed it. V grew its compiled exact cache to a
+1.239 GB allowance, compared with M's 413 MB. V's graph construction
+workers started after the strong vector pass and were active at the
+end of both consistency modes. During eventual hybrid, the two
+workers had averaged 71% and 76% of one CPU each since they started.
+M reported idle graph construction at both phase boundaries, and
+both arms recorded zero graph answers. The measured guard includes
+V's concurrent graph build and leaves the eventual-vector and
+hydrated-hybrid bars open.
+
+The round rebuilt and verified the data on one instance. The
+instance, root volume, temporary key pair, security group, and
+`tmp/vx1/` objects were removed after the runs.
+The on-demand instance ran 3.66 hours, for an estimated $1.56 in
+compute.
