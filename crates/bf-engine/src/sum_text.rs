@@ -703,10 +703,14 @@ pub(crate) struct SegmentSum {
     pub id_ordered: bool,
     /// For each row-wise term with a stream attribute, the attribute's sorted value dictionary here.
     streams: Vec<Option<Arc<segment::TopValues>>>,
-    /// For each row-wise term, its value for each entry of the stream's dictionary, filled as
-    /// rows need them (`NAN` until then): a query asks for a few of the entries, again and again.
-    entry_scores: Vec<std::sync::Mutex<Vec<f64>>>,
+    /// For each row-wise term, the bits of its value for each entry of the stream's dictionary,
+    /// filled as rows need them (`EMPTY_SCORE` until then): a query asks for a few of the entries,
+    /// again and again. A value is a pure function of its entry, so a racing fill stores the same bits.
+    entry_scores: Vec<Vec<AtomicU64>>,
 }
+
+/// The bits of a quiet NaN no score is stored as: marks an `entry_scores` slot as not yet filled.
+const EMPTY_SCORE: u64 = 0x7ff8_dead_beef_0000;
 
 /// Each row-wise term's value for a set of rows, in the rows' order.
 #[derive(Default)]
@@ -720,6 +724,12 @@ impl RowTerms {
     fn get(&self, row: u32, j: usize) -> f64 {
         let at = self.rows.binary_search(&row).expect("row has terms");
         self.values[at * self.terms + j]
+    }
+    /// Every term of the `at`th row (empty when the plan has no row-wise terms).
+    fn of(&self, at: usize) -> &[f64] {
+        self.values
+            .get(at * self.terms..(at + 1) * self.terms)
+            .unwrap_or(&[])
     }
 }
 
@@ -819,7 +829,7 @@ pub(crate) async fn open(
         .iter()
         .map(|s| {
             let entries = s.as_ref().map_or(0, |s| s.values.len());
-            std::sync::Mutex::new(vec![f64::NAN; entries])
+            (0..entries).map(|_| AtomicU64::new(EMPTY_SCORE)).collect()
         })
         .collect();
     Ok(Some(SegmentSum {
@@ -1795,16 +1805,17 @@ impl SegmentSum {
             Scores::new(scored, reader_b.num_docs()),
         );
         let docs_a = self.doc_values(state, plan, &rows_a).await?;
-        let total = |sa: &Scores, sb: &Scores, docs: &RowTerms, row: u32| {
+        let total = |sa: &Scores, sb: &Scores, terms: &[f64], row: u32| {
             plan.total(
                 &|i| f64::from(if i == a { sa.get(row) } else { sb.get(row) }),
                 &[],
-                &|j| docs.get(row, j),
+                &|j| terms[j],
             )
         };
         let totals_a: Vec<(u32, f64)> = rows_a
             .iter()
-            .map(|row| (row, total(&sa, &sb_a, &docs_a, row)))
+            .enumerate()
+            .map(|(at, row)| (row, total(&sa, &sb_a, docs_a.of(at), row)))
             .collect();
         round
             .totals
@@ -1871,16 +1882,29 @@ impl SegmentSum {
         hits_b.retain(|h| h.score >= cut_b);
         // Stage 4: the cheap clause's exact score for the expensive clause's other rows.
         let rows_b: RoaringBitmap = hits_b.iter().map(|h| h.row).collect();
-        let only_b = &rows_b - &rows_a;
-        let extra = masked_scores(clause_a, reader_a, &only_b).await?;
-        let (sa_b, sb) = (
-            Scores::new(extra, reader_a.num_docs()),
-            Scores::new(hits_b, reader_b.num_docs()),
-        );
-        // A row with row-wise terms needs their values only if it can still reach the lower bound
+        let mut only_b = &rows_b - &rows_a;
+        let sb = Scores::new(hits_b, reader_b.num_docs());
+        // A row with row-wise terms needs its other scores only if it can still reach the lower bound
         // with each at its largest; a row that cannot totals under `L`, so under the `k`th total,
-        // and only raises the bound for rows outside `rows`.
+        // and only raises the bound for rows outside `rows`. A row outside the cheap list scores at
+        // most `cut_a` there, so most such rows are ruled out before the cheap clause scores them.
         let mut dropped = f64::NEG_INFINITY;
+        if let (false, Some(&lower)) = (plan.docs.is_empty(), round.lower.get()) {
+            let cap = f64::from(cut_a);
+            only_b.retain(|row| {
+                let best = plan.total(
+                    &|i| if i == a { cap } else { f64::from(sb.get(row)) },
+                    &[],
+                    &|j| uppers[j],
+                );
+                if best < lower {
+                    dropped = dropped.max(best);
+                }
+                best >= lower
+            });
+        }
+        let extra = masked_scores(clause_a, reader_a, &only_b).await?;
+        let sa_b = Scores::new(extra, reader_a.num_docs());
         let mut wanted = RoaringBitmap::new();
         if plan.docs.is_empty() {
             wanted = only_b.clone();
@@ -1905,7 +1929,8 @@ impl SegmentSum {
             .chain(
                 wanted
                     .iter()
-                    .map(|row| (row, total(&sa_b, &sb, &docs_b, row))),
+                    .enumerate()
+                    .map(|(at, row)| (row, total(&sa_b, &sb, docs_b.of(at), row))),
             )
             .collect();
         let mut cutoffs = [0f32; 2];
@@ -2001,12 +2026,16 @@ impl SegmentSum {
         j: usize,
         at: usize,
     ) -> Result<f64, ApiError> {
-        let mut scores = self.entry_scores[j].lock().expect("entry scores lock");
-        if scores[at].is_nan() {
-            let values = self.streams[j].as_ref().expect("stream values");
-            scores[at] = value_score(state, &plan.docs[j], &values.values[at].0)?;
+        let slot = &self.entry_scores[j][at];
+        let bits = slot.load(Ordering::Relaxed);
+        if bits != EMPTY_SCORE {
+            return Ok(f64::from_bits(bits));
         }
-        Ok(scores[at])
+        let values = self.streams[j].as_ref().expect("stream values");
+        let score = value_score(state, &plan.docs[j], &values.values[at].0)?;
+        // A NaN score would read as empty and be computed again, which is correct, only slower.
+        slot.store(score.to_bits(), Ordering::Relaxed);
+        Ok(score)
     }
 
     /// Proves that row order is ID order in this segment (loads and validates its ID list, cached).
