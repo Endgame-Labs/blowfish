@@ -29864,6 +29864,21 @@ claim it.
 
 The temporary prefix, the instance, its volume, the key pair, and the security group are deleted.
 
+## Round F8b: hardening F8's filtered retry (local)
+
+`retry_filtered` now skips beam nodes outside its graph, the engine wiring has tests, and the
+retry counter's "complete" is decided after the exact rerank. F7's scan charges no `Reservation`
+for its transient buffers, so the retry's do not either.
+
+Recall with the retry forced just above the one-in-four cutoff (ignored test
+`f8b_retry_recall_and_time_just_above_the_quarter_cutoff`): 30,000 synthetic 64-d rows, a
+half-space filter passing 26 percent, and 300 queries from the far disallowed side. Retry
+recall@10 against a brute-force filtered top-10 was 0.959, 0.961, and 0.960 over three
+builds. The first walk came up short on at most 1 of 300 queries, so this is the retry's
+recall when forced, not how often it fires. Retry time was a p50 of 433 to 535 µs without the
+bounds check and 447 to 577 µs with it, which is shared-VM noise; the check is two compares per
+beam node.
+
 ## Round CF3 — The 3.8-second ANN start did not recur on a rebuilt fixture
 
 CF2 measured a roughly 2.6 s stall in one of queries 2–10. The rebuilt fixture produced

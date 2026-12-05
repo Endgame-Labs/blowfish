@@ -8,6 +8,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **A hybrid query on a namespace whose recluster tier covers every segment no longer holds its vector half behind the text warm-up, and an S3 store warms its connection pool while it opens.** The text half already ran behind the query for a namespace with a segment ANN directory, but a tiered one has none, so the snapshot waited for the whole text index wave (64 MB on NQ 2.68M) before the vector leg could read its first leaf. The split now applies whenever a fully covering tier answers for the segments. Separately, the connection warmer starts before the format check and the write probe instead of after them, so a first query finds its connections made. Round CF2 (NQ 2.68M on S3, m7i.2xlarge, 20 fresh starts per arm): first hybrid query p50 728 to 560 ms (1.30 times; 1.42 to 1.46 times in two 10-start runs), p90 813 to 658 ms; first ANN query p50 294 to 245 ms (1.20 times); open takes 3 to 21 ms longer at the median; late cold and warm rows are level. Answers are identical, nothing new is fetched, and the bucket format does not change. See [Round CF2](docs/benchmarks.md#round-cf2-a-tiered-hybrid-query-held-its-vector-half-behind-the-text-warm-up-and-a-first-query-paid-for-the-handshakes).
 
+### Fixed
+
+- **`blowfish_warm_filtered_walk_retry_total{outcome="complete"}` now counts a retry only when the exactly reranked page holds `k` rows.** It used to count when the shortlist did, before the rerank.
+
 ## [0.1.136] - 2026-12-04
 
 ### Fixed
