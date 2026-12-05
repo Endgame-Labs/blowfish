@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Broad filtered ANN retries an over-budget warm-graph miss from a nearby eligible row.** The retry caps expansions at the first walk's beam width and reranks the shortlist exactly. See [Round F8](docs/benchmarks.md#round-f8-broad-filtered-vector-queries-at-10m-ec2).
+
 ## [0.1.135] - 2026-12-04
 
 ### Fixed
