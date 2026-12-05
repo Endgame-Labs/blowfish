@@ -451,8 +451,11 @@ impl HotGraph {
         ))
     }
 
-    /// Retry a short walk on this graph using its query and scratch. Screen eligible beam rows
-    /// and neighbors, then expand from the best candidate through eligible rows only.
+    /// Retry a short walk on this graph using its query and scratch. `scratch` must hold the beam
+    /// of this query's walk on this graph (the `candidates` call that came up short). A scratch
+    /// that is fresh, or that last served a stitched walk, has no beam to seed from here: the
+    /// nodes it names beyond this graph are skipped, and a fresh one returns nothing. Screen
+    /// eligible beam rows and neighbors, then expand from the best candidate through eligible rows only.
     /// At most `ef` adjacency lists are read for seeding, and at most `ef` more for the retry.
     /// Returns up to `count` candidates by SQ8 distance and the number of rows screened or scored.
     pub fn retry_filtered(
@@ -467,6 +470,9 @@ impl HotGraph {
         let mut nearby = RoaringBitmap::new();
         for hit in scratch.0.hits().take(ef) {
             let node = hit.id as usize;
+            if node >= self.rows.len() {
+                continue;
+            }
             let row = self.rows[node];
             if allowed.contains(row) {
                 nearby.insert(row);
@@ -513,7 +519,12 @@ impl HotGraph {
         );
         // Keep good candidates from the first neighborhood if the retry stayed in one part of it.
         let mut finalists: RoaringBitmap = seeds.into_iter().map(|(row, _)| row).collect();
-        finalists.extend(scratch.0.hits().map(|hit| self.rows[hit.id as usize]));
+        finalists.extend(
+            scratch
+                .0
+                .hits()
+                .filter_map(|hit| self.rows.get(hit.id as usize).copied()),
+        );
         let (hits, rescanned) = self.scan(query, count, keep, &finalists, false)?;
         Ok((hits, screened + scored + rescanned))
     }
@@ -668,6 +679,12 @@ mod tests {
             .unwrap();
         let (retry, _) = graph
             .retry_filtered(&query, &unreachable, 2, 2, 2, &mut scratch)
+            .unwrap();
+        assert!(retry.is_empty());
+
+        // A fresh scratch has no beam: nothing to seed from, and no panic.
+        let (retry, _) = graph
+            .retry_filtered(&query, &allowed, 2, 2, 2, &mut graph.scratch())
             .unwrap();
         assert!(retry.is_empty());
     }
