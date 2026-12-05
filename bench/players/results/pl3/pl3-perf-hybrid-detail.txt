@@ -1,0 +1,15 @@
+perf record -F 499 -g, 25 s, 40 s into a fresh blowfish server answering NQ hybrid (eventual, 16 clients, quality pass); symbols over all threads, no children
+by DSO: blowfish 54.73%, kernel 38.57%, libc 6.47%
+    11.18%  bf_text::segment::SegmentReader::search_unreported::{closure#0}
+     5.35%  [k] __arch_copy_to_user
+     3.91%  [k] _raw_spin_unlock_irqrestore
+     2.85%  bf_vector::fastscan::Tables::block_sums
+     2.42%  crc32fast::specialized::aarch64::State::update
+     2.29%  [k] __pi_clear_page
+     2.12%  [k] tlb_flush_mmu_tlbonly.part.0
+     1.49%  bf_vector::rabitq::PlaneQuery::dot
+     1.23%  bf_engine::local_ann_codec::encode
+     1.13%  crossbeam_epoch::internal::Global::try_advance
+     0.89%  moka cache get (BlockKey)
+     0.87%  aws_lc gcm decrypt
+     0.80%  bf_vector::index::Index::rerank_with_norms

@@ -1,0 +1,41 @@
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:22", "filter": "len50", "knob": 16, "mode": "sweep", "recall10": 0.7346, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:22", "filter": "lang_de", "knob": 16, "mode": "sweep", "recall10": 0.734, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:23", "filter": "bucket_lt50", "knob": 16, "mode": "sweep", "recall10": 0.8144, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:23", "filter": "bucket_lt10", "knob": 16, "mode": "sweep", "recall10": 0.7992, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:24", "filter": "bucket_eq7", "knob": 16, "mode": "sweep", "recall10": 0.998, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:24", "filter": "de_bucket_lt50", "knob": 16, "mode": "sweep", "recall10": 0.7816, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:25", "filter": "len50", "knob": 32, "mode": "sweep", "recall10": 0.8462, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:25", "filter": "lang_de", "knob": 32, "mode": "sweep", "recall10": 0.8522, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:25", "filter": "bucket_lt50", "knob": 32, "mode": "sweep", "recall10": 0.9168, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:26", "filter": "bucket_lt10", "knob": 32, "mode": "sweep", "recall10": 0.9014, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:26", "filter": "bucket_eq7", "knob": 32, "mode": "sweep", "recall10": 0.998, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:27", "filter": "de_bucket_lt50", "knob": 32, "mode": "sweep", "recall10": 0.8992, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:27", "filter": "len50", "knob": 64, "mode": "sweep", "recall10": 0.9224, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:28", "filter": "lang_de", "knob": 64, "mode": "sweep", "recall10": 0.926, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:28", "filter": "bucket_lt50", "knob": 64, "mode": "sweep", "recall10": 0.9686, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:28", "filter": "bucket_lt10", "knob": 64, "mode": "sweep", "recall10": 0.9654, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:29", "filter": "bucket_eq7", "knob": 64, "mode": "sweep", "recall10": 0.998, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:29", "filter": "de_bucket_lt50", "knob": 64, "mode": "sweep", "recall10": 0.9676, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:30", "filter": "len50", "knob": 128, "mode": "sweep", "recall10": 0.9668, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:30", "filter": "lang_de", "knob": 128, "mode": "sweep", "recall10": 0.9692, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:31", "filter": "bucket_lt50", "knob": 128, "mode": "sweep", "recall10": 0.9898, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:31", "filter": "bucket_lt10", "knob": 128, "mode": "sweep", "recall10": 0.9878, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:32", "filter": "bucket_eq7", "knob": 128, "mode": "sweep", "recall10": 0.998, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:32", "filter": "de_bucket_lt50", "knob": 128, "mode": "sweep", "recall10": 0.9906, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:33", "filter": "len50", "knob": 256, "mode": "sweep", "recall10": 0.9862, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:34", "filter": "lang_de", "knob": 256, "mode": "sweep", "recall10": 0.9882, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:34", "filter": "bucket_lt50", "knob": 256, "mode": "sweep", "recall10": 0.9968, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:35", "filter": "bucket_lt10", "knob": 256, "mode": "sweep", "recall10": 0.9964, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:35", "filter": "bucket_eq7", "knob": 256, "mode": "sweep", "recall10": 0.998, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:36", "filter": "de_bucket_lt50", "knob": 256, "mode": "sweep", "recall10": 0.9966, "empty": 0, "short": 0}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:42", "filter": "len50", "knob": 128, "mode": "full", "target": 0.95, "recall10": 0.9668, "empty": 0, "short": 0, "latency_ms": {"p50": 2.5, "p90": 2.7, "p99": 2.8, "mean": 2.5, "first": 3.5, "server_p50": 2.1, "server_p90": 2.2}, "qps16": 2025.6}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:42", "filter": "len50", "mode": "unreached", "target": 0.99}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:49", "filter": "lang_de", "knob": 128, "mode": "full", "target": 0.95, "recall10": 0.9692, "empty": 0, "short": 0, "latency_ms": {"p50": 2.6, "p90": 2.8, "p99": 2.9, "mean": 2.6, "first": 3.5, "server_p50": 2.2, "server_p90": 2.4}, "qps16": 2001.8}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:49", "filter": "lang_de", "mode": "unreached", "target": 0.99}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:02:55", "filter": "bucket_lt50", "knob": 64, "mode": "full", "target": 0.95, "recall10": 0.9686, "empty": 0, "short": 0, "latency_ms": {"p50": 1.3, "p90": 1.4, "p99": 1.5, "mean": 1.3, "first": 2.1, "server_p50": 0.9, "server_p90": 1.0}, "qps16": 3970.6}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:03:02", "filter": "bucket_lt50", "knob": 256, "mode": "full", "target": 0.99, "recall10": 0.9968, "empty": 0, "short": 0, "latency_ms": {"p50": 2.9, "p90": 3.3, "p99": 3.6, "mean": 2.8, "first": 4.1, "server_p50": 2.5, "server_p90": 2.9}, "qps16": 1782.7}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:03:07", "filter": "bucket_lt10", "knob": 64, "mode": "full", "target": 0.95, "recall10": 0.9654, "empty": 0, "short": 0, "latency_ms": {"p50": 0.9, "p90": 1.0, "p99": 1.0, "mean": 0.9, "first": 1.8, "server_p50": 0.5, "server_p90": 0.6}, "qps16": 5309.2}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:03:13", "filter": "bucket_lt10", "knob": 256, "mode": "full", "target": 0.99, "recall10": 0.9964, "empty": 0, "short": 0, "latency_ms": {"p50": 1.9, "p90": 2.1, "p99": 2.2, "mean": 1.8, "first": 2.9, "server_p50": 1.4, "server_p90": 1.6}, "qps16": 2739.3}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:03:18", "filter": "bucket_eq7", "knob": 16, "mode": "full", "target": 0.95, "recall10": 0.998, "empty": 0, "short": 0, "latency_ms": {"p50": 0.6, "p90": 0.7, "p99": 0.7, "mean": 0.6, "first": 1.3, "server_p50": 0.2, "server_p90": 0.2}, "qps16": 8027.6}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:03:23", "filter": "de_bucket_lt50", "knob": 64, "mode": "full", "target": 0.95, "recall10": 0.9676, "empty": 0, "short": 0, "latency_ms": {"p50": 1.3, "p90": 1.4, "p99": 1.5, "mean": 1.3, "first": 2.4, "server_p50": 0.9, "server_p90": 1.0}, "qps16": 3903.8}
+{"engine": "qdrant", "tag": "pl3-nb1-qdrant", "at": "2026-12-05T08:03:29", "filter": "de_bucket_lt50", "knob": 128, "mode": "full", "target": 0.99, "recall10": 0.9906, "empty": 0, "short": 0, "latency_ms": {"p50": 1.8, "p90": 2.0, "p99": 2.1, "mean": 1.8, "first": 3.0, "server_p50": 1.4, "server_p90": 1.5}, "qps16": 2930.1}

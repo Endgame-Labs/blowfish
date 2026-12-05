@@ -77,3 +77,13 @@ cold stream at R requests a second on a second namespace (`cold`, the same rows,
 warm q/s and p50/p90/p99, cold p50/p90/p99, the mean `blowfish_query_permits_held` gauges, and per-request answer digests for paired
 comparison. Run it from `bench/filtered` with `uv run python -I ../players/mx1_drive.py ...`. `mx_serve.sh` starts an arm.
 Results are in `docs/benchmarks.md`, "Round MX1".
+
+## PL3: the gap table re-measured against Qdrant on one box
+
+Same box type and rules as PL1 and PL2, with a 60 GB root volume beside the instance-store NVMe (`ec2_setup.sh` now picks the
+unmounted NVMe disk, because the instance store is `nvme0n1` on some boots). blowfish and Qdrant 1.20.0 ran on the same instance, one at a time.
+Scripts: `pl3_hybrid.sh load|measure` (set `REP=r2` for a repeat file), `pl3_nq.sh graph 48|96` (on the hybrid store, which holds the same
+vectors beside the text), `pl3_caps.sh`, `pl3_nb1.sh load|measure`, and `pl3_perf.sh bm25|hybrid` (all blowfish, copies of the PL2 scripts with
+the results renamed); `pl3_qdrant.sh load|hybrid|vector`, `pl3_caps_qdrant.sh`, and `pl3_nb1_qdrant.sh` (Qdrant); `pl3_report.py DIR` (tables from
+the result files, median of the runs). `bench/nq/measure.py` takes `QDRANT_VECTOR_NAME=dense` to query the hybrid loader's collection.
+Results are in `docs/benchmarks.md`, section "Round PL3".

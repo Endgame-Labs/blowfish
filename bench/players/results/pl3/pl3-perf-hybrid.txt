@@ -1,0 +1,6 @@
+     8.77%  tokio-rt-worker  blowfish           [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}
+     1.89%  bf-query-0       [kernel.kallsyms]  [k] __arch_copy_to_user
+     1.54%  tokio-rt-worker  [kernel.kallsyms]  [k] __arch_copy_to_user
+     1.52%  tokio-rt-worker  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     1.34%  bf-query-1       [kernel.kallsyms]  [k] __arch_copy_to_user
+     1.23%  tokio-rt-worker  blowfish           [.] bf_engine::local_ann_codec::encode
