@@ -6727,8 +6727,8 @@ mod heat_replay {
     #[test]
     fn a_cheap_small_build_does_not_collapse_a_big_namespaces_gate() {
         let cache = Cache::new(0);
-        // 200K rows at 128 dims for 5 CPU-s: 7.8e-8 per row-dim, far under the 1,024-dim prior.
-        cache.record_build("small", "v", 128, 200_000, 5.);
+        // 200K rows at 128 dims for 1 CPU-s: 3.9e-8 per row-dim, under half the prior.
+        cache.record_build("small", "v", 128, 200_000, 1.);
         let own = cache.build_estimate("small", "v", 128, 200_000);
         assert!(own > 0.);
         // The big namespace is untouched, and even the cheap one cannot fall under half the prior.
