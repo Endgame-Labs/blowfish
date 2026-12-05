@@ -3420,6 +3420,47 @@ async fn ranked_rows(
     entry: &Entry,
     search: GraphSearch,
 ) -> Result<Option<Vec<(u32, f32)>>, ApiError> {
+    let mut retry = None;
+    let ranked = ranked_rows_inner(vector, mask, k, entry, search, &mut retry).await;
+    if let Some(outcome) = retry {
+        metrics::counter!("blowfish_warm_filtered_walk_retry_total", "outcome" => outcome)
+            .increment(1);
+        #[cfg(test)]
+        RETRY_OUTCOMES[["complete", "short", "error"]
+            .iter()
+            .position(|o| *o == outcome)
+            .unwrap()]
+        .fetch_add(1, Ordering::Relaxed);
+    }
+    ranked
+}
+
+/// Test hooks: how many retries ended complete, short, and in error, and the retry budget in rows
+/// (0 leaves [`broad_scan_budget`]), because the real budget is hundreds of thousands of rows.
+#[cfg(test)]
+static RETRY_OUTCOMES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+#[cfg(test)]
+static RETRY_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// The row count above which a short filtered walk retries from nearby rows instead of an IVF.
+fn retry_budget(k: usize, beam: usize) -> f64 {
+    #[cfg(test)]
+    if let rows @ 1.. = RETRY_BUDGET.load(Ordering::Relaxed) {
+        return rows as f64;
+    }
+    broad_scan_budget(k, beam)
+}
+
+/// [`ranked_rows`], reporting the retry's outcome through `retry`: `None` when no retry ran,
+/// else `"complete"` (the exactly reranked page holds `k` rows), `"short"`, or `"error"`.
+async fn ranked_rows_inner(
+    vector: &[f32],
+    mask: Option<&Arc<RoaringBitmap>>,
+    k: usize,
+    entry: &Entry,
+    search: GraphSearch,
+    retry: &mut Option<&'static str>,
+) -> Result<Option<Vec<(u32, f32)>>, ApiError> {
     entry.searches.fetch_add(1, Ordering::Relaxed);
     let navigation_started = thread_cpu();
     #[cfg(all(test, target_os = "macos"))]
@@ -3457,9 +3498,9 @@ async fn ranked_rows(
             if hits.len() < k
                 && let (GraphSearch::FilteredWalk(_), Some(live)) = (search, mask)
                 && broad_recovery_eligible(entry, live.len(), k)
-                && live.len() as f64 > broad_scan_budget(k, ef)
+                && live.len() as f64 > retry_budget(k, ef)
             {
-                let retry = entry.graph.retry_filtered(
+                let retried = entry.graph.retry_filtered(
                     vector,
                     live,
                     beam,
@@ -3467,15 +3508,10 @@ async fn ranked_rows(
                     scan_screen(k),
                     scratch,
                 );
-                let outcome = match &retry {
-                    Ok((hits, _)) if hits.len() >= k => "complete",
-                    Ok(_) => "short",
-                    Err(_) => "error",
-                };
-                metrics::counter!("blowfish_warm_filtered_walk_retry_total", "outcome" => outcome)
-                    .increment(1);
-                let (hits, retried) = retry.map_err(segment::index_error)?;
-                (hits, evaluations + retried)
+                // Candidates are not the answer: "complete" is decided after the exact rerank.
+                *retry = Some(if retried.is_err() { "error" } else { "short" });
+                let (hits, scored) = retried.map_err(segment::index_error)?;
+                (hits, evaluations + scored)
             } else {
                 (hits, evaluations)
             }
@@ -3523,6 +3559,9 @@ async fn ranked_rows(
     .collect::<Vec<_>>();
     exact.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     exact.truncate(k);
+    if retry.is_some() && exact.len() >= k {
+        *retry = Some("complete");
+    }
     // A scan sees every allowed row, so fewer than `k` answers is the complete answer.
     let need = match (search, mask) {
         (GraphSearch::Scan, Some(allowed)) => k.min(allowed.len() as usize),
