@@ -10,7 +10,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
-- **Boosted BM25 (`Sum` of two BM25 clauses and a `Product` of an attribute) reads each row's attribute value from a per-segment position table, not 100 dictionary-bitmap intersections and 100 scorer calls per segment.** On the local NQ text store it takes 1.24 times fewer instructions per query at `k` 10 and 1.15 times at `k` 50, with identical answers; plain BM25 is unchanged. See [Round BP1](docs/benchmarks.md#round-bp1-boosted-bm25s-extra-time-was-popularity-reads-not-scoring-fixing-them-gives-123-times-fewer-instructions-at-k-10-and-115-times-at-k-50-and-the-rest-is-the-popularity-bound).
+- **Boosted BM25 (`Sum` of two BM25 clauses and a `Product` of an attribute) reads each row's attribute value from a per-segment table of dictionary entries (two bytes per row, counted in the decoded cache), not 100 dictionary-bitmap intersections and 100 scorer calls per segment.** On the local NQ text store it takes 1.24 times fewer instructions per query at `k` 10 and 1.15 times at `k` 50, with identical answers; plain BM25 is unchanged. See [Round BP1](docs/benchmarks.md#round-bp1-boosted-bm25s-extra-time-was-popularity-reads-not-scoring-fixing-them-gives-123-times-fewer-instructions-at-k-10-and-115-times-at-k-50-and-the-rest-is-the-popularity-bound).
 
 ## [0.1.137] - 2026-12-04
 

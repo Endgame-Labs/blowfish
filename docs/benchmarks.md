@@ -30326,8 +30326,7 @@ Inclusive share of cycles, boost against BM25 (cycles per query: BM25 35.3 and 5
 
 Changes, all in `bf-engine` (nothing in `bf-text`, no new setting, no environment variable, the old path is deleted):
 
-1. `TopValues::positions` (`segment.rs`): a table, built once per segment and kept with the dictionary in the process-wide map, of each row's position in the dictionary (two bytes per row, the same order as the dictionary's own array
-   containers). `doc_values` reads one entry per row, and a per-segment `entry_scores` cache computes each dictionary entry's term value once per query (lock-free, a fill that races stores the same bits). A row the dictionary does not hold still reads its column, as before.
+1. `segment::entry_codes` (`segment.rs`, the same inversion as `group_codes` with floats allowed for this caller only): each row's entry in the attribute's dictionary, two bytes per row, kept in the decoded cache and charged `rows * 2` bytes (Round BP1b replaced a first version of this table that sat outside the cache). `doc_values` reads one entry per row, and a per-segment `entry_scores` cache computes each dictionary entry's term value once per query (lock-free, a fill that races stores the same bits). A row the dictionary does not hold still reads its column, as before.
 2. `RowTerms` (a sorted row list and a flat value array) replaces `HashMap<u32, Vec<f64>>`, and `row_terms` takes a lookup closure instead of one hash map per term, so `class_candidates` and the staged round share one path.
 3. `SumPlan::total` takes generic closures, not `&dyn Fn`, so the per-row and per-window evaluations inline (`total::go` self time falls by about half).
 4. Stage 2's totals are computed once and reused in stage 4's row list (they were computed twice).
@@ -30465,3 +30464,24 @@ The regression test loads one reclustered tier on a reader with a cold
 graph. It verifies that the typed shortcut declines before its HEAD,
 that the general query checks the next WAL slot with one HEAD, and that
 the next query sees a write acknowledged by a separate writer.
+
+### Round BP1b: review fixes
+
+An independent review confirmed that BP1 is exact (ids, order, `$dist` bits, ties) and that the stage-4 cap is a true upper bound. It found five things, all fixed:
+
+1. `entry_scores` was allocated at full dictionary size (up to 32,769 atomics, 256 KiB) per boosted attribute, segment, and query, even when the cache could never be read. It is now allocated only for a term that has an entry table, which needs a dictionary of at most 4,096 entries (`FILL_VALUES`) that is not cut.
+2. The position table cost two bytes per row outside the memory accounting, lived in a count-capped process-wide map, and was built inside a `OnceLock` that blocked concurrent queries. It is deleted. `segment::entry_codes` (a thin wrapper over the `group_codes` inversion, floats allowed) holds the same table in `read_cache`, charged `rows * 2`, built the way `group_codes` already is. It is built when the segment opens for the query, not on first read.
+3. The ladder path's per-value bitmap intersection is deleted: it reads the same table, so there is one way.
+4. `row_terms` marked an unread value with NaN. It now keeps an explicit `lacking` flag per value.
+5. Tests: `h1_text_property` now includes a float attribute (`Max` of `f`, 97 values) on the staged path against the exhaustive path (it passes); the new `tests/stage4_cap.rs` asserts through a new `SumOutcomes::cap_dropped` counter that the stage-4 cap drops rows (33,658 over 240 staged rounds in a 120-query run, which needs a segment whose own popularity maximum is below the namespace's, because the round's floor already uses the namespace's) and that every answer equals the exhaustive path's.
+
+**Re-measure** (the BP1 recipe: a fresh local NQ text store of 2,681,468 rows in 14 segments, servers pinned to cores 0 to 5, the first 100 NQ test queries, 16 clients, ABBA over four server starts, `perf stat`, millions per query; "BP1" is `a2c8f9b`):
+
+| Shape | `k` | Instructions BP1 | BP1b | Cycles BP1 | BP1b |
+|---|---:|---:|---:|---:|---:|
+| Boost | 10 | 47.0, 47.2 | 47.1, 46.6 | 36.8, 35.9 | 36.9, 35.9 |
+| Boost | 50 | 88.3, 88.6 | 87.8, 86.6 | 71.6, 71.0 | 72.0, 70.9 |
+| BM25 | 10 | 41.2, 41.3 | 41.2, 41.0 | 30.6, 31.7 | 31.4, 33.8 |
+| BM25 | 50 | 55.6, 55.9 | 55.7, 54.9 | 42.7, 46.9 | 45.6, 43.2 |
+
+The digests of the 100 answers are identical in every cell and arm. Boost keeps BP1's gain (instructions within noise, slightly lower at `k` 50), and plain BM25 is no worse.
