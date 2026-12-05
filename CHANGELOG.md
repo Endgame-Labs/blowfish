@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.135] - 2026-12-04
+
 ### Fixed
 
 - **WAL garbage collection reads each slot with replay's first-read size, so a legacy JSON-inline slot takes one request instead of two.** Pruning payloads and cleaning up a deleted namespace used to read a 256-byte prefix and then the whole object for any version 2 or 3 slot over 256 bytes. Current version 4 slots now cost one ranged read of up to 264 KiB instead of 256 bytes, which adds bandwidth but no requests.
@@ -977,7 +979,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.134...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.135...HEAD
+[0.1.135]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.135
 [0.1.134]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.134
 [0.1.133]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.133
 [0.1.132]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.132
