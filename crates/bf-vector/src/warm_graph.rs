@@ -689,6 +689,97 @@ mod tests {
         assert!(retry.is_empty());
     }
 
+    /// Round F8b: recall and timing of `retry_filtered` just above the one-in-four eligibility
+    /// cutoff, on a synthetic set. The filter is a half-space on the first coordinate (so a query
+    /// on the far side has no allowed row near it, the case that makes a walk come up short) and
+    /// passes 26 percent of the rows. Run with
+    /// `cargo test --release -p bf-vector --lib f8b_retry -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement: prints recall and microseconds per retry"]
+    fn f8b_retry_recall_and_time_just_above_the_quarter_cutoff() {
+        let (dims, n, queries, k) = (64usize, 30_000usize, 300usize, 10usize);
+        let mut seed = 99u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let source: Vec<Vec<f32>> = (0..n)
+            .map(|_| (0..dims).map(|_| next()).collect())
+            .collect();
+        let stored: Vec<Vec<f32>> = source
+            .iter()
+            .map(|v| v.iter().map(|x| f16::from_f32(*x).to_f32()).collect())
+            .collect();
+        let mut builder = HotGraphBuilder::new(dims, n).unwrap();
+        let ids = (0..n as u32).collect::<Vec<_>>();
+        let packed = source
+            .iter()
+            .flatten()
+            .flat_map(|x| f16::from_f32(*x).to_le_bytes())
+            .collect::<Vec<_>>();
+        builder.append(&ids, &packed, &|| false).unwrap();
+        let graph = builder.finish(&|| false).unwrap();
+        // Allow the 26 percent of rows with the largest first coordinate.
+        let mut firsts: Vec<f32> = stored.iter().map(|v| v[0]).collect();
+        firsts.sort_by(f32::total_cmp);
+        let cut = firsts[n - n * 26 / 100];
+        let allowed: RoaringBitmap = (0..n as u32)
+            .filter(|&r| stored[r as usize][0] >= cut)
+            .collect();
+        assert!(allowed.len() * 4 > n as u64);
+        let cosine = |a: &[f32], b: &[f32]| {
+            let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+            1. - dot / (na * nb)
+        };
+        // Queries from the far end of the disallowed side, so the filtered walk's beam holds no allowed rows.
+        let mut picks: Vec<usize> = (0..n).collect();
+        picks.sort_by(|a, b| stored[*a][0].total_cmp(&stored[*b][0]));
+        picks.truncate(queries);
+        let (ef, shortlist, keep) = (256, 64, 256);
+        let mut scratch = graph.scratch();
+        let (mut hit, mut total, mut short, mut micros) = (0usize, 0usize, 0usize, Vec::new());
+        for &q in &picks {
+            let query = &source[q];
+            let (first, _) = graph
+                .candidates(query, ef, shortlist, Some(&allowed), &mut scratch)
+                .unwrap();
+            let started = std::time::Instant::now();
+            let (cands, _) = graph
+                .retry_filtered(query, &allowed, ef, shortlist, keep, &mut scratch)
+                .unwrap();
+            micros.push(started.elapsed().as_secs_f64() * 1e6);
+            short += (first.len() < k) as usize;
+            let mut exact: Vec<_> = cands
+                .iter()
+                .map(|(r, _)| (cosine(&stored[q], &stored[*r as usize]), *r))
+                .collect();
+            exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut truth: Vec<_> = allowed
+                .iter()
+                .map(|r| (cosine(&stored[q], &stored[r as usize]), r))
+                .collect();
+            truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let truth: Vec<u32> = truth.iter().take(k).map(|t| t.1).collect();
+            hit += exact
+                .iter()
+                .take(k)
+                .filter(|e| truth.contains(&e.1))
+                .count();
+            total += k;
+        }
+        micros.sort_by(f64::total_cmp);
+        println!(
+            "F8B allowed {} of {n}; first walk short on {short}/{}; retry recall@{k} {:.4} ({hit}/{total}); retry p50 {:.1} us p90 {:.1} us",
+            allowed.len(),
+            picks.len(),
+            hit as f64 / total as f64,
+            micros[micros.len() / 2],
+            micros[micros.len() * 9 / 10]
+        );
+    }
+
     /// Round G41: a staged build hands over a servable graph after the first pass, and the graph it
     /// returns after the last pass is a separate one (the first is unchanged by the later passes).
     #[test]
