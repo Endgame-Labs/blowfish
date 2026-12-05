@@ -3072,7 +3072,8 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
         e.0.hot_graph
             .offer("hot", "vector", state.created_at, &q, Instant::now());
     }
-    // A reservoir never grows past its bound, however many queries it is offered.
+    // The bank holds each distinct query once, however many times it is offered (20,000 vectors
+    // are offered here, more than the bound, and it never grows past it).
     for v in vectors.iter().cycle().take(BANK + 1000) {
         let q: QueryRequest = serde_json::from_value(
             json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
@@ -3082,7 +3083,7 @@ async fn replaying_banked_queries_calibrates_a_new_graph_and_the_bank_is_bounded
             .offer("hot", "vector", state.created_at, &q, Instant::now());
     }
     let bank = e.0.hot_graph.banked("hot", "vector", state.created_at);
-    assert_eq!(bank.len(), BANK);
+    assert_eq!(bank.len(), BANK.min(vectors.len()));
     assert!(
         e.0.hot_graph
             .banked(
@@ -3229,6 +3230,52 @@ fn heat_for(cache: &Cache, ns: &str, generation: chrono::DateTime<chrono::Utc>, 
         Heat::new(now),
     );
 }
+/// Round GH1b: the queries a bank holds, and the order a replay reads them in, depend only on the
+/// distinct queries it was offered: not on how many offers there were, their order, or how often
+/// each came. A uniform reservoir with repeats held a different multiset at every dwell, and the
+/// calibrated beam moved with it.
+#[test]
+fn the_bank_depends_on_the_distinct_queries_and_not_on_the_dwell() {
+    let mut seed = 7u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let queries: Vec<QueryRequest> = (0..6000)
+        .map(|_| {
+            let v: Vec<f32> = (0..8).map(|_| (next() >> 40) as f32 / 1e6).collect();
+            vector_query(&v)
+        })
+        .collect();
+    let generation = NamespaceState::default().created_at;
+    let now = Instant::now();
+    let bank = |offers: Vec<usize>| {
+        let cache = Cache::default();
+        heat_for(&cache, "ns", generation, now);
+        for i in offers {
+            cache.offer("ns", "vector", generation, &queries[i], now);
+        }
+        cache
+            .banked("ns", "vector", generation)
+            .iter()
+            .map(|q| q.identity())
+            .collect::<Vec<_>>()
+    };
+    let once = bank((0..6000).collect());
+    // Twice over in reverse, with a heavy repeat of one query in the middle.
+    let mut messy: Vec<usize> = (0..6000).rev().chain(0..6000).collect();
+    messy.splice(3000..3000, std::iter::repeat_n(17, 50_000));
+    let again = bank(messy);
+    // A short stream that already covered every query gives the same bank as a long one.
+    assert_eq!(once.len(), BANK);
+    assert_eq!(once, again);
+    assert!(once.windows(2).all(|w| w[0] < w[1]), "canonical hash order");
+    // Fewer distinct queries than the bound: all of them, once each, however often offered.
+    let few = bank((0..100).cycle().take(5000).collect());
+    assert_eq!(few.len(), 100);
+}
 /// Round G40d: the idle sweeper frees the banks of the heat it drops, and an offer for a key whose
 /// heat is already gone (a prune ran between `observe` and `offer`) creates no bank.
 #[test]
@@ -3274,12 +3321,12 @@ fn banks_go_to_hot_namespaces_and_are_freed_when_the_heat_is() {
             now + Duration::from_secs(n as u64),
         );
     }
-    // n0 stays hot: it is offered to again, so n1 is the one that has gone quiet.
+    // n0 stays hot: it is offered to again (a new query), so n1 is the one that has gone quiet.
     cache.offer(
         "n0",
         "vector",
         generation,
-        &q,
+        &vector_query(&[0.25; 8]),
         now + Duration::from_secs(100),
     );
     heat_for(&cache, "new", generation, now);
@@ -3582,8 +3629,9 @@ fn a_bank_holds_at_most_a_byte_budget_of_queries() {
     let cache = Cache::new(0);
     let generation = chrono::Utc::now();
     heat_for(&cache, "wide", generation, Instant::now());
-    let v = vec![0.5f32; 10_000];
-    for _ in 0..(bank_capacity(each) + 500) {
+    for i in 0..(bank_capacity(each) + 500) {
+        let mut v = vec![0.5f32; 10_000];
+        v[0] = i as f32;
         cache.offer(
             "wide",
             "vector",

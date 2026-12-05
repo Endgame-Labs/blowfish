@@ -734,7 +734,7 @@ pub(crate) struct Cache {
     /// snapshot (the walk after a swap, a second pass over the bank) does not compute them again.
     replay_ivf: Mutex<BTreeMap<(String, String), ReplayAnswers>>,
 }
-/// The most queries a bank keeps: eight full windows of the effort controller (Round G40b). A
+/// The most distinct queries a bank keeps: eight full windows of the effort controller (Round G40b). A
 /// window reads independent queries, and the same graph answers a repeated query the same way,
 /// so each effort the walk tries needs 512 queries of its own: a bank of one window settled
 /// the first look and left every climb after it to the live sampler (about 100 seconds an
@@ -783,12 +783,16 @@ impl BankedQuery {
     fn bytes(&self) -> u64 {
         (std::mem::size_of::<Self>() + self.vector.len() * 4) as u64
     }
-    /// What banking `query` would cost, before it is copied; `None` when it is not a vector query.
-    fn size_of(query: &QueryRequest) -> Option<u64> {
+    /// What banking `query` would take, before it is copied: its identity (see [`Self::identity`])
+    /// and its size in bytes. `None` when it is not a vector query.
+    fn probe(query: &QueryRequest) -> Option<(u64, u64)> {
         let Some(RankBy::Vector { vector, .. }) = &query.rank_by else {
             return None;
         };
-        Some((std::mem::size_of::<Self>() + vector.len() * 4) as u64)
+        Some((
+            Self::identity_of(vector, query.total().unwrap_or(10), query.offset),
+            (std::mem::size_of::<Self>() + vector.len() * 4) as u64,
+        ))
     }
     /// The request the replay runs, for the attribute this bank belongs to.
     fn request(&self, attribute: &str) -> QueryRequest {
@@ -807,55 +811,57 @@ impl BankedQuery {
         }
     }
 }
-/// A uniform reservoir of the queries a namespace's attribute has served. It is not tied to a tier,
-/// so a replacement tier (a repack or a recluster keeps every vector) replays the queries the
-/// replaced one answered.
+/// The distinct queries a namespace's attribute has served, as a bottom-k sample by identity: the
+/// bank keeps the [`BANK`] queries whose identity hashes are lowest, in hash order. Which queries
+/// it holds, and the order a replay reads them in, depend only on the set of distinct queries the
+/// namespace has been asked, never on how many were asked, in what order, or how long the server
+/// had been up when the replay ran (Round GH1b: a uniform reservoir with repeats held a different
+/// multiset of the same queries at every dwell, and the effort controller's early decisions on its
+/// windows of 512 moved the calibrated beam from 60 to 75). A query asked a million times counts
+/// once, which is also what the controller needs: it reads independent queries, and a repeat
+/// answers the same way. It is not tied to a tier, so a replacement tier (a repack or a recluster
+/// keeps every vector) replays the queries the replaced one answered.
 struct Bank {
     generation: chrono::DateTime<chrono::Utc>,
-    seen: u64,
-    rng: u64,
     touched: Instant,
-    queries: Vec<Arc<BankedQuery>>,
+    queries: BTreeMap<u64, Arc<BankedQuery>>,
     bytes: u64,
     /// The bank's bytes, charged against the warm memory budget.
     reservation: Reservation,
 }
 impl Bank {
-    fn new(generation: chrono::DateTime<chrono::Utc>, rng: u64, now: Instant) -> Self {
+    fn new(generation: chrono::DateTime<chrono::Utc>, now: Instant) -> Self {
         Self {
             generation,
-            seen: 0,
-            rng,
             touched: now,
-            queries: Vec::new(),
+            queries: BTreeMap::new(),
             bytes: 0,
             reservation: Reservation::force(0),
         }
     }
-    /// Count one more offered query, and say which slot it takes if the reservoir keeps it.
-    /// `each` is the size of the offered query in bytes, which sets how many the bank keeps.
-    fn slot(&mut self, now: Instant, each: u64) -> Option<usize> {
-        self.seen += 1;
+    /// Whether the bank would keep a query of this `id` and `each` bytes: it is new, and the bank
+    /// has room or the query's hash is below the highest it holds.
+    fn admits(&mut self, id: u64, now: Instant, each: u64) -> bool {
         self.touched = now;
-        let capacity = bank_capacity(each);
-        if self.queries.len() < capacity {
-            return Some(self.queries.len());
-        }
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        let slot = (self.rng % self.seen) as usize;
-        (slot < self.queries.len().min(capacity)).then_some(slot)
+        !self.queries.contains_key(&id)
+            && (self.queries.len() < bank_capacity(each)
+                || self
+                    .queries
+                    .last_key_value()
+                    .is_some_and(|(top, _)| id < *top))
     }
-    fn place(&mut self, slot: usize, item: Arc<BankedQuery>) {
-        let added = item.bytes();
-        if slot < self.queries.len() {
-            self.bytes -= self.queries[slot].bytes();
-            self.queries[slot] = item;
-        } else {
-            self.queries.push(item);
+    /// Keep `item`, and drop the highest hashes while the bank is over its bound.
+    fn place(&mut self, id: u64, item: Arc<BankedQuery>, each: u64) {
+        self.bytes += item.bytes();
+        if let Some(old) = self.queries.insert(id, item) {
+            self.bytes -= old.bytes();
         }
-        self.bytes += added;
+        while self.queries.len() > bank_capacity(each) {
+            let Some((_, dropped)) = self.queries.pop_last() else {
+                break;
+            };
+            self.bytes -= dropped.bytes();
+        }
         self.reservation.set(self.bytes);
     }
 }
@@ -1422,9 +1428,9 @@ impl Cache {
         self.answers.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Keep a uniform sample of the graph-eligible queries a namespace's attribute serves. The
-    /// locks are short and nothing is copied under them: the reservoir picks its slot, the query
-    /// is copied with no lock held, and then it is placed.
+    /// Keep a bottom-k sample (by identity hash) of the distinct graph-eligible queries a
+    /// namespace's attribute serves. The locks are short and nothing is copied under them: the bank
+    /// says whether it would keep the query, it is copied with no lock held, and then it is placed.
     fn offer(
         &self,
         ns: &str,
@@ -1433,7 +1439,7 @@ impl Cache {
         query: &QueryRequest,
         now: Instant,
     ) {
-        let Some(each) = BankedQuery::size_of(query) else {
+        let Some((id, each)) = BankedQuery::probe(query) else {
             return;
         };
         let held = self
@@ -1446,7 +1452,7 @@ impl Cache {
         // `banks`, as in `clear`) so a prune that just dropped the heat cannot be followed by a
         // bank nothing will ever release.
         let entries = (!held).then(|| self.entries.lock().unwrap_or_else(|e| e.into_inner()));
-        let slot = {
+        let admitted = {
             let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
             let held = banks.get(ns).is_some_and(|m| m.contains_key(attribute));
             if !held {
@@ -1472,10 +1478,10 @@ impl Cache {
                         }
                     }
                 }
-                banks.entry(ns.to_owned()).or_default().insert(
-                    attribute.to_owned(),
-                    Bank::new(generation, 0x9E37_79B9_7F4A_7C15, now),
-                );
+                banks
+                    .entry(ns.to_owned())
+                    .or_default()
+                    .insert(attribute.to_owned(), Bank::new(generation, now));
             }
             let bank = banks
                 .get_mut(ns)
@@ -1483,14 +1489,14 @@ impl Cache {
                 .expect("bank present");
             if bank.generation != generation {
                 // A recreated namespace shares nothing with the old one's queries.
-                *bank = Bank::new(generation, bank.rng, now);
+                *bank = Bank::new(generation, now);
             }
-            bank.slot(now, each)
+            bank.admits(id, now, each)
         };
         drop(entries);
-        let Some(slot) = slot else {
+        if !admitted {
             return;
-        };
+        }
         let Some(item) = BankedQuery::new(query).map(Arc::new) else {
             return;
         };
@@ -1498,7 +1504,7 @@ impl Cache {
         if let Some(bank) = banks.get_mut(ns).and_then(|m| m.get_mut(attribute))
             && bank.generation == generation
         {
-            bank.place(slot, item);
+            bank.place(id, item, each);
         }
     }
     fn banked(
@@ -1513,7 +1519,7 @@ impl Cache {
             .get(ns)
             .and_then(|m| m.get(attribute))
             .filter(|b| b.generation == generation)
-            .map_or_else(Vec::new, |b| b.queries.clone())
+            .map_or_else(Vec::new, |b| b.queries.values().cloned().collect())
     }
     /// Of the attributes whose heat was just pruned, those with none left: their banks go. Read
     /// under the `entries` lock (a replacement tier's heat is inserted before it is read).
@@ -2161,10 +2167,7 @@ async fn replay(
         .unwrap_or_else(|e| e.into_inner())
         .entry(answers_key.clone())
         .or_default()
-        .start(
-            &stamp,
-            (started.elapsed().subsec_nanos() as usize) % bank.len(),
-        );
+        .start(&stamp, 0);
     let mut pass = Pass::default();
     for i in 0..bank.len() * REPLAY_ROUNDS {
         if engine.0.stop.stopping() {
@@ -2427,11 +2430,14 @@ impl Drop for ReplayAnswersGuard {
 impl BankedQuery {
     /// A hash of what makes the query's answer: its vector and parameters.
     fn identity(&self) -> u64 {
+        Self::identity_of(&self.vector, self.k, self.offset)
+    }
+    fn identity_of(vector: &[f32], k: usize, offset: usize) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.vector.iter().for_each(|v| v.to_bits().hash(&mut h));
-        self.k.hash(&mut h);
-        self.offset.hash(&mut h);
+        vector.iter().for_each(|v| v.to_bits().hash(&mut h));
+        k.hash(&mut h);
+        offset.hash(&mut h);
         h.finish()
     }
 }
