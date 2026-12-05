@@ -30026,3 +30026,68 @@ round's scope, so I did not start either.
 
 The instance ran for well under an hour (about $0.15 of compute and storage). It, its root volume, the key pair,
 and the security group are deleted, and the round wrote nothing to the bucket.
+
+## Round CH1 — The hedge already fires on the rerank wave's stalls, and a duplicate rarely beats them, so nothing shipped
+
+Question: does the straggler hedge miss the S3 first-byte stalls in a late cold ANN query's rerank wave, so that
+a better trigger would cut the wave's p90 by 1.15× or more for at most 15 percent extra GETs? No. The hedge
+fires on these reads at about the delay a model says is best, and the stalls it fires on are shared by the
+duplicate. The brief's stop rule applies, so no engine code changed.
+
+**Setup.** One on-demand m7i.2xlarge in us-west-2 (Ubuntu 24.04, release build with LTO off) read the frozen
+NQ fixture (2,681,468 rows, 1,024-d f16 cosine, 32 slabs) from S3 in the same region, read-only, and wrote nothing.
+Each start was a fresh `cb1_cold` process with an empty disk cache running 100 distinct strong, IDs-only ANN
+queries (limit 10). I analyzed queries 41–100, and the wave is the `ann.*` GETs of at most 1 MiB. All starts
+returned one answer digest. Tracing used `cr1_trace.patch` plus `ch1_win_trace.patch` (which prints which attempt
+won; neither is applied to the tree). `ch1_hedge.py` and `ch1_model.py` are the analysis. Three starts ran with
+`BF_HEDGE_BUDGET=0` (the raw durations) and three with the default, interleaved, and four more traced the winners.
+
+**Does the hedge fire? Yes, at about the right time.**
+
+| Measure (late cold wave, hedge on) | Value |
+|---|---:|
+| Wave GETs hedged | 9.5 to 12.3% (the budget is 15%) |
+| Delay before the duplicate | 32 ms p50, 37 ms p90 (the wave's p70 latency plus the re-check tick) |
+| Duplicate sent by the timer instead of the siblings | 0% |
+| Last read of each of the 25 worst waves | hedged, in all 25, at 26 to 55 ms |
+| Late cold query p50 / p90, hedge off | 71 / 135, 56 / 112, and 49 / 124 ms (three starts) |
+| Late cold query p50 / p90, hedge on | 62 / 120, 58 / 93, and 48 / 70 ms (three starts) |
+
+**Does the duplicate win? Rarely.** Of 1,070 hedged wave reads, the duplicate won 157 (15%). Of the 316 that still
+took 60 ms or more, it won 100 (32%). When it did win, its own duration was 28 ms at p50 but 51 at p75 and 77 at
+p90, against 24, 28, and 32 ms for an ordinary GET. A primary that stalls past 60 ms is usually stalled alongside
+its duplicate, so the stalls are not independent per request. They arrive in bursts: waves had 10, 18, and 44 slow
+reads at once, and in a 29-GET wave 13 reads ended between 82 and 119 ms. That is a slow stretch of the path, not one
+unlucky GET, and hedging it is the amplification the brief wants avoided.
+
+**Model.** The hedge-off waves kept their measured issue times and durations (177 waves, 6,437 GETs, pooled
+GET p50 24.4 ms, p75 28.0, p90 32.2, p99 81). A read still running at delay `h` got a duplicate whose duration is a
+random draw of one of its own wave's durations (correlated, the harsher case). Without a hedge the wave ends at
+53.1 ms p50 and 112.9 ms p90.
+
+| Trigger | Extra GETs | Wave end p50 / p90 (ms) |
+|---|---:|---:|
+| Fixed 60 ms | 2.0% | 53.1 / 93.7 |
+| Fixed 40 ms | 5.0% | 53.1 / 78.6 |
+| Fixed 35 ms | 6.6% | 53.1 / 74.6 |
+| **Fixed 32 ms (about what main fires at)** | **10.7%** | **53.1 / 72.4** |
+| Fixed 30 ms (store p75 is 28 ms) | 16.2% | 53.1 / 70.3 |
+| Fixed 28 ms | 24.8% | 53.1 / 69.0 |
+| Fixed 25 ms (the wave's own p50) | 44.7% | 52.0 / 66.7 |
+| Every GET twice from the start | 100% | 38.9 / 55.2 |
+
+Within the 15 percent budget the best trigger is the one main already has: moving from 32 ms to 30 ms gains 3
+percent of p90 and costs 5 points of budget, and the wave's own p50 or the store's running p50 gains 8 percent for
+45 to 50 percent extra GETs. Even sending every GET twice gains 1.31× at p90 and nothing at p50 before the cost. The
+model is also optimistic for main's real policy, which reached a measured wave-end p90 of 95.6 ms (p50 55.0) against
+the model's 72.4, because real duplicates are slower than a draw from the wave. So no trigger change can reach the bar,
+and the existing hedge already captures most of what is there: the wave's p90 falls from 112.9 to 95.6 ms, and the
+late cold query p90 by about 1.3× in these starts.
+
+**What this rules out.** A better trigger quantile, a store-wide p50 or p75 trigger, and a timer for small reads
+all sit on the curve above. The remaining tail is correlated S3 or network slowness within a wave (reads of one
+wave stalled together), so the only levers left are fewer GETs per wave (fewer draws from the tail) or reading
+from more than one path at once, and neither belongs to a trigger change. I did not start either.
+
+**Cost.** The instance ran about 1.3 hours (about $0.45 of compute, volume, and address). The instance, its
+volume, the key pair, and the security group are deleted, and `tmp/ch1/` was never written.

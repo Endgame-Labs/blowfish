@@ -1,0 +1,37 @@
+diff --git a/crates/bf-storage/src/hedge.rs b/crates/bf-storage/src/hedge.rs
+index d0a9997..bd30c76 100644
+--- a/crates/bf-storage/src/hedge.rs
++++ b/crates/bf-storage/src/hedge.rs
+@@ -368,11 +368,30 @@ impl Hedger {
+             }
+         }
+         metrics::counter!("blowfish_object_store_hedges_total", "outcome" => "issued").increment(1);
++        use futures::TryFutureExt;
+         let second = Box::pin(backend.get_range(path, range.clone()));
+-        let r = match futures::future::select_ok([primary, second]).await {
+-            Ok((bytes, _loser)) => Ok(bytes),
++        let a: std::pin::Pin<Box<dyn std::future::Future<Output = object_store::Result<(u8, Bytes)>> + Send + '_>> =
++            Box::pin(primary.map_ok(|b| (0u8, b)));
++        let b: std::pin::Pin<Box<dyn std::future::Future<Output = object_store::Result<(u8, Bytes)>> + Send + '_>> =
++            Box::pin(second.map_ok(|b| (1u8, b)));
++        let mut winner = 9u8;
++        let r = match futures::future::select_ok([a, b]).await {
++            Ok(((w, bytes), _loser)) => {
++                winner = w;
++                Ok(bytes)
++            }
+             Err(e) => Err(e),
+         };
++        if trace {
++            eprintln!(
++                "TRACE_WIN {} {} {} {} {}",
++                path,
++                range.start,
++                range.end - range.start,
++                start.elapsed().as_millis(),
++                winner
++            );
++        }
+         self.record(start.elapsed());
+         member.finish();
+         if trace {
