@@ -29523,3 +29523,65 @@ only the final 15 vector ranks eligible for approximation. The median furthest v
 main's fused winners was 30. The measured prototypes missed the 0.002 recall budget.
 
 The branch records the profile and experimental results.
+
+## Round CF1 — A wider leaf gap does not speed up the first cold queries after a start
+
+Question: after a fresh start with an empty cache, does reading the probed leaves with a wider merge gap
+(CV1's offline replay: 512 KiB instead of 64 KiB, so about half the leaf GETs) make the first ANN or hybrid
+query faster? No. The bar was a first-query p50 at least 1.2 times faster, or a first-10 total at least 1.15
+times faster, with no worse p90 and identical answers. Neither shape came close, so nothing ships.
+
+**Setup.** One on-demand m7i.2xlarge in us-west-2, next to the bucket, for about 0.6 hours. I rebuilt the NQ
+store from the Cohere files with `bench/hybrid/load.py` (2,681,468 rows, 1,024-d f16 cosine, BM25 on `title` and
+`text`, auto-recluster installed), uploaded it to a temporary prefix, and ran every arm read-only from there. Each
+run is a fresh `cb1_cold` process (the engine, with strong consistency and IDs-only responses) with an empty,
+new disk cache directory, which also gives the ANN staging a fresh start. It runs the first 100 NQ queries one
+after another, then the same 100 warm. ANN asks for 10 rows. Hybrid fuses a 50-row BM25 leg and a 50-row vector
+leg with RRF at limit 10. Ten fresh starts per arm, alternating ABBA (`cf1_first.py`, summarized by
+`cf1_summary.py`). Each arm was an independently built `cb1_cold` example (it links the engine, so the arm's
+own source is what runs); the candidate differed from main in one constant, the leaf merge gap in `ann_dir.rs`
+(`BLOCK_GAP`, 64 KiB to 512 KiB, used by the scan, the speculative leaf reads, and the prefetch). GETs and bytes
+are the engine's per-query backend counters, summed over the first query and over the first ten.
+
+### Results (medians over ten starts; p90 over the ten starts after the slash)
+
+| Shape | Arm | First query ms | First 10 total ms | Cold p50 ms | Late (41 to 100) p50 ms | Warm p50 ms | First query GETs / MB | First 10 GETs / MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| ANN | main | 191 / 437 | 1,200 / 1,614 | 52.2 | 48.3 | 9.9 | 74 / 12.3 | 1,288 / 107.6 |
+| ANN | 512 KiB gap | 217 / 270 | 1,343 / 1,585 | 53.8 | 50.2 | 10.3 | 58 / 19.3 | 824 / 191.2 |
+| Hybrid | main | 631 / 862 | 2,608 / 3,163 | 84.2 | 77.1 | 11.1 | 587 / 127.0 | 2,898 / 427.2 |
+| Hybrid | 512 KiB gap | 692 / 940 | 2,748 / 2,928 | 86.5 | 81.0 | 11.8 | 540 / 143.4 | 2,614 / 495.9 |
+
+The gap cut the first ten ANN queries' GETs by 36 percent (1,288 to 824) and added 78 percent more bytes, and
+the first ten ran 12 percent slower. The first ANN query was 14 percent slower at p50 (its p90 is lower, but one
+main start of 437 ms is the whole difference; the other nine main starts range from 163 to 230 ms). Hybrid's first
+query was 10 percent slower and its first ten 5 percent slower. Late cold and warm rows are 1.03 to 1.06 times
+slower, near the run-to-run range but on the wrong side of the 0.98 times bar. Ordered IDs and `$dist`
+digests were identical across every start (`824700bb865f3efe` for ANN, `b8828a6093beec8d` for hybrid).
+
+### Why: the derivation says to merge, and a parallel wave says not to
+
+`cf1_s3cost.py` fitted one GET's time as `t(n) = L + n / R` from single-stream reads of random ranges in the large
+store objects (the same for fixture objects four days old): `L` is 109 to 113 ms and `R` is 54 to 60 MB/s per stream.
+The break-even gap `L * R` is therefore about 6 MiB: reading that many extra bytes costs what one more request
+does. That reasoning holds for requests issued one after another. A cold leaf scan issues them all at once, so
+its time is the slowest GET, `L + largest / R`, and merging two GETs across a gap only makes the largest one
+bigger (a 4 MiB read took 170 to 200 ms against 110 to 130 ms for 64 KiB to 1 MiB). With 32 streams in flight
+the instance moved 380 to 440 MB/s of 4 MiB reads, so the 19 MB of leaf bytes were not bandwidth-bound either.
+Fewer GETs would only win if requests were the limit (they are not: the first query makes 74, below the
+fetch limit of 512 and the 256 warm connections). That matches the measured outcome: 36 percent fewer GETs, more
+bytes, and slower.
+
+What a first query waits for is a chain of dependent first-byte floors of about 100 ms: the snapshot (82 ms
+in a traced run), then the leaf wave that the speculative reads already start with it, then the exact rerank
+read. Only removing a dependent wave could shorten it, and none of those is a gap choice.
+
+### Not run: retaining the bridged ranges
+
+CV1's replay also kept complete bridged ranges in the cache, so later queries find neighboring leaves there. I did
+not build it. It changes only queries 2 to 10, and the table shows that cutting 36 percent of their GETs did not
+shorten them: they wait for exact rerank (CV1) and a first-byte floor, not for a leaf request count. It would also
+need the leaf boundaries passed down to the cache and cache memory for bytes the query never asked for. If a
+later round finds a wave that waits on request count, `fetch_exact_group` in `bf-storage` is where it would go.
+
+The temporary prefix, the instance, its volume, the key pair, and the security group are deleted.
