@@ -52,6 +52,11 @@ struct Counting {
     wal_max_active: AtomicUsize,
     /// Downloads of WAL payload objects.
     wal_body_reads: Mutex<Vec<String>>,
+    /// Delay every text index read (`fts.` objects) by this many milliseconds, and note when the
+    /// first slab object read began and when the first text read ended.
+    text_delay_ms: AtomicUsize,
+    first_slab_read: Mutex<Option<std::time::Instant>>,
+    first_text_done: Mutex<Option<std::time::Instant>>,
 }
 impl fmt::Display for Counting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -272,6 +277,12 @@ impl ObjectStore for Counting {
         self.inner.put_multipart_opts(path, opts).await
     }
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+        if path.as_ref().contains("/slabs/") {
+            self.first_slab_read
+                .lock()
+                .unwrap()
+                .get_or_insert_with(std::time::Instant::now);
+        }
         self.all_paths.lock().unwrap().push((
             path.to_string(),
             match &opts.range {
@@ -337,6 +348,14 @@ impl ObjectStore for Counting {
             });
         }
         let head = opts.head;
+        let text_delay = self.text_delay_ms.load(Ordering::SeqCst);
+        if text_delay > 0 && path.as_ref().contains("/fts.") {
+            tokio::time::sleep(Duration::from_millis(text_delay as u64)).await;
+            self.first_text_done
+                .lock()
+                .unwrap()
+                .get_or_insert_with(std::time::Instant::now);
+        }
         let mut result = self.inner.get_opts(path, opts).await?;
         if !head && self.short.swap(false, Ordering::SeqCst) {
             result.payload = object_store::GetResultPayload::Stream(
@@ -1979,4 +1998,123 @@ async fn filtered_slab_streaming_preserves_results_and_empty_filters_skip_member
             assert_eq!(&actual, expected, "legacy blocks={blocks}: {request}");
         }
     }
+}
+
+/// A hybrid query on a namespace whose slab tier covers every segment (so it has no segment ANN
+/// directory) starts its vector half as soon as the directory is read, while the text half keeps
+/// warming behind it. Before Round CF2 only a namespace with a segment directory split the halves,
+/// so a tiered one held its vector leg's first read behind the slowest text read (about 230 ms on
+/// NQ 2.68M): here, text reads take 600 ms, and the first slab read must begin before the first
+/// of them ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hybrid_vector_half_does_not_wait_for_text_warming_on_a_tiered_namespace() {
+    let backend = Arc::new(Counting::default());
+    let writable = Storage::from_backend(backend.clone(), Path::default(), false, false)
+        .await
+        .unwrap();
+    let writer = Engine::with_config(writable.clone(), config());
+    let vector = |id: usize| -> Vec<f32> {
+        (0..16)
+            .map(|d| ((id * 7919 + d * 104729) as f64).sin() as f32)
+            .collect()
+    };
+    for batch in 0..2 {
+        let rows: Vec<_> = (batch * 10_000..(batch + 1) * 10_000)
+            .map(|id| json!({"id":id,"vector":vector(id),"text":format!("term{} common words", id % 64)}))
+            .collect();
+        writer
+            .write(
+                "hybrid-tier",
+                serde_json::from_value(json!({
+                    "schema":{"vector":{"type":"[16]f16","ann":true},
+                              "text":{"type":"string","full_text_search":true}},
+                    "distance_metric":"cosine_distance","upsert_rows":rows,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        writer.index_namespace("hybrid-tier", true).await.unwrap();
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let scratch = tempfile::Builder::new()
+        .prefix("hybrid-tier-")
+        .tempdir_in(root)
+        .unwrap();
+    writer
+        .recluster(
+            "hybrid-tier",
+            &bf_engine::ReclusterOptions {
+                attribute: "vector".into(),
+                cells: 4,
+                cluster_rows: 128,
+                max_slab_rows: 10_000,
+                scratch: scratch.path().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    // Compaction merges the covered segments through lineage and drops their segment directory.
+    let merger = Engine::with_config(
+        writable.clone(),
+        EngineConfig {
+            compaction_segments: 2,
+            max_segment_rows: 30_000,
+            ..config()
+        },
+    );
+    assert!(merger.index_namespace("hybrid-tier", true).await.unwrap());
+    let (_, manifest) = bf_wal::Wal::new(writable.clone(), "hybrid-tier")
+        .unwrap()
+        .latest_manifest()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        manifest.ann_dirs.is_empty() && !manifest.ann_tiers["vector"].is_empty(),
+        "the fixture must be tier-only"
+    );
+    let request: bf_types::QueryRequest = serde_json::from_value(json!({
+        "queries": [
+            {"rank_by":["text","BM25","term5 common"],"limit":50,"include_attributes":["id"]},
+            {"rank_by":["vector","ANN",vector(123)],"limit":50,"include_attributes":["id"]},
+        ],
+        "rerank_by": ["RRF", {"rank_constant": 60}], "limit": 10,
+    }))
+    .unwrap();
+    // The answer does not depend on the order the halves read in.
+    let reference = Engine::with_config(store(backend.clone()).await, config())
+        .query("hybrid-tier", request.clone())
+        .await
+        .unwrap();
+    let engine = Engine::with_config(store(backend.clone()).await, config());
+    backend.text_delay_ms.store(600, Ordering::SeqCst);
+    *backend.first_slab_read.lock().unwrap() = None;
+    *backend.first_text_done.lock().unwrap() = None;
+    let answer = tokio::time::timeout(
+        Duration::from_secs(120),
+        engine.query("hybrid-tier", request),
+    )
+    .await
+    .expect("hybrid query timed out")
+    .unwrap();
+    assert_eq!(
+        serde_json::to_string(&reference.result).unwrap(),
+        serde_json::to_string(&answer.result).unwrap()
+    );
+    let slab = backend
+        .first_slab_read
+        .lock()
+        .unwrap()
+        .expect("the tier answers the vector half from slab reads");
+    let text = backend
+        .first_text_done
+        .lock()
+        .unwrap()
+        .expect("the text half reads its index");
+    assert!(
+        slab < text,
+        "the vector half's first slab read must not wait for the text reads to finish"
+    );
 }

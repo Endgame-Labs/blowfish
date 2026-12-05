@@ -123,15 +123,25 @@ impl OpenHint {
     fn wants_text(&self) -> bool {
         !self.text.is_empty() || !self.bm25.is_empty()
     }
-    /// A hybrid query's ANN half needs only the directory, so it must not wait for the BM25
-    /// term lookups (they finish a few hundred milliseconds later on a cold namespace).
-    fn splits_text(&self, dirs: &BTreeMap<String, bf_wal::SegmentFile>) -> bool {
+    /// A hybrid query's ANN half needs only the directory (or the tier that replaces it), so it
+    /// must not wait for the BM25 term lookups (they finish a few hundred milliseconds later on a
+    /// cold namespace). Same test as `warm`'s `by_dir`: a fully covering, usable recluster tier
+    /// answers for the segments, so a namespace with slabs and no segment directory splits too.
+    fn splits_text(
+        &self,
+        dirs: &BTreeMap<String, bf_wal::SegmentFile>,
+        tiers: &BTreeMap<String, Vec<bf_wal::SlabSet>>,
+        segments: &[bf_wal::Segment],
+        lineage: &[bf_wal::Lineage],
+    ) -> bool {
         !self.ann.is_empty()
             && !self.text.is_empty()
-            && self
-                .ann
-                .iter()
-                .all(|a| crate::upgrade::directory_file(dirs, a).is_some())
+            && self.ann.iter().all(|a| {
+                crate::upgrade::directory_file(dirs, a).is_some()
+                    || tiers
+                        .get(a)
+                        .is_some_and(|sets| tiers_cover_all(segments, lineage, sets))
+            })
     }
     pub(crate) fn for_request(
         request: &QueryRequest,
@@ -1042,7 +1052,8 @@ async fn catch_up_hinted_inner(
             let slabs = state.ann_tiers.clone();
             let lineage = state.lineage.clone();
             let schema = state.schema.clone();
-            if hint.splits_text(&dirs) {
+            let splits = hint.splits_text(&dirs, &slabs, &segments, &lineage);
+            if splits {
                 // The text half keeps warming behind the query: its reads are single-flighted
                 // with the query's own, so nothing is fetched twice.
                 let (hint, store, segments, text, dirs, slabs, schema) = (
@@ -1070,11 +1081,7 @@ async fn catch_up_hinted_inner(
                     .await
                 });
             }
-            let part = if hint.splits_text(&dirs) {
-                Part::WithoutText
-            } else {
-                Part::All
-            };
+            let part = if splits { Part::WithoutText } else { Part::All };
             // The ID speculation stops as soon as the confirmed tail shadows every requested ID.
             let spec = async {
                 let Some(q) = hint.id_lookup.as_deref() else {
