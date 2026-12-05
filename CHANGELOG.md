@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.134] - 2026-12-04
+
 ### Changed
 
 - **Cold BM25 `Sum` queries that ask for IDs only no longer read the documents file for their winners.** A `Sum` of BM25 clauses with no bonus or attribute term now hydrates without attribute columns, as a plain BM25 rank already did, and a segment of consecutive IDs computes the winners' IDs instead of reading them. On the NQ store (2.68M rows) on S3 in the same region, cold p50 fell from 68.2 to 21.8 ms (3.1×) and p90 from 191 to 140 ms for the title-and-text `Sum`, and hybrid cold p50 fell from 121.4 to 104.3 ms (1.16×), with identical IDs and `$dist` and warm throughput 1.015× and 1.04×. See [Round CB1](docs/benchmarks.md#round-cb1-cold-bm25-and-hybrid-first-answers-on-s3-profile-and-fix).
@@ -971,7 +973,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.133...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.134...HEAD
+[0.1.134]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.134
 [0.1.133]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.133
 [0.1.132]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.132
 [0.1.131]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.131
