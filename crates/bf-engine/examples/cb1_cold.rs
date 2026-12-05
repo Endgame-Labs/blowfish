@@ -36,6 +36,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         for b in bodies[&args[3]].as_array().unwrap().iter().take(count) {
             let request: QueryRequest = serde_json::from_str(b["body"].as_str().unwrap())?;
             let start = Instant::now();
+            let t0_us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_micros() as u64);
             let (response, d) = e.query_with_diagnostics("nq", request).await?;
             let ms = start.elapsed().as_secs_f64() * 1e3;
             let value = serde_json::to_value(&response)?;
@@ -52,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             println!(
                 "{}",
-                json!({"pass":pass,"ms":ms,"snapshot_ms":d.snapshot_elapsed.as_secs_f64()*1e3,
+                json!({"pass":pass,"t0_us":t0_us,"ms":ms,"snapshot_ms":d.snapshot_elapsed.as_secs_f64()*1e3,
                     "exec_ms":d.execution_elapsed.as_secs_f64()*1e3,"backend":stages})
             );
         }

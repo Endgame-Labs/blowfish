@@ -29975,3 +29975,54 @@ establish its cause.
 The instance ran for 0.58 hours, about $0.24 for compute, root storage, and
 the public IPv4 address. The temporary S3 prefix was emptied, and the
 instance, root volume, key pair, and security group were removed.
+
+## Round CR1 — Issue order cannot shorten the late cold rerank wave, so nothing shipped
+
+Question: if the exact-vector GETs of a late cold ANN query start in expected-slowest-first order, does the
+wave end sooner? The answer is no. Step 1's model says order moves the wave's end by at most 2%, below the
+10% bar, so I stopped there and changed no engine code.
+
+**Setup.** One on-demand m7i.2xlarge in us-west-2 (Ubuntu 24.04, release build with LTO off) read the frozen
+ANN-only NQ fixture (2,681,468 rows, 1,024-d f16 cosine, 32 slabs) from S3 in the same region, read-only. Three
+fresh processes each ran 100 distinct strong, IDs-only ANN queries (limit 10) from an empty disk cache. I
+analyzed queries 41–100 (172 waves in all, since a few queries had no exact-vector GETs). A temporary patch
+(`crates/bf-engine/examples/cr1_trace.patch`, not applied to the tree) added start time and first-byte time to
+the `BF_TRACE_READS` line, and `cb1_cold` now prints each query's start in microseconds. `cr1_wave.py` is the
+analysis. All three starts returned the same answer digest. The traced runs are slower than untraced ones
+(query p50 about 63 ms against CF3's 45 ms), which only lengthens the wave.
+
+**The wave.** Excluding bulk reads over 1 MiB, the main wave had a median of 30 GETs (p90 61), issued within
+2.5 ms (p90 4.4 ms) of each other. The wave ended at 47 ms (p90 129 ms) and the whole query took 63 ms (p90 148).
+Typical GETs were 16 KiB and took 25 ms, which equals their first-byte time to within a millisecond. Transfer
+time is about nothing.
+
+- **Does the slowest GET correlate with anything?** No. Within-wave Spearman correlation with duration:
+  size 0.17, issue rank 0.11, offset in the object 0.00. The slowest GET of a wave had a median size of 32 KiB
+  and sat at the 68th percentile of issue order. Per-object medians were 24 to 30 ms.
+- **What is slow?** 7.9% of GETs took 60 ms or longer (median 89 ms), and 55 of 172 waves had at least one.
+  Every one of them was a stall before the first byte, on a 16 KiB median read. That is S3's own latency tail.
+- **Is it the pool or a cap?** No. The wave holds 30 to 61 GETs against a fetch permit count of 512, and CF3
+  measured the longest permit wait at 0.059 ms. All GETs of a wave start within a few milliseconds of each
+  other, so there is no queue for order to reorder.
+
+**Model.** Each wave kept its measured per-GET durations and was reissued in a different order over its own
+measured issue slots.
+
+| Order | Median wave end (ms) | Mean gain over measured |
+| --- | ---: | ---: |
+| Measured | 47.1 | none |
+| Largest range first, then farthest offset first | 47.4 | 0.04 ms |
+| Oracle: longest duration first | 46.0 | 1.52 ms (2.1% of the median wave) |
+| Bound: every GET starts at once | 46.0 | same as the oracle |
+
+Even a perfect predictor gains 1.5 ms of a 66 ms mean wave. The brief's three related ideas (spreading GETs
+across slabs, Gray-code vector order, a 6-bit refined code) reduce the GET count or bytes rather than the order,
+and this trace says nothing about them.
+
+**Where a win would have to come from.** The tail is S3 first-byte stalls on small reads, hit by about one
+GET in twelve. `hedge.rs` already duplicates stragglers once 70% of a wave's siblings have finished (C24). A
+change to that policy, or fewer GETs per wave (fewer draws from the tail), would be the lever. Neither fits this
+round's scope, so I did not start either.
+
+The instance ran for well under an hour (about $0.15 of compute and storage). It, its root volume, the key pair,
+and the security group are deleted, and the round wrote nothing to the bucket.
