@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.136] - 2026-12-04
+
 ### Fixed
 
 - **Broad filtered ANN retries an over-budget warm-graph miss from a nearby eligible row.** The retry caps expansions at the first walk's beam width and reranks the shortlist exactly. See [Round F8](docs/benchmarks.md#round-f8-broad-filtered-vector-queries-at-10m-ec2).
@@ -983,7 +985,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.135...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.136...HEAD
+[0.1.136]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.136
 [0.1.135]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.135
 [0.1.134]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.134
 [0.1.133]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.133
