@@ -30030,3 +30030,216 @@ builds. The first walk came up short on at most 1 of 300 queries, so this is the
 recall when forced, not how often it fires. Retry time was a p50 of 433 to 535 µs without the
 bounds check and 447 to 577 µs with it, which is shared-VM noise; the check is two compares per
 beam node.
+
+## Round CF3 — The 3.8-second ANN start did not recur on a rebuilt fixture
+
+CF2 measured a roughly 2.6 s stall in one of queries 2–10. The rebuilt fixture produced
+no such stall, so this round could not identify the cause of CF2's slow mode. The
+connection-warmer and ANN-staging controls below did not justify a runtime change.
+
+**Setup.** One on-demand `m7i.2xlarge` in us-west-2, an 80 GiB gp3 root volume, and
+the same-region S3 bucket. The baseline was the CF2 merge (`b2a05ba`). The shared
+fixture supplied the 1,024-dimensional f16 corpus and query vectors. Its full-size
+namespace had no BM25 indexes, so CF3 rebuilt the hybrid layout from the same NQ
+vectors and the public NQ text. The final manifest held 2,681,468 rows in 17 segments
+and one 32-slab ANN tier covering the namespace. The writer stopped before the
+measured starts. Manifest verification read the pointer and the full generation before
+the sweep.
+
+Each arm had 20 read-only starts in ABBA order, with a new disk-cache directory per
+start. Each start ran 100 distinct strong, IDs-only queries and then replayed those
+100 warm. ANN requested 10 rows. Hybrid fused a 50-row BM25 leg and a 50-row ANN leg
+with RRF at limit 10. The `cb1_cold` release build followed CF2's protocol, with the
+blowfish release binary built separately for the loopback HTTP check. Both builds
+used LTO off, and each launch checked its executable's modification time.
+
+### Fresh-start latencies
+
+The first-10 columns take the sum within each start, then the percentile across
+starts. Late cold covers queries 41–100. Late and warm columns are medians of
+the per-start p50s.
+
+| Query | Arm | First p50 / p90 (ms) | First 10 p50 / p90 (ms) | Late cold p50 (ms) | Warm p50 (ms) |
+|---|---|---:|---:|---:|---:|
+| ANN, engine | Release | 169 / 218 | 1,117 / 1,433 | 45.3 | 9.9 |
+| ANN, engine | Traced | 189 / 237 | 1,129 / 1,348 | 50.9 | 10.3 |
+| Hybrid, engine | Traced | 419 / 467 | 2,001 / 2,195 | 72.1 | 10.7 |
+| Hybrid, engine | Traced, ANN staging disabled | 420 / 465 | 1,924 / 2,201 | 100.1 | 10.2 |
+| ANN, HTTP | Release | 157 / 204 | 1,045 / 1,280 | 44.5 | 10.6 |
+| ANN, HTTP | Release, connection warmer disabled | 185 / 209 | 1,086 / 1,261 | 44.0 | 10.8 |
+
+The 80 ANN starts ranged from 0.95 to 1.86 s for the first ten. The longest query
+among queries 2–10 was 323 ms for ANN and 357 ms for hybrid. Cold ordered IDs
+and distances were identical across arms for each query shape and driver. The HTTP
+replays also matched their cold responses. The hybrid digest matched CF2's. The
+ANN digest differed from CF2's on the rebuilt fixture.
+
+The hybrid control bypassed only ANN staging by placing a regular file at
+the run's `cache/ann-staging-v3` path. The block cache stayed enabled. Late cold
+hybrid went from 72 to 100 ms, or 0.72× the baseline speed. The first-10 p90 was
+flat. The HTTP control set the existing `BF_WARM_CONNECTIONS=0` override. Its first-query
+p50 rose from 157 to 185 ms, and its first-10 p90 improved by 1.01×. Median
+time from process launch to the first answer rose from 279 to 293 ms.
+
+### What the traces showed
+
+The temporary connector wrapped the ordinary S3 HTTP client before the retry
+loop consumed its responses. It captured attempt start, response headers, first
+body bytes, completion or cancellation, and status. The other inputs were
+`object_store` retry logs, TCP SYN and TLS ClientHello captures, the HTTP pool's
+reuse logs, per-query process CPU and I/O, cache byte counts, and 100 ms host
+samples of disk and ENA network counters. The benchmark disabled index work and
+recall sampling. The writer was stopped, and the manifest generation stayed
+fixed throughout the sweep.
+
+- **S3 responses.** The 60 traced starts saw 1,004,531 HTTP responses and 78,595
+  attempts canceled before headers. Every response was 200, 206, or 404. There
+  were zero 429s, 503s, transport errors, or logged retries. These starts give no
+  evidence for fresh-prefix SlowDown as the explanation for CF2's outliers.
+- **Connections and bandwidth.** Through query ten, a traced ANN start had a
+  median of 438 TLS ClientHellos and 2,609 idle-connection checkouts, including
+  the 256 startup warmer HEADs. The capture saw a median of 382 DNS packets
+  through query ten. No warmer refresh started in that interval. The inbound
+  ENA allowance counter rose in all 60 traced starts. The median increase was
+  85,155 packets for ANN, 99,911 for
+  hybrid, and 21,293 with hybrid staging disabled. Packet-rate, link-local,
+  and tracked-connection allowance counters stayed level. ENA counts packets
+  queued or dropped at the allowance and does not report remaining burst
+  credits. Bandwidth pressure was therefore present even in the fast mode.
+- **CPU, disk, and waits.** Through query ten, traced ANN used a median of
+  3.68 CPU-seconds across threads, including the tracer and background work.
+  The code stage transferred about 493 MB in a typical staged start, and
+  hybrid read a median of 96 MB from the disk tier in its first ten queries.
+  The longest instrumented fetch-permit wait was 0.059 ms, and the longest
+  block-cache lookup was 67 ms.
+
+**Hybrid snapshot.** The normal traced snapshots ranged from 122 to 224 ms,
+with a median of 168 ms. The staging-disabled range was 129 to 220 ms. In
+the 122 ms sample, the full manifest GET returned headers at 49 ms and ended
+at 53 ms, and the last shared document-footer range ended at 121 ms. In the
+224 ms sample, the same manifest GET returned headers at 107 ms and ended
+at 114 ms, and the last footer ended at 223 ms. Both snapshots fetched
+5.22 MB of footers while the detached text path was also reading. One of the
+staging-disabled snapshots also waited until 219 ms for its final footer.
+The larger 458 ms snapshot from CF2 did not recur, so these timings do not
+establish its cause.
+
+The instance ran for 0.58 hours, about $0.24 for compute, root storage, and
+the public IPv4 address. The temporary S3 prefix was emptied, and the
+instance, root volume, key pair, and security group were removed.
+
+## Round CR1 — Issue order cannot shorten the late cold rerank wave, so nothing shipped
+
+Question: if the exact-vector GETs of a late cold ANN query start in expected-slowest-first order, does the
+wave end sooner? The answer is no. Step 1's model says order moves the wave's end by at most 2%, below the
+10% bar, so I stopped there and changed no engine code.
+
+**Setup.** One on-demand m7i.2xlarge in us-west-2 (Ubuntu 24.04, release build with LTO off) read the frozen
+ANN-only NQ fixture (2,681,468 rows, 1,024-d f16 cosine, 32 slabs) from S3 in the same region, read-only. Three
+fresh processes each ran 100 distinct strong, IDs-only ANN queries (limit 10) from an empty disk cache. I
+analyzed queries 41–100 (172 waves in all, since a few queries had no exact-vector GETs). A temporary patch
+(`crates/bf-engine/examples/cr1_trace.patch`, not applied to the tree) added start time and first-byte time to
+the `BF_TRACE_READS` line, and `cb1_cold` now prints each query's start in microseconds. `cr1_wave.py` is the
+analysis. All three starts returned the same answer digest. The traced runs are slower than untraced ones
+(query p50 about 63 ms against CF3's 45 ms), which only lengthens the wave.
+
+**The wave.** Excluding bulk reads over 1 MiB, the main wave had a median of 30 GETs (p90 61), issued within
+2.5 ms (p90 4.4 ms) of each other. The wave ended at 47 ms (p90 129 ms) and the whole query took 63 ms (p90 148).
+Typical GETs were 16 KiB and took 25 ms, which equals their first-byte time to within a millisecond. Transfer
+time is about nothing.
+
+- **Does the slowest GET correlate with anything?** No. Within-wave Spearman correlation with duration:
+  size 0.17, issue rank 0.11, offset in the object 0.00. The slowest GET of a wave had a median size of 32 KiB
+  and sat at the 68th percentile of issue order. Per-object medians were 24 to 30 ms.
+- **What is slow?** 7.9% of GETs took 60 ms or longer (median 89 ms), and 55 of 172 waves had at least one.
+  Every one of them was a stall before the first byte, on a 16 KiB median read. That is S3's own latency tail.
+- **Is it the pool or a cap?** No. The wave holds 30 to 61 GETs against a fetch permit count of 512, and CF3
+  measured the longest permit wait at 0.059 ms. All GETs of a wave start within a few milliseconds of each
+  other, so there is no queue for order to reorder.
+
+**Model.** Each wave kept its measured per-GET durations and was reissued in a different order over its own
+measured issue slots.
+
+| Order | Median wave end (ms) | Mean gain over measured |
+| --- | ---: | ---: |
+| Measured | 47.1 | none |
+| Largest range first, then farthest offset first | 47.4 | 0.04 ms |
+| Oracle: longest duration first | 46.0 | 1.52 ms (2.1% of the median wave) |
+| Bound: every GET starts at once | 46.0 | same as the oracle |
+
+Even a perfect predictor gains 1.5 ms of a 66 ms mean wave. The brief's three related ideas (spreading GETs
+across slabs, Gray-code vector order, a 6-bit refined code) reduce the GET count or bytes rather than the order,
+and this trace says nothing about them.
+
+**Where a win would have to come from.** The tail is S3 first-byte stalls on small reads, hit by about one
+GET in twelve. `hedge.rs` already duplicates stragglers once 70% of a wave's siblings have finished (C24). A
+change to that policy, or fewer GETs per wave (fewer draws from the tail), would be the lever. Neither fits this
+round's scope, so I did not start either.
+
+The instance ran for well under an hour (about $0.15 of compute and storage). It, its root volume, the key pair,
+and the security group are deleted, and the round wrote nothing to the bucket.
+
+## Round CH1 — The hedge already fires on the rerank wave's stalls, and a duplicate rarely beats them, so nothing shipped
+
+Question: does the straggler hedge miss the S3 first-byte stalls in a late cold ANN query's rerank wave, so that
+a better trigger would cut the wave's p90 by 1.15× or more for at most 15 percent extra GETs? No. The hedge
+fires on these reads at about the delay a model says is best, and the stalls it fires on are shared by the
+duplicate. The brief's stop rule applies, so no engine code changed.
+
+**Setup.** One on-demand m7i.2xlarge in us-west-2 (Ubuntu 24.04, release build with LTO off) read the frozen
+NQ fixture (2,681,468 rows, 1,024-d f16 cosine, 32 slabs) from S3 in the same region, read-only, and wrote nothing.
+Each start was a fresh `cb1_cold` process with an empty disk cache running 100 distinct strong, IDs-only ANN
+queries (limit 10). I analyzed queries 41–100, and the wave is the `ann.*` GETs of at most 1 MiB. All starts
+returned one answer digest. Tracing used `cr1_trace.patch` plus `ch1_win_trace.patch` (which prints which attempt
+won; neither is applied to the tree). `ch1_hedge.py` and `ch1_model.py` are the analysis. Three starts ran with
+`BF_HEDGE_BUDGET=0` (the raw durations) and three with the default, interleaved, and four more traced the winners.
+
+**Does the hedge fire? Yes, at about the right time.**
+
+| Measure (late cold wave, hedge on) | Value |
+|---|---:|
+| Wave GETs hedged | 9.5 to 12.3% (the budget is 15%) |
+| Delay before the duplicate | 32 ms p50, 37 ms p90 (the wave's p70 latency plus the re-check tick) |
+| Duplicate sent by the timer instead of the siblings | 0% |
+| Last read of each of the 25 worst waves | hedged, in all 25, at 26 to 55 ms |
+| Late cold query p50 / p90, hedge off | 71 / 135, 56 / 112, and 49 / 124 ms (three starts) |
+| Late cold query p50 / p90, hedge on | 62 / 120, 58 / 93, and 48 / 70 ms (three starts) |
+
+**Does the duplicate win? Rarely.** Of 1,070 hedged wave reads, the duplicate won 157 (15%). Of the 316 that still
+took 60 ms or more, it won 100 (32%). When it did win, its own duration was 28 ms at p50 but 51 at p75 and 77 at
+p90, against 24, 28, and 32 ms for an ordinary GET. A primary that stalls past 60 ms is usually stalled alongside
+its duplicate, so the stalls are not independent per request. They arrive in bursts: waves had 10, 18, and 44 slow
+reads at once, and in a 29-GET wave 13 reads ended between 82 and 119 ms. That is a slow stretch of the path, not one
+unlucky GET, and hedging it is the amplification the brief wants avoided.
+
+**Model.** The hedge-off waves kept their measured issue times and durations (177 waves, 6,437 GETs, pooled
+GET p50 24.4 ms, p75 28.0, p90 32.2, p99 81). A read still running at delay `h` got a duplicate whose duration is a
+random draw of one of its own wave's durations (correlated, the harsher case). Without a hedge the wave ends at
+53.1 ms p50 and 112.9 ms p90.
+
+| Trigger | Extra GETs | Wave end p50 / p90 (ms) |
+|---|---:|---:|
+| Fixed 60 ms | 2.0% | 53.1 / 93.7 |
+| Fixed 40 ms | 5.0% | 53.1 / 78.6 |
+| Fixed 35 ms | 6.6% | 53.1 / 74.6 |
+| **Fixed 32 ms (about what main fires at)** | **10.7%** | **53.1 / 72.4** |
+| Fixed 30 ms (store p75 is 28 ms) | 16.2% | 53.1 / 70.3 |
+| Fixed 28 ms | 24.8% | 53.1 / 69.0 |
+| Fixed 25 ms (the wave's own p50) | 44.7% | 52.0 / 66.7 |
+| Every GET twice from the start | 100% | 38.9 / 55.2 |
+
+Within the 15 percent budget the best trigger is the one main already has: moving from 32 ms to 30 ms gains 3
+percent of p90 and costs 5 points of budget, and the wave's own p50 or the store's running p50 gains 8 percent for
+45 to 50 percent extra GETs. Even sending every GET twice gains 1.31× at p90 and nothing at p50 before the cost. The
+model is also optimistic for main's real policy, which reached a measured wave-end p90 of 95.6 ms (p50 55.0) against
+the model's 72.4, because real duplicates are slower than a draw from the wave. So no trigger change can reach the bar,
+and the existing hedge already captures most of what is there: the wave's p90 falls from 112.9 to 95.6 ms, and the
+late cold query p90 by about 1.3× in these starts.
+
+**What this rules out.** A better trigger quantile, a store-wide p50 or p75 trigger, and a timer for small reads
+all sit on the curve above. The remaining tail is correlated S3 or network slowness within a wave (reads of one
+wave stalled together), so the only levers left are fewer GETs per wave (fewer draws from the tail) or reading
+from more than one path at once, and neither belongs to a trigger change. I did not start either.
+
+**Cost.** The instance ran about 1.3 hours (about $0.45 of compute, volume, and address). The instance, its
+volume, the key pair, and the security group are deleted, and `tmp/ch1/` was never written.
