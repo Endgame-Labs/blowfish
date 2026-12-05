@@ -4,8 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.138] - 2026-12-05
+
 ### Fixed
 
+- A query that is cancelled (a speculative run that the real query outran, or a dropped request) no longer leaves its fan-out threads running: the per-segment shares of a multi-segment `Sum`, the per-segment fan-out, and the request-scoped recall query now stop at their next await when the caller goes. Before, those threads kept their CPU past the query's worker permit, and one that outlived its runtime could hang its shutdown.
 - Strong ID-only ANN queries fall back to the general search before probing the WAL when the warm graph is unavailable. On NQ at 8 GiB, median strong p50 fell from 20.38 to 12.13 ms and throughput rose from 726 to 1,167 queries/s at 16 clients, with one WAL HEAD per query and identical ordered rows. See [Round SP1](docs/benchmarks.md#round-sp1).
 
 ### Changed
@@ -1003,7 +1006,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.137...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.138...HEAD
+[0.1.138]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.138
 [0.1.137]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.137
 [0.1.136]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.136
 [0.1.135]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.135

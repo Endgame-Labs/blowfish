@@ -1785,7 +1785,7 @@ impl Engine {
             .await
             .map_err(segment::index_error)?;
         let runtime = tokio::runtime::Handle::current();
-        query_worker::block_on_guarded(runtime, async move {
+        query_worker::block_on_owned(runtime, async move {
             let _permit = permit;
             read_cache::scope(context, query::recall(&engine, &ns, request)).await
         })

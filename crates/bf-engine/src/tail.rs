@@ -902,25 +902,48 @@ mod tests {
         }
     }
 
+    /// How long the concurrent tail test may go without finishing one consistency point.
+    const STALL_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
     /// Score the optimized and exhaustive plans from exactly the same captured snapshot
     /// while a writer replaces, patches, and deletes rows and an indexer publishes segments.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_tail_queries_equal_the_same_snapshot_reference() {
         use crate::*;
-        tokio::time::timeout(std::time::Duration::from_secs(180), async {
-            for metric in [DistanceMetric::CosineDistance, DistanceMetric::EuclideanSquared] {
-                for (dimensions, count, updates, rounds) in [(17, 192, 8, 32), (65, 4096, 2304, 8)] {
+        // The writer and the evaluators step in lock-step over channels, so the test needs no
+        // timing. Only a stall (no consistency point evaluated for a whole window) fails it: a
+        // total wall-clock cap failed it whenever a loaded host was merely slow.
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let body = async {
+            for metric in [
+                DistanceMetric::CosineDistance,
+                DistanceMetric::EuclideanSquared,
+            ] {
+                for (dimensions, count, updates, rounds) in [(17, 192, 8, 32), (65, 4096, 2304, 8)]
+                {
                     for dtype in [format!("[{dimensions}]f32"), format!("[{dimensions}]f16")] {
-                        let store = Storage::open(&bf_storage::StorageConfig { url:"memory://".into(), ..Default::default() }).await.unwrap();
-                        let config = EngineConfig { indexing:false, recall_sample_rate:0.0, lease_duration:std::time::Duration::ZERO, ..Default::default() };
+                        let store = Storage::open(&bf_storage::StorageConfig {
+                            url: "memory://".into(),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                        let config = EngineConfig {
+                            indexing: false,
+                            recall_sample_rate: 0.0,
+                            lease_duration: std::time::Duration::ZERO,
+                            ..Default::default()
+                        };
                         let engine = Engine::with_config(store.clone(), config.clone());
-                        let row = move |id: u64, step: u64| json!({"id":id,"group":id%4,"version":step,
-                            "vector":(0..dimensions).map(|d| match d { 0=>1.0, 1=>((id%17) as f32+1.0+step as f32/97.0)/16.0, _=>d as f32*0.001 }).collect::<Vec<_>>()});
+                        let row = move |id: u64, step: u64| {
+                            json!({"id":id,"group":id%4,"version":step,
+                            "vector":(0..dimensions).map(|d| match d { 0=>1.0, 1=>((id%17) as f32+1.0+step as f32/97.0)/16.0, _=>d as f32*0.001 }).collect::<Vec<_>>()})
+                        };
                         engine.write("tail", serde_json::from_value(json!({"schema":{"vector":{"type":dtype}},"distance_metric":metric,
                             "upsert_rows":(0..count).map(|id|row(id,0)).collect::<Vec<_>>() })).unwrap()).await.unwrap();
-                        engine.index_namespace("tail",true).await.unwrap();
+                        engine.index_namespace("tail", true).await.unwrap();
                         let writer = engine.clone();
-                        let (ready,mut steps) = tokio::sync::mpsc::channel(1);
+                        let (ready, mut steps) = tokio::sync::mpsc::channel(1);
                         let proceed = Arc::new(tokio::sync::Notify::new());
                         let next = proceed.clone();
                         let task = tokio::spawn(async move {
@@ -930,7 +953,9 @@ mod tests {
                                     "deletes":[count-64+step%32],
                                     "patch_rows":[{"id":count-32+step%32,"version":step+100}]
                                 })).unwrap()).await.unwrap();
-                                if step%5==0 { writer.index_namespace("tail",true).await.unwrap(); }
+                                if step % 5 == 0 {
+                                    writer.index_namespace("tail", true).await.unwrap();
+                                }
                                 ready.send(step).await.unwrap();
                                 next.notified().await;
                             }
@@ -960,12 +985,28 @@ mod tests {
                                     assert_eq!(actual,reference);
                                 }
                                 tokio::task::yield_now().await;
+                                progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                         }).await;
                         task.await.unwrap();
                     }
                 }
             }
-        }).await.expect("concurrent tail regression timed out");
+        };
+        let stalled = async {
+            let mut seen = u64::MAX;
+            loop {
+                tokio::time::sleep(STALL_WINDOW).await;
+                let now = progress.load(std::sync::atomic::Ordering::Relaxed);
+                if now == seen {
+                    return;
+                }
+                seen = now;
+            }
+        };
+        tokio::select! {
+            () = body => {}
+            () = stalled => panic!("no consistency point was evaluated for {STALL_WINDOW:?}: the writer and the evaluators are stuck"),
+        }
     }
 }
