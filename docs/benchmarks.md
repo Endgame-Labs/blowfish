@@ -29585,3 +29585,153 @@ need the leaf boundaries passed down to the cache and cache memory for bytes the
 later round finds a wave that waits on request count, `fetch_exact_group` in `bf-storage` is where it would go.
 
 The temporary prefix, the instance, its volume, the key pair, and the security group are deleted.
+
+## Round CF2 — A tiered hybrid query held its vector half behind the text warm-up, and a first query paid for the handshakes
+
+Question: can the first cold query after a start lose some of its chain of dependent S3 round trips? Two changes
+did, and both are in. On the NQ store, the first hybrid query is 1.30 to 1.46 times faster at p50 across four paired
+runs (the 20-start run is below), with identical answers. The first ANN query is 1.18 to 1.26 times faster, which
+misses the 1.25 times bar in two of three runs, so it is not a claim. The bar needs one of the two shapes, and hybrid
+clears it with p90 and the warm rows level. Late cold ANN did not move (1.03 times), because it is one exact-rerank
+wave and neither change touches it. The bucket format does not change, and nothing new is speculated.
+
+**Setup.** One on-demand m7i.2xlarge in us-west-2 (86 minutes, about $0.60 with its volume). I rebuilt the NQ store
+with `bench/hybrid/load.py` (2,681,468 rows, 1,024-d f16 cosine, BM25 on `title` and `text`) into a temporary
+prefix; the auto-recluster installed 32 slabs in 108 s and compaction then merged the covered segments, so the
+manifest lists a tier and no segment directory. Each run is a fresh `cb1_cold` process on an empty disk cache, with
+100 distinct queries cold and then warm, as in CF1. Ten or twenty starts per arm alternate, with the arm order reversed
+each round. Each arm is its own release build of the `cb1_cold` example (the engine and storage crates link in, so the
+arm's source is what runs), with debug information and LTO off; I checked each binary's timestamp before every run.
+`cf2_first.py` is CF1's driver plus the open time. Answer digests were identical in every start of every arm:
+`b8828a6093beec8d` for hybrid and `824700bb865f3efe` for ANN, the same as CF1's.
+
+### The chain of the first query, traced (`BF_TRACE_STAGES` and `BF_TRACE_READS`)
+
+**First ANN query, main** (the first trace after the store was written, 623 ms; times are ms from the start of the
+query).
+
+| Stage | Fetches | Waits on | Time |
+|---|---|---|---|
+| 1. Snapshot | compact manifest (14 KB), the slab-directory hint (2.77 MB; a probe for the paged hint finds none), the WAL listing, all at once | a TLS handshake per connection, since the pool is cold | 0 to 196 (the manifest took 112, the hint 184) |
+| 2. Leaf scan | about 190 ranged GETs (24 MB) of codes and clusters, started speculatively the moment the hint lands | stage 1 | 222 to 408 |
+| 3. Exact rerank | about 100 ranged GETs | the scan (an early part starts at 366) | 409 to 595 |
+| 4. Hydrate | ID and document footers | stage 3 | 604, done at 623 |
+
+Two lineage maps and the WAL tail (216 to 263) run beside stage 2 and are off the critical path. With a connection
+pool that was already warm (the same query after a 2.5 s pause), stage 1 took 61 ms instead of 196 and the whole
+first query 267 ms. A GET of the 2.77 MB hint over a warm connection takes 37 to 46 ms (boto3, 25 reads), and four
+parallel ranges take the same 41, so splitting the hint would not help: the cost in stage 1 is the handshake, not
+the bytes. That is the first floor this round removes.
+
+**First hybrid query, main** (pool warm, 729 ms; BM25 over `text` fused with the vector leg).
+
+| Stage | Fetches | Waits on | Time |
+|---|---|---|---|
+| 1a. Manifest pointer | `manifest-latest` (small) | handshake | 1 to 28 |
+| 1b. Full manifest | the generation file (0.6 MB), because BM25 needs the text headers | 1a | 29 to 118 |
+| 2. Snapshot warm-up | the WAL tail (125 to 140), the slab directory (2.8 MB, 144 to 191), the text index (197 GETs, 64.6 MB, 144 to 378, about 276 MB/s), text statistics (3.4 MB), and 17 document footers | 1b | returns at **378**, when every part is done |
+| 3a. Vector leg | leaf scan 415 to 528, rerank 500 to 568 | stage 2 | 415 to 568 |
+| 3b. Text leg | posting reads 435 to 676 over three rounds | stage 2 | to 685 |
+| 4. Winners' IDs | 17 tiny `text-keys` GETs | 3b | 690 to 728 |
+
+The vector leg only needs the slab directory (stage 2 had it at 191 ms), but the snapshot waited for the 64 MB text
+wave, which is bandwidth-bound rather than floor-bound. `OpenHint::splits_text` already held the text half back
+behind the query, "so the ANN half must not wait for the BM25 term lookups", but it required a segment ANN
+directory in the manifest. A namespace whose recluster tier covers every segment has none, so every tiered hybrid
+query took the non-split path. That is the second floor.
+
+**Late cold ANN** (CV1): one dependent wave of exact-vector reads after a local scan, about 43 ms of the 58. Nothing
+to remove without reading fewer rows, which the CV1 recall gates ruled out.
+
+### What changed
+
+1. **`Storage::open` starts the connection warmer before the bucket checks, not after.** The pool of idle
+   connections is the same size (`warm_connections`, 256 by default, and the existing sizer), but its handshakes now
+   overlap the format check and the write probe, and anything else the caller does while opening. A first query that
+   follows finds its connections made. The warmer's lifetime now hangs off a token the store owns instead of a weak
+   reference to the store, so it still stops when the store is dropped. It costs open time: `open_ms` rose by 3 ms
+   (hybrid run) and by 21 ms (ANN run) at the median, so `open` plus the first query is the fair total (below).
+2. **A hybrid query splits its text half from its vector half whenever a fully covering tier answers for the
+   segments**, as it already did when a segment directory did (`splits_text` now uses the test `warm` already uses
+   for `by_dir`). Test: `hybrid_vector_half_does_not_wait_for_text_warming_on_a_tiered_namespace` builds a tier-only
+   namespace (compaction drops the directory), slows every text read by 600 ms, and asserts the first slab read begins
+   before the first text read ends and the answer equals an undelayed reader's. It fails on the old code. A storage
+   test, `the_pool_warms_while_the_store_opens`, holds the format listing for 300 ms and asserts all the warmer's
+   HEADs were issued by the time `open` returns.
+
+### Results (medians across starts; the p90 after the slash is across starts)
+
+20 fresh starts per arm, main against the candidate (both changes):
+
+| Shape | Arm | First query ms | Open + first ms | Cold p50 / p90 ms | Late (41 to 100) p50 ms | Warm p50 ms | First query GETs / MB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Hybrid | main | 728 / 813 | 793 | 72.6 / 146.4 | 68.7 | 9.9 | 598 / 130.7 |
+| Hybrid | CF2 | **560 / 658** | 625 | 72.3 / 149.1 | 67.3 | 10.0 | 596 / 130.7 |
+| ANN | main | 294 / 352 | 357 | 51.6 / 88.4 | 49.0 | 10.0 | 62 / 10.8 |
+| ANN | CF2 | **245 / 306** | 340 | 49.8 / 95.2 | 47.5 | 9.4 | 55 / 9.5 |
+
+Hybrid is 1.30 times faster at p50 and 1.23 times at p90, open plus first 1.27 times. ANN is 1.20 times at p50, 1.15
+times at p90, and only 1.05 times on open plus first, because part of its gain is the same handshake work moved into
+`open`. In a real server the pool starts warming at process start, so a request that arrives right at start gets less
+than the first-query column shows and one that arrives after the open gets all of it. The GET and byte counts do not
+change: nothing new is fetched, speculative or not.
+
+Other runs of the same pair, each with its own fresh starts and arm builds:
+
+| Run | Starts | Hybrid first ms, main to CF2 | ANN first ms, main to CF2 |
+|---|---:|---|---|
+| A | 10 | 733 to 504 (1.46 times) | 320 to 254 (1.26 times) |
+| B (the four-arm run below) | 10 | 726 to 512 (1.42 times) | 305 to 258 (1.18 times) |
+| C (above) | 20 | 728 to 560 (1.30 times) | 294 to 245 (1.20 times) |
+| D (against a third variant) | 10 | 662 to 509 (1.30 times) | not run |
+
+**Which change does what** (run B, 10 starts per arm, medians; "split" is main plus only change 2, and "warm pool" is
+main plus only change 1):
+
+| Shape | main | split only | warm pool only | both |
+|---|---:|---:|---:|---:|
+| Hybrid first query ms | 726 | 561 | 662 | 512 |
+| ANN first query ms | 305 | 292 | 225 | 258 |
+
+For hybrid the split does most of the work (1.29 times alone) and the warm pool adds a little (1.10 times alone,
+1.42 times together). For ANN only the warm pool can matter: the split arm runs the same code as main for a vector-only
+query, and its 292 against main's 305 and the both-arm's 258 against the pool-only arm's 225 are the noise of this
+measurement, about 10 percent between identical code paths. That noise is why I report ANN as a range and do not
+claim it.
+
+### Cautions
+
+- **The warm and cold rows are level, within that noise.** Hybrid warm p50 9.9 to 10.0 ms (0.99 times) in run C. Run
+  A had 9.9 to 10.6 ms and run B 10.1 to 10.3 ms, and one-client warm p50 across starts spans 8 to 14 ms in every arm.
+  Warm queries run the same code as before. Cold p90 per start moved from 88 to 95 ms for ANN in run C and from 90 to
+  79 and from 93 to 88 ms in runs B and A, so it varies by more than the effect.
+- **The snapshot is still sometimes slow after the split.** In four back-to-back pairs the CF2 snapshot took 126, 186,
+  235, and 458 ms, against 283 to 439 for main. In the traced slow sample, 15 small document-footer reads (4.4 MB)
+  finished at 399 ms behind the 64 MB text wave on the instance's network, and the snapshot waited for them. I
+  tried moving those footers into the detached text half (a third arm, run D): the first query was 518 ms against 509
+  for the candidate, a tie, so I did not keep it, and I have not confirmed the cause.
+- **`first10` is not a result here.** The sum of queries 1 to 10 is bimodal in every arm, including arms with identical
+  ANN code (about 1.2 s or about 3.8 s, a stall of about 2.6 s in one of queries 2 to 10). In run B's ANN pairs, 5 of
+  10 starts were fast for main, 1 for the candidate, 2 for the split-only arm (which runs main's ANN code), and 2 for
+  the pool-only arm, so the split is chance and not an effect. I could not explain the stall in this round. It
+  showed on a store written that day, so S3 slowing a fresh prefix is the first suspect. CF1 did not see it (1.2 s).
+
+### Floors that remain, and what I did not do
+
+- **Hybrid: the two dependent manifest GETs** (pointer, then the 0.6 MB generation file, 118 ms together). Folding the
+  full manifest into the pointer would make every reader's pointer 40 times larger, and the generation number is not
+  known to fetch both at once. A new optional object (a full-manifest sidecar) is the other way, and it costs a 0.6 MB
+  PUT per publication.
+- **Hybrid: the vector leg's own speculation.** A lone ANN query starts its leaf reads when the directory hint lands.
+  A hybrid query's `OpenHint` carries no vector, so the leaves start after the snapshot. Starting them from the leg's
+  vector would cut the leaf wave out of the hybrid critical path, but the text leg ends later, so it needs the
+  text side first.
+- **Hybrid: the 64 MB text wave.** It is bandwidth-bound at about 276 MB/s, and the query reads another 25 MB after
+  it. Reading fewer bytes of posting lists in the warm-up is the next lever for BM25 and hybrid, and it is in
+  `bf-text`.
+- **Hybrid: a wasted 1.4 MB.** A tiered namespace still fetches the segment-directory hint beside the manifest, and
+  never uses it.
+- **ANN: the leaf and exact waves** stay at about 100 ms each; they are first-byte floors of a cold random range in a
+  large object (CF1 measured 110 ms), not request counts.
+
+The temporary prefix, the instance, its volume, the key pair, and the security group are deleted.
