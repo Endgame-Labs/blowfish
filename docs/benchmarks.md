@@ -30243,3 +30243,48 @@ from more than one path at once, and neither belongs to a trigger change. I did 
 
 **Cost.** The instance ran about 1.3 hours (about $0.45 of compute, volume, and address). The instance, its
 volume, the key pair, and the security group are deleted, and `tmp/ch1/` was never written.
+
+## Round BS1: raising boosted BM25's `k`th lower bound to its true value does not make it cheaper, so nothing shipped
+
+**Hypothesis (Neon).** Boost runs at 359 q/s and 65.0 M instructions per query, plain BM25 at 525 q/s and 51.5 M (PL3). `SharedRound` seeds the `k`th lower bound `L` only from Stage 1's title top rows, so
+it never sees the boost, and `dear_floor` subtracts the largest `popularity` boost from the text clause's floor. Stage 3 would then open too many windows. The step-1 test: give Stage 3 the *true* `k`th
+boosted total as `L` (an oracle, the best any real seed could do) and see whether instructions fall by 1.25 times or more. If not, stop.
+
+**Setup.** Main at `24fd4e7` (v0.1.137) plus a cargo feature `bs1-oracle` in `bf-engine` that was never in a default build and is not kept (the patch is described below). The store is the H5 text-only NQ store
+(`bench/h5/load_text.py`, 2,681,468 rows, `popularity` 0 to 99, so the boost is at most 4.95), loaded in 89 s into a local file store by one server, which left 26 segments (63 to 107 thousand rows each). A release server pinned
+to cores 0 to 5 in an 8 GiB scope, the first 100 NQ test queries (`id` only), 16 clients, 5 reps per pass, 3 timed passes after a warm-up, medians, `perf stat` instructions and cycles on the server PID.
+ABBA over four fresh server starts (main, oracle, oracle, main). The load average on the shared VM was 11 to 20, so q/s is not the signal; instructions are.
+
+The oracle recorded each query's top-`k` totals when a staged round was accepted, and on the next run of the same query used the `k`th of them as `L` in `dear_floor` (`max(L, L*)`). A first version added the recorded totals
+to `round.totals` instead; those rows are mostly already in it, so a row counted twice pushed the `k`th above the true one and made `L` invalid (the query then fell down the ladder at 30 times the CPU). Hooks also counted Stage 3's
+window decisions (`gate.keeps` calls and keeps) per round.
+
+**Result (millions of instructions, then cycles, per query; ratio main over oracle):**
+
+| Shape | Limit | main | oracle | Instruction ratio | Cycle ratio |
+|---|---:|---:|---:|---:|---:|
+| Boost | 10 | 63.6 / 53.0 | 62.1 / 50.8 | **1.02** | 1.04 |
+| Boost | 50 | 94.6 / 78.9 | 81.5 / 70.9 | **1.16** | 1.11 |
+| BM25 | 10 | 49.4 / 39.2 | 48.8 / 40.0 | 1.01 | 0.98 |
+| BM25 | 50 | 59.2 / 51.5 | 55.5 / 48.4 | 1.07 | 1.06 |
+
+Main's boost numbers match PL3's (63.6 and 94.6 M against 65.0 and 89.2). The digests of the 100 answers (`id` and `$dist`) are identical in both arms in every cell.
+
+**What the logs say (1 client, 100 queries, `k` 10 and 50).**
+
+| `k` | Mean `L`, main | Mean `L*` | Mean `dear_floor`, main / oracle | Stage 3 window decisions, main / oracle | Windows kept, main / oracle |
+|---:|---:|---:|---:|---:|---:|
+| 10 | 37.32 | 37.65 | 23.11 / 23.45 | 796,713 / 323,740 | 225,248 / 70,709 |
+| 50 | 29.41 | 30.35 | 15.21 / 16.15 | 3,026,864 / 1,809,738 | 864,486 / 477,343 |
+
+- **`L` is already within 1 to 3 percent of the true `k`th total** (37.3 against 37.65 at `k` 10). Stage 1 and 2 totals include the real boost, so there is little left for a better seed to find. The brief's second kill
+  (a seed that lifts `L` by under half of `L* - L`) cannot be met by anything better than the oracle either.
+- **The oracle does cut Stage 3's windows** (3.1 times fewer kept at `k` 10, 1.8 times at `k` 50), but the instructions barely move (1.02 and 1.16 times). The windows that the true `L` closes are cheap ones: the cost of boost over
+  BM25 (about 14 M instructions at `k` 10, 35 M at `k` 50) is not Stage 3's scoring. I did not resolve where it sits; a `perf record` of both shapes was taken but the symbols were not demangled, so I have no ranked table to report.
+- **The bound that costs is `max popularity`, not `L`.** Even with the true `L`, `dear_floor` is `L` minus the largest boost's slack (23.45 against `L*` of 37.65 at `k` 10, because the title clause's own floor and the boost
+  share what is left), and a window keeps if `cap + bound + 4.95 >= L`. Neon's own kill line names this case (the global maximum would have to be peeled). Per-window or per-value-range boost bounds would need a format change
+  or a per-segment sorted-by-popularity structure, and I did not try them.
+
+**Verdict.** Killed at step 1: the oracle gives 1.02 times (`k` 10) and 1.16 times (`k` 50) in instructions, under the 1.25 times bar and far under the 1.30 times q/s the round needed. No code shipped and the EC2 step was not
+started (no AWS use, no bucket prefix). A better `L` seed for boost is not worth building; the remaining boost gap lies elsewhere in the staged path (the per-row `total` evaluation, hydration of boosted candidates, and the 14 M
+fixed instructions boost adds even at `k` 10) and needs a profile with symbols first. The local store and server are deleted.
