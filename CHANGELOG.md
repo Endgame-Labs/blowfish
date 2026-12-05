@@ -12,8 +12,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
-- **Warm graphs can start building sooner.** The gate estimates CPU per row per dimension from the last build for the same namespace and attribute, with a floor of half the prior. The forecast horizon grows with the age of the observed query rate. See [Round GH1c](docs/benchmarks.md#round-gh1c-fixes-to-the-review-of-gh1-and-gh1b-warm_graph).
-- **Hybrid ANN keeps a separate exact-vector working set for wider shortlists.** Sparse compiled tiers reserve space on demand, account for outstanding views, and preserve the general-cache share as they grow. See [Round HY1](docs/benchmarks.md#round-hy1--the-wide-nq-hybrid-vector-leg-lost-its-compiled-ann-path-after-the-vector-pass).
+- **Warm graphs can start building sooner.** The gate estimates CPU per row per dimension from the last build for the same namespace and attribute, with a floor of half the prior. The forecast horizon grows with the age of the observed query rate. On the ARM comparison, the NQ graph reached usable in 585 seconds versus 803 seconds on main. See [Round VX2](docs/benchmarks.md#round-vx2--sf5-gh1c-and-hy1b-on-arm).
+- **Hybrid ANN keeps a separate exact-vector working set for wider shortlists.** Sparse compiled tiers reserve space on demand, account for outstanding views, and preserve the general-cache share as they grow. Hydrated NQ throughput rose 2.07× with strong consistency and 2.10× with eventual consistency. See [Round VX2](docs/benchmarks.md#round-vx2--sf5-gh1c-and-hy1b-on-arm).
 
 ## [0.1.137] - 2026-12-04
 

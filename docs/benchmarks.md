@@ -27800,7 +27800,7 @@ best engine's, or its p50 is above twice. The ranking follows PL3. "Best" is Qdr
 
 | Rank | Row | blowfish | Best other engine (PL3) | Likely cause |
 | --- | --- | --- | --- | --- |
-| 1 | Hybrid, NQ (eventual or strong) | VX1 IDs-only pair, 7.9 ms p50 and 315 q/s (eventual), 11.1 ms and 307 q/s (strong) | PL3 Qdrant measured 6.1 ms and 902 q/s. VX1 reaches 35 and 34 percent of that throughput | The wide vector cache clears the 2× bar for IDs in both modes. Hydrated throughput rose 1.94× eventual and 1.91× strong, short of the 2× bar |
+| 1 | Hybrid, NQ (eventual or strong) | VX2 IDs-only pair, 8.5 ms p50 and 302 q/s (eventual), 10.4 ms and 288 q/s (strong) | PL3 Qdrant measured 6.1 ms and 902 q/s. VX2 reaches 33 and 32 percent of that throughput | The wider exact-vector cache improves hydrated throughput by 2.10× eventual and 2.07× strong against paired main. See [Round VX2](#round-vx2--sf5-gh1c-and-hy1b-on-arm). |
 | 2 | Every strong-consistency row (the default on a multi-writer store) | NQ vector 10.7 ms, 1,335 q/s at recall 0.948 and 11.3 ms, 990 q/s at 0.976; NB1 filters 8.9 to 10.5 ms, 1,344 to 1,642 q/s; NQ BM25 11.9 ms, 663 q/s | Qdrant, same recall: 1.5 ms, 3,130 q/s and 2.4 ms, 2,001 q/s; NB1 0.6 to 2.6 ms, 2,002 to 8,028 q/s; BM25 3.7 ms, 1,430 q/s: 3 to 17 times the p50, 20 to 73 percent of the q/s | A bucket check on every query, about 10 ms in-region: the same graph query takes 0.7 ms with eventual consistency. `--single-writer` skips it; I did not measure it, and the shipped default stays multi-writer |
 | 3 | Upsert (68 rows, S3) | 61.5 ms p50, 91.4 ms p90 | LanceDB 2.1 ms, Qdrant 9.8 ms, OpenSearch 28.1 ms: 6.3 times Qdrant, 29 times LanceDB | An S3 PUT per acknowledged write; the design |
 | 4 | Boost, NQ | 8.0 ms, 359 q/s (eventual); 11.0 ms, 386 q/s (strong) | Qdrant 4.0 ms, 1,306 q/s: 2.0 and 2.8 times the p50, 27 and 30 percent of the q/s | The same BM25 scoring loop (47 percent of CPU in a profile of BM25), over both fields, plus a popularity lookup per candidate. Qdrant's boost reranks the head of its BM25 list, so it does less work; blowfish's nDCG@10 is higher (0.2943 against 0.2787) |
@@ -31139,7 +31139,178 @@ compute.
 
 **Does GH1b's gain hold?** The offline replay (`bench/players/gh1_replay.py`, now with the age-scaled horizon) over the
 PL3 logs gives the same launches as before: NQ nprobe 48 93 s → time to usable 795 → 583 s (1.36×), nprobe 96 68 s,
-816 → 638 s (1.28×, as recorded in GH1), NB1 60 s and 378 → 340 s (no worse). The replay models the gate completely
-(the PL3 logs have the rate and spend of the real runs, and 1,024-d NQ and NB1 use the prior unchanged), so no EC2
-run is needed for it; the bank change (hash only) does not alter which queries a bank holds for a finite set. What the
-replay cannot show is the hash's CPU effect on served queries: a later EC2 round can fold in a CPU-per-query pair.
+816 → 638 s (1.28×, as recorded in GH1), and NB1 60 s and 378 → 340 s. The PL3 logs supply rate and spend, and
+1,024-d NQ and NB1 use the same prior. The model exercises the build gate. Live calibration can see a different query
+order after a process restart because its bank hash is seeded per process. A new seed can also change which queries
+the bank holds when the distinct set exceeds its capacity.
+
+## Round VX2 — SF5, GH1c, and HY1b on ARM
+
+The baseline (M) was local main at `9e8cbc4`, including SP1 and SF5.
+The candidate (V) merged that ref at `56b1b38`, on top of HY1b, GH1c,
+and the VX1 short-bank fix. One on-demand `m7gd.2xlarge` in
+us-west-2 ran both arms. The release binaries used
+`target-cpu=neoverse-v1`. The servers used CPUs 0–5, a 24 GiB cap,
+and an ext4 NVMe disk cache. Clients ran on CPUs 6–7. The retained NQ
+fixture supplied the ANN-only graph layout. The full NQ hybrid and NB1
+stores were rebuilt from the original corpora with 32 slabs each.
+Both arms opened the same layouts read-only. The rebuilt hybrid query
+array matched the retained NQ array byte for byte.
+
+The hash supplies identity and order for the bank snapshot. Replay's
+per-effort cursor still visits each distinct entry once, and a completed
+short window still needs the parity confidence bound to accept an effort.
+The merged tests passed with the seeded hash. Restoring the old attempt
+cap and, separately, removing the short-window decision each failed
+its matching regression test.
+
+### Hybrid with hydration
+
+Each arm started with an empty application and OS page cache, then
+ran BM25, vector, and RRF hybrid, first strong and then eventual.
+Timing used 50 candidates per hybrid leg, 500 latency requests per
+projection, and 2,000 requests at 16 clients after a discarded
+throughput pass. Hydration returned `title` and `text`.
+
+| Consistency and projection | M p50 / p90, ms | V p50 / p90, ms | M q/s | V q/s | V / M |
+|---|---:|---:|---:|---:|---:|
+| Strong, IDs | 18.0 / 25.9 | 10.4 / 13.4 | 128.2 | 287.5 | 2.24× |
+| Strong, hydrated | 18.5 / 27.3 | 10.9 / 14.3 | 132.4 | 274.3 | 2.07× |
+| Eventual, IDs | 22.1 / 29.6 | 8.5 / 11.5 | 126.9 | 301.7 | 2.38× |
+| Eventual, hydrated | 21.3 / 29.1 | 9.6 / 12.6 | 130.9 | 275.4 | 2.10× |
+
+Both arms had a graph build in progress at the strong and eventual
+boundaries, and both recorded zero graph answers in the timing
+harness. V's compiled exact-vector cache grew to 1.240 GB, and M's
+allowance was 413 MB. HY1b's hydrated throughput exceeded paired main
+in both consistency modes. VX1's corresponding ratios were 1.91×
+strong and 1.94× eventual.
+
+Separate quality passes compared all 3,452 queries at both leg
+depths. Ordered IDs, distances, and hydrated fields matched per
+query in strong and eventual consistency. Both arms returned the
+same digests in both modes and recorded zero graph answers.
+
+| Candidates per leg | SHA-256 of hydrated rows in query order |
+|---|---|
+| 50 | `e662b0bfc6cfdbf614f0c30dc521b58085a0fcbf237d8af4497137bc097eb165` |
+| 100 | `ff5db85e7bcb8de62f123484b9957083e17a4dffe4abb2cf130def300264c3d8` |
+
+### NB1 time to usable
+
+Four clients rotated the six filters through the original 500
+held-out queries at eventual consistency. The first build and usable
+times come from 10-second polls. Some filtered queries can use the
+graph before the calibration promotes an unfiltered serving effort.
+
+| Arm | Build start, s | First graph answers, s | First usable, s | Final ef | Build CPU, s |
+|---|---:|---:|---:|---:|---:|
+| M | 100 | 290 | 370 | 290 | 395.2 |
+| V | 70 | 260 | 350 | 363 | 392.0 |
+
+V built 30 seconds sooner and reached usable 20 seconds sooner.
+Construction took 279.3 seconds on M and 277.8 on V. V's 500-entry
+bank replay advanced through ef 363, and the finished graph earned
+its serving effort after a 500-query verification pass.
+
+### NQ eventual vector with the graph serving
+
+The vector guard used the rebuilt layout so the hydrated requests
+returned `title` and `text`. Each arm started with a copy of the
+same seeded disk cache. The driver waited for both construction
+workers and replay to go idle. Each row is the median of three
+10-second samples with 16 clients and limit 10. The graph answer
+counter advanced by at least 99.8% of requests in each sample.
+
+| Projection | M ef | V ef | M q/s | V q/s | V / M | M / V CPU-ms per query |
+|---|---:|---:|---:|---:|---:|---:|
+| IDs | 60 | 75 | 7,408.0 | 7,290.3 | 0.984× | 0.616 / 0.660 |
+| Hydrated | 60 | 75 | 5,297.9 | 5,178.6 | 0.977× | 1.117 / 1.157 |
+
+The IDs row cleared 0.98×. Hydration missed by about 0.25 percentage
+points at the independently selected efforts.
+
+A fresh diagnostic M dropped live sampling and pinned the same
+finished graph at ef 75 and 60 after its build and replay were idle.
+One six-second sample per projection at each pin gave the following
+results. V is the stock ef 75 median above.
+
+| Projection | M pinned ef 60, q/s | M pinned ef 75, q/s | V stock ef 75, q/s | V / M at ef 75 |
+|---|---:|---:|---:|---:|
+| IDs | 7,148.7 | 6,916.2 | 7,290.3 | 1.054× |
+| Hydrated | 5,372.0 | 5,137.6 | 5,178.6 | 1.008× |
+
+On the same M graph, going from ef 60 to 75 reduced hydrated
+throughput by 4.4%. Both projections cleared 0.98× at matched ef.
+The natural-beam hydrated result remains 0.977×.
+
+### NQ eventual vector during construction
+
+On the rebuilt hybrid layout, V began building at 64 seconds and
+M at 226 seconds. The table gives medians of three six-second passes
+at 16 clients. All these requests used IVF. The build samples start
+while a build is active and before the first graph serves.
+
+| Build phase | IDs q/s | Hydrated q/s |
+|---|---:|---:|
+| M, warmed IVF before building | 1,468.6 | 1,413.1 |
+| V, during the earlier build | 1,423.3 | 1,397.4 |
+| V, repeat after both workers were busy | 1,453.8 | 1,400.1 |
+| M, during its later build | 1,453.1 | 1,404.2 |
+
+During its build V showed 0.969× IDs and 0.989× hydrated throughput
+against M's warmed IVF. M paid its own transient later, with
+throughput falling 1.1% for IDs and 0.6% for hydrated requests.
+Build workers occupied about 1.9 cores during the 600-q/s open-loop
+heat. They used 0.08 to 0.23 cores during the saturated samples
+because Linux scheduled them in the idle class. V's timed bursts
+covered early construction, including source reads and encoding.
+In a fresh V repeat timed after the workers were using at least 1.6
+cores, the ratios against warmed M were 0.990× for IDs and 0.991×
+with hydration.
+
+### NQ time to usable at 48 probes
+
+Both arms opened the retained ANN-only layout and sent the first
+3,000 NQ queries in five-second blocks at a target rate of 600
+eventual requests per second. Each arm started with a copy of the
+same disk-cache seed. The driver counted the graph as usable when
+it reported usable and began serving. The temporary CPU controls
+were inactive during these heats.
+
+| Arm | Build start, s | First usable, s | First serving ef |
+|---|---:|---:|---:|
+| M | 343 | 803 | 48 |
+| V | 91 | 585 | 75 |
+
+V reached usable 218 seconds sooner, a 1.37× speedup. Its first
+construction pass took 433.7 seconds versus 438.7 seconds on M.
+
+### NQ serving CPU at fixed effort
+
+The temporary diagnostic servers paused live recall sampling and
+pinned the serving beam after construction and replay. Each sample
+sent 8,000 requests at 400 q/s. M's numbers are medians of three
+samples per pin. V's entries are individual observations. CPU
+includes the HTTP server and graph traversal. The retained layout
+was the same, and each process built its own graph.
+
+| Effort | M CPU-ms/query with bank | V CPU-ms/query with bank | V hash only | V bypasses bank and hash |
+|---|---:|---:|---:|---:|
+| 60 | 0.688 | 1.236, 98.8% graph coverage | 0.683 | 0.713 |
+| 75 | 0.713 | 0.791 | 0.750 | 0.743 |
+
+The V samples at ef 75 had full graph coverage. On that same graph
+the whole offer added 0.049 CPU-ms/query (6.6%), including
+0.008 CPU-ms/query (1.0%) for hashing alone. The three timings are
+single samples. V's ef 60 hash-only and bypass passes also had full
+graph coverage. IVF fallback makes the ef 60 offer increment
+unverified. A replacement reached idle just before the EC2 cutoff.
+The recovered log ends before its timed CPU sample.
+
+The measurement host ran for 2.96 instance-hours. An initial
+provisioning attempt used another 102 seconds, for 2.98
+instance-hours and about $1.27 in compute. The retained and staged
+object listings matched before and after the reads. The instances,
+root volumes, temporary key pairs, security groups, and
+`tmp/vx2/` objects were removed.
