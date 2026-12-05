@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- A query that is cancelled (a speculative run that the real query outran, or a dropped request) no longer leaves its fan-out threads running: the per-segment shares of a multi-segment `Sum`, the per-segment fan-out, and the recall sampler's query now stop at their next await when the caller goes. Before, those threads kept their CPU past the query's worker permit, and one that outlived its runtime could hang its shutdown.
+
 ## [0.1.137] - 2026-12-04
 
 ### Changed
