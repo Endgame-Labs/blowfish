@@ -29420,3 +29420,106 @@ Answers were not compared, because no code changed.
 The gauge stays in the build (the brief asked for an occupancy metric if one is worth keeping). Driver `bench/players/mx1_drive.py`,
 raw results `bench/players/results/mx1/step1.jsonl`. Cost: one `m7gd.2xlarge` for under one hour, about $0.4. The instance, key pair,
 security group, and bucket prefix are deleted.
+
+## Round CV1 — Exact-vector reads dominate late cold queries on NQ
+
+One on-demand m7i.2xlarge in us-west-2 ran main at `b51c639` and the candidates. The CB1-style copy held
+2,681,468 NQ rows with 1,024-d f16 cosine vectors, BM25 on both title and text, and 32 IVF slabs with
+13,392 leaves. I also traced the preserved ANN-only layout from a read-only copy. The paired runs used
+the rebuilt layout for both shapes, with strong consistency, IDs-only responses, and 100 distinct NQ
+queries per fresh process. ANN requested 10 rows. Hybrid fused a 50-row BM25 leg and a 50-row vector leg
+with RRF at limit 10. Each process started with an empty disk cache, replayed the same 100 queries warm,
+and then ran 16 warm clients for 12 seconds. Six starts per arm alternated ABBA. Each arm used an
+independently built release executable with its timestamp and hash checked at launch. Both arms used
+the same release codegen settings, with LTO and debug information disabled.
+
+### S3 profile
+
+For query 61 on a fresh-process sequence, routing and codes were resident by the time the query ran.
+A second trace ran the same query first on a fresh process with the disk tier disabled, so there were
+no staged codes or vectors. The table counts HTTP attempts started during the selected query.
+The worker report lists each attempt with its object, range, body size when observed, phase, and
+use. Connection-warmup and unrelated staging reads are excluded from the leaf and vector columns.
+
+| Cache state | Shape | Response ms | Leaf GET attempts | Exact-vector GET attempts | Completed exact-vector MB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Late in the sequence | ANN | 58.2 | 0 | 37 | 1.06 |
+| Late in the sequence | Hybrid | 128.7 | 0 | 172 | 4.88 |
+| Fresh, no disk cache | ANN | 241.5 | 323 | 145 | 4.15 |
+| Fresh, no disk cache | Hybrid | 450.2 | 308 | 159 | 5.41 |
+
+- **Late ANN.** The WAL freshness HEAD completed at 24.9 ms and overlapped search. The first exact
+  vector requests started at 14.8 ms during the final part of the scan. The scan ended at 15.3 ms,
+  and exact rerank ended at 57.8 ms. Hydration finished from the cache.
+- **Late hybrid.** The local scan finished at 18.4 ms. The first exact GET began at 18.0 ms, and
+  the last range completed at 127.7 ms. The BM25 leg ran concurrently, finished at 91.7 ms, and
+  made three completed posting reads. Exact rerank was the remaining dependent S3 wave.
+- **Fresh, no disk.** The ANN manifest and routing hint launched together. The confirmed tail was
+  ready at 85 ms, leaf reads ran from 73 to 181 ms, exact vectors finished by 236 ms, and the last
+  ID block arrived around 241 ms. The hybrid shared snapshot was ready at 169 ms, its ANN scan
+  finished at 284 ms, and exact vectors were ready at 357 ms. The text leg set the response time
+  at 450 ms. The first startup also issued 256 independent connection-warmup HEADs per process.
+
+The late hybrid exact GETs delivered about 0.54 MB overlapping final candidate vectors out of
+4.88 MB transferred. The rest was aligned block padding, gaps, and speculative bytes. Existing
+single-flight shared identical cache blocks. Nearby misses can share a request, and a shorter
+candidate list can reduce rerank reads. In a replay of queries 41 to 65, merging
+misses within a 256 KiB gap and limiting each read to 512 KiB modeled 94 GETs and 11.34 MB at the
+median, compared with 118 GETs and 6.49 MB at the 64 KiB gap. The wider grouping trades bytes for
+requests. The top six slabs held 84% of the planned leaves at the median. Slabs with one or two
+leaves accounted for seven of the 524 probes, and the staged leaf scan made no late S3 requests
+on query 61. The proposed singleton-slab penalty would primarily change the approximate result.
+An unstaged leaf-read replay modeled a 512 KiB gap with retention of complete bridged ranges and
+a 4 MiB GET cap. It cut the first query from 122 to 61 leaf GETs while increasing the transfer
+from 22.38 to 35.09 MB. The median of queries 41 to 65 went from 25 to 9 GETs and from 1.34 to
+0.57 MB. The model groups ranges per object and retains them without eviction. The measured
+late S3 work was exact rerank, so the wider leaf gap stayed an offline experiment.
+The empty tail and resident routing metadata left no late wave for a WAL rollup or a snapshot
+sidecar. A replay using exact candidate rows from queries 2 to 40 found a median of zero of those
+rows among late cache misses, which gives no evidence for a hot-vector sidecar on this trace.
+
+### Exact experiment — Coalesce rerank misses after cache lookup
+
+Pass the candidate ranges through unchanged to the block cache. After resolving cached and in-flight
+blocks, join missing sparse blocks across gaps of at most one configured full cache block. The default
+gap is therefore 256 KiB, and the existing 32-block request cap limits a sparse GET to 512 KiB.
+Cache only the requested blocks and use the same rerank candidates, checksum checks, and distance
+kernel. This changes neither the stored objects nor the configuration.
+
+| Shape | Arm | First ms | Cold p50 / p90 ms | Late cold p50 ms | Warm p50 / p90 ms | Warm q/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ANN | Main | 238.4 | 55.76 / 102.15 | 52.24 | 11.28 / 14.69 | 1,194 |
+| ANN | Coalesced misses | 248.0 | 54.79 / 97.82 | 52.60 | 11.39 / 13.78 | 1,209 |
+| Hybrid | Main | 418.1 | 79.93 / 160.28 | 75.86 | 11.43 / 22.55 | 287 |
+| Hybrid | Coalesced misses | 485.6 | 83.28 / 159.31 | 79.98 | 11.98 / 19.99 | 289 |
+
+The medians are across six starts per arm. The cold p50 ranges were 49.62 to 59.52 ms for main ANN,
+51.85 to 61.23 ms for coalesced ANN, 78.12 to 89.87 ms for main hybrid, and 80.27 to 89.16 ms for
+coalesced hybrid. Ordered IDs and distance digests were identical across all cold and warm runs
+(`ea1bf1c2852835b0` for ANN, and `5c9126b153c183d0` for hybrid). The 1.02 times ANN speedup
+missed the 1.25 times bar, and hybrid cold p50 rose 4.2%. This candidate was reverted.
+
+A separate traced pass over queries 41 to 100 recorded a median of 116.5 completed rerank GETs and
+4.07 MB on main, and 84.5 GETs and 8.31 MB with coalescing. The 27.5% request reduction doubled
+transferred bytes on this pass.
+
+### Smaller rerank pools — Recall gates
+
+The two prototypes used 1,000 held-out NQ queries, starting at offset 200, on the same indexed
+rows and vectors served from the local copy. Their quality results ended both experiments before
+latency acceptance.
+
+| Experiment | Recall metric | Main | Prototype | Change |
+| --- | --- | ---: | ---: | ---: |
+| Cut at the k-th estimate with the original lower bound | ANN recall@10 against exact vectors | 0.96150 | 0.95410 | −0.00740 |
+| Same cutoff at vector limit 50 | ANN recall@50 against exact vectors | 0.95390 | 0.94876 | −0.00514 |
+| RRF exact ANN head of 10, estimated tail to 50 | Fused recall@10 against NQ judgments | 0.73342 | 0.72642 | −0.00700 |
+
+The RRF prototype held the final limit at 10, reranked the vector leg's leading 10 using the
+existing confidence interval, and filled the rest of the vector leg in RaBitQ estimate order.
+Fused nDCG@10 moved from 0.51360 to 0.51140. An offline replay that kept 20 exact ANN ranks still
+lost 0.00267 recall. Keeping 35 exact ranks matched the baseline recall on this sample, leaving
+only the final 15 vector ranks eligible for approximation. The median furthest vector rank among
+main's fused winners was 30. The measured prototypes missed the 0.002 recall budget.
+
+The branch records the profile and experimental results.
