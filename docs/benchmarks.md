@@ -30464,3 +30464,22 @@ as well, and recorded only six new fallbacks in the equivalent eventual
 phase. The fresh server's exact-row gauge reached 826,149,280 bytes of
 the 1,239,226,176-byte reservation, so the short run exercised primarily
 the wide cache.
+
+### Matched full-harness repeat
+
+The next pair used copies of the same warmed disk-cache seed and dropped OS
+pages before each arm. Each fresh process ran BM25, vector, hybrid, and boost
+under strong consistency, then repeated the four shapes under eventual
+consistency. It included both hybrid quality depths and both projections.
+
+| Hybrid IDs | Main p50 / p90, ms | Separate allowance p50 / p90, ms | Main q/s | Separate allowance q/s |
+| --- | ---: | ---: | ---: | ---: |
+| Strong | 20.6 / 30.3 | 10.8 / 19.4 | 116.9 | 310.7 |
+| Eventual | 23.6 / 33.0 | 7.9 / 10.8 | 113.7 | 309.4 |
+
+In the same pair, eventual vector reached 1,312.5 q/s against 1,213.0 on
+main, and 1,283.6 against 1,178.3 with hydration. Strong vector reached
+1,136.7 against 1,074.6 and 1,086.3 against 1,052.7, respectively. The
+strong BM25 ID row reached 594.0 vs. 616.4 q/s. That is below the 0.98×
+guard, and that phase ran before either process had a compiled ANN tier.
+The candidate remains under the full regression gate.
