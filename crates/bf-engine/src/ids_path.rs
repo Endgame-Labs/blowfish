@@ -374,9 +374,9 @@ impl Engine {
         else {
             return Ok(None);
         };
-        if columnar {
-            // Readiness and the graph's k limits are independent of placement and masks.
-            if !self.0.hot_graph.columnar_ready(
+        // Readiness and the graph's k limits are independent of placement and masks.
+        if columnar
+            && !self.0.hot_graph.columnar_ready(
                 ns,
                 &state,
                 &sets[0],
@@ -384,10 +384,8 @@ impl Engine {
                 vector,
                 k,
                 shape.filter.is_some(),
-            ) {
-                return Ok(None);
-            }
-        } else if sets.len() > 1 && !self.0.hot_graph.serves(ns, &state, request) {
+            )
+        {
             return Ok(None);
         }
         // Freshness follows `snapshot_hinted`: an eventual query answers from the state while it
@@ -410,6 +408,14 @@ impl Engine {
                 false
             }
         };
+        // Leave the WAL check to the general path if we already know the typed search will
+        // decline. A single cold tier would otherwise wait for its own HEAD before falling back.
+        if !columnar
+            && (needs_probe || sets.len() > 1)
+            && !self.0.hot_graph.serves(ns, &state, request)
+        {
+            return Ok(None);
+        }
         let probe = async {
             if !needs_probe {
                 return Ok(true);

@@ -30288,3 +30288,106 @@ Main's boost numbers match PL3's (63.6 and 94.6 M against 65.0 and 89.2). The di
 **Verdict.** Killed at step 1: the oracle gives 1.02 times (`k` 10) and 1.16 times (`k` 50) in instructions, under the 1.25 times bar and far under the 1.30 times q/s the round needed. No code shipped and the EC2 step was not
 started (no AWS use, no bucket prefix). A better `L` seed for boost is not worth building; the remaining boost gap lies elsewhere in the staged path (the per-row `total` evaluation, hydration of boosted candidates, and the 14 M
 fixed instructions boost adds even at `k` 10) and needs a profile with symbols first. The local store and server are deleted.
+
+
+## Round SP1
+
+Round SP1 compared main `24fd4e7` with the fix on one on-demand
+`m7gd.2xlarge` in us-west-2. Both binaries opened the retained NQ fixture
+read-only against S3. It holds 2,681,468 cosine vectors at 1,024 dimensions
+in f16, with 32 installed slabs. The build targeted Neoverse V1. The server
+ran on six CPUs, and the clients ran on the other two. Both arms used 48
+probes, local NVMe disk caches, and the PL3 request shape
+(`top_k: 10`, `include_attributes: ["id"]`). The 8 GiB cgroup included the
+page cache and disabled swap. The uncapped run omitted the memory limit.
+
+### Where the second round trip came from
+
+Main's typed shortcut starts the WAL check and the search together. When
+the warm graph is unavailable, the search declines, but the join still
+waits for the probe. Then the general path checks the same slot while it
+runs IVF. The retained fixture reproduced this sequence with and without
+the cap while the graph was unready. PL2's v0.1.125 requests already used
+`include_attributes: ["id"]`, but the typed shortcut first accepted that
+shape in v0.1.127 (`578bc07`). The PL2 shape therefore went straight to the
+general path.
+
+One warmed strong request per memory setting is shown below, with times
+relative to entering the query handler after decoding the request. Both
+HEADs targeted `ns/nq/wal/00000000000000000479.wal`, both returned 404, and
+each ran independently.
+
+| Event | 8 GiB, ms | Uncapped, ms |
+| --- | ---: | ---: |
+| Typed HEAD starts | 0.028 | 0.042 |
+| Typed search starts and declines | 0.123–0.143 | 0.116–0.134 |
+| Typed HEAD ends | 10.154 | 8.314 |
+| General HEAD starts | 10.213 | 8.379 |
+| General search starts and ends | 10.282–13.242 | 8.461–11.427 |
+| General HEAD ends | 20.306 | 16.266 |
+| Handler returns | 20.358 | 16.325 |
+
+In the 16-client trace, the resident WAL probe saw at most 15 other
+waiters, and every WAL HEAD went through the independent remote path.
+The first HEAD still held the fallback even though the typed search had
+already declined.
+
+The typed shortcut now checks the existing graph-readiness predicate
+before starting a WAL probe for a single unfiltered ID-only tier. If
+the graph cannot serve, the general path handles the query and owns its
+freshness check. Ready typed plans keep running their check alongside the
+search. Either path still validates the current WAL and checkpoint
+version before using its result.
+
+### Paired results
+
+Three pairs ran in alternating arm order per memory limit. Each process
+started with a copy of the same per-limit NVMe cache seed and a dropped
+OS page cache. It first warmed up with 3,000 eventual requests at 16
+clients. Timed 16-client samples issued 6,000 requests per consistency
+mode from the same 2,000 pre-encoded queries. Single-client samples timed
+1,000 requests. Both memory settings served from IVF throughout. The
+capped runs peaked at about 8 GiB, and the kernel recorded zero OOM kills.
+
+| Limit and query | Clients | Main p50, ms | SP1 p50, ms | Main q/s | SP1 q/s | Main HEADs/query | SP1 HEADs/query |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 GiB, strong | 16 | 20.38 | 12.13 | 726.1 | 1,166.9 | 2.000 | 1.000 |
+| 8 GiB, strong | 1 | 18.80 | 9.42 | 49.8 | 102.9 | 2.558 | 1.559 |
+| 8 GiB, eventual | 16 | 10.42 | 10.17 | 1,356.7 | 1,380.8 | 0.000 | 0.000 |
+| Uncapped, strong | 16 | 21.07 | 12.31 | 663.5 | 1,028.8 | 2.005 | 1.000 |
+| Uncapped, strong | 1 | 19.36 | 9.77 | 49.2 | 92.2 | 3.151 | 1.485 |
+| Uncapped, eventual | 16 | 10.96 | 10.62 | 1,266.8 | 1,304.7 | 0.000 | 0.000 |
+
+The table reports medians. HEAD counts come from the object-store
+request counter and include requests from the whole process during each
+sample. At 16 clients, the fix reduced strong p50 by 40% and raised
+throughput by 61% at 8 GiB. Uncapped, it reduced strong p50 by 42% and
+raised throughput by 55%. Eventual throughput ratios were 1.018× at 8 GiB
+and 1.030× uncapped. Every paired digest of ordered rows, including ID
+and distance, matched.
+
+A tracing build also counted backend HEADs by key for main. The
+connection pool's periodic `.warm` requests explain the extra counts in
+some strong samples and the HEADs during eventual requests. The 32 slab
+HEADs in each traced single-client sample checked ANN object metadata.
+
+| Trace sample | WAL HEADs/query | `.warm` HEADs/query | Slab HEADs/query |
+| --- | ---: | ---: | ---: |
+| 8 GiB, strong, 16 clients | 2.000 | 0.131 | 0.000 |
+| 8 GiB, strong, 1 client | 2.000 | 0.539 | 0.032 |
+| 8 GiB, eventual, 16 clients | 0.000 | 0.131 | 0.000 |
+| Uncapped, strong, 16 clients | 2.000 | 0.121 | 0.000 |
+| Uncapped, strong, 1 client | 2.000 | 0.496 | 0.032 |
+| Uncapped, eventual, 16 clients | 0.000 | 0.000 | 0.000 |
+
+The 1-client PL3 shape also gained from eliminating the second check.
+As a control, `limit: 10` asked for the same rows and took the general
+path in both arms. On the capped host, a single client alternated which
+server it queried first for each vector. Across three 1,000-request
+samples per server, the median p50 was 10.27 ms on main and 9.98 ms on
+SP1. The control's ordered rows matched on every call.
+
+The regression test loads one reclustered tier on a reader with a cold
+graph. It verifies that the typed shortcut declines before its HEAD,
+that the general query checks the next WAL slot with one HEAD, and that
+the next query sees a write acknowledged by a separate writer.
