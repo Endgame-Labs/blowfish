@@ -30265,8 +30265,9 @@ near the payback line, where it would add minutes.
 - `Heat::demand` divides the average by `1 - e^(-age/900)`, with the age counted from when the average started (new field
   `rate_since`, inherited with the rate when a tier replaces another) and never under `MIN_DWELL`. The payback forecast
   uses it. The raw rate still feeds the status page and the eviction ranking.
-- The estimate is `rows * cost_per_row`. `cost_per_row` is the last finished build's `measured_cpu_seconds / rows` in this
-  process (one atomic on the cache, shared with scoped caches), and `BUILD_COST_PRIOR = 0.0003` before the first build.
+- The estimate is `rows * dims * cost_per_row_dim`. (Round GH1c replaced the first version, which was one figure for the
+  whole process: see Round GH1c.) `cost_per_row_dim` is the last finished build's `measured_cpu_seconds / (rows * dims)`
+  for that namespace and attribute, never under half the prior, and `BUILD_COST_PRIOR = 0.0003` s a row at 1,024 dims before the first build.
   The prior is the lower of the two recorded costs, rounded up. It is safe because the estimate gates the dwell and
   the `2 x estimate` payback forecast together: a prior low by 1.4× (NB1) starts a build that repays 1.4× instead of 2×
   within a day, never one that loses. The old 0.001 only ever delayed. It is still a constant, and a fresh server needs
@@ -30413,3 +30414,47 @@ pair (not met on that pair; matched-recall pinned runs share a graph curve, so I
 **Cost.** One m7gd.2xlarge for 1.75 hours, about $0.8. Instance, volume, key pair, security group, and the `tmp/gh1b/`
 prefix (three 21 GB copies of the NQ fixture store) are deleted. Files: `bench/players/gh1b_{drive,analyze,controller_sim,
 heldout}.py` and `results/gh1b/`.
+
+## Round GH1c: fixes to the review of GH1 and GH1b (`warm_graph`)
+
+1. **The build-cost estimate is per namespace and attribute, scaled by vector width, and floored.** One figure for the
+   process let a cheap 200K-row, 128-d build of one namespace set a 10M-row, 1,024-d namespace's estimate about 7× low,
+   and the flat prior is about 3× low at 3,072 dims. The cache now keeps CPU per row per dimension for each namespace
+   and attribute (dropped with the namespace; a scoped cache measures for itself; capped at 256 entries like the heat
+   map), the prior is `0.0003 / 1024` per row-dimension, and a measured cost is never believed under half the prior
+   (`BUILD_COST_FLOOR = BUILD_COST_PRIOR / FORECAST_MARGIN`: the gate asks for a saving of twice the estimate, so an
+   estimate at half the prior still pays back about once at the prior's real cost). The two recorded builds (both
+   1,024-d, 0.00028 and 0.00039 a row) are above the floor, so measurements of them stand. Whether build cost is
+   linear in dimensions is an assumption: a graph build is mostly distance evaluations, each linear in the width, and
+   only the two 1,024-d builds are recorded, so no other width has been checked against a real build.
+2. **Bursts.** The age correction made the forecast read a burst's rate as steady, so any burst past 60 s was projected
+   over 24 h. The forecast's horizon is now a day only for a rate watched for a whole `DWELL` (600 s) and grows
+   linearly with the age of the observation before that (`Heat::forecast`: 90 s is 15 percent of a day). Honest
+   outcome: this barely bites, because the spend share, not the forecast, is what binds (a tier that has spent a
+   quarter of its build is forecast to save about 18× the build at 90 s even with the shorter horizon, against the 2× it needs).
+   The 90 s burst of the NQ load still builds at about 90 s, and it has to: at 90 s it is indistinguishable from the
+   start of sustained load, and the 1.33× gain of GH1 is exactly that early start. What bounds the loss when such a
+   burst stops is the spend share: the build costs at most four times the CPU the burst already spent (800 CPU-s
+   against 200 here). A burst that stops before it has spent a quarter of the build (60 to 70 s of the NQ load)
+   builds nothing, and a lone query an hour later does not start one. Also, a gap of over 60 s now resets the rate
+   and its age along with `first`, so a stale rate is not read as a fresh one.
+3. **The bank's claim** is reworded: order-independent for a finite repeated query set only; against ever-new queries
+   it is a uniform sample of the distinct queries so far, so what it holds depends on how many distinct queries have
+   arrived. **Calibration now weights distinct queries, not traffic**, so a head-heavy stream is calibrated on its tail
+   as much as on its head. It does not matter, so nothing changed: the beam is set for a recall target over the
+   queries a graph will meet, a repeated query costs the graph what it cost the first time, and a head-heavy stream's
+   worst case is a beam a little wider than its head alone would need.
+4. **The hash** is foldhash (the crate's existing dependency) seeded once per process, with the vector's bytes in one
+   write: 1,024 SipHash writes per 1,024-d query was about 1 percent of a graph-served query. A client can no longer
+   grind low-hash vectors to hold the bank, since the key is not public.
+5. **Tests.** `heat_replay` now drives `Heat::should_build`, the gate `Cache::observe` asks, not a copy. Its legacy arm
+   keeps 0.001 as the pre-GH1 constant, named `LEGACY_COST`, to show what the round changed. New: namespace isolation,
+   vector width, the floor, the 60 to 70 s, 90 s, and 300 s bursts, the gap reset, the horizon, and a stream of
+   ever-new queries in the bank.
+
+**Does GH1b's gain hold?** The offline replay (`bench/players/gh1_replay.py`, now with the age-scaled horizon) over the
+PL3 logs gives the same launches as before: NQ nprobe 48 93 s → time to usable 795 → 583 s (1.36×), nprobe 96 68 s,
+816 → 638 s (1.28×, as recorded in GH1), NB1 60 s and 378 → 340 s (no worse). The replay models the gate completely
+(the PL3 logs have the rate and spend of the real runs, and 1,024-d NQ and NB1 use the prior unchanged), so no EC2
+run is needed for it; the bank change (hash only) does not alter which queries a bank holds for a finite set. What the
+replay cannot show is the hash's CPU effect on served queries: a later EC2 round can fold in a CPU-per-query pair.

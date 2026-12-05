@@ -3276,6 +3276,45 @@ fn the_bank_depends_on_the_distinct_queries_and_not_on_the_dwell() {
     let few = bank((0..100).cycle().take(5000).collect());
     assert_eq!(few.len(), 100);
 }
+/// Round GH1c: against a stream of ever-new queries the bank is still a bottom-k sample of the
+/// distinct queries seen so far, bounded, but which queries it holds does depend on how many have
+/// arrived (the claim is order-independence for a finite repeated set, not for a stream).
+#[test]
+fn a_stream_of_new_queries_keeps_the_lowest_hashes_seen_so_far() {
+    let generation = NamespaceState::default().created_at;
+    let now = Instant::now();
+    let cache = Cache::default();
+    heat_for(&cache, "ns", generation, now);
+    let mut seen = Vec::new();
+    let mut held = Vec::new();
+    for i in 0..9000u32 {
+        let q = vector_query(&[i as f32, (i % 17) as f32, 1.]);
+        seen.push(BankedQuery::new(&q).unwrap().identity());
+        cache.offer("ns", "vector", generation, &q, now);
+        if i == 5000 || i == 8999 {
+            let bank = cache
+                .banked("ns", "vector", generation)
+                .iter()
+                .map(|q| q.identity())
+                .collect::<Vec<_>>();
+            let mut lowest = seen.clone();
+            lowest.sort_unstable();
+            lowest.truncate(BANK);
+            assert_eq!(bank, lowest, "after {} queries", i + 1);
+            held.push(bank);
+        }
+    }
+    assert_ne!(held[0], held[1], "the sample moves as new queries arrive");
+    // The identity is not the public SipHash of the vector.
+    use std::hash::{Hash, Hasher};
+    let mut sip = std::collections::hash_map::DefaultHasher::new();
+    [1f32, 2., 3.]
+        .iter()
+        .for_each(|v| v.to_bits().hash(&mut sip));
+    10usize.hash(&mut sip);
+    0usize.hash(&mut sip);
+    assert_ne!(BankedQuery::identity_of(&[1., 2., 3.], 10, 0), sip.finish());
+}
 /// Round G40d: the idle sweeper frees the banks of the heat it drops, and an offer for a key whose
 /// heat is already gone (a prune ran between `observe` and `offer`) creates no bank.
 #[test]
@@ -6496,10 +6535,15 @@ async fn typed_and_document_paths_both_retry_the_filtered_walk() {
     assert!(e.shutdown(Duration::from_secs(5)).await);
 }
 
-/// Round GH1: replays of the heat state machine. `legacy` is the gate as it stood before the round
-/// (raw rate, 0.001 s a row); the other is what ships (bias-corrected rate, the cache's estimate).
+/// Round GH1: replays of the heat state machine through the gate `Cache::observe` asks
+/// (`Heat::should_build`). `legacy` swaps in the gate as it stood before the round: the raw rate
+/// and `LEGACY_COST`.
 mod heat_replay {
     use super::*;
+    /// The per-row build cost the gate used before Round GH1 (0.001 s a row, 3.6 times the larger
+    /// recorded cost); kept only so the tests can show what the round changed.
+    const LEGACY_COST: f64 = 0.001;
+    const DIMS: usize = 1024;
     /// Feed `qps` queries a second of `cpu` seconds each for `secs` seconds, and return the second
     /// at which the build launches, if it does.
     fn launch(qps: u32, cpu: f64, rows: u64, secs: u64, legacy: bool) -> Option<u64> {
@@ -6507,9 +6551,17 @@ mod heat_replay {
         let t0 = Instant::now();
         let mut h = Heat::new(t0);
         let estimate = if legacy {
-            rows as f64 * 0.001
+            rows as f64 * LEGACY_COST
         } else {
-            cache.build_estimate(rows)
+            cache.build_estimate("ns", "vector", DIMS, rows)
+        };
+        let gate = |h: &Heat, now| {
+            if legacy {
+                let queried = h.dwelled(now, estimate);
+                queried && h.rate * 86400. * h.ivf_seconds * 0.5 >= 2. * estimate
+            } else {
+                h.should_build(now, estimate)
+            }
         };
         for s in 1..=secs {
             for i in 0..qps {
@@ -6517,9 +6569,7 @@ mod heat_replay {
                     + Duration::from_secs(s)
                     + Duration::from_micros(u64::from(i) * 900_000 / u64::from(qps));
                 h.observe(now, cpu);
-                let rate = if legacy { h.rate } else { h.demand(now) };
-                if h.dwelled(now, estimate) && rate * 86400. * h.ivf_seconds * 0.5 >= 2. * estimate
-                {
+                if gate(&h, now) {
                     return Some(s);
                 }
             }
@@ -6582,15 +6632,125 @@ mod heat_replay {
         assert!(h.rate_at(now) < 8., "{}", h.rate_at(now));
         assert!((h.demand(now) - 100.).abs() < 3., "{}", h.demand(now));
     }
-    #[test]
-    fn the_estimate_follows_the_last_measured_build() {
+    /// Heat after a burst of `secs` seconds of 750 q/s of 3 ms queries, then `silence` seconds
+    /// with no query, then one more: whether the gate would start a build on that query.
+    fn burst_then_silence(secs: u64, silence: u64) -> (Option<u64>, bool) {
         let cache = Cache::new(0);
-        assert!((cache.build_estimate(1_000_000) - 300.).abs() < 1e-9);
-        cache.record_build(2_000_000, 800.);
-        assert!((cache.build_estimate(1_000_000) - 400.).abs() < 1e-9);
-        cache.record_build(0, 5.);
-        cache.record_build(10, f64::NAN);
-        assert!((cache.build_estimate(1_000_000) - 400.).abs() < 1e-9);
-        assert!((cache.scoped().build_estimate(1_000_000) - 400.).abs() < 1e-9);
+        let t0 = Instant::now();
+        let mut h = Heat::new(t0);
+        let estimate = cache.build_estimate("ns", "vector", DIMS, NQ);
+        for s in 1..=secs {
+            for i in 0..750u64 {
+                let now = t0 + Duration::from_secs(s) + Duration::from_micros(i * 1200);
+                h.observe(now, 0.003);
+                if h.should_build(now, estimate) {
+                    return (Some(s), false);
+                }
+            }
+        }
+        // A lone query after the silence is a new burst (the gap reset the rate): it must not build.
+        let now = t0 + Duration::from_secs(secs + silence);
+        h.observe(now, 0.003);
+        (None, h.should_build(now, estimate))
+    }
+    #[test]
+    fn a_90_s_burst_of_the_nq_load_builds_at_about_90_s_by_design() {
+        // Indistinguishable from the start of sustained load, and it has spent a quarter of the
+        // build: the loss if it stops is bounded by the spend share, and the build is the round's gain.
+        let (at, _) = burst_then_silence(100, 3600);
+        assert!(matches!(at, Some(85..=100)), "{at:?}");
+    }
+    #[test]
+    fn a_burst_under_the_spend_share_that_ends_builds_nothing() {
+        // 60 s of the NQ load has spent about 135 of the 805 CPU-s the build needs to earn a start.
+        let (at, again) = burst_then_silence(70, 3600);
+        assert_eq!(at, None, "{at:?}");
+        assert!(!again, "a lone query an hour later starts a build");
+    }
+    #[test]
+    fn a_300_s_burst_of_the_nq_load_builds_long_before_it_ends() {
+        let (at, _) = burst_then_silence(300, 3600);
+        assert!(at.is_some_and(|s| s < 300), "{at:?}");
+    }
+    #[test]
+    fn a_gap_restarts_the_rate_age() {
+        let t0 = Instant::now();
+        let mut h = Heat::new(t0);
+        h.observe(t0 + Duration::from_secs(1), 0.001);
+        let back = t0 + Duration::from_secs(300);
+        h.observe(back, 0.001);
+        assert_eq!(h.rate_since, back);
+        assert!((h.rate - 1. / RATE_WINDOW).abs() < 1e-12, "{}", h.rate);
+        assert_eq!(h.first, back);
+    }
+    #[test]
+    fn the_forecast_trusts_a_rate_in_proportion_to_its_age() {
+        // The same steady 10 q/s, watched for 90 s and for 600 s: the corrected demand agrees, so
+        // the forecasts differ by the horizon alone.
+        let at = |secs: u64| {
+            let t0 = Instant::now();
+            let mut h = Heat::new(t0);
+            for s in 1..=secs {
+                for i in 0..10u64 {
+                    h.observe(
+                        t0 + Duration::from_secs(s) + Duration::from_millis(i * 90),
+                        0.01,
+                    );
+                }
+            }
+            h.forecast(t0 + Duration::from_secs(secs) + Duration::from_millis(900))
+        };
+        assert!(
+            (at(90) / at(600) - 0.15).abs() < 0.02,
+            "{}",
+            at(90) / at(600)
+        );
+    }
+    #[test]
+    fn the_estimate_follows_the_last_measured_build_of_that_namespace() {
+        let cache = Cache::new(0);
+        assert!((cache.build_estimate("a", "v", 1024, 1_000_000) - 300.).abs() < 1e-9);
+        cache.record_build("a", "v", 1024, 2_000_000, 800.);
+        assert!((cache.build_estimate("a", "v", 1024, 1_000_000) - 400.).abs() < 1e-9);
+        cache.record_build("a", "v", 1024, 0, 5.);
+        cache.record_build("a", "v", 1024, 10, f64::NAN);
+        cache.record_build("a", "v", 0, 10, 1.);
+        assert!((cache.build_estimate("a", "v", 1024, 1_000_000) - 400.).abs() < 1e-9);
+        // Another namespace, and another attribute, keep the prior: nothing leaks.
+        assert!((cache.build_estimate("b", "v", 1024, 1_000_000) - 300.).abs() < 1e-9);
+        assert!((cache.build_estimate("a", "w", 1024, 1_000_000) - 300.).abs() < 1e-9);
+        // A scoped cache measures for itself.
+        assert!((cache.scoped().build_estimate("a", "v", 1024, 1_000_000) - 300.).abs() < 1e-9);
+        cache.delete("a");
+        assert!((cache.build_estimate("a", "v", 1024, 1_000_000) - 300.).abs() < 1e-9);
+    }
+    #[test]
+    fn a_cheap_small_build_does_not_collapse_a_big_namespaces_gate() {
+        let cache = Cache::new(0);
+        // 200K rows at 128 dims for 5 CPU-s: 7.8e-8 per row-dim, far under the 1,024-dim prior.
+        cache.record_build("small", "v", 128, 200_000, 5.);
+        let own = cache.build_estimate("small", "v", 128, 200_000);
+        assert!(own > 0.);
+        // The big namespace is untouched, and even the cheap one cannot fall under half the prior.
+        assert!((cache.build_estimate("big", "v", 1024, 10_000_000) - 3000.).abs() < 1e-6);
+        let floor = 200_000. * 128. * BUILD_COST_FLOOR / BUILD_COST_DIMS;
+        assert!((own - floor).abs() < 1e-9, "{own} {floor}");
+    }
+    #[test]
+    fn the_estimate_scales_with_the_vector_width() {
+        let cache = Cache::new(0);
+        let at = |d| cache.build_estimate("n", "v", d, 1_000_000);
+        assert!((at(3072) / at(1024) - 3.).abs() < 1e-9);
+        // A measurement at one width predicts another in proportion to it: the two recorded builds
+        // (2.68M rows at 752 CPU-s, 1M at 393, both 1,024 dims) differ by 1.4x per row, so the
+        // measured figure is within the prior's margin of either.
+        cache.record_build("n", "v", 1024, 2_681_468, 752.);
+        assert!((at(1024) - 280.4).abs() < 1.);
+        assert!((at(768) / at(1024) - 0.75).abs() < 1e-9);
+    }
+    #[test]
+    fn the_prior_floors_at_the_recorded_range() {
+        // The cheaper recorded build is still above the floor, so a measurement of it stands.
+        const { assert!(752. / (2_681_468. * 1024.) > BUILD_COST_FLOOR / BUILD_COST_DIMS) };
     }
 }

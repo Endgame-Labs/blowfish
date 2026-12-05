@@ -6,7 +6,7 @@ usage: uv run python gh1_replay.py LOG ROWS [RUN]   (RUN = 0-based run within a 
 import json, math, sys
 
 W, MIN_DWELL, DWELL, SHARE = 900.0, 60.0, 600.0, 0.25
-PRIOR = 0.0003
+PRIOR = 0.0003  # CPU s per row at 1,024 dims; the estimate scales with the dimensions (GH1c)
 
 
 def runs(path):
@@ -39,7 +39,9 @@ def replay(rows_log, rows, patched):
             spent += q * ivf
             age = float(s)
             demand = rate / (1 - math.exp(-max(age, MIN_DWELL) / W)) if patched else rate
-            if (age >= DWELL or (age >= MIN_DWELL and spent >= est * SHARE)) and demand * 86400 * ivf * 0.5 >= 2 * est:
+            # GH1c: the horizon is a day only for a rate watched for a whole dwell
+            trust = min(1.0, age / DWELL) if patched else 1.0
+            if (age >= DWELL or (age >= MIN_DWELL and spent >= est * SHARE)) and demand * 86400 * trust * ivf * 0.5 >= 2 * est:
                 return s
         prev_q, prev_t = d["queries"], d["t"]
     return None
