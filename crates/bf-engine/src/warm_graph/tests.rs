@@ -5327,6 +5327,45 @@ fn f16_rounded(v: &[f32]) -> Vec<f32> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn broad_fallback_answers_match_brute_force_with_deleted_and_shadowed_rows() {
     let _exclusive = ADMISSION_GATE.write().await;
+    broad_answers_match_brute_force().await;
+}
+
+/// Round F8b: the same, with the retry budget shrunk below the filter, so the retry from nearby
+/// allowed rows (not the scan) answers, through deletes and shadowed rows. Every answer must
+/// come from a retry, and none may be a short one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broad_retry_answers_match_brute_force_with_deleted_and_shadowed_rows() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let _budget = RetryBudget::set(1000);
+    let before = retry_outcomes();
+    broad_answers_match_brute_force().await;
+    let after = retry_outcomes();
+    assert_eq!(after[1], before[1], "no short retry");
+    assert_eq!(after[2], before[2], "no failed retry");
+    assert!(
+        after[0] >= before[0] + 2,
+        "both queries retried: {before:?} {after:?}"
+    );
+}
+
+/// Sets the retry budget for a test that holds the admission gate, and restores the real one.
+struct RetryBudget;
+impl RetryBudget {
+    fn set(rows: u64) -> Self {
+        RETRY_BUDGET.store(rows, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for RetryBudget {
+    fn drop(&mut self) {
+        RETRY_BUDGET.store(0, Ordering::Relaxed);
+    }
+}
+fn retry_outcomes() -> [u64; 3] {
+    std::array::from_fn(|i| RETRY_OUTCOMES[i].load(Ordering::Relaxed))
+}
+
+async fn broad_answers_match_brute_force() {
     let (e, vectors, held, _cleanup) = typed_fixture().await;
     let vector = vectors[17].clone();
     let k = 10;
@@ -6277,4 +6316,134 @@ async fn a_cached_scan_matches_a_cold_scan_and_a_refused_reservation_falls_back(
     assert_eq!(hit.1, cold.1);
     assert!(Arc::ptr_eq(&cached, &entry.scan_mask(&allowed).unwrap()));
     drop(cached);
+}
+
+/// Round F8b: the retry fires only when the filter passes more rows than the budget (the edge is
+/// exclusive), reports `complete` after the exact rerank, and a retry that cannot fill the page
+/// reports `short`, returns `None`, and leaves the scan fallback to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_filtered_retry_fires_over_budget_and_reports_its_outcome() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let vector = &vectors[17];
+    let (k, ef) = (10usize, 64usize);
+    let rows = held.graph.len();
+    let count = rows / 2;
+    let mask = Arc::new(mask_beyond_first_beam(&held, vector, ef, count));
+    let run = |budget: u64| {
+        let (held, mask, vector) = (held.clone(), mask.clone(), vector.clone());
+        async move {
+            let _budget = RetryBudget::set(budget);
+            let before = retry_outcomes();
+            let got = ranked_rows(
+                &vector,
+                Some(&mask),
+                k,
+                &held,
+                GraphSearch::FilteredWalk(ef),
+            )
+            .await
+            .unwrap();
+            let after = retry_outcomes();
+            (
+                got,
+                std::array::from_fn::<u64, 3, _>(|i| after[i] - before[i]),
+            )
+        }
+    };
+    // At the budget, and above it, no retry runs and the short walk declines.
+    for budget in [count as u64, count as u64 + 1, 1 << 30] {
+        let (got, outcomes) = run(budget).await;
+        assert!(got.is_none(), "budget {budget}");
+        assert_eq!(outcomes, [0, 0, 0], "budget {budget}");
+    }
+    // One row under it, the retry fires and answers with exactly the allowed rows.
+    let (got, outcomes) = run(count as u64 - 1).await;
+    let got = got.expect("the retry fills the page");
+    assert_eq!(got.len(), k);
+    assert!(got.iter().all(|(row, _)| mask.contains(*row)));
+    assert_eq!(outcomes, [1, 0, 0]);
+    // Filters the walk cannot answer: the retry stays short when its page cannot fill, never
+    // reports complete, and the scan answers the same query after the decline.
+    let far = {
+        let mut order = (0..rows as u32).collect::<Vec<_>>();
+        let ids = held.ids.get().unwrap();
+        let key = |row: u32| {
+            let id = ids.get(row).unwrap().to_id().value().as_u64().unwrap();
+            cosine_distance(&f16_rounded(vector), &stored_vector(&vectors, id))
+        };
+        order.sort_by(|a, b| key(*b).total_cmp(&key(*a)));
+        Arc::new(order.into_iter().take(rows / 3).collect::<RoaringBitmap>())
+    };
+    let _budget = RetryBudget::set(1);
+    let before = retry_outcomes();
+    let walked = ranked_rows(vector, Some(&far), k, &held, GraphSearch::FilteredWalk(ef))
+        .await
+        .unwrap();
+    let after = retry_outcomes();
+    if walked.is_none() {
+        assert_eq!(
+            after[1],
+            before[1] + 1,
+            "a retry that cannot fill reports short"
+        );
+        assert_eq!(after[0], before[0]);
+        let scanned = ranked_filtered_walk(vector, &far, k, &held, ef)
+            .await
+            .unwrap();
+        assert_eq!(scanned.expect("the scan answers").len(), k);
+    } else {
+        assert_eq!(after[0], before[0] + 1);
+    }
+    // More rows asked for than the filter allows: the scan's own rule, and no retry reports complete.
+    let few = Arc::new(mask_beyond_first_beam(&held, vector, ef, k - 1));
+    let before = retry_outcomes();
+    let got = ranked_rows(vector, Some(&few), k, &held, GraphSearch::FilteredWalk(ef))
+        .await
+        .unwrap();
+    assert!(got.is_none());
+    assert_eq!(
+        retry_outcomes(),
+        before,
+        "fewer allowed rows than k is not eligible"
+    );
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+
+/// Round F8b: the typed and the document path both go through the retry and return the same
+/// rows, and the counter counts each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_and_document_paths_both_retry_the_filtered_walk() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) = typed_fixture().await;
+    let vector = &vectors[17];
+    let (k, count) = (10, held.graph.len() / 2);
+    let ef = walk_beam(k, count as u64, held.graph.len(), calibrated_beam(&held)).unwrap();
+    let mask = mask_beyond_first_beam(&held, vector, ef, count);
+    let ids = held.ids.get().unwrap();
+    let allowed = mask
+        .iter()
+        .map(|row| ids.get(row).unwrap().to_id().value())
+        .collect::<Vec<_>>();
+    let body = json!({
+        "rank_by":["vector","ANN",vector], "top_k":k,
+        "filters":["id","In",allowed], "include_attributes":["id"],
+    });
+    let _budget = RetryBudget::set(count as u64 - 1);
+    let before = retry_outcomes();
+    on_reactor_typed_and_general(&e, move |_, typed, general| async move {
+        let typed: Value = serde_json::from_slice(&typed(body.clone()).await.unwrap()).unwrap();
+        let general: Value = serde_json::from_slice(&general(body).await).unwrap();
+        assert_eq!(typed["rows"], general["rows"]);
+        assert_eq!(typed["rows"].as_array().unwrap().len(), k);
+    })
+    .await;
+    let after = retry_outcomes();
+    assert_eq!(after[0] - before[0], 2, "one complete retry per path");
+    assert_eq!((after[1], after[2]), (before[1], before[2]));
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
 }

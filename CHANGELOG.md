@@ -7,6 +7,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 ### Fixed
 
 - **Broad filtered ANN retries an over-budget warm-graph miss from a nearby eligible row.** The retry caps expansions at the first walk's beam width and reranks the shortlist exactly. See [Round F8](docs/benchmarks.md#round-f8-broad-filtered-vector-queries-at-10m-ec2).
+- **`blowfish_warm_filtered_walk_retry_total{outcome="complete"}` now counts a retry only when the exactly reranked page holds `k` rows.** It used to count when the shortlist did, before the rerank.
 
 ## [0.1.135] - 2026-12-04
 
