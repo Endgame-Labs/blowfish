@@ -29586,6 +29586,134 @@ later round finds a wave that waits on request count, `fetch_exact_group` in `bf
 
 The temporary prefix, the instance, its volume, the key pair, and the security group are deleted.
 
+## Round F8: broad filtered vector queries at 10M (EC2)
+
+The retained C5 Wikipedia fixture has 10,000,000 cosine f16 vectors at 1,024 dimensions and
+55 slabs. One on-demand `m7gd.4xlarge` in us-west-2 served a read-only local NVMe copy.
+The ARM release build targeted Neoverse V1. The server used CPUs 0–11, a 6 GiB raw memory
+cache, a 2 GiB decoded cache, and a 60 GiB disk cache. Clients used CPUs 12–15.
+Queries used eventual consistency, probe 48, `top_k: 10`, and `include_attributes: ["id"]`.
+Each baseline cell replayed the 200 held-out Wikipedia queries ten times through warmed
+keep-alive connections. Percentiles use the sample at zero-based index
+`floor(percentile × requests)` after sorting. Recall is against exhaustive cosine top-10
+computed in batches over the fixture's stored vectors and predicate masks.
+
+The shorter-length predicates selected 989,451 rows with `text_length < 121`, 2,490,091
+with `text_length < 167`, and 4,994,135 with `text_length < 288`. The complementary
+`text_length >= 288` selected 5,005,865 longer rows. The narrow control
+`title_initial = z` selected 44,129 rows.
+
+### Production baseline
+
+The v0.1.134 server (`d54d2a7`) served from the finished, calibrated graph at unfiltered
+beam 133. A short walk is one whose final beam supplied fewer than ten eligible rows.
+The 25% pilot sent 38 distinct queries directly to the filtered code scan. The 10%
+predicate went directly to the scan. The two half-corpus predicates reproduced the
+same short walks at both client counts, with zero errors or graph-slot sheds.
+Each short walk reached IVF after the graph declined the request.
+
+| Filter | Clients | Short walks | Pilot sent to scan | IVF replies | p50 ms | p90 ms | p99 ms | q/s | Recall@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unfiltered | 1 | 0 | 0 | 0 | 0.97 | 1.23 | 1.76 | 1,012.7 | 0.9600 |
+| Unfiltered | 16 | 0 | 0 | 0 | 1.46 | 2.14 | 2.95 | 8,078.3 | 0.9600 |
+| Shorter 10% | 1 | 0 | 0 | 0 | 2.09 | 2.31 | 2.77 | 461.5 | 0.9990 |
+| Shorter 10% | 16 | 0 | 0 | 0 | 13.17 | 17.32 | 19.37 | 1,172.2 | 0.9990 |
+| Shorter 25% | 1 | 0 | 380 | 0 | 5.00 | 7.70 | 9.66 | 184.8 | 0.9895 |
+| Shorter 25% | 16 | 0 | 380 | 0 | 10.34 | 25.68 | 59.13 | 1,007.6 | 0.9895 |
+| Shorter 50% | 1 | 20 | 0 | 20 | 3.67 | 5.27 | 711.63 | 90.2 | 0.9795 |
+| Shorter 50% | 16 | 20 | 0 | 20 | 5.28 | 6.88 | 687.83 | 468.9 | 0.9795 |
+| Longer 50% | 1 | 70 | 0 | 70 | 4.07 | 7.14 | 715.60 | 34.2 | 0.9905 |
+| Longer 50% | 16 | 70 | 0 | 70 | 3.91 | 7.54 | 773.22 | 218.9 | 0.9905 |
+| Title z | 1 | 0 | 0 | 0 | 0.91 | 1.29 | 3.30 | 973.5 | 1.0000 |
+| Title z | 16 | 0 | 0 | 0 | 1.83 | 2.78 | 4.51 | 7,600.6 | 1.0000 |
+
+The longer-half filter was the worst by p99. Seven of the 200 queries need a wider
+candidate set even with perfect navigation. Their tenth eligible exact neighbor
+ranked below the unfiltered top 800. The same was true of two shorter-half queries.
+This check uses the exact vector distances, independent of the SQ8 walk.
+
+### Where the walks ran out of eligible rows
+
+A diagnostic replay on the comparison graph recorded three distinct short walks for the
+shorter half and seven for the longer half. The final beam held 801 and 800 rows, with only
+2–9 and 0–6 eligible rows, respectively. The shorter-half failures visited 1,660–2,474
+eligible neighbors and scored 297–368 with SQ8. The longer-half failures visited 630–1,308
+eligible neighbors and scored 36–208 with SQ8. The walk reached eligible rows and then
+lost them from the beam as closer disallowed rows filled its slots.
+
+Scanning the eligible rows next to the final beam recovered all ten misses but reduced
+recall@10 from 0.9805 to 0.9795 on the shorter half and from 0.9915 to 0.9895 on the
+longer half. Using the best eligible neighbor to start a bounded walk recovered all ten
+at 0.9805 and 0.9925. Forcing the 25% pilot to keep walking reduced recall from 0.9900
+to 0.9820 even with the retry, so the pilot retains its scan decision.
+
+### Bounded retry
+
+For filters above the regular scan share, a short first walk can retry when a full scan
+exceeds the F7 budget. Screen the original beam's eligible rows and their eligible neighbors.
+Use the best candidate to start a new walk that expands eligible rows only. The original beam
+caps both the number of adjacency lists used for seeding and the number of new expansions.
+Each list has at most the graph's existing degree limit. The scan uses its existing screen
+size, and the final shortlist keeps up to 30 candidates from both neighborhoods for exact f16
+reranking. Both the typed and document query paths use this retry. If it supplies a short
+page, the normal fallback still answers.
+
+### Paired results
+
+The paired build selected main or the retry through a diagnostic-only switch so both arms
+used the same graph and calibrated beam. The completed Wikipedia graph served unfiltered
+at beam 118. Each cell is the median of three pairs, alternating which arm ran first.
+The half-corpus filters used 2,400 requests per one-client run and 8,000 per 16-client run.
+The control shapes used 8,000 and 16,000 requests, respectively.
+
+| Filter | Clients | Main / F8 p50 ms | Main / F8 p90 ms | Main / F8 p99 ms | Main / F8 q/s | q/s ratio | p99 speedup | Main / F8 recall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Longer 50% | 1 | 3.86 / 3.36 | 6.77 / 4.18 | 691.67 / 10.05 | 35.4 / 289.9 | 8.185× | 68.80× | 0.9915 / 0.9925 |
+| Longer 50% | 16 | 4.92 / 4.79 | 21.05 / 6.14 | 765.66 / 11.69 | 238.5 / 3,074.0 | 12.890× | 65.51× | 0.9915 / 0.9925 |
+| Shorter 50% | 1 | 3.49 / 3.29 | 5.29 / 4.10 | 690.85 / 9.46 | 70.7 / 300.1 | 4.247× | 73.03× | 0.9805 / 0.9805 |
+| Shorter 50% | 16 | 5.32 / 4.71 | 7.28 / 6.02 | 741.30 / 11.40 | 465.4 / 3,131.4 | 6.729× | 65.04× | 0.9805 / 0.9805 |
+| Unfiltered | 1 | 0.83 / 0.83 | 1.04 / 1.04 | 1.36 / 1.34 | 1,195.0 / 1,198.5 | 1.003× | 1.01× | 0.9605 / 0.9605 |
+| Unfiltered | 16 | 1.25 / 1.26 | 1.81 / 1.84 | 2.24 / 2.38 | 9,708.1 / 8,921.9 | 0.919× | 0.94× | 0.9605 / 0.9605 |
+| Title z | 1 | 0.81 / 0.81 | 0.95 / 0.95 | 1.29 / 1.28 | 1,192.1 / 1,188.8 | 0.997× | 1.00× | 1.0000 / 1.0000 |
+| Title z | 16 | 1.74 / 1.75 | 2.53 / 2.54 | 3.84 / 3.82 | 8,378.8 / 8,304.2 | 0.991× | 1.01× | 1.0000 / 1.0000 |
+| Shorter 10% | 1 | 1.88 / 1.88 | 2.01 / 2.01 | 2.29 / 2.29 | 526.6 / 530.6 | 1.008× | 1.00× | 0.9990 / 0.9990 |
+| Shorter 10% | 16 | 13.05 / 13.03 | 18.09 / 17.91 | 20.02 / 19.93 | 1,173.3 / 1,177.4 | 1.004× | 1.00× | 0.9990 / 0.9990 |
+| Shorter 25% | 1 | 4.91 / 4.88 | 7.45 / 7.39 | 9.06 / 8.90 | 197.8 / 198.5 | 1.004× | 1.02× | 0.9900 / 0.9900 |
+| Shorter 25% | 16 | 9.97 / 9.99 | 24.18 / 24.23 | 27.91 / 28.04 | 1,211.9 / 1,216.6 | 1.004× | 1.00× | 0.9900 / 0.9900 |
+
+Across the paired timing runs, the retry answered all 1,560 short walks on the two
+half-corpus filters. Those requests reached IVF in the control arm.
+
+The initial 16-client unfiltered control returned at 0.919× main's throughput. All
+requests followed the same typed ID path at the same graph effort. A repeat with a
+native HTTP driver used three alternating 20-second pairs and roughly 270,000
+requests per arm per pair. It measured 13,465 and 13,509 q/s (1.003×), with p99 of
+2.74 and 2.72 ms.
+
+The NB1 comparison used the same host, with the server on CPUs 12–15, the clients on
+CPUs 0–3, and the common 1M graph settled at beam 232. The held-out query set has 500
+vectors. All 42 paired runs returned identical ranked IDs, and the recall figures
+below apply to both arms.
+
+| NB1 predicate | Main / F8 q/s, 1 client | F8 / main | Main / F8 q/s, 16 clients | F8 / main | Recall@10 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unfiltered | 1,107.0 / 1,113.7 | 1.006× | 4,833.1 / 4,822.9 | 0.998× | 0.9928 |
+| `len_bucket < 50` | 436.4 / 436.2 | 0.999× | 1,666.0 / 1,668.4 | 1.001× | 0.9972 |
+| `lang = de` | 720.1 / 722.6 | 1.003× | 1,785.3 / 1,794.1 | 1.005× | 0.9984 |
+| `bucket < 50` | 1,460.8 / 1,483.4 | 1.015× | 4,132.2 / 4,146.4 | 1.003× | 0.9998 |
+| `bucket < 10` | 1,742.4 / 1,718.5 | 0.986× | 6,728.9 / 6,742.8 | 1.002× | 1.0000 |
+| `bucket = 7` | 2,423.4 / 2,408.4 | 0.994× | 11,414.5 / 11,429.6 | 1.001× | 0.9998 |
+| `lang = de` and `bucket < 50` | 1,689.2 / 1,645.6 | 0.974× | 6,730.6 / 6,674.9 | 0.992× | 0.9998 |
+
+The one-client NB1 conjunction used the same scan in both arms. Its three-pair
+repeat used 32,000 requests per arm and pinned the client to CPU 0. Throughput was
+1,725 versus 1,723 q/s (0.999×), with the same recall. The lowest throughput ratio
+after the repeats was 0.986× on NB1 and 0.991× among the 10M controls.
+
+The instance ran for 1.77 hours, about $1.52 in compute. Cleanup verified its termination
+and the removal of its EBS volume, key pair, and security group. The benchmark wrote
+only to instance-local storage.
+
 ## Round CF2 — A tiered hybrid query held its vector half behind the text warm-up, and a first query paid for the handshakes
 
 Question: can the first cold query after a start lose some of its chain of dependent S3 round trips? Two changes

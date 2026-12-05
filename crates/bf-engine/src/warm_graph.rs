@@ -3198,8 +3198,8 @@ fn walk_beam_for(
         Some(ef)
     }
 }
-/// Answer a filtered query from the post-filter walk or, if its beam is short and a scan is
-/// affordable, from the graph's filtered codes. Rerank the shortlist exactly in either case.
+/// Answer a filtered query from the post-filter walk. A short broad walk can scan the graph's
+/// filtered codes or retry from nearby allowed rows. Rerank the resulting shortlist exactly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn walk(
     store: &Storage,
@@ -3418,8 +3418,7 @@ async fn ranked_rows(
     mask: Option<&Arc<RoaringBitmap>>,
     k: usize,
     entry: &Entry,
-    ef: usize,
-    scan: bool,
+    search: GraphSearch,
 ) -> Result<Option<Vec<(u32, f32)>>, ApiError> {
     entry.searches.fetch_add(1, Ordering::Relaxed);
     let navigation_started = thread_cpu();
@@ -3435,9 +3434,8 @@ async fn ranked_rows(
         entry,
         scratch: Some(scratch),
     };
-    let (ef, shortlist) = plan(k, ef);
-    let (hits, evaluations) = match (scan, mask) {
-        (true, Some(allowed)) => {
+    let (hits, evaluations) = match (search, mask) {
+        (GraphSearch::Scan, Some(allowed)) => {
             let parallel = crate::fan_out();
             let (count, keep) = (scan_shortlist(k), scan_screen(k));
             match entry.scan_mask(allowed) {
@@ -3448,17 +3446,40 @@ async fn ranked_rows(
             }
             .map_err(segment::index_error)?
         }
-        (true, None) => return Ok(None),
-        (false, _) => entry
-            .graph
-            .candidates_with_norms(
-                vector,
-                ef,
-                shortlist,
-                mask.map(Arc::as_ref),
-                loan.scratch.as_mut().unwrap(),
-            )
-            .map_err(segment::index_error)?,
+        (GraphSearch::Scan, None) => return Ok(None),
+        (GraphSearch::Walk(ef) | GraphSearch::FilteredWalk(ef), _) => {
+            let (beam, shortlist) = plan(k, ef);
+            let scratch = loan.scratch.as_mut().unwrap();
+            let (hits, evaluations) = entry
+                .graph
+                .candidates_with_norms(vector, beam, shortlist, mask.map(Arc::as_ref), scratch)
+                .map_err(segment::index_error)?;
+            if hits.len() < k
+                && let (GraphSearch::FilteredWalk(_), Some(live)) = (search, mask)
+                && broad_recovery_eligible(entry, live.len(), k)
+                && live.len() as f64 > broad_scan_budget(k, ef)
+            {
+                let retry = entry.graph.retry_filtered(
+                    vector,
+                    live,
+                    beam,
+                    shortlist,
+                    scan_screen(k),
+                    scratch,
+                );
+                let outcome = match &retry {
+                    Ok((hits, _)) if hits.len() >= k => "complete",
+                    Ok(_) => "short",
+                    Err(_) => "error",
+                };
+                metrics::counter!("blowfish_warm_filtered_walk_retry_total", "outcome" => outcome)
+                    .increment(1);
+                let (hits, retried) = retry.map_err(segment::index_error)?;
+                (hits, evaluations + retried)
+            } else {
+                (hits, evaluations)
+            }
+        }
     };
     drop(loan);
     #[cfg(all(test, target_os = "macos"))]
@@ -3503,8 +3524,8 @@ async fn ranked_rows(
     exact.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     exact.truncate(k);
     // A scan sees every allowed row, so fewer than `k` answers is the complete answer.
-    let need = match (scan, mask) {
-        (true, Some(allowed)) => k.min(allowed.len() as usize),
+    let need = match (search, mask) {
+        (GraphSearch::Scan, Some(allowed)) => k.min(allowed.len() as usize),
         _ => k,
     };
     if exact.len() < need {
@@ -3518,13 +3539,19 @@ async fn ranked_rows(
 /// `SCAN_SHARE`), with the same absolute cap as the walk. At k=10 and half the rows allowed,
 /// the first beam is 800, the crossover beam is 3,200, and the combined budget covers
 /// 600,000 screened rows. A scan of a narrower filter is already the caller's fallback.
-fn broad_scan_affordable(entry: &Entry, allowed: u64, k: usize, beam: usize) -> bool {
+fn broad_scan_budget(k: usize, beam: usize) -> f64 {
     let crossover = WALK_BEAM_PER_ROW * k as f64 * SCAN_SHARE as f64;
-    let budget = (beam as f64 + crossover).min(WALK_BEAM_MAX as f64) * SCAN_ROWS_PER_BEAM;
+    (beam as f64 + crossover).min(WALK_BEAM_MAX as f64) * SCAN_ROWS_PER_BEAM
+}
+
+fn broad_recovery_eligible(entry: &Entry, allowed: u64, k: usize) -> bool {
     allowed >= k as u64
         && allowed.saturating_mul(SCAN_FALLBACK_SHARE as u64) > entry.graph.len() as u64
-        && allowed as f64 <= budget
         && entry.graph.can_scan()
+}
+
+fn broad_scan_affordable(entry: &Entry, allowed: u64, k: usize, beam: usize) -> bool {
+    broad_recovery_eligible(entry, allowed, k) && allowed as f64 <= broad_scan_budget(k, beam)
 }
 
 /// Keep the first walk's answer when complete. A short beam can contain almost entirely
@@ -3536,11 +3563,11 @@ async fn ranked_filtered_walk(
     entry: &Entry,
     ef: usize,
 ) -> Result<Option<Vec<(u32, f32)>>, ApiError> {
-    let found = ranked_rows(vector, Some(live), k, entry, ef, false).await?;
+    let found = ranked_rows(vector, Some(live), k, entry, GraphSearch::FilteredWalk(ef)).await?;
     if found.is_some() || !broad_scan_affordable(entry, live.len(), k, ef) {
         return Ok(found);
     }
-    let scanned = ranked_rows(vector, Some(live), k, entry, 0, true).await;
+    let scanned = ranked_rows(vector, Some(live), k, entry, GraphSearch::Scan).await;
     let outcome = match &scanned {
         Ok(Some(_)) => "answered",
         Ok(None) => "short",
@@ -3572,12 +3599,11 @@ async fn search_entry(
     search: GraphSearch,
 ) -> Result<Option<(BTreeMap<Id, f64>, BTreeMap<Id, Document>)>, ApiError> {
     let result = match (search, mask.as_ref()) {
-        (GraphSearch::Walk(ef), mask) => ranked_rows(vector, mask, k, entry, ef, false).await,
         (GraphSearch::FilteredWalk(ef), Some(live)) => {
             ranked_filtered_walk(vector, live, k, entry, ef).await
         }
-        (GraphSearch::Scan, mask) => ranked_rows(vector, mask, k, entry, 0, true).await,
         (GraphSearch::FilteredWalk(_), None) => return Ok(None),
+        (search, mask) => ranked_rows(vector, mask, k, entry, search).await,
     }?;
     let Some(exact) = result else {
         return Ok(None);
@@ -3754,7 +3780,7 @@ async fn typed_rows(
         entry.ids.get()?;
     }
     let _permit = take_slot(&entry, "typed")?;
-    let exact = ranked_rows(vector, navigate, k, &entry, ef, false)
+    let exact = ranked_rows(vector, navigate, k, &entry, GraphSearch::Walk(ef))
         .await
         .ok()??;
     drop(_permit);
@@ -3823,7 +3849,7 @@ pub(crate) async fn filtered_rows(
         }
     }
     if scan && scan_eligible_in(cache, namespace, state, attribute, set, vector, k, live) {
-        let rows = ranked_rows(vector, Some(live), k, &entry, 0, true)
+        let rows = ranked_rows(vector, Some(live), k, &entry, GraphSearch::Scan)
             .await
             .ok()??;
         // A scan never feeds the beam calibration: its recall does not depend on the beam.

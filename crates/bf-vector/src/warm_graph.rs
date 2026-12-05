@@ -450,6 +450,73 @@ impl HotGraph {
             evaluations,
         ))
     }
+
+    /// Retry a short walk on this graph using its query and scratch. Screen eligible beam rows
+    /// and neighbors, then expand from the best candidate through eligible rows only.
+    /// At most `ef` adjacency lists are read for seeding, and at most `ef` more for the retry.
+    /// Returns up to `count` candidates by SQ8 distance and the number of rows screened or scored.
+    pub fn retry_filtered(
+        &self,
+        query: &[f32],
+        allowed: &RoaringBitmap,
+        ef: usize,
+        count: usize,
+        keep: usize,
+        scratch: &mut HotScratch,
+    ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
+        let mut nearby = RoaringBitmap::new();
+        for hit in scratch.0.hits().take(ef) {
+            let node = hit.id as usize;
+            let row = self.rows[node];
+            if allowed.contains(row) {
+                nearby.insert(row);
+            }
+            for &neighbor in &self.links[node][..self.degrees[node] as usize] {
+                let row = self.rows[neighbor as usize];
+                if allowed.contains(row) {
+                    nearby.insert(row);
+                }
+            }
+        }
+        let (seeds, screened) = self.scan(query, count, keep, &nearby, false)?;
+        let Some(&(seed, _)) = seeds.first() else {
+            return Ok((seeds, screened));
+        };
+        let entry = self.nodes[seed as usize];
+        let normalized = vectors::normalized(query);
+        let rotated = rabitq::RaBitQ::new(self.dims, 42)?.rotate(&normalized);
+        let (code, scale) = quant::encode(&rotated);
+        let signs = self.bits.query(&rotated);
+        let mut remaining = ef;
+        let scored = scratch.0.search_with(
+            |id, out| {
+                if remaining == 0 {
+                    return 0;
+                }
+                remaining -= 1;
+                let node = id as usize;
+                let mut count = 0;
+                for &neighbor in &self.links[node][..self.degrees[node] as usize] {
+                    if allowed.contains(self.rows[neighbor as usize]) {
+                        out[count] = neighbor;
+                        count += 1;
+                    }
+                }
+                count
+            },
+            entry,
+            ef.min(self.len()),
+            |id| self.codes.score(&code, scale, id),
+            |id| self.codes.prefetch(id),
+            |_| {},
+            Some(navigation::Screen::new(&self.bits, &signs)),
+        );
+        // Keep good candidates from the first neighborhood if the retry stayed in one part of it.
+        let mut finalists: RoaringBitmap = seeds.into_iter().map(|(row, _)| row).collect();
+        finalists.extend(scratch.0.hits().map(|hit| self.rows[hit.id as usize]));
+        let (hits, rescanned) = self.scan(query, count, keep, &finalists, false)?;
+        Ok((hits, screened + scored + rescanned))
+    }
 }
 /// A cancellation flag usable by source streaming and CPU construction alike.
 #[derive(Clone, Default)]
@@ -556,6 +623,55 @@ mod tests {
 
         assert!(graph.resident_bytes() < HotGraph::reservation(n, dims, 2).unwrap());
     }
+
+    #[test]
+    fn a_short_walk_restarts_from_an_allowed_neighbor_and_keeps_the_mask() {
+        let rows = [4, 0, 5, 1, 3, 2];
+        let source = [
+            [1., 0.],
+            [0.99, 0.1],
+            [0.6, 0.8],
+            [0.8, 0.6],
+            [0.9, 0.44],
+            [0.7, 0.71],
+        ];
+        let packed: Vec<_> = source
+            .iter()
+            .flatten()
+            .flat_map(|&x| f16::from_f32(x).to_le_bytes())
+            .collect();
+        let mut builder = HotGraphBuilder::new(2, rows.len()).unwrap();
+        builder.append(&rows, &packed, &|| false).unwrap();
+        let mut graph = builder.finish(&|| false).unwrap();
+        graph.entries = vec![0];
+        graph.degrees.fill(0);
+        for (node, next) in [(0, &[1][..]), (1, &[2]), (2, &[3, 4]), (4, &[5])] {
+            graph.links[node][..next.len()].copy_from_slice(next);
+            graph.degrees[node] = next.len() as u8;
+        }
+        let query = source[0];
+        let allowed = RoaringBitmap::from_iter([rows[2], rows[3], rows[5]]);
+        let mut scratch = graph.scratch();
+        let first = graph
+            .candidates(&query, 2, 2, Some(&allowed), &mut scratch)
+            .unwrap();
+        assert!(first.0.is_empty());
+        let (retry, _) = graph
+            .retry_filtered(&query, &allowed, 2, 2, 2, &mut scratch)
+            .unwrap();
+        let found: Vec<_> = retry.into_iter().map(|(row, _)| row).collect();
+        assert_eq!(found, [rows[3], rows[2]]);
+
+        let unreachable = RoaringBitmap::from_iter([rows[5]]);
+        graph
+            .candidates(&query, 2, 2, Some(&unreachable), &mut scratch)
+            .unwrap();
+        let (retry, _) = graph
+            .retry_filtered(&query, &unreachable, 2, 2, 2, &mut scratch)
+            .unwrap();
+        assert!(retry.is_empty());
+    }
+
     /// Round G41: a staged build hands over a servable graph after the first pass, and the graph it
     /// returns after the last pass is a separate one (the first is unchanged by the later passes).
     #[test]

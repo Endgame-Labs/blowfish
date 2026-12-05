@@ -5875,10 +5875,16 @@ async fn typed_columnar_declines_nonadjacent_duplicate_ids_without_counting_an_a
         .unwrap()
         .unwrap();
     let vector = vectors[3].clone();
-    let rows = ranked_rows(&vector, None, 10, &held, calibrated_beam(&held), false)
-        .await
-        .unwrap()
-        .unwrap();
+    let rows = ranked_rows(
+        &vector,
+        None,
+        10,
+        &held,
+        GraphSearch::Walk(calibrated_beam(&held)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(rows[1].1 < rows[9].1);
     let id_at = |row| held.ids.get().unwrap().get(row).unwrap().to_id();
     let repeated_id = id_at(rows[0].0);
