@@ -2365,6 +2365,31 @@ pub(crate) async fn group_codes(
             String | Int | Uint | Bool | Uuid | Datetime
         ))
     );
+    invert_codes(store, segment, attribute, rows, groupable).await
+}
+/// [`group_codes`] for a numeric attribute a boost term reads, floats included: the code is the
+/// dictionary's entry, which is all that caller needs (grouping by float is not offered).
+pub(crate) async fn entry_codes(
+    store: &Storage,
+    segment: &Segment,
+    schema: &Schema,
+    attribute: &str,
+    rows: usize,
+) -> Result<Option<Arc<GroupCodes>>, ApiError> {
+    use bf_types::ScalarType::*;
+    let numeric = matches!(
+        schema.get(attribute).and_then(|s| s.data_type.as_ref()),
+        Some(AttributeType::Scalar(Int | Uint | Float))
+    );
+    invert_codes(store, segment, attribute, rows, numeric).await
+}
+async fn invert_codes(
+    store: &Storage,
+    segment: &Segment,
+    attribute: &str,
+    rows: usize,
+    groupable: bool,
+) -> Result<Option<Arc<GroupCodes>>, ApiError> {
     let Some(file) = segment.files.get("filters") else {
         return Ok(None);
     };
@@ -2425,8 +2450,8 @@ pub(crate) async fn filter_top(
     let Some(file) = segment.files.get("filters") else {
         return Ok(None);
     };
-    // Object keys name immutable bytes, so entries never go stale. The slices are small, and a
-    // process-wide map keeps them out of the shared cache's eviction churn.
+    // Object keys name immutable bytes, so entries never go stale. A slice is at most
+    // `TOP_VALUES` numbers, and a process-wide map keeps them out of the shared cache's churn.
     static TOP: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, Arc<TopValues>>>,
     > = std::sync::LazyLock::new(Default::default);

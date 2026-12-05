@@ -475,7 +475,8 @@ async fn boost_edges() {
     let e = node(SumSchedule::Parallel).await;
     let schema = json!({"title": {"type": "string", "full_text_search": true},
         "text": {"type": "string", "full_text_search": true},
-        "p": {"type": "uint"}, "neg": {"type": "int"}, "tie": {"type": "uint"}});
+        "p": {"type": "uint"}, "neg": {"type": "int"}, "tie": {"type": "uint"},
+        "f": {"type": "float"}});
     for (i, start) in [0u64, 3000, 6000].into_iter().enumerate() {
         // Each segment spans more windows than the staged round's first batch opens.
         // IDs descend, so a tie is won by rows in the later windows.
@@ -483,7 +484,8 @@ async fn boost_edges() {
             .rev()
             .map(|id| {
                 let mut row = json!({"id": id, "title": words(&mut rng, 1, 3),
-                    "text": words(&mut rng, 4, 14), "p": (id * 37) % 389});
+                    "text": words(&mut rng, 4, 14), "p": (id * 37) % 389,
+                    "f": ((id * 13) % 97) as f64 / 8.0 - 3.0});
                 if id % 3 != 0 {
                     row["neg"] = json!(-1 - (id % 4) as i64);
                 }
@@ -524,6 +526,7 @@ async fn boost_edges() {
                         json!(["Attribute", "p"]),
                         json!(["Max", [["Attribute", "neg"]]]),
                         json!(["Attribute", "tie"]),
+                        json!(["Max", [["Attribute", "f"]]]),
                     ] {
                         cases.push(json!({"rank_by": ["Sum", [both.clone(),
                             ["Product", weight, value]]],
