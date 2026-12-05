@@ -29878,3 +29878,100 @@ builds. The first walk came up short on at most 1 of 300 queries, so this is the
 recall when forced, not how often it fires. Retry time was a p50 of 433 to 535 µs without the
 bounds check and 447 to 577 µs with it, which is shared-VM noise; the check is two compares per
 beam node.
+
+## Round CF3 — The 3.8-second ANN start did not recur on a rebuilt fixture
+
+CF2 measured a roughly 2.6 s stall in one of queries 2–10. The rebuilt fixture produced
+no such stall, so this round could not identify the cause of CF2's slow mode. The
+connection-warmer and ANN-staging controls below did not justify a runtime change.
+
+**Setup.** One on-demand `m7i.2xlarge` in us-west-2, an 80 GiB gp3 root volume, and
+the same-region S3 bucket. The baseline was the CF2 merge (`b2a05ba`). The shared
+fixture supplied the 1,024-dimensional f16 corpus and query vectors. Its full-size
+namespace had no BM25 indexes, so CF3 rebuilt the hybrid layout from the same NQ
+vectors and the public NQ text. The final manifest held 2,681,468 rows in 17 segments
+and one 32-slab ANN tier covering the namespace. The writer stopped before the
+measured starts. Manifest verification read the pointer and the full generation before
+the sweep.
+
+Each arm had 20 read-only starts in ABBA order, with a new disk-cache directory per
+start. Each start ran 100 distinct strong, IDs-only queries and then replayed those
+100 warm. ANN requested 10 rows. Hybrid fused a 50-row BM25 leg and a 50-row ANN leg
+with RRF at limit 10. The `cb1_cold` release build followed CF2's protocol, with the
+blowfish release binary built separately for the loopback HTTP check. Both builds
+used LTO off, and each launch checked its executable's modification time.
+
+### Fresh-start latencies
+
+The first-10 columns take the sum within each start, then the percentile across
+starts. Late cold covers queries 41–100. Late and warm columns are medians of
+the per-start p50s.
+
+| Query | Arm | First p50 / p90 (ms) | First 10 p50 / p90 (ms) | Late cold p50 (ms) | Warm p50 (ms) |
+|---|---|---:|---:|---:|---:|
+| ANN, engine | Release | 169 / 218 | 1,117 / 1,433 | 45.3 | 9.9 |
+| ANN, engine | Traced | 189 / 237 | 1,129 / 1,348 | 50.9 | 10.3 |
+| Hybrid, engine | Traced | 419 / 467 | 2,001 / 2,195 | 72.1 | 10.7 |
+| Hybrid, engine | Traced, ANN staging disabled | 420 / 465 | 1,924 / 2,201 | 100.1 | 10.2 |
+| ANN, HTTP | Release | 157 / 204 | 1,045 / 1,280 | 44.5 | 10.6 |
+| ANN, HTTP | Release, connection warmer disabled | 185 / 209 | 1,086 / 1,261 | 44.0 | 10.8 |
+
+The 80 ANN starts ranged from 0.95 to 1.86 s for the first ten. The longest query
+among queries 2–10 was 323 ms for ANN and 357 ms for hybrid. Cold ordered IDs
+and distances were identical across arms for each query shape and driver. The HTTP
+replays also matched their cold responses. The hybrid digest matched CF2's. The
+ANN digest differed from CF2's on the rebuilt fixture.
+
+The hybrid control bypassed only ANN staging by placing a regular file at
+the run's `cache/ann-staging-v3` path. The block cache stayed enabled. Late cold
+hybrid went from 72 to 100 ms, or 0.72× the baseline speed. The first-10 p90 was
+flat. The HTTP control set the existing `BF_WARM_CONNECTIONS=0` override. Its first-query
+p50 rose from 157 to 185 ms, and its first-10 p90 improved by 1.01×. Median
+time from process launch to the first answer rose from 279 to 293 ms.
+
+### What the traces showed
+
+The temporary connector wrapped the ordinary S3 HTTP client before the retry
+loop consumed its responses. It captured attempt start, response headers, first
+body bytes, completion or cancellation, and status. The other inputs were
+`object_store` retry logs, TCP SYN and TLS ClientHello captures, the HTTP pool's
+reuse logs, per-query process CPU and I/O, cache byte counts, and 100 ms host
+samples of disk and ENA network counters. The benchmark disabled index work and
+recall sampling. The writer was stopped, and the manifest generation stayed
+fixed throughout the sweep.
+
+- **S3 responses.** The 60 traced starts saw 1,004,531 HTTP responses and 78,595
+  attempts canceled before headers. Every response was 200, 206, or 404. There
+  were zero 429s, 503s, transport errors, or logged retries. These starts give no
+  evidence for fresh-prefix SlowDown as the explanation for CF2's outliers.
+- **Connections and bandwidth.** Through query ten, a traced ANN start had a
+  median of 438 TLS ClientHellos and 2,609 idle-connection checkouts, including
+  the 256 startup warmer HEADs. The capture saw a median of 382 DNS packets
+  through query ten. No warmer refresh started in that interval. The inbound
+  ENA allowance counter rose in all 60 traced starts. The median increase was
+  85,155 packets for ANN, 99,911 for
+  hybrid, and 21,293 with hybrid staging disabled. Packet-rate, link-local,
+  and tracked-connection allowance counters stayed level. ENA counts packets
+  queued or dropped at the allowance and does not report remaining burst
+  credits. Bandwidth pressure was therefore present even in the fast mode.
+- **CPU, disk, and waits.** Through query ten, traced ANN used a median of
+  3.68 CPU-seconds across threads, including the tracer and background work.
+  The code stage transferred about 493 MB in a typical staged start, and
+  hybrid read a median of 96 MB from the disk tier in its first ten queries.
+  The longest instrumented fetch-permit wait was 0.059 ms, and the longest
+  block-cache lookup was 67 ms.
+
+**Hybrid snapshot.** The normal traced snapshots ranged from 122 to 224 ms,
+with a median of 168 ms. The staging-disabled range was 129 to 220 ms. In
+the 122 ms sample, the full manifest GET returned headers at 49 ms and ended
+at 53 ms, and the last shared document-footer range ended at 121 ms. In the
+224 ms sample, the same manifest GET returned headers at 107 ms and ended
+at 114 ms, and the last footer ended at 223 ms. Both snapshots fetched
+5.22 MB of footers while the detached text path was also reading. One of the
+staging-disabled snapshots also waited until 219 ms for its final footer.
+The larger 458 ms snapshot from CF2 did not recur, so these timings do not
+establish its cause.
+
+The instance ran for 0.58 hours, about $0.24 for compute, root storage, and
+the public IPv4 address. The temporary S3 prefix was emptied, and the
+instance, root volume, key pair, and security group were removed.
