@@ -696,7 +696,6 @@ impl DecodedCache {
         drop(retired);
     }
     /// Bytes of the general LRU (the part of the decoded budget that is not a named pool).
-    #[cfg(test)]
     pub(crate) fn general_budget(&self) -> u64 {
         self.budget
     }
