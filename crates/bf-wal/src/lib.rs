@@ -1072,6 +1072,12 @@ impl Wal {
     async fn record(&self, seq: u64) -> Result<Option<CommitRecord>, Error> {
         self.read_record(seq, SLOT_PREFIX_BYTES).await
     }
+    /// A record for GC, which must see an inline slot's whole record to rewrite it. It reads as
+    /// much as replay does, so a legacy JSON-inline slot costs one request, not a prefix and a
+    /// second full read.
+    async fn gc_record(&self, seq: u64) -> Result<Option<CommitRecord>, Error> {
+        self.read_record(seq, SLOT_READ_BYTES).await
+    }
     async fn replay_record(
         &self,
         seq: u64,
@@ -1916,7 +1922,7 @@ impl Wal {
         use futures::StreamExt;
         let mut work = futures::stream::iter(after.saturating_add(1)..=through)
             .map(|seq| async move {
-                if let Some(mut record) = self.record(seq).await?
+                if let Some(mut record) = self.gc_record(seq).await?
                     && !record.tombstone
                     && !record.redacted
                 {
@@ -2109,7 +2115,7 @@ impl Wal {
     /// Tiny slot records remain occupied, fencing stale writers without retaining documents.
     pub async fn cleanup_deleted(&self, tombstone_seq: u64) -> Result<(), Error> {
         if !self
-            .record(tombstone_seq)
+            .gc_record(tombstone_seq)
             .await?
             .is_some_and(|r| r.tombstone)
         {
