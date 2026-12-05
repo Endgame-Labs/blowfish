@@ -1,0 +1,38 @@
+diff --git a/crates/bf-storage/src/observed.rs b/crates/bf-storage/src/observed.rs
+index c4aa308..400e4f0 100644
+--- a/crates/bf-storage/src/observed.rs
++++ b/crates/bf-storage/src/observed.rs
+@@ -147,9 +147,13 @@ impl ObjectStore for Observed {
+             _ => None,
+         };
+         let start = Instant::now();
++        let start_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
++        let fb = std::sync::atomic::AtomicU64::new(0);
++        let fb = &fb;
+         let _guard = (!head).then(|| self.1.enter());
+         let result = async {
+             let result = self.0.get_opts(path, opts).await?;
++            fb.store(start.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+             if head {
+                 return Ok((result, 0));
+             }
+@@ -176,7 +180,7 @@ impl ObjectStore for Observed {
+         if op != "head" && trace_reads() {
+             let (a, b) = range_dbg.unwrap_or((0, 0));
+             eprintln!(
+-                "TRACE_READ {} {} {} {} {} {}",
++                "TRACE_READ {} {} {} {} {} {} {} {}",
+                 path,
+                 a,
+                 b,
+@@ -184,7 +188,9 @@ impl ObjectStore for Observed {
+                 std::time::SystemTime::now()
+                     .duration_since(std::time::UNIX_EPOCH)
+                     .map_or(0, |d| d.as_millis()),
+-                start.elapsed().as_millis()
++                start.elapsed().as_millis(),
++                start_us,
++                fb.load(std::sync::atomic::Ordering::Relaxed)
+             );
+         }
+         record(
