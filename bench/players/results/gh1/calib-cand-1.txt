@@ -1,0 +1,5 @@
+2026-12-05T14:30:59.691952Z  INFO bf_engine::warm_graph: warm graph first pass built; calibrating recall while the second pass builds rows=2681468 seconds=444.048619195 bits_wall=9.741588591 pass1_wall=371.503639367 layout_wall=0.579744295
+2026-12-05T14:31:22.282153Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=60 serving=None accepted=false window_graph=0.9504892367906055 window_ivf=0.9602739726027386
+2026-12-05T14:31:42.266992Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=75 serving=None accepted=false window_graph=0.9500978473581203 window_ivf=0.9624266144814076
+2026-12-05T14:31:59.431865Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=67 serving=Some(75) accepted=true window_graph=0.9667318982387467 window_ivf=0.9659491193737759
+2026-12-05T14:31:59.451430Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=1536 bank=4096 seconds=59.759341325

@@ -30243,3 +30243,87 @@ from more than one path at once, and neither belongs to a trigger change. I did 
 
 **Cost.** The instance ran about 1.3 hours (about $0.45 of compute, volume, and address). The instance, its
 volume, the key pair, and the security group are deleted, and `tmp/ch1/` was never written.
+
+## Round GH1: the warm graph's wait to start building (`warm_graph::Heat`)
+
+**Question.** In PL3's NQ heat log the graph took 795 to 816 s to become usable, and 295 to 305 s of that passed before
+the build started. The advisor suspected two bugs in `Heat`: a build-cost estimate of `rows * 0.001` CPU-s that is 3.3×
+too high, and a 900 s rate average that starts at zero with no bias correction.
+
+**Claim 1, the estimate: confirmed.** A finished NQ graph (2,681,468 rows, 1,024-d) costs 737 to 742 CPU-s, source
+reads included (`build_cpu_seconds` in all four runs below and in PL3's status log: 752). That is 0.00028 s a row. The
+NB1 graph (1M rows) cost 393 CPU-s, 0.00039 s a row. The old constant, 0.001, is 3.6× the NQ cost and 2.5× the NB1 one,
+so the 2,681 CPU-s estimate made a tier at 750 q/s of 3 ms wait for `spent >= 670` CPU-s, which is the 295 s.
+
+**Claim 2, the rate: confirmed, but it does not bind here.** `rate` at 60 s reads 6.45 percent of a steady rate. On
+NQ the forecast gate (`rate * 86400 * ivf_seconds * 0.5 >= 2 * estimate`) needs 41 q/s at the old estimate, and the raw
+rate passes that at 60 s because the load is 750 q/s. The dwell was the binding gate. The bias matters only for a tier
+near the payback line, where it would add minutes.
+
+**What I changed** (`crates/bf-engine/src/warm_graph.rs`, no new setting, no bench-only variable):
+
+- `Heat::demand` divides the average by `1 - e^(-age/900)`, with the age counted from when the average started (new field
+  `rate_since`, inherited with the rate when a tier replaces another) and never under `MIN_DWELL`. The payback forecast
+  uses it. The raw rate still feeds the status page and the eviction ranking.
+- The estimate is `rows * cost_per_row`. `cost_per_row` is the last finished build's `measured_cpu_seconds / rows` in this
+  process (one atomic on the cache, shared with scoped caches), and `BUILD_COST_PRIOR = 0.0003` before the first build.
+  The prior is the lower of the two recorded costs, rounded up. It is safe because the estimate gates the dwell and
+  the `2 x estimate` payback forecast together: a prior low by 1.4× (NB1) starts a build that repays 1.4× instead of 2×
+  within a day, never one that loses. The old 0.001 only ever delayed. It is still a constant, and a fresh server needs
+  one: without it the first build cannot be earlier.
+
+**Replay** (`bench/players/gh1_replay.py`, the same gates over the PL3 logs, each interval's queries spread evenly):
+
+| Log | Launch, old → new | Time to usable, old → new |
+|---|---:|---:|
+| PL3 NQ, nprobe 48 | 305 s → 93 s | 795 s → 583 s (1.36×) |
+| PL3 NQ, nprobe 96 | 246 s → 68 s | 816 s → 638 s (1.28×) |
+| PL3 NB1 | 98 s → 60 s | 378 s → 340 s (1.11×) |
+
+The unit tests (`warm_graph::tests::heat_replay`) replay 750 q/s of 3 ms on NQ (launch at 290 to 300 s old, 85 to 100 s
+new), 300 q/s of 9 ms on NB1 (new is no later), a 59 s burst at three loads (no build), and 1 q/s and 2 q/s trickles
+of 3 and 9 ms for 3 hours on 2.68M and 1M rows (no build). A 59 s burst cannot launch anything because a build is only
+considered when a query arrives. A trickle can build under the new estimate only if its queries are expensive enough
+to repay the build: at 1 q/s, 1M rows, and 20 ms of IVF CPU a query, the day's saving is 864 CPU-s against a 300 CPU-s
+build, and the `2 x` rule says build. The old estimate would not have, which is the correct-estimate effect, not a
+loosened guard.
+
+**Paired EC2 heat test.** One on-demand m7gd.2xlarge (8 vCPU, Ubuntu 24.04), release builds of the parent (`base`)
+and this change (`cand`) with `target-cpu=neoverse-v1`, each on its own copy of the NQ store, one arm at a time on a
+fresh server (24 GiB, CPUs 0 to 5, `BLOWFISH_ANN_NPROBE=48`, cold page cache), the F2 heat driver on CPUs 6 and 7 at
+4 clients, the order base, cand, cand, base. Times are polled every 10 s.
+
+| Run | Build started by | First pass ready | Usable | Final ef (trial) | Build CPU, wall |
+|---|---:|---:|---:|---:|---:|
+| base 1 | 330 s | 780 s | 820 s | 60 (54) | 742 s, 446 s |
+| cand 1 | 120 s | 560 s | 620 s | 75 (67) | 741 s, 444 s |
+| cand 2 | 120 s | 560 s | 650 s | 75 (67) | 738 s, 443 s |
+| base 2 | 330 s | 770 s | 830 s | 60 (54) | 740 s, 441 s |
+
+Time to usable: **825 s → 635 s, 1.30× (1.32× and 1.28× in the two pairs)**. The build itself is unchanged (443 to 446 s
+wall, 738 to 742 CPU-s). The whole gain is the 210 s earlier start, less 20 to 30 s of calibration that ran longer.
+
+**Against the bar: not met.**
+
+- Time to usable ≥ 1.33×: 1.30×. The replay said 1.28× to 1.36×, so this is inside its error, but it is under the bar.
+- Final calibrated ef identical: **no**. `base` ended at 60 both times (as did PL3's three nprobe-48 runs), `cand` at 75 both
+  times. Each arm repeated itself, so it is not run-to-run noise. `calib-*.txt` has the controller's windows: at ef 60
+  base's window read graph 0.9558 against IVF 0.9548 and was accepted, while cand's read 0.9501 against 0.9624 and 0.9534
+  against 0.9630 and was rejected, so it climbed to 75. My guess, not tested: the replay draws its windows from the
+  bank, a uniform reservoir with a fixed seed over a fixed query order, so the queries it holds depend on how many the
+  tier had seen when the replay ran (about 340,000 in cand, 480,000 in base), and windows of 512 queries have a standard
+  error near 0.0055, the size of the gap. If so, ef moves with the build's start time through the sample and not through
+  the graph, and it could go either way. I did not run a test that separates the two (for instance, base with its heat
+  stalled to the same query count).
+- Serving q/s identical: not measured cleanly. The heat driver is a closed loop of 4 clients, and its last 20 s read
+  635 to 987 q/s across the four runs, which is noise, so it cannot show the cost of ef 75 over 60.
+- NB1: not run on EC2; the replay says 378 s → 340 s, so no worse.
+
+**Decision for the coordinator.** The mechanism is real and the estimate was wrong by 3.6×, but the change misses two
+bars on the box. I did not add a CHANGELOG line and recommend not shipping it until the ef difference is explained:
+if it is the bank's sample, shipping would cost serving q/s by chance on some namespaces, and the fix would be in the
+calibration (a bank that is not tied to when the build started), which is outside this round's scope (`Heat`, dwell, and
+payback only). The commit stays on `wt/gh1`.
+
+**Cost.** One m7gd.2xlarge for 1.1 hours (about $0.5 compute and volume). Instance, volume, key pair, security group,
+and the `tmp/gh1/` prefix (two 21 GB copies of the NQ fixture store) are deleted.
