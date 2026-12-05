@@ -30,14 +30,24 @@ const MIN_DWELL: Duration = Duration::from_secs(60);
 const SPEND_SHARE: f64 = 0.25;
 /// The memory of the demand rate, in seconds: [`Heat::rate`] is an exponentially weighted average over it.
 const RATE_WINDOW: f64 = 900.;
-/// CPU seconds one row costs a graph build until this process has measured one (Round GH1). The
-/// recorded builds on 1,024-dimension namespaces cost 0.00028 (2.68M rows, 752 CPU-s) and 0.00039
-/// (1M rows, 393 CPU-s) per row, source reads included; this is the lower one, rounded up. A prior
-/// that is low by up to 1.4x is safe: the estimate gates both the spend share and the payback
-/// forecast (`2 x estimate`), so the worst a low prior does is start a build that pays back 1.4x
-/// instead of 2x, and the first build measured replaces it. Before this round the prior was 0.001,
-/// 3.6x the larger recorded cost, which made a 2.68M-row tier wait 295 s to spend a quarter of 2,681 CPU-s.
+/// CPU seconds one row costs a graph build at [`BUILD_COST_DIMS`] dimensions until this process has
+/// measured a build of that namespace and attribute (Round GH1). The recorded builds, both at 1,024
+/// dimensions, cost 0.00028 (2.68M rows, 752 CPU-s) and 0.00039 (1M rows, 393 CPU-s) per row, source
+/// reads included; this is the lower one, rounded up. A build's cost is a distance count times the
+/// vector's width, so the estimate scales with the dimensions (the prior at 3,072 dimensions is three
+/// times this, where a flat figure was three times too low) and a measurement is kept per
+/// namespace and attribute, not per process: a cheap 128-dimension build of one namespace must not
+/// set the estimate of a 1,024-dimension one. Both figures are CPU per row per dimension inside.
 const BUILD_COST_PRIOR: f64 = 0.0003;
+/// The width [`BUILD_COST_PRIOR`] was measured at.
+const BUILD_COST_DIMS: f64 = 1024.;
+/// How far below the prior a measured per-row-per-dimension cost may be believed. The payback
+/// forecast asks for twice the estimate (`FORECAST_MARGIN`), so an estimate at half the prior still
+/// pays back about once at the prior's real cost and no lower; one cheap build (a small tier whose
+/// graph is mostly cache hits) cannot take the gate under that.
+const BUILD_COST_FLOOR: f64 = BUILD_COST_PRIOR / FORECAST_MARGIN;
+/// How many times its estimated cost a build's forecast saving must be to start it.
+const FORECAST_MARGIN: f64 = 2.;
 const IDLE: Duration = Duration::from_secs(1800);
 const RETRY: Duration = Duration::from_secs(1800);
 /// How soon a tier that found the one build slot busy (or a recluster running) asks again. Not a
@@ -687,13 +697,39 @@ impl Heat {
             .as_secs_f64();
         self.rate_at(now) / (1. - (-age / RATE_WINDOW).exp())
     }
+    /// CPU seconds the graph is forecast to save over the day ahead: the demand, times the
+    /// IVF cost per query, times half (what a graph saves of it), times the horizon. The horizon is a
+    /// day only for a rate watched for a whole [`DWELL`]; before that it grows with the age of the
+    /// observation (a rate seen for 90 s is trusted for 90/600 of a day), so a burst's rate, which
+    /// the start-up correction in [`Self::demand`] makes look steady, is not extrapolated as far as
+    /// a sustained one. It does not stop an intense burst from building: at 90 s a burst of the
+    /// recorded NQ load has spent a quarter of its build and is indistinguishable from the start of
+    /// sustained load, and starting then is the point of Round GH1. What bounds the loss to a
+    /// burst that stops is [`SPEND_SHARE`]: the build costs at most four times what the burst spent.
+    fn forecast(&self, now: Instant) -> f64 {
+        let age = now.saturating_duration_since(self.rate_since);
+        let trust = (age.as_secs_f64() / DWELL.as_secs_f64()).min(1.);
+        self.demand(now) * 86400. * trust * self.ivf_seconds * 0.5
+    }
+    /// The gate: whether a build of `estimate` CPU seconds starts now. [`Cache::observe`] asks it
+    /// after every query, and the replay tests ask it the same way.
+    fn should_build(&self, now: Instant, estimate: f64) -> bool {
+        !((self.ready.is_some() && !self.rebuild)
+            || self.building.is_some()
+            || now < self.retry
+            || !self.dwelled(now, estimate))
+            && self.forecast(now) >= FORECAST_MARGIN * estimate
+    }
     fn observe(&mut self, now: Instant, seconds: f64) {
         // Concurrent completions can reach the cache lock out of timestamp order.
         let now = now.max(self.last);
         let dt = now.duration_since(self.last).as_secs_f64();
         if dt > 60. {
+            // A gap ends the burst: the rate starts counting again from zero, with its age.
             self.first = now;
             self.spent = 0.;
+            self.rate = 0.;
+            self.rate_since = now;
         }
         self.spent += seconds;
         self.rate = self.rate_at(now) + 1. / RATE_WINDOW;
@@ -719,9 +755,9 @@ struct Inherited {
 pub(crate) struct Cache {
     entries: Mutex<BTreeMap<Key, Heat>>,
     answers: AtomicU64,
-    /// CPU seconds per row of the last graph this process built (f64 bits; 0 before the first),
-    /// shared with scoped caches: the estimate of the next build (Round GH1).
-    build_cost: Arc<AtomicU64>,
+    /// CPU seconds per row per dimension of the last graph built for each namespace and attribute
+    /// (Round GH1): the estimate of its next build. Dropped with the namespace.
+    build_cost: Mutex<BTreeMap<(String, String), f64>>,
     foreground: Arc<Foreground>,
     /// Past graph-eligible queries per namespace and attribute (Round G40), kept across tier
     /// replacements so that a new graph is calibrated at once by replaying them.
@@ -812,15 +848,23 @@ impl BankedQuery {
     }
 }
 /// The distinct queries a namespace's attribute has served, as a bottom-k sample by identity: the
-/// bank keeps the [`BANK`] queries whose identity hashes are lowest, in hash order. Which queries
-/// it holds, and the order a replay reads them in, depend only on the set of distinct queries the
-/// namespace has been asked, never on how many were asked, in what order, or how long the server
-/// had been up when the replay ran (Round GH1b: a uniform reservoir with repeats held a different
-/// multiset of the same queries at every dwell, and the effort controller's early decisions on its
-/// windows of 512 moved the calibrated beam from 60 to 75). A query asked a million times counts
-/// once, which is also what the controller needs: it reads independent queries, and a repeat
-/// answers the same way. It is not tied to a tier, so a replacement tier (a repack or a recluster
-/// keeps every vector) replays the queries the replaced one answered.
+/// bank keeps the [`BANK`] queries whose identity hashes are lowest, in hash order. For a repeated
+/// query set (a benchmark or a dashboard asking the same questions again) which queries it holds,
+/// and the order a replay reads them in, depend only on that set, never on how many queries were
+/// asked, in what order, or how long the server had been up when the replay ran (Round GH1b: a
+/// uniform reservoir with repeats held a different multiset of the same queries at every dwell, and
+/// the effort controller's early decisions on its windows of 512 moved the calibrated beam from 60
+/// to 75). Against a stream of ever-new queries it is still a uniform sample of the distinct
+/// queries seen so far, so what it holds depends on how many distinct queries have arrived by the
+/// time the replay runs, as any sample does; it is just not skewed by repeats. A query asked a
+/// million times counts once, which is what the controller needs (it reads independent queries, and
+/// a repeat answers the same way), but it means calibration weights distinct queries, not traffic:
+/// a head-heavy stream is calibrated on its tail as much as on its head. That does not matter
+/// here: the beam is chosen for a recall target over the queries a graph will meet, a head query
+/// is by definition one the stream repeats, and a repeat costs the graph what it cost the first
+/// time, so the worst case is a beam a little wider than the head alone would need. It is not tied
+/// to a tier, so a replacement tier (a repack or a recluster keeps every vector) replays the
+/// queries the replaced one answered.
 struct Bank {
     generation: chrono::DateTime<chrono::Utc>,
     touched: Instant,
@@ -1185,22 +1229,32 @@ impl Cache {
             .get(&key as &dyn KeyView)
             .and_then(|h| h.ready.clone())
     }
-    /// CPU seconds a graph over `rows` rows will cost to build: the per-row cost of the last build
-    /// this process finished, or [`BUILD_COST_PRIOR`] before one has.
-    fn build_estimate(&self, rows: u64) -> f64 {
-        let measured = f64::from_bits(self.build_cost.load(Ordering::Relaxed));
-        let per_row = if measured > 0. {
-            measured
-        } else {
-            BUILD_COST_PRIOR
-        };
-        rows as f64 * per_row
+    /// CPU seconds a graph over `rows` rows of `dims` dimensions will cost to build: the cost per row
+    /// per dimension of the last build of this namespace and attribute (never under
+    /// [`BUILD_COST_FLOOR`]), or [`BUILD_COST_PRIOR`] before one has.
+    fn build_estimate(&self, ns: &str, attribute: &str, dims: usize, rows: u64) -> f64 {
+        let measured = self
+            .build_cost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(ns.to_owned(), attribute.to_owned()))
+            .copied();
+        let per = measured
+            .unwrap_or(BUILD_COST_PRIOR / BUILD_COST_DIMS)
+            .max(BUILD_COST_FLOOR / BUILD_COST_DIMS);
+        rows as f64 * dims as f64 * per
     }
-    /// Remember what a finished build cost per row (source reads included).
-    fn record_build(&self, rows: u64, cpu_seconds: f64) {
-        if rows > 0 && cpu_seconds.is_finite() && cpu_seconds > 0. {
-            self.build_cost
-                .store((cpu_seconds / rows as f64).to_bits(), Ordering::Relaxed);
+    /// Remember what a finished build cost per row per dimension (source reads included).
+    fn record_build(&self, ns: &str, attribute: &str, dims: usize, rows: u64, cpu_seconds: f64) {
+        if rows > 0 && dims > 0 && cpu_seconds.is_finite() && cpu_seconds > 0. {
+            let mut costs = self.build_cost.lock().unwrap_or_else(|e| e.into_inner());
+            // Bounded like the heat map: a namespace past the cap keeps the prior.
+            if costs.len() < 256 || costs.contains_key(&(ns.to_owned(), attribute.to_owned())) {
+                costs.insert(
+                    (ns.to_owned(), attribute.to_owned()),
+                    cpu_seconds / (rows as f64 * dims as f64),
+                );
+            }
         }
     }
     pub(crate) fn new(foreground: u64) -> Self {
@@ -1219,7 +1273,7 @@ impl Cache {
         Self {
             entries: Default::default(),
             answers: AtomicU64::new(0),
-            build_cost: self.build_cost.clone(),
+            build_cost: Default::default(),
             foreground: self.foreground.clone(),
             banks: Default::default(),
             stitching: Default::default(),
@@ -1239,6 +1293,10 @@ impl Cache {
         self.banks.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     pub(crate) fn delete(&self, ns: &str) {
+        self.build_cost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(n, _), _| n != ns);
         self.banks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1689,16 +1747,13 @@ impl Cache {
                 h.observe(now, baseline);
                 // Initial scheduling is an estimate. Installation and calibration use the
                 // actual measured construction cost and namespace query costs below.
-                let estimate = cache.build_estimate(set.rows());
-                if (h.ready.is_some() && !h.rebuild)
-                    || h.building.is_some()
-                    || now < h.retry
-                    || !h.dwelled(now, estimate)
-                {
-                    continue;
-                }
-                let forecast = h.demand(now) * 86400. * h.ivf_seconds * 0.5;
-                if forecast >= 2. * estimate {
+                let dims = state
+                    .schema
+                    .get(attribute)
+                    .and_then(segment::dense_type)
+                    .map_or(0, |(d, _)| d);
+                let estimate = cache.build_estimate(ns, attribute, dims, set.rows());
+                if h.should_build(now, estimate) {
                     let c = HotCancellation::default();
                     h.building = Some(c.clone());
                     h.rebuild = false;
@@ -1794,10 +1849,18 @@ impl Cache {
                 if let Ok(Some(entry)) = &result
                     && !cancel.cancelled()
                 {
-                    engine
-                        .0
-                        .hot_graph
-                        .record_build(set.rows(), entry.measured_cpu_seconds);
+                    let dims = state
+                        .schema
+                        .get(&attribute)
+                        .and_then(segment::dense_type)
+                        .map_or(0, |(d, _)| d);
+                    engine.0.hot_graph.record_build(
+                        &ns,
+                        &attribute,
+                        dims,
+                        set.rows(),
+                        entry.measured_cpu_seconds,
+                    );
                 }
                 while let Ok(entry) = first_rx.try_recv() {
                     first =
@@ -2443,12 +2506,20 @@ impl BankedQuery {
     fn identity(&self) -> u64 {
         Self::identity_of(&self.vector, self.k, self.offset)
     }
+    /// The hash is seeded once per process, so a client cannot choose vectors whose hashes are low
+    /// and hold the bank for good, and the vector goes in as one write of its bytes: a graph-served
+    /// query costs about a millisecond, and 1,024 separate SipHash writes were 1 percent of it.
     fn identity_of(vector: &[f32], k: usize, offset: usize) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        vector.iter().for_each(|v| v.to_bits().hash(&mut h));
-        k.hash(&mut h);
-        offset.hash(&mut h);
+        use std::hash::{BuildHasher, Hasher};
+        static SEED: std::sync::LazyLock<foldhash::quality::RandomState> =
+            std::sync::LazyLock::new(Default::default);
+        let mut h = SEED.build_hasher();
+        // SAFETY: an `f32` slice is `len * 4` initialized bytes with no padding, and `u8` has no alignment.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(vector.as_ptr().cast::<u8>(), vector.len() * 4) };
+        h.write(bytes);
+        h.write_usize(k);
+        h.write_usize(offset);
         h.finish()
     }
 }
