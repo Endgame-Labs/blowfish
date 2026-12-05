@@ -30243,3 +30243,94 @@ from more than one path at once, and neither belongs to a trigger change. I did 
 
 **Cost.** The instance ran about 1.3 hours (about $0.45 of compute, volume, and address). The instance, its
 volume, the key pair, and the security group are deleted, and `tmp/ch1/` was never written.
+
+## Round HY1 — The wide NQ hybrid vector leg lost its compiled ANN path after the vector pass
+
+HY1 rebuilt PL3's 2,681,468-row NQ layout on one on-demand `m7gd.2xlarge` in us-west-2.
+The store has the same 1,024-dimensional f16 cosine vectors, indexed `title` and `text`,
+popularity, and 32 spatial slabs. The retained NQ fixture supplied the arrays and exact
+truth, and its source objects were read only. The hybrid text indexes were rebuilt from
+the original corpus. Main was `24fd4e7` (v0.1.137). Both release builds used
+`target-cpu=neoverse-v1`. The server used six pinned CPUs, a 24 GiB cgroup, and an
+NVMe disk cache on ext4. The clients used the remaining two CPUs. The default S3
+multi-writer mode stayed enabled.
+
+### Reproduction
+
+`pl3_hybrid.sh` restarts the process before the four-shape suite, drops OS page-cache
+contents, and retains blowfish's disk cache. The standalone PL3 vector, NB1, and
+memory-cap runs use separate processes. Within the hybrid process, the actual order
+is BM25, vector, hybrid, and boost, first strong and then eventual. The shorter
+`pl3_perf.sh` only sends hybrid, starts with an empty disk cache, and skips the
+100-per-leg and hydrated passes. HY1 repeated both sequences, using the first 1,000
+queries for the one-client warm-up and timing passes, and the first 2,000 for the
+two 16-client passes.
+
+| Main, hybrid IDs only | p50 ms | p90 ms | 16-client q/s | Compiled ANN completions during one-client warm-up and timing | Graph during timing |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Short, eventual | 12.4 | 32.4 | 125.3 | 1,082 / 2,000 | idle |
+| Full, strong | 26.5 | 36.0 | 104.5 | 2 / 2,000 | idle |
+| Full, eventual | 31.2 | 40.5 | 101.9 | 2 / 2,000 | building, zero graph answers |
+
+The initial full-suite 50-candidate hybrid quality pass already took the ordinary
+ANN fallback for all 3,452 queries. This happened before its 100-per-leg pass and
+before the graph began construction. Standalone vector traffic had filled the
+413,075,392-byte sparse exact-vector cache to 413,074,640 bytes. Its top-100
+quality pass filled the bulk cache using the shared allowance, and the later top-10
+requests could replace those rows with their own. A 50-candidate leg was large
+under the same budget rule. It could take free bytes, but an almost full cache
+left it no way to admit the exact rows it needed. A compiled attempt that misses
+even one of those rows restarts through the ordinary scan and rerank. A short run
+fills the cache with its own early queries, and the timed pass starts with those
+queries again. Its compiled share is lower under 16 clients because that pass
+takes twice as many distinct queries.
+
+`perf stat` and `perf record` attached to the whole server through each one-client
+phase, including the discarded 1,000-request warm-up. The counters below are per
+query. The kernel percentages are self samples of `cycles` across all server threads.
+
+| Main, hybrid | M cycles | M instructions | Minor faults | Major faults | Context switches | RSS at phase end, MiB | Cgroup at phase end, MiB | Kernel samples |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short, eventual | 110.8 | 155.8 | 3,506 | 0 | 320 | 10,074 | 15,670 | 36.55% |
+| Full, strong | 179.1 | 234.3 | 7,675 | 0 | 586 | 13,294 | 18,898 | 45.10% |
+| Full, eventual | 296.0 | 369.6 | 7,693 | 0 | 582 | 18,012 | 23,624 | 27.13% |
+
+The file cache stayed near 5,440 MiB, including 4,354 MiB of file-backed huge pages.
+All three cases had zero anonymous huge pages and no major faults. The disk-hit
+counter rose from 640K in the short one-client phase to 1.38M in the full strong
+phase. Kernel copies in `__arch_copy_to_user` rose from 4.18% to 5.65%, and
+`tlb_flush_mmu_tlbonly` rose from 2.24% to 3.22%. Page clearing rose from 2.37% to
+2.69%, CRC checking from 1.84% to 2.07%, and the BM25 scoring loop went from 12.62%
+to 8.69% as total cycles rose. There was no recluster in either phase. Graph
+construction adds cycles and resident memory during the full eventual phase, after
+the loss of compiled ANN was already visible.
+
+At the end of the one-client phase, jemalloc reported 8.55 GiB allocated and
+9.88 GiB resident in the short run, 11.56 and 13.13 GiB in the full strong run,
+and 16.62 and 18.23 GiB in the full eventual run. Both full runs had staged their
+exact vector tails, as had the short run by its timed phase. The full eventual
+build carried almost all of its higher RSS as live heap.
+
+### Controls
+
+A scratch diagnostic build replayed the full prelude through the two hybrid
+quality passes, then alternated one-second and thirty-second jemalloc decay on
+the same process. The graph started during the control. With the graph building
+and serving zero answers, the thirty-second replay gave 22.0 ms p50 and 111 q/s.
+The one-second replays gave 22.1 ms p50 and 112 to 113 q/s. The change in decay had
+little effect beside the loss of compiled ANN.
+
+The diagnostic build traced the same 100 ID-only HTTP requests one at a time
+after the prelude. Median wall times were 24.29 ms for the vector leg, 6.72 ms for
+the text leg, and 0.21 ms for fusion and final projection. The legs overlap.
+Vector and text hydration took 0.15 and 0.37 ms, respectively. The vector scan
+created about 139 tasks per request. The local exact rerank ran serially after
+the scan and took about 9 ms. Those traces include instrumentation overhead.
+
+A first prototype let repeated wide queries record into the ordinary cache. The
+repeat rule also admitted the whole 100-per-leg quality pass that repeated the
+earlier standalone vectors, and it caused more than 1.5 million exact-vector
+evictions before the timed hybrid pass. On this screening run the strong hybrid
+p50 was 35.6 ms and throughput was 91.1 q/s. The disk cache had already been
+populated, so the absolute comparison is diagnostic. Both hybrid quality
+digests matched main. The prototype was dropped.
