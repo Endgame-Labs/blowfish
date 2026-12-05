@@ -8,7 +8,10 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     hash::{BuildHasher, Hash, Hasher},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::Semaphore;
 
@@ -103,6 +106,7 @@ impl PressureDrop {
 struct ViewEntry {
     value: Arc<dyn Any + Send + Sync>,
     bytes: u64,
+    reservation_id: u64,
     used: u64,
     /// Namespace and attribute, including the storage scope. A new version replaces this family.
     family: String,
@@ -145,7 +149,8 @@ struct Held {
     pool: std::sync::Weak<Mutex<Views>>,
     family: String,
     id: u64,
-    bytes: u64,
+    /// Updated only while holding the view pool lock.
+    bytes: AtomicU64,
     admitted_at: u64,
 }
 impl Drop for Held {
@@ -157,7 +162,7 @@ impl Drop for Held {
         if pool.pending.get(&self.family) == Some(&self.id) {
             pool.pending.remove(&self.family);
         }
-        pool.charge(-(self.bytes as i64));
+        pool.charge(-(self.bytes.load(Ordering::Relaxed) as i64));
     }
 }
 /// What a view of `attribute` under the tier object `key` is a version of: the namespace
@@ -696,6 +701,7 @@ impl DecodedCache {
         drop(retired);
     }
     /// Bytes of the general LRU (the part of the decoded budget that is not a named pool).
+    #[cfg(test)]
     pub(crate) fn general_budget(&self) -> u64 {
         self.budget
     }
@@ -751,12 +757,14 @@ impl DecodedCache {
             .map(|(_, v)| v)
             .collect();
         views.bytes -= retired.iter().map(|v| v.bytes).sum::<u64>();
-        views.bytes += held.bytes;
+        let bytes = held.bytes.load(Ordering::Relaxed);
+        views.bytes += bytes;
         views.values.insert(
             key,
             ViewEntry {
                 value: value.clone(),
-                bytes: held.bytes,
+                bytes,
+                reservation_id: held.id,
                 used,
                 family: held.family.clone(),
             },
@@ -855,11 +863,39 @@ impl DecodedCache {
             pool: Arc::downgrade(&self.views),
             family,
             id,
-            bytes,
+            bytes: AtomicU64::new(bytes),
             admitted_at,
         }));
         self.trim_general();
         Some(reservation)
+    }
+    /// Grow an installed view only within the spare room beside all outstanding reservations
+    /// and the full general share. Optional growth never evicts a view or trims the general LRU.
+    fn grow_view(&self, reservation: &ViewReservation, bytes: u64) -> bool {
+        let held = &reservation.0;
+        let mut views = self.views.lock().expect("decoded view lock");
+        let spare = self
+            .view_budget
+            .saturating_sub(views.held)
+            .saturating_sub(self.budget);
+        if bytes > spare || self.fence.stale() || !held.pool.ptr_eq(&Arc::downgrade(&self.views)) {
+            return false;
+        }
+        views.charge(bytes as i64);
+        // As in reserve_view, charge before checking whether a slab build has started.
+        if !crate::auto_recluster::blocks_views()
+            && let Some(entry) = views
+                .values
+                .values_mut()
+                .find(|v| v.reservation_id == held.id)
+        {
+            entry.bytes += bytes;
+            views.bytes += bytes;
+            held.bytes.fetch_add(bytes, Ordering::Relaxed);
+            return true;
+        }
+        views.charge(-(bytes as i64));
+        false
     }
     fn install<T: Any + Send + Sync>(
         &self,
@@ -1243,6 +1279,10 @@ pub(crate) fn get_view<T: Any + Send + Sync>(key: &str) -> Option<Arc<T>> {
 pub(crate) fn reserve_view(family: &str, key: &str, bytes: u64) -> Option<ViewReservation> {
     context()?.cache.reserve_view(family, key, bytes)
 }
+/// Grow an installed reservation for an admitting query, keeping the full general share.
+pub(crate) fn grow_view(reservation: &ViewReservation, bytes: u64) -> bool {
+    real_touch() && context().is_some_and(|c| c.cache.grow_view(reservation, bytes))
+}
 /// Keep a view built under `reservation`, replacing the other versions of its family; `None`
 /// outside a query. The view must embed (a clone of) the reservation.
 pub(crate) fn insert_view<T: Any + Send + Sync>(
@@ -1416,6 +1456,39 @@ mod tests {
     /// Whether a view would be admitted now (the reservation is released at once).
     fn admits(cache: &DecodedCache, family: &str, key: &str, bytes: u64) -> bool {
         cache.reserve_view(family, key, bytes).is_some()
+    }
+    #[test]
+    fn growing_a_view_accounts_for_other_views_and_keeps_the_full_general_share() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        let (budget, general) = (cache.view_budget, cache.general_budget());
+        for key in ["a", "b"] {
+            put(&cache, key, key, budget / 4, 0).unwrap();
+        }
+        let wide = put(&cache, "wide", "wide", budget / 16, 0).unwrap();
+        let growth = budget - general - cache.view_bytes();
+        let pending = cache
+            .reserve_view("pending", "pending", budget / 32)
+            .unwrap();
+        // Age the general entry past the recency window. Ordinary admission could take its space.
+        cache.insert("general", general - 1, Arc::new(7u64));
+        for _ in 0..=RECENT_ACCESSES {
+            cache.get::<u64>("absent");
+        }
+        assert_eq!(cache.recent_general_bytes(), 0);
+        assert!(!cache.grow_view(&wide.1, growth));
+        assert_eq!(cache.general_cap(), general);
+        assert_eq!(cache.get::<u64>("general").as_deref(), Some(&7));
+
+        drop(pending);
+        assert!(cache.grow_view(&wide.1, growth));
+        assert_eq!(cache.general_cap(), general);
+        assert_eq!(views(&cache), (budget - general, 3));
+        assert_eq!(cache.get::<u64>("general").as_deref(), Some(&7));
+        cache.clear();
+        assert_eq!(cache.view_bytes(), budget / 16 + growth);
+        assert!(!cache.grow_view(&wide.1, growth));
+        drop(wide);
+        assert_eq!(cache.view_bytes(), 0);
     }
     #[test]
     fn a_large_view_displaces_only_views_nobody_used_lately() {

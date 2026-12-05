@@ -2185,12 +2185,15 @@ pub(crate) async fn search(
     if parallel_local {
         crate::ann::stage(t0, "local rerank dispatched");
     }
+    let recorder = warm
+        .as_ref()
+        .filter(|_| !by_segment.is_empty())
+        .map(|tier| tier.recorder(k));
     let reranks = by_segment.into_iter().map(|(i, locations)| {
-        let (index, vector, warm) = (indexes[&i].clone(), vector.clone(), warm.clone());
+        let (index, vector, recorder) = (indexes[&i].clone(), vector.clone(), recorder.clone());
         let i = sources[i];
         async move {
             let work = async move {
-                let recorder = warm.as_deref().map(|w| w.recorder(k));
                 let hits = index
                     .rerank_candidates_recorded(
                         &vector,

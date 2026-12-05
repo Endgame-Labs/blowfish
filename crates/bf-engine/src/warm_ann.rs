@@ -4,7 +4,7 @@ use bf_vector::{CompiledTier, Directory, ResidentQueryScratch, ValidatedVector, 
 use std::{
     cell::RefCell,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicUsize, Ordering},
     },
 };
@@ -22,10 +22,12 @@ struct Stats {
     decline_gated: metrics::Counter,
     entries: metrics::Gauge,
     bytes: metrics::Gauge,
+    capacity: metrics::Gauge,
 }
 impl Stats {
     fn new(capacity: u64) -> Self {
-        metrics::gauge!("blowfish_warm_exact_capacity_bytes").set(capacity as f64);
+        let exact_capacity = metrics::gauge!("blowfish_warm_exact_capacity_bytes");
+        exact_capacity.set(capacity as f64);
         Self {
             hit: metrics::counter!("blowfish_warm_exact_lookups_total", "result" => "hit"),
             miss: metrics::counter!("blowfish_warm_exact_lookups_total", "result" => "miss"),
@@ -37,6 +39,7 @@ impl Stats {
             decline_gated: metrics::counter!("blowfish_warm_declined_total", "reason" => "gated"),
             entries: metrics::gauge!("blowfish_warm_exact_entries"),
             bytes: metrics::gauge!("blowfish_warm_exact_bytes"),
+            capacity: exact_capacity,
         }
     }
 }
@@ -49,6 +52,11 @@ const BULK_MEDIAN_MULTIPLE: usize = 4;
 const BULK_SHARE_DENOMINATOR: u64 = 512;
 /// Rows reranked per requested result, as a planning estimate for the share rule.
 const SHORTLIST_FACTOR: u64 = 8;
+/// The endpoint has no fixed compiled shortlist size: the rerank factor is configurable, and
+/// the compiled path's upper bound depends on the tier's population. Two is the smallest whole
+/// multiple of the sparse share that admits NQ's 50-result shortlist (about 0.87 MB against
+/// 0.81 MB at the ordinary cutoff). It still leaves the 100-result shortlist in bulk.
+const WIDE_CACHE_MULTIPLIER: u64 = 2;
 /// A compiled attempt that finds a leaf or an exact row missing has already done the plan, the
 /// scan, and the prune (most of a query) and then runs the ordinary path from the
 /// start, so it costs about two plain queries; one that completes saves a fifth of one. The
@@ -65,25 +73,23 @@ const GATE_REOPEN_STREAK: u32 = 4;
 /// Recent `k` values kept per tier for the running median.
 const RECENT_K: usize = 64;
 
-/// The exact-vector cache of a sparse tier: one byte budget, two classes of reader.
+/// Validated exact vectors for a compiled tier.
 ///
-/// Ordinary queries record into `vectors` and may take any of the budget. Bulk queries (see
-/// [`WarmTier::recorder`]) record into `bulk` only while the two together are under the budget,
-/// so a pass of large queries fills free space and never evicts what ordinary queries keep
-/// resident; when an ordinary insert needs room, it is taken from `bulk` first. The ordinary and
-/// bulk caches share their allowance. A medium-depth workload can claim a separate wide allowance
-/// when its shortlist is too large for ordinary admission and the view pool has room.
+/// A fully resident tier uses one cache. In a sparse tier, ordinary queries can take any of the
+/// shared allowance, and bulk queries can fill its free space. Ordinary inserts reclaim space
+/// from bulk first. A medium-depth workload can claim its own allowance on first use, and wide
+/// inserts evict only from that cache. Every query can read from all three caches.
 pub(crate) struct WarmTier {
     pub codes: CompiledTier,
     vectors: moka::sync::Cache<u32, ValidatedVector>,
-    /// `None` when every row fits, where one cache serves both kinds of query.
+    /// `None` when every row fits in the main cache.
     bulk: Option<Bulk>,
     stats: Arc<Stats>,
     ready: AtomicBool,
     gate: Gate,
     pub rows: usize,
     /// The tier's memory stays charged to the cache until the last query using it is done.
-    _charge: read_cache::ViewReservation,
+    charge: read_cache::ViewReservation,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
 }
@@ -96,7 +102,11 @@ enum Admission {
 struct Bulk {
     cache: moka::sync::Cache<u32, ValidatedVector>,
     /// The wide working set evicts its own rows within its separately reserved allowance.
-    wide: Option<moka::sync::Cache<u32, ValidatedVector>>,
+    wide: OnceLock<moka::sync::Cache<u32, ValidatedVector>>,
+    /// Serialize the reservation and publication. Lookups read the published cache without a lock.
+    grow_wide: Mutex<()>,
+    /// A row has one owner across the three caches. Shard the insert locks by row.
+    inserts: [Mutex<()>; 64],
     /// Weighted bytes resident in each cache, kept from inserts and the eviction listeners.
     ordinary_bytes: Arc<AtomicI64>,
     bulk_bytes: Arc<AtomicI64>,
@@ -237,19 +247,10 @@ impl WarmTier {
         // what is left of the view budget instead of the whole tier being refused: the codes
         // alone are what make a query fast, and a miss only falls back to the ordinary reader.
         let code_bytes = CompiledTier::code_bytes(&directory);
-        // Preserve one code-sized allowance for the narrow and bulk readers. A wide working
-        // set gets two more when there is room beside the full general-cache share.
-        let expanded = code_bytes.saturating_mul(3);
-        let general = read_cache::context().map_or(0, |c| c.cache.general_budget());
-        let spare = capacity
-            .saturating_sub(general)
-            .saturating_sub(code_reservation);
         let fit = |room: u64| {
             let remaining = room.saturating_sub(code_reservation);
             if all_vectors <= remaining {
                 all_vectors.max(code_bytes).min(remaining)
-            } else if expanded <= spare && expanded <= remaining {
-                expanded
             } else {
                 code_bytes.min(remaining)
             }
@@ -279,58 +280,52 @@ impl WarmTier {
             }
         };
         metrics::counter!("blowfish_warm_tier_builds_total").increment(1);
+        let tier = Self::new(
+            codes,
+            total,
+            vector_budget,
+            sparse.then_some((all_vectors / total as u64).max(1)),
+            charge.clone(),
+        );
+        read_cache::insert_view(&charge, key, Arc::new(tier))
+    }
+
+    fn new(
+        codes: CompiledTier,
+        rows: usize,
+        vector_budget: u64,
+        sparse_entry_bytes: Option<u64>,
+        charge: read_cache::ViewReservation,
+    ) -> Self {
         let stats = Arc::new(Stats::new(vector_budget));
         let (ordinary_bytes, bulk_bytes) =
             (Arc::new(AtomicI64::new(0)), Arc::new(AtomicI64::new(0)));
-        let cache = |capacity, resident: Option<Arc<AtomicI64>>| {
-            let evicted = stats.evicted.clone();
-            moka::sync::Cache::builder()
-                .max_capacity(capacity)
-                .weigher(|_: &u32, v: &ValidatedVector| weight(v))
-                .eviction_listener(move |_, v: ValidatedVector, cause| {
-                    if let Some(gone) = &resident {
-                        gone.fetch_sub(i64::from(weight(&v)), Ordering::Relaxed);
-                    }
-                    if matches!(cause, moka::notification::RemovalCause::Size) {
-                        evicted.increment(1);
-                    }
-                })
-                .build()
-        };
-        let ordinary_budget = if sparse {
-            vector_budget.min(code_bytes)
-        } else {
-            vector_budget
-        };
-        let wide_budget = vector_budget - ordinary_budget;
-        let vectors = cache(ordinary_budget, Some(ordinary_bytes.clone()));
-        let bulk = sparse.then(|| Bulk {
-            cache: cache(ordinary_budget, Some(bulk_bytes.clone())),
-            wide: (wide_budget > 0).then(|| cache(wide_budget, None)),
+        let vectors = exact_cache(&stats, vector_budget, Some(ordinary_bytes.clone()));
+        let bulk = sparse_entry_bytes.map(|entry_bytes| Bulk {
+            cache: exact_cache(&stats, vector_budget, Some(bulk_bytes.clone())),
+            wide: OnceLock::new(),
+            grow_wide: Mutex::new(()),
+            inserts: std::array::from_fn(|_| Mutex::new(())),
             ordinary_bytes,
             bulk_bytes,
-            budget: ordinary_budget.min(i64::MAX as u64) as i64,
-            entry_bytes: (all_vectors / total.max(1) as u64).max(1),
+            budget: vector_budget.min(i64::MAX as u64) as i64,
+            entry_bytes,
             recent: std::array::from_fn(|_| AtomicU32::new(0)),
             seq: AtomicUsize::new(0),
             trimming: AtomicBool::new(false),
         });
-        read_cache::insert_view(
-            &charge.clone(),
-            key,
-            Arc::new(Self {
-                _charge: charge,
-                codes,
-                vectors,
-                bulk,
-                stats,
-                ready: AtomicBool::new(false),
-                gate: Gate::default(),
-                rows: total,
-                #[cfg(test)]
-                hits: std::sync::atomic::AtomicUsize::new(0),
-            }),
-        )
+        Self {
+            charge,
+            codes,
+            vectors,
+            bulk,
+            stats,
+            ready: AtomicBool::new(false),
+            gate: Gate::default(),
+            rows,
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     /// The complete scoring pipeline runs on the query's compute worker. Scratch is released
@@ -375,7 +370,7 @@ impl WarmTier {
             let bulk = self
                 .bulk
                 .iter()
-                .flat_map(|b| std::iter::once(&b.cache).chain(b.wide.iter()));
+                .flat_map(|b| std::iter::once(&b.cache).chain(b.wide.get()));
             let (entries, bytes) = std::iter::once(&self.vectors)
                 .chain(bulk)
                 .fold((0, 0), |(n, b), c| {
@@ -453,13 +448,62 @@ const _: () = assert!(GATE_WINDOW == u32::BITS);
 fn weight(v: &ValidatedVector) -> u32 {
     v.resident_bytes().min(u64::from(u32::MAX)) as u32
 }
+fn exact_cache(
+    stats: &Stats,
+    capacity: u64,
+    resident: Option<Arc<AtomicI64>>,
+) -> moka::sync::Cache<u32, ValidatedVector> {
+    let evicted = stats.evicted.clone();
+    moka::sync::Cache::builder()
+        .max_capacity(capacity)
+        .weigher(|_: &u32, v: &ValidatedVector| weight(v))
+        .eviction_listener(move |_, v: ValidatedVector, cause| {
+            if let Some(gone) = &resident {
+                gone.fetch_sub(i64::from(weight(&v)), Ordering::Relaxed);
+            }
+            if matches!(cause, moka::notification::RemovalCause::Size) {
+                evicted.increment(1);
+            }
+        })
+        .build()
+}
 impl Bulk {
+    fn wide_budget(&self) -> u64 {
+        (self.budget as u64).saturating_mul(WIDE_CACHE_MULTIPLIER)
+    }
+    fn open_wide(&self, tier: &WarmTier) -> bool {
+        if self.wide.get().is_some() {
+            return true;
+        }
+        let _lock = self.grow_wide.lock().expect("wide cache lock");
+        if self.wide.get().is_some() {
+            return true;
+        }
+        let bytes = self.wide_budget();
+        if !read_cache::grow_view(&tier.charge, bytes) {
+            return false;
+        }
+        self.wide
+            .get_or_init(|| exact_cache(&tier.stats, bytes, None));
+        tier.stats.capacity.set((self.budget as u64 + bytes) as f64);
+        true
+    }
     /// Note `k` among recent queries. A typical request can populate its own wider working
     /// set when its shortlist fits that allowance. An unusually large request only fills
     /// free space in the bulk cache.
     fn classify(&self, k: usize) -> Admission {
         let slot = self.seq.fetch_add(1, Ordering::Relaxed) % RECENT_K;
         self.recent[slot].store(k.min(u32::MAX as usize) as u32, Ordering::Relaxed);
+        let shortlist = (k as u64)
+            .saturating_mul(SHORTLIST_FACTOR)
+            .saturating_mul(self.entry_bytes);
+        if shortlist > self.budget as u64 / BULK_SHARE_DENOMINATOR {
+            return if shortlist <= self.wide_budget() / BULK_SHARE_DENOMINATOR {
+                Admission::Wide
+            } else {
+                Admission::Bulk
+            };
+        }
         let mut seen: Vec<u32> = self
             .recent
             .iter()
@@ -472,19 +516,10 @@ impl Bulk {
             let mid = seen.len() / 2;
             *seen.select_nth_unstable(mid).1 as usize
         };
-        let shortlist = (k as u64)
-            .saturating_mul(SHORTLIST_FACTOR)
-            .saturating_mul(self.entry_bytes);
         if k >= median.saturating_mul(BULK_MEDIAN_MULTIPLE).max(2) {
             Admission::Bulk
-        } else if shortlist <= self.budget as u64 / BULK_SHARE_DENOMINATOR {
-            Admission::Ordinary
-        } else if self.wide.is_some()
-            && shortlist <= self.budget as u64 * 2 / BULK_SHARE_DENOMINATOR
-        {
-            Admission::Wide
         } else {
-            Admission::Bulk
+            Admission::Ordinary
         }
     }
     fn used(&self) -> i64 {
@@ -519,57 +554,67 @@ impl WarmTier {
     fn get(&self, row: u32) -> Option<ValidatedVector> {
         self.vectors.get(&row).or_else(|| {
             let b = self.bulk.as_ref()?;
-            b.cache.get(&row).or_else(|| b.wide.as_ref()?.get(&row))
+            b.cache.get(&row).or_else(|| b.wide.get()?.get(&row))
         })
     }
     /// Choose the exact-row admission policy for a query that asked for `k` results.
-    pub fn recorder(&self, k: usize) -> Recorder<'_> {
+    pub fn recorder(self: &Arc<Self>, k: usize) -> Recorder {
         Recorder {
-            tier: self,
-            admission: self
-                .bulk
-                .as_ref()
-                .map_or(Admission::Ordinary, |b| b.classify(k)),
+            tier: self.clone(),
+            admission: self.bulk.as_ref().map_or(Admission::Ordinary, |b| {
+                let admission = b.classify(k);
+                if admission == Admission::Wide && !b.open_wide(self) {
+                    Admission::Bulk
+                } else {
+                    admission
+                }
+            }),
         }
     }
 }
 /// Records one query's validated exact rows into its tier. See [`WarmTier::recorder`].
-pub(crate) struct Recorder<'a> {
-    tier: &'a WarmTier,
+#[derive(Clone)]
+pub(crate) struct Recorder {
+    tier: Arc<WarmTier>,
     admission: Admission,
 }
-impl VectorRecorder for Recorder<'_> {
+impl VectorRecorder for Recorder {
     fn record(&self, vector: ValidatedVector) {
-        let tier = self.tier;
-        match (self.admission, tier.bulk.as_ref()) {
-            (Admission::Bulk, Some(b)) => {
-                if b.used() + i64::from(weight(&vector)) <= b.budget {
-                    b.bulk_bytes
-                        .fetch_add(i64::from(weight(&vector)), Ordering::Relaxed);
-                    tier.stats.inserted.increment(1);
-                    b.cache.insert(vector.row(), vector);
-                }
-            }
-            (Admission::Wide, Some(b)) => {
-                let wide = b.wide.as_ref().expect("reserved wide cache");
-                let row = vector.row();
-                if !tier.vectors.contains_key(&row) && !b.cache.contains_key(&row) {
-                    tier.stats.inserted.increment(1);
-                    wide.insert(row, vector);
-                }
-            }
-            (_, other) => {
-                tier.stats.inserted.increment(1);
-                if let Some(b) = other {
-                    b.ordinary_bytes
-                        .fetch_add(i64::from(weight(&vector)), Ordering::Relaxed);
-                }
-                tier.vectors.insert(vector.row(), vector);
-                if let Some(b) = other {
-                    b.trim();
-                }
-            }
+        let tier = &self.tier;
+        let row = vector.row();
+        let Some(b) = &tier.bulk else {
+            tier.stats.inserted.increment(1);
+            tier.vectors.insert(row, vector);
+            tier.ready.store(true, Ordering::Release);
+            return;
+        };
+        let insert = b.inserts[row as usize % b.inserts.len()]
+            .lock()
+            .expect("exact cache insert");
+        let wide = b.wide.get();
+        if tier.vectors.contains_key(&row) || wide.is_some_and(|w| w.contains_key(&row)) {
+            return;
         }
+        let bytes = i64::from(weight(&vector));
+        match self.admission {
+            Admission::Ordinary => {
+                // Promote an existing bulk row when the ordinary workload reaches it.
+                b.cache.invalidate(&row);
+                b.ordinary_bytes.fetch_add(bytes, Ordering::Relaxed);
+                tier.vectors.insert(row, vector);
+                drop(insert);
+                b.trim();
+            }
+            Admission::Wide if !b.cache.contains_key(&row) => {
+                wide.expect("reserved wide cache").insert(row, vector);
+            }
+            Admission::Bulk if b.used() + bytes <= b.budget && !b.cache.contains_key(&row) => {
+                b.bulk_bytes.fetch_add(bytes, Ordering::Relaxed);
+                b.cache.insert(row, vector);
+            }
+            _ => return,
+        }
+        tier.stats.inserted.increment(1);
         tier.ready.store(true, Ordering::Release);
     }
 }
@@ -616,7 +661,9 @@ mod tests {
         let cache = || moka::sync::Cache::builder().build();
         Bulk {
             cache: cache(),
-            wide: None,
+            wide: OnceLock::new(),
+            grow_wide: Mutex::new(()),
+            inserts: std::array::from_fn(|_| Mutex::new(())),
             ordinary_bytes: Arc::new(AtomicI64::new(0)),
             bulk_bytes: Arc::new(AtomicI64::new(0)),
             budget,
@@ -660,18 +707,18 @@ mod tests {
     }
 
     #[test]
-    fn sustained_wide_queries_leave_narrow_and_bulk_admission_separate() {
-        let mut state = bulk_state(400 << 20, 2200);
-        state.wide = Some(moka::sync::Cache::builder().max_capacity(800 << 20).build());
-
+    fn wide_queries_keep_their_admission_in_a_mostly_narrow_stream() {
+        let state = bulk_state(400 << 20, 2200);
         assert!((0..RECENT_K).all(|_| state.classify(10) == Admission::Ordinary));
-        assert_eq!(state.classify(50), Admission::Bulk);
         for _ in 0..RECENT_K {
-            state.classify(50);
+            assert!((0..9).all(|_| state.classify(10) == Admission::Ordinary));
+            assert_eq!(state.classify(50), Admission::Wide);
+            assert_eq!(state.classify(100), Admission::Bulk);
         }
-        assert_eq!(state.classify(50), Admission::Wide);
-        assert_eq!(state.classify(10), Admission::Ordinary);
-        assert_eq!(state.classify(100), Admission::Bulk);
+        assert!(
+            state.wide.get().is_none(),
+            "classification alone does not grow the view"
+        );
     }
 
     use crate::{Engine, EngineConfig, ReclusterOptions};
@@ -794,6 +841,137 @@ mod tests {
                 .unwrap();
             (store, writer)
         })
+    }
+
+    #[derive(Default)]
+    struct ExactRows(Mutex<Vec<ValidatedVector>>);
+
+    impl VectorRecorder for ExactRows {
+        fn record(&self, vector: ValidatedVector) {
+            self.0.lock().unwrap().push(vector);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wide_query_fills_its_cache_beside_full_narrow_and_bulk_caches() {
+        let (store, _) = fixture(60).await;
+        let reader = engine(&store, 64 << 20);
+        let cache = reader.0.read_cache.clone();
+        let wal = bf_wal::Wal::new(store.clone(), "compiled").unwrap();
+        let (_, manifest) = wal.latest_manifest().await.unwrap().unwrap();
+        let tier = &manifest.ann_tiers["vector"][0];
+        let key = &tier.dir.key;
+        let directory = crate::ann_dir::load(&store, &tier.dir, None).await.unwrap();
+        let request = json!({"rank_by":["vector","ANN",vector(2111)],"top_k":50});
+
+        let rows = ExactRows::default();
+        for slab in directory.segments() {
+            let index = bf_vector::Index::open(store.get(&slab.key).await.unwrap())
+                .await
+                .unwrap();
+            let locations = index.locations(None);
+            index
+                .rerank_candidates_recorded(&vector(2111), locations.len(), locations, Some(&rows))
+                .await
+                .unwrap();
+        }
+        let mut rows = rows.0.into_inner().unwrap();
+        rows.sort_unstable_by_key(ValidatedVector::row);
+        let row_bytes = i64::from(weight(&rows[0]));
+        let budget = 384 << 10;
+        let base_charge = CompiledTier::reservation(&directory) + budget;
+        let warm = read_cache::scope(read_cache::ReadContext::new(cache.clone()), async {
+            let family = read_cache::view_family("vector", key);
+            let charge = read_cache::reserve_view(&family, key, base_charge).unwrap();
+            // Scale the admission estimate down so this small fixture exercises the same
+            // narrow, wide, and bulk query sizes as NQ. Cache weights still use real bytes.
+            let warm = WarmTier::new(
+                CompiledTier::new(directory).unwrap(),
+                rows.len(),
+                budget,
+                Some(2),
+                charge.clone(),
+            );
+            read_cache::insert_view(&charge, key, Arc::new(warm)).unwrap()
+        })
+        .await;
+        let narrow = warm.recorder(10);
+        let bulk_recorder = warm.recorder(100);
+        let bulk = warm.bulk.as_ref().unwrap();
+        for _ in 0..RECENT_K {
+            assert_eq!(warm.recorder(10).admission, Admission::Ordinary);
+        }
+        for (i, row) in rows.into_iter().enumerate() {
+            if i % 2 == 0 {
+                narrow.record(row);
+            } else {
+                bulk_recorder.record(row);
+            }
+            if bulk.budget - bulk.used() < row_bytes {
+                break;
+            }
+        }
+        warm.vectors.run_pending_tasks();
+        bulk.cache.run_pending_tasks();
+        assert!(warm.vectors.entry_count() > 0 && bulk.cache.entry_count() > 0);
+        assert!(bulk.budget - bulk.used() < row_bytes);
+        assert_eq!(cache.view_bytes(), base_charge);
+        assert!(bulk.wide.get().is_none());
+        let other = cache
+            .reserve_view(
+                "other",
+                "other",
+                (64 << 20) - cache.general_budget() - base_charge,
+            )
+            .unwrap();
+        let held = cache.view_bytes();
+        read_cache::scope(read_cache::ReadContext::new(cache.clone()), async {
+            assert_eq!(warm.recorder(50).admission, Admission::Bulk);
+        })
+        .await;
+        assert_eq!(cache.view_bytes(), held);
+        assert!(bulk.wide.get().is_none());
+        drop(other);
+        read_cache::scope(
+            read_cache::ReadContext::new(cache.clone()).speculative(),
+            async {
+                assert_eq!(warm.recorder(50).admission, Admission::Bulk);
+            },
+        )
+        .await;
+        assert_eq!(cache.view_bytes(), base_charge);
+        let before = (warm.vectors.entry_count(), bulk.cache.entry_count());
+
+        let want = query(&engine(&store, 0), request.clone()).await;
+        assert_eq!(query(&reader, request.clone()).await, want);
+        assert_eq!(warm.hits.load(Ordering::Relaxed), 0);
+        let wide = bulk
+            .wide
+            .get()
+            .expect("the first k=50 query grew the cache");
+        assert_eq!(cache.view_bytes(), base_charge + bulk.wide_budget());
+        assert_eq!(wide.policy().max_capacity(), Some(bulk.wide_budget()));
+        wide.run_pending_tasks();
+        let (row, vector) = wide
+            .iter()
+            .next()
+            .expect("the wide recorder stored exact rows");
+        let row = *row;
+        assert!(!warm.vectors.contains_key(&row) && !bulk.cache.contains_key(&row));
+        assert_eq!(warm.get(row).unwrap().row(), vector.row());
+        narrow.record(vector);
+        assert!(
+            !warm.vectors.contains_key(&row),
+            "an ordinary insert reuses the wide row"
+        );
+        assert_eq!(
+            (warm.vectors.entry_count(), bulk.cache.entry_count()),
+            before
+        );
+
+        assert_eq!(query(&reader, request).await, want);
+        assert_eq!(warm.hits.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.view_bytes(), base_charge + bulk.wide_budget());
     }
 
     #[test]
@@ -964,8 +1142,16 @@ mod tests {
             "the exact-vector cache must fit in the view pool beside the codes"
         );
         let code_bytes = CompiledTier::code_bytes(&sized);
-        assert!(admitted.bulk.as_ref().is_some_and(|b| b.wide.is_none()));
-        let roomy = engine(&store, 2 * (reservation + 3 * code_bytes));
+        assert!(
+            admitted
+                .bulk
+                .as_ref()
+                .is_some_and(|b| b.wide.get().is_none())
+        );
+        let roomy = engine(
+            &store,
+            2 * (reservation + (1 + WIDE_CACHE_MULTIPLIER) * code_bytes),
+        );
         let isolated = read_cache::scope(
             read_cache::ReadContext::new(roomy.0.read_cache.clone()),
             async {
@@ -975,17 +1161,10 @@ mod tests {
         )
         .await;
         let bulk = isolated.bulk.as_ref().expect("the tier remains sparse");
-        let wide = bulk
-            .wide
-            .as_ref()
-            .expect("the view has room for wide queries");
         assert_eq!(isolated.vectors.policy().max_capacity(), Some(code_bytes));
         assert_eq!(bulk.cache.policy().max_capacity(), Some(code_bytes));
-        assert_eq!(wide.policy().max_capacity(), Some(2 * code_bytes));
-        assert_eq!(
-            roomy.0.read_cache.view_bytes(),
-            reservation + 3 * code_bytes
-        );
+        assert!(bulk.wide.get().is_none());
+        assert_eq!(roomy.0.read_cache.view_bytes(), reservation + code_bytes);
         // A varied small working set must stay compiled when all exact rows fit. A
         // code-sized vector cache loses these rows between queries, despite ample budget.
         // Keep zero-vector/all-tie queries in the correctness checks above: their
