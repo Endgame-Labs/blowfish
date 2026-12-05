@@ -756,7 +756,7 @@ fn bank_capacity(each: u64) -> usize {
 /// Namespaces and attributes whose queries are banked at once. When all are held, the one offered
 /// to least recently gives way to a newcomer.
 const BANKS: usize = 16;
-/// How many times the replay may go around its bank before it leaves the rest to live samples.
+/// The largest total replay budget, in full banks.
 const REPLAY_ROUNDS: usize = 2;
 /// What a replay needs of a graph-eligible query: its vector and parameters, not the request
 /// (its filters and extra fields, or the vector's wire string).
@@ -980,6 +980,9 @@ impl Scope {
         }
     }
     pub(crate) fn feedback(&self, recall: f64, reference: f64) {
+        self.feedback_with_bank(recall, reference, None);
+    }
+    fn feedback_with_bank(&self, recall: f64, reference: f64, bank_end: Option<(usize, usize)>) {
         let used = {
             let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
             let Some(used) = used.as_mut() else {
@@ -990,6 +993,13 @@ impl Scope {
         if !recall.is_finite() || !reference.is_finite() {
             return;
         }
+        let observe = |quality: &mut effort::Effort| {
+            if bank_end.is_some() {
+                quality.observe_with_bank(recall, reference, bank_end)
+            } else {
+                quality.observe(recall, reference)
+            }
+        };
         if let Some((key, candidate)) = &self.candidate {
             // A verification sample reaches the candidate's controller and nothing else.
             if used
@@ -1000,7 +1010,7 @@ impl Scope {
                     .calibration
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                c.quality.observe(recall, reference);
+                observe(&mut c.quality);
                 c.sampled = true;
             }
             return;
@@ -1082,7 +1092,7 @@ impl Scope {
             shared.restart_window();
         }
         let window = shared.statistics();
-        let update = shared.observe(recall, reference);
+        let update = observe(&mut shared);
         if update.changed || update.accepted {
             tracing::info!(
                 tiers = group.len(),
@@ -2105,9 +2115,9 @@ enum Replay {
 /// feedback that moves the shared effort controller. The vectors are those of the tier the
 /// queries were served from (a repack or a recluster keeps every vector, and a delete only
 /// removes rows), and the truth is computed against the new tier, so no old answer is reused and
-/// deleted IDs cannot appear in it. The replay stops once the graph is usable, when the bank is
-/// exhausted after [`REPLAY_ROUNDS`] passes, when the entry is replaced, or at shutdown; the live
-/// sampler then carries on as before.
+/// deleted IDs cannot appear in it. The replay stops when its calibration goal is met, the
+/// current effort has seen the whole bank, the total budget runs out, the entry is replaced, or
+/// shutdown begins. The live sampler can continue the calibration.
 async fn replay(
     engine: &Engine,
     ns: &str,
@@ -2169,7 +2179,7 @@ async fn replay(
         .or_default()
         .start(&stamp, 0);
     let mut pass = Pass::default();
-    for i in 0..bank.len() * REPLAY_ROUNDS {
+    for i in 0..Pass::budget(bank.len()) {
         if engine.0.stop.stopping() {
             break;
         }
@@ -2283,9 +2293,10 @@ async fn replay(
         if wants_cost {
             cost::measure(&scope, &store, state, query, config, context).await;
         }
-        scope.feedback(
+        scope.feedback_with_bank(
             crate::indexed::recall(&ann, &truth),
             crate::indexed::recall(ivf, &truth),
+            pass.bank_end(i, bank.len()),
         );
         metrics::counter!("blowfish_ann_calibration_samples_total", "truth" => "replay")
             .increment(1);
@@ -2454,6 +2465,13 @@ struct Pass {
     from: usize,
 }
 impl Pass {
+    /// A short bank can still advance through several efforts. On NB1, a 500-query bank
+    /// reached the old 1,000-sample cap at an effort that fell short of IVF. Budget at least
+    /// one full bank of attempts across efforts, while `spent` prevents repeats within one effort.
+    fn budget(bank_len: usize) -> usize {
+        (bank_len * REPLAY_ROUNDS).max(BANK)
+    }
+
     /// Whether the replay, at cursor `at`, has gone once around a bank of `len` queries since
     /// `trial` began. The cursor moves past a plan that failed too, so counting samples instead
     /// would let a small bank wrap and count a query twice in one window.
@@ -2462,6 +2480,11 @@ impl Pass {
             *self = Self { trial, from: at };
         }
         at - self.from >= len
+    }
+
+    /// The effort and distinct-query count on the last attempt of a pass.
+    fn bank_end(&self, at: usize, len: usize) -> Option<(usize, usize)> {
+        (at - self.from + 1 == len).then_some((self.trial, len))
     }
 }
 struct Source {

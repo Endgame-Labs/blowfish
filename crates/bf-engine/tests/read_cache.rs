@@ -808,6 +808,118 @@ async fn independent_strong_queries_check_wal_concurrently() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strong_ann_fallback_only_probes_in_the_general_path_when_the_graph_is_cold() {
+    let backend = Arc::new(Counting::default());
+    let writable = Storage::from_backend(backend.clone(), Path::default(), false, false)
+        .await
+        .unwrap();
+    let writer = Engine::with_config(writable.clone(), config());
+    let ns = "cold-graph";
+    let vector = |id: usize| {
+        (0..32)
+            .map(|d| ((id * 7919 + d * 104729) as f64).sin() as f32)
+            .collect::<Vec<_>>()
+    };
+    let docs: Vec<_> = (0..3000)
+        .map(|id| json!({"id":id,"vector":vector(id)}))
+        .collect();
+    writer
+        .write(
+            ns,
+            serde_json::from_value(json!({
+                "distance_metric":"cosine_distance", "upsert_rows":docs,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    writer.index_namespace(ns, true).await.unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let scratch = tempfile::Builder::new()
+        .prefix("sp1-cold-graph-")
+        .tempdir_in(root)
+        .unwrap();
+    writer
+        .recluster(
+            ns,
+            &bf_engine::ReclusterOptions {
+                attribute: "vector".into(),
+                cells: 1,
+                cluster_rows: 200,
+                max_slab_rows: 10_000,
+                scratch: scratch.path().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let (_, manifest) = bf_wal::Wal::new(writable, ns)
+        .unwrap()
+        .latest_manifest()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.ann_tiers["vector"].len(), 1);
+
+    let reader = Engine::with_config(store(backend).await, config());
+    let request: bf_types::QueryRequest = serde_json::from_value(json!({
+        "rank_by":["vector","ANN",vector(3000)],"top_k":1,"include_attributes":["id"],
+    }))
+    .unwrap();
+    // Load the resident tier without warming its graph.
+    reader.schema(ns).await.unwrap();
+    let io = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(bf_engine::on_query_reactor(io, async move {
+                let query = || async {
+                    let typed = Arc::new(bf_storage::BackendStats::default());
+                    assert!(
+                        typed
+                            .scope("typed", reader.query_ids(ns, &request))
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(typed.snapshot().iter().all(|op| op.operation != "head"));
+                    reader
+                        .query_with_diagnostics(ns, request.clone())
+                        .await
+                        .unwrap()
+                };
+                let (before, diagnostics) = query().await;
+                assert_ne!(before.result.rows.unwrap()[0]["id"], 3000);
+                assert_eq!(
+                    diagnostics
+                        .backend
+                        .iter()
+                        .filter(|op| op.operation == "head")
+                        .map(|op| op.requests)
+                        .sum::<u64>(),
+                    1
+                );
+                writer
+                    .write(
+                        ns,
+                        serde_json::from_value(json!({
+                            "upsert_rows":[{"id":3000,"vector":vector(3000)}],
+                        }))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let (after, _) = query().await;
+                assert_eq!(after.result.rows.unwrap()[0]["id"], 3000);
+            }))
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn materializing_columns_fetches_bounded_block_batches_concurrently() {
     let backend = Arc::new(Counting::default());
     let writable = Storage::from_backend(backend.clone(), Path::default(), false, false)

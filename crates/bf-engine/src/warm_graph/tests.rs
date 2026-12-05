@@ -3410,7 +3410,7 @@ fn a_pass_of_a_small_bank_never_repeats_a_query_within_a_trial() {
     let mut pass = Pass::default();
     let mut seen = BTreeSet::new();
     let mut ran = 0;
-    for i in 0..len * REPLAY_ROUNDS {
+    for i in 0..Pass::budget(len) {
         if pass.spent(64, i, len) {
             break;
         }
@@ -3425,6 +3425,61 @@ fn a_pass_of_a_small_bank_never_repeats_a_query_within_a_trial() {
     // A new trial starts a new pass wherever the cursor is.
     assert!(!pass.spent(80, len + 3, len));
     assert!(pass.spent(80, len + 3 + len, len));
+}
+
+#[test]
+fn a_small_bank_can_move_through_several_efforts() {
+    let len = 500;
+    let mut pass = Pass::default();
+    let mut cursor = 0;
+    for (trial, samples) in [(48, 400), (60, 400), (75, 400), (94, len)] {
+        for _ in 0..samples {
+            assert!(cursor < Pass::budget(len));
+            assert!(!pass.spent(trial, cursor, len));
+            assert_eq!(
+                pass.bank_end(cursor, len),
+                (cursor == 3 * 400 + len - 1).then_some((trial, len))
+            );
+            cursor += 1;
+        }
+    }
+    assert!(pass.spent(94, cursor, len));
+}
+
+#[test]
+fn a_complete_short_bank_contributes_evidence_at_its_last_sample() {
+    let mut effort = effort::Effort::new();
+    effort.start_at(232);
+    for _ in 0..499 {
+        assert!(!effort.observe(0.989, 0.9914).changed);
+    }
+    let update = effort.observe_with_bank(0.989, 0.9914, Some((232, 500)));
+    assert!(update.changed);
+    assert_eq!(effort.trial, 290);
+    assert_eq!(effort.serving, None);
+}
+
+#[test]
+fn a_short_bank_needs_the_parity_bound_to_accept() {
+    let mut effort = effort::Effort::new();
+    let trial = effort.trial;
+    for _ in 0..99 {
+        assert!(!effort.observe(0.99, 0.99).accepted);
+    }
+    assert!(
+        !effort
+            .observe_with_bank(0.99, 0.99, Some((trial, 100)))
+            .accepted
+    );
+    for _ in 100..499 {
+        assert!(!effort.observe(0.99, 0.99).accepted);
+    }
+    assert!(
+        effort
+            .observe_with_bank(0.99, 0.99, Some((trial, 500)))
+            .accepted
+    );
+    assert_eq!(effort.serving, Some(trial));
 }
 /// Round G40c: a tier that starts at an inherited effort (no samples, nothing accepted) sorts
 /// before its sibling, and must not replace the sibling's serving effort.
