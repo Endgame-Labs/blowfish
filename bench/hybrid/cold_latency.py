@@ -31,7 +31,7 @@ def gen(args):
 
     data = Data(Path(args.data))
     e = Turbopuffer(data, "http://unused", "nq")
-    out = {s: [{"path": p, "body": b.decode()} for p, b in (e.prepare(s, i, 10, False) for i in range(args.n))] for s in ("bm25", "hybrid")}
+    out = {s: [{"path": p, "body": b.decode()} for p, b in (e.prepare(s, i, 10, False) for i in range(args.n))] for s in ("bm25", "vector", "hybrid")}
     Path(args.out).write_text(json.dumps(out))
 
 
