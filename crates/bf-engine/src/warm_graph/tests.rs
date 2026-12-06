@@ -1658,7 +1658,6 @@ async fn typed_fixture_models(
 ) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
     typed_fixture_writer(uuids, strings, staged, models, false).await
 }
-/// [`typed_fixture_models`] with `single_writer` choosing the store's single-writer mode.
 /// The typed path's answer, or `None` when it declined.
 async fn typed_ids(
     engine: &Engine,
@@ -1675,6 +1674,8 @@ async fn typed_ids(
         },
     )
 }
+
+/// [`typed_fixture_models`] with `single_writer` choosing the store's single-writer mode.
 async fn typed_fixture_writer(
     uuids: bool,
     strings: bool,

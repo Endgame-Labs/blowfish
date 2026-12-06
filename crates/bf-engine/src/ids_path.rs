@@ -2,8 +2,8 @@
 //! answered from the graph's `(row, distance)` hits straight into the response's bytes, with no
 //! `Document`, per-row attribute map, or second pass of the general result evaluator. It
 //! is an exact shortcut: whenever any condition of the general path is not plainly met,
-//! [`Engine::query_ids`] returns `None` and the caller runs [`Engine::query`], which produces the
-//! same answer by the long way (the tests compare the two byte for byte).
+//! [`Engine::query_ids_or_ticket`] declines and the caller runs [`Engine::query_declined`], which
+//! produces the same answer by the long way (the tests compare the two byte for byte).
 //!
 //! **Which shapes it takes.** An approximate vector `rank_by` with `top_k` from 1 to 256, no
 //! `limit`, `offset`, `exclude_attributes`, `compute_attributes`, `aggregate_by`, `group_by`,
@@ -28,7 +28,7 @@ use std::{
     time::Instant,
 };
 
-/// The answer of [`Engine::query_ids`]: the rows and the measured performance. Write it with
+/// The answer of [`Engine::query_ids_or_ticket`]: the rows and the measured performance. Write it with
 /// [`IdsAnswer::write_json`].
 pub struct IdsAnswer {
     pub(crate) rows: Rows,
@@ -405,15 +405,15 @@ fn render(shape: &Shape, found: &Hydrated) -> Option<(Vec<u8>, usize)> {
 
 impl Engine {
     /// Answer a supported approximate vector query through its warm graph and serialize its rows
-    /// without building documents. Declines (`Typed::Declined`) when [`Engine::query`] should handle the request,
-    /// for example when no graph can serve it or a columnar answer needs a winning tail document. A
-    /// decline after a strong probe found the next WAL slot missing hands back a [`DeclineTicket`]
-    /// for [`Engine::query_declined`].
+    /// without building documents. Declines (`Typed::Declined`) when [`Engine::query`] should
+    /// handle the request, for example when no graph can serve it or a columnar answer needs a
+    /// winning tail document. A decline after a strong probe found the next WAL slot missing
+    /// hands back a [`DeclineTicket`] for [`Engine::query_declined`].
     ///
     /// `arrival` is the handler's own arrival instant for this request, taken before this call.
     ///
-    /// The entry point runs on an HTTP reactor. Columnar search, tail scoring, and serialization run
-    /// in one CPU-worker dispatch.
+    /// The entry point runs on an HTTP reactor. Columnar search, tail scoring, and serialization
+    /// run in one CPU-worker dispatch.
     pub async fn query_ids_or_ticket(
         &self,
         ns: &str,
