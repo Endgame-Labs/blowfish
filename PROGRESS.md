@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-06
+
+- **v0.1.142: a strong ANN query whose typed path declines late makes one WAL probe instead of two (SP2), and masked BM25 finds occupied windows with one bitmap seek each (BM3 follow-ups).** The typed path hands its post-arrival probe to the general path through a ticket bound to the request's own arrival; the ticket is refused when `seq`, `manifest_seq`, the slot key, or the namespace's creation time changed, or when its probe started before the request arrived. Each refusal reason has its own test, including a write by a second node. Checked by the full debug workspace suite (1,106 passed).
+
 ## 2026-12-05
 
 - **v0.1.141: a cancelled cold ANN decode or scan step stops instead of running on detached, and three load-sensitive tests are now deterministic (SF6).** SF5's review found one more place where a cancelled query's work kept running: a cold decode or scan step parked on I/O kept its worker permit after a speculative copy lost or a request was dropped, and could panic if the runtime shut down underneath it. It now uses the same owned run that stops at its next await. The owned-run regression test fails cleanly instead of hanging when the fix is reverted, and `sum_round_overlap` measures each read's real dependency depth. Checked by the full debug workspace suite (1,098 passed) and each changed test 20 times under load.

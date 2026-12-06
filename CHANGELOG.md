@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.142] - 2026-12-06
+
 ### Changed
 
 - **A strong ANN query whose typed path declines late no longer probes the WAL twice.** When the warm graph passes its readiness check but the walk then declines (too few eligible rows, duplicate IDs, or a lost slot), the typed path already knows the next WAL slot is missing, and the general path now reuses that probe through a decline ticket instead of issuing a second HEAD. The ticket is accepted only if the probe was called no earlier than the query's arrival, the slot key is the one the general path would probe, and the namespace is the same incarnation with unchanged `seq` and `manifest_seq`; otherwise the general path probes as before. Eventual queries are unchanged.
@@ -1031,7 +1033,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.141...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.142...HEAD
+[0.1.142]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.142
 [0.1.141]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.141
 [0.1.140]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.140
 [0.1.139]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.139
