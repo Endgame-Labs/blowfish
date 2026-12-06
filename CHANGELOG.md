@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- A cancelled cold decode or scan step of an ANN query (a lost speculative copy or a dropped request) now ends at its next await and frees its worker permit, instead of running on detached. If the runtime was dropped while such a step waited on a timer, it could panic with "being shutdown".
+
 ## [0.1.140] - 2026-12-05
 
 ### Changed
