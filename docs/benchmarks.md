@@ -32271,11 +32271,9 @@ per-window reset.
 ## In-flight write bodies (SF7)
 
 `FastJson` buffers a whole write body before the engine sees it, so memory grew with the number of
-large bodies in flight. The server now charges each write (`POST /v2/namespaces/{ns}` and the v1
-equivalent) to a budget equal to `max_unindexed_bytes` before it reads the body, and holds the
-charge until the response. A write that does not fit waits (first come first served) and a body
-larger than the budget runs alone. Bodies charged at most 1/64 of the budget use a pool of 1/8 of
-it, so large bodies waiting for room never hold up small writes. Charge: `Content-Length` times
+large bodies in flight. The original SF7 implementation charged each write to a budget equal to
+`max_unindexed_bytes` before it read the body, and held the charge until the response. Writes waited
+in arrival order within separate small and large pools. The charge was `Content-Length` times
 four (the buffered body and the parsed rows peaked at 3.5 to 3.8 times the wire bytes for a single
 52 MB body), times four again if `Content-Encoding` is set (the decompressed size is unknown), and
 an eighth of the budget when no length is declared.
@@ -32292,6 +32290,55 @@ admits all 16.
 | 537 MB (512 MiB) | 544 MB | 494 MB (0.92x budget) | 19 / 59 ms | 200, 44 s |
 
 Idle small-write latency (30 sequential writes, nothing else running) was 18 to 21 ms p50 in all
-three runs. A body above the budget keeps today's behavior: it is admitted alone, and the
-512 MiB body limit still answers 413. The tight 256 MiB budget exceeds itself by a quarter
-because one 52 MB body peaks near 200 MB and the allocator keeps freed pages between writes.
+three runs. At 256 MiB, RSS above idle exceeded the budget because one 52 MB body peaked near
+200 MB, and the allocator kept freed pages between writes.
+
+### Decoded write admission (SF7b)
+
+Both namespace write routes now reserve memory as decoded chunks are buffered. The input byte and
+three bytes for processing make up the four-byte working-set estimate. Another input-sized share
+leaves room for transport, decompression, and allocator overhead. The receive pool charges buffer
+capacity in KiB, including both allocations during growth. A small write fits in one 16 KiB HTTP/2
+DATA frame. The server reserves room to receive and execute one such write per HTTP reactor,
+subject to the server's budget. The small receive pool accepts bodies with a decoded upper bound
+of one frame. Completed requests acquire capacity in FIFO order within each execution pool.
+
+When the receive pool fills, uploads reserve space in a bounded disk pool and spill to anonymous
+temporary files. The disk pool allows a maximum-size upload beside another such upload or a
+memory budget's worth of smaller uploads, whichever is larger. Each spill reserves its decoded
+upper bound before opening a file, so it can finish once it starts. A buffered upload charges an
+additional three times the decoded size at execution, and a spilled upload charges four times
+because the server must read it back. A write whose estimated memory exceeds the large execution
+pool takes that pool exclusively. Resident memory also includes the server's other work and
+allocator retention. See the memory sizing notes in [configuration.md](configuration.md) for the
+independent index-pass reserve.
+
+The rerun used debug builds, the same local file store configuration, and a 512 MiB HTTP
+reserve on an eight-core Linux VM. Sixteen clients started together and each wrote 20,000
+rows of 128-dimensional vectors to its own namespace. Each uncompressed body was 50,688,943
+bytes. A one-row write ran every 200 ms during the large load, and server RSS was sampled every
+20 ms.
+
+| Build | Idle RSS | Peak RSS | Peak above idle | Small write under load p50 / p90 | Time for all 16 |
+|---|---:|---:|---:|---:|---:|
+| SF7 (`a1a360a`) | 61.5 MiB | 638.2 MiB | 576.7 MiB | 16.5 / 35.2 ms | 41.7 s |
+| SF7b run 1 | 61.7 MiB | 445.6 MiB | 383.9 MiB | 15.7 / 29.4 ms | 65.1 s |
+| SF7b run 2 | 62.5 MiB | 451.8 MiB | 389.3 MiB | 15.1 / 30.2 ms | 61.5 s |
+
+All writes returned HTTP 200. Peak server RSS stayed below 512 MiB in both SF7b runs. The
+tighter execution reserve lets fewer large bodies parse and commit together. The 16 writes
+took 20–23 seconds longer in these runs.
+
+Small writes used persistent HTTP connections and one 128-dimensional row per request. Each
+trial measured 150 serial writes and then 80 writes per client on 16 concurrent clients.
+Five paired trials alternated build order. Latencies and throughput below are medians of the
+five trial summaries.
+
+| Build | Idle p50 / p90 | 16-client p50 / p90 | 16-client throughput |
+|---|---:|---:|---:|
+| SF7 | 7.6 / 16.8 ms | 11.9 / 20.4 ms | 1,144 writes/s |
+| SF7b | 8.3 / 16.9 ms | 11.2 / 18.9 ms | 1,270 writes/s |
+
+The idle p50 ranged from 5.8 to 13.1 ms on SF7 and 6.5 to 8.9 ms on SF7b. The 16-client p50
+ranged from 10.9 to 15.2 ms and 10.9 to 15.0 ms, respectively. Run-to-run variation was larger
+than the median latency differences.

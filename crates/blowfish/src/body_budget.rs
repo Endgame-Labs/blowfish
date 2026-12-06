@@ -24,6 +24,8 @@ const UNIT: usize = 1024;
 /// The buffered input and write working set peaked at 3.5 to 3.8 times the decoded bytes for
 /// vector rows (see "In-flight write bodies" in docs/benchmarks.md).
 const MEMORY_PER_BODY_BYTE: usize = 4;
+/// Leave one input-sized share for transport, decompression, and allocator overhead.
+const BUDGET_PARTS: usize = MEMORY_PER_BODY_BYTE + 1;
 /// A small write fits in one default HTTP/2 DATA frame.
 const SMALL_BODY_BYTES: usize = 16 * 1024;
 
@@ -112,11 +114,10 @@ enum Upload {
 impl BodyBudget {
     pub(crate) fn new(bytes: u64, limit: usize, spill_dir: PathBuf) -> Self {
         let max_permits = Semaphore::MAX_PERMITS.min(u32::MAX as usize);
-        let total =
-            (bytes / UNIT as u64).clamp(MEMORY_PER_BODY_BYTE as u64, max_permits as u64) as u32;
+        let total = (bytes / UNIT as u64).clamp(BUDGET_PARTS as u64, max_permits as u64) as u32;
         // One part of the measured footprint is the received body. Reserve room for one
         // small write per HTTP reactor in receive and execution, including when disk queues.
-        let receive = total / MEMORY_PER_BODY_BYTE as u32;
+        let receive = total / BUDGET_PARTS as u32;
         let reactors = std::thread::available_parallelism().map_or(1, usize::from);
         let small_bytes = reactors.saturating_mul(SMALL_BODY_BYTES);
         let frame_units = SMALL_BODY_BYTES.div_ceil(UNIT);
@@ -134,7 +135,7 @@ impl BodyBudget {
             receive: Pool::new(receive - small_receive),
             small_receive: Pool::new(small_receive),
             small: Pool::new(small),
-            large: Pool::new(total - receive - small),
+            large: Pool::new(total - 2 * receive - small),
             spill: Pool::new(disk as u32),
             spill_dir,
             limit,
@@ -231,7 +232,7 @@ impl BodyBudget {
     ) -> Result<(), HttpError> {
         let (mut file, charge) = match upload {
             Upload::Buffered { bytes, charge } => {
-                if input.buffer(bytes, charge, &chunk, size) {
+                if input.buffer(bytes, charge, &chunk, size, spill_bound) {
                     return Ok(());
                 }
                 // Reserve disk space before opening a file so every spooled upload can
@@ -266,18 +267,31 @@ impl Pool {
         charge: &mut Option<OwnedSemaphorePermit>,
         chunk: &Bytes,
         size: usize,
+        upper: usize,
     ) -> bool {
         if size > bytes.capacity() {
+            let old_capacity = bytes.capacity();
             let needed = size.div_ceil(UNIT) * UNIT;
-            let preferred = needed.max(bytes.capacity().saturating_mul(2));
-            let capacity = if self.try_grow(charge, preferred) {
+            let growth_ceiling = upper.div_ceil(UNIT) * UNIT;
+            let preferred = needed.max(old_capacity.saturating_mul(2).min(growth_ceiling));
+            // A reallocation can hold both allocations until the copy finishes.
+            let capacity = if self.try_grow(charge, preferred.saturating_add(old_capacity)) {
                 preferred
-            } else if preferred != needed && self.try_grow(charge, needed) {
+            } else if preferred != needed
+                && self.try_grow(charge, needed.saturating_add(old_capacity))
+            {
                 needed
             } else {
                 return false;
             };
             bytes.reserve_exact(capacity - bytes.len());
+            if old_capacity > 0 {
+                let prior = charge
+                    .as_mut()
+                    .expect("a buffered write owns its receive charge")
+                    .split(old_capacity.div_ceil(UNIT));
+                drop(prior);
+            }
         }
         bytes.extend_from_slice(chunk);
         true
@@ -323,10 +337,14 @@ mod tests {
         let keys = KeyStore::from_storage(store.clone(), None, Duration::from_secs(5))
             .await
             .unwrap();
+        // Keep the ordinary receive pool at 256 KiB regardless of the machine's small reserve.
+        let reactors = std::thread::available_parallelism().map_or(1, usize::from);
+        let max_unindexed_bytes =
+            ((reactors * SMALL_BODY_BYTES + (256 << 10)) * BUDGET_PARTS) as u64;
         let engine = Engine::with_config(
             store,
             EngineConfig {
-                max_unindexed_bytes: BUDGET,
+                max_unindexed_bytes,
                 ..Default::default()
             },
         );
@@ -366,7 +384,9 @@ mod tests {
         let (stop, stopped) = oneshot::channel();
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
-                .with_graceful_shutdown(async { stopped.await.unwrap() })
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
                 .await
                 .unwrap();
         });
@@ -457,7 +477,11 @@ mod tests {
                 })
                 .await;
             } else {
-                until(|| budget.receive.permits.available_permits() == capacity - prefix).await;
+                until(|| {
+                    let charged = capacity - budget.receive.permits.available_permits();
+                    (prefix..2 * prefix).contains(&charged)
+                })
+                .await;
             }
             drop(stalled);
             until(|| {
@@ -571,12 +595,25 @@ mod tests {
             assert!(
                 budget
                     .receive
-                    .buffer(&mut buffered, &mut charge, &frame, received)
+                    .buffer(&mut buffered, &mut charge, &frame, received, size)
             );
         }
         assert_eq!(buffered.len(), size);
         assert_eq!(buffered.capacity(), charge.unwrap().num_permits() * UNIT);
         assert_eq!(buffered.capacity(), size);
+    }
+
+    #[test]
+    fn a_buffer_grows_only_with_room_for_both_allocations() {
+        let pool = Pool::new(3);
+        let mut bytes = Vec::new();
+        let mut charge = None;
+        let first = Bytes::from(vec![b' '; 2 * UNIT]);
+        assert!(pool.buffer(&mut bytes, &mut charge, &first, 2 * UNIT, 3 * UNIT));
+        let last = Bytes::from_static(b" ");
+        assert!(!pool.buffer(&mut bytes, &mut charge, &last, 2 * UNIT + 1, 3 * UNIT));
+        assert_eq!(bytes.len(), 2 * UNIT);
+        assert_eq!(charge.unwrap().num_permits(), 2);
     }
 
     #[tokio::test]
