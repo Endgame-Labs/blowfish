@@ -32012,3 +32012,258 @@ My first run, with a spill to the bitset in place of table growth, read 1.10× a
 **Decision.** Killed: the paired median is 0.99× at `ef` 185 against a 1.10× bar, and it is within noise of 1.00× in every shape. I reverted the code and deleted the bench; the tree is unchanged, and there is no CHANGELOG line. Neon's kill gate
 (under 0.20 ms saved per query) also fires. If someone wants the memory saving alone at 10M or beyond, the table with growth and a bitset cap is about 60 lines and bit-identical, but it would be a memory change, not a speed change. ARM
 (larger L2, different prefetching) was not measured; the coordinator may confirm there, but I expect the same, since the checks are not on the critical path.
+
+## Round CY2 — Cold ANN scan tasks contend with BM25 decode and scoring
+
+### S3 setup
+
+One on-demand `m7gd.2xlarge` in us-west-2 served every arm from the
+same frozen S3 store. The rebuilt NQ layout held 2,681,468 rows, 1,024-dimensional
+f16 cosine vectors, 15 text segments, and one tier covering all rows with 32
+slabs. The control was `7967d47` (v0.1.144). Release builds used Neoverse V1,
+debuginfo, and LTO off. Servers ran on six cores, and the loopback client ran
+on the other two. Every cold start used
+a read-only server, empty cache directories, a 1 GiB range-memory budget, a
+16 GiB disk budget, and a 512 MiB decoded budget. Strong, IDs-only requests
+ran in NQ query order. The cold comparisons use queries 41–100, and each
+number is the median of the per-start quantiles. Hybrid used RRF with a rank
+constant of 60 to fuse 50 ANN results and 50 two-field BM25 results into 10.
+
+### CPU profile
+
+I recorded server cycles with `perf record` and aligned
+the samples to `BF_TRACE_STAGES` using the monotonic clock. In separate traced
+starts, per-stage thread CPU timers counted the scoring and install work of
+each scan batch, and per-poll timers counted the work of each BM25 share.
+The table shows p50 over the 60 late requests in each timed start. CPU times
+sum across threads. Wall times are measured from the HTTP request except
+where marked as a dispatch delay.
+
+| Stage | ANN 50 alone | Inside hybrid |
+|---|---:|---:|
+| Scan tasks built, wall ms | 2.03 | 9.21 |
+| Scan complete, wall ms | 15.18 | 36.10 |
+| First speculative rerank dispatch, wall ms | 13.06 | 28.03 |
+| Leaf install, CPU ms | 0.70 | 0.68 |
+| RaBitQ scoring and its in-batch candidate selection, CPU ms | 7.54 | 6.82 |
+| Publish each batch's upper bound, CPU ms | 0.11 | 0.10 |
+| Merge and cut final candidate pool, CPU ms | 0.10 | 0.10 |
+| Longest score-dispatch delay within a request, wall ms | 0.21 | 4.95 |
+
+The planner probed 524 leaves at the median. It grouped remote leaves by slab
+into batches of up to four and dispatched a median of 140.5 separate Tokio
+tasks. Each task read and installed its own leaf blobs, then tried to acquire a
+scan permit to score on a Tokio blocking thread. When the permit was busy it
+scored on the caller. Routing also used the Rayon pool. The BM25 `Sum` round
+used one permit with six blocking-thread shares across the same six cores.
+Those shares used 151.6 CPU-ms at the hybrid median and 149.5 CPU-ms when run
+alone. Most of the BM25 time in the sampled overlap was dense frequency
+frontier construction, document length decode, posting decode, and window
+scoring. Frontier construction and its sorts accounted for about a quarter of
+the pre-scan hybrid samples. Allocation and the final candidate cut were small
+on the vector path. Scoring itself took slightly less CPU in hybrid, while
+dispatch delay and the time before tasks could start increased.
+
+### Cold trials
+
+The first trial replaced four-leaf scan batches with row targets derived from
+the selected rows and the available cores. It reused the resident splitter
+and kept distance-ordered read dispatch. The second also built each BM25
+window's exact frequency frontier by retaining the shortest document for each
+ordinary frequency, then sorting only frequencies stored in the overflow
+array. A third trial bulk-decoded document lengths after checking whether
+the packed bit width allowed the sum to overflow. The fourth also scored
+remote batches on their existing Tokio tasks, with their CPU still charged
+to the query. The final scout kept the second trial's CPU changes and moved
+the existing speculative rerank from 40% to 20% of completed remote batches.
+Its ordinary rerank still applied the final global shortlist.
+
+Each point is a p50 / p90 pair in milliseconds. The batching and early-rerank
+scouts used one ABBA block. The other trials used two blocks. Every arm's
+ordered IDs and scores matched its control across all 100 queries per start.
+
+| Trial | Hybrid | ANN 10 | ANN 50 | BM25 50 |
+|---|---:|---:|---:|---:|
+| Row-sized batches | 101.47 / 138.01 → 98.55 / 132.94 | 46.90 / 68.88 → 47.74 / 66.96 | 71.30 / 95.21 → 72.74 / 102.49 | 57.38 / 96.17 → 57.15 / 96.86 |
+| Batches and exact BM25 frontiers | 100.31 / 138.38 → **89.21 / 119.05** | 46.96 / 68.15 → 44.29 / 66.06 | 67.71 / 88.69 → 66.48 / 85.17 | 57.56 / 90.90 → 43.85 / 80.44 |
+| Add packed-length decode | 98.00 / 136.22 → 92.57 / 119.21 | 45.36 / 68.66 → 43.99 / 65.03 | 67.14 / 90.44 → 65.97 / 86.00 | 56.88 / 93.09 → 39.70 / 80.13 |
+| Add scoring on the read task | 96.72 / 133.45 → 88.38 / 117.83 | 43.98 / 64.87 → 43.92 / 63.58 | 65.16 / 80.39 → 62.52 / 77.61 | 56.46 / 92.43 → 41.62 / 79.53 |
+
+The batches-and-frontiers trial made the largest paired p50 gain, **1.12×**
+against the 1.15× bar. A traced start in each arm showed 140.5 to 28 batches
+with the same 524 leaves at the median. Hybrid completed the scan at
+35.35 → 20.69 ms and scheduled its speculative rerank at 27.38 → 17.07 ms.
+ANN 50 completed the scan at 13.12 → 7.87 ms. The final rerank candidate
+counts matched for all 60 late requests in both shapes. These stage times
+include trace overhead. The untraced table is the latency comparison.
+
+Reversing the two legs in the HTTP request was a separate ABBA check on the
+packed-length build. BM25-first gave 86.66 / 110.99 ms, and ANN-first gave
+86.08 / 116.99 ms at identical ordered IDs and scores.
+
+The hybrid-only earlier-rerank scout moved 93.46 / 126.75 ms to
+90.49 / 126.92 ms with matching answers.
+
+### Worker isolation and warm controls
+
+The worker-isolation probe used the batches-and-frontiers build and the same
+immutable snapshot in a separate ABBA block. The control ran both legs on one
+six-core server. The candidate ran standalone ANN and BM25 on two read-only
+servers with three disjoint cores each and a separate cache per server, then
+applied RRF in the driver. Hybrid moved from **87.98 / 118.85 ms** to
+**75.42 / 108.66 ms**, with identical ordered IDs and score bits. This
+exceeded the probe's latency targets. The split changes the process and
+cache boundaries as well as CPU placement.
+
+A local copy of the frozen store on NVMe supplied the warm control for the
+batches-and-frontiers build. Each start ran one 1,500-query warm-up and one
+1,500-query timed pass with 16 clients and eventual consistency. Across two
+ABBA blocks, server cycles per query were 42.00M → 42.20M for hybrid (0.995×)
+and 10.06M → 10.07M for ANN 10 (0.998×). Every ordered result and score
+matched in the warm runs.
+
+A second ABBA block retained two server processes and their separate caches
+in both arms. Letting each server use the six-core set gave 79.56 / 116.99 ms.
+Pinning three cores per server gave 80.57 / 122.57 ms, with matching results.
+The two-process result was reproducible as a direction. The data leave the
+individual effects of cache separation and independent query execution open.
+
+The in-process share trial divided the staged BM25 worker count by the
+number of legs in a remote multi-query with ANN, on top of the batches and
+frontiers changes. It cut hybrid from 99.20 / 133.02 ms to
+85.99 / 123.92 ms in two ABBA blocks. Standalone ANN 10 went from
+45.27 / 66.81 to 43.24 / 65.50 ms, ANN 50 from 67.24 / 90.40 to
+65.60 / 88.32 ms, and BM25 50 from 57.29 / 95.74 to 42.75 / 81.00 ms.
+All results matched. Two confirmation blocks of hybrid gave
+103.50 / 140.80 → 91.84 / 140.47 ms (1.127× at p50), bringing the overall
+eight-start-per-arm p50 to 100.54 → 88.14 ms (1.141×).
+Its separate warm comparison had baseline-to-candidate cycle ratios of 0.999×
+for hybrid and approximately 1.000× for ANN 10, with matching answers.
+
+### Early ANN dispatch with row-sized batches
+
+This candidate retained row-sized scan batches, exact BM25 frontier
+construction, and per-leg sizing of the staged BM25 round. It submitted the
+ANN leg to an owned Tokio continuation before polling the text leg. Both legs
+used the same pinned snapshot and server caches, and the existing merge
+consumed their results in request order. The ANN leg could start routing
+while the text leg opened and decoded its readers.
+
+| Late cold shape | Control p50 / p90 (ms) | Candidate p50 / p90 (ms) |
+|---|---:|---:|
+| Hybrid, ANN 50 and BM25 50 fused to 10 | 99.43 / 142.01 | **83.62 / 123.91** |
+| ANN 10 | 48.18 / 71.58 | 44.73 / 69.19 |
+| ANN 50 | 69.05 / 99.62 | 67.43 / 94.14 |
+| BM25 50 | 56.80 / 93.90 | 43.76 / 83.76 |
+
+Each arm had four starts across two ABBA blocks. Hybrid p50 improved **1.19×**,
+p90 improved **1.15×**, and both quantiles of each standalone shape improved.
+Ordered IDs and score bits matched across all 100 queries per start.
+
+A fresh trace in each arm put hybrid's ANN tier entry at 4.04 → 0.60 ms
+p50, tasks built at 9.40 → 4.64 ms, and scan completion at
+33.70 → 14.06 ms. The first speculative rerank was scheduled at
+25.76 → 11.79 ms. Each arm probed 524 leaves at the median, split over
+140.5 batches in the control and 28 in the candidate.
+
+The candidate also passed the same two-block, 16-client warm control.
+Hybrid used 41.96M → 42.22M cycles per query (0.994×), and ANN 10 used
+10.09M → 10.13M (0.996×). All 1,500 timed answers in each start matched.
+
+Temporary trace builds also compared the sorted final rerank candidate
+coordinates. All 60 late candidate sets matched in each of hybrid, ANN 10,
+and ANN 50.
+
+The on-demand host ran for 1.57 instance-hours, about $0.71 for compute, plus
+root disk, public IPv4, and S3 usage. Cleanup verified instance termination
+and zero remaining CY2 volumes, key pairs, security groups, S3 objects, and
+multipart uploads.
+
+### Verification after BM6
+
+BM6 changed the BM25 scoring path, so I repeated the comparison on a second
+on-demand host of the same type and in the same region, using `15d6ed9` as the
+control for that host. Both arms used a freshly frozen copy of NQ with the
+same row, segment, and slab counts as the first host. I rebuilt the HTTP
+binary separately for each arm, checked the modification times and binary
+hashes, and repeated the two-block cold and warm protocols. Each comparison
+used only measurements from its own host.
+
+| Late cold shape | BM6 control p50 / p90 (ms) | With row-sized batches and early dispatch (ms) |
+|---|---:|---:|
+| Hybrid, ANN 50 and BM25 50 fused to 10 | 100.94 / 131.28 | 80.09 / 113.27 |
+| ANN 10 | 48.89 / 73.84 | 48.89 / 76.68 |
+| ANN 50 | 70.69 / 98.73 | 68.47 / 103.58 |
+| BM25 50 | 56.04 / 92.75 | 42.82 / 77.65 |
+
+Hybrid p50 improved 1.26× and ordered IDs and score bits matched on all 100
+queries per start. The warm cycle ratios were 0.994× for hybrid and 0.990×
+for ANN 10. The standalone cold ANN p90s rose at both limits.
+
+### Early dispatch with the original ANN leaf batches
+
+The smaller change used early ANN dispatch, a share of the cores for each
+staged text round, and exact grouped frequency frontiers with the original
+ANN leaf batching. The following paired runs used the same BM6 control,
+host, and frozen store as the preceding comparison.
+
+| Late cold shape | BM6 control p50 / p90 (ms) | With early dispatch (ms) |
+|---|---:|---:|
+| Hybrid, ANN 50 and BM25 50 fused to 10 | 101.46 / 139.79 | 85.79 / 121.43 |
+| ANN 10 | 48.40 / 76.36 | 51.08 / 75.89 |
+| ANN 50 | 71.44 / 106.62 | 69.77 / 95.72 |
+| BM25 50 | 55.07 / 92.34 | 43.35 / 75.74 |
+
+Hybrid improved 1.18× at p50 and 1.15× at p90. The first two blocks put
+standalone ANN 10 p50 above control, so I added four confirmation blocks for
+that shape and two blocks with the control binary in both arms to measure
+the background variation.
+
+Across all six ANN 10 blocks, the median of the per-start quantiles went
+from 48.59 / 71.01 to 47.52 / 72.34 ms. Taking the p90 of each arm within
+each block gave a median paired change of −0.32 ms, with changes ranging
+from −4.80 to +2.80 ms. The same binary in both arms produced individual
+start p90s from 62.57 to 75.24 ms. The 1.33 ms increase in median start
+p90 remains an uncertainty in the standalone guardrail.
+
+The stage traces put hybrid ANN tier entry at 4.03 → 0.60 ms, task creation
+at 9.66 → 4.61 ms, scan completion at 36.18 → 20.69 ms, and first
+speculative rerank dispatch at 29.33 → 17.22 ms. Both arms scanned 524
+leaves in 140 batches at the median. In the standalone ANN 10 traces,
+scan completion was 12.94 → 13.20 ms, and the slower traced start spent
+almost all of its additional wall time between scan completion and rerank
+completion.
+
+The two-block warm controls used 42.66M → 42.90M cycles per query for
+hybrid (0.995×) and 10.098M → 10.113M for ANN 10 (0.999×). Ordered IDs
+and score bits matched in every cold, traced, and warm arm.
+
+The rerun used 0.731 instance-hours, bringing CY2 to 2.301 instance-hours
+and about $1.04 of compute across both hosts, plus disk, public IPv4, and
+S3 usage. Cleanup verified both instances had terminated and that no CY2
+volumes, key pairs, security groups, S3 objects, or multipart uploads remained.
+
+### CY2b: the fork and the core split are limited to cold queries
+
+The review found that the ANN fork and the BM25 core division ran for every hybrid query on a
+remote store, cache-warm ones included. CY2's warm measurement (0.995× cycles) used a local store
+with mapped reads, where neither change is active, so it said nothing about warm S3-backed
+queries. Both now use one predicate, `Outer::contends`: more than one leg, a store without mapped
+reads, and a read context whose `cold` flag is set (the first search after a namespace opens). A
+warm hybrid query on a remote store decodes from caches, so it has no remote I/O to overlap and
+would only pay for the thread hop and a halved BM25 thread count. I did not take a new warm S3
+measurement: with the predicate false, a warm query runs the same code as the control (the
+unit test below checks the predicate, and a traced run printed `fork=false` for the warm query).
+
+The ANN leg's panic maps to `segment::index_error` (a retryable 503, "segment is unavailable or
+corrupt"). That is the same mapping the non-forked path gets, because `query_worker::run` turns a
+panic in a query's owned run into `index_error` too, so both paths return one error.
+
+Tests: `only_cold_hybrid_requests_on_a_remote_store_contend` (warm and single-leg requests do not
+contend); `cy2_fork_cancel` (dropping a cold hybrid request aborts its forked ANN leg, checked by
+counting parked reads that get dropped, with a bound on silence and not on time; it hangs and
+fails with the abort in `Owned::drop` removed); and the dense-frontier pair in `bf-text`. A stale
+minimum length can only loosen a frontier bound, so the end-to-end `b = 0` test (later windows
+with lower frequencies than window 0, exact against `score_document`) guards the ranking, and
+`dense_frontier_groups_equal_frequencies_within_each_window` is the test that fails without the
+per-window reset.
