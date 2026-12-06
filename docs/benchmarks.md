@@ -30485,3 +30485,73 @@ An independent review confirmed that BP1 is exact (ids, order, `$dist` bits, tie
 | BM25 | 50 | 55.6, 55.9 | 55.7, 54.9 | 42.7, 46.9 | 45.6, 43.2 |
 
 The digests of the 100 answers are identical in every cell and arm. Boost keeps BP1's gain (instructions within noise, slightly lower at `k` 50), and plain BM25 is no worse.
+
+## Round BM2: plain BM25 has no single large cost; the exact fixes cut instructions 1.14 times at `k` 10 and 1.09 times at `k` 50, cycles do not move, and the 1.25 times bar is not met
+
+**Question.** PL3 NQ (one m7gd.2xlarge, 16 clients) has plain BM25 (`Sum(BM25 title, BM25 text)`) at 5.4 ms and 525 q/s, about 51.5 M instructions per query at `k` 10, against Qdrant's 3.7 ms and 1,430 q/s. Where do the instructions go, and what is the biggest avoidable cost?
+
+**Setup.** Main at `7fdb2e5` (v0.1.138) and the H5 text-only NQ store (`bench/h5/load_text.py`, 2,681,468 rows, 26 segments), loaded in 36 s into a local file store. One release server pinned to cores 0 to 5, the first 100 NQ test queries (`id` only), `perf stat` instructions and cycles on the server PID, the BP1 recipe. Instruction counts repeat to 0.2 percent at one client but move 3 to 5 percent at 16 clients (spin and yield loops change with contention), so I compared at one client and used 16 clients for the ABBA. Profiles: `perf record -e instructions -c 200000 --call-graph fp` on a second build with `-C force-frame-pointers=yes`, and per-phase TSC timers and counters in a temporary build (not kept). The measurement load average was 7 to 12 on the shared VM.
+
+### Step 1: the profile (main)
+
+**Cycles by phase, per query (`k` 10, one client, TSC cycles):**
+
+| Phase of a segment search | M cycles | Share |
+|---|---:|---:|
+| Window bounds for every window: the exact pass over the postings of small terms (13.4), dense terms (1.8), larger sparse terms (0.5), scratch (0.9) | 16.6 | 43 % |
+| Window loop (candidate bits, block-max cutoffs, scoring, heap) | 10.8 | 29 % |
+| Setup (term lookup, metadata, decoded-memo probes, first posting read) | 4.8 | 13 % |
+| Search of an allowed-row mask (stages 2 and 4) | 2.7 | 7 % |
+| All-small accumulate path | 1.6 | 4 % |
+| Ranking the windows (`order`) | 1.4 | 4 % |
+
+**Counts per query (`k` 10):** 55.6 segment searches (27.8 through the window path, 22.1 through the allowed-rows path, 5.7 through the all-small path); 40.5 thousand windows given a bound; 13.3 thousand kept in `order`; **724 windows scored**; 10.3 thousand competitive rows and 8.6 thousand rows scored; and **128 thousand postings of small terms scored just to build bounds** (15 times the rows finally scored). At `k` 50 the windows scored rise by half and the rows scored by about 4 times.
+
+**Share of instructions (`k` 10, 16 clients; `k` 50 in brackets), inclusive:**
+
+| Where | Share |
+|---|---:|
+| `search_unreported` (all of it) | 66 % (70 %) |
+| of which its own body (loops, bounds, scoring) | 45 % (44 %) |
+| `masked_scores` (stage 2 and 4 searches, inside the first line) | 17.6 % (16.6 %) |
+| `AttributeSchema::text_config`, which parses `FtsParams` from a `serde_json::Value`, called twice per segment and query by `seg_text_matches` | 11.7 % (9.2 %) |
+| `checkpoint_corpus_of`, almost all of it a clone of the manifest's stats and dictionary chunk indexes (`SegmentFile::clone`) | 4.4 % (3.6 %) |
+| roaring `range`, `advance_to`, and iteration (per-window mask tests) | 5 % |
+| `Scores` hash map (SipHash) and `total` | 2.2 % and 4 % |
+| HTTP, request JSON, and response | 6.5 % |
+| hydration | 1.9 % |
+| allocator | 2 % |
+
+The instruction profile and the cycle profile disagree on where to look. The exact pass over small-term postings is 43 percent of cycles but 22 percent of instructions (about 90 instructions and a dependent chain of random reads per posting: `lengths[row]`, the saturation table, and `row_bounds[row]`), and `perf annotate` puts its stalls on those loads. The profile's flat share (text-config parsing, clones, hashing, and mask tests) is instructions that retire quickly.
+
+**An ideal WAND or MaxScore engine on the same queries** would touch about 8.6 thousand scored rows plus skip metadata per query instead of 128 thousand bound postings, and would not pay the per-call setup 55 times. The engine already uses block-max MaxScore inside the window loop, so the gap is the up-front bound pass, not the loop. Removing it entirely would take roughly 40 percent off the cycles and 20 percent off the instructions (my estimate, not measured), and it needs a per-window maximum that does not require scoring the postings, which is a format or cache-budget question (below).
+
+### Step 2: what changed
+
+All in `bf-engine` and `bf-text`, no new setting or environment variable, no format change, and the replaced paths are deleted:
+
+1. **`seg_text_matches` compares the stored `full_text_search` values first** and parses the configurations only when they differ (same value, same configuration). It ran twice per segment and query and parsed a JSON map each time: 8 to 11 percent of instructions in the profile.
+2. **`ObjectReader` keeps only the object's key and sizes**, not a clone of the manifest's chunk indexes: it ran once per read of a statistics chunk.
+3. **`Scores` is a sorted list searched by row, not a SipHash map** (short lists), which also removes the hash calls from `SumPlan::total`.
+4. **Window bounds are `weight * maximum` in `f64`** (`TermWeight::bound`, widened by the same 8 `f32` epsilons past the score's rounding) for the dense and larger sparse terms, and a term keeps its maxima array (`WindowBounds`) instead of a per-term `Windows` of best scores. The loops are branch-free over the cached maxima. The bound is a valid upper bound, so answers do not depend on it (a unit test checks it against the scorer over a grid of frequencies, lengths, and document frequencies).
+5. **A mask's search ranks and scans only the windows that hold an allowed row**, found once from the mask, not by one roaring `range` call per window.
+6. **The exact pass over small-term postings is a leaner loop** (one bounds test, the prefetch inside the block, no `f64::max`).
+
+**Tried and removed: a lazy pass for small terms.** A cheap upper bound per window first (every small term at its window maximum, from the cached per-frame maxima), then the exact pass only over windows that bound kept. On the 100-query set it cut the pass by half (27 percent of windows live at `k` 10) and gave 1.27 times fewer instructions at `k` 10. It needs frame maxima for the small terms' blocks, which the reader does not keep (`remember` runs for non-sparse terms only), so I recorded them for all blocks. With 1,500 distinct queries the 8 MiB bound budget fills, blocks without frames fall back to a block-wide bound, almost every window stays live, and the pass costs more than it saves: **`k` 50 was 11 percent worse and boost at `k` 50 14 percent worse than main**. I removed it and the extra frames. Raising the budget is a memory decision, and storing the maxima differently (a per-window byte per term) is a format question: both are for Kyle.
+
+### Results
+
+Paired ABBA over four fresh server starts (main, new, new, main), 16 clients, 4 timed passes of 4 reps after a warm-up, medians; millions per query. Digests of the 100 answers (`id` and `$dist`) are identical in every cell and arm.
+
+| Shape | `k` | Instructions main | new | Ratio | Cycles main | new | Ratio | q/s main | new |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BM25 | 10 | 41.8 | 36.7 | **1.14** | 34.5 | 36.3 | 0.95 | 402 | 364 |
+| BM25 | 50 | 55.8 | 51.0 | **1.09** | 50.3 | 53.5 | 0.94 | 263 | 264 |
+| Boost | 10 | 47.3 | 42.3 | **1.12** | 40.6 | 42.2 | 0.96 | 320 | 325 |
+| Boost | 50 | 86.7 | 83.0 | **1.05** | 75.5 | 81.2 | 0.93 | 210 | 191 |
+
+One client, 100 queries (instructions, the steadier measure): BM25 41.9 to 36.2 at `k` 10 and 55.9 to 50.5 at `k` 50; boost 47.2 to 42.4 and 86.4 to 82.2. One client, 1,500 distinct queries: BM25 45.3 to 39.8 and 58.4 to 52.9; boost at `k` 50 92.6 to 88.3. The ordered ids and `$dist` of all 1,500 queries at `k` 1, 10, 50, and 100, for plain BM25 and boost, are identical to main (eight digests). Cycles and q/s at 16 clients swing 4 to 10 percent between the two main arms, so they show no gain and no loss; at one client cycles are flat too (BM25 `k` 10 39.2 to 40.5).
+
+**Verdict.** The bar (1.25 times fewer instructions or 1.25 times the q/s at both `k`, with boost no worse than 1 percent) is **not met**: instructions fall 1.14 and 1.09 times for plain BM25, and the cycles do not fall, because the instructions removed were cheap and the remaining cost is memory latency in the small-term pass. The changes are exact and worth merging for the instruction savings (boost is better too, not worse), but they will not close the Qdrant gap. EC2 was not started: no AWS use, no bucket prefix.
+
+**What would close it** (for Kyle): the up-front pass reads 128 thousand postings to bound 40 thousand windows, and 724 windows are scored. A per-window maximum kept for small terms without the 16-byte `(window, f64)` frames (a byte per window per term in the decoded postings, charged to the memo) would make the lazy pass hold at any query diversity. That is a decoded-memo change, not an on-disk change. Not touched: per-query `text_config` parsing in `validate_rank` and `execute_body` (about 1.5 percent of instructions) and the `crc32` over the statistics chunks on every query (1.2 percent).

@@ -64,7 +64,15 @@ impl ObjectReader {
     pub fn new(store: &Storage, file: &SegmentFile) -> Self {
         Self {
             store: store.clone(),
-            file: file.clone(),
+            // A reader needs the object's key and sizes only: the manifest's chunk indexes are
+            // large, and copying them cost a query one clone per object it read.
+            file: SegmentFile {
+                key: file.key.clone(),
+                size: file.size,
+                metadata_len: file.metadata_len,
+                stats_index: None,
+                text_header: None,
+            },
             prefetched: None,
             bypass: false,
         }
@@ -2708,9 +2716,17 @@ impl bf_text::RangeRead for ObjectReader {
         ObjectReader::read(self, range).await
     }
 }
+/// Whether a segment's text configuration for `attribute` is the namespace's. The same stored
+/// value parses to the same configuration, and a query asks this once per segment and clause, so
+/// the stored values are compared first and only differing ones are parsed.
 pub(crate) fn seg_text_matches(segment: &Segment, schema: &Schema, attribute: &str) -> bool {
-    segment.schema.get(attribute).and_then(|s| s.text_config())
-        == schema.get(attribute).and_then(|s| s.text_config())
+    let (own, current) = (segment.schema.get(attribute), schema.get(attribute));
+    if let (Some(own), Some(current)) = (own, current)
+        && own.full_text_search == current.full_text_search
+    {
+        return true;
+    }
+    own.and_then(|s| s.text_config()) == current.and_then(|s| s.text_config())
 }
 
 #[cfg(test)]

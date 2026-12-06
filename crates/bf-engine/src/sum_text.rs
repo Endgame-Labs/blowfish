@@ -877,10 +877,11 @@ pub(crate) async fn open(
     }))
 }
 
-/// A clause's exact scores by row: a map for a short list, a dense array for a long one (the
-/// last round holds every matching row, and hashing each one would cost more than scoring it).
+/// A clause's exact scores by row: a list sorted by row for a short list, a dense array for a long
+/// one (the last round holds every matching row, and sorting each one would cost more than
+/// scoring it).
 pub(crate) enum Scores {
-    Map(HashMap<u32, f32>),
+    Sorted(Vec<(u32, f32)>),
     Dense(Vec<f32>),
 }
 /// Lists longer than this use a dense array.
@@ -888,7 +889,9 @@ const DENSE_AT: usize = 2048;
 impl Scores {
     pub(crate) fn new(hits: Vec<bf_text::SearchHit>, rows: u32) -> Self {
         if hits.len() <= DENSE_AT {
-            return Scores::Map(hits.into_iter().map(|h| (h.row, h.score)).collect());
+            let mut sorted: Vec<(u32, f32)> = hits.into_iter().map(|h| (h.row, h.score)).collect();
+            sorted.sort_unstable_by_key(|&(row, _)| row);
+            return Scores::Sorted(sorted);
         }
         let mut dense = vec![0.0; rows as usize];
         for h in hits {
@@ -899,7 +902,9 @@ impl Scores {
     /// The row's score, 0 when it is not in the list.
     pub(crate) fn get(&self, row: u32) -> f32 {
         match self {
-            Scores::Map(m) => m.get(&row).copied().unwrap_or(0.0),
+            Scores::Sorted(s) => s
+                .binary_search_by_key(&row, |&(r, _)| r)
+                .map_or(0.0, |at| s[at].1),
             Scores::Dense(d) => d.get(row as usize).copied().unwrap_or(0.0),
         }
     }
@@ -2135,6 +2140,34 @@ pub(crate) fn kth_total(totals: &mut [f64], k: usize) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scores_look_up_by_row_in_a_short_list_and_a_long_one() {
+        let hit = |row, score| bf_text::SearchHit { row, score };
+        // Best score first, as a search returns them, so the rows are out of order.
+        let short = Scores::new(vec![hit(90, 3.0), hit(4, 2.5), hit(17, 1.0)], 100);
+        assert!(matches!(short, Scores::Sorted(_)));
+        let long: Vec<_> = (0..=DENSE_AT as u32)
+            .rev()
+            .map(|row| hit(row, row as f32 + 0.5))
+            .collect();
+        let long = Scores::new(long, 5_000);
+        assert!(matches!(long, Scores::Dense(_)));
+        for (scores, rows) in [
+            (
+                &short,
+                [(90, 3.0), (4, 2.5), (17, 1.0), (5, 0.0), (91, 0.0)],
+            ),
+            (
+                &long,
+                [(0, 0.5), (2048, 2048.5), (7, 7.5), (2049, 0.0), (4999, 0.0)],
+            ),
+        ] {
+            for (row, want) in rows {
+                assert_eq!(scores.get(row), want, "row {row}");
+            }
+        }
+    }
 
     #[test]
     fn accepts_only_a_kth_total_strictly_above_the_bound() {

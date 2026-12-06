@@ -7,6 +7,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 ### Changed
 
 - **Boosted BM25 (`Sum` of two BM25 clauses and a `Product` of an attribute) reads each row's attribute value from a per-segment table of dictionary entries (two bytes per row, counted in the decoded cache), not 100 dictionary-bitmap intersections and 100 scorer calls per segment.** On the local NQ text store it takes 1.24 times fewer instructions per query at `k` 10 and 1.15 times at `k` 50, with identical answers; plain BM25 is unchanged. See [Round BP1](docs/benchmarks.md#round-bp1-boosted-bm25s-extra-time-was-popularity-reads-not-scoring-fixing-them-gives-123-times-fewer-instructions-at-k-10-and-115-times-at-k-50-and-the-rest-is-the-popularity-bound).
+- **Plain and boosted BM25 do 4 to 12 percent fewer instructions per query: the stored text configuration is compared before it is parsed (it was parsed twice per segment and clause), segment readers no longer copy the manifest's chunk indexes, score lookups use a sorted list in place of a hash map, window bounds are computed in one `f64` pass, and a search of a mask's rows skips windows with none of its rows.** On the local NQ text store at 16 clients (paired, four server starts): plain BM25 41.8 to 36.7 M instructions at `k` 10 and 55.8 to 51.0 at `k` 50, boost 47.3 to 42.3 and 86.7 to 83.0; ids and `$dist` identical on 1,500 queries at `k` 1, 10, 50, and 100. Cycles and q/s did not move beyond noise.
 
 ## [0.1.138] - 2026-12-05
 
