@@ -49,7 +49,7 @@ struct AppState {
     started: Instant,
     projects: Arc<ProjectEngines>,
     /// Bytes of write bodies in flight (see `body_budget`).
-    write_bodies: body_budget::BodyBudget,
+    write_bodies: Arc<body_budget::BodyBudget>,
 }
 /// One engine per project, created on first use. `default` is the root engine itself.
 struct ProjectEngines {
@@ -144,19 +144,41 @@ fn router_with_body_limit(
     options: ServerOptions,
     body_limit: usize,
 ) -> Router {
-    prometheus_handle();
-    let state = AppState {
+    app(app_state(engine, auth, options, body_limit))
+}
+
+fn app_state(
+    engine: Engine,
+    auth: KeyStore,
+    options: ServerOptions,
+    body_limit: usize,
+) -> AppState {
+    let spill_dir = engine
+        .storage()
+        .cache_limits()
+        .1
+        .unwrap_or_else(std::env::temp_dir);
+    AppState {
         auth,
         options,
         started: Instant::now(),
-        write_bodies: body_budget::BodyBudget::new(engine.max_unindexed_bytes()),
+        write_bodies: Arc::new(body_budget::BodyBudget::new(
+            engine.max_unindexed_bytes(),
+            body_limit,
+            spill_dir,
+        )),
         projects: Arc::new(ProjectEngines {
             root: engine.clone(),
             engines: Default::default(),
         }),
         engine,
-    };
+    }
+}
+
+fn app(state: AppState) -> Router {
+    prometheus_handle();
     sync_project_engines(&state);
+    let body_limit = state.write_bodies.limit();
     Router::new()
         .route("/", get(|| async { Json(json!({"status":"🐡"})) }))
         .route("/metrics", get(metrics_endpoint))
@@ -223,17 +245,16 @@ fn router_with_body_limit(
             HttpError(ApiError::new(405, "method is not allowed"))
         })
         .layer(DefaultBodyLimit::max(body_limit))
+        .layer(middleware::from_fn_with_state(
+            state.write_bodies.clone(),
+            charge_write_body,
+        ))
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
         .layer(RequestDecompressionLayer::new())
-        // Bound compressed input as well as the decompressed JSON extractor body.
+        // Reject oversized wire bodies before decoding or admitting them. Admission sees
+        // decoded bytes, and the extractor limit also covers routes that bypass admission.
         .layer(RequestBodyLimitLayer::new(body_limit))
-        // Outside decompression, which drops `Content-Length`, and inside `authorize`, so only
-        // authenticated writes are charged.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            charge_write_body,
-        ))
         .layer(middleware::from_fn(json_errors))
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
@@ -346,16 +367,38 @@ impl IntoResponse for HttpError {
         response
     }
 }
+fn exceeds_body_limit(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    // A streaming wire limit can be wrapped by both tower and axum.
+    loop {
+        if error.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
+}
+
+fn body_read_error(error: &(dyn std::error::Error + 'static)) -> HttpError {
+    if exceeds_body_limit(error) {
+        body_too_large()
+    } else {
+        HttpError(ApiError::new(
+            422,
+            "failed to deserialize the JSON body into the target type",
+        ))
+    }
+}
+
+fn body_too_large() -> HttpError {
+    HttpError(ApiError::new(413, "request body exceeds size limit"))
+}
+
 fn body<T>(result: Result<Json<T>, JsonRejection>) -> Result<T, HttpError> {
     result.map(|Json(v)| v).map_err(|e| {
-        // A streaming compressed-input limit can be wrapped by both tower and axum.
-        // Inspect the source chain so all body-size failures retain HTTP 413.
-        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
-        while let Some(error) = cause {
-            if error.is::<http_body_util::LengthLimitError>() {
-                return HttpError(ApiError::new(413, "request body exceeds size limit"));
-            }
-            cause = error.source();
+        if exceeds_body_limit(&e) {
+            return body_too_large();
         }
         let detail = e.body_text();
         if matches!(e, JsonRejection::JsonSyntaxError(_)) {
@@ -580,31 +623,24 @@ async fn json_errors(request: Request, next: Next) -> Response {
         response
     }
 }
-/// Hold a write's body against the in-flight budget from before its body is read until its
-/// response is made, waiting for room rather than rejecting. Other requests pass untouched.
-async fn charge_write_body(State(s): State<AppState>, req: Request, next: Next) -> Response {
+/// Charge only authenticated namespace writes, after decompression and wire-size checks.
+async fn charge_write_body(
+    State(budget): State<Arc<body_budget::BodyBudget>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, HttpError> {
     let is_write = req.method() == Method::POST
         && req.extensions().get::<MatchedPath>().is_some_and(|path| {
             matches!(path.as_str(), "/v2/namespaces/{ns}" | "/v1/namespaces/{ns}")
         });
-    if !is_write {
-        return next.run(req).await;
+    if !is_write || !has_json_content_type(req.headers()) {
+        return Ok(next.run(req).await);
     }
-    let declared = req
-        .headers()
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    let encoded = req
-        .headers()
-        .get(axum::http::header::CONTENT_ENCODING)
-        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
-    let started = Instant::now();
-    let (_charge, waited) = s.write_bodies.charge(declared, encoded).await;
-    if waited {
-        metrics::histogram!("blowfish_write_body_wait_seconds").record(started.elapsed());
-    }
-    next.run(req).await
+    let (mut parts, body) = req.into_parts();
+    let (bytes, received, _charge) = budget.receive(body).await?;
+    parts.extensions.insert(received);
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    Ok(next.run(req).await)
 }
 async fn write(
     Extension(s): Extension<AppState>,
@@ -640,6 +676,17 @@ fn trace_query_stages() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BF_TRACE_STAGES").is_some())
 }
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        .is_some_and(|m| {
+            m.type_() == "application"
+                && (m.subtype() == "json" || m.suffix().is_some_and(|s| s == "json"))
+        })
+}
+
 /// `Json<T>`, with the same rejections, that parses a valid body without
 /// `serde_path_to_error`'s per-value path tracking (several percent of a vector query's CPU).
 /// Only a body that fails to parse is parsed again through `Json`, for its error path.
@@ -652,30 +699,27 @@ where
     type Rejection = JsonRejection;
     async fn from_request(req: Request, state: &S) -> Result<Self, JsonRejection> {
         // As `Json` decides it, so every other body gets `Json`'s own rejection.
-        let json = req
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<mime::Mime>().ok())
-            .is_some_and(|m| {
-                m.type_() == "application"
-                    && (m.subtype() == "json" || m.suffix().is_some_and(|s| s == "json"))
-            });
-        if !json {
+        if !has_json_content_type(req.headers()) {
             return Json::<T>::from_request(req, state)
                 .await
                 .map(|Json(v)| Self(v));
         }
-        let started = std::time::Instant::now();
+        let received = if STAGES {
+            req.extensions().get::<body_budget::ReceiveTime>().copied()
+        } else {
+            None
+        };
+        let started = Instant::now();
         let bytes = axum::body::Bytes::from_request(req, state).await?;
-        let collected = started.elapsed();
+        let local_collection = started.elapsed();
+        let collected = received.map_or(local_collection, |time| time.0);
         let parsed = serde_json::from_slice(&bytes);
         if STAGES {
             let seconds = |d: std::time::Duration| d.as_secs_f64();
             metrics::histogram!("blowfish_commit_stage_seconds", "stage" => "http_receive")
                 .record(seconds(collected));
             metrics::histogram!("blowfish_commit_stage_seconds", "stage" => "http_parse")
-                .record(seconds(started.elapsed() - collected));
+                .record(seconds(started.elapsed() - local_collection));
         }
         match parsed {
             Ok(v) => {
@@ -683,7 +727,7 @@ where
                     eprintln!(
                         "HTTP collect={}us decode={}us bytes={}",
                         collected.as_micros(),
-                        (started.elapsed() - collected).as_micros(),
+                        (started.elapsed() - local_collection).as_micros(),
                         bytes.len()
                     );
                 }
@@ -935,83 +979,5 @@ mod body_limit_tests {
             let error: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(error["status"], "error");
         }
-    }
-}
-
-#[cfg(test)]
-mod write_budget_tests {
-    use super::*;
-    use axum::body::Body;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tower::ServiceExt;
-
-    async fn state(budget: u64) -> AppState {
-        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
-            url: "memory://".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let engine = Engine::new(store.clone());
-        AppState {
-            auth: KeyStore::from_storage(store, None, Duration::from_secs(5))
-                .await
-                .unwrap(),
-            options: ServerOptions::default(),
-            started: Instant::now(),
-            write_bodies: body_budget::BodyBudget::new(budget),
-            projects: Arc::new(ProjectEngines {
-                root: engine.clone(),
-                engines: Default::default(),
-            }),
-            engine,
-        }
-    }
-
-    /// Eight 1 MiB writes against a budget that holds two at a time (each charges four times its
-    /// bytes): the handler never sees more than two at once, every write is answered, and queries
-    /// and small writes pass through while the big ones wait.
-    #[tokio::test]
-    async fn write_bodies_wait_for_budget_and_all_are_answered() {
-        static NOW: AtomicUsize = AtomicUsize::new(0);
-        static MOST: AtomicUsize = AtomicUsize::new(0);
-        let s = state(10 << 20).await;
-        let app = Router::new()
-            .route(
-                "/v2/namespaces/{ns}",
-                post(|| async {
-                    let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
-                    MOST.fetch_max(now, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    NOW.fetch_sub(1, Ordering::SeqCst);
-                    StatusCode::OK
-                }),
-            )
-            .layer(middleware::from_fn_with_state(s.clone(), charge_write_body));
-        let send = |app: Router, len: usize| async move {
-            app.oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri("/v2/namespaces/n")
-                    .header("content-length", len.to_string())
-                    .body(Body::from(vec![b' '; len]))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .status()
-        };
-        let big: Vec<_> = (0..8)
-            .map(|_| tokio::spawn(send(app.clone(), 1 << 20)))
-            .collect();
-        for write in big {
-            assert_eq!(write.await.unwrap(), StatusCode::OK);
-        }
-        assert_eq!(MOST.load(Ordering::SeqCst), 2);
-        assert_eq!(NOW.load(Ordering::SeqCst), 0);
-        assert_eq!(s.write_bodies.available_bytes(), 10 << 20);
-        // A body larger than the whole budget is still answered, alone.
-        assert_eq!(send(app, 16 << 20).await, StatusCode::OK);
-        assert_eq!(s.write_bodies.available_bytes(), 10 << 20);
     }
 }

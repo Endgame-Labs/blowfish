@@ -102,7 +102,7 @@ memory limit (host RAM, or the cgroup limit when lower):
 | --- | --- | --- |
 | Unindexed WAL tail (write backpressure) | limit / 8, 128 MiB to 2 GB | `engine.max_unindexed_bytes`, `--max-unindexed-bytes`, `BLOWFISH_MAX_UNINDEXED_BYTES`, `BF_MAX_UNINDEXED_BYTES` |
 | Block cache in memory | limit / 4, up to 8 GiB | `storage.cache.memory_bytes`, `--cache-memory-bytes`, `BLOWFISH_CACHE_MEMORY_BYTES` |
-| Write bodies in flight (a write that does not fit waits; a body over the whole budget runs alone) | `max_unindexed_bytes`, each body charged four times its bytes | none |
+| In-flight namespace writes | A separate reserve sized by `max_unindexed_bytes`, based on decoded input and estimated parsing and commit memory | none |
 | Where writes start to be paced to the indexer's drain rate (each commit group waits up to 2 s as the tail fills toward the limit) | half of `max_unindexed_bytes` | none |
 | Tail bytes at which a bulk load flushes | three quarters of `max_unindexed_bytes` | `BF_BULK_FLUSH_BYTES` |
 | Segments a bulk load accumulates before compaction runs while writes arrive | 1,024 | `BF_DEFER_COMPACTION_SEGMENTS` |
@@ -114,6 +114,16 @@ memory limit (host RAM, or the cgroup limit when lower):
 The decoded cache budget covers all decoded data, in three parts: decoded segment metadata (two thirds), decoded ANN
 directory clusters (a quarter), and decoded document column blocks (a twelfth). Together they stay within
 `BF_DECODED_CACHE_BYTES`.
+
+The HTTP write reserve and the index-pass reserve each use `max_unindexed_bytes` as their size. They cover
+different memory and can be used at the same time. Separate reserves let indexing drain the WAL while writes
+are waiting or committing. The recluster slab calculation subtracts the index-pass reserve. When planning
+for concurrent HTTP ingest and reclustering, count another `max_unindexed_bytes` for HTTP writes.
+
+Uploads that fill their receive pool spill to an anonymous file in the disk cache directory, or the system
+temporary directory when there is no disk cache. Use disk-backed storage for that directory to keep spilled
+bytes off a RAM-backed filesystem. Completed uploads wait for room to parse and commit. An upload whose
+estimated working set exceeds the large-write pool takes that pool exclusively.
 
 `blowfish serve` reads every `BF_*` engine variable above, plus `BF_INDEX_BYTES`, `BF_MAX_SEGMENT_BYTES`, `BF_BULK_FLUSH_AGE_MS`, `BF_WAL_PIPELINE`, `BF_RETENTION_SECS`, `BF_ANN_RERANK`, and `BF_EXACT_FETCH`. CLI flags and TOML keys take precedence over them. `BF_BULK_FLUSH_BYTES` follows `max_unindexed_bytes` (three quarters of it) unless set explicitly.
 
