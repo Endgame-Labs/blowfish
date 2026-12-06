@@ -1320,9 +1320,24 @@ proptest! {
         for k in [10, 50] {
             let actual = block_on(reader.search_prefetched(&query, &stats, &params, k, Some(&allowed))).unwrap();
             let reference = expected(&docs, &query, &stats, &params, k, Some(&allowed));
-            prop_assert_eq!(actual.len(), reference.len());
-            for (actual, reference) in actual.iter().zip(reference) {
-                prop_assert_eq!((actual.row, actual.score.to_bits()), (reference.row, reference.score.to_bits()));
+            let floor = reference.last().unwrap().score;
+            let threshold = bf_text::SearchThreshold::new(k);
+            threshold.raise(floor);
+            let gate = bf_text::WindowGate {
+                caps: &[],
+                keeps: &|_, bound| bound >= f64::from(floor),
+            };
+            let gated = block_on(reader.search_prefetched_gated(
+                &query, &stats, &params, Some(&allowed), &threshold, &gate,
+            )).unwrap();
+            for hits in [actual, gated] {
+                prop_assert_eq!(hits.len(), reference.len());
+                for (actual, reference) in hits.iter().zip(&reference) {
+                    prop_assert_eq!(
+                        (actual.row, actual.score.to_bits()),
+                        (reference.row, reference.score.to_bits()),
+                    );
+                }
             }
         }
         // The second search has admitted the ubiquitous term's dense array.

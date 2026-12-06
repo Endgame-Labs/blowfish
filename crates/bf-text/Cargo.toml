@@ -25,3 +25,11 @@ ureq = "=3.5.2"
 [features]
 # Historical bytes for migration tests and benchmarks only.
 legacy-fixtures = []
+
+[[example]]
+name = "tf1_build"
+required-features = ["legacy-fixtures"]
+
+[[example]]
+name = "tf2b_fixture7"
+required-features = ["legacy-fixtures"]

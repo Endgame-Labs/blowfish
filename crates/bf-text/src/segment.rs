@@ -120,16 +120,19 @@ impl Postings {
     /// The entries whose rows lie in `window`, exactly as two partition points would find them.
     /// The caller must pass a window the block touches.
     fn window(&self, window: usize) -> &[(u32, u32)] {
+        self.window_at(window).1
+    }
+    fn window_at(&self, window: usize) -> (usize, &[(u32, u32)]) {
         let (first_window, shift, entries) = self.header();
         let k = (window - first_window) >> shift;
-        let bucket = &self.0[entries..][self.offset(k)..self.offset(k + 1)];
+        let start = self.offset(k);
+        let bucket = &self.0[entries..][start..self.offset(k + 1)];
         if shift == 0 {
-            return bucket;
+            return (start, bucket);
         }
-        let (start, end) = (window * BLOCK, (window + 1) * BLOCK);
-        let a = bucket.partition_point(|&(row, _)| (row as usize) < start);
-        let b = a + bucket[a..].partition_point(|&(row, _)| (row as usize) < end);
-        &bucket[a..b]
+        let a = bucket.partition_point(|&(row, _)| (row as usize) < window * BLOCK);
+        let b = a + bucket[a..].partition_point(|&(row, _)| (row as usize) < (window + 1) * BLOCK);
+        (start + a, &bucket[a..b])
     }
 }
 impl std::ops::Deref for Postings {
@@ -1139,6 +1142,8 @@ struct SearchTerm {
     postings: Vec<Option<Postings>>,
     bounds: WindowBounds,
     small: bool,
+    /// Exact scores keyed by posting ordinal (frames start at multiples of `BLOCK`).
+    small_scores: Vec<f32>,
     dense: Option<Arc<DenseFrequencies>>,
 }
 
@@ -1151,6 +1156,7 @@ impl SearchTerm {
             postings: Vec::new(),
             bounds: WindowBounds::None,
             small: false,
+            small_scores: Vec::new(),
             dense: None,
         }
     }
@@ -3122,13 +3128,7 @@ impl SegmentReader {
                 .await
                 .map(|hits| (hits, metrics));
         }
-        let mut row_bounds = crate::scratch::Rows::take(if terms.iter().any(|term| term.small) {
-            self.docs as usize
-        } else {
-            0
-        });
-        let mut small_best =
-            crate::scratch::Windows::take(if row_bounds.is_empty() { 0 } else { windows });
+        let have_small = terms.iter().any(|term| term.small);
         // A search for a mask's rows has no use for a window that holds none of them. Finding those
         // windows once costs less than asking the mask about every window, as the loop below does.
         let mut with_rows = vec![0u64; windows.div_ceil(64)];
@@ -3181,15 +3181,13 @@ impl SegmentReader {
                 term.bounds = kept;
             }
         }
-        // A window in which no row can reach the total the round needs is dropped up front: the
-        // floor the round fixed is checked first, since most windows fall under it.
+        // Capture the floor once so the prefilter and exact refinement use the same cutoff.
         let start_floor = search_floor(&heap, k, threshold);
+        let trace = std::env::var_os("BF_TRACE_STAGES").is_some();
         let keeps_window = |w: usize, bound: f64| {
-            let b = (bound + f64::from(prefix_windows[w])) * margin;
-            b > 0.0
-                && gate.is_none_or(|gate| {
-                    start_floor.is_none_or(|floor| b >= floor) && gate.keeps(gate.cap(w), b)
-                })
+            bound > 0.0
+                && start_floor.is_none_or(|floor| bound >= floor)
+                && gate.is_none_or(|gate| gate.keeps(gate.cap(w), bound))
         };
         // Bit `w` is set when window `w` needs its exact bound.
         let mut live = vec![u64::MAX; windows.div_ceil(64)];
@@ -3201,29 +3199,137 @@ impl SegmentReader {
                 *live &= with_rows;
             }
         }
+        let mut compact = Vec::new();
+        if !bounds_only && !want_bounds && have_small && (start_floor.is_some() || gate.is_some()) {
+            let mut coarse = crate::scratch::Windows::take(windows);
+            coarse.copy_from_slice(&bounds);
+            let unit = saturation.compact_unit();
+            let complete = terms.iter().filter(|term| term.small).all(|term| {
+                let Some((maxima, admitted)) = saturation.compact_maxima(
+                    term.meta.blocks[0].offset,
+                    term.postings
+                        .iter()
+                        .flatten()
+                        .flat_map(|frame| frame.iter().copied()),
+                    lengths,
+                    BLOCK,
+                    windows,
+                ) else {
+                    return false;
+                };
+                if admitted {
+                    self.bounds_dirty
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                maxima.add_bounds(&mut coarse, term.weight.bound(unit));
+                compact.push(maxima);
+                true
+            });
+            if complete {
+                let before = trace.then(|| live.clone());
+                let mut pruned = false;
+                for (i, word) in live.iter_mut().enumerate() {
+                    let mut candidates = *word;
+                    while candidates != 0 {
+                        let bit = candidates.trailing_zeros();
+                        candidates &= candidates - 1;
+                        let w = i * 64 + bit as usize;
+                        if !keeps_window(w, (coarse[w] + f64::from(prefix_windows[w])) * margin) {
+                            *word &= !(1 << bit);
+                            pruned = true;
+                        }
+                    }
+                }
+                if let Some(before) = before {
+                    let count = |mask: &[u64]| {
+                        let windows: u32 = mask.iter().map(|word| word.count_ones()).sum();
+                        let postings = terms
+                            .iter()
+                            .filter(|term| term.small)
+                            .flat_map(|term| term.postings.iter().flatten())
+                            .flat_map(|frame| frame.iter())
+                            .filter(|&&(row, _)| {
+                                let w = row as usize / BLOCK;
+                                mask[w / 64] >> (w % 64) & 1 != 0
+                            })
+                            .count();
+                        (windows, postings)
+                    };
+                    let (all_windows, all_postings) = count(&before);
+                    let (live_windows, live_postings) = count(&live);
+                    eprintln!(
+                        "FTS prefilter windows={live_windows}/{all_windows} postings={live_postings}/{all_postings} compact_bytes={}",
+                        saturation.compact_bound_bytes(),
+                    );
+                }
+                if live.iter().all(|&word| word == 0) {
+                    return Ok((Vec::new(), metrics));
+                }
+                if !pruned {
+                    compact.clear();
+                }
+            } else {
+                compact.clear();
+            }
+        }
+        let mut row_bounds =
+            crate::scratch::Rows::take(if have_small { self.docs as usize } else { 0 });
+        let mut small_best = crate::scratch::Windows::take(if have_small { windows } else { 0 });
+        let mut compact = compact.into_iter();
         for term in terms.iter_mut().filter(|term| term.small) {
             let mut best = crate::scratch::Windows::take(windows);
-            for postings in term.postings.iter().flatten() {
-                for (i, &(row, tf)) in postings.iter().enumerate() {
-                    let w = row as usize / BLOCK;
-                    if live[w / 64] >> (w % 64) & 1 == 0 {
-                        continue;
+            let row_values = row_bounds.as_ptr();
+            let weight = &term.weight;
+            let mut add = |w: usize, row: u32, tf: u32| {
+                let score = weight.score_cached(tf, lengths[row as usize], &saturation);
+                let total = f64::from(row_bounds.add(row, score));
+                // A row's total only grows as terms add to it, so the largest total
+                // seen in a window is the largest final total there.
+                if total > small_best[w] {
+                    small_best[w] = total;
+                }
+                if f64::from(score) > best[w] {
+                    best[w] = f64::from(score);
+                }
+                score
+            };
+            if let Some(maxima) = compact.next() {
+                let last = term.meta.blocks.len() - 1;
+                let len = last * BLOCK + term.meta.blocks[last].count as usize;
+                term.small_scores.resize(len, 0.0);
+                let mut first = 0;
+                maxima.visit_live(&live, |w| {
+                    // Sweep the frame directory once in window order.
+                    let blocks = &term.meta.blocks;
+                    while first < blocks.len() && (blocks[first].last as usize) < w * BLOCK {
+                        first += 1;
                     }
-                    if let Some(&(ahead, _)) = postings.get(i + PREFETCH_AHEAD) {
-                        prefetch_line(lengths.as_ptr().wrapping_add(ahead as usize));
-                        prefetch_line(row_bounds.as_ptr().wrapping_add(ahead as usize));
+                    for (b, block) in blocks.iter().enumerate().skip(first) {
+                        if block.first as usize >= (w + 1) * BLOCK {
+                            break;
+                        }
+                        let (start, entries) = term.postings[b].as_ref().unwrap().window_at(w);
+                        let start = b * BLOCK + start;
+                        for (&(row, tf), score) in entries
+                            .iter()
+                            .zip(&mut term.small_scores[start..start + entries.len()])
+                        {
+                            *score = add(w, row, tf);
+                        }
                     }
-                    let score = term
-                        .weight
-                        .score_cached(tf, lengths[row as usize], &saturation);
-                    let total = f64::from(row_bounds.add(row, score));
-                    // A row's total only grows as terms add to it, so the largest total
-                    // seen in a window is the largest final total there.
-                    if total > small_best[w] {
-                        small_best[w] = total;
-                    }
-                    if f64::from(score) > best[w] {
-                        best[w] = f64::from(score);
+                });
+            } else {
+                for postings in term.postings.iter().flatten() {
+                    for (i, &(row, tf)) in postings.iter().enumerate() {
+                        let w = row as usize / BLOCK;
+                        if live[w / 64] >> (w % 64) & 1 == 0 {
+                            continue;
+                        }
+                        if let Some(&(ahead, _)) = postings.get(i + PREFETCH_AHEAD) {
+                            prefetch_line(lengths.as_ptr().wrapping_add(ahead as usize));
+                            prefetch_line(row_values.wrapping_add(ahead as usize));
+                        }
+                        add(w, row, tf);
                     }
                 }
             }
@@ -3249,8 +3355,9 @@ impl SegmentReader {
         }
         let mut items = Vec::new();
         let mut consider = |w: usize| {
-            if keeps_window(w, bounds[w]) {
-                items.push((w, (bounds[w] + f64::from(prefix_windows[w])) * margin));
+            let bound = (bounds[w] + f64::from(prefix_windows[w])) * margin;
+            if keeps_window(w, bound) {
+                items.push((w, bound));
             }
         };
         for (i, &word) in live.iter().enumerate() {
@@ -3316,7 +3423,7 @@ impl SegmentReader {
             if batch.len() == 0 {
                 break;
             }
-            if std::env::var_os("BF_TRACE_STAGES").is_some() {
+            if trace {
                 eprintln!(
                     "FTS batch windows={} of {} heap_min={:?}",
                     batch.len(),
@@ -3496,6 +3603,23 @@ impl SegmentReader {
                 let mut scores = [0.0f32; BLOCK];
                 let mut prefix_matches = [false; BLOCK];
                 for term in &terms {
+                    if !term.small_scores.is_empty() {
+                        for b in term.span(window) {
+                            let Some(postings) = &term.postings[b] else {
+                                continue;
+                            };
+                            let (start_at, entries) = postings.window_at(window);
+                            let first = b * BLOCK + start_at;
+                            let cached = &term.small_scores[first..first + entries.len()];
+                            for (&(row, _), &score) in entries.iter().zip(cached) {
+                                let i = (row - start) as usize;
+                                if candidates[i / 64] >> (i % 64) & 1 != 0 {
+                                    scores[i] += score;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(dense) = &term.dense {
                         for &row in competitive {
                             let tf = dense.get(row);
