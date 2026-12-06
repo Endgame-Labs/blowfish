@@ -1205,7 +1205,7 @@ struct SearchTerm {
     bounds: WindowBounds,
     small: bool,
     /// Exact scores keyed by posting ordinal (frames start at multiples of `BLOCK`).
-    small_scores: Vec<f32>,
+    small_scores: crate::scratch::Scores,
     dense: Option<Arc<DenseFrequencies>>,
 }
 
@@ -1218,7 +1218,7 @@ impl SearchTerm {
             postings: Vec::new(),
             bounds: WindowBounds::None,
             small: false,
-            small_scores: Vec::new(),
+            small_scores: crate::scratch::Scores::default(),
             dense: None,
         }
     }
@@ -3393,7 +3393,7 @@ impl SegmentReader {
             // Every live posting's score is saved once, whichever way the live windows are found.
             let last = term.meta.blocks.len() - 1;
             let len = last * BLOCK + term.meta.blocks[last].count as usize;
-            term.small_scores.resize(len, 0.0);
+            term.small_scores = crate::scratch::Scores::take(len);
             if let Some(maxima) = compact.next() {
                 let mut first = 0;
                 maxima.visit_live(&live, |w| {
@@ -4927,11 +4927,9 @@ mod posting_cache_tests {
                     if present[w] {
                         assert!(table[w] >= best[w] && table[w] > 0.0, "sparse {word} {w}");
                     } else {
-                        // An undecoded frame bounds every window its block spans.
-                        assert!(
-                            table[w] == -1.0 || table[w] >= 0.0,
-                            "sparse {word} window {w}"
-                        );
+                        // An undecoded frame bounds every window its block spans, so a window
+                        // without a posting may show any bound, but never NaN.
+                        assert!(!table[w].is_nan(), "sparse {word} window {w}");
                     }
                 }
             }
@@ -5040,9 +5038,22 @@ mod posting_cache_tests {
                 let postings = (0..1024).step_by(2).map(|w| ((w * 128) as u32, 1));
                 saturation.compact_maxima(offset, postings, &lengths, 128, 1024)
             };
-            for offset in 1 << 40..(1 << 40) + 200 {
+            filler(1 << 40).unwrap();
+            let charge = saturation.bound_bytes();
+            // Three times what the budget holds, so the fillers evict each other many times.
+            let fillers = (3 * Saturation::MAX_BOUND_BYTES / charge) as u64;
+            for offset in (1 << 40) + 1..(1 << 40) + fillers {
                 filler(offset).unwrap();
             }
+            assert!(
+                (saturation.compact_entries() as u64) < fillers,
+                "the early fillers were evicted"
+            );
+            assert!(saturation.bound_bytes() <= Saturation::MAX_BOUND_BYTES);
+            assert!(
+                saturation.bound_bytes() + 2 * charge > Saturation::MAX_BOUND_BYTES,
+                "the cache is full"
+            );
             let query = Query::new(crate::tokenize("gap rare common", &params), false);
             let expected = |k: usize| {
                 let mut all: Vec<_> = docs

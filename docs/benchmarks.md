@@ -31799,12 +31799,27 @@ or environment variable.
   - The regression proptest asserts that compact maxima were admitted and pruned windows.
   - New cases: an unfiltered query with a threshold, multiple segments with different average
     lengths, concurrent admission while summaries are dropped, and an entry larger than the whole
-    budget refused without evicting anything (mixed admission: one term admitted, one refused).
+    budget refused without evicting anything (a unit test of the cache). A search with one term
+    admitted and one refused is not tested end to end: a refusal needs an entry over 8 MiB, which
+    is more than 100 million rows, so a segment test cannot build one.
   - A dense essential term with another term skipped in a window whose row count is not a
     multiple of 64.
   - A direct check that the Sparse, Dense, and Exact window tables never show -1 or 0 where the
     term scores.
   - A search that stays exact while its cache is full and evicting.
+  - That test fills the cache with three times its budget (derived from `MAX_BOUND_BYTES` and the
+    measured per-entry charge) and asserts that early entries were evicted, so it fails if
+    `make_room` evicts nothing.
+- **Eviction cost (BM6b).** Admitting a 100-window frame costs 1.56 microseconds on average while
+  the cache fills and 1.26 microseconds once it is full and evicting (release build, 40,000
+  admissions, 35,264 of them in steady state). The eviction pass runs once per 512 KiB admitted,
+  and dropping the term summaries there only forces a rebuild that any new frame already forces,
+  since each admitted frame bumps the generation whether or not the cache is full. Eviction itself
+  does not bump it. So no change to the generation rule was made. This is a microbenchmark of the
+  cache, not a paired search run.
+- **Saved scores (BM6b).** The per-term saved-score arrays come from a per-thread pool
+  (`scratch::Scores`, at most 8 MiB retained per thread) instead of a fresh allocation per term
+  per search, so the steady state allocates nothing.
 
 ### Paired results
 
