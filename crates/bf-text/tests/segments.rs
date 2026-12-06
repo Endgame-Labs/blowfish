@@ -1301,7 +1301,8 @@ proptest! {
         let rows = windows * bf_text::WINDOW + tail;
         let docs: Vec<_> = (0..rows).map(|row| {
             let mut words = vec!["common"];
-            if row.is_multiple_of(stride) { words.extend(["rare", "rare"]); }
+            // The rare term stays in the first half, so later windows can be pruned by bound.
+            if row.is_multiple_of(stride) && row < rows / 2 { words.extend(["rare", "rare"]); }
             if (row + phase) % 23 <= 2 { words.push("other"); }
             words.extend(std::iter::repeat_n("filler", row % 21));
             words.into_iter().enumerate().map(|(i, word)| Token::new(word, i as u32)).collect()
@@ -1317,6 +1318,7 @@ proptest! {
                 !(window + phase).is_multiple_of(3) && !(row + phase).is_multiple_of(5)
             }
         }).map(|row| row as u32).collect();
+        let mut prefiltered = 0;
         for k in [10, 50] {
             let actual = block_on(reader.search_prefetched(&query, &stats, &params, k, Some(&allowed))).unwrap();
             let reference = expected(&docs, &query, &stats, &params, k, Some(&allowed));
@@ -1327,9 +1329,10 @@ proptest! {
                 caps: &[],
                 keeps: &|_, bound| bound >= f64::from(floor),
             };
-            let gated = block_on(reader.search_prefetched_gated(
-                &query, &stats, &params, Some(&allowed), &threshold, &gate,
+            let (gated, metrics) = block_on(reader.search_prefetched_shared_with_metrics(
+                &query, &stats, &params, Some(&allowed), &threshold, Some(&gate),
             )).unwrap();
+            prefiltered += metrics.windows_prefiltered;
             for hits in [actual, gated] {
                 prop_assert_eq!(hits.len(), reference.len());
                 for (actual, reference) in hits.iter().zip(&reference) {
@@ -1340,8 +1343,11 @@ proptest! {
                 }
             }
         }
-        // The second search has admitted the ubiquitous term's dense array.
+        // The second search has admitted the ubiquitous term's dense array. The gated search
+        // admitted compact maxima for the short terms, and they pruned windows.
         prop_assert!(reader.dense_arrays().0 > 0);
+        prop_assert!(reader.compact_entries() > 0, "no compact maxima were admitted");
+        prop_assert!(prefiltered > 0, "the compact maxima pruned nothing");
         let bounds = block_on(reader.window_bounds(&query, &stats, &params)).unwrap();
         for (row, doc) in docs.iter().enumerate() {
             prop_assert!(bounds[row / bf_text::WINDOW] >= f64::from(score_document(doc, &query, &stats, &params)));
@@ -2314,4 +2320,142 @@ fn a_rare_token_keeps_a_multi_token_filter_from_reading_the_dense_tokens_blocks(
         with_rare < dense / 2 + rare,
         "dense {dense} rare {rare} both {with_rare}"
     );
+}
+
+/// Rows are `common` (often), `rare` (a few), and `other`, with varying padding so lengths differ.
+fn prefilter_docs(rows: usize, stride: usize, pad: usize) -> Vec<Vec<Token>> {
+    (0..rows)
+        .map(|row| {
+            let mut words = vec!["common"; 1 + row % 3];
+            // The rare term stays in the first quarter, so later windows can be pruned by bound.
+            if row.is_multiple_of(stride) && row < rows / 4 {
+                words.extend(["rare", "rare"]);
+            }
+            if row % 29 <= 1 {
+                words.push("other");
+            }
+            words.extend(std::iter::repeat_n("filler", row % pad));
+            words
+                .into_iter()
+                .enumerate()
+                .map(|(i, word)| Token::new(word, i as u32))
+                .collect()
+        })
+        .collect()
+}
+
+fn bits(hits: &[SearchHit]) -> Vec<(u32, u32)> {
+    hits.iter().map(|h| (h.row, h.score.to_bits())).collect()
+}
+
+#[test]
+fn an_unfiltered_threshold_search_prunes_with_compact_maxima_and_stays_exact() {
+    let params = FtsParams::default();
+    let docs = prefilter_docs(40 * bf_text::WINDOW + 17, 61, 21);
+    let reader = open(build(&docs, false, params.tokenizer));
+    let stats = CorpusStats::from_documents(&docs);
+    let query = Query::new(tokenize("common rare other", &params), false);
+    let mut pruned = 0;
+    for k in [10, 50] {
+        let reference = expected(&docs, &query, &stats, &params, k, None);
+        let threshold = SearchThreshold::new(k);
+        threshold.raise(reference.last().unwrap().score);
+        let (hits, metrics) = block_on(reader.search_prefetched_shared_with_metrics(
+            &query, &stats, &params, None, &threshold, None,
+        ))
+        .unwrap();
+        pruned += metrics.windows_prefiltered;
+        assert_eq!(bits(&hits), bits(&reference), "k={k}");
+    }
+    assert!(
+        reader.compact_entries() > 0,
+        "the compact maxima were admitted"
+    );
+    assert!(pruned > 0, "the compact maxima pruned windows");
+}
+
+#[test]
+fn segments_with_different_average_lengths_keep_their_own_compact_maxima() {
+    let params = FtsParams::default();
+    let short = prefilter_docs(36 * bf_text::WINDOW + 5, 47, 3);
+    let long = prefilter_docs(36 * bf_text::WINDOW + 99, 53, 40);
+    let readers = [
+        open(build(&short, false, params.tokenizer)),
+        open(build(&long, false, params.tokenizer)),
+    ];
+    let query = Query::new(tokenize("common rare other", &params), false);
+    let all: Vec<_> = short.iter().chain(&long).cloned().collect();
+    // The namespace statistics, then the first segment's alone (a different average), then
+    // the namespace's again: each normalization table keeps its own maxima.
+    let namespace = CorpusStats::from_documents(&all);
+    let first_only = CorpusStats::from_documents(&short);
+    for stats in [&namespace, &first_only, &namespace] {
+        for k in [10, 50] {
+            let reference = expected(&all, &query, stats, &params, k, None);
+            let threshold = SearchThreshold::new(k);
+            threshold.raise(reference.last().unwrap().score);
+            let mut merged = Vec::new();
+            for (i, reader) in readers.iter().enumerate() {
+                let offset = if i == 0 { 0 } else { short.len() as u32 };
+                let hits = block_on(
+                    reader.search_prefetched_shared(&query, stats, &params, None, &threshold),
+                )
+                .unwrap();
+                merged.extend(hits.into_iter().map(|h| SearchHit {
+                    row: h.row + offset,
+                    score: h.score,
+                }));
+            }
+            merged.sort_unstable_by(|a, b| b.cmp(a));
+            merged.truncate(k);
+            assert_eq!(bits(&merged), bits(&reference), "k={k}");
+        }
+    }
+    for reader in &readers {
+        assert!(reader.compact_entries() > 0);
+    }
+}
+
+#[test]
+fn a_dense_essential_term_is_exact_while_another_term_is_skipped_in_a_partial_last_window() {
+    let params = FtsParams::default();
+    // 40 full windows and 77 rows: neither 77 nor the row count is a multiple of 64 in the tail.
+    let rows = 40 * bf_text::WINDOW + 77;
+    let docs: Vec<Vec<Token>> = (0..rows)
+        .map(|row| {
+            let mut words = Vec::new();
+            if row % 2 == 0 || row >= rows - 13 {
+                // The last rows score highest, so the best hits sit in the partial window.
+                let count = if row >= rows - 13 { 12 } else { 1 + row % 3 };
+                words.extend(std::iter::repeat_n("common", count));
+            }
+            // Nearly every row has this term, so its IDF and bound are tiny and it is skipped.
+            if row % 100 != 7 {
+                words.push("filler");
+            }
+            words.push("tail");
+            words
+                .into_iter()
+                .enumerate()
+                .map(|(i, word)| Token::new(word, i as u32))
+                .collect()
+        })
+        .collect();
+    let reader = open(build(&docs, false, params.tokenizer));
+    let stats = CorpusStats::from_documents(&docs);
+    let query = Query::new(tokenize("common filler", &params), false);
+    for _ in 0..3 {
+        block_on(reader.search_prefetched(&query, &stats, &params, 10, None)).unwrap();
+    }
+    assert!(reader.dense_arrays().0 >= 1, "the essential term is dense");
+    for k in [1, 10, 50] {
+        let reference = expected(&docs, &query, &stats, &params, k, None);
+        let threshold = SearchThreshold::new(k);
+        threshold.raise(reference.last().unwrap().score);
+        let hits =
+            block_on(reader.search_prefetched_shared(&query, &stats, &params, None, &threshold))
+                .unwrap();
+        assert_eq!(bits(&hits), bits(&reference), "k={k}");
+        assert!(hits.iter().any(|h| h.row as usize >= rows - 13), "k={k}");
+    }
 }

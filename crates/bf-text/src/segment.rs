@@ -945,6 +945,8 @@ pub struct SearchMetrics {
     pub blocks_read: usize,
     /// Row windows skipped using conservative block-max bounds.
     pub windows_pruned: usize,
+    /// Windows the compact saturation maxima rejected before any exact bound was computed.
+    pub windows_prefiltered: usize,
     /// Rows scored after allowed-row filtering.
     pub rows_scored: usize,
     /// Every window's score bound, for [`SegmentReader::window_bounds`] and for a shared search
@@ -1141,6 +1143,45 @@ fn frequency_presence(frequencies: &[u8]) -> u64 {
         presence |= u64::from(frequency != 0) << (words.len() * 8 + i);
     }
     presence
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Each small term's exact per-window best score from the latest searches on this thread,
+    /// as `(document frequency, table)`, for tests of the table's contract.
+    static EXACT_TABLES: std::cell::RefCell<Vec<(u64, Vec<f64>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `BF_TRACE_STAGES` is set (read once: every search asks).
+fn trace_stages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BF_TRACE_STAGES").is_some())
+}
+
+/// Diagnostics for `BF_TRACE_STAGES`: how many windows and small-term postings the compact
+/// prefilter kept. It walks every small posting, so a search calls it only while tracing.
+#[cold]
+#[inline(never)]
+fn trace_prefilter(terms: &[SearchTerm], before: &[u64], live: &[u64], compact_bytes: usize) {
+    let count = |mask: &[u64]| {
+        let windows: u32 = mask.iter().map(|word| word.count_ones()).sum();
+        let postings = terms
+            .iter()
+            .filter(|term| term.small)
+            .flat_map(|term| term.postings.iter().flatten())
+            .flat_map(|frame| frame.iter())
+            .filter(|&&(row, _)| {
+                let w = row as usize / BLOCK;
+                mask[w / 64] >> (w % 64) & 1 != 0
+            })
+            .count();
+        (windows, postings)
+    };
+    let (all_windows, all_postings) = count(before);
+    let (live_windows, live_postings) = count(live);
+    eprintln!(
+        "FTS prefilter windows={live_windows}/{all_windows} postings={live_postings}/{all_postings} compact_bytes={compact_bytes}",
+    );
 }
 
 /// A term's upper bound on its score in each window, kept in the form it is computed from.
@@ -2115,6 +2156,16 @@ impl SegmentReader {
         };
         (terms + dictionary + self.docs as usize * 4 + Saturation::TABLE_BYTES) as u64
     }
+    /// Compact window maxima cached now (a diagnostic, which tests use to check that the
+    /// prefilter admitted them).
+    #[doc(hidden)]
+    pub fn compact_entries(&self) -> usize {
+        self.saturation
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |saturation| saturation.compact_entries())
+    }
     /// Dense terms with a resident frequency array, and the bytes those arrays hold.
     pub fn dense_arrays(&self) -> (usize, usize) {
         let dense = self.dense.read().unwrap();
@@ -2872,6 +2923,29 @@ impl SegmentReader {
         .await
         .map(|(hits, _)| hits)
     }
+    /// [`Self::search_prefetched_shared`] with an optional gate, also returning the counters
+    /// (a diagnostic, which tests use to check that the compact prefilter pruned).
+    #[doc(hidden)]
+    pub async fn search_prefetched_shared_with_metrics(
+        &self,
+        query: &Query,
+        stats: &CorpusStats,
+        params: &FtsParams,
+        allowed: Option<&RoaringBitmap>,
+        threshold: &SearchThreshold,
+        gate: Option<&WindowGate<'_>>,
+    ) -> io::Result<(Vec<SearchHit>, SearchMetrics)> {
+        let extra = gate.map_or(Extra::Plain, Extra::Gate);
+        self.search_internal(
+            query,
+            stats,
+            params,
+            threshold.k,
+            allowed,
+            SearchMode::Shared(threshold, extra),
+        )
+        .await
+    }
     /// Batched, exact search with posting-read, scored-row, and pruning counters.
     pub async fn search_prefetched_with_metrics(
         &self,
@@ -3227,7 +3301,7 @@ impl SegmentReader {
         }
         // Capture the floor once so the prefilter and exact refinement use the same cutoff.
         let start_floor = search_floor(&heap, k, threshold);
-        let trace = std::env::var_os("BF_TRACE_STAGES").is_some();
+        let trace = trace_stages();
         let keeps_window = |w: usize, bound: f64| {
             bound > 0.0
                 && start_floor.is_none_or(|floor| bound >= floor)
@@ -3271,7 +3345,7 @@ impl SegmentReader {
             });
             if complete {
                 let before = trace.then(|| live.clone());
-                let mut pruned = false;
+                let mut pruned = 0;
                 for (i, word) in live.iter_mut().enumerate() {
                     let mut candidates = *word;
                     while candidates != 0 {
@@ -3280,37 +3354,16 @@ impl SegmentReader {
                         let w = i * 64 + bit as usize;
                         if !keeps_window(w, (coarse[w] + f64::from(prefix_windows[w])) * margin) {
                             *word &= !(1 << bit);
-                            pruned = true;
+                            pruned += 1;
                         }
                     }
                 }
+                metrics.windows_prefiltered += pruned;
                 if let Some(before) = before {
-                    let count = |mask: &[u64]| {
-                        let windows: u32 = mask.iter().map(|word| word.count_ones()).sum();
-                        let postings = terms
-                            .iter()
-                            .filter(|term| term.small)
-                            .flat_map(|term| term.postings.iter().flatten())
-                            .flat_map(|frame| frame.iter())
-                            .filter(|&&(row, _)| {
-                                let w = row as usize / BLOCK;
-                                mask[w / 64] >> (w % 64) & 1 != 0
-                            })
-                            .count();
-                        (windows, postings)
-                    };
-                    let (all_windows, all_postings) = count(&before);
-                    let (live_windows, live_postings) = count(&live);
-                    eprintln!(
-                        "FTS prefilter windows={live_windows}/{all_windows} postings={live_postings}/{all_postings} compact_bytes={}",
-                        saturation.compact_bound_bytes(),
-                    );
+                    trace_prefilter(&terms, &before, &live, saturation.compact_bound_bytes());
                 }
                 if live.iter().all(|&word| word == 0) {
                     return Ok((Vec::new(), metrics));
-                }
-                if !pruned {
-                    compact.clear();
                 }
             } else {
                 compact.clear();
@@ -3337,10 +3390,11 @@ impl SegmentReader {
                 }
                 score
             };
+            // Every live posting's score is saved once, whichever way the live windows are found.
+            let last = term.meta.blocks.len() - 1;
+            let len = last * BLOCK + term.meta.blocks[last].count as usize;
+            term.small_scores.resize(len, 0.0);
             if let Some(maxima) = compact.next() {
-                let last = term.meta.blocks.len() - 1;
-                let len = last * BLOCK + term.meta.blocks[last].count as usize;
-                term.small_scores.resize(len, 0.0);
                 let mut first = 0;
                 maxima.visit_live(&live, |w| {
                     // Sweep the frame directory once in window order.
@@ -3363,7 +3417,8 @@ impl SegmentReader {
                     }
                 });
             } else {
-                for postings in term.postings.iter().flatten() {
+                for (b, postings) in term.postings.iter().enumerate() {
+                    let Some(postings) = postings else { continue };
                     for (i, &(row, tf)) in postings.iter().enumerate() {
                         let w = row as usize / BLOCK;
                         if live[w / 64] >> (w % 64) & 1 == 0 {
@@ -3373,10 +3428,16 @@ impl SegmentReader {
                             prefetch_line(lengths.as_ptr().wrapping_add(ahead as usize));
                             prefetch_line(row_values.wrapping_add(ahead as usize));
                         }
-                        add(w, row, tf);
+                        term.small_scores[b * BLOCK + i] = add(w, row, tf);
                     }
                 }
             }
+            #[cfg(test)]
+            EXACT_TABLES.with(|tables| {
+                tables
+                    .borrow_mut()
+                    .push((u64::from(term.meta.df), best.to_vec()))
+            });
             if cached_windows > 0 {
                 term.bounds = WindowBounds::Exact(best);
             }
@@ -3644,7 +3705,7 @@ impl SegmentReader {
                     if !term.contributes_in_window(window) {
                         continue;
                     }
-                    if !term.small_scores.is_empty() {
+                    if term.small {
                         for (b, postings) in term.scoring_blocks(start, end) {
                             let (start_at, entries) = postings.window_at(window);
                             let first = b * BLOCK + start_at;
@@ -3757,12 +3818,12 @@ impl SegmentReader {
                 term.meta
                     .blocks
                     .iter()
-                    .map(|b| maxima.frames.get(&b.offset).cloned())
+                    .map(|b| maxima.frame(b.offset))
                     .collect()
             } else {
                 Vec::new()
             };
-            (maxima.frames.len(), cached, frames)
+            (maxima.generation(), cached, frames)
         };
         // Reuse query-independent window maxima while the set of decoded frame bounds is
         // unchanged. New frames invalidate this summary, allowing their tighter bounds to take
@@ -4795,6 +4856,229 @@ mod posting_cache_tests {
                 }
             }
         }
+    }
+
+    fn tables_docs(rows: usize) -> Vec<Vec<Token>> {
+        (0..rows)
+            .map(|row| {
+                let mut words = vec!["common"; 1 + row % 3];
+                // "gap" skips the first, third, and fourth windows entirely.
+                if (128..256).contains(&row) || (640..700).contains(&row) {
+                    words.extend(["gap"; 2]);
+                }
+                if row % 211 == 5 {
+                    words.push("rare");
+                }
+                words.extend(vec!["pad"; row % 9]);
+                words
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, w)| Token::new(w, i as u32))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// No table may show -1 (no posting) or 0 where its term scores: skipping such a window
+    /// would drop the term's contribution.
+    #[test]
+    fn window_tables_never_hide_a_window_where_the_term_scores() {
+        futures::executor::block_on(async {
+            let params = FtsParams::default();
+            // 5,197 rows: the last window holds 77 rows, which is not a multiple of 64.
+            let docs = tables_docs(5_197);
+            let mut builder = SegmentBuilder::new(false);
+            for doc in &docs {
+                builder.add_document(doc).unwrap();
+            }
+            let reader =
+                SegmentReader::open(Arc::new(MemoryRangeRead::from(builder.finish().unwrap())))
+                    .await
+                    .unwrap();
+            let stats = CorpusStats::from_documents(&docs);
+            let saturation = reader.saturation(&stats, &params);
+            let windows = docs.len().div_ceil(BLOCK);
+            // Windows where each term has a posting, and the exact best score and factor there.
+            let postings = |word: &str| {
+                let mut best = vec![0.0f64; windows];
+                let mut present = vec![false; windows];
+                for (row, doc) in docs.iter().enumerate() {
+                    let tf = doc.iter().filter(|t| t.text == word).count() as u32;
+                    if tf > 0 {
+                        let w = row / BLOCK;
+                        present[w] = true;
+                        best[w] = best[w].max(saturation.factor(tf, doc.len() as u32));
+                    }
+                }
+                (present, best)
+            };
+            // Sparse: the term-maxima table, with and without decoded frames.
+            for word in ["common", "gap", "rare"] {
+                let id = reader.term(word).await.unwrap().unwrap();
+                let meta = reader.load([id]).await.unwrap().remove(&id).unwrap();
+                let term = SearchTerm::new(
+                    meta.clone(),
+                    TermWeight::new(1, u64::from(meta.df), &stats, &params),
+                    false,
+                );
+                let (present, best) = postings(word);
+                let table = reader.term_maxima(&saturation, &term, windows);
+                for w in 0..windows {
+                    if present[w] {
+                        assert!(table[w] >= best[w] && table[w] > 0.0, "sparse {word} {w}");
+                    } else {
+                        // An undecoded frame bounds every window its block spans.
+                        assert!(
+                            table[w] == -1.0 || table[w] >= 0.0,
+                            "sparse {word} window {w}"
+                        );
+                    }
+                }
+            }
+            // Dense: build the frequency arrays, then check the table they give.
+            reader.dense_select.lock().unwrap().terms = 0;
+            let query = Query::new(crate::tokenize("common gap rare", &params), false);
+            for _ in 0..3 {
+                reader
+                    .search_prefetched(&query, &stats, &params, 10, None)
+                    .await
+                    .unwrap();
+            }
+            let dense_terms: Vec<_> = reader
+                .dense
+                .read()
+                .unwrap()
+                .iter()
+                .map(|(&id, dense)| (id, dense.clone()))
+                .collect();
+            assert!(!dense_terms.is_empty(), "a dense array was built");
+            for word in ["common", "gap", "rare"] {
+                let id = reader.term(word).await.unwrap().unwrap();
+                let Some((_, dense)) = dense_terms.iter().find(|(d, _)| *d == id) else {
+                    continue;
+                };
+                let (present, best) = postings(word);
+                let table = dense.bounds(&saturation);
+                for w in 0..windows {
+                    if present[w] {
+                        assert!(
+                            f64::from(table[w]) >= best[w] && table[w] > 0.0,
+                            "dense {word} {w}"
+                        );
+                    } else {
+                        assert_eq!(table[w], -1.0, "dense {word} empty window {w}");
+                    }
+                }
+            }
+            // Exact: small terms record the best row score of every window they occupy.
+            let fresh = SegmentReader::open(Arc::new(MemoryRangeRead::from({
+                let mut builder = SegmentBuilder::new(false);
+                for doc in &docs {
+                    builder.add_document(doc).unwrap();
+                }
+                builder.finish().unwrap()
+            })))
+            .await
+            .unwrap();
+            fresh.dense_select.lock().unwrap().terms = MAX_DENSE_TERMS;
+            let query = Query::new(crate::tokenize("gap rare common", &params), false);
+            EXACT_TABLES.with(|t| t.borrow_mut().clear());
+            // No floor, so no window is pruned and every table is complete.
+            fresh
+                .search_prefetched(&query, &stats, &params, 10, None)
+                .await
+                .unwrap();
+            let recorded = EXACT_TABLES.with(|t| t.borrow().clone());
+            assert!(!recorded.is_empty(), "the small-term scan ran");
+            for (df, table) in recorded {
+                let word = ["common", "gap", "rare"]
+                    .into_iter()
+                    .find(|word| {
+                        docs.iter()
+                            .filter(|d| d.iter().any(|t| t.text == *word))
+                            .count() as u64
+                            == df
+                    })
+                    .unwrap();
+                let id = fresh.term(word).await.unwrap().unwrap();
+                let meta = fresh.load([id]).await.unwrap().remove(&id).unwrap();
+                let weight = TermWeight::new(1, u64::from(meta.df), &stats, &params);
+                for (w, &value) in table.iter().enumerate() {
+                    let exact = docs[w * BLOCK..((w + 1) * BLOCK).min(docs.len())]
+                        .iter()
+                        .map(|doc| {
+                            let tf = doc.iter().filter(|t| t.text == word).count() as u32;
+                            f64::from(weight.score_cached(tf, doc.len() as u32, &saturation))
+                        })
+                        .fold(0.0, f64::max);
+                    assert_eq!(value, exact, "exact {word} window {w}");
+                }
+            }
+        });
+    }
+
+    /// A full cache still admits what a query needs, and the search stays exact while its own
+    /// compact entries are evicted by the next admission.
+    #[test]
+    fn search_stays_exact_when_the_bound_cache_is_full_and_evicting() {
+        futures::executor::block_on(async {
+            let params = FtsParams::default();
+            let docs = tables_docs(5_197);
+            let mut builder = SegmentBuilder::new(false);
+            for doc in &docs {
+                builder.add_document(doc).unwrap();
+            }
+            let reader =
+                SegmentReader::open(Arc::new(MemoryRangeRead::from(builder.finish().unwrap())))
+                    .await
+                    .unwrap();
+            let stats = CorpusStats::from_documents(&docs);
+            let saturation = reader.saturation(&stats, &params);
+            // Fill the budget with unrelated entries, oldest first.
+            let lengths = vec![1u32; 128 * 1024];
+            let filler = |offset: u64| {
+                let postings = (0..1024).step_by(2).map(|w| ((w * 128) as u32, 1));
+                saturation.compact_maxima(offset, postings, &lengths, 128, 1024)
+            };
+            for offset in 1 << 40..(1 << 40) + 200 {
+                filler(offset).unwrap();
+            }
+            let query = Query::new(crate::tokenize("gap rare common", &params), false);
+            let expected = |k: usize| {
+                let mut all: Vec<_> = docs
+                    .iter()
+                    .enumerate()
+                    .map(|(row, doc)| SearchHit {
+                        row: row as u32,
+                        score: crate::score_document(doc, &query, &stats, &params),
+                    })
+                    .filter(|h| h.score > 0.0)
+                    .collect();
+                all.sort_unstable_by(|a, b| b.cmp(a));
+                all.truncate(k);
+                all
+            };
+            for k in [3, 10, 50] {
+                let reference = expected(k);
+                let threshold = SearchThreshold::new(k);
+                threshold.raise(reference.last().unwrap().score);
+                let hits = reader
+                    .search_prefetched_shared(&query, &stats, &params, None, &threshold)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    hits.iter()
+                        .map(|h| (h.row, h.score.to_bits()))
+                        .collect::<Vec<_>>(),
+                    reference
+                        .iter()
+                        .map(|h| (h.row, h.score.to_bits()))
+                        .collect::<Vec<_>>(),
+                    "k={k}"
+                );
+            }
+            assert!(saturation.bound_bytes() <= Saturation::MAX_BOUND_BYTES);
+        });
     }
 
     #[test]
