@@ -32268,6 +32268,278 @@ with lower frequencies than window 0, exact against `score_document`) guards the
 `dense_frontier_groups_equal_frequencies_within_each_window` is the test that fails without the
 per-window reset.
 
+## Round BS2 — Numeric boost ceilings for staged BM25
+
+The control was `669ff12` (v0.1.145). The measured BS2 binaries were built
+on that base before the branch incorporated CY2. The text store held the full
+2,681,468-row BEIR NQ corpus in 17 indexed segments. Its popularity attribute
+used the existing NQ benchmark's deterministic hash into 0–99. The query was
+`Sum(Sum(BM25(title), BM25(text)), Product(0.05, popularity))`.
+
+Every text arm used a fresh release server pinned to six CPUs, with the driver
+on the other two. It warmed all 1,500 distinct queries and measured three
+passes over the same requests with 16 clients in ABBA order. Requests used
+eventual consistency and returned IDs and scores. Text used a 1 GiB block cache
+and a 4 GiB decoded cache. Counters were attached to
+the server PID. Figures use the median of the timed passes, followed by the
+median of the two arms. Digests include every ordered ID and the bits of each
+decoded `$dist`.
+
+### Physical window ceilings
+
+Each physical window held up to 128 rows. Across all 20,958 windows, the exact
+largest popularity averaged 98.210 of 99, and 13,070 windows reached 99.
+The per-window prototype used the existing row-to-dictionary lookup to build
+its maxima on the first boosted search and charged them to BM6's bound cache.
+
+| Local | `k` | Cycles, control → physical (M) | Cycle ratio | Instructions, control → physical (M) | Queries/s, control → physical |
+|---|---:|---:|---:|---:|---:|
+| Boost | 10 | 43.52 → 44.63 | 0.975× | 33.18 → 34.56 | 331.1 → 302.4 |
+| Boost | 50 | 89.99 → 86.46 | 1.041× | 76.16 → 77.55 | 168.5 → 183.7 |
+| BM25 | 10 | 36.31 → 37.76 | 0.962× | 27.28 → 27.19 | 402.8 → 389.0 |
+| BM25 | 50 | 55.58 → 59.80 | 0.929× | 42.50 → 42.43 | 281.6 → 260.4 |
+
+Every digest matched. The physical gate queued 1,469 versus 1,481 windows per
+query at `k=10`, and 3,137 versus 3,154 at `k=50`. Counts sum posting batches
+from both fields over a separate 300-query trace with the full warm-up.
+Physical ceilings removed 0.8% of the boost ceiling on average. The prototype
+also evaluated every dictionary entry once per participating segment and query,
+adding work even on windows where the ceiling stayed at 99. The control arms
+varied by 7.7% in `k=50` boost cycles, and the plain BM25 instruction counts
+differed by less than 0.4%.
+
+### Virtual windows by popularity
+
+Bands contain approximately equal row counts, based on the segment's observed
+dictionary frequencies. A tied dictionary code stays together. The number of
+bands is the largest power of two at or below the distinct count and eight.
+Eight comes from keeping the surviving bands in one byte. A group spans one
+physical window per band, so each term's virtual maximum table has the same
+length as the physical table, rounded up for the last group.
+
+| Ceiling | Row-weighted mean ceiling | Excess over the mean actual boost |
+|---|---:|---:|
+| Segment maximum | 4.950 | 2.475 |
+| Exact physical window maximum | 4.911 | 2.436 |
+| Exact virtual bucket maximum | 2.763 | 0.288 |
+
+The group uses the largest cheap-field cap of its physical windows. Dense
+terms contribute upward-rounded maxima of normalization factors in each
+virtual bucket. Non-dense large terms reuse the largest physical term bound
+in the group, and small terms contribute the largest exact partial score in
+each bucket. A single mask carries the active bands through the physical
+scoring loop. Inside each band, a row can use the tighter of the physical and
+virtual dense bounds. The final BM25 additions and boost expression run in
+their original order.
+
+The layout and virtual-term maxima shared the existing 8 MiB LRU for the
+reader's normalization table. The layout holds one byte per row, two bytes
+per physical and virtual maximum, and the distinct ceiling codes. Each dense
+term's virtual table holds four bytes per bucket. Every admission charges its
+payload, key, and map overhead. The engine evaluates only the boost expression's
+dictionary entries that appear as ceilings. For the three separate Roaring
+masks proposed in the coordinator note, each pass would have to repeat the
+clause setup and posting-window traversal. The grouped scan tests the bands in
+one pass.
+
+| Local | `k` | Cycles, control → strata (M) | Cycle ratio | Instructions, control → strata (M) | Queries/s, control → strata |
+|---|---:|---:|---:|---:|---:|
+| Boost | 10 | 42.36 → 42.96 | 0.986× | 33.08 → 32.28 | 347.5 → 339.7 |
+| Boost | 50 | 82.84 → 77.66 | 1.067× | 75.94 → 65.35 | 193.9 → 203.8 |
+| BM25 | 10 | 34.45 → 37.01 | 0.931× | 27.16 → 27.33 | 392.7 → 357.7 |
+| BM25 | 50 | 53.95 → 56.62 | 0.953× | 42.37 → 42.76 | 278.3 → 253.8 |
+
+The virtual-window prototype cut `k=50` boost instructions by 13.9%. It used
+6.3% fewer cycles against the 13.0% reduction required by the 1.15× bar.
+Ordered ID and score digests matched in all text arms. The plain BM25 controls
+used 0.7–0.9% more instructions. Their cycle ratios missed the local floor.
+
+For the virtual-window trace, the control queued 1,475 windows per query at
+`k=10` and 3,146 at `k=50`. The strata prototype queued 1,447 and 2,995,
+respectively, and kept 4.8% and 17.1% of the populated virtual buckets.
+The two 300-query trace digests matched.
+
+The hybrid control used a separate full NQ store with 65 text segments and
+32 ANN slabs. It used the PL3 two-leg RRF request with 50 candidates per leg,
+rank constant 60, and ANN probing 48, a 2 GiB decoded cache, and one timed
+pass per fresh ABBA arm. Both hybrid digests matched in all arms.
+
+| Local hybrid | Cycles, control → strata (M) | Cycle ratio | Instructions, control → strata (M) | Queries/s, control → strata |
+|---|---:|---:|---:|---:|
+| `k=10` | 270.34 → 276.23 | 0.979× | 320.07 → 316.60 | 66.8 → 65.2 |
+| `k=50` | 273.51 → 275.83 | 0.992× | 332.48 → 324.91 | 66.9 → 65.9 |
+
+### Earlier virtual prefilter
+
+An additional prefilter accumulated compact small-term maxima by band before
+refinement. It ran when the physical prefilter left at least one live
+window per virtual group on average. At `k=50`, it queued 3,098 windows per
+query versus 3,156 for the control in a paired trace. The final exact stratum
+gate stayed in place.
+
+| Local | `k` | Cycles, control → early prefilter (M) | Cycle ratio | Instructions, control → early prefilter (M) |
+|---|---:|---:|---:|---:|
+| Boost | 10 | 40.39 → 43.89 | 0.920× | 33.01 → 35.95 |
+| Boost | 50 | 78.84 → 76.94 | 1.025× | 75.85 → 71.56 |
+| BM25 | 10 | 35.26 → 35.15 | 1.003× | 27.12 → 28.54 |
+| BM25 | 50 | 58.47 → 57.92 | 1.010× | 42.33 → 45.14 |
+
+All digests matched. The added prefilter issued about six million more
+instructions per boosted `k=50` query than exact-only strata. A separate
+fresh-process BM25 pair warmed and queried only BM25, with two timed passes
+per arm. There, the extra prefilter integration still raised `k=50`
+instructions from 41.96 M to 44.06 M per query. Warm boost tables in the
+shared cache therefore cannot account for the whole plain-BM25 cost.
+
+### Preparing the row gate once per physical window
+
+A final local experiment moved the band lookup's shared inputs out of the row
+loop and borrowed temporary arrays from the existing scratch pool. It reached
+1.125× fewer cycles for `k=50` boost, with 88.44 M → 78.63 M cycles and
+75.75 M → 65.00 M instructions per query. The `k=10` boost ratio was
+0.959×, with 42.03 M → 43.82 M cycles. All text digests matched.
+The exact-only strata from the first trial went forward to ARM because the
+row-gate revision missed the `k=10` floor.
+
+### Shared-host control
+
+An ABBA with the identical control binary in all four arms gave cycle ratios
+of 0.958× at `k=10` and 1.005× at `k=50` for plain BM25. The local VM was
+shared during these runs. In a separate fresh-server ABBA of exact-only strata
+without prior boost queries, plain BM25 used 27.21 M → 27.22 M instructions at
+`k=10` and 42.56 M → 42.56 M at `k=50`. The measured cycle ratios were 0.966×
+and 0.953×. The ordered IDs and score bits matched across both controls.
+
+### EC2 ARM
+
+Both release servers read the same staged corpus from local NVMe on one
+on-demand `m7gd.2xlarge` in us-west-2. They were built for Neoverse V1, with
+six CPUs for the server and two for the driver. The run used the same 1,500
+distinct queries, 16 clients, and three timed passes per ABBA arm. The table
+gives medians of arm medians.
+
+| ARM exact strata | `k` | Cycles, control → candidate (M) | Instructions, control → candidate (M) | Queries/s, control → candidate | Throughput ratio |
+|---|---:|---:|---:|---:|---:|
+| Boost | 10 | 23.57 → 24.66 | 33.92 → 33.76 | 555.8 → 534.7 | 0.962× |
+| Boost | 50 | 46.80 → 45.06 | 73.97 → 64.95 | 291.8 → 304.9 | 1.045× |
+| BM25 | 10 | 20.60 → 21.38 | 28.21 → 28.80 | 632.0 → 609.4 | 0.964× |
+| BM25 | 50 | 31.85 → 31.95 | 42.77 → 43.86 | 420.9 → 419.5 | 0.997× |
+
+Every ARM digest matched the corresponding local text digest. At `k=50`
+the candidate used 12.2% fewer instructions and 3.7% fewer cycles. The
+candidate retired about 1.44 instructions per cycle, against 1.58 for the
+control. The lower instruction count translated to a 4.5% throughput gain.
+
+The row-gate revision ran against the same control on the same instance.
+
+| ARM row-gate revision | `k` | Cycles, control → candidate (M) | Instructions, control → candidate (M) | Queries/s, control → candidate | Throughput ratio |
+|---|---:|---:|---:|---:|---:|
+| Boost | 10 | 23.61 → 23.57 | 33.63 → 33.02 | 556.0 → 554.7 | 0.998× |
+| Boost | 50 | 46.42 → 42.55 | 73.39 → 63.66 | 294.2 → 322.0 | 1.094× |
+| BM25 | 10 | 20.32 → 20.42 | 27.95 → 28.32 | 637.7 → 630.8 | 0.989× |
+| BM25 | 50 | 30.82 → 31.18 | 42.36 → 43.19 | 435.3 → 429.1 | 0.986× |
+
+All ARM digests matched local. The revision reduced `k=50` cycles by 8.3%,
+and throughput rose 9.4%, about 0.6 percentage points short of the bar.
+The ARM `k=10` boost and plain controls stayed within 1.5% of the control
+throughput. On its separate local trace, the revision queued 1,453 versus
+1,483 windows per query at `k=10`, and 3,008 versus 3,153 at `k=50`.
+The passing virtual bands represented 4.7% and 16.9% of the populated bands,
+respectively. Both trace digests matched.
+
+The host ran for 22 minutes and 11 seconds before the termination request.
+The instance, root volume, key pair, security group, and staged S3 objects
+were removed.
+
+### Retained revision on the full hybrid store
+
+The row-gate revision used the same full NQ hybrid store, RRF payload,
+fresh-process ABBA, and 2 GiB decoded cache. Both hybrid digests matched all
+earlier hybrid measurements.
+
+| Local hybrid | Cycles, control → candidate (M) | Cycle ratio | Instructions, control → candidate (M) | Queries/s, control → candidate |
+|---|---:|---:|---:|---:|
+| `k=10` | 269.55 → 283.68 | 0.950× | 329.11 → 327.74 | 68.4 → 62.4 |
+| `k=50` | 275.38 → 285.97 | 0.963× | 327.61 → 335.24 | 65.9 → 59.2 |
+
+### Retained revision across both local text pairs
+
+The row-gate revision had two complete local ABBA runs. The table uses the
+median of all four arm medians per binary, with three passes per arm.
+
+| Local | `k` | Cycles, control → candidate (M) | Cycle ratio | Instructions, control → candidate (M) | Queries/s, control → candidate |
+|---|---:|---:|---:|---:|---:|
+| Boost | 10 | 43.08 → 43.82 | 0.983× | 33.08 → 32.25 | 319.1 → 297.8 |
+| Boost | 50 | 88.53 → 77.24 | 1.146× | 75.75 → 65.04 | 151.4 → 198.2 |
+| BM25 | 10 | 37.72 → 37.89 | 0.996× | 27.13 → 27.41 | 333.6 → 340.9 |
+| BM25 | 50 | 57.70 → 57.91 | 0.996× | 42.28 → 42.96 | 236.3 → 249.6 |
+
+All ordered ID and score digests matched. The local text `k=10` boost and
+plain controls cleared 0.98×. The `k=50` boost ratio narrowly missed 1.15×.
+
+A hybrid `k=10` ABBA using the identical baseline binary gave a 0.992×
+cycle ratio, a 0.972× throughput ratio, and instructions of 322.78 M →
+329.65 M. Individual arms ranged from 59.4 to 66.3 queries per second.
+The candidate's local hybrid cycle ratios remain below the 0.98× floor.
+
+### Disposition
+
+Keep the row-gate revision for the staged two-clause path. It improved the
+primary boosted workload on both architectures, and the ARM `k=10` boost
+and plain controls stayed close to the control. The local `k=50` cycle and
+ARM throughput gains fell slightly short of their bars, and the local hybrid
+control also missed. The layout, ceilings, and bounds are built in memory
+from the immutable dictionary of a single numeric attribute. Ranks with a
+long or truncated dictionary, multiple row-wise terms, or a layout beyond
+the budget use the existing staged gate. The round still uses its segment
+ceilings for the initial shared floor and its proof over unlisted rows.
+
+### BS2b: review fixes
+
+**Strata on the reader.** The layout used to live in the reader's per-`Saturation` cache, which any write that changes
+corpus statistics replaces, so every such write rebuilt the strata at a cost proportional to the segment's row count.
+They now live on the reader under the filters-file key of the codes they came from plus the attribute, so a changed
+attribute name or a different codes file never shares one. A test (`boost_layout` after a search under other
+statistics) checks that the same `Arc` comes back without calling the value builder. The per-term bucket maxima
+depend on the normalization factor, so they stay in the 8 MiB bound cache and are rebuilt with it.
+
+**Cap.** A reader keeps layouts up to `MAX_BOUND_BYTES / 4`, 2 MiB. The bound budget holds four kinds of entry (frame
+maxima, compact maxima, term summaries, and boost term maxima), so a quarter is one kind's even share. Layouts sit
+outside the LRU, so none can evict a frame or compact maximum a query needs, and the reader charges their bytes to the
+owning cache with the rest of its memo. A layout that does not fit makes the engine use the existing gate.
+
+**Term skipping.** The `Gate::keeps` test that lets a term go non-essential now applies to the plain gate as well. It
+is sound for the same reason as for the boost gate: a row that only a skipped term matches scores at most
+`cap + upper`, and `keeps` is true on ties. The `additive` shortcut is folded into `SumPlan::total`, which takes the
+same two additions in the same order when the plan was recognized as two clauses and one row-wise term.
+
+**Tests.** `stratum_ceilings_never_sit_below_an_exact_factor` fails when the `next_up` in `boost_bounds` is dropped
+(it reports a row whose `f64` factor is 2.1181001711 against a ceiling of 2.1181001663). The engine test
+`strata_match_the_exhaustive_path_on_dense_terms` uses 10,000-row segments, so the common terms are dense and the
+search takes its general path (smaller segments score every row at once and never build strata). It asserts that
+`strata_searches()` grew, which means a boost gate with caps over a layout with several bands, and compares four
+non-additive shapes (`Saturate` over `p`, over an attribute with missing rows, and a weighted sum of both) against
+the exhaustive path.
+
+**Measurement.** Not the 2.68M store: I built a fresh local text-only store from the first corpus file of BEIR NQ,
+1,000,000 rows in nine indexed segments, with the BS2 popularity attribute and the H5 harness (`bench/h5/measure.py`).
+Servers ran on cores 0 to 5, 16 clients on cores 6 and 7, 500 distinct queries twice per pass, three passes per arm,
+and `perf stat` on the server. ABBA over four server starts (candidate, control, control, candidate); the control is
+the BS2 commit `5ee30bf`. An earlier candidate with the shortcut folded into a per-call pattern match cost 2 to 3%
+more boost instructions, so the final candidate precomputes the shape once per plan. Medians over the two candidate
+and the two control arms, millions per query:
+
+| Local, 1M rows | `k` | Instructions, control → candidate | Cycles, control → candidate | Cycle ratio |
+|---|---:|---:|---:|---:|
+| Boost | 10 | 17.30 → 17.30 | 18.15 → 18.05 | 1.006× |
+| Boost | 50 | 29.20 → 29.25 | 32.65 → 31.30 | 1.043× |
+| BM25 | 10 | 14.88 → 14.75 | 16.15 → 15.35 | 1.052× |
+| BM25 | 50 | 24.50 → 23.60 | 25.85 → 24.65 | 1.049× |
+
+Every ordered ID and `$dist` digest matched across all arms and cells. Cycles carry the shared-VM noise (control arms
+ranged 15.2 to 18.9 M at BM25 `k=10`), so the instruction column is the one to trust: no cell regressed, and the plain
+BM25 `k=50` path executes 3.7% fewer instructions with the plain gate's term skipping.
+
 ## In-flight write bodies (SF7)
 
 `FastJson` buffers a whole write body before the engine sees it, so memory grew with the number of

@@ -19,6 +19,7 @@ use crate::{NamespaceState, segment, snapshot};
 use bf_storage::Storage;
 use bf_types::*;
 use roaring::RoaringBitmap;
+use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{
@@ -596,6 +597,29 @@ pub(crate) struct SumPlan<'a> {
     pub decreasing: bool,
     /// See `Shape::dist`.
     pub dist: Option<f64>,
+    /// `(a, b, j)` when `expr` adds text clauses `a` and `b` and row-wise term `j` (as
+    /// `Expr::pair_with_doc` finds), which `total` then adds directly.
+    pub pair_doc: Option<(usize, usize, usize)>,
+}
+
+impl Expr {
+    /// `(a, b, j)` when this adds text clauses `a` and `b` and row-wise term `j`, in the order
+    /// `(a + b) + j` that the general evaluation uses.
+    pub(crate) fn pair_with_doc(&self) -> Option<(usize, usize, usize)> {
+        let Self::Sum(nodes) = self else {
+            return None;
+        };
+        match nodes.as_slice() {
+            [Self::Sum(inner), Self::Doc(j)] | [Self::Doc(j), Self::Sum(inner)] => {
+                match inner.as_slice() {
+                    [Self::Text(a), Self::Text(b)] => Some((*a, *b, *j)),
+                    _ => None,
+                }
+            }
+            [Self::Text(a), Self::Text(b), Self::Doc(j)] => Some((*a, *b, *j)),
+            _ => None,
+        }
+    }
 }
 
 impl SumPlan<'_> {
@@ -635,6 +659,11 @@ impl SumPlan<'_> {
                     1.0 / (1.0 + (x / midpoint).powf(*exponent))
                 }
             }
+        }
+        // The usual shape (two clauses and one row-wise term, added) skips the recursion. It adds
+        // in the same order as `go`, so the total is the same bit for bit.
+        if let Some((a, b, j)) = self.pair_doc {
+            return (text(a) + text(b)) + doc(j);
         }
         go(&self.expr, text, bonus, doc)
     }
@@ -712,6 +741,8 @@ pub(crate) struct SegmentSum {
     /// code at or past the entry count means no entry holds the row. This is the table
     /// `segment::entry_codes` keeps in the decoded cache, which counts its bytes.
     codes: Vec<Option<Arc<segment::GroupCodes>>>,
+    /// The key of the filters file that `codes` were inverted from: they never change under it.
+    codes_source: String,
     /// For each row-wise term with `codes`, the bits of its value for each entry of the stream's
     /// dictionary, filled as rows need them (`EMPTY_SCORE` until then): a query asks for a few of
     /// the entries, again and again. A value is a pure function of its entry, so a racing fill
@@ -873,6 +904,11 @@ pub(crate) async fn open(
         id_ordered,
         streams,
         codes,
+        codes_source: seg
+            .files
+            .get("filters")
+            .map(|file| file.key.clone())
+            .unwrap_or_default(),
         entry_scores,
     }))
 }
@@ -1880,15 +1916,62 @@ impl SegmentSum {
             })
         });
         let lower = round.lower.get().copied().unwrap_or(0.0);
-        let keeps = |cap: f64, bound: f64| {
-            plan.total(&|i| if i == a { cap } else { bound }, &[], &|j| uppers[j]) >= lower
+        let boost = match (&caps, plan.docs.as_slice(), self.codes.as_slice()) {
+            (Some(_), [doc], [Some(codes)]) => {
+                let dictionary = &self.streams[0].as_ref().expect("coded dictionary").values;
+                let layout = reader_b.boost_layout(
+                    &self.codes_source,
+                    doc.stream.as_deref().expect("staged boost attribute"),
+                    &codes.codes,
+                    || {
+                        dictionary
+                            .iter()
+                            .map(|(value, _)| value.as_f64().unwrap_or(0.0))
+                            .chain(std::iter::once(0.0))
+                            .collect()
+                    },
+                );
+                if let Some(layout) = layout {
+                    let mut scores = vec![0.0; dictionary.len() + 1];
+                    for &code in layout.ceiling_codes() {
+                        let i = usize::from(code);
+                        scores[i] = match self.entry_score(state, plan, 0, i)? {
+                            Some(score) => score,
+                            None => value_score(state, doc, &Value::Null)?,
+                        };
+                    }
+                    Some((layout, scores))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        let gate = caps.as_ref().map(|caps| bf_text::WindowGate {
-            caps,
-            keeps: &keeps,
-        });
-        let listed = match &gate {
-            Some(gate) => {
+        let listed = match (&caps, &boost) {
+            (Some(caps), Some((layout, scores))) => {
+                let keeps = |cap, bound, code| {
+                    let upper = scores[usize::from(code)];
+                    plan.total(&|i| if i == a { cap } else { bound }, &[], &|_| upper) >= lower
+                };
+                reader_b
+                    .search_prefetched_boost_gated(
+                        &clause_b.query,
+                        clause_b.stats,
+                        &clause_b.cfg,
+                        Some(&class.rows),
+                        &round.floors[b],
+                        &bf_text::BoostWindowGate {
+                            caps,
+                            layout,
+                            keeps: &keeps,
+                        },
+                    )
+                    .await
+            }
+            (Some(caps), None) => {
+                let keeps = |cap, bound| {
+                    plan.total(&|i| if i == a { cap } else { bound }, &[], &|j| uppers[j]) >= lower
+                };
                 reader_b
                     .search_prefetched_gated(
                         &clause_b.query,
@@ -1896,11 +1979,14 @@ impl SegmentSum {
                         &clause_b.cfg,
                         Some(&class.rows),
                         &round.floors[b],
-                        gate,
+                        &bf_text::WindowGate {
+                            caps,
+                            keeps: &keeps,
+                        },
                     )
                     .await
             }
-            None => {
+            (None, _) => {
                 reader_b
                     .search_prefetched_shared(
                         &clause_b.query,
@@ -1979,7 +2065,7 @@ impl SegmentSum {
             bound: plan.bound(&cutoffs, &[], &uppers).max(dropped),
             // No floor rose, so no list was cut: every matching row is in `rows` (a row-wise term
             // gives rows that match no text a total of their own, so only the bound proves those).
-            exhaustive: plan.docs.is_empty() && cut_a == 0.0 && cut_b == 0.0 && gate.is_none(),
+            exhaustive: plan.docs.is_empty() && cut_a == 0.0 && cut_b == 0.0 && caps.is_none(),
             at_least: 0.0,
             depth_bounds: None,
         })
