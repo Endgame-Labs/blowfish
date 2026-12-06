@@ -31667,3 +31667,126 @@ by 6–11% in the first two prototypes. Letting derived term summaries borrow
 unused bound bytes brought all six traced cells within 1% of main. The highest
 compact charge observed in these traces was 3,021,663 bytes (2.88 MiB), including
 entry overhead. The score digests matched for the traced queries.
+
+## Round CY1 — Late cold hybrid waits for a slower ANN scan and rerank
+
+On main `5350570` (v0.1.142), late cold hybrid took **101.0 ms p50**. ANN alone took
+70.3 ms at the same `k=50`, and 46.7 ms at `k=10`. The larger result set explains
+23.6 ms between the standalone ANN medians. A 30.7 ms gap remains between
+hybrid and ANN at the same `k`. Taking the maximum of the two standalone
+latencies separately for each matching request gives per-start p50s of 75.0
+to 78.2 ms. Within each start, this was 4.7 to 7.9 ms above the ANN 50 median.
+
+**Method.** One on-demand `m7gd.2xlarge` with Ubuntu 24.04 and same-region S3
+(us-west-2) hosted every arm. The rebuilt NQ namespace held 2,681,468 rows,
+1,024-dimension f16 cosine vectors, BM25 on title and text, 15 text segments,
+and one IVF tier with 32 slabs covering all rows. The release build targeted
+Neoverse V1 with LTO off. Each start used a read-only HTTP server on six vCPUs,
+an empty local NVMe cache, 1 GiB of range cache in RAM, a 16 GiB disk-cache
+budget, and a 512 MiB decoded-cache budget. One loopback client sent the first
+100 NQ requests in order, strong and IDs only. Late cold means queries 41–100.
+Hybrid fused two 50-row lists with reciprocal rank fusion (RRF constant 60)
+and returned 10. The standalone 50-row requests were the literal subqueries.
+
+| Untraced HTTP shape | Late p50 / p90 (ms) | p50 across starts (ms) |
+|---|---:|---|
+| ANN 10 | 46.7 / 70.2 | 87.6, 45.7, 46.7 |
+| ANN 50 | 70.3 / 98.5 | 72.1, 70.3, 69.4 |
+| BM25 10 | 52.6 / 93.8 | 52.6, 54.6, 51.8 |
+| BM25 50 | 57.5 / 99.4 | 57.5, 56.1, 58.6 |
+| Hybrid 50 + 50 | 101.0 / 140.1 | 101.6, 101.0, 100.6 |
+
+The untraced table uses medians of the three per-start quantiles. There were
+also two starts per shape with `BF_TRACE_STAGES` and `BF_TRACE_READS`, then two
+starts per matched shape with temporary timers around each leg, the join, and
+the HTTP/1 connection checkout, send, and response headers in Hyper. A TCP
+capture on the same host joined those sends by local port and S3 address.
+Timing tables below use the 120 late requests per shape from the detailed
+trace unless stated otherwise. The tracing raised the hybrid p50 from 101.0 to
+roughly 117 ms, so the untraced runs are the latency comparison.
+
+**Critical path.** The vector leg set the response time in 108 of 120 traced
+hybrid queries. BM25 itself also slowed in hybrid. The ANN planner selected the
+same candidate pool size for every matched `k=50` query, with a median of 293
+candidates and a cap of 1,600. ANN 10 selected a median of 37 with a cap of 320.
+Counting completed small exact-vector range reads gave 115, 115, and 29 GETs at
+the median for hybrid, ANN 50, and ANN 10, respectively.
+
+| Event, ms since the request started | Hybrid p50 / p90 | Matched standalone p50 / p90 |
+|---|---:|---:|
+| ANN scan complete | 35.5 / 46.5 | 14.0 / 15.0 |
+| ANN exact-vector rerank complete | 112.1 / 157.3 | 76.3 / 111.5 |
+| ANN leg ready | 112.8 / 158.0 | 76.9 / 112.3 |
+| BM25 leg ready | 73.0 / 115.6 | 59.1 / 104.2 |
+
+In the existing stage traces, the hybrid ANN leg entered tier search at
+4.5 ms p50 versus 0.55 ms alone. Building the scan tasks finished at 10.3
+versus 2.1 ms, and the scan then ran for 26.2 versus 11.8 ms. Of the
+exact-vector GETs that completed, the first started at 34.7 ms versus
+13.4 ms. More than 20 ms of the median gap had already opened when the
+main exact-vector burst began.
+After both legs finished, ranking and RRF took 0.26 ms p50 and 0.30 ms p90.
+The full join-to-client interval was 0.69 ms p50 and 0.74 ms p90.
+
+For example, on query 50 of the second detailed start, the hybrid scan ended
+at 38.8 ms, BM25 finished at 65.5 ms, the vector leg finished at 114.5 ms, and
+the response arrived at 115.2 ms. On the same query, ANN 50 scanned by 14.2 ms
+and finished by 82.3 ms, and BM25 50 finished by 58.6 ms.
+
+**HTTP/1 and the slow bursts.** The hybrid rerank burst had 111 sockets awaiting
+response headers at p50, 239 at p90, and 362 at its maximum. The corresponding
+ANN 50 values were 115, 232, and 262. The cache permits 512 foreground fetches,
+and the S3 client uses reqwest's unlimited idle connection count. The existing
+warmer starts at 256 and grows with observed concurrency. Hybrid checkout took
+1 µs at p50 and 3 µs at p90. Checkout reached 38.8 ms at p99, and 799 of 17,703
+attempts waited at least 1 ms, versus 1,088 of 18,797 in ANN 50. Every sampled
+late hybrid rerank attempt used an idle pool checkout. Five got a socket
+created during that same query.
+Five of the 11 hybrid queries with new TCP connections had a wave with at
+least two header waits of 60 ms or more. Fifteen of the 109 queries with zero
+new connections also had such a wave. All 212 slow responses used reused sockets.
+
+Packet-level time from request payload to the first response payload was
+23.4 / 29.8 ms in hybrid and 23.4 / 29.5 ms in ANN 50 (p50 / p90).
+From the first response payload to Hyper delivering headers, hybrid took
+2.9 / 19.7 ms and ANN 50 took 0.66 / 6.95 ms. This interval includes host
+scheduling, TLS and HTTP processing, and trace overhead. The longer pre-rerank
+scan and the gap after packets arrived put the median slowdown on the host's
+concurrent work. Physical S3 stalls still occur. The observed checkout tails
+and new connects offer little leverage on the hybrid median.
+
+The first 8 ms of the on-wire rerank burst contained 42 primary attempts at
+p50 in hybrid and 70.5 in ANN 50. Hybrid had 84 completed GETs with at least
+60 ms to the first wire payload, spread across 34 of 120 queries. Even
+setting those 34 query latencies to zero would move the detailed hybrid
+median from 116.6 to only 100.6 ms, a 1.16× bound on removing that class of
+stalls. That left pacing as a tail hypothesis beyond this round's median target.
+
+**RRF semantics.** RRF uses rank positions and ignores the raw distances.
+Distances still decide which 50 rows make the vector leg and in what order.
+Offline fusion of the two standalone 50-row outputs reproduced all 100 hybrid
+answers, including the exact scores. Fusing the first ten rows of the same
+vector list instead changed ordered IDs and scores on 94 of 100 queries.
+The existing scan's RaBitQ error is a statistical bound. Using it to drop
+additional unevaluated vectors after a first rerank wave can change the exact
+order within today's shortlist, so an exact sub-wave would need a certified
+bound.
+
+**CPU scheduling probe.** Giving the BM25 `Sum` round three workers instead
+of six inside hybrid shortened its traced ANN scan to 24.5 ms p50, versus
+36.9 ms with six. BM25 took 92.2 ms p50 instead of 72.2 ms. Four alternating
+untraced starts per arm moved hybrid from 100.7 / 140.0 ms to 95.4 / 142.8 ms.
+The ordered rows and fused scores matched in every start.
+
+A separate probe gave ANN a 15 ms head start before BM25 candidate preparation,
+using the measured standalone scan p90 to choose the delay. That shifted the
+scan to 20.6 ms p50 and BM25 completion to 88.8 ms in the traced start. Its
+four paired untraced starts moved hybrid from 99.3 / 132.4 ms to
+93.9 / 140.3 ms, again with identical answers. Both probes improved p50 by
+about 1.06×, below the 1.20× target, and both raised p90. The branch contains
+the measurements only.
+
+**Cleanup.** The host ran for 0.58 instance-hours, about $0.26 for compute
+plus the root disk, public IPv4 address, and S3 requests. AWS reported the
+instance terminated and verified zero remaining CY1 volumes, security groups,
+key pairs, objects, and multipart uploads.
