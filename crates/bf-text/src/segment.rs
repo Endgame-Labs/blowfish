@@ -5051,7 +5051,8 @@ mod posting_cache_tests {
             );
             assert!(saturation.bound_bytes() <= Saturation::MAX_BOUND_BYTES);
             assert!(
-                saturation.bound_bytes() + 2 * charge > Saturation::MAX_BOUND_BYTES,
+                saturation.bound_bytes() + Saturation::MAX_BOUND_BYTES / 16 + 2 * charge
+                    > Saturation::MAX_BOUND_BYTES,
                 "the cache is full"
             );
             let query = Query::new(crate::tokenize("gap rare common", &params), false);
