@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.145] - 2026-12-06
+
 ### Changed
 
 - Mixed-term BM25 has one scan for small terms: every scan saves each posting's exact score, and the recompute-at-scoring branch is gone. The window-maxima cache now holds exact frame maxima, compact maxima, and derived summaries under one 8 MiB budget with every byte charged, and evicts the least recently used entries, so terms that arrive after the cache fills are no longer refused for the reader's lifetime. Answers are bit-identical, and on a quiet EC2 host cycles were within 2% of the previous build in every cell (instructions equal or lower).
@@ -1049,7 +1051,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.144...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.145...HEAD
+[0.1.145]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.145
 [0.1.144]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.144
 [0.1.143]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.143
 [0.1.142]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.142
