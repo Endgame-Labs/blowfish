@@ -1,5 +1,6 @@
 //! HTTP adapter for the exhaustive engine, with replaceable authorization.
 mod admin;
+mod body_budget;
 mod legacy;
 mod operations;
 pub mod reactors;
@@ -47,6 +48,8 @@ struct AppState {
     options: ServerOptions,
     started: Instant,
     projects: Arc<ProjectEngines>,
+    /// Bytes of write bodies in flight (see `body_budget`).
+    write_bodies: body_budget::BodyBudget,
 }
 /// One engine per project, created on first use. `default` is the root engine itself.
 struct ProjectEngines {
@@ -146,6 +149,7 @@ fn router_with_body_limit(
         auth,
         options,
         started: Instant::now(),
+        write_bodies: body_budget::BodyBudget::new(engine.max_unindexed_bytes()),
         projects: Arc::new(ProjectEngines {
             root: engine.clone(),
             engines: Default::default(),
@@ -224,6 +228,12 @@ fn router_with_body_limit(
         .layer(RequestDecompressionLayer::new())
         // Bound compressed input as well as the decompressed JSON extractor body.
         .layer(RequestBodyLimitLayer::new(body_limit))
+        // Outside decompression, which drops `Content-Length`, and inside `authorize`, so only
+        // authenticated writes are charged.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            charge_write_body,
+        ))
         .layer(middleware::from_fn(json_errors))
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
@@ -570,6 +580,32 @@ async fn json_errors(request: Request, next: Next) -> Response {
         response
     }
 }
+/// Hold a write's body against the in-flight budget from before its body is read until its
+/// response is made, waiting for room rather than rejecting. Other requests pass untouched.
+async fn charge_write_body(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let is_write = req.method() == Method::POST
+        && req.extensions().get::<MatchedPath>().is_some_and(|path| {
+            matches!(path.as_str(), "/v2/namespaces/{ns}" | "/v1/namespaces/{ns}")
+        });
+    if !is_write {
+        return next.run(req).await;
+    }
+    let declared = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let encoded = req
+        .headers()
+        .get(axum::http::header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+    let started = Instant::now();
+    let (_charge, waited) = s.write_bodies.charge(declared, encoded).await;
+    if waited {
+        metrics::histogram!("blowfish_write_body_wait_seconds").record(started.elapsed());
+    }
+    next.run(req).await
+}
 async fn write(
     Extension(s): Extension<AppState>,
     Path(ns): Path<String>,
@@ -899,5 +935,83 @@ mod body_limit_tests {
             let error: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(error["status"], "error");
         }
+    }
+}
+
+#[cfg(test)]
+mod write_budget_tests {
+    use super::*;
+    use axum::body::Body;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    async fn state(budget: u64) -> AppState {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let engine = Engine::new(store.clone());
+        AppState {
+            auth: KeyStore::from_storage(store, None, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            options: ServerOptions::default(),
+            started: Instant::now(),
+            write_bodies: body_budget::BodyBudget::new(budget),
+            projects: Arc::new(ProjectEngines {
+                root: engine.clone(),
+                engines: Default::default(),
+            }),
+            engine,
+        }
+    }
+
+    /// Eight 1 MiB writes against a budget that holds two at a time (each charges four times its
+    /// bytes): the handler never sees more than two at once, every write is answered, and queries
+    /// and small writes pass through while the big ones wait.
+    #[tokio::test]
+    async fn write_bodies_wait_for_budget_and_all_are_answered() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let s = state(10 << 20).await;
+        let app = Router::new()
+            .route(
+                "/v2/namespaces/{ns}",
+                post(|| async {
+                    let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                    MOST.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    NOW.fetch_sub(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }),
+            )
+            .layer(middleware::from_fn_with_state(s.clone(), charge_write_body));
+        let send = |app: Router, len: usize| async move {
+            app.oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v2/namespaces/n")
+                    .header("content-length", len.to_string())
+                    .body(Body::from(vec![b' '; len]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        };
+        let big: Vec<_> = (0..8)
+            .map(|_| tokio::spawn(send(app.clone(), 1 << 20)))
+            .collect();
+        for write in big {
+            assert_eq!(write.await.unwrap(), StatusCode::OK);
+        }
+        assert_eq!(MOST.load(Ordering::SeqCst), 2);
+        assert_eq!(NOW.load(Ordering::SeqCst), 0);
+        assert_eq!(s.write_bodies.available_bytes(), 10 << 20);
+        // A body larger than the whole budget is still answered, alone.
+        assert_eq!(send(app, 16 << 20).await, StatusCode::OK);
+        assert_eq!(s.write_bodies.available_bytes(), 10 << 20);
     }
 }

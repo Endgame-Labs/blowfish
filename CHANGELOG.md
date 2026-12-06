@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- Many simultaneous large write bodies no longer add up in memory. The server charges each write body (four times its wire bytes, for the buffered body plus the parsed rows) to a budget equal to the existing `max_unindexed_bytes`, and a write that does not fit waits for earlier ones instead of being rejected. A body larger than the whole budget runs alone, as before, and small writes have a pool of their own, so a queue of large bodies never delays them. In a debug-build run of 16 concurrent 52 MB bodies, peak memory fell from 1.9 GB to 0.54 GB with a 512 MiB limit.
+
 ## [0.1.146] - 2026-12-06
 
 ### Changed

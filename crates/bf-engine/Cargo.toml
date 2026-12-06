@@ -56,3 +56,4 @@ bf-models = { path = "../bf-models" }
 async-trait = "=0.1.92"
 object_store = "=0.14.2"
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["test-util"] }

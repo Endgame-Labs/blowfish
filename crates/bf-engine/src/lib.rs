@@ -792,6 +792,12 @@ impl Engine {
         self.0.namespaces.lock().await.clear();
     }
 
+    /// The unindexed-WAL limit this engine runs with (`max_unindexed_bytes`): an eighth of the
+    /// process's memory unless configured. A server sizes its in-flight write bodies from it.
+    pub fn max_unindexed_bytes(&self) -> u64 {
+        self.0.config.max_unindexed_bytes
+    }
+
     /// An engine over a sub-prefix of this one's storage, such as a project's namespaces. It
     /// shares the storage backend, caches' byte budgets, index-pass memory, and query concurrency with this
     /// engine, but its namespaces are separate, with their own handles and background indexing.

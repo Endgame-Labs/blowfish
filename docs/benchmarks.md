@@ -32267,3 +32267,31 @@ minimum length can only loosen a frontier bound, so the end-to-end `b = 0` test 
 with lower frequencies than window 0, exact against `score_document`) guards the ranking, and
 `dense_frontier_groups_equal_frequencies_within_each_window` is the test that fails without the
 per-window reset.
+
+## In-flight write bodies (SF7)
+
+`FastJson` buffers a whole write body before the engine sees it, so memory grew with the number of
+large bodies in flight. The server now charges each write (`POST /v2/namespaces/{ns}` and the v1
+equivalent) to a budget equal to `max_unindexed_bytes` before it reads the body, and holds the
+charge until the response. A write that does not fit waits (first come first served) and a body
+larger than the budget runs alone. Bodies charged at most 1/64 of the budget use a pool of 1/8 of
+it, so large bodies waiting for room never hold up small writes. Charge: `Content-Length` times
+four (the buffered body and the parsed rows peaked at 3.5 to 3.8 times the wire bytes for a single
+52 MB body), times four again if `Content-Encoding` is set (the decompressed size is unknown), and
+an eighth of the budget when no length is declared.
+
+Method: debug build, local file store, 16 concurrent writes of 20,000 rows of 128-dimension
+vectors (52 MB each, 16 namespaces), peak server RSS sampled every 20 ms, with a small write
+(one row) sent every 200 ms during the load. The "unbudgeted" row sets the limit to 2 GB, which
+admits all 16.
+
+| Limit (budget) | Peak RSS | Peak above idle (50 MB) | Small write during load p50 / p90 | All 16 writes |
+|---|---|---|---|---|
+| 2,000,000,000 (admits all) | 1,887 MB | 1,837 MB | 35 / 229 ms | 200, 19 s |
+| 268 MB (256 MiB) | 386 MB | 336 MB (1.25x budget) | 17 / 51 ms | 200, 77 s |
+| 537 MB (512 MiB) | 544 MB | 494 MB (0.92x budget) | 19 / 59 ms | 200, 44 s |
+
+Idle small-write latency (30 sequential writes, nothing else running) was 18 to 21 ms p50 in all
+three runs. A body above the budget keeps today's behavior: it is admitted alone, and the
+512 MiB body limit still answers 413. The tight 256 MiB budget exceeds itself by a quarter
+because one 52 MB body peaks near 200 MB and the allocator keeps freed pages between writes.

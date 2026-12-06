@@ -646,17 +646,20 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// Runs on a paused clock: time advances only when every task waits, so a loaded host cannot
+    /// stretch a wait (the bounds below once failed whenever the machine was merely slow). A wait
+    /// is then the ticks and probe latencies the queries really queued behind.
+    #[tokio::test(start_paused = true)]
     async fn probes_start_at_most_once_per_tick_and_queries_share_them() {
         let remote = Remote::new(Duration::from_millis(8));
         let probe = Arc::new(WalProbe::default());
-        let began = Instant::now();
+        let began = tokio::time::Instant::now();
         let mut tasks = Vec::new();
         for _ in 0..64 {
             let (remote, probe) = (remote.clone(), probe.clone());
             tasks.push(tokio::spawn(async move {
                 for _ in 0..20 {
-                    let started = Instant::now();
+                    let started = tokio::time::Instant::now();
                     assert!(
                         probe
                             .exists_on_tick("wal/9", || remote.head())
@@ -664,8 +667,13 @@ mod tests {
                             .unwrap()
                             .is_none()
                     );
-                    // Waiting for a tick adds at most one tick to the probe itself.
-                    assert!(started.elapsed() < Duration::from_millis(250));
+                    // Waiting for a tick adds at most one tick to the probe itself (and a query
+                    // that just missed a round waits for the next one: two ticks at most).
+                    assert!(
+                        started.elapsed() <= TICK * 2 + Duration::from_millis(8),
+                        "a query waited {:?}",
+                        started.elapsed()
+                    );
                 }
             }));
         }
