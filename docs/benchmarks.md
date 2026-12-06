@@ -32242,3 +32242,28 @@ The rerun used 0.731 instance-hours, bringing CY2 to 2.301 instance-hours
 and about $1.04 of compute across both hosts, plus disk, public IPv4, and
 S3 usage. Cleanup verified both instances had terminated and that no CY2
 volumes, key pairs, security groups, S3 objects, or multipart uploads remained.
+
+### CY2b: the fork and the core split are limited to cold queries
+
+The review found that the ANN fork and the BM25 core division ran for every hybrid query on a
+remote store, cache-warm ones included. CY2's warm measurement (0.995× cycles) used a local store
+with mapped reads, where neither change is active, so it said nothing about warm S3-backed
+queries. Both now use one predicate, `Outer::contends`: more than one leg, a store without mapped
+reads, and a read context whose `cold` flag is set (the first search after a namespace opens). A
+warm hybrid query on a remote store decodes from caches, so it has no remote I/O to overlap and
+would only pay for the thread hop and a halved BM25 thread count. I did not take a new warm S3
+measurement: with the predicate false, a warm query runs the same code as the control (the
+unit test below checks the predicate, and a traced run printed `fork=false` for the warm query).
+
+The ANN leg's panic maps to `segment::index_error` (a retryable 503, "segment is unavailable or
+corrupt"). That is the same mapping the non-forked path gets, because `query_worker::run` turns a
+panic in a query's owned run into `index_error` too, so both paths return one error.
+
+Tests: `only_cold_hybrid_requests_on_a_remote_store_contend` (warm and single-leg requests do not
+contend); `cy2_fork_cancel` (dropping a cold hybrid request aborts its forked ANN leg, checked by
+counting parked reads that get dropped, with a bound on silence and not on time; it hangs and
+fails with the abort in `Owned::drop` removed); and the dense-frontier pair in `bf-text`. A stale
+minimum length can only loosen a frontier bound, so the end-to-end `b = 0` test (later windows
+with lower frequencies than window 0, exact against `score_document`) guards the ranking, and
+`dense_frontier_groups_equal_frequencies_within_each_window` is the test that fails without the
+per-window reset.

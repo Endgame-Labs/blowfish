@@ -164,7 +164,7 @@ async fn execute_body(
     .shared();
     let outer = Outer::of(request);
     let mut candidates = result_state(state);
-    let fork_ann = outer.cpu_shares > 1 && !store.has_mapped_reads() && crate::fan_out();
+    let fork_ann = outer.contends(store) && crate::fan_out();
     // Subqueries (for example the ANN and BM25 halves of a hybrid query) read independent
     // files, so they run concurrently. Results merge in request order.
     let parts = futures::future::try_join_all(
@@ -1064,6 +1064,17 @@ pub(crate) struct Outer {
     cpu_shares: usize,
 }
 impl Outer {
+    /// The one predicate for ANN and BM25 contending for cores: a hybrid request's first search
+    /// of a namespace (the read context's `cold` flag) on a store that reads through the object
+    /// store. Both the ANN leg's fork onto its own blocking thread and the division of cores
+    /// between the legs use it. A warm query decodes from caches and has little I/O to overlap,
+    /// so the extra thread hop and a halved BM25 thread count would only cost it; a mapped
+    /// (local) store has no remote reads to overlap at all.
+    fn contends(self, store: &Storage) -> bool {
+        self.cpu_shares > 1
+            && !store.has_mapped_reads()
+            && crate::read_cache::context().is_some_and(|c| c.cold)
+    }
     pub(crate) fn of(request: &QueryRequest) -> Self {
         let multi = request.queries.is_some();
         Self {
@@ -1687,10 +1698,10 @@ async fn sum_finish(
     // remote data. Give the text round one share of the query's compute capacity.
     let threads = if parallel {
         let cpus = std::thread::available_parallelism().map_or(2, usize::from);
-        let shares = if store.has_mapped_reads() {
-            1
-        } else {
+        let shares = if outer.contends(store) {
             outer.cpu_shares
+        } else {
+            1
         };
         cpus.div_ceil(shares).min(segments.len()).max(1)
     } else {
@@ -2206,6 +2217,46 @@ mod ties_tests {
 #[cfg(test)]
 mod rank_key_tests {
     use super::*;
+
+    /// Only a cold hybrid request on a remote store forks its ANN leg and divides cores: a warm
+    /// one (the context's `cold` flag unset) and a single-leg request do neither.
+    #[tokio::test]
+    async fn only_cold_hybrid_requests_on_a_remote_store_contend() {
+        let store = Storage::from_backend(
+            std::sync::Arc::new(object_store::memory::InMemory::new()),
+            object_store::path::Path::default(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let leg = |rank: serde_json::Value| serde_json::json!({"rank_by": rank});
+        let hybrid: QueryRequest = serde_json::from_value(serde_json::json!({
+            "queries": [leg(serde_json::json!(["text", "BM25", "a"])),
+                        leg(serde_json::json!(["vector", "ANN", [0.0, 1.0]]))],
+            "rerank_by": ["RRF", {"rank_constant": 60}],
+        }))
+        .unwrap();
+        let single: QueryRequest =
+            serde_json::from_value(leg(serde_json::json!(["vector", "ANN", [0.0, 1.0]]))).unwrap();
+        let context = |cold| {
+            let mut context = crate::read_cache::ReadContext::new(std::sync::Arc::new(
+                crate::read_cache::DecodedCache::new(1 << 20, 1),
+            ));
+            context.cold = cold;
+            context
+        };
+        for (cold, request, expected) in [
+            (true, &hybrid, true),
+            (false, &hybrid, false),
+            (true, &single, false),
+        ] {
+            let outer = Outer::of(request);
+            let got =
+                crate::read_cache::scope(context(cold), async { outer.contends(&store) }).await;
+            assert_eq!(got, expected, "cold = {cold}");
+        }
+    }
 
     #[test]
     fn named_id_projects_the_same_attributes_as_default_ids_only() {

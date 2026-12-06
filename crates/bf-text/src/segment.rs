@@ -5144,6 +5144,64 @@ mod posting_cache_tests {
         );
     }
 
+    /// Window 0 holds the highest frequencies and later windows lower ones, so a frontier that
+    /// kept a window's minimum lengths for the next (a missed reset) would bound them wrongly.
+    /// With `b = 0` the score ignores length, so the answer must still match the exhaustive scorer.
+    /// (A stale length only loosens a bound, so the frontier unit test above is what fails
+    /// without the reset; this one guards the ranking end to end.)
+    #[test]
+    fn dense_frontier_resets_between_windows_and_ranks_like_the_exhaustive_scorer() {
+        futures::executor::block_on(async {
+            let params = FtsParams {
+                b: 0.0,
+                ..FtsParams::default()
+            };
+            let mut state = 0x2545_f491_4f6c_dd1du64;
+            let docs: Vec<_> = (0..BLOCK * 24)
+                .map(|row| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let ceiling = if row < BLOCK {
+                        40
+                    } else {
+                        1 + (row / BLOCK) % 5
+                    };
+                    let tf = 1 + (state >> 33) as usize % ceiling;
+                    let filler = (state >> 20) as usize % 60;
+                    let mut tokens = vec![crate::Token::new("common", 0); tf];
+                    tokens.extend(vec![crate::Token::new("filler", 0); filler]);
+                    tokens
+                })
+                .collect();
+            let mut builder = SegmentBuilder::new(false);
+            for doc in &docs {
+                builder.add_document(doc).unwrap();
+            }
+            let reader =
+                SegmentReader::open(Arc::new(MemoryRangeRead::from(builder.finish().unwrap())))
+                    .await
+                    .unwrap();
+            let stats = CorpusStats::from_documents(&docs);
+            let query = Query::new(crate::tokenize("common", &params), false);
+            for k in [1, 10, 300] {
+                let (hits, _) = reader
+                    .search_prefetched_with_metrics(&query, &stats, &params, k, None)
+                    .await
+                    .unwrap();
+                let mut all: Vec<_> = (0..docs.len() as u32)
+                    .map(|row| SearchHit {
+                        row,
+                        score: crate::score_document(&docs[row as usize], &query, &stats, &params),
+                    })
+                    .collect();
+                all.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.row.cmp(&b.row)));
+                all.truncate(k);
+                assert_eq!(hits, all, "k = {k}");
+            }
+        });
+    }
+
     #[test]
     fn ranked_visits_windows_like_a_full_sort() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
