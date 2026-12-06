@@ -31,6 +31,7 @@ const VERSION_SLIM: u32 = 8;
 const VERSION_SUBWORD: u32 = 9;
 
 const BLOCK: usize = 128;
+
 /// Rows per scoring window (the unit of [`SegmentReader::window_bounds`]).
 pub const WINDOW: usize = BLOCK;
 /// Whether to score a mask's rows directly instead of walking windows. The window walk pays per
@@ -1118,13 +1119,25 @@ fn search_floor(
     (floor > 0.0).then_some(f64::from(floor))
 }
 
+/// A term's upper bound on its score in each window, kept in the form it is computed from.
+enum WindowBounds {
+    /// Not kept (a query too wide for the per-window tables): bound a window from its blocks.
+    None,
+    /// The best score in each window, exactly (a sparse term whose postings were all scored).
+    Exact(crate::scratch::Windows),
+    /// The largest saturation factor in each window, `-1` where the term has no posting.
+    Sparse(Arc<[f64]>),
+    /// The same for a dense term's frequency array.
+    Dense(Arc<[f32]>),
+}
+
 /// Query-local terms stay in dictionary order, preserving reference f32 addition.
 struct SearchTerm {
     meta: Arc<TermMeta>,
     weight: TermWeight,
     prefix: bool,
     postings: Vec<Option<Postings>>,
-    bounds: crate::scratch::Windows,
+    bounds: WindowBounds,
     small: bool,
     dense: Option<Arc<DenseFrequencies>>,
 }
@@ -1136,7 +1149,7 @@ impl SearchTerm {
             weight,
             prefix,
             postings: Vec::new(),
-            bounds: Default::default(),
+            bounds: WindowBounds::None,
             small: false,
             dense: None,
         }
@@ -1149,7 +1162,17 @@ impl SearchTerm {
     }
 
     fn bound(&self, window: usize, saturation: &Saturation) -> f64 {
-        self.bounds.get(window).copied().unwrap_or_else(|| {
+        let known = match &self.bounds {
+            WindowBounds::None => None,
+            WindowBounds::Exact(best) => best.get(window).copied(),
+            WindowBounds::Sparse(maxima) => maxima
+                .get(window)
+                .map(|&maximum| self.weight.bound(maximum.max(0.0))),
+            WindowBounds::Dense(maxima) => maxima
+                .get(window)
+                .map(|&maximum| self.weight.bound(f64::from(maximum.max(0.0)))),
+        };
+        known.unwrap_or_else(|| {
             self.meta.blocks[self.span(window)]
                 .iter()
                 .map(|b| f64::from(b.upper_bound(&self.weight, saturation)))
@@ -3106,122 +3129,107 @@ impl SegmentReader {
         });
         let mut small_best =
             crate::scratch::Windows::take(if row_bounds.is_empty() { 0 } else { windows });
-        for term in &mut terms {
-            let mut best = crate::scratch::Windows::take(windows);
-            if let Some(dense) = &term.dense {
-                let normalized = dense.bounds(&saturation);
-                for (w, &maximum) in normalized.iter().enumerate() {
-                    if maximum >= 0.0 {
-                        best[w] = f64::from(
-                            term.weight.score_saturation(f64::from(maximum))
-                                * (1.0 + 8.0 * f32::EPSILON),
-                        );
-                        prefix_windows[w] |= term.prefix;
-                    }
-                }
-                for (bound, &value) in bounds.iter_mut().zip(best.iter()) {
-                    *bound += value;
-                }
-            } else if term.small {
-                let blocks: Vec<&[(u32, u32)]> =
-                    term.postings.iter().flatten().map(|p| &p[..]).collect();
-                let ahead = PREFETCH_AHEAD;
-                for (j, postings) in blocks.iter().enumerate() {
-                    for (i, &(row, tf)) in postings.iter().enumerate() {
-                        let at = i + ahead;
-                        let next = if at < postings.len() {
-                            Some(postings[at])
-                        } else {
-                            blocks
-                                .get(j + 1)
-                                .and_then(|b| b.get(at - postings.len()))
-                                .copied()
-                        };
-                        if let Some((r2, _)) = next {
-                            prefetch_line(lengths.as_ptr().wrapping_add(r2 as usize));
-                            prefetch_line(row_bounds.as_ptr().wrapping_add(r2 as usize));
-                        }
-                        let score =
-                            term.weight
-                                .score_cached(tf, lengths[row as usize], &saturation);
-                        let total = row_bounds.add(row, score);
-                        // A row's total only grows as terms add to it, so the largest total
-                        // seen in a window is the largest final total there.
-                        small_best[row as usize / BLOCK] =
-                            small_best[row as usize / BLOCK].max(f64::from(total));
-                        best[row as usize / BLOCK] =
-                            best[row as usize / BLOCK].max(f64::from(score));
+        // A search for a mask's rows has no use for a window that holds none of them. Finding those
+        // windows once costs less than asking the mask about every window, as the loop below does.
+        let mut with_rows = vec![0u64; windows.div_ceil(64)];
+        let masked = allowed.is_some() && !(bounds_only || want_bounds);
+        if let Some(rows) = allowed.filter(|_| masked) {
+            if rows.len() as usize <= windows.saturating_mul(4) {
+                for row in rows {
+                    let w = row as usize / BLOCK;
+                    if w < windows {
+                        with_rows[w / 64] |= 1 << (w % 64);
                     }
                 }
             } else {
-                let key = term.meta.blocks.first().map(|b| b.offset);
-                let mut apply = |normalized: &[f64]| {
-                    for (w, &maximum) in normalized.iter().enumerate() {
-                        if maximum >= 0.0 {
-                            best[w] = f64::from(
-                                term.weight.score_saturation(maximum) * (1.0 + 8.0 * f32::EPSILON),
-                            );
-                            prefix_windows[w] |= term.prefix;
-                        }
-                    }
-                };
-                // Clone immutable cached bounds under a read lock. Sparse
-                // scoring, normalization, and query weights run without it.
-                let (known_frames, cached, frames) = {
-                    let maxima = saturation.maxima.read().unwrap();
-                    let cached = key.and_then(|key| maxima.term(key));
-                    let frames: Vec<_> = if cached.is_none() {
-                        term.meta
-                            .blocks
-                            .iter()
-                            .map(|b| maxima.frames.get(&b.offset).cloned())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    (maxima.frames.len(), cached, frames)
-                };
-                if let Some(cached) = cached {
-                    // Reuse query-independent window maxima while the set of
-                    // decoded frame bounds is unchanged. New frames invalidate
-                    // this summary, allowing their tighter bounds to take effect.
-                    apply(&cached);
-                } else {
-                    let mut normalized = vec![-1.0f64; windows];
-                    for (b, frame) in term.meta.blocks.iter().zip(frames) {
-                        if let Some(windows) = frame {
-                            for &(w, maximum) in windows.iter() {
-                                normalized[w] = normalized[w].max(maximum);
-                            }
-                        } else {
-                            let maximum = saturation.factor(b.max_tf, b.min_length).max(0.0);
-                            for value in
-                                &mut normalized[b.first as usize / BLOCK..=b.last as usize / BLOCK]
-                            {
-                                *value = value.max(maximum);
-                            }
-                        }
-                    }
-                    apply(&normalized);
-                    if let Some(key) = key {
-                        let normalized = normalized.into();
-                        // Publish the generation actually observed, even if
-                        // another query admitted tighter frames in the meantime.
-                        saturation.maxima.write().unwrap().remember_term(
-                            key,
-                            normalized,
-                            known_frames,
-                        );
-                        self.bounds_dirty
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                for w in 0..windows {
+                    let (start, end) = ((w * BLOCK) as u32, ((w + 1) * BLOCK) as u32);
+                    if rows.range(start..end).next().is_some() {
+                        with_rows[w / 64] |= 1 << (w % 64);
                     }
                 }
-                for (bound, &value) in bounds.iter_mut().zip(best.iter()) {
-                    *bound += value;
+            }
+        }
+        for term in terms.iter_mut().filter(|term| !term.small) {
+            // A window the term has no posting in holds `-1`, which bounds zero here.
+            let kept = match &term.dense {
+                Some(dense) => {
+                    let maxima = dense.bounds(&saturation);
+                    for (bound, &maximum) in bounds.iter_mut().zip(maxima.iter()) {
+                        *bound += term.weight.bound(f64::from(maximum.max(0.0)));
+                    }
+                    if term.prefix {
+                        for (w, &maximum) in maxima.iter().enumerate() {
+                            prefix_windows[w] |= maximum >= 0.0;
+                        }
+                    }
+                    WindowBounds::Dense(maxima)
+                }
+                None => {
+                    let maxima = self.term_maxima(&saturation, term, windows);
+                    for (bound, &maximum) in bounds.iter_mut().zip(maxima.iter()) {
+                        *bound += term.weight.bound(maximum.max(0.0));
+                    }
+                    if term.prefix {
+                        for (w, &maximum) in maxima.iter().enumerate() {
+                            prefix_windows[w] |= maximum >= 0.0;
+                        }
+                    }
+                    WindowBounds::Sparse(maxima)
+                }
+            };
+            if cached_windows > 0 {
+                term.bounds = kept;
+            }
+        }
+        // A window in which no row can reach the total the round needs is dropped up front: the
+        // floor the round fixed is checked first, since most windows fall under it.
+        let start_floor = search_floor(&heap, k, threshold);
+        let keeps_window = |w: usize, bound: f64| {
+            let b = (bound + f64::from(prefix_windows[w])) * margin;
+            b > 0.0
+                && gate.is_none_or(|gate| {
+                    start_floor.is_none_or(|floor| b >= floor) && gate.keeps(gate.cap(w), b)
+                })
+        };
+        // Bit `w` is set when window `w` needs its exact bound.
+        let mut live = vec![u64::MAX; windows.div_ceil(64)];
+        if !windows.is_multiple_of(64) {
+            live[windows / 64] = (1 << (windows % 64)) - 1;
+        }
+        if masked {
+            for (live, with_rows) in live.iter_mut().zip(&with_rows) {
+                *live &= with_rows;
+            }
+        }
+        for term in terms.iter_mut().filter(|term| term.small) {
+            let mut best = crate::scratch::Windows::take(windows);
+            for postings in term.postings.iter().flatten() {
+                for (i, &(row, tf)) in postings.iter().enumerate() {
+                    let w = row as usize / BLOCK;
+                    if live[w / 64] >> (w % 64) & 1 == 0 {
+                        continue;
+                    }
+                    if let Some(&(ahead, _)) = postings.get(i + PREFETCH_AHEAD) {
+                        prefetch_line(lengths.as_ptr().wrapping_add(ahead as usize));
+                        prefetch_line(row_bounds.as_ptr().wrapping_add(ahead as usize));
+                    }
+                    let score = term
+                        .weight
+                        .score_cached(tf, lengths[row as usize], &saturation);
+                    let total = f64::from(row_bounds.add(row, score));
+                    // A row's total only grows as terms add to it, so the largest total
+                    // seen in a window is the largest final total there.
+                    if total > small_best[w] {
+                        small_best[w] = total;
+                    }
+                    if f64::from(score) > best[w] {
+                        best[w] = f64::from(score);
+                    }
                 }
             }
             if cached_windows > 0 {
-                term.bounds = best;
+                term.bounds = WindowBounds::Exact(best);
             }
         }
         let dense_bounds = bounds.clone();
@@ -3240,23 +3248,20 @@ impl SegmentReader {
                 return Ok((Vec::new(), metrics));
             }
         }
-        // A gate drops, up front, the windows in which no row can reach the total the round
-        // needs: the floor the round fixed is checked first, since most windows fall under it.
-        let start_floor = search_floor(&heap, k, threshold);
-        let mut order = Ranked::new(
-            bounds
-                .into_iter()
-                .enumerate()
-                .map(|(w, b)| (w, (b + f64::from(prefix_windows[w])) * margin))
-                .filter(|(w, b)| {
-                    *b > 0.0
-                        && gate.is_none_or(|gate| {
-                            start_floor.is_none_or(|floor| *b >= floor)
-                                && gate.keeps(gate.cap(*w), *b)
-                        })
-                })
-                .collect(),
-        );
+        let mut items = Vec::new();
+        let mut consider = |w: usize| {
+            if keeps_window(w, bounds[w]) {
+                items.push((w, (bounds[w] + f64::from(prefix_windows[w])) * margin));
+            }
+        };
+        for (i, &word) in live.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                consider(i * 64 + word.trailing_zeros() as usize);
+                word &= word - 1;
+            }
+        }
+        let mut order = Ranked::new(items);
         let mut next = 0;
         let mut batch_size = if prefetch {
             self.first_windows(&terms, &mut order)
@@ -3572,6 +3577,67 @@ impl SegmentReader {
             hits.sort_unstable_by(|a, b| b.cmp(a));
         }
         Ok((hits, metrics))
+    }
+
+    /// Each window's largest saturation factor over `term`'s postings (`-1` where it has none), as
+    /// an upper bound: decoded frames give the exact maxima, and a frame not yet decoded gives its
+    /// block's bound across the windows it spans. The result is query-independent, so it is kept
+    /// until a newly decoded frame can tighten it.
+    fn term_maxima(
+        &self,
+        saturation: &Saturation,
+        term: &SearchTerm,
+        windows: usize,
+    ) -> Arc<[f64]> {
+        let key = term.meta.blocks.first().map(|b| b.offset);
+        // Clone immutable cached bounds under a read lock. Sparse
+        // scoring, normalization, and query weights run without it.
+        let (known_frames, cached, frames) = {
+            let maxima = saturation.maxima.read().unwrap();
+            let cached = key.and_then(|key| maxima.term(key));
+            let frames: Vec<_> = if cached.is_none() {
+                term.meta
+                    .blocks
+                    .iter()
+                    .map(|b| maxima.frames.get(&b.offset).cloned())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (maxima.frames.len(), cached, frames)
+        };
+        // Reuse query-independent window maxima while the set of decoded frame bounds is
+        // unchanged. New frames invalidate this summary, allowing their tighter bounds to take
+        // effect.
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let mut normalized = vec![-1.0f64; windows];
+        for (b, frame) in term.meta.blocks.iter().zip(frames) {
+            if let Some(windows) = frame {
+                for &(w, maximum) in windows.iter() {
+                    normalized[w] = normalized[w].max(maximum);
+                }
+            } else {
+                let maximum = saturation.factor(b.max_tf, b.min_length).max(0.0);
+                for value in &mut normalized[b.first as usize / BLOCK..=b.last as usize / BLOCK] {
+                    *value = value.max(maximum);
+                }
+            }
+        }
+        let normalized: Arc<[f64]> = normalized.into();
+        if let Some(key) = key {
+            // Publish the generation actually observed, even if another query admitted tighter
+            // frames in the meantime.
+            saturation
+                .maxima
+                .write()
+                .unwrap()
+                .remember_term(key, normalized.clone(), known_frames);
+            self.bounds_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        normalized
     }
 
     /// Windows in a prefetching search's first posting batch. A warm search (every block of the
