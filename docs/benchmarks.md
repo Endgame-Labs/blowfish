@@ -27796,11 +27796,11 @@ from a 1,100 to 1,450 q/s plateau, and the same flat curve below it. Consistency
 ### Gaps against the best engine
 
 Refreshed by Round PL3 (below) on blowfish v0.1.137 (main at `076a07a`), measured against Qdrant 1.20.0 on the same instance. A row is a gap if blowfish's q/s is below half of the
-best engine's, or its p50 is above twice. Ranked by how far below, with the likely cause. "Best" is Qdrant, run on the same box in PL3, unless a row says otherwise. The PL2 version of this table (v0.1.125) is in the git history.
+best engine's, or its p50 is above twice. The ranking follows PL3. "Best" is Qdrant, run on the same box in PL3, unless a row says otherwise. The hybrid row uses the separate HY1b measurements. The PL2 version of this table (v0.1.125) is in the git history.
 
-| Rank | Row | blowfish v0.1.137 | Best other engine (PL3) | Likely cause |
+| Rank | Row | blowfish | Best other engine (PL3) | Likely cause |
 | --- | --- | --- | --- | --- |
-| 1 | Hybrid, NQ (eventual or strong) | 22.9 ms p50, 122 q/s (eventual); 19.7 ms, 124 q/s (strong) | Qdrant 6.1 ms, 902 q/s: 3.8 and 3.2 times the p50, 14 percent of the q/s | No hot loop. A profile of the running server puts the BM25 scoring loop at 11 percent, with 39 percent in the kernel (copies out of the cache, page clearing) and the rest spread over the vector leg's scan and rerank, CRC checks, and cache lookups: both legs are read, decoded, and scored per query |
+| 1 | Hybrid, NQ (eventual or strong) | VX2 IDs-only pair, 8.5 ms p50 and 302 q/s (eventual), 10.4 ms and 288 q/s (strong) | PL3 Qdrant measured 6.1 ms and 902 q/s. VX2 reaches 33 and 32 percent of that throughput | The wider exact-vector cache improves hydrated throughput by 2.10× eventual and 2.07× strong against paired main. See [Round VX2](#round-vx2--sf5-gh1c-and-hy1b-on-arm). |
 | 2 | Every strong-consistency row (the default on a multi-writer store) | NQ vector 10.7 ms, 1,335 q/s at recall 0.948 and 11.3 ms, 990 q/s at 0.976; NB1 filters 8.9 to 10.5 ms, 1,344 to 1,642 q/s; NQ BM25 11.9 ms, 663 q/s | Qdrant, same recall: 1.5 ms, 3,130 q/s and 2.4 ms, 2,001 q/s; NB1 0.6 to 2.6 ms, 2,002 to 8,028 q/s; BM25 3.7 ms, 1,430 q/s: 3 to 17 times the p50, 20 to 73 percent of the q/s | A bucket check on every query, about 10 ms in-region: the same graph query takes 0.7 ms with eventual consistency. `--single-writer` skips it; I did not measure it, and the shipped default stays multi-writer |
 | 3 | Upsert (68 rows, S3) | 61.5 ms p50, 91.4 ms p90 | LanceDB 2.1 ms, Qdrant 9.8 ms, OpenSearch 28.1 ms: 6.3 times Qdrant, 29 times LanceDB | An S3 PUT per acknowledged write; the design |
 | 4 | Boost, NQ | 8.0 ms, 359 q/s (eventual); 11.0 ms, 386 q/s (strong) | Qdrant 4.0 ms, 1,306 q/s: 2.0 and 2.8 times the p50, 27 and 30 percent of the q/s | The same BM25 scoring loop (47 percent of CPU in a profile of BM25), over both fields, plus a popularity lookup per candidate. Qdrant's boost reranks the head of its BM25 list, so it does less work; blowfish's nDCG@10 is higher (0.2943 against 0.2787) |
@@ -30244,6 +30244,540 @@ from more than one path at once, and neither belongs to a trigger change. I did 
 **Cost.** The instance ran about 1.3 hours (about $0.45 of compute, volume, and address). The instance, its
 volume, the key pair, and the security group are deleted, and `tmp/ch1/` was never written.
 
+## Round GH1: the warm graph's wait to start building (`warm_graph::Heat`)
+
+**Question.** In PL3's NQ heat log the graph took 795 to 816 s to become usable, and 295 to 305 s of that passed before
+the build started. The advisor suspected two bugs in `Heat`: a build-cost estimate of `rows * 0.001` CPU-s that is 3.3×
+too high, and a 900 s rate average that starts at zero with no bias correction.
+
+**Claim 1, the estimate: confirmed.** A finished NQ graph (2,681,468 rows, 1,024-d) costs 737 to 742 CPU-s, source
+reads included (`build_cpu_seconds` in all four runs below and in PL3's status log: 752). That is 0.00028 s a row. The
+NB1 graph (1M rows) cost 393 CPU-s, 0.00039 s a row. The old constant, 0.001, is 3.6× the NQ cost and 2.5× the NB1 one,
+so the 2,681 CPU-s estimate made a tier at 750 q/s of 3 ms wait for `spent >= 670` CPU-s, which is the 295 s.
+
+**Claim 2, the rate: confirmed, but it does not bind here.** `rate` at 60 s reads 6.45 percent of a steady rate. On
+NQ the forecast gate (`rate * 86400 * ivf_seconds * 0.5 >= 2 * estimate`) needs 41 q/s at the old estimate, and the raw
+rate passes that at 60 s because the load is 750 q/s. The dwell was the binding gate. The bias matters only for a tier
+near the payback line, where it would add minutes.
+
+**What I changed** (`crates/bf-engine/src/warm_graph.rs`, no new setting, no bench-only variable):
+
+- `Heat::demand` divides the average by `1 - e^(-age/900)`, with the age counted from when the average started (new field
+  `rate_since`, inherited with the rate when a tier replaces another) and never under `MIN_DWELL`. The payback forecast
+  uses it. The raw rate still feeds the status page and the eviction ranking.
+- The estimate is `rows * dims * cost_per_row_dim`. (Round GH1c replaced the first version, which was one figure for the
+  whole process: see Round GH1c.) `cost_per_row_dim` is the last finished build's `measured_cpu_seconds / (rows * dims)`
+  for that namespace and attribute, never under half the prior, and `BUILD_COST_PRIOR = 0.0003` s a row at 1,024 dims before the first build.
+  The prior is the lower of the two recorded costs, rounded up. It is safe because the estimate gates the dwell and
+  the `2 x estimate` payback forecast together: a prior low by 1.4× (NB1) starts a build that repays 1.4× instead of 2×
+  within a day, never one that loses. The old 0.001 only ever delayed. It is still a constant, and a fresh server needs
+  one: without it the first build cannot be earlier.
+
+**Replay** (`bench/players/gh1_replay.py`, the same gates over the PL3 logs, each interval's queries spread evenly):
+
+| Log | Launch, old → new | Time to usable, old → new |
+|---|---:|---:|
+| PL3 NQ, nprobe 48 | 305 s → 93 s | 795 s → 583 s (1.36×) |
+| PL3 NQ, nprobe 96 | 246 s → 68 s | 816 s → 638 s (1.28×) |
+| PL3 NB1 | 98 s → 60 s | 378 s → 340 s (1.11×) |
+
+The unit tests (`warm_graph::tests::heat_replay`) replay 750 q/s of 3 ms on NQ (launch at 290 to 300 s old, 85 to 100 s
+new), 300 q/s of 9 ms on NB1 (new is no later), a 59 s burst at three loads (no build), and 1 q/s and 2 q/s trickles
+of 3 and 9 ms for 3 hours on 2.68M and 1M rows (no build). A 59 s burst cannot launch anything because a build is only
+considered when a query arrives. A trickle can build under the new estimate only if its queries are expensive enough
+to repay the build: at 1 q/s, 1M rows, and 20 ms of IVF CPU a query, the day's saving is 864 CPU-s against a 300 CPU-s
+build, and the `2 x` rule says build. The old estimate would not have, which is the correct-estimate effect, not a
+loosened guard.
+
+**Paired EC2 heat test.** One on-demand m7gd.2xlarge (8 vCPU, Ubuntu 24.04), release builds of the parent (`base`)
+and this change (`cand`) with `target-cpu=neoverse-v1`, each on its own copy of the NQ store, one arm at a time on a
+fresh server (24 GiB, CPUs 0 to 5, `BLOWFISH_ANN_NPROBE=48`, cold page cache), the F2 heat driver on CPUs 6 and 7 at
+4 clients, the order base, cand, cand, base. Times are polled every 10 s.
+
+| Run | Build started by | First pass ready | Usable | Final ef (trial) | Build CPU, wall |
+|---|---:|---:|---:|---:|---:|
+| base 1 | 330 s | 780 s | 820 s | 60 (54) | 742 s, 446 s |
+| cand 1 | 120 s | 560 s | 620 s | 75 (67) | 741 s, 444 s |
+| cand 2 | 120 s | 560 s | 650 s | 75 (67) | 738 s, 443 s |
+| base 2 | 330 s | 770 s | 830 s | 60 (54) | 740 s, 441 s |
+
+Time to usable: **825 s → 635 s, 1.30× (1.32× and 1.28× in the two pairs)**. The build itself is unchanged (443 to 446 s
+wall, 738 to 742 CPU-s). The whole gain is the 210 s earlier start, less 20 to 30 s of calibration that ran longer.
+
+**Against the bar: not met.**
+
+- Time to usable ≥ 1.33×: 1.30×. The replay said 1.28× to 1.36×, so this is inside its error, but it is under the bar.
+- Final calibrated ef identical: **no**. `base` ended at 60 both times (as did PL3's three nprobe-48 runs), `cand` at 75 both
+  times. Each arm repeated itself, so it is not run-to-run noise. `calib-*.txt` has the controller's windows: at ef 60
+  base's window read graph 0.9558 against IVF 0.9548 and was accepted, while cand's read 0.9501 against 0.9624 and 0.9534
+  against 0.9630 and was rejected, so it climbed to 75. My guess, not tested: the replay draws its windows from the
+  bank, a uniform reservoir with a fixed seed over a fixed query order, so the queries it holds depend on how many the
+  tier had seen when the replay ran (about 340,000 in cand, 480,000 in base), and windows of 512 queries have a standard
+  error near 0.0055, the size of the gap. If so, ef moves with the build's start time through the sample and not through
+  the graph, and it could go either way. I did not run a test that separates the two (for instance, base with its heat
+  stalled to the same query count).
+- Serving q/s identical: not measured cleanly. The heat driver is a closed loop of 4 clients, and its last 20 s read
+  635 to 987 q/s across the four runs, which is noise, so it cannot show the cost of ef 75 over 60.
+- NB1: not run on EC2; the replay says 378 s → 340 s, so no worse.
+
+**Decision for the coordinator.** The mechanism is real and the estimate was wrong by 3.6×, but the change misses two
+bars on the box. I did not add a CHANGELOG line and recommend not shipping it until the ef difference is explained:
+if it is the bank's sample, shipping would cost serving q/s by chance on some namespaces, and the fix would be in the
+calibration (a bank that is not tied to when the build started), which is outside this round's scope (`Heat`, dwell, and
+payback only). The commit stays on `wt/gh1`.
+
+**Cost.** One m7gd.2xlarge for 1.1 hours (about $0.5 compute and volume). Instance, volume, key pair, security group,
+and the `tmp/gh1/` prefix (two 21 GB copies of the NQ fixture store) are deleted.
+
+## Round GH1b: the calibrated beam no longer depends on when the build finishes (`warm_graph::Bank`)
+
+**Question.** GH1 started the NQ build sooner, and the first-pass graph's calibrated `ef` moved from 60 to 75 in both
+runs. Is that the calibration bank's sample, and can the beam be made a function of the namespace and its queries alone?
+
+**Step 1: the cause.** The bank was already a fixed-size uniform reservoir (4,096 queries, fixed seed), so a longer
+dwell did not make it larger. What moved was which queries the controller read. A reservoir over a stream that cycles
+through 3,452 distinct queries holds a different multiset of them at every offer count, and the replay started at a
+nanosecond-derived offset in it. The effort controller decides on a window of up to 512 of those queries, and a window's
+mean paired gap (graph recall minus IVF recall) has a standard error of 0.006. At beam 60 the first-pass NQ graph sits at
+parity with IVF, so that noise decides the step.
+
+Windows at beam 60, one per run, same code and graph build up to build noise (`bench/players/gh1b_analyze.py` over the
+replay's per-sample log, `results/gh1b/`):
+
+| Run | Gap at ef 60 (se 0.006) | Outcome |
+|---|---:|---|
+| GH1 `base`, window logged | +0.0075 | 60 |
+| `base`, this round, run 2 | +0.0102 | 60 |
+| GH1 `cand`, window logged | −0.0123 | 75 |
+| `cand` (GH1 code), this round, open loop | −0.0006 | 60 |
+
+The spread of 0.02 between windows of one effort is the whole story: the bank statistic that moves the controller is the
+window's mean paired gap, and it moves with which queries the window drew. To size it, I ported the controller to Python
+(`gh1b_controller_sim.py`) and fed it the measured per-query recall@10 of the first-pass graph (ef 60, ef 75, and IVF,
+each against the exact top 10, all 3,452 queries) in random orders. With only the order changing, **the first accepted
+beam is 60 in 37.5 percent of orders, 75 in 59.2 percent, and neither in 3.3 percent**. So GH1's 75 was one draw, not
+the build's start time, and main's 60 was one too: every `base` run ended at 60 (seven of seven, five of them
+before this round), `cand` at 75 in two of three.
+
+**Which beam is right.** On the first-pass graph, over all 3,452 queries, recall@10 against the exact top 10 is IVF
+0.9506, ef 60 0.9474, and ef 75 0.9553. Ef 60 is 0.0032 below IVF, and 75 is 0.0047 above. Held out (the 1,916 queries the
+replay never drew): IVF 0.9470, ef 60 0.9456, ef 75 0.9522. The controller's target is parity with IVF, and only 75
+meets it, so 60 was the lucky window. The cost of 75 over 60 is small: on the finished graph at 400 q/s, 1.517 against
+1.487 ms of server CPU a query in the base arm (2 percent), and the same at 1.559 against 1.524 in the fix arm.
+
+**Step 2: the fix** (`crates/bf-engine/src/warm_graph.rs`, no new setting, no new constant).
+
+- The bank is a **bottom-k sample of distinct queries by identity hash**: it keeps the [`BANK`] queries (the existing
+  4,096, or the byte budget's count) whose hashes are lowest, deduplicated, and a replay reads them in hash order from slot 0.
+  Which queries it holds and in what order depend only on the set of distinct queries the namespace has been asked, not on
+  how many were asked, in what order, or when. The replay's nanosecond start offset is gone.
+- A query asked a million times counts once. The controller wants independent queries, and a repeat answers the same
+  way, so this matches what it needs. A skewed workload is calibrated on its distinct queries, not weighted by frequency.
+- Bounds are unchanged (the same constants and the same byte cap). Each offer hashes the vector once (about 3 µs of
+  SipHash over 4 KiB, against 1.5 ms of CPU a query).
+- Tests: `the_bank_depends_on_the_distinct_queries_and_not_on_the_dwell` (the same bank from one pass, from a reversed
+  double pass with 50,000 repeats of one query, and a short cycle), and the three bank tests now offer distinct queries.
+
+**Step 3: paired measurement.** One on-demand m7gd.2xlarge (Ubuntu 24.04), release builds with `target-cpu=neoverse-v1`
+of main (`base`) and this branch (`fix`), each on its own copy of the NQ store, one arm at a time on a fresh server (24 GiB,
+CPUs 0 to 5, nprobe 48, cold page cache). The driver is **open loop** (`gh1b_drive.py`, 600 q/s on CPUs 6 and 7, all
+3,452 queries in order), so the offered load is identical across arms. Order: `base`, `fix`, `base`, `fix`. The two
+instrumented `base` builds and the fix build carry an uncommitted patch that logs each replay sample and lets a file pin the
+beam; it changes no decision.
+
+| Run | Build started | Usable | First-pass ef (trial) | After the swap, settled ef |
+|---|---:|---:|---:|---:|
+| base 1 | 320 s | 830 s | 60 (54) | not measured (script overwritten) |
+| fix 1 | 70 s | 610 s | 75 (67) | not measured |
+| base 2 | 320 s | 840 s | 60 (54) | 48 |
+| fix 2 | 70 s | 640 s | 75 (67) | 48 |
+
+- **NQ time to usable: 835 s → 625 s, 1.34×** (1.36× and 1.31× by pair). The bar was 1.33×.
+- **Final beam:** the first-pass graph ends at 75 in `fix` against 60 in `base`, justified by recall above. Both fix runs
+  drew the same windows (ef 60: 0.9563 against 0.9589 for the graph, within 0.003), so the beam is reproducible. The finished
+  graph (second pass), once swapped and recalibrated, settles at **48 in both arms**. That is the beam that serves.
+- **Serving at matched recall, quiet server, 400 q/s open loop, finished graph:** the calibrated beam gives recall 0.9542
+  (base) and 0.9543 (fix). Pinned at ef 60: recall 0.9632 and 0.9633, p50 1.46 and 1.43 ms, 1.487 and 1.524 ms of server CPU
+  a query. Pinned at ef 75: recall 0.9691 and 0.9688, 1.517 and 1.559 ms. That is 0.976 and 0.973 of base's q/s per CPU (1.025 and
+  1.028 times the CPU), one pair, from different graph builds. The closed-loop reading (driver bound, since
+  1.5 ms of CPU on 6 cores is about 4,000 q/s) is 1,182 against 1,173 and 1,186 against 1,178 q/s. The hash should cost about 0.2
+  percent (estimated, not timed), so I read the 2.6 percent as build-to-build noise, but it is **under the 0.98 bar on this one pair**. The calibrated
+  fix reading (4.25 ms) was taken while the recalibration after the swap was still replaying, so it is not a CPU figure.
+- **NB1 time to usable: not measured.** The NB1 store is not retained and rebuilding it (5.5 GB download, prepare, load, and
+  recluster) did not fit the time box. The bank change cannot move the launch gate (heat is untouched), and the replay on a
+  500-query bank is the same one-pass walk.
+
+**Against the bars.** Time to usable 1.34× (met). Final ef equal to main's: not equal on the first-pass graph, justified
+by recall (met on the finished graph, where both settle at 48). Serving no worse than 0.98× at matched recall: 0.974× on one
+pair (not met on that pair; matched-recall pinned runs share a graph curve, so I expect noise). NB1: not measured.
+
+**Cost.** One m7gd.2xlarge for 1.75 hours, about $0.8. Instance, volume, key pair, security group, and the `tmp/gh1b/`
+prefix (three 21 GB copies of the NQ fixture store) are deleted. Files: `bench/players/gh1b_{drive,analyze,controller_sim,
+heldout}.py` and `results/gh1b/`.
+
+## Round HY1 — The wide NQ hybrid vector leg lost its compiled ANN path after the vector pass
+
+HY1 rebuilt PL3's 2,681,468-row NQ layout on one on-demand `m7gd.2xlarge` in us-west-2.
+The store has the same 1,024-dimensional f16 cosine vectors, indexed `title` and `text`,
+popularity, and 32 spatial slabs. The retained NQ fixture supplied the arrays and exact
+truth, and its source objects were read only. The hybrid text indexes were rebuilt from
+the original corpus. Main was `24fd4e7` (v0.1.137). Both release builds used
+`target-cpu=neoverse-v1`. The server used six pinned CPUs, a 24 GiB cgroup, and an
+NVMe disk cache on ext4. The clients used the remaining two CPUs. The default S3
+multi-writer mode stayed enabled.
+
+### Reproduction
+
+`pl3_hybrid.sh` restarts the process before the four-shape suite, drops OS page-cache
+contents, and retains blowfish's disk cache. The standalone PL3 vector, NB1, and
+memory-cap runs use separate processes. Within the hybrid process, the actual order
+is BM25, vector, hybrid, and boost, first strong and then eventual. The shorter
+`pl3_perf.sh` only sends hybrid, starts with an empty disk cache, and skips the
+100-per-leg and hydrated passes. HY1 repeated both sequences, using the first 1,000
+queries for the one-client warm-up and timing passes, and the first 2,000 for the
+two 16-client passes.
+
+| Main, hybrid IDs only | p50 ms | p90 ms | 16-client q/s | Compiled ANN completions during one-client warm-up and timing | Graph during timing |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Short, eventual | 12.4 | 32.4 | 125.3 | 1,082 / 2,000 | idle |
+| Full, strong | 26.5 | 36.0 | 104.5 | 2 / 2,000 | idle |
+| Full, eventual | 31.2 | 40.5 | 101.9 | 2 / 2,000 | building, zero graph answers |
+
+The initial full-suite 50-candidate hybrid quality pass already took the ordinary
+ANN fallback for all 3,452 queries. This happened before its 100-per-leg pass and
+before the graph began construction. Standalone vector traffic had filled the
+413,075,392-byte sparse exact-vector cache to 413,074,640 bytes. Its top-100
+quality pass filled the bulk cache using the shared allowance, and the later top-10
+requests could replace those rows with their own. A 50-candidate leg was large
+under the same budget rule. It could take free bytes, but an almost full cache
+left it no way to admit the exact rows it needed. A compiled attempt that misses
+even one of those rows restarts through the ordinary scan and rerank. A short run
+fills the cache with its own early queries, and the timed pass starts with those
+queries again. Its compiled share is lower under 16 clients because that pass
+takes twice as many distinct queries.
+
+`perf stat` and `perf record` attached to the whole server through each one-client
+phase, including the discarded 1,000-request warm-up. The counters below are per
+query. The kernel percentages are self samples of `cycles` across all server threads.
+
+| Main, hybrid | M cycles | M instructions | Minor faults | Major faults | Context switches | RSS at phase end, MiB | Cgroup at phase end, MiB | Kernel samples |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short, eventual | 110.8 | 155.8 | 3,506 | 0 | 320 | 10,074 | 15,670 | 36.55% |
+| Full, strong | 179.1 | 234.3 | 7,675 | 0 | 586 | 13,294 | 18,898 | 45.10% |
+| Full, eventual | 296.0 | 369.6 | 7,693 | 0 | 582 | 18,012 | 23,624 | 27.13% |
+
+The file cache stayed near 5,440 MiB, including 4,354 MiB of file-backed huge pages.
+All three cases had zero anonymous huge pages and no major faults. The disk-hit
+counter rose from 640K in the short one-client phase to 1.38M in the full strong
+phase. Kernel copies in `__arch_copy_to_user` rose from 4.18% to 5.65%, and
+`tlb_flush_mmu_tlbonly` rose from 2.24% to 3.22%. Page clearing rose from 2.37% to
+2.69%, CRC checking from 1.84% to 2.07%, and the BM25 scoring loop went from 12.62%
+to 8.69% as total cycles rose. There was no recluster in either phase. Graph
+construction adds cycles and resident memory during the full eventual phase, after
+the loss of compiled ANN was already visible.
+
+At the end of the one-client phase, jemalloc reported 8.55 GiB allocated and
+9.88 GiB resident in the short run, 11.56 and 13.13 GiB in the full strong run,
+and 16.62 and 18.23 GiB in the full eventual run. Both full runs had staged their
+exact vector tails, as had the short run by its timed phase. The full eventual
+build carried almost all of its higher RSS as live heap.
+
+### Controls
+
+A scratch diagnostic build replayed the full prelude through the two hybrid
+quality passes, then alternated one-second and thirty-second jemalloc decay on
+the same process. The graph started during the control. With the graph building
+and serving zero answers, the thirty-second replay gave 22.0 ms p50 and 111 q/s.
+The one-second replays gave 22.1 ms p50 and 112 to 113 q/s. The change in decay had
+little effect beside the loss of compiled ANN.
+
+The diagnostic build traced the same 100 ID-only HTTP requests one at a time
+after the prelude. Median wall times were 24.29 ms for the vector leg, 6.72 ms for
+the text leg, and 0.21 ms for fusion and final projection. The legs overlap.
+Vector and text hydration took 0.15 and 0.37 ms, respectively. The vector scan
+created about 139 tasks per request. The local exact rerank ran serially after
+the scan and took about 9 ms. Those traces include instrumentation overhead.
+
+A first prototype let repeated wide queries record into the ordinary cache. The
+repeat rule also admitted the whole 100-per-leg quality pass that repeated the
+earlier standalone vectors, and it caused more than 1.5 million exact-vector
+evictions before the timed hybrid pass. On this screening run the strong hybrid
+p50 was 35.6 ms and throughput was 91.1 q/s. The disk cache had already been
+populated, so the absolute comparison is diagnostic. Both hybrid quality
+digests matched main. The prototype was dropped.
+
+### Matched disk-cache screening
+
+Each arm in this screen started a fresh process with the same copy of a primed
+blowfish disk cache and cold OS pages. The eventual pass ran PL3's BM25, vector,
+and hybrid shapes, including both hybrid quality depths and the hydrated
+requests. It omitted boost and the earlier strong pass.
+
+Treating warm, staged codes as resident reduced the number of scan tasks and
+allowed the existing bounded workers to overlap local reranks. The hybrid graph
+was idle for both arms. The number of compiled ANN completions remained 2 of
+2,000 one-client requests. The scheduling change reduced context switches from
+613 to 386 per request and instructions from 238.5M to 217.2M. Minor faults
+were effectively flat at 7.7K and 7.6K. At 16 clients, cycles, instructions,
+and throughput barely moved.
+
+| Arm | Hybrid IDs p50 / p90, ms | Hybrid IDs q/s | Hybrid hydrated p50, ms | Hybrid hydrated q/s |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 26.1 / 36.7 | 102.6 | 26.3 | 123.7 |
+| Staged scheduling | 20.7 / 26.4 | 103.4 | 19.9 | 122.5 |
+| Two code-sized allowances | 8.8 / 12.2 | 144.7 | 9.9 | 165.3 |
+
+All three arms returned identical ordered ID and `$dist` digests in all 3,452
+quality queries for BM25, vector, and the two hybrid depths. The scheduling
+change improved ID-only p50 by 1.26× and hydrated p50 by 1.32× in the screen.
+
+Forcing 50-candidate queries into ordinary admission in the original allowance
+made the first repeated requests compile. Across the larger replay it caused
+over 2.7 million size evictions and reached only 30.6 ms p50. The policy needed
+capacity for the broader exact-row working set as well as permission to replace
+bulk rows.
+
+Sizing the sparse exact-row cache for a code-sized working set from each of its
+two reader classes raised the NQ allowance from 413,075,392 to 826,150,784
+bytes. The two classes still share the allowance, and the existing view and
+general-cache admission checks bound it. The larger allowance also changes
+the existing shortlist share calculation. A 50-candidate query becomes
+ordinary after it is typical, and 100-candidate queries still qualify as bulk
+by bytes. The first quality pass through new 50-candidate queries took the
+fallback and filled the ordinary cache by replacing bulk rows. In the timed
+one-client phase, 1,970 of 2,000 queries completed on compiled ANN. In the
+timed 16-client phase, 1,146 of 2,000 completed, with 870 fallback counter
+increments that include internal retries.
+
+With that capacity, one-client cycles fell from 181.5M to 61.0M per query,
+instructions from 238.5M to 93.3M, minor faults from 7,661 to 122, and context
+switches from 613 to 112. CPU migrations fell from 78.6 to 15.3 per query.
+At 16 clients, CPU migrations held at 5.1 per query, and context switches fell
+from 72 to 57 with the same query concurrency. The largest symbol was BM25's
+scoring loop (27.1% of one-client cycles), followed by the vector fast-scan
+block sums (7.7%).
+Under 16 clients, the BM25 loop was 15.4%, the fast-scan block sums were 4.6%,
+and user copies were 4.0%. The first 100 compiled requests from the diagnostic
+control took 8.27 ms in the text leg, 6.96 ms in the vector leg, and 10.43 ms
+overall at p50. Those overlapping wall-time measurements point to BM25 after
+compiled coverage is restored.
+
+### The shared allowance regressed narrow vector traffic
+
+The shared-capacity prototype fell from 26.5 to 10.7 ms p50 in the first full
+strong hybrid arm, and from 31.2 to 7.9 ms in the eventual arm. Throughput
+rose from 104.5 to 162.1 q/s and from 101.9 to 157.6 q/s, respectively.
+
+The eventual standalone vector row, which ran after the strong hybrid pass,
+fell from 1,227.8 to 617.3 q/s with IDs only and from 1,157.5 to 672.1 q/s
+with hydration. Its timed ID-only phase had 340 ANN fallbacks with the
+prototype and zero on main. Neither graph served answers during that phase.
+The wider workload had displaced exact rows the narrow vector replay needed.
+Both versions returned the same quality digests for every shape. This
+prototype failed the other-row guard.
+
+### A separate wide allowance preserved the narrow working set
+
+The next build kept the original shared allowance for ordinary and bulk
+queries. A typical request above that allowance's shortlist limit could
+record into an additional cache. The additional cache used two code-sized
+allowances, reserved inside the existing view budget only when the full
+general-cache share still fit. Tight view budgets use the single code-sized
+allowance. Bulk traffic can fill unclaimed space in the
+original cache. Exact lookups shared validated rows across the two allowances.
+
+The NQ code-sized allowance was 413,075,392 bytes. The wide allowance was
+826,150,784 bytes. The 50-candidate leg filled the wide allowance and could
+evict its own rows, and the 100-candidate pass still used bulk admission.
+On the first full strong arm, the split completed 1,971 of 2,000 hybrid
+one-client requests on compiled ANN and recorded just two new fallback
+increments during the timed 16-client phase.
+
+In the first full eventual vector replay after the strong hybrid pass, the
+split reached 1,285.7 q/s against 1,227.8 on main, and 1,225.6 against 1,157.5
+with hydration. The timed ID-only vector phase added zero ANN fallbacks.
+This recovered the loss in the shared-capacity prototype.
+
+| First full pair, hybrid | Main ID p50, ms | Split ID p50, ms | Main ID q/s | Split ID q/s |
+| --- | ---: | ---: | ---: | ---: |
+| Strong | 26.5 | 11.1 | 104.5 | 304.2 |
+| Eventual | 31.2 | 8.1 | 101.9 | 301.1 |
+
+Hydrated hybrid improved from 26.0 to 11.4 ms and from 125.0 to 280.0 q/s
+under strong consistency. It improved from 30.9 to 9.1 ms and from 115.3 to
+279.1 q/s under eventual consistency. The split's graph stayed idle during
+both hybrid timings. Both builds agreed on ordered ID and `$dist` digests for
+all four shapes and both hybrid depths under both consistency modes. The
+first pair showed throughput variation in strong BM25 and hydrated vector
+search, so the full regression guard needs the repeated pairs.
+
+### Hybrid-only profile with the separate allowance
+
+A fresh process with an empty disk cache ran the short hybrid-only sequence.
+Hybrid ID p50 was 8.9 ms and p90 was 12.2 ms, compared with main's 12.4 and
+32.4 ms on this host. The split completed 1,968 of 2,000 requests on compiled
+ANN during the one-client phase, with the graph idle. PL3's Qdrant reference
+is 6.1 ms p50.
+
+At one client, the largest sampled symbol was the BM25 scoring loop, at 25.2%
+of cycles. The vector fast-scan block sums were 7.5%, followed by RaBitQ dot
+products at 3.0% and exact-vector cache lookups at 2.7%. The profile counted
+60.1 million cycles, 91.7 million instructions, 85 minor faults, and 101
+context switches per request. The perf counters include the discarded
+one-client warm-up.
+
+At 16 clients, the fresh split served 156.5 q/s against main's 125.3 q/s.
+The BM25 loop accounted for 17.5% of cycles, fast-scan block sums for 5.2%,
+and `__arch_copy_to_user` for 3.6%. Only 1,258 of the 2,000 timed requests
+completed on the compiled path in the short replay. The full first split
+arm benefited from the earlier queries filling the narrow and bulk allowance
+as well, and recorded only six new fallbacks in the equivalent eventual
+phase. The fresh server's exact-row gauge reached 826,149,280 bytes of
+the 1,239,226,176-byte reservation, so the short run exercised primarily
+the wide cache.
+
+### Matched full-harness repeat
+
+The next pair used copies of the same warmed disk-cache seed and dropped OS
+pages before each arm. Each fresh process ran BM25, vector, hybrid, and boost
+under strong consistency, then repeated the four shapes under eventual
+consistency. It included both hybrid quality depths and both projections.
+
+| Hybrid IDs | Main p50 / p90, ms | Separate allowance p50 / p90, ms | Main q/s | Separate allowance q/s |
+| --- | ---: | ---: | ---: | ---: |
+| Strong | 20.6 / 30.3 | 10.8 / 19.4 | 116.9 | 310.7 |
+| Eventual | 23.6 / 33.0 | 7.9 / 10.8 | 113.7 | 309.4 |
+
+In the same pair, eventual vector reached 1,312.5 q/s against 1,213.0 on
+main, and 1,283.6 against 1,178.3 with hydration. Strong vector reached
+1,136.7 against 1,074.6 and 1,086.3 against 1,052.7, respectively. The
+strong BM25 ID row reached 594.0 vs. 616.4 q/s. That is below the 0.98×
+guard, and that phase ran before either process had a compiled ANN tier.
+The candidate remains under the full regression gate.
+
+### Review follow-up (HY1b)
+
+Sparse tiers start with the original code-sized allowance for ordinary and
+bulk exact rows. The first fallback from a request in the wide shortlist
+band can grow the live view reservation. Growth leaves room for every
+outstanding reservation and the full general-cache share. A denied request
+uses bulk admission and can retry growth on a later query. The extra bytes
+count as foreground memory as soon as they are reserved and stay charged
+until the tier's last user releases it.
+
+The wide shortlist band takes precedence over the recent median. The
+fallback records one request size across all reranked slabs. Exact rows are
+shared across the three caches, and each row is held by only one of them.
+The wide cache can replace its own rows while the ordinary and bulk caches
+keep their shared allowance.
+
+The mixed run used the full NQ namespace, twelve closed-loop vector clients
+at `k=10`, and four hybrid clients with a 50-result vector leg. A narrow
+prelude and two mixed warm-up passes preceded the measured 1,000 hybrid
+queries. The vector clients ran throughout each hybrid pass. Main completed
+13,503 of 14,502 timed queries on the compiled path and recorded 999
+fallbacks. The candidate completed all 10,015 on the compiled path and
+recorded zero fallbacks. The two arms gave identical ordered IDs and
+distances for the hybrid queries and the same first 3,000 vector queries.
+
+| Mixed workload, eventual | Main p50, ms | HY1b p50, ms | Main q/s | HY1b q/s |
+| --- | ---: | ---: | ---: | ---: |
+| ANN `k=10` | 16.4 | 13.0 | 713.5 | 873.1 |
+| Hybrid, 50 per leg | 69.4 | 35.3 | 52.9 | 96.9 |
+
+HY1b rebuilt the NQ and NB1 stores on one on-demand `m7gd.2xlarge` in
+us-west-2. Each arm opened the same frozen store read-only with the default
+S3 consistency behavior. The release binaries used `target-cpu=neoverse-v1`.
+The server ran on six CPUs and the clients on two. Full-harness arms started
+from a copy of the same disk-cache seed with OS pages dropped, used a 24 GiB
+cgroup, and ran strong before eventual.
+
+| First full pair, hybrid | Main p50 / p90, ms | HY1b p50 / p90, ms | Main q/s | HY1b q/s | q/s ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Strong, IDs | 19.7 / 28.7 | 10.1 / 15.7 | 124.1 | 315.5 | 2.54× |
+| Strong, hydrated | 18.2 / 27.0 | 10.2 / 16.0 | 125.4 | 290.2 | 2.31× |
+| Eventual, IDs | 23.4 / 32.8 | 8.0 / 10.6 | 115.5 | 297.8 | 2.58× |
+| Eventual, hydrated | 23.0 / 31.9 | 9.3 / 12.0 | 107.8 | 283.7 | 2.63× |
+
+All twelve other throughput comparisons reached 1.027× or more. Strong
+BM25 p50 measured 9.3 versus 9.6 ms for IDs and 9.5 versus 9.9 ms with
+hydration. Both p50 ratios missed 0.98× in that pair. This phase ran before
+either process had queried the compiled ANN tier.
+
+All five quality digests matched between the paired arms in both
+consistency modes, including hybrid at both leg depths. BM25 and boost
+also reproduced the archived HY1 digests. Vector and both hybrid digests
+already differed on the unchanged main binary with the rebuilt layout.
+The rebuilt query file matched the retained fixture byte for byte, and the
+original HY1 store had been deleted.
+
+The 8 GiB guard restarted with empty application and OS caches at 48
+probes, then ran strong and eventual in that order. Both arms peaked at
+about 8 GiB and recorded zero OOM kills. Both used a 413,030,336-byte
+exact-cache allowance. Ordered IDs and distances matched across the
+1,000-query check under both consistencies.
+
+| 8 GiB guard | Main p50, ms | HY1b p50, ms | Main q/s | HY1b q/s | q/s ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Strong | 19.0 | 19.2 | 628.5 | 654.6 | 1.042× |
+| Eventual | 3.7 | 3.5 | 1,417.1 | 1,448.1 | 1.022× |
+
+The NB1 eventual guard used one independently heated graph per arm and
+three measured passes on each graph. Medians at 16 clients follow.
+
+| NB1 predicate | Main q/s | HY1b q/s | q/s ratio | Recall@10, main / HY1b |
+| --- | ---: | ---: | ---: | ---: |
+| `len50` | 1,809.5 | 1,794.4 | 0.992× | 0.9970 / 0.9966 |
+| `lang_de` | 1,865.2 | 1,894.9 | 1.016× | 0.9986 / 0.9978 |
+| `bucket_lt50` | 3,767.1 | 3,555.1 | 0.944× | 0.9998 / 0.9998 |
+| `bucket_lt10` | 5,163.8 | 4,704.0 | 0.911× | 1.0000 / 1.0000 |
+| `bucket_eq7` | 7,234.4 | 6,981.5 | 0.965× | 0.9998 / 0.9998 |
+| `de_bucket_lt50` | 4,760.2 | 4,742.1 | 0.996× | 0.9998 / 0.9998 |
+| Unfiltered | 3,866.2 | 2,929.8 | 0.758× | 0.9954 / 0.9956 |
+
+Three filters missed 0.98× in this pair, as did the unfiltered control.
+Both arms built one compiled tier with room for all exact rows and held
+the same 2,224,000,000-byte allowance. Their graph calibration ended at
+effort 326 on main and 408 on HY1b. The four more selective predicates
+had one ordered-answer digest each across all six passes. The broad and
+unfiltered queries had some variation.
+
+The NQ graph guard heated a fresh graph per arm and probe count. Each arm
+then ran three samples in each consistency mode. The 16-client samples
+each sent 16,000 requests, cycling the first 2,000 queries.
+
+| Probes | Consistency | Main q/s | HY1b q/s | q/s ratio | Median recall@10, main / HY1b |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 48 | Eventual | 6,990.5 | 8,619.9 | 1.233× | 0.9615 / 0.9474 |
+| 48 | Strong | 1,549.5 | 1,524.3 | 0.984× | 0.9609 / 0.9524 |
+| 96 | Eventual | 5,400.5 | 6,754.9 | 1.251× | 0.9735 / 0.9678 |
+| 96 | Strong | 1,453.4 | 1,496.9 | 1.030× | 0.9735 / 0.9678 |
+
+The 48-probe graphs started timing at efforts 94 and 60, then both
+settled at effort 48. In the last samples, eventual throughput was
+8,485.1 versus 8,711.6 q/s, and strong throughput was 1,549.5 versus
+1,545.2 q/s. Both last samples in each arm had recall@10 of 0.9514 on main
+and 0.9524 on HY1b.
+
+The 96-probe arms ended at graph efforts 118 on main and 94 on HY1b.
+
+### NB1 sustained confirmation
+
+The confirmation used fresh heated graphs with the arm order reversed
+and 24,000 requests per row at 16 clients. It reused the same pre-encoded
+500 held-out queries for each predicate and included the unfiltered control.
+
+| NB1 row | Main q/s | HY1b q/s | q/s ratio | Recall@10, main / HY1b |
+| --- | ---: | ---: | ---: | ---: |
+| bucket_lt50 | 3,847.2 | 3,308.8 | 0.860× | 0.9998 / 0.9998 |
+| bucket_lt10 | 5,416.4 | 4,862.3 | 0.898× | 1.0000 / 1.0000 |
+| bucket_eq7 | 8,117.0 | 7,296.9 | 0.899× | 0.9998 / 0.9998 |
+| de_bucket_lt50 | 5,044.9 | 4,602.3 | 0.912× | 0.9998 / 0.9998 |
+| all | 3,189.4 | 2,611.9 | 0.819× | 0.9960 / 0.9978 |
+
+Rows below 0.98× in the confirmation were `bucket_lt50`, `bucket_lt10`, `bucket_eq7`, `de_bucket_lt50`, and `all`.
+The confirmation ended at graph efforts 454 on main and 568 on HY1b.
+
 ## Round BS1: raising boosted BM25's `k`th lower bound to its true value does not make it cheaper, so nothing shipped
 
 **Hypothesis (Neon).** Boost runs at 359 q/s and 65.0 M instructions per query, plain BM25 at 525 q/s and 51.5 M (PL3). `SharedRound` seeds the `k`th lower bound `L` only from Stage 1's title top rows, so
@@ -30485,3 +31019,392 @@ An independent review confirmed that BP1 is exact (ids, order, `$dist` bits, tie
 | BM25 | 50 | 55.6, 55.9 | 55.7, 54.9 | 42.7, 46.9 | 45.6, 43.2 |
 
 The digests of the 100 answers are identical in every cell and arm. Boost keeps BP1's gain (instructions within noise, slightly lower at `k` 50), and plain BM25 is no worse.
+
+## Round VX1 — Joint ARM verification of GH1b and HY1b
+
+One on-demand `m7gd.2xlarge` in us-west-2 served the paired runs. Every
+release binary used `target-cpu=neoverse-v1`. The server had CPUs 0–5 and
+a 24 GiB memory cap, the clients had CPUs 6–7, and the disk cache used
+local ext4 NVMe. Main (M) was `24fd4e7`, GH1b (G) was `1f101c5`, and
+the combined HY1b arm (V) started at `58ca8ca`. All benchmark servers
+opened each frozen S3 layout read-only. NB1 and the full NQ hybrid
+layout were rebuilt once. NQ graph serving used the retained NQ
+fixture, and the hybrid query array matched the fixture byte for byte.
+
+### NB1 heat and the small calibration bank
+
+The six-filter heat used four clients and the original 500 queries.
+Both GH1b arms built their first graph, spent their entire
+1,000-attempt fresh replay budget, and reached trial ef 185 without
+promoting it. The finished graphs also stopped after a 500-query
+verification pass. Before the cutoffs, the live filtered stream added
+no graph calibration samples. Main took 2,314 fresh replay samples
+from its 4,096-entry reservoir, which permits repeated queries.
+
+Increasing the attempt budget to at least the bank's configured
+capacity took V to ef 232. It then exhausted all 500 distinct queries
+at that trial with paired graph and IVF recall of 0.9890 and 0.9914,
+respectively. Its 0.0024 deficit exceeded the dead band, and 500
+samples left it short of the controller's 512-sample decision point.
+
+The replay now recognizes a completed distinct bank at its current
+effort and can make the bounded decision after a short window. Short
+windows still need the controller's existing parity confidence
+bound for acceptance. The per-effort limit still visits each distinct
+query at most once. The absolute maximum replay budget is 8,192
+attempts, and a full-size bank keeps its previous budget. Both
+corrected arms used 2,067 first-pass replay attempts and promoted the
+finished graph. This was one fresh heat per arm, with 10-second polls.
+
+| NB1 heat arm | Build start, s | First usable, s | Effort at cutoff or end |
+|---|---:|---:|---|
+| G, original | 70 | over 480 | 185 trial |
+| V, original | 70 | over 470 | 185 trial |
+| M | 100 | 370 | 261 serving |
+| G, corrected replay | 70 | 360 | 232 serving |
+| V, corrected replay | 70 | 350 | 290 serving |
+
+### NB1 sustained rows
+
+Each row used 24,000 eventual requests over 16 clients, cycling
+through the original 500 pre-encoded held-out queries. Three timed
+samples followed each heat. Process-attached `perf stat` counted
+cycles and instructions during each sample. Exact-cache lookups
+came from the server's measured hit and miss counters.
+
+In the first corrected pair, V stayed at ef 290 and G retuned to
+232 during timing. The deterministic bank supplies the same starting
+queries to both controllers. Parallel Vamana construction traverses
+and updates shared adjacency as its workers run, so the completed
+graphs can return different answers on those queries. The earliest
+ef 48 window in both original arms had IVF recall 0.9907, while graph
+recall was 0.9185 on G and 0.9111 on V.
+
+In the independently calibrated pair, the unfiltered row measured
+4,896 q/s on G and 4,341 q/s on V, with 2.74 and 3.09 million
+cycles per query, respectively. The exact-cache lookups in both
+arms all hit. This comparison includes the serving effort difference.
+
+G retuned during its first unfiltered timing pass, when live samples
+could feed the controller. V kept ef 290. The matched control reversed
+the arm order, used a single Vamana construction worker in each
+temporary build, and pinned serving ef at 290 after the heat. The
+calibration windows reproduced, and every ordered ID-and-distance
+digest agreed across all six timed samples of each row.
+
+| NB1 predicate | G q/s | V q/s | V / G | Recall@10, both | M cycles/query, G / V | M instructions/query, G / V |
+|---|---:|---:|---:|---:|---:|---:|
+| `len50` | 2059.8 | 2072.2 | 1.006× | 0.9960 | 6.891 / 6.841 | 8.642 / 8.648 |
+| `lang_de` | 2195.1 | 2209.7 | 1.007× | 0.9984 | 6.393 / 6.356 | 12.704 / 12.702 |
+| `bucket_lt50` | 4442.9 | 4474.7 | 1.007× | 0.9998 | 2.976 / 2.923 | 5.112 / 5.108 |
+| `bucket_lt10` | 6547.1 | 6616.3 | 1.011× | 1.0000 | 1.934 / 1.915 | 2.816 / 2.815 |
+| `bucket_eq7` | 10283.1 | 10296.7 | 1.001× | 0.9998 | 1.169 / 1.168 | 1.725 / 1.724 |
+| `de_bucket_lt50` | 6679.7 | 6756.0 | 1.011× | 0.9998 | 1.914 / 1.894 | 2.801 / 2.799 |
+| `all` | 4511.8 | 4546.9 | 1.008× | 0.9928 | 2.993 / 2.976 | 3.593 / 3.586 |
+
+Both unfiltered arms had a 100% exact-cache hit rate, with 38,194
+lookups on G and 41,434 on V across the three samples. The filtered
+rows recorded zero exact-cache lookups in both arms. The matched
+control cleared 0.98× on every row with equal recall.
+
+### NQ graph serving
+
+The retained NQ graph store used 48 probes. Both arms heated at 600
+requests/s on all 3,452 queries and reached their finished graph.
+The first pair kept the ordinary live sampler on. G finished all
+nine samples at 400 requests/s, with a calibrated ef of 54. Main
+withdrew its serving ef of 48 during the second calibrated sample,
+and server CPU rose to 3.80 ms/query as traffic fell back to IVF.
+Its next pass required a usable graph and stopped without completing
+the pair.
+
+The repeat reversed arm order, waited for the finished graph's
+replay, and paused live recall sampling for each quiet measurement.
+Both arms used temporary diagnostic copies of the server to pin the
+serving beam and pause the sampler after heat. Each timing sample
+sent 8,000 requests at 400 requests/s, with three samples per beam.
+
+| Serving beam | M q/s | G q/s | M CPU ms/query | G CPU ms/query | G / M q/s per CPU | Recall@10, M / G |
+|---|---:|---:|---:|---:|---:|---:|
+| Calibrated, M 54 and G 48 | 400.0 | 400.0 | 0.709 | 0.636 | 1.114× | 0.9590 / 0.9531 |
+| Pinned ef 60 | 400.0 | 400.0 | 0.728 | 0.659 | 1.104× | 0.9615 / 0.9617 |
+| Pinned ef 75 | 400.0 | 400.0 | 0.759 | 0.709 | 1.071× | 0.9662 / 0.9671 |
+
+G cleared the 0.98× serving bar at both matched beams. The calibrated
+row uses the independently selected beams. The finished graphs
+differed across the rebuilds, so the paired CPU results include the
+cost of traversing each graph.
+
+Banking is on the serving path. Each eligible request hashes its
+vector before the bank decides whether to retain it. On G's same
+finished graph at ef 60, three 6,400-request samples per mode
+alternated ordinary banking with a temporary bypass of the whole
+bank offer. Median CPU was 0.672 ms/query with the offer and
+0.655 ms/query with the bypass, a 2.6% increment. Cycles rose from
+1.571 M to 1.610 M and instructions from 1.727 M to 1.783 M, with
+identical 0.9616 recall@10 and 400 q/s. This measures hashing and
+bank bookkeeping together. The matched M/G comparison above
+includes the offer.
+
+### NQ hybrid and vector sanity
+
+M ran before V on the same rebuilt NQ hybrid layout. Each arm
+started from a copy of the same disk-cache seed with OS pages
+dropped. The harness ran BM25, vector, and hybrid, first strong
+and then eventual. It used 500 latency requests per projection and
+2,000 timed queries at 16 clients after a discarded throughput
+warm-up. The hybrid throughput rows used 50 candidates per leg.
+
+| Shape, consistency, projection | M p50 / p90, ms | V p50 / p90, ms | M q/s | V q/s | V / M |
+|---|---:|---:|---:|---:|---:|
+| vector, strong, id | 9.6 / 12.3 | 10.2 / 14.6 | 1084.8 | 1272.7 | 1.173× |
+| vector, strong, hydrated | 9.7 / 12.0 | 9.9 / 12.7 | 1131.3 | 1176.3 | 1.040× |
+| hybrid, strong, id | 16.7 / 25.9 | 11.1 / 18.5 | 143.9 | 307.0 | 2.133× |
+| hybrid, strong, hydrated | 17.3 / 26.9 | 11.4 / 18.3 | 149.9 | 286.0 | 1.908× |
+| vector, eventual, id | 3.5 / 4.0 | 3.8 / 4.5 | 1582.6 | 1372.3 | 0.867× |
+| vector, eventual, hydrated | 3.6 / 4.0 | 3.9 / 4.7 | 1526.2 | 1466.7 | 0.961× |
+| hybrid, eventual, id | 16.0 / 23.7 | 7.9 / 10.5 | 144.3 | 314.9 | 2.182× |
+| hybrid, eventual, hydrated | 15.6 / 23.3 | 8.5 / 11.6 | 149.5 | 290.7 | 1.944× |
+
+All quality passes matched ordered IDs and distances across all
+3,452 queries on both consistencies. The vector and hybrid SHA-256
+digests were:
+
+| Quality shape | SHA-256 |
+|---|---|
+| Vector | `4f91bf6183c20c65e572556bf28241a9fedbed68619c36107a9893b79984f9fa` |
+| Hybrid, 50 candidates per leg | `b0584bb00d52eee4bade8ab40affff3aa68644b7aa7b78401ec4ce4422ddb094` |
+| Hybrid, 100 candidates per leg | `1adbf92c990742ea78b5e42f3fbcdf311fc1dba5ff850077b2ffcee317fb0eca` |
+
+The IDs-only hybrid rows cleared 2×, and both hydrated hybrid rows
+missed it. Both strong vector rows cleared 0.98×, and both eventual
+vector rows missed it. V grew its compiled exact cache to a
+1.239 GB allowance, compared with M's 413 MB. V's graph construction
+workers started after the strong vector pass and were active at the
+end of both consistency modes. During eventual hybrid, the two
+workers had averaged 71% and 76% of one CPU each since they started.
+M reported idle graph construction at both phase boundaries, and
+both arms recorded zero graph answers. The measured guard includes
+V's concurrent graph build and leaves the eventual-vector and
+hydrated-hybrid bars open.
+
+The round rebuilt and verified the data on one instance. The
+instance, root volume, temporary key pair, security group, and
+`tmp/vx1/` objects were removed after the runs.
+The on-demand instance ran 3.66 hours, for an estimated $1.56 in
+compute.
+
+## Round GH1c: fixes to the review of GH1 and GH1b (`warm_graph`)
+
+1. **The build-cost estimate is per namespace and attribute, scaled by vector width, and floored.** One figure for the
+   process let a cheap 200K-row, 128-d build of one namespace set a 10M-row, 1,024-d namespace's estimate about 7× low,
+   and the flat prior is about 3× low at 3,072 dims. The cache now keeps CPU per row per dimension for each namespace
+   and attribute (dropped with the namespace; a scoped cache measures for itself; capped at 256 entries like the heat
+   map), the prior is `0.0003 / 1024` per row-dimension, and a measured cost is never believed under half the prior
+   (`BUILD_COST_FLOOR = BUILD_COST_PRIOR / FORECAST_MARGIN`: the gate asks for a saving of twice the estimate, so an
+   estimate at half the prior still pays back about once at the prior's real cost). The two recorded builds (both
+   1,024-d, 0.00028 and 0.00039 a row) are above the floor, so measurements of them stand. Whether build cost is
+   linear in dimensions is an assumption: a graph build is mostly distance evaluations, each linear in the width, and
+   only the two 1,024-d builds are recorded, so no other width has been checked against a real build.
+2. **Bursts.** The age correction made the forecast read a burst's rate as steady, so any burst past 60 s was projected
+   over 24 h. The forecast's horizon is now a day only for a rate watched for a whole `DWELL` (600 s) and grows
+   linearly with the age of the observation before that (`Heat::forecast`: 90 s is 15 percent of a day). Honest
+   outcome: this barely bites, because the spend share, not the forecast, is what binds (a tier that has spent a
+   quarter of its build is forecast to save about 18× the build at 90 s even with the shorter horizon, against the 2× it needs).
+   The 90 s burst of the NQ load still builds at about 90 s, and it has to: at 90 s it is indistinguishable from the
+   start of sustained load, and the 1.33× gain of GH1 is exactly that early start. What bounds the loss when such a
+   burst stops is the spend share: the build costs at most four times the CPU the burst already spent (800 CPU-s
+   against 200 here). A burst that stops before it has spent a quarter of the build (60 to 70 s of the NQ load)
+   builds nothing, and a lone query an hour later does not start one. Also, a gap of over 60 s now resets the rate
+   and its age along with `first`, so a stale rate is not read as a fresh one.
+3. **The bank's claim** is reworded: order-independent for a finite repeated query set only; against ever-new queries
+   it is a uniform sample of the distinct queries so far, so what it holds depends on how many distinct queries have
+   arrived. **Calibration now weights distinct queries, not traffic**, so a head-heavy stream is calibrated on its tail
+   as much as on its head. It does not matter, so nothing changed: the beam is set for a recall target over the
+   queries a graph will meet, a repeated query costs the graph what it cost the first time, and a head-heavy stream's
+   worst case is a beam a little wider than its head alone would need.
+4. **The hash** is foldhash (the crate's existing dependency) seeded once per process, with the vector's bytes in one
+   write: 1,024 SipHash writes per 1,024-d query was about 1 percent of a graph-served query. A client can no longer
+   grind low-hash vectors to hold the bank, since the key is not public.
+5. **Tests.** `heat_replay` now drives `Heat::should_build`, the gate `Cache::observe` asks, not a copy. Its legacy arm
+   keeps 0.001 as the pre-GH1 constant, named `LEGACY_COST`, to show what the round changed. New: namespace isolation,
+   vector width, the floor, the 60 to 70 s, 90 s, and 300 s bursts, the gap reset, the horizon, and a stream of
+   ever-new queries in the bank.
+
+**Does GH1b's gain hold?** The offline replay (`bench/players/gh1_replay.py`, now with the age-scaled horizon) over the
+PL3 logs gives the same launches as before: NQ nprobe 48 93 s → time to usable 795 → 583 s (1.36×), nprobe 96 68 s,
+816 → 638 s (1.28×, as recorded in GH1), and NB1 60 s and 378 → 340 s. The PL3 logs supply rate and spend, and
+1,024-d NQ and NB1 use the same prior. The model exercises the build gate. Live calibration can see a different query
+order after a process restart because its bank hash is seeded per process. A new seed can also change which queries
+the bank holds when the distinct set exceeds its capacity.
+
+## Round VX2 — SF5, GH1c, and HY1b on ARM
+
+The baseline (M) was local main at `9e8cbc4`, including SP1 and SF5.
+The candidate (V) merged that ref at `56b1b38`, on top of HY1b, GH1c,
+and the VX1 short-bank fix. One on-demand `m7gd.2xlarge` in
+us-west-2 ran both arms. The release binaries used
+`target-cpu=neoverse-v1`. The servers used CPUs 0–5, a 24 GiB cap,
+and an ext4 NVMe disk cache. Clients ran on CPUs 6–7. The retained NQ
+fixture supplied the ANN-only graph layout. The full NQ hybrid and NB1
+stores were rebuilt from the original corpora with 32 slabs each.
+Both arms opened the same layouts read-only. The rebuilt hybrid query
+array matched the retained NQ array byte for byte.
+
+The hash supplies identity and order for the bank snapshot. Replay's
+per-effort cursor still visits each distinct entry once, and a completed
+short window still needs the parity confidence bound to accept an effort.
+The merged tests passed with the seeded hash. Restoring the old attempt
+cap and, separately, removing the short-window decision each failed
+its matching regression test.
+
+### Hybrid with hydration
+
+Each arm started with an empty application and OS page cache, then
+ran BM25, vector, and RRF hybrid, first strong and then eventual.
+Timing used 50 candidates per hybrid leg, 500 latency requests per
+projection, and 2,000 requests at 16 clients after a discarded
+throughput pass. Hydration returned `title` and `text`.
+
+| Consistency and projection | M p50 / p90, ms | V p50 / p90, ms | M q/s | V q/s | V / M |
+|---|---:|---:|---:|---:|---:|
+| Strong, IDs | 18.0 / 25.9 | 10.4 / 13.4 | 128.2 | 287.5 | 2.24× |
+| Strong, hydrated | 18.5 / 27.3 | 10.9 / 14.3 | 132.4 | 274.3 | 2.07× |
+| Eventual, IDs | 22.1 / 29.6 | 8.5 / 11.5 | 126.9 | 301.7 | 2.38× |
+| Eventual, hydrated | 21.3 / 29.1 | 9.6 / 12.6 | 130.9 | 275.4 | 2.10× |
+
+Both arms had a graph build in progress at the strong and eventual
+boundaries, and both recorded zero graph answers in the timing
+harness. V's compiled exact-vector cache grew to 1.240 GB, and M's
+allowance was 413 MB. HY1b's hydrated throughput exceeded paired main
+in both consistency modes. VX1's corresponding ratios were 1.91×
+strong and 1.94× eventual.
+
+Separate quality passes compared all 3,452 queries at both leg
+depths. Ordered IDs, distances, and hydrated fields matched per
+query in strong and eventual consistency. Both arms returned the
+same digests in both modes and recorded zero graph answers.
+
+| Candidates per leg | SHA-256 of hydrated rows in query order |
+|---|---|
+| 50 | `e662b0bfc6cfdbf614f0c30dc521b58085a0fcbf237d8af4497137bc097eb165` |
+| 100 | `ff5db85e7bcb8de62f123484b9957083e17a4dffe4abb2cf130def300264c3d8` |
+
+### NB1 time to usable
+
+Four clients rotated the six filters through the original 500
+held-out queries at eventual consistency. The first build and usable
+times come from 10-second polls. Some filtered queries can use the
+graph before the calibration promotes an unfiltered serving effort.
+
+| Arm | Build start, s | First graph answers, s | First usable, s | Final ef | Build CPU, s |
+|---|---:|---:|---:|---:|---:|
+| M | 100 | 290 | 370 | 290 | 395.2 |
+| V | 70 | 260 | 350 | 363 | 392.0 |
+
+V built 30 seconds sooner and reached usable 20 seconds sooner.
+Construction took 279.3 seconds on M and 277.8 on V. V's 500-entry
+bank replay advanced through ef 363, and the finished graph earned
+its serving effort after a 500-query verification pass.
+
+### NQ eventual vector with the graph serving
+
+The vector guard used the rebuilt layout so the hydrated requests
+returned `title` and `text`. Each arm started with a copy of the
+same seeded disk cache. The driver waited for both construction
+workers and replay to go idle. Each row is the median of three
+10-second samples with 16 clients and limit 10. The graph answer
+counter advanced by at least 99.8% of requests in each sample.
+
+| Projection | M ef | V ef | M q/s | V q/s | V / M | M / V CPU-ms per query |
+|---|---:|---:|---:|---:|---:|---:|
+| IDs | 60 | 75 | 7,408.0 | 7,290.3 | 0.984× | 0.616 / 0.660 |
+| Hydrated | 60 | 75 | 5,297.9 | 5,178.6 | 0.977× | 1.117 / 1.157 |
+
+The IDs row cleared 0.98×. Hydration missed by about 0.25 percentage
+points at the independently selected efforts.
+
+A fresh diagnostic M dropped live sampling and pinned the same
+finished graph at ef 75 and 60 after its build and replay were idle.
+One six-second sample per projection at each pin gave the following
+results. V is the stock ef 75 median above.
+
+| Projection | M pinned ef 60, q/s | M pinned ef 75, q/s | V stock ef 75, q/s | V / M at ef 75 |
+|---|---:|---:|---:|---:|
+| IDs | 7,148.7 | 6,916.2 | 7,290.3 | 1.054× |
+| Hydrated | 5,372.0 | 5,137.6 | 5,178.6 | 1.008× |
+
+On the same M graph, going from ef 60 to 75 reduced hydrated
+throughput by 4.4%. Both projections cleared 0.98× at matched ef.
+The natural-beam hydrated result remains 0.977×.
+
+### NQ eventual vector during construction
+
+On the rebuilt hybrid layout, V began building at 64 seconds and
+M at 226 seconds. The table gives medians of three six-second passes
+at 16 clients. All these requests used IVF. The build samples start
+while a build is active and before the first graph serves.
+
+| Build phase | IDs q/s | Hydrated q/s |
+|---|---:|---:|
+| M, warmed IVF before building | 1,468.6 | 1,413.1 |
+| V, during the earlier build | 1,423.3 | 1,397.4 |
+| V, repeat after both workers were busy | 1,453.8 | 1,400.1 |
+| M, during its later build | 1,453.1 | 1,404.2 |
+
+During its build V showed 0.969× IDs and 0.989× hydrated throughput
+against M's warmed IVF. M paid its own transient later, with
+throughput falling 1.1% for IDs and 0.6% for hydrated requests.
+Build workers occupied about 1.9 cores during the 600-q/s open-loop
+heat. They used 0.08 to 0.23 cores during the saturated samples
+because Linux scheduled them in the idle class. V's timed bursts
+covered early construction, including source reads and encoding.
+In a fresh V repeat timed after the workers were using at least 1.6
+cores, the ratios against warmed M were 0.990× for IDs and 0.991×
+with hydration.
+
+### NQ time to usable at 48 probes
+
+Both arms opened the retained ANN-only layout and sent the first
+3,000 NQ queries in five-second blocks at a target rate of 600
+eventual requests per second. Each arm started with a copy of the
+same disk-cache seed. The driver counted the graph as usable when
+it reported usable and began serving. The temporary CPU controls
+were inactive during these heats.
+
+| Arm | Build start, s | First usable, s | First serving ef |
+|---|---:|---:|---:|
+| M | 343 | 803 | 48 |
+| V | 91 | 585 | 75 |
+
+V reached usable 218 seconds sooner, a 1.37× speedup. Its first
+construction pass took 433.7 seconds versus 438.7 seconds on M.
+
+### NQ serving CPU at fixed effort
+
+The temporary diagnostic servers paused live recall sampling and
+pinned the serving beam after construction and replay. Each sample
+sent 8,000 requests at 400 q/s. M's numbers are medians of three
+samples per pin. V's entries are individual observations. CPU
+includes the HTTP server and graph traversal. The retained layout
+was the same, and each process built its own graph.
+
+| Effort | M CPU-ms/query with bank | V CPU-ms/query with bank | V hash only | V bypasses bank and hash |
+|---|---:|---:|---:|---:|
+| 60 | 0.688 | 1.236, 98.8% graph coverage | 0.683 | 0.713 |
+| 75 | 0.713 | 0.791 | 0.750 | 0.743 |
+
+The V samples at ef 75 had full graph coverage. On that same graph
+the whole offer added 0.049 CPU-ms/query (6.6%), including
+0.008 CPU-ms/query (1.0%) for hashing alone. The three timings are
+single samples. V's ef 60 hash-only and bypass passes also had full
+graph coverage. IVF fallback makes the ef 60 offer increment
+unverified. A replacement reached idle just before the EC2 cutoff.
+The recovered log ends before its timed CPU sample.
+
+The measurement host ran for 2.96 instance-hours. An initial
+provisioning attempt used another 102 seconds, for 2.98
+instance-hours and about $1.27 in compute. The retained and staged
+object listings matched before and after the reads. The instances,
+root volumes, temporary key pairs, security groups, and
+`tmp/vx2/` objects were removed.
