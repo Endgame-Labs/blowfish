@@ -1284,6 +1284,56 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+    #[test]
+    fn block_sparse_masks_preserve_mixed_term_scores(
+        windows in 33usize..39,
+        tail in 3usize..bf_text::WINDOW,
+        k1 in 0.01f32..8.0,
+        b in 0.0f32..=1.0,
+        phase in 0usize..6,
+        stride in 3usize..19,
+    ) {
+        let params = FtsParams { k1, b, ..FtsParams::default() };
+        // With more than 32 full windows, the ubiquitous term has more than 32 posting
+        // blocks. The rarer terms have short lists and share some windows and rows.
+        let rows = windows * bf_text::WINDOW + tail;
+        let docs: Vec<_> = (0..rows).map(|row| {
+            let mut words = vec!["common"];
+            if row.is_multiple_of(stride) { words.extend(["rare", "rare"]); }
+            if (row + phase) % 23 <= 2 { words.push("other"); }
+            words.extend(std::iter::repeat_n("filler", row % 21));
+            words.into_iter().enumerate().map(|(i, word)| Token::new(word, i as u32)).collect()
+        }).collect();
+        let reader = open(build(&docs, false, params.tokenizer));
+        let stats = CorpusStats::from_documents(&docs);
+        let query = Query::new(tokenize("common rare other common", &params), false);
+        let allowed: RoaringBitmap = (0..rows).filter(|&row| {
+            let window = row / bf_text::WINDOW;
+            if window == windows {
+                row % bf_text::WINDOW < tail / 2
+            } else {
+                !(window + phase).is_multiple_of(3) && !(row + phase).is_multiple_of(5)
+            }
+        }).map(|row| row as u32).collect();
+        for k in [10, 50] {
+            let actual = block_on(reader.search_prefetched(&query, &stats, &params, k, Some(&allowed))).unwrap();
+            let reference = expected(&docs, &query, &stats, &params, k, Some(&allowed));
+            prop_assert_eq!(actual.len(), reference.len());
+            for (actual, reference) in actual.iter().zip(reference) {
+                prop_assert_eq!((actual.row, actual.score.to_bits()), (reference.row, reference.score.to_bits()));
+            }
+        }
+        // The second search has admitted the ubiquitous term's dense array.
+        prop_assert!(reader.dense_arrays().0 > 0);
+        let bounds = block_on(reader.window_bounds(&query, &stats, &params)).unwrap();
+        for (row, doc) in docs.iter().enumerate() {
+            prop_assert!(bounds[row / bf_text::WINDOW] >= f64::from(score_document(doc, &query, &stats, &params)));
+        }
+    }
+}
+
 #[test]
 fn dense_frequency_arrays_preserve_score_bits_and_respect_the_budget() {
     let params = FtsParams::default();
