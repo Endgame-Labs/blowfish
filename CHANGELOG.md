@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Staged BM25 prunes eligible numeric boosts with exact popularity ceilings for physical windows and virtual bands. A segment keeps its popularity layout in memory, capped at a quarter of the 8 MiB bound budget and kept when a write changes corpus statistics, and the per-term maxima share the existing bound cache. The term-skipping gate also applies to plain staged BM25. Exact scores use the original summation order.
+
 ## [0.1.146] - 2026-12-06
 
 ### Changed

@@ -1548,6 +1548,7 @@ fn sum_clauses<'a>(
             .map(|(filter, weights)| sum_text::Bonus { filter, weights })
             .collect(),
         docs: shape.docs,
+        pair_doc: shape.expr.pair_with_doc(),
         expr: shape.expr,
         decreasing: shape.decreasing,
         dist: shape.dist,
