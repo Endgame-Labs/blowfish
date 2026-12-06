@@ -164,6 +164,7 @@ async fn execute_body(
     .shared();
     let outer = Outer::of(request);
     let mut candidates = result_state(state);
+    let fork_ann = outer.cpu_shares > 1 && !store.has_mapped_reads() && crate::fan_out();
     // Subqueries (for example the ANN and BM25 halves of a hybrid query) read independent
     // files, so they run concurrently. Results merge in request order.
     let parts = futures::future::try_join_all(
@@ -174,7 +175,37 @@ async fn execute_body(
             .iter()
             .map(|q| {
                 let statistics = statistics.clone();
+                // Submit the ANN leg before polling the text leg, whose reader setup can
+                // do substantial decode work without yielding. Both retain one snapshot.
+                let ann = if fork_ann
+                    && matches!(q.rank_by, Some(RankBy::Vector { exact: false, .. }))
+                    && let Some(context) = crate::read_cache::context()
+                {
+                    let (store, state, q, config) =
+                        (store.clone(), state.clone(), q.clone(), config.clone());
+                    Some(crate::query_worker::block_on_owned(
+                        crate::query_worker::shared_runtime(),
+                        async move {
+                            crate::warm_graph::measure_cpu(
+                                context.cpu_nanos.clone(),
+                                crate::read_cache::scope(
+                                    context,
+                                    prepare(&store, &state, &q, &config, force_exact, outer),
+                                ),
+                            )
+                            .await
+                        },
+                    ))
+                } else {
+                    None
+                };
                 async move {
+                    if let Some(ann) = ann {
+                        return ann
+                            .await
+                            .map_err(segment::index_error)?
+                            .ok_or_else(|| ApiError::new(503, "server is shutting down"))?;
+                    }
                     let mut text = Vec::new();
                     if let Some(rank) = &q.rank_by {
                         text_clauses(rank, &mut text);
@@ -1020,7 +1051,7 @@ fn text_ids_only(q: &QueryRequest, outer: Outer) -> bool {
     (matches!(q.rank_by, Some(RankBy::Bm25 { .. })) || max_of_text(q.rank_by.as_ref()))
         && ids_response(q, outer)
 }
-/// What the request around a leg needs from the leg's candidate documents. A single query is its
+/// What the request around a leg needs for projection and CPU scheduling. A single query is its
 /// own request. A multi-query request's top-level merge (`rerank_by` with `limit.per`) reads
 /// attributes of every candidate, which no leg's own projection names.
 #[derive(Clone, Copy)]
@@ -1029,6 +1060,8 @@ pub(crate) struct Outer {
     pub(crate) narrow: bool,
     /// The outer merge groups rows by attributes read from the candidate documents.
     pub(crate) groups: bool,
+    /// Number of legs sharing cores with an ANN query.
+    cpu_shares: usize,
 }
 impl Outer {
     pub(crate) fn of(request: &QueryRequest) -> Self {
@@ -1036,6 +1069,14 @@ impl Outer {
         Self {
             narrow: !multi,
             groups: multi && request.limit.as_ref().and_then(Limit::per).is_some(),
+            cpu_shares: request
+                .queries
+                .as_ref()
+                .filter(|legs| {
+                    legs.iter()
+                        .any(|leg| matches!(leg.rank_by, Some(RankBy::Vector { exact: false, .. })))
+                })
+                .map_or(1, Vec::len),
         }
     }
 }
@@ -1586,6 +1627,7 @@ async fn sum_finish(
     columns: &BTreeSet<String>,
     threshold: Option<&Floors>,
     parallel: bool,
+    outer: Outer,
     declined: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     out: NamespaceState,
 ) -> Result<NamespaceState, ApiError> {
@@ -1641,6 +1683,19 @@ async fn sum_finish(
     if staged {
         n = sum_text::first_shared_list(k);
     }
+    // ANN and BM25 contend for cores while independently fetching and decoding
+    // remote data. Give the text round one share of the query's compute capacity.
+    let threads = if parallel {
+        let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+        let shares = if store.has_mapped_reads() {
+            1
+        } else {
+            outer.cpu_shares
+        };
+        cpus.div_ceil(shares).min(segments.len()).max(1)
+    } else {
+        1
+    };
     let mut round = 0;
     let started = std::time::Instant::now();
     while let Some(list) = n {
@@ -1661,6 +1716,7 @@ async fn sum_finish(
                 k,
                 round > 0,
                 shared.then_some(&tail),
+                threads,
             )
             .await?
         } else if shared {
@@ -1790,6 +1846,7 @@ async fn sum_finish(
 /// thread, their CPU across threads). Costs are charged to the query as on the worker pool.
 /// A `shared` round is one fan-out whose segments meet at the barriers of a `SharedRound`; every
 /// segment is driven at once (a thread drives its share of them together).
+#[allow(clippy::too_many_arguments)]
 async fn parallel_round(
     segments: &std::sync::Arc<Vec<sum_text::SegmentSum>>,
     skeleton: &std::sync::Arc<NamespaceState>,
@@ -1798,6 +1855,7 @@ async fn parallel_round(
     k: usize,
     streams: bool,
     shared: Option<&Vec<(Id, f64)>>,
+    threads: usize,
 ) -> Result<Vec<Option<sum_text::Candidates>>, ApiError> {
     let context = crate::read_cache::context().expect("parallel rounds run under a read context");
     let permit = context
@@ -1812,10 +1870,6 @@ async fn parallel_round(
     // I/O overlaps within a thread, their CPU across threads.
     let _permit = permit;
     let runtime = crate::query_worker::shared_runtime();
-    let threads = std::thread::available_parallelism()
-        .map_or(2, |n| n.get())
-        .min(segments.len())
-        .max(1);
     let q = std::sync::Arc::new(q.clone());
     // A staged round is one `SharedRound` that every share's segments meet at.
     let round = shared.map(|tail| {
@@ -2073,7 +2127,7 @@ async fn prepare_scalar(
     if let Some(plan) = sum_plan {
         let started = std::time::Instant::now();
         out = sum_finish(
-            store, state, q, &clauses, plan, k, &columns, threshold, parallel, declined, out,
+            store, state, q, &clauses, plan, k, &columns, threshold, parallel, outer, declined, out,
         )
         .await?;
         crate::ann::stage(started, "bm25 sum lists+hydrate");
@@ -2179,7 +2233,8 @@ mod rank_key_tests {
                     &none,
                     Outer {
                         narrow,
-                        groups: false
+                        groups: false,
+                        cpu_shares: 1,
                     }
                 )
                 .is_empty()
@@ -2190,7 +2245,8 @@ mod rank_key_tests {
                     &default,
                     Outer {
                         narrow,
-                        groups: false
+                        groups: false,
+                        cpu_shares: 1,
                     }
                 )
                 .is_empty()
@@ -2201,7 +2257,8 @@ mod rank_key_tests {
                     &default,
                     Outer {
                         narrow,
-                        groups: false
+                        groups: false,
+                        cpu_shares: 1,
                     }
                 ),
                 projection_columns(
@@ -2209,7 +2266,8 @@ mod rank_key_tests {
                     &named,
                     Outer {
                         narrow,
-                        groups: false
+                        groups: false,
+                        cpu_shares: 1,
                     }
                 )
             );
@@ -2221,7 +2279,8 @@ mod rank_key_tests {
                 &named,
                 Outer {
                     narrow: true,
-                    groups: false
+                    groups: false,
+                    cpu_shares: 1,
                 }
             ),
             BTreeSet::from(["text".into()])

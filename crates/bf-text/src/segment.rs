@@ -248,19 +248,38 @@ impl DenseFrequencies {
     fn frontiers(&mut self, lengths: &[u32]) {
         let mut start = Vec::with_capacity(self.values.len().div_ceil(BLOCK) + 1);
         let mut points = Vec::new();
-        let mut window = Vec::with_capacity(BLOCK);
+        let mut minimum_length = [u32::MAX; u8::MAX as usize];
+        let mut overflow = Vec::new();
         for (w, rows) in self.values.chunks(BLOCK).enumerate() {
             start.push(points.len() as u32);
-            window.clear();
-            for (i, &tf) in rows.iter().enumerate() {
-                if tf != 0 {
-                    let row = w * BLOCK + i;
-                    window.push((self.get(row as u32), lengths[row]));
+            let base = w * BLOCK;
+            let mut highest = 0;
+            for (i, (&tf, &length)) in rows
+                .iter()
+                .zip(&lengths[base..base + rows.len()])
+                .enumerate()
+            {
+                match tf {
+                    0 => {}
+                    u8::MAX => overflow.push((self.get((base + i) as u32), length)),
+                    _ => {
+                        let tf = usize::from(tf);
+                        minimum_length[tf] = minimum_length[tf].min(length);
+                        highest = highest.max(tf);
+                    }
                 }
             }
-            window.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            // One length per ordinary frequency can affect the frontier. Only frequencies
+            // that overflow the byte array need a sort.
+            overflow.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let ordinary = minimum_length[..=highest]
+                .iter_mut()
+                .enumerate()
+                .skip(1)
+                .rev()
+                .map(|(tf, length)| (tf as u32, std::mem::replace(length, u32::MAX)));
             let mut shortest = u32::MAX;
-            for &(tf, length) in &window {
+            for (tf, length) in overflow.drain(..).chain(ordinary) {
                 if length < shortest {
                     shortest = length;
                     points.push((tf, length));
@@ -5091,6 +5110,38 @@ mod posting_cache_tests {
             }
             assert!(saturation.bound_bytes() <= Saturation::MAX_BOUND_BYTES);
         });
+    }
+
+    #[test]
+    fn dense_frontier_groups_equal_frequencies_within_each_window() {
+        let mut values = vec![0; BLOCK + 3];
+        let mut lengths = vec![0; BLOCK + 3];
+        values[..8].copy_from_slice(&[2, 2, 1, 3, 4, 255, 255, 255]);
+        lengths[..8].copy_from_slice(&[10, 7, 7, 8, 9, 60, 60, 40]);
+        values[BLOCK..].copy_from_slice(&[2, 2, 1]);
+        lengths[BLOCK..].copy_from_slice(&[15, 14, 13]);
+        let mut dense = DenseFrequencies {
+            values: values.into(),
+            overflow: vec![(5, 255), (6, 300), (7, 256)].into(),
+            frontier_start: Box::default(),
+            frontier: Box::default(),
+            bounds: Default::default(),
+        };
+
+        dense.frontiers(&lengths);
+        assert_eq!(&*dense.frontier_start, &[0, 5, 7]);
+        assert_eq!(
+            &*dense.frontier,
+            &[
+                (300, 60),
+                (256, 40),
+                (4, 9),
+                (3, 8),
+                (2, 7),
+                (2, 14),
+                (1, 13)
+            ]
+        );
     }
 
     #[test]
