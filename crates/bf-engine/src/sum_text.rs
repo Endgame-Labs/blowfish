@@ -1428,21 +1428,21 @@ impl SegmentSum {
         }
         // A short dictionary also gives the value of every other row in the union (the rows another
         // term listed), so those rows need no column read either.
-        for j in 0..plan.docs.len() {
-            let Some(codes) = &self.codes[j] else {
+        for (j, (codes, known)) in self.codes.iter().zip(known.iter_mut()).enumerate() {
+            let Some(codes) = codes else {
                 continue;
             };
-            if known[j].len() == union.len() as usize {
+            if known.len() == union.len() as usize {
                 continue;
             }
             for row in &union {
-                if known[j].contains_key(&row) {
+                if known.contains_key(&row) {
                     continue;
                 }
                 if let Some(&code) = codes.codes.get(row as usize)
                     && let Some(score) = self.entry_score(state, plan, j, usize::from(code))?
                 {
-                    known[j].insert(row, score);
+                    known.insert(row, score);
                 }
             }
         }
