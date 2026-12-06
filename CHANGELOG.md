@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.141] - 2026-12-05
+
 ### Fixed
 
 - A cancelled cold decode or scan step of an ANN query (a lost speculative copy or a dropped request) now ends at its next await and frees its worker permit, instead of running on detached. If the runtime was dropped while such a step waited on a timer, it could panic with "being shutdown".
@@ -1024,7 +1026,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.140...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.141...HEAD
+[0.1.141]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.141
 [0.1.140]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.140
 [0.1.139]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.139
 [0.1.138]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.138
