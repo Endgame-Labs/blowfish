@@ -6,8 +6,14 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
+- **Hybrid ANN keeps a separate exact-vector working set for wider shortlists.** Sparse compiled tiers reserve space on demand, account for outstanding views, and preserve the general-cache share as they grow. Hydrated NQ throughput rose 2.07× with strong consistency and 2.10× with eventual consistency. See [Round VX2](docs/benchmarks.md#round-vx2--sf5-gh1c-and-hy1b-on-arm).
+- **Warm graphs can start building sooner.** The gate estimates CPU per row per dimension from the last build for the same namespace and attribute, with a floor of half the prior. The forecast horizon grows with the age of the observed query rate. On the ARM comparison, the NQ graph reached usable in 585 seconds versus 803 seconds on main. See [Round VX2](docs/benchmarks.md#round-vx2--sf5-gh1c-and-hy1b-on-arm).
 - **Boosted BM25 (`Sum` of two BM25 clauses and a `Product` of an attribute) reads each row's attribute value from a per-segment table of dictionary entries (two bytes per row, counted in the decoded cache), not 100 dictionary-bitmap intersections and 100 scorer calls per segment.** On the local NQ text store it takes 1.24 times fewer instructions per query at `k` 10 and 1.15 times at `k` 50, with identical answers; plain BM25 is unchanged. See [Round BP1](docs/benchmarks.md#round-bp1-boosted-bm25s-extra-time-was-popularity-reads-not-scoring-fixing-them-gives-123-times-fewer-instructions-at-k-10-and-115-times-at-k-50-and-the-rest-is-the-popularity-bound).
 - **Plain and boosted BM25 do 4 to 12 percent fewer instructions per query: the stored text configuration is compared before it is parsed (it was parsed twice per segment and clause), segment readers no longer copy the manifest's chunk indexes, score lookups use a sorted list in place of a hash map, window bounds are computed in one `f64` pass, and a search of a mask's rows skips windows with none of its rows.** On the local NQ text store at 16 clients (paired, four server starts): plain BM25 41.8 to 36.7 M instructions at `k` 10 and 55.8 to 51.0 at `k` 50, boost 47.3 to 42.3 and 86.7 to 83.0; ids and `$dist` identical on 1,500 queries at `k` 1, 10, 50, and 100. Cycles and q/s did not move beyond noise.
+
+### Fixed
+
+- **Warm-graph calibration replays distinct queries in hash order.** The bank samples with a process-seeded hash and hashes each vector in one write. A short bank can replay across more candidate beams and make a decision after one distinct pass at a beam. Acceptance of a short window still requires the recall confidence bound. See [Round VX1](docs/benchmarks.md#round-vx1--joint-arm-verification-of-gh1b-and-hy1b).
 
 ## [0.1.138] - 2026-12-05
 

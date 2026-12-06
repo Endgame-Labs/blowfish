@@ -1,0 +1,11 @@
+calibrated (no pin)
+{"mode": "closed", "qps": 1133.4, "recall10": 0.95425}
+{"mode": "measure", "rate": 400.0, "n": 12005, "achieved_qps": 400.0, "recall10": 0.95434, "p50_ms": 1.46, "p90_ms": 1.86, "p99_ms": 3.47, "cpu_ms_per_query": 4.251}
+pinned ef 60
+{"mode": "perquery", "n": 3452, "recall10": 0.96309}
+{"mode": "closed", "qps": 1182.0, "recall10": 0.96312}
+{"mode": "measure", "rate": 400.0, "n": 12004, "achieved_qps": 400.0, "recall10": 0.96326, "p50_ms": 1.43, "p90_ms": 1.58, "p99_ms": 1.78, "cpu_ms_per_query": 1.524}
+pinned ef 75
+{"mode": "perquery", "n": 3452, "recall10": 0.9686}
+{"mode": "closed", "qps": 1185.6, "recall10": 0.96861}
+{"mode": "measure", "rate": 400.0, "n": 12005, "achieved_qps": 400.0, "recall10": 0.96876, "p50_ms": 1.47, "p90_ms": 1.64, "p99_ms": 1.85, "cpu_ms_per_query": 1.559}

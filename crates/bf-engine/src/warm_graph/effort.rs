@@ -125,14 +125,24 @@ impl Effort {
     /// through about one window in eight, and a margin of half the radius did not stop the M4 delta
     /// store accepting effort 90 on a window of 0.9670 against 0.9615 and serving recall 0.958
     /// against IVF's 0.9608 (Round G32). Every step down repeats the draw.
-    fn proves_parity(&self, g: f64, i: f64) -> bool {
-        if !self.validated || g >= 0.999 {
+    fn proves_parity(&self, g: f64, i: f64, full_window: bool) -> bool {
+        if full_window && (!self.validated || g >= 0.999) {
             return true;
         }
         let (_, _, lower, _) = self.statistics();
         g >= i && lower > -0.002
     }
     pub fn observe(&mut self, graph: f64, ivf: f64) -> Update {
+        self.observe_with_bank(graph, ivf, None)
+    }
+    /// The last attempt over a distinct replay bank can end a short trial window if every
+    /// query fed the same effort. Require the measured parity bound for any such acceptance.
+    pub fn observe_with_bank(
+        &mut self,
+        graph: f64,
+        ivf: f64,
+        bank_end: Option<(usize, usize)>,
+    ) -> Update {
         let previous = self.serving;
         let before = self.trial;
         let mut exhausted = false;
@@ -144,6 +154,8 @@ impl Effort {
             }
         }
         if self.len() >= FIRST {
+            let full_window = self.len() == WINDOW;
+            let observation_limit = full_window || bank_end == Some((self.trial, self.len()));
             let (g, i, lower, upper) = self.bounds(self.z());
             // Increase only with evidence of inferiority, or a deficit beyond the dead band at
             // the bounded observation limit. A noisy eight-query window cannot ratchet effort.
@@ -156,7 +168,7 @@ impl Effort {
                 let (_, _, lo, up) = self.statistics();
                 (up - lo) / 8.
             };
-            if upper < 0. || (self.len() == WINDOW && g - i < -band) {
+            if upper < 0. || (observation_limit && g - i < -band) {
                 self.bad = self.bad.max(self.trial);
                 if upper < 0. && self.serving == Some(self.trial) {
                     self.serving = None;
@@ -172,14 +184,16 @@ impl Effort {
                 } else {
                     self.trial = (self.trial * 5).div_ceil(4).min(MAX);
                 }
-            } else if lower > 0. || (self.len() == WINDOW && g >= i && self.proves_parity(g, i)) {
-                // Accept on a positive lower bound, or on a full window with no deficit. A
-                // shorter window's mean alone is too noisy: at 150 queries the interval is
-                // about +-0.022, and a 0.015 deficit passed on luck (Round G26).
+            } else if lower > 0.
+                || (observation_limit && g >= i && self.proves_parity(g, i, full_window))
+            {
+                // Accept on a positive lower bound, or when the completed window proves parity.
+                // A short bank's mean alone is too noisy: at 150 queries the interval is about
+                // +-0.022, and a 0.015 deficit passed on luck (Round G26).
                 // Preserve a validated serving effort while cheaper trials explore below it.
                 self.serving = Some(self.trial);
                 self.validated = true;
-                if self.len() == WINDOW && lower > 0. {
+                if full_window && lower > 0. {
                     self.bad = 0; // Revisit an old lower bound after sustained excess quality.
                 }
                 self.trial = self.lower();
