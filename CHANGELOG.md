@@ -6,6 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
+- Mixed-term BM25 uses compact saturation maxima to reject windows before computing exact bounds. On paired ARM NQ runs, plain BM25 throughput rose 23% at `k=10` and 6% at `k=50`. Boost throughput at `k=50` stayed level, and all ordered IDs and `$dist` bits matched.
 - Masked BM25 finds occupied scoring windows with one bitmap seek per window.
 
 ## [0.1.141] - 2026-12-05

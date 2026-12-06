@@ -31576,3 +31576,94 @@ Every ordered ID and `$dist` digest matched on ARM. Plain BM25 used 1.21× and 1
 ### Verdict
 
 The compact cache fit the budget. The experiments stayed below the 1.25× performance bar at the two plain BM25 limits. Queue counts show why `k=50` was harder. The per-term maxima lost co-occurrence information, and even the deferred group masks queued about 1,270 more windows per query than the baseline. The branch keeps the BM2 review fixes. `ObjectReader.file` documents which manifest fields it carries, the masked search seeks to the next occupied window, and the tests cover block-sparse masks, partial final windows, and dense bounds with randomized normalization.
+
+## Round BM4: compact BM25 prefilter with exact window ordering
+
+A mixed-term BM25 search with a floor can reject windows using compact per-term
+saturation maxima. Surviving windows get the existing exact small-term row sums,
+which determine the window order. Refinement visits each small term's occupied
+live windows and saves the exact posting scores. The scorer adds them in dictionary
+order to preserve the sequence of `f32` additions.
+
+Each window spans 128 rows. The dense encoding uses one byte per window. The sparse
+encoding uses three bytes per occupied window, including a two-byte ordinal, and
+is used when those ordinals fit and its payload is smaller. The quantization unit
+is the saturation ceiling divided by 255, widened upward, and encoding checks the
+decoded value against the exact maximum. Maxima belong to the current normalization
+table. Compact maxima and exact frame maxima can each use up to 4 MiB of the 8 MiB
+per-reader budget. Exact term summaries borrow the remaining space and are rebuilt
+from the frames if that space is reclaimed. Admission charges payload bytes, four
+key/value/control-byte slots per map entry, a padded control group, two Arc reference
+counts, and alignment. Exact posting scores are query-local and use four bytes per
+posting slot when refinement reuses them.
+
+The first prototype still walked every small-term posting to check whether its
+window survived. It used 1.142× fewer cycles for plain BM25 at `k=10`. The `k=50`
+cycle ratios were 0.977× for BM25 and 0.931× for boost. Walking only surviving
+windows improved instruction counts, but the fixed allocation for exact frame
+and term summaries still queued 6–11% more windows than main. Allowing derived
+summaries to borrow spare capacity reduced that extra work.
+
+### Paired NQ measurements
+
+Both release builds used main `96ae279` as the base and opened the same fully
+indexed, read-only BEIR NQ stores with 2,681,468 rows. The text store had 14
+segments. The hybrid store had 55 text segments and 32 vector slabs. Each ABBA
+arm warmed all 1,500 distinct queries, then timed the same queries with 16 clients,
+eventual consistency, and ID-only results. Hybrid used the PL3 request builder,
+50 candidates per leg, and RRF. Figures use the median of three timed passes
+for each text arm and one timed pass for hybrid, followed by the median of the
+two arms per binary. The block and decoded caches were 1 GiB and 4 GiB,
+respectively.
+
+| Local | `k` | Instructions, main → candidate (M) | Cycles, main → candidate (M) | Cycle ratio | Queries/s, main → candidate |
+|---|---:|---:|---:|---:|---:|
+| BM25 | 10 | 39.06 → 28.44 | 38.38 → 30.99 | 1.239× | 374.79 → 444.34 |
+| BM25 | 50 | 51.66 → 45.64 | 52.01 → 48.56 | 1.071× | 286.42 → 320.60 |
+| Boost | 10 | 44.28 → 35.25 | 44.37 → 38.89 | 1.141× | 324.30 → 355.28 |
+| Boost | 50 | 85.43 → 83.74 | 78.84 → 80.96 | 0.974× | 202.98 → 197.81 |
+| Hybrid | 10 | 84.07 → 65.69 | 106.07 → 88.52 | 1.198× | 147.23 → 188.20 |
+| Hybrid | 50 | 84.15 → 65.94 | 104.28 → 90.61 | 1.151× | 161.24 → 185.57 |
+
+All six local cells cleared the 0.970× cycle floor. Boost at `k=50` used 2.7%
+more cycles and lost 2.5% of throughput.
+
+The ARM comparison ran on one on-demand `m7gd.2xlarge` in us-west-2 with the
+stores on local NVMe. Both platforms pinned the server to six vCPUs and the client
+driver to the other two. The initial ARM hybrid baseline reached the RSS watchdog
+used on the shared host. The dedicated ARM host used a 12 GiB process watchdog
+for the completed hybrid pairs with the same block and decoded cache sizes.
+
+| EC2 ARM | `k` | Instructions, main → candidate (M) | Cycles, main → candidate (M) | Queries/s, main → candidate | Throughput ratio |
+|---|---:|---:|---:|---:|---:|
+| BM25 | 10 | 37.96 → 27.44 | 22.78 → 18.12 | 564.64 → 693.92 | 1.229× |
+| BM25 | 50 | 49.82 → 43.02 | 30.32 → 28.61 | 432.18 → 458.19 | 1.060× |
+| Boost | 10 | 42.85 → 33.49 | 25.81 → 21.89 | 504.56 → 585.96 | 1.161× |
+| Boost | 50 | 80.88 → 76.73 | 46.19 → 45.77 | 293.51 → 293.43 | 1.000× |
+| Hybrid | 10 | 95.34 → 78.08 | 52.15 → 45.85 | 271.12 → 306.63 | 1.131× |
+| Hybrid | 50 | 95.42 → 78.50 | 52.37 → 46.59 | 267.24 → 299.38 | 1.120× |
+
+All six ARM cells cleared their throughput bars. The ordered ID and `$dist`
+digests matched for every cell and repetition on both platforms.
+
+### Windows queued and postings refined
+
+A separate trace measured 300 queries per cell after warming with all 1,500.
+The queue count sums windows admitted to posting batches across both BM25 fields.
+The prefilter percentages cover mixed-term reader searches with a complete compact
+summary and a useful floor or gate.
+
+| Shape | `k` | Windows queued, main → candidate | Small-term postings still refined |
+|---|---:|---:|---:|
+| BM25 | 10 | 1,307 → 1,303 | 15.3% |
+| BM25 | 50 | 2,128 → 2,140 | 35.2% |
+| Boost | 10 | 1,517 → 1,522 | 20.3% |
+| Boost | 50 | 3,230 → 3,253 | 44.7% |
+| Hybrid | 10 | 794 → 795 | 31.0% |
+| Hybrid | 50 | 794 → 794 | 31.0% |
+
+The fixed allocation for exact frame and term summaries increased queued windows
+by 6–11% in the first two prototypes. Letting derived term summaries borrow
+unused bound bytes brought all six traced cells within 1% of main. The highest
+compact charge observed in these traces was 3,021,663 bytes (2.88 MiB), including
+entry overhead. The score digests matched for the traced queries.
