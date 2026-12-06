@@ -32616,7 +32616,7 @@ an upper bound on any gain from skipping it. Results are from a throwaway patch,
   queries; 761 and 1,089 ms in the second run). With the per-segment index removed it was 669 and 961 ms, so the
   tail scan and CPU contention account for nearly all of it. From the end of the load until the recluster
   installs, the median was 27 to 29 ms (p90 about 900 ms while the last segments and the build compete), and
-  after install, 9 ms p50 and 19 ms p90. The recall of the abandoned runs was not measured.
+  after install, 9 ms p50 and 19 ms p90. Recall during the load was not measured.
 
 **Why nothing was coded.**
 1. The gate is "at least 25 percent of ingest time". It is 21 to 24 percent of wall time and 34 percent of CPU, so it is
@@ -32624,8 +32624,8 @@ an upper bound on any gain from skipping it. Results are from a throwaway patch,
 2. A cheaper per-segment index does not get there. Fewer k-means iterations or a coarser leaf count only trim the
    k-means half (about 7 percent of CPU, a bound of about 1.07×). RaBitQ encoding and the `ann` object itself stay.
 3. The 1.20× needs the whole index gone, and that breaks two rules:
-   - **Format.** Recluster's input is the `ann` objects. Raw vectors are in the WAL, but compaction and GC remove those,
-     so a skipped segment needs its own raw f16 block object (a new segment file kind, which the brief says to report first).
+   - **Format.** Recluster's input is the `ann` objects. The WAL holds the raw vectors at first, but I did not check how long it keeps them,
+     so a skipped segment probably needs its own raw f16 block object (a new segment file kind, which the brief says to report first).
    - **Queries during the load.** A segment with no index is scanned exhaustively, which is 2 GB of f16 per query at
      1M rows (the brief forbids the exhaustive fallback). They would still have to hold recall.
 
@@ -32634,7 +32634,7 @@ an upper bound on any gain from skipping it. Results are from a throwaway patch,
 - **B. Raw-block segments above the recluster threshold.** New `vectors` segment object (f16, 2 KB/row, no k-means,
   no RaBitQ), recluster reads it, and queries over those segments scan exhaustively until the recluster installs.
   Ingest up to 1.31× faster, 2 GB less per 1M rows written, and recluster starts when the load ends, as now. The cost is
-  query latency during the load (more than 1 s per query at 1M rows on this box, against about 0.8 s now), and a
+  query latency during the load (not measured; a 1M-row exhaustive scan reads 2 GB per query), and a
   format change.
 - **C. Make the during-load query path cheap first.** The tail scan, not the IVF, dominates the 0.8 s. Fixing that
   would make B's tradeoff much smaller, and it is worth a round on its own.
