@@ -32573,3 +32573,73 @@ already confirmed the importance of the vector depth: truncating the vector
 leg to ten changed 94 of 100 fused answers. CY3 collected no candidate dumps,
 GET counts, or latency measurements because those runs could not establish
 the missing guarantee. No cloud resources were created for this round.
+
+## Round IG1 — How much of a bulk load is per-segment index work that recluster throws away?
+
+**Verdict: measured, nothing coded.** Per-segment IVF accounts for 21 to 24 percent of ingest wall time and 34 percent of
+ingest CPU. The only way to remove most of it is to stop writing a per-segment vector index, and that needs a new
+segment vector layout plus a query-time tradeoff. Both are listed as options below for Kyle.
+
+**Setup.** Release build of v0.1.147 (`c6523e7`), local `file://` store, server pinned to CPUs 0 to 5, the first 1,000,000
+NQ rows (`[1024]f16`, cosine, vectors only; no BM25, so a real NQ load costs more elsewhere), loaded with
+`bench/nq/load.py` (5,000-row batches, four in flight). A query loop ran at 4 queries/s the whole time (`top_k` 10,
+eventual) and `/metrics` plus the server's CPU time were sampled every 5 s. The VM was shared (load average 5 to 11), so
+every figure is a pair or a repeat.
+
+**Ablation.** The per-segment index job was cut to its first 64 rows, which leaves the segment's other work (document
+encoding, ID and filter objects, uploads, WAL, commits) untouched. That is a lower bound on the per-segment IVF cost, and
+an upper bound on any gain from skipping it. Results are from a throwaway patch, reverted and not committed.
+
+| Run | Load wall (s) | Indexed all 1M rows (s) | Server CPU to indexed (s) | Store bytes before recluster |
+|---|---|---|---|---|
+| Main (3 runs) | 79.6, 81.6, 82.5 | 85.3, 85.4 | 317, 327 | 6.6 GB (first run, with 4.5 GB of segment `ann` objects) |
+| No per-segment IVF | 63.9 | 65.2 | 212 | 2.1 GB |
+| Share removed | 20.7 percent | 23.6 percent (1.31×) | 34 percent | 68 percent |
+
+- **Per-segment build.** 25 segments (about 40,000 rows each, `sqrt(rows)` leaves, 200 clusters), built a few at a time.
+  `blowfish_segment_build_millis_total` was 33.4 s of the 80 s load. In the 19 segments the stage log covers, clustering took
+  0.5 to 1.8 s each (21.7 s in all) before overlapping uploads.
+- **Where the index CPU goes** (flat `perf` profile of the load, 199 Hz): `bf-vector` symbols are 13.7 percent of
+  samples, and the SIMD dot kernels another 2.0. Roughly half of that is k-means (the BF16 dot rows, `nk_dots`, and
+  nearest-center search, about 7 percent), and half is RaBitQ encoding (the transform and encode, about 5.4 percent),
+  plus blob packing. The rest of the load is base64 decode and encode (14 percent), WAL pack and unpack, zstd, and
+  memmove: the HTTP and WAL path, not indexing. Kernel time is 19 percent.
+- **The load is not CPU-saturated.** The server used 3.9 of its 6 cores, and the indexer finishes 3 to 6 s after the
+  last request. Removing the index work still shortened the load by 21 percent, so the write path is partly paced by the
+  indexer through backpressure.
+- **Recluster timing.** Builds are deferred while a bulk load runs (`recluster_deferred_total{reason="bulk_load"}` counted
+  24 times). The recluster starts about 3 s after the load ends (running at t = 85 s), builds in 56 s, and is installed at
+  about t = 140 s: 140 s from the first row to reclustered. It copies every segment's vectors out of the per-segment
+  `ann` objects into a spill file, so those objects are its input, not only a query index.
+- **Queries during the load.** They use each segment's own IVF, plus an exhaustive scan of the unindexed WAL tail.
+  The latency is poor today, and mostly not the segment IVF: p50 787 ms and p90 1,161 ms over the first 60 s (62
+  queries; 761 and 1,089 ms in the second run). With the per-segment index removed it was 669 and 961 ms, so the
+  tail scan and CPU contention account for nearly all of it. From the end of the load until the recluster
+  installs, the median was 27 to 29 ms (p90 about 900 ms while the last segments and the build compete), and
+  after install, 9 ms p50 and 19 ms p90. Recall during the load was not measured.
+
+**Why nothing was coded.**
+1. The gate is "at least 25 percent of ingest time". It is 21 to 24 percent of wall time and 34 percent of CPU, so it is
+   met by CPU and missed by wall. The wall bound (1.31×, from a free replacement) is what the 1.20× bar must come from.
+2. A cheaper per-segment index does not get there. Fewer k-means iterations or a coarser leaf count only trim the
+   k-means half (about 7 percent of CPU, a bound of about 1.07×). RaBitQ encoding and the `ann` object itself stay.
+3. The 1.20× needs the whole index gone, and that breaks two rules:
+   - **Format.** Recluster's input is the `ann` objects. The WAL holds the raw vectors at first, but I did not check how long it keeps them,
+     so a skipped segment probably needs its own raw f16 block object (a new segment file kind, which the brief says to report first).
+   - **Queries during the load.** A segment with no index is scanned exhaustively, which is 2 GB of f16 per query at
+     1M rows (the brief forbids the exhaustive fallback). They would still have to hold recall.
+
+**Options for Kyle** (none is implemented):
+- **A. Leave it.** Ingest stays 1.3× slower than its floor, the recluster is not delayed, queries keep per-segment IVF.
+- **B. Raw-block segments above the recluster threshold.** New `vectors` segment object (f16, 2 KB/row, no k-means,
+  no RaBitQ), recluster reads it, and queries over those segments scan exhaustively until the recluster installs.
+  Ingest up to 1.31× faster, 2 GB less per 1M rows written, and recluster starts when the load ends, as now. The cost is
+  query latency during the load (not measured; a 1M-row exhaustive scan reads 2 GB per query), and a
+  format change.
+- **C. Make the during-load query path cheap first.** The tail scan, not the IVF, dominates the 0.8 s. Fixing that
+  would make B's tradeoff much smaller, and it is worth a round on its own.
+- **D. Trim k-means only** (fewer iterations on a sample). About 1.07×, no format change, no recall risk after
+  recluster since recluster retrains from raw vectors. It is the one change that fits the brief's rules as they stand.
+
+Raw material (not kept; the run directory is deleted): `.scratch/ig1/drive.py` drove the load, the query loop, and the
+metrics poller.
