@@ -55,6 +55,8 @@ struct Directory {
 #[derive(Clone)]
 pub(crate) struct ObjectReader {
     pub store: Storage,
+    /// Object key and sizes for range reads and cache lookup. `stats_index` and `text_header`
+    /// are always `None` here. Read those indexes from the original manifest entry.
     pub file: SegmentFile,
     prefetched: Option<(u64, Bytes)>,
     /// One-pass scans (compaction, recluster) read through the caches without filling them.
@@ -64,8 +66,6 @@ impl ObjectReader {
     pub fn new(store: &Storage, file: &SegmentFile) -> Self {
         Self {
             store: store.clone(),
-            // A reader needs the object's key and sizes only: the manifest's chunk indexes are
-            // large, and copying them cost a query one clone per object it read.
             file: SegmentFile {
                 key: file.key.clone(),
                 size: file.size,

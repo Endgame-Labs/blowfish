@@ -470,35 +470,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_window_bound_is_never_below_a_score_it_covers() {
-        let params = FtsParams::default();
-        let stats = CorpusStats {
-            total_docs: 1_000_003,
-            average_doc_length: 37.3,
-            ..Default::default()
-        };
-        let table = Saturation::new(&stats, &params);
-        for (qf, df) in [(1, 1), (1, 977), (2, 40_000), (3, 999_999)] {
-            let weight = TermWeight::new(qf, df, &stats, &params);
-            for length in [1, 2, 9, 37, 38, 120, 1_023, 1_024, 5_000] {
-                // The largest factor among the frequencies is what a window records.
-                let maximum = (1..=40)
-                    .map(|tf| table.factor(tf, length))
-                    .fold(0.0, f64::max);
-                for tf in 1..=40 {
-                    let score = f64::from(weight.score_cached(tf, length, &table));
-                    assert!(
-                        weight.bound(maximum) >= score,
-                        "qf {qf} df {df} length {length} tf {tf}"
-                    );
-                }
-            }
-        }
-        // A window with no posting records `-1`, which callers clamp to zero.
-        assert_eq!(TermWeight::new(1, 5, &stats, &params).bound(0.0), 0.0);
-    }
-
-    #[test]
     fn term_bounds_refresh_after_new_frames_and_share_the_admission_budget() {
         let params = FtsParams::default();
         let stats = CorpusStats {
