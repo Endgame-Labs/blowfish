@@ -730,9 +730,10 @@ fn merged_threshold_floor_bounds_every_row_it_leaves_out() {
     let docs: Vec<_> = (0..30_000usize)
         .map(|row| {
             let text = format!(
-                "common {}filler{}",
+                "common {}filler{}{}",
                 "needle ".repeat(row % 7),
-                " pad".repeat(row % 5)
+                " pad".repeat(row % 5),
+                if row % 193 == 0 { " edge" } else { "" },
             );
             tokenize(&text, &params)
         })
@@ -798,7 +799,7 @@ fn merged_threshold_floor_bounds_every_row_it_leaves_out() {
 
 #[test]
 fn window_gate_keeps_every_row_that_can_reach_the_total() {
-    use bf_text::WindowGate;
+    use bf_text::{BoostWindowGate, WindowGate};
     let params = FtsParams::default();
     let rows = 20_000usize;
     // Two fields over the same rows: a short title and a longer text, so a staged round's cheap
@@ -832,7 +833,7 @@ fn window_gate_keeps_every_row_that_can_reach_the_total() {
         CorpusStats::from_documents(&texts),
     );
     let title_query = Query::new(tokenize("needle", &params), false);
-    let text_query = Query::new(tokenize("common needle", &params), false);
+    let text_query = Query::new(tokenize("common needle edge", &params), false);
     let title_all = expected(&titles, &title_query, &title_stats, &params, rows, None);
     let text_all = expected(&texts, &text_query, &text_stats, &params, rows, None);
     let score_of = |hits: &[bf_text::SearchHit]| {
@@ -843,7 +844,25 @@ fn window_gate_keeps_every_row_that_can_reach_the_total() {
         by_row
     };
     let (title_score, text_score) = (score_of(&title_all), score_of(&text_all));
-    let total: Vec<f64> = (0..rows).map(|r| title_score[r] + text_score[r]).collect();
+    let codes: Vec<_> = (0..rows)
+        .map(|row| ((row * 37 + row / 41) % 64) as u16)
+        .collect();
+    let values = || {
+        (0..64)
+            .map(|value| f64::from(value) * 0.05)
+            .collect::<Vec<_>>()
+    };
+    let layout = text_reader
+        .boost_layout(&text_stats, &params, "popularity", &codes, values)
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &layout,
+        &text_reader
+            .boost_layout(&text_stats, &params, "popularity", &codes, || {
+                panic!("a warm boost layout was rebuilt")
+            })
+            .unwrap(),
+    ));
 
     // The cheap clause reports a bound for every window, and no row passes its window's bound.
     let (_, bounds) = block_on(title_reader.search_prefetched_shared_bounds(
@@ -864,35 +883,56 @@ fn window_gate_keeps_every_row_that_can_reach_the_total() {
     }
 
     // The expensive clause, gated on a total that only some rows reach, still returns every such row.
-    let mut sorted = total.clone();
-    sorted.sort_unstable_by(|a, b| b.total_cmp(a));
-    for level in [sorted[10], sorted[500], sorted[5_000]] {
-        let keeps = move |cap: f64, bound: f64| cap + bound >= level;
-        let gate = WindowGate {
-            caps: &bounds,
-            keeps: &keeps,
-        };
-        let hits = block_on(text_reader.search_prefetched_gated(
-            &text_query,
-            &text_stats,
-            &params,
-            None,
-            &SearchThreshold::merged(rows),
-            &gate,
-        ))
-        .unwrap();
-        let kept: std::collections::HashSet<u32> = hits.iter().map(|hit| hit.row).collect();
-        for row in (0..rows).filter(|&r| total[r] >= level) {
-            assert!(
-                kept.contains(&(row as u32)),
-                "row {row} reaching {level} was lost"
-            );
-        }
-        for hit in &hits {
-            assert_eq!(f64::from(hit.score), text_score[hit.row as usize]);
-        }
-        if level == sorted[10] {
-            assert!(hits.len() < text_all.len(), "the gate skipped nothing");
+    for boost in [None, Some(layout.as_ref())] {
+        let values = values();
+        let bonus = |code: Option<u16>| code.map_or(0.0, |code| values[usize::from(code)]);
+        let total: Vec<f64> = (0..rows)
+            .map(|r| title_score[r] + text_score[r] + bonus(boost.map(|_| codes[r])))
+            .collect();
+        let mut sorted = total.clone();
+        sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+        for level in [sorted[10], sorted[500], sorted[5_000]] {
+            let threshold = SearchThreshold::merged(rows);
+            let hits = if let Some(layout) = boost {
+                block_on(text_reader.search_prefetched_boost_gated(
+                    &text_query,
+                    &text_stats,
+                    &params,
+                    None,
+                    &threshold,
+                    &BoostWindowGate {
+                        caps: &bounds,
+                        layout,
+                        keeps: &|cap, bound, code| cap + bound + bonus(Some(code)) >= level,
+                    },
+                ))
+            } else {
+                block_on(text_reader.search_prefetched_gated(
+                    &text_query,
+                    &text_stats,
+                    &params,
+                    None,
+                    &threshold,
+                    &WindowGate {
+                        caps: &bounds,
+                        keeps: &|cap, bound| cap + bound >= level,
+                    },
+                ))
+            }
+            .unwrap();
+            let kept: std::collections::HashSet<u32> = hits.iter().map(|hit| hit.row).collect();
+            for row in (0..rows).filter(|&r| total[r] >= level) {
+                assert!(
+                    kept.contains(&(row as u32)),
+                    "row {row} reaching {level} was lost"
+                );
+            }
+            for hit in &hits {
+                assert_eq!(f64::from(hit.score), text_score[hit.row as usize]);
+            }
+            if level == sorted[10] {
+                assert!(hits.len() < text_all.len(), "the gate skipped nothing");
+            }
         }
     }
 }

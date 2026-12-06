@@ -19,6 +19,7 @@ use crate::{NamespaceState, segment, snapshot};
 use bf_storage::Storage;
 use bf_types::*;
 use roaring::RoaringBitmap;
+use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{
@@ -1880,15 +1881,78 @@ impl SegmentSum {
             })
         });
         let lower = round.lower.get().copied().unwrap_or(0.0);
-        let keeps = |cap: f64, bound: f64| {
-            plan.total(&|i| if i == a { cap } else { bound }, &[], &|j| uppers[j]) >= lower
+        let boost = match (&caps, plan.docs.as_slice(), self.codes.as_slice()) {
+            (Some(_), [doc], [Some(codes)]) => {
+                let dictionary = &self.streams[0].as_ref().expect("coded dictionary").values;
+                let layout = reader_b.boost_layout(
+                    clause_b.stats,
+                    &clause_b.cfg,
+                    doc.stream.as_deref().expect("staged boost attribute"),
+                    &codes.codes,
+                    || {
+                        dictionary
+                            .iter()
+                            .map(|(value, _)| value.as_f64().unwrap_or(0.0))
+                            .chain(std::iter::once(0.0))
+                            .collect()
+                    },
+                );
+                if let Some(layout) = layout {
+                    let mut scores = vec![0.0; dictionary.len() + 1];
+                    for &code in layout.ceiling_codes() {
+                        let i = usize::from(code);
+                        scores[i] = match self.entry_score(state, plan, 0, i)? {
+                            Some(score) => score,
+                            None => value_score(state, doc, &Value::Null)?,
+                        };
+                    }
+                    Some((layout, scores))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        let gate = caps.as_ref().map(|caps| bf_text::WindowGate {
-            caps,
-            keeps: &keeps,
-        });
-        let listed = match &gate {
-            Some(gate) => {
+        let listed = match (&caps, &boost) {
+            (Some(caps), Some((layout, scores))) => {
+                // This shape has the same two additions as `total`. Exact row scores still
+                // use the full evaluator for every shape.
+                let additive = match &plan.expr {
+                    Expr::Sum(nodes) => match nodes.as_slice() {
+                        [Expr::Sum(text), Expr::Doc(0)] | [Expr::Doc(0), Expr::Sum(text)] => {
+                            matches!(text.as_slice(), [Expr::Text(0), Expr::Text(1)])
+                        }
+                        [Expr::Text(0), Expr::Text(1), Expr::Doc(0)] => true,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                let keeps = |cap, bound, code| {
+                    let upper = scores[usize::from(code)];
+                    if additive {
+                        return (cap + bound) + upper >= lower;
+                    }
+                    plan.total(&|i| if i == a { cap } else { bound }, &[], &|_| upper) >= lower
+                };
+                reader_b
+                    .search_prefetched_boost_gated(
+                        &clause_b.query,
+                        clause_b.stats,
+                        &clause_b.cfg,
+                        Some(&class.rows),
+                        &round.floors[b],
+                        &bf_text::BoostWindowGate {
+                            caps,
+                            layout,
+                            keeps: &keeps,
+                        },
+                    )
+                    .await
+            }
+            (Some(caps), None) => {
+                let keeps = |cap, bound| {
+                    plan.total(&|i| if i == a { cap } else { bound }, &[], &|j| uppers[j]) >= lower
+                };
                 reader_b
                     .search_prefetched_gated(
                         &clause_b.query,
@@ -1896,11 +1960,14 @@ impl SegmentSum {
                         &clause_b.cfg,
                         Some(&class.rows),
                         &round.floors[b],
-                        gate,
+                        &bf_text::WindowGate {
+                            caps,
+                            keeps: &keeps,
+                        },
                     )
                     .await
             }
-            None => {
+            (None, _) => {
                 reader_b
                     .search_prefetched_shared(
                         &clause_b.query,
@@ -1979,7 +2046,7 @@ impl SegmentSum {
             bound: plan.bound(&cutoffs, &[], &uppers).max(dropped),
             // No floor rose, so no list was cut: every matching row is in `rows` (a row-wise term
             // gives rows that match no text a total of their own, so only the bound proves those).
-            exhaustive: plan.docs.is_empty() && cut_a == 0.0 && cut_b == 0.0 && gate.is_none(),
+            exhaustive: plan.docs.is_empty() && cut_a == 0.0 && cut_b == 0.0 && caps.is_none(),
             at_least: 0.0,
             depth_bounds: None,
         })

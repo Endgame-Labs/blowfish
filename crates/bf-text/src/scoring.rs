@@ -1,4 +1,4 @@
-use crate::{FtsParams, Token};
+use crate::{BoostLayout, FtsParams, Token};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{align_of, size_of};
@@ -158,6 +158,8 @@ struct Stamped<V> {
     used: AtomicU64,
 }
 
+type BoostTermKey = (Arc<str>, u64);
+
 #[derive(Default)]
 pub(crate) struct BoundCache {
     frames: OffsetMap<Stamped<FrameMaxima>>,
@@ -165,9 +167,12 @@ pub(crate) struct BoundCache {
     // prefix presence separate from a zero normalization value.
     terms: OffsetMap<TermBounds>,
     compact: OffsetMap<Stamped<CompactMaxima>>,
+    boosts: std::collections::HashMap<Arc<str>, Stamped<Arc<BoostLayout>>>,
+    boost_terms: std::collections::HashMap<BoostTermKey, Stamped<Arc<[f32]>>>,
     frame_bytes: usize,
     term_bytes: usize,
     compact_bytes: usize,
+    boost_bytes: usize,
     /// Frames admitted so far. A term summary built from fewer is stale: a new frame can only
     /// tighten it. Evicting a frame never invalidates a summary, which stays a valid bound.
     generation: u64,
@@ -182,6 +187,14 @@ pub(crate) struct BoundCache {
 struct TermBounds {
     known_frames: u64,
     maxima: Arc<[f64]>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum BoundKey {
+    Compact(u64),
+    Frame(u64),
+    Boost(Arc<str>),
+    BoostTerm(Arc<str>, u64),
 }
 
 /// Byte ceilings for a fully decoded term. A dense zero marks an empty window. A sparse entry
@@ -278,12 +291,20 @@ impl CompactMaxima {
 // Four key/value/control slots per entry cover spare capacity in either case.
 // Also charge one padding control group, two Arc reference counts, and Arc alignment.
 const fn bound_entry_bytes<V>() -> usize {
-    4 * (size_of::<(u64, V)>() + 1) + 16 + 2 * size_of::<usize>() + align_of::<usize>() - 1
+    keyed_bound_entry_bytes::<u64, V>()
+}
+
+const fn keyed_bound_entry_bytes<K, V>() -> usize {
+    4 * (size_of::<(K, V)>() + 1) + 16 + 2 * size_of::<usize>() + align_of::<usize>() - 1
+}
+
+fn attribute_bytes(attribute: &str) -> usize {
+    2 * size_of::<usize>() + align_of::<usize>() - 1 + attribute.len()
 }
 
 impl BoundCache {
     fn bytes(&self) -> usize {
-        self.frame_bytes + self.term_bytes + self.compact_bytes
+        self.frame_bytes + self.term_bytes + self.compact_bytes + self.boost_bytes
     }
 
     fn frame_charge(windows: &[(usize, f64)]) -> usize {
@@ -293,6 +314,64 @@ impl BoundCache {
 
     fn compact_charge(maxima: &CompactMaxima) -> usize {
         maxima.bytes() + bound_entry_bytes::<Stamped<CompactMaxima>>()
+    }
+
+    fn boost_charge(layout: &BoostLayout) -> usize {
+        keyed_bound_entry_bytes::<Arc<str>, Stamped<Arc<BoostLayout>>>()
+            + attribute_bytes(&layout.attribute)
+            + layout.bytes()
+    }
+
+    pub(crate) fn boost(&self, attribute: &str) -> Option<Arc<BoostLayout>> {
+        let entry = self.boosts.get(attribute)?;
+        self.touch(entry);
+        Some(entry.value.clone())
+    }
+
+    pub(crate) fn admit_boost(&mut self, layout: Arc<BoostLayout>) -> bool {
+        let charge = Self::boost_charge(&layout);
+        if self.boosts.contains_key(&layout.attribute) || !self.make_room(charge) {
+            return false;
+        }
+        self.admitted(charge);
+        self.boost_bytes += charge;
+        self.boosts
+            .insert(layout.attribute.clone(), self.stamp(layout));
+        true
+    }
+
+    pub(crate) fn boost_fits(attribute: &str, rows: usize, windows: usize, codes: usize) -> bool {
+        // A partially filled group can add at most seven extra virtual ceilings.
+        keyed_bound_entry_bytes::<Arc<str>, Stamped<Arc<BoostLayout>>>()
+            + attribute_bytes(attribute)
+            + size_of::<BoostLayout>()
+            + rows
+            + (2 * windows + (u8::BITS as usize - 1) + codes) * size_of::<u16>()
+            <= Saturation::MAX_BOUND_BYTES
+    }
+
+    fn boost_term_charge(attribute: &str, maxima: &[f32]) -> usize {
+        keyed_bound_entry_bytes::<BoostTermKey, Stamped<Arc<[f32]>>>()
+            // Charge the key even when its layout has been evicted.
+            + attribute_bytes(attribute)
+            + size_of_val(maxima)
+    }
+
+    pub(crate) fn boost_term(&self, key: &BoostTermKey) -> Option<Arc<[f32]>> {
+        let entry = self.boost_terms.get(key)?;
+        self.touch(entry);
+        Some(entry.value.clone())
+    }
+
+    pub(crate) fn admit_boost_term(&mut self, key: BoostTermKey, maxima: Arc<[f32]>) -> bool {
+        let charge = Self::boost_term_charge(&key.0, &maxima);
+        if self.boost_terms.contains_key(&key) || !self.make_room(charge) {
+            return false;
+        }
+        self.admitted(charge);
+        self.boost_bytes += charge;
+        self.boost_terms.insert(key, self.stamp(maxima));
+        true
     }
 
     /// Count an admission, advancing the clock after every `EVICT_HEADROOM` bytes.
@@ -372,8 +451,8 @@ impl BoundCache {
 
     /// Free enough space for `charge` bytes under the shared budget. Every cached byte counts
     /// against `MAX_BOUND_BYTES`. The derived term summaries go first, since they can be rebuilt
-    /// from the frames. Then frames and compact entries, which are rebuilt from postings, are
-    /// evicted in order of last use, whichever kind they are. Eviction frees down to
+    /// from the frames. Frames, compact entries, and boosts are then evicted in order of
+    /// last use. Eviction frees down to
     /// `EVICT_HEADROOM` below the budget, so the scan over every entry is paid once per that many
     /// admitted bytes rather than once per admission.
     fn make_room(&mut self, charge: usize) -> bool {
@@ -389,14 +468,14 @@ impl BoundCache {
             return true;
         }
         let target = (Saturation::MAX_BOUND_BYTES - Saturation::EVICT_HEADROOM).max(charge);
-        let mut by_use: Vec<(u64, u64, bool, usize)> = self
+        let mut by_use: Vec<_> = self
             .frames
             .iter()
             .map(|(&offset, e)| {
                 (
                     e.used.load(Ordering::Relaxed),
                     offset,
-                    true,
+                    BoundKey::Frame(offset),
                     Self::frame_charge(&e.value),
                 )
             })
@@ -404,22 +483,49 @@ impl BoundCache {
                 (
                     e.used.load(Ordering::Relaxed),
                     offset,
-                    false,
+                    BoundKey::Compact(offset),
                     Self::compact_charge(&e.value),
+                )
+            }))
+            .chain(self.boosts.iter().map(|(attribute, e)| {
+                (
+                    e.used.load(Ordering::Relaxed),
+                    0,
+                    BoundKey::Boost(attribute.clone()),
+                    Self::boost_charge(&e.value),
+                )
+            }))
+            .chain(self.boost_terms.iter().map(|((attribute, offset), e)| {
+                (
+                    e.used.load(Ordering::Relaxed),
+                    *offset,
+                    BoundKey::BoostTerm(attribute.clone(), *offset),
+                    Self::boost_term_charge(attribute, &e.value),
                 )
             }))
             .collect();
         by_use.sort_unstable();
-        for (_, offset, frame, bytes) in by_use {
+        for (_, _, key, bytes) in by_use {
             if self.bytes() + charge <= target {
                 break;
             }
-            if frame {
-                self.frames.remove(&offset);
-                self.frame_bytes -= bytes;
-            } else {
-                self.compact.remove(&offset);
-                self.compact_bytes -= bytes;
+            match key {
+                BoundKey::Frame(offset) => {
+                    self.frames.remove(&offset);
+                    self.frame_bytes -= bytes;
+                }
+                BoundKey::Compact(offset) => {
+                    self.compact.remove(&offset);
+                    self.compact_bytes -= bytes;
+                }
+                BoundKey::Boost(attribute) => {
+                    self.boosts.remove(&attribute);
+                    self.boost_bytes -= bytes;
+                }
+                BoundKey::BoostTerm(attribute, offset) => {
+                    self.boost_terms.remove(&(attribute, offset));
+                    self.boost_bytes -= bytes;
+                }
             }
         }
         true
@@ -462,13 +568,14 @@ impl Saturation {
     const LENGTHS: usize = 1025;
     const FREQUENCIES: usize = 17;
     /// One budget for everything a reader caches about window maxima: exact frame maxima,
-    /// compact maxima, and the derived term summaries. It is the 8 MiB the frames always had.
+    /// compact maxima, boost bounds, and the derived term summaries. It is the 8 MiB the frames
+    /// always had.
     /// There is no fixed split between the kinds: a split can only be a guess at the workload
     /// (a halved frame pool queued more windows at `k=50`, and a full compact pool refused every
     /// later term for the reader's lifetime). Instead every byte of every entry is charged to
     /// this one limit, and when it is reached the entries least recently used go first,
-    /// whichever kind they are (see `BoundCache::make_room`). Derived summaries borrow what the
-    /// other two leave and are dropped before either is evicted.
+    /// whichever kind they are (see `BoundCache::make_room`). Derived summaries borrow the
+    /// remaining space and are dropped first.
     pub(crate) const MAX_BOUND_BYTES: usize = 8 << 20;
     /// Bytes an eviction pass frees beyond the entry being admitted: one sixteenth of the
     /// budget (512 KiB). The pass scans every entry, and this keeps that cost to one scan per
@@ -903,10 +1010,39 @@ mod tests {
             .values()
             .map(|t| size_of_val(t.maxima.as_ref()) + bound_entry_bytes::<TermBounds>())
             .sum();
+        let boosts: usize = cache
+            .boosts
+            .values()
+            .map(|e| BoundCache::boost_charge(&e.value))
+            .chain(
+                cache
+                    .boost_terms
+                    .iter()
+                    .map(|((attribute, _), e)| BoundCache::boost_term_charge(attribute, &e.value)),
+            )
+            .sum();
         assert_eq!(cache.frame_bytes, frames);
         assert_eq!(cache.compact_bytes, compact);
         assert_eq!(cache.term_bytes, terms);
+        assert_eq!(cache.boost_bytes, boosts);
         assert!(cache.bytes() <= Saturation::MAX_BOUND_BYTES);
+    }
+
+    #[test]
+    fn boost_windows_share_the_bound_cache_budget() {
+        let mut cache = BoundCache::default();
+        let popularity = Arc::new(BoostLayout::new("popularity", &[0, 1], &[0.0, 1.0]));
+        let name = popularity.attribute.clone();
+        assert!(cache.admit_boost(popularity));
+        assert!(cache.admit_boost_term((name, 0), Arc::from([1.0])));
+        let large = "recency";
+        let overhead = BoundCache::boost_term_charge(large, &[]);
+        let windows = (Saturation::MAX_BOUND_BYTES - overhead) / size_of::<f32>();
+        let key = (Arc::from(large), 1);
+        assert!(cache.admit_boost_term(key.clone(), vec![0.0; windows].into()));
+        assert!(cache.boost("popularity").is_none());
+        assert_eq!(cache.boost_term(&key).unwrap().len(), windows);
+        audit(&cache);
     }
 
     #[test]

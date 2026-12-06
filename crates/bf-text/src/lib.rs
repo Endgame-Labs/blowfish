@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 mod analysis;
+mod boost_bounds;
 mod scoring;
 mod scratch;
 
@@ -12,12 +13,13 @@ pub use analysis::{
     FtsParams, Language, Token, Tokenizer, matches_all_tokens, matches_any_token,
     matches_token_sequence, tokenize, tokenize_array, tokenize_spans,
 };
+pub use boost_bounds::BoostLayout;
 pub use scoring::{CorpusStats, DocumentTerms, PreparedQuery, Query, score_document};
 mod segment;
 pub use segment::{
-    MemoryRangeRead, RangeRead, SearchHit, SearchMetrics, SearchThreshold, SegmentBuilder,
-    SegmentReader, TextHeader, WINDOW, WindowGate, subword_index_stats, text_header,
-    upgrade_segment,
+    BoostWindowGate, MemoryRangeRead, RangeRead, SearchHit, SearchMetrics, SearchThreshold,
+    SegmentBuilder, SegmentReader, TextHeader, WINDOW, WindowGate, subword_index_stats,
+    text_header, upgrade_segment,
 };
 
 mod fuzzy;
