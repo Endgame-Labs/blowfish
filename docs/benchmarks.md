@@ -31667,3 +31667,98 @@ by 6–11% in the first two prototypes. Letting derived term summaries borrow
 unused bound bytes brought all six traced cells within 1% of main. The highest
 compact charge observed in these traces was 3,021,663 bytes (2.88 MiB), including
 entry overhead. The score digests matched for the traced queries.
+
+## Round BM5
+
+I profiled the warm title-plus-text BM25 query at `k=50` on the full NQ text
+store. The profile used 1,500 distinct queries, one client, and a release
+build of `96ae279`, whose `bf-text` sources match the paired control
+`815f986`. I attributed sampled user-mode cycle interrupts to the posting
+loop using source lines and disassembly. The 2,524 samples in that loop
+give this approximate split.
+
+| Operation | Samples | Share of posting loop |
+|---|---:|---:|
+| Find overlapping blocks and seek rows in sparse posting slices | 1,046 | 41.4% |
+| Frequency loads, candidate masks, and loop overhead | 786 | 31.1% |
+| Saturation lookup, fallback arithmetic, and weighting | 562 | 22.3% |
+| Load, add, and store the running score | 73 | 2.9% |
+| Document-length operand loads | 57 | 2.3% |
+
+The PMU lacks precise instruction sampling, so an operand stall can show
+up at a later instruction. The table covers the inlined posting loop.
+Out-of-line calls to find entries within a block and the surrounding
+candidate, heap, and window-bound work are outside that sample split.
+
+The candidate uses the existing maxima to skip terms that contribute
+nothing in a window. The scoring loop seeks the first overlapping sparse
+frame, then checks each frame's start as it visits it. Dense essential-term
+arrays produce the same row mask eight frequencies at a time, including
+overflow markers and partial lanes. Rows receive the original term scores
+in dictionary order. The change uses existing data and window-local state.
+
+The `tf=1` IDF-subset proposal changes returned scores even for two terms.
+For corpus size 2,681,468, document frequencies 11,000 and 42,000, length
+97, and average length 126, the default scorer adds the separately rounded
+contributions to produce `0x412a7eb8` in `f32`. Combining the IDFs before
+multiplying by saturation gives `0x412a7eb7`. Rechecking heap ties would
+leave that mismatch on ordinary returned rows.
+
+### Experiments before BM4
+
+Against the earlier `815f986` control, the sparse seek and dense masks
+changed median cycles at `k=50` from 55.89 M to 53.03 M (1.054×). At
+`k=10` the ratio was 1.042×. Boost ratios were 1.090× and 1.088×, and
+hybrid ratios were 0.978× and 1.006×. All ordered ID and score digests
+matched. The two hybrid candidate arms at `k=10` differed by 15.93 M
+cycles per query, which limited the precision of that cell.
+
+I also tried a query-local table of fully weighted scores for dense
+terms, for frequencies one and two and lengths below 128. Every entry
+was built by calling the existing scorer for the exact pair. Larger
+values used the same scorer directly. This kept the digests identical.
+On a follow-up ABBA against the seek and mask candidate, the table moved
+`k=50` from 52.78 M to 49.46 M cycles. The control arms ranged from
+50.39 M to 55.18 M, and the instruction count stayed at about 49.9 M.
+The direct text ABBA against the original control put the table plus
+the other changes at 54.49 M cycles versus 53.18 M at `k=50`, so the
+retained code uses the existing scorer. The later BM4 merge cached
+small-term scores directly, and the sparse seek also serves that
+branch.
+
+### Paired results against BM4
+
+The control was local main at `5350570`, and the candidate was `c1e4fd0`
+on that base. I built each release server separately. Both served the same
+frozen NQ file stores and 1,500 distinct queries at 16 clients. The server
+had six vCPUs, the clients had two, and requests used eventual consistency.
+The text store held 2,681,468 rows in 14 text segments, and the hybrid store
+held 55 text segments and 32 vector slabs.
+
+Each workload ran in ABBA order with fresh servers. Text used one warm-up
+and two timed passes per cell. Hybrid used a fresh server for each arm at
+each limit, a 2 GiB decoded cache, a one-second allocator decay, one warm-up,
+and one timed pass. Longer hybrid arms hit the RSS watchdog while their
+mapped file pages accumulated. These shorter arms kept the same query and
+client counts.
+
+`perf stat` counted cycles and instructions on the server PID. The table
+takes the median within each arm and then the median of the two arms for
+each binary. Counter values are millions per query, and the cycle ratio
+divides control by candidate. Each cell's ordered ID and `$dist` digest
+matched across all its arms and repetitions.
+
+| Shape | `k` | Cycles, control → candidate | Cycle ratio | Instructions, control → candidate | Queries/s, control → candidate |
+|---|---:|---:|---:|---:|---:|
+| BM25 | 10 | 32.74 → 32.06 | 1.0212× | 28.71 → 27.20 | 425.04 → 436.85 |
+| BM25 | 50 | 55.45 → 51.35 | 1.0799× | 46.02 → 42.86 | 259.03 → 293.35 |
+| Boost | 10 | 39.83 → 38.68 | 1.0298× | 35.39 → 33.48 | 362.15 → 377.04 |
+| Boost | 50 | 86.14 → 82.82 | 1.0401× | 83.78 → 77.93 | 178.41 → 186.52 |
+| Hybrid | 10 | 208.72 → 210.82 | 0.9900× | 220.81 → 222.28 | 85.71 → 81.90 |
+| Hybrid | 50 | 212.27 → 213.54 | 0.9940× | 236.01 → 228.19 | 85.19 → 84.35 |
+
+The `k=50` BM25 cycle ratio was 1.080×, short of 1.15×. Instructions
+fell 6.9%, and the two control arms recorded 50.96 M and 59.94 M cycles
+per query. BM25 at `k=10`, both boost limits, and both hybrid limits
+cleared the 0.98× cycle floor. The exact candidate remains on the BM5
+worker branch for review.
