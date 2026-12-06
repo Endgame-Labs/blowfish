@@ -32648,3 +32648,68 @@ five trial summaries.
 The idle p50 ranged from 5.8 to 13.1 ms on SF7 and 6.5 to 8.9 ms on SF7b. The 16-client p50
 ranged from 10.9 to 15.2 ms and 10.9 to 15.0 ms, respectively. Run-to-run variation was larger
 than the median latency differences.
+
+### Immediate write-body admission (SF7c)
+
+Namespace writes share a single process-wide reserve equal to `max_unindexed_bytes`. The
+server reserves space for a declared identity body before reading it and allocates its buffer
+once. Gzip and chunked uploads charge their decoded bytes and any spare receive-buffer capacity
+as data arrives. The working-set charge also covers the brief overlap during a buffer growth
+copy. Writes that exceed available space receive the ordinary JSON 429 immediately. The
+millisecond retry hint is 250 ms, with `Retry-After: 1` for clients that use whole seconds.
+A decoded body that cannot fit an empty reserve gets a 413 naming its limit. A body that
+stops delivering wire data for the server's five-second connection drain bound gets a 408.
+The reservation is released on errors, timeouts, and disconnects.
+
+An optimized Rust allocation probe tracked the high-water mark while parsing 20,000 rows,
+including the decoded input and both allocations during a realloc. The probe parsed directly
+into `WriteRequest` and measured the intermediate `serde_json::Value` path separately. Vector
+rows had 128 decimal components. The mixed rows had 30 numeric, Boolean, string, and
+short-array attributes. The compact rows had 32 short-named 0-or-1 attributes.
+
+| Input | Decoded bytes | Peak / decoded bytes, direct | Peak / decoded bytes, via JSON value |
+|---|---:|---:|---:|
+| Vector rows | 45,014,205 | 3.12× | 3.14× |
+| Mixed attribute rows | 11,267,673 | 8.32× | 8.38× |
+| Compact numeric attribute rows | 5,200,017 | 16.44× | 16.59× |
+
+The admission estimate rounds the largest observed ratio up to 17. It covers these measured
+shapes and leaves the charge in place through the write. Allocator retention, the indexer,
+and other server work also affect process RSS.
+
+Release builds of local main (`c6523e7`) and SF7c ran on the same on-demand c7i.2xlarge
+with a fresh local file store for every trial. The 16-client load sent prepared,
+uncompressed 128-dimensional vector rows over persistent HTTP/1.1 connections and checked
+every durable acknowledgment. Each writer submitted 20 batches of 400 rows (1,002,760 bytes
+per request) or six batches of 4,000 rows (10,027,360 bytes) to one namespace. These tests used
+the 2,000,000,000-byte reserve and normal background indexing. Timing starts when the writers
+begin sending and includes all advertised HTTP 429 retry delays. Five pairs alternated
+build order.
+
+| Batch | Main median rows/s | SF7c median rows/s | Median paired throughput ratio (range) | SF7c 429 retries per run |
+|---|---:|---:|---:|---:|
+| 1 MB | 86,004 | 85,687 | 1.020× (0.971–1.090×) | 0 |
+| 10 MB | 98,974 | 99,319 | 0.991× (0.965–1.041×) | 45–48 |
+
+The main runs had no retries. All 429s in the candidate came from body admission. An initial
+10 MB pilot using the default one-second hint reached 0.904× main. In two follow-up pilot
+pairs, a client using a 250 ms delay reached 0.991–1.005× main with 45 retries per run.
+A 100 ms delay generated 111 retries per run, so SF7c advertises 250 ms.
+
+The stress test sent sixteen 50,763,444-byte bodies to separate namespaces, one per
+writer, with indexing disabled. The 17× estimate allows one such request at a time with
+a 1 GiB reserve. Both builds used that setting, and two pairs alternated build order.
+Peak RSS is Linux `VmHWM` for the server process.
+
+| Build | Idle RSS | Peak RSS across trials | Time for all 16 | 429 retries per run |
+|---|---:|---:|---:|---:|
+| Main | 24.3–24.8 MiB | 1,992–2,163 MiB | 2.19–2.83 s | 0 |
+| SF7c | 24.1–24.3 MiB | 889–964 MiB | 8.16–8.61 s | 184–205 |
+
+With a 512 MiB reserve, the same declared body returned a 413 before upload. The response
+named the decoded limit of 31,580,641 bytes. The stress driver used a higher retry cap than
+the SDK default to obtain all 16 acknowledgments under deliberate contention.
+
+Idle latency used 150 sequential one-row, 128-dimensional writes after 16 warm-up writes.
+The medians of the five trial p50/p90 values were 8.41/8.80 ms on main and 8.34/8.93 ms on
+SF7c. The paired p50 and p90 ratios were 1.008× and 1.015×, respectively.

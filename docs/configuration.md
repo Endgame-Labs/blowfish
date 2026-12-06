@@ -117,13 +117,11 @@ directory clusters (a quarter), and decoded document column blocks (a twelfth). 
 
 The HTTP write reserve and the index-pass reserve each use `max_unindexed_bytes` as their size. They cover
 different memory and can be used at the same time. Separate reserves let indexing drain the WAL while writes
-are waiting or committing. The recluster slab calculation subtracts the index-pass reserve. When planning
-for concurrent HTTP ingest and reclustering, count another `max_unindexed_bytes` for HTTP writes.
+are receiving, parsing, or committing. The recluster slab calculation subtracts the index-pass reserve.
+When planning for concurrent HTTP ingest and reclustering, count another `max_unindexed_bytes` for HTTP writes.
 
-Uploads that fill their receive pool spill to an anonymous file in the disk cache directory, or the system
-temporary directory when there is no disk cache. Use disk-backed storage for that directory to keep spilled
-bytes off a RAM-backed filesystem. Completed uploads wait for room to parse and commit. An upload whose
-estimated working set exceeds the large-write pool takes that pool exclusively.
+In-flight writes across all projects share the HTTP reserve, and the server returns HTTP 429 immediately when
+a write would exceed the available space.
 
 `blowfish serve` reads every `BF_*` engine variable above, plus `BF_INDEX_BYTES`, `BF_MAX_SEGMENT_BYTES`, `BF_BULK_FLUSH_AGE_MS`, `BF_WAL_PIPELINE`, `BF_RETENTION_SECS`, `BF_ANN_RERANK`, and `BF_EXACT_FETCH`. CLI flags and TOML keys take precedence over them. `BF_BULK_FLUSH_BYTES` follows `max_unindexed_bytes` (three quarters of it) unless set explicitly.
 

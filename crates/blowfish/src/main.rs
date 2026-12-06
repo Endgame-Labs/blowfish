@@ -150,10 +150,6 @@ struct Config {
     /// Embedding and reranking models, keyed by the model name clients use.
     models: bf_models::ModelsConfig,
 }
-/// After SIGTERM or Ctrl-C: how long requests in flight and background jobs get to finish.
-/// systemd's default stop timeout is 90 s; this stays well inside it.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -513,9 +509,14 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // compaction, GC, upgrades, and recluster builds) begin stopping at once. Requests in
     // flight and the jobs share one grace period; whatever is left after it is dropped, which is
     // crash-safe (an interrupted build's record stays, and GC reclaims its objects later).
-    let outcome =
-        blowfish::reactors::serve_graceful(listener, app, engine, shutdown(), SHUTDOWN_GRACE)
-            .await?;
+    let outcome = blowfish::reactors::serve_graceful(
+        listener,
+        app,
+        engine,
+        shutdown(),
+        blowfish::reactors::SHUTDOWN_GRACE,
+    )
+    .await?;
     if let Some(task) = metrics_task {
         task.abort();
     }

@@ -11,7 +11,7 @@ use axum::{
         DefaultBodyLimit, FromRequest, MatchedPath, Path, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -153,11 +153,6 @@ fn app_state(
     options: ServerOptions,
     body_limit: usize,
 ) -> AppState {
-    let spill_dir = engine
-        .storage()
-        .cache_limits()
-        .1
-        .unwrap_or_else(std::env::temp_dir);
     AppState {
         auth,
         options,
@@ -165,7 +160,6 @@ fn app_state(
         write_bodies: Arc::new(body_budget::BodyBudget::new(
             engine.max_unindexed_bytes(),
             body_limit,
-            spill_dir,
         )),
         projects: Arc::new(ProjectEngines {
             root: engine.clone(),
@@ -252,6 +246,7 @@ fn app(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
         .layer(RequestDecompressionLayer::new())
+        .layer(middleware::from_fn(body_budget::limit_idle))
         // Reject oversized wire bodies before decoding or admitting them. Admission sees
         // decoded bytes, and the extractor limit also covers routes that bypass admission.
         .layer(RequestBodyLimitLayer::new(body_limit))
@@ -367,10 +362,12 @@ impl IntoResponse for HttpError {
         response
     }
 }
-fn exceeds_body_limit(mut error: &(dyn std::error::Error + 'static)) -> bool {
-    // A streaming wire limit can be wrapped by both tower and axum.
+fn has_body_error<T: std::error::Error + 'static>(
+    mut error: &(dyn std::error::Error + 'static),
+) -> bool {
+    // A streaming body error can be wrapped by both tower and axum.
     loop {
-        if error.is::<http_body_util::LengthLimitError>() {
+        if error.is::<T>() {
             return true;
         }
         let Some(source) = error.source() else {
@@ -381,7 +378,9 @@ fn exceeds_body_limit(mut error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 fn body_read_error(error: &(dyn std::error::Error + 'static)) -> HttpError {
-    if exceeds_body_limit(error) {
+    if has_body_error::<tower_http::timeout::TimeoutError>(error) {
+        HttpError(ApiError::new(408, "write body read timed out"))
+    } else if has_body_error::<http_body_util::LengthLimitError>(error) {
         body_too_large()
     } else {
         HttpError(ApiError::new(
@@ -397,7 +396,7 @@ fn body_too_large() -> HttpError {
 
 fn body<T>(result: Result<Json<T>, JsonRejection>) -> Result<T, HttpError> {
     result.map(|Json(v)| v).map_err(|e| {
-        if exceeds_body_limit(&e) {
+        if has_body_error::<http_body_util::LengthLimitError>(&e) {
             return body_too_large();
         }
         let detail = e.body_text();
@@ -623,24 +622,54 @@ async fn json_errors(request: Request, next: Next) -> Response {
         response
     }
 }
+fn is_write_body(req: &Request) -> bool {
+    req.method() == Method::POST
+        && req.extensions().get::<MatchedPath>().is_some_and(|path| {
+            matches!(
+                path.as_str(),
+                "/v2/namespaces/{ns}" | "/v1/namespaces/{ns}" | "/v2/namespaces/{ns}/async"
+            )
+        })
+        && has_json_content_type(req.headers())
+}
+
 /// Charge only authenticated namespace writes, after decompression and wire-size checks.
 async fn charge_write_body(
     State(budget): State<Arc<body_budget::BodyBudget>>,
     req: Request,
     next: Next,
-) -> Result<Response, HttpError> {
-    let is_write = req.method() == Method::POST
-        && req.extensions().get::<MatchedPath>().is_some_and(|path| {
-            matches!(path.as_str(), "/v2/namespaces/{ns}" | "/v1/namespaces/{ns}")
-        });
-    if !is_write || !has_json_content_type(req.headers()) {
-        return Ok(next.run(req).await);
+) -> Response {
+    if !is_write_body(&req) {
+        return next.run(req).await;
     }
     let (mut parts, body) = req.into_parts();
-    let (bytes, received, _charge) = budget.receive(body).await?;
+    // The decompression layer removes Content-Length for gzip. Chunked requests also have
+    // no length. Only identity bodies with a declared size can reserve once before reading.
+    let exact = if parts.headers.contains_key(header::CONTENT_ENCODING) {
+        None
+    } else {
+        parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse().ok())
+    };
+    let (bytes, received, _charge) = match budget.receive(body, exact).await {
+        Ok(admission) => admission,
+        Err(error) => {
+            let mut response = error.into_response();
+            if response.status() == StatusCode::REQUEST_TIMEOUT
+                && matches!(parts.version, Version::HTTP_10 | Version::HTTP_11)
+            {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            return response;
+        }
+    };
     parts.extensions.insert(received);
     let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-    Ok(next.run(req).await)
+    next.run(req).await
 }
 async fn write(
     Extension(s): Extension<AppState>,

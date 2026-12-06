@@ -4,15 +4,15 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- Concurrent namespace writes share one memory reserve. The server returns HTTP 429 immediately when the reserve is full, HTTP 413 when one decoded body cannot fit, and HTTP 408 when an upload is idle for five seconds.
+
 ## [0.1.147] - 2026-12-06
 
 ### Changed
 
 - Staged BM25 prunes eligible numeric boosts with exact popularity ceilings for physical windows and virtual bands. A segment keeps its popularity layout in memory, capped at a quarter of the 8 MiB bound budget and kept when a write changes corpus statistics, and the per-term maxima share the existing bound cache. The term-skipping gate also applies to plain staged BM25. Exact scores use the original summation order.
-
-### Fixed
-
-- Concurrent namespace writes are charged as decoded bytes arrive, including gzip and chunked uploads. A stalled uploader no longer reserves memory for its declared length, completed writes queue for parsing and commit, and requests declaring an oversized body get HTTP 413 before admission.
 
 ## [0.1.146] - 2026-12-06
 
