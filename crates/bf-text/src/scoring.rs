@@ -206,12 +206,44 @@ impl CompactMaxima {
                 }
             }
             Self::Sparse(bytes) => {
-                for entry in bytes.as_chunks::<{ Self::ENTRY_BYTES }>().0 {
-                    let window = usize::from(u16::from_le_bytes([entry[0], entry[1]]));
-                    totals[window] += f64::from(entry[2]) * unit_bound;
+                for (window, maximum) in Self::sparse_entries(bytes) {
+                    totals[window] += f64::from(maximum) * unit_bound;
                 }
             }
         }
+    }
+
+    /// Visit the live windows containing this term in ascending order.
+    pub(crate) fn visit_live(&self, live: &[u64], mut visit: impl FnMut(usize)) {
+        match self {
+            Self::Dense(bytes) => {
+                for (lane, &word) in live.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let window = lane * u64::BITS as usize + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if bytes[window] != 0 {
+                            visit(window);
+                        }
+                    }
+                }
+            }
+            Self::Sparse(bytes) => {
+                for (window, _) in Self::sparse_entries(bytes) {
+                    if live[window / 64] >> (window % 64) & 1 != 0 {
+                        visit(window);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sparse_entries(bytes: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
+        bytes
+            .as_chunks::<{ Self::ENTRY_BYTES }>()
+            .0
+            .iter()
+            .map(|&[lo, hi, byte]| (usize::from(u16::from_le_bytes([lo, hi])), byte))
     }
 
     fn bytes(&self) -> usize {
@@ -644,6 +676,13 @@ mod tests {
                 }
                 let mut compact = vec![0.0; windows];
                 maxima.add_bounds(&mut compact, table.compact_unit());
+                let mask = (0..windows).step_by(2).fold(0u64, |mask, w| mask | 1 << w);
+                let mut visited = Vec::new();
+                maxima.visit_live(&[mask], |window| visited.push(window));
+                let expected: Vec<_> = exact.iter().enumerate()
+                    .filter_map(|(window, &score)| (window % 2 == 0 && score > 0.0).then_some(window))
+                    .collect();
+                prop_assert_eq!(visited, expected);
                 for (bound, exact) in compact.into_iter().zip(exact) {
                     prop_assert!(bound >= exact, "{bound} < {exact}");
                     prop_assert_eq!(bound == 0.0, exact == 0.0);

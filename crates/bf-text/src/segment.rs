@@ -120,20 +120,19 @@ impl Postings {
     /// The entries whose rows lie in `window`, exactly as two partition points would find them.
     /// The caller must pass a window the block touches.
     fn window(&self, window: usize) -> &[(u32, u32)] {
-        &self[self.window_indices(window)]
+        self.window_at(window).1
     }
-    fn window_indices(&self, window: usize) -> Range<usize> {
-        let (first_window, shift, _) = self.header();
+    fn window_at(&self, window: usize) -> (usize, &[(u32, u32)]) {
+        let (first_window, shift, entries) = self.header();
         let k = (window - first_window) >> shift;
         let start = self.offset(k);
-        let end = self.offset(k + 1);
+        let bucket = &self.0[entries..][start..self.offset(k + 1)];
         if shift == 0 {
-            return start..end;
+            return (start, bucket);
         }
-        let bucket = &self[start..end];
         let a = bucket.partition_point(|&(row, _)| (row as usize) < window * BLOCK);
         let b = a + bucket[a..].partition_point(|&(row, _)| (row as usize) < (window + 1) * BLOCK);
-        start + a..start + b
+        (start + a, &bucket[a..b])
     }
 }
 impl std::ops::Deref for Postings {
@@ -3200,6 +3199,7 @@ impl SegmentReader {
                 *live &= with_rows;
             }
         }
+        let mut compact = Vec::new();
         if !bounds_only && !want_bounds && have_small && (start_floor.is_some() || gate.is_some()) {
             let mut coarse = crate::scratch::Windows::take(windows);
             coarse.copy_from_slice(&bounds);
@@ -3222,10 +3222,12 @@ impl SegmentReader {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 maxima.add_bounds(&mut coarse, term.weight.bound(unit));
+                compact.push(maxima);
                 true
             });
             if complete {
                 let before = trace.then(|| live.clone());
+                let mut pruned = false;
                 for (i, word) in live.iter_mut().enumerate() {
                     let mut candidates = *word;
                     while candidates != 0 {
@@ -3234,6 +3236,7 @@ impl SegmentReader {
                         let w = i * 64 + bit as usize;
                         if !keeps_window(w, (coarse[w] + f64::from(prefix_windows[w])) * margin) {
                             *word &= !(1 << bit);
+                            pruned = true;
                         }
                     }
                 }
@@ -3262,43 +3265,71 @@ impl SegmentReader {
                 if live.iter().all(|&word| word == 0) {
                     return Ok((Vec::new(), metrics));
                 }
+                if !pruned {
+                    compact.clear();
+                }
+            } else {
+                compact.clear();
             }
         }
         let mut row_bounds =
             crate::scratch::Rows::take(if have_small { self.docs as usize } else { 0 });
         let mut small_best = crate::scratch::Windows::take(if have_small { windows } else { 0 });
+        let mut compact = compact.into_iter();
         for term in terms.iter_mut().filter(|term| term.small) {
             let mut best = crate::scratch::Windows::take(windows);
-            if !bounds_only {
+            let row_values = row_bounds.as_ptr();
+            let weight = &term.weight;
+            let mut add = |w: usize, row: u32, tf: u32| {
+                let score = weight.score_cached(tf, lengths[row as usize], &saturation);
+                let total = f64::from(row_bounds.add(row, score));
+                // A row's total only grows as terms add to it, so the largest total
+                // seen in a window is the largest final total there.
+                if total > small_best[w] {
+                    small_best[w] = total;
+                }
+                if f64::from(score) > best[w] {
+                    best[w] = f64::from(score);
+                }
+                score
+            };
+            if let Some(maxima) = compact.next() {
                 let last = term.meta.blocks.len() - 1;
                 let len = last * BLOCK + term.meta.blocks[last].count as usize;
                 term.small_scores.resize(len, 0.0);
-            }
-            for (b, postings) in term.postings.iter().enumerate() {
-                let Some(postings) = postings else { continue };
-                for (i, &(row, tf)) in postings.iter().enumerate() {
-                    let w = row as usize / BLOCK;
-                    if live[w / 64] >> (w % 64) & 1 == 0 {
-                        continue;
+                let mut first = 0;
+                maxima.visit_live(&live, |w| {
+                    // Sweep the frame directory once in window order.
+                    let blocks = &term.meta.blocks;
+                    while first < blocks.len() && (blocks[first].last as usize) < w * BLOCK {
+                        first += 1;
                     }
-                    if let Some(&(ahead, _)) = postings.get(i + PREFETCH_AHEAD) {
-                        prefetch_line(lengths.as_ptr().wrapping_add(ahead as usize));
-                        prefetch_line(row_bounds.as_ptr().wrapping_add(ahead as usize));
+                    for (b, block) in blocks.iter().enumerate().skip(first) {
+                        if block.first as usize >= (w + 1) * BLOCK {
+                            break;
+                        }
+                        let (start, entries) = term.postings[b].as_ref().unwrap().window_at(w);
+                        let start = b * BLOCK + start;
+                        for (&(row, tf), score) in entries
+                            .iter()
+                            .zip(&mut term.small_scores[start..start + entries.len()])
+                        {
+                            *score = add(w, row, tf);
+                        }
                     }
-                    let score = term
-                        .weight
-                        .score_cached(tf, lengths[row as usize], &saturation);
-                    if !bounds_only {
-                        term.small_scores[b * BLOCK + i] = score;
-                    }
-                    let total = f64::from(row_bounds.add(row, score));
-                    // A row's total only grows as terms add to it, so the largest total
-                    // seen in a window is the largest final total there.
-                    if total > small_best[w] {
-                        small_best[w] = total;
-                    }
-                    if f64::from(score) > best[w] {
-                        best[w] = f64::from(score);
+                });
+            } else {
+                for postings in term.postings.iter().flatten() {
+                    for (i, &(row, tf)) in postings.iter().enumerate() {
+                        let w = row as usize / BLOCK;
+                        if live[w / 64] >> (w % 64) & 1 == 0 {
+                            continue;
+                        }
+                        if let Some(&(ahead, _)) = postings.get(i + PREFETCH_AHEAD) {
+                            prefetch_line(lengths.as_ptr().wrapping_add(ahead as usize));
+                            prefetch_line(row_values.wrapping_add(ahead as usize));
+                        }
+                        add(w, row, tf);
                     }
                 }
             }
@@ -3572,15 +3603,15 @@ impl SegmentReader {
                 let mut scores = [0.0f32; BLOCK];
                 let mut prefix_matches = [false; BLOCK];
                 for term in &terms {
-                    if term.small {
+                    if !term.small_scores.is_empty() {
                         for b in term.span(window) {
                             let Some(postings) = &term.postings[b] else {
                                 continue;
                             };
-                            let indices = postings.window_indices(window);
-                            let cached = &term.small_scores
-                                [b * BLOCK + indices.start..b * BLOCK + indices.end];
-                            for (&(row, _), &score) in postings[indices].iter().zip(cached) {
+                            let (start_at, entries) = postings.window_at(window);
+                            let first = b * BLOCK + start_at;
+                            let cached = &term.small_scores[first..first + entries.len()];
+                            for (&(row, _), &score) in entries.iter().zip(cached) {
                                 let i = (row - start) as usize;
                                 if candidates[i / 64] >> (i % 64) & 1 != 0 {
                                     scores[i] += score;
