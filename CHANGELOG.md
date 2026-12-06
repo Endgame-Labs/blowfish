@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.139] - 2026-12-05
+
 ### Changed
 
 - **Hybrid ANN keeps a separate exact-vector working set for wider shortlists.** Sparse compiled tiers reserve space on demand, account for outstanding views, and preserve the general-cache share as they grow. Hydrated NQ throughput rose 2.07× with strong consistency and 2.10× with eventual consistency. See [Round VX2](docs/benchmarks.md#round-vx2--sf5-gh1c-and-hy1b-on-arm).
@@ -1012,7 +1014,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.138...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.139...HEAD
+[0.1.139]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.139
 [0.1.138]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.138
 [0.1.137]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.137
 [0.1.136]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.136
