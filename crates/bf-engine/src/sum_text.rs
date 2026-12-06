@@ -597,6 +597,29 @@ pub(crate) struct SumPlan<'a> {
     pub decreasing: bool,
     /// See `Shape::dist`.
     pub dist: Option<f64>,
+    /// `(a, b, j)` when `expr` adds text clauses `a` and `b` and row-wise term `j` (as
+    /// `Expr::pair_with_doc` finds), which `total` then adds directly.
+    pub pair_doc: Option<(usize, usize, usize)>,
+}
+
+impl Expr {
+    /// `(a, b, j)` when this adds text clauses `a` and `b` and row-wise term `j`, in the order
+    /// `(a + b) + j` that the general evaluation uses.
+    pub(crate) fn pair_with_doc(&self) -> Option<(usize, usize, usize)> {
+        let Self::Sum(nodes) = self else {
+            return None;
+        };
+        match nodes.as_slice() {
+            [Self::Sum(inner), Self::Doc(j)] | [Self::Doc(j), Self::Sum(inner)] => {
+                match inner.as_slice() {
+                    [Self::Text(a), Self::Text(b)] => Some((*a, *b, *j)),
+                    _ => None,
+                }
+            }
+            [Self::Text(a), Self::Text(b), Self::Doc(j)] => Some((*a, *b, *j)),
+            _ => None,
+        }
+    }
 }
 
 impl SumPlan<'_> {
@@ -637,20 +660,10 @@ impl SumPlan<'_> {
                 }
             }
         }
-        // The usual shapes (two clauses and one row-wise term, added) skip the recursion. They add
+        // The usual shape (two clauses and one row-wise term, added) skips the recursion. It adds
         // in the same order as `go`, so the total is the same bit for bit.
-        if let Expr::Sum(nodes) = &self.expr {
-            match nodes.as_slice() {
-                [Expr::Sum(inner), Expr::Doc(j)] | [Expr::Doc(j), Expr::Sum(inner)] => {
-                    if let [Expr::Text(a), Expr::Text(b)] = inner.as_slice() {
-                        return (text(*a) + text(*b)) + doc(*j);
-                    }
-                }
-                [Expr::Text(a), Expr::Text(b), Expr::Doc(j)] => {
-                    return (text(*a) + text(*b)) + doc(*j);
-                }
-                _ => {}
-            }
+        if let Some((a, b, j)) = self.pair_doc {
+            return (text(a) + text(b)) + doc(j);
         }
         go(&self.expr, text, bonus, doc)
     }

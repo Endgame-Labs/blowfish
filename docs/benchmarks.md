@@ -32332,7 +32332,7 @@ scoring loop. Inside each band, a row can use the tighter of the physical and
 virtual dense bounds. The final BM25 additions and boost expression run in
 their original order.
 
-The layout and virtual-term maxima share the existing 8 MiB LRU for the
+The layout and virtual-term maxima shared the existing 8 MiB LRU for the
 reader's normalization table. The layout holds one byte per row, two bytes
 per physical and virtual maximum, and the distinct ceiling codes. Each dense
 term's virtual table holds four bytes per bucket. Every admission charges its
@@ -32493,3 +32493,49 @@ from the immutable dictionary of a single numeric attribute. Ranks with a
 long or truncated dictionary, multiple row-wise terms, or a layout beyond
 the budget use the existing staged gate. The round still uses its segment
 ceilings for the initial shared floor and its proof over unlisted rows.
+
+### BS2b: review fixes
+
+**Strata on the reader.** The layout used to live in the reader's per-`Saturation` cache, which any write that changes
+corpus statistics replaces, so every such write rebuilt the strata at a cost proportional to the segment's row count.
+They now live on the reader under the filters-file key of the codes they came from plus the attribute, so a changed
+attribute name or a different codes file never shares one. A test (`boost_layout` after a search under other
+statistics) checks that the same `Arc` comes back without calling the value builder. The per-term bucket maxima
+depend on the normalization factor, so they stay in the 8 MiB bound cache and are rebuilt with it.
+
+**Cap.** A reader keeps layouts up to `MAX_BOUND_BYTES / 4`, 2 MiB. The bound budget holds four kinds of entry (frame
+maxima, compact maxima, term summaries, and boost term maxima), so a quarter is one kind's even share. Layouts sit
+outside the LRU, so none can evict a frame or compact maximum a query needs, and the reader charges their bytes to the
+owning cache with the rest of its memo. A layout that does not fit makes the engine use the existing gate.
+
+**Term skipping.** The `Gate::keeps` test that lets a term go non-essential now applies to the plain gate as well. It
+is sound for the same reason as for the boost gate: a row that only a skipped term matches scores at most
+`cap + upper`, and `keeps` is true on ties. The `additive` shortcut is folded into `SumPlan::total`, which takes the
+same two additions in the same order when the plan was recognized as two clauses and one row-wise term.
+
+**Tests.** `stratum_ceilings_never_sit_below_an_exact_factor` fails when the `next_up` in `boost_bounds` is dropped
+(it reports a row whose `f64` factor is 2.1181001711 against a ceiling of 2.1181001663). The engine test
+`strata_match_the_exhaustive_path_on_dense_terms` uses 10,000-row segments, so the common terms are dense and the
+search takes its general path (smaller segments score every row at once and never build strata). It asserts that
+`strata_searches()` grew, which means a boost gate with caps over a layout with several bands, and compares four
+non-additive shapes (`Saturate` over `p`, over an attribute with missing rows, and a weighted sum of both) against
+the exhaustive path.
+
+**Measurement.** Not the 2.68M store: I built a fresh local text-only store from the first corpus file of BEIR NQ,
+1,000,000 rows in nine indexed segments, with the BS2 popularity attribute and the H5 harness (`bench/h5/measure.py`).
+Servers ran on cores 0 to 5, 16 clients on cores 6 and 7, 500 distinct queries twice per pass, three passes per arm,
+and `perf stat` on the server. ABBA over four server starts (candidate, control, control, candidate); the control is
+the BS2 commit `5ee30bf`. An earlier candidate with the shortcut folded into a per-call pattern match cost 2 to 3%
+more boost instructions, so the final candidate precomputes the shape once per plan. Medians over the two candidate
+and the two control arms, millions per query:
+
+| Local, 1M rows | `k` | Instructions, control → candidate | Cycles, control → candidate | Cycle ratio |
+|---|---:|---:|---:|---:|
+| Boost | 10 | 17.30 → 17.30 | 18.15 → 18.05 | 1.006× |
+| Boost | 50 | 29.20 → 29.25 | 32.65 → 31.30 | 1.043× |
+| BM25 | 10 | 14.88 → 14.75 | 16.15 → 15.35 | 1.052× |
+| BM25 | 50 | 24.50 → 23.60 | 25.85 → 24.65 | 1.049× |
+
+Every ordered ID and `$dist` digest matched across all arms and cells. Cycles carry the shared-VM noise (control arms
+ranged 15.2 to 18.9 M at BM25 `k=10`), so the instruction column is the one to trust: no cell regressed, and the plain
+BM25 `k=50` path executes 3.7% fewer instructions with the plain gate's term skipping.
