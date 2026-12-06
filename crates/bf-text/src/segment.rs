@@ -3134,20 +3134,19 @@ impl SegmentReader {
         let mut with_rows = vec![0u64; windows.div_ceil(64)];
         let masked = allowed.is_some() && !(bounds_only || want_bounds);
         if let Some(rows) = allowed.filter(|_| masked) {
-            if rows.len() as usize <= windows.saturating_mul(4) {
-                for row in rows {
-                    let w = row as usize / BLOCK;
-                    if w < windows {
-                        with_rows[w / 64] |= 1 << (w % 64);
-                    }
+            let mut rows = rows.iter();
+            while let Some(row) = rows.next() {
+                let w = row as usize / BLOCK;
+                if w >= windows {
+                    break;
                 }
-            } else {
-                for w in 0..windows {
-                    let (start, end) = ((w * BLOCK) as u32, ((w + 1) * BLOCK) as u32);
-                    if rows.range(start..end).next().is_some() {
-                        with_rows[w / 64] |= 1 << (w % 64);
-                    }
+                with_rows[w / 64] |= 1 << (w % 64);
+                // One seek per occupied window. Stop at the last window before the next
+                // window's first row can exceed the bitmap's u32 ordinal range.
+                if w + 1 == windows {
+                    break;
                 }
+                rows.advance_to(((w + 1) * BLOCK) as u32);
             }
         }
         for term in terms.iter_mut().filter(|term| !term.small) {
@@ -4528,6 +4527,58 @@ mod subword_memo_tests {
 #[cfg(test)]
 mod posting_cache_tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+        #[test]
+        fn a_window_bound_is_never_below_a_score_it_covers(
+            k1 in 0.001f32..32.0,
+            b in 0.0f32..=1.0,
+            average in 1.0f64..10_000.0,
+            seed in 0usize..5000,
+        ) {
+            let params = FtsParams { k1, b, ..FtsParams::default() };
+            let stats = CorpusStats {
+                total_docs: 1_000_003,
+                average_doc_length: average,
+                ..Default::default()
+            };
+            let table = Arc::new(Saturation::new(&stats, &params));
+            let lengths: Vec<_> = (0..2 * BLOCK + 13).map(|row| {
+                [1, 2, 9, 37, 38, 120, 1023, 1024, 5000][(row + seed) % 9]
+            }).collect();
+            let mut values = vec![0; lengths.len()];
+            let mut overflow = Vec::new();
+            for (row, value) in values.iter_mut().enumerate() {
+                if (BLOCK..2 * BLOCK).contains(&row) { continue; }
+                let tf = (1 + (seed + row) % 400) as u32;
+                *value = tf.min(u32::from(u8::MAX)) as u8;
+                if *value == u8::MAX { overflow.push((row as u32, tf)); }
+            }
+            let mut dense = DenseFrequencies {
+                values: values.into(),
+                overflow: overflow.into(),
+                frontier_start: Box::default(),
+                frontier: Box::default(),
+                bounds: Default::default(),
+            };
+            dense.frontiers(&lengths);
+            let dense_bounds = dense.bounds(&table);
+            prop_assert_eq!(dense_bounds[1], -1.0);
+            for (qf, df) in [(1, 1), (1, 977), (2, 40_000), (3, 999_999)] {
+                let weight = TermWeight::new(qf, df, &stats, &params);
+                for (row, &length) in lengths.iter().enumerate() {
+                    let tf = dense.get(row as u32);
+                    let score = f64::from(weight.score_cached(tf, length, &table));
+                    let factor = if tf > 0 { table.factor(tf, length) } else { 0.0 };
+                    prop_assert!(weight.bound(factor) >= score, "row {row}, tf {tf}, length {length}");
+                    prop_assert!(weight.bound(f64::from(dense_bounds[row / BLOCK].max(0.0))) >= score,
+                        "dense row {row}, tf {tf}, length {length}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn ranked_visits_windows_like_a_full_sort() {

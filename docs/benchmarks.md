@@ -31477,3 +31477,102 @@ One client, 100 queries (instructions, the steadier measure): BM25 41.9 to 36.2 
 **Verdict.** The bar (1.25 times fewer instructions or 1.25 times the q/s at both `k`, with boost no worse than 1 percent) is **not met**: instructions fall 1.14 and 1.09 times for plain BM25, and the cycles do not fall, because the instructions removed were cheap and the remaining cost is memory latency in the small-term pass. The changes are exact and worth merging for the instruction savings (boost is better too, not worse), but they will not close the Qdrant gap. EC2 was not started: no AWS use, no bucket prefix.
 
 **What would close it** (for Kyle): the up-front pass reads 128 thousand postings to bound 40 thousand windows, and 724 windows are scored. A per-window maximum kept for small terms without the 16-byte `(window, f64)` frames (a byte per window per term in the decoded postings, charged to the memo) would make the lazy pass hold at any query diversity. That is a decoded-memo change, not an on-disk change. Not touched: per-query `text_config` parsing in `validate_rank` and `execute_body` (about 1.5 percent of instructions) and the `crc32` over the statistics chunks on every query (1.2 percent).
+
+## Round BM3: compact BM25 window bounds
+
+I modeled the short posting lists for the first 1,500 distinct BEIR NQ test queries, after tokenizing with blowfish's default full-text configuration. I built the H5 text-only store from all 2,681,468 rows on BM2 (`adc9d6c`). It had 15 segments, from 46,468 to 200,000 rows, with one reader per field and segment. The 3,549 unique query tokens yielded 78,026 reader/term pairs with one to 32 posting blocks. They covered 13,872,904 term windows and 33,857,884 postings. A term's occupied-window count ranged from 1 to 1,433, with a median of 29, a p90 of 610, and a p99 of 1,159. Text accounted for 13,674,589 of those windows and title for 198,315. This counts the terms that always qualify as small. A fully memoized longer sparse list can also qualify on a search.
+
+| Representation | Total MiB | Largest single reader, MiB |
+|---|---:|---:|
+| Frame maxima as `(usize, f64)` | 232.77 | 16.65 |
+| One byte per 128-row window | 109.54 | 5.03 |
+| One byte and a two-byte ordinal per occupied window | 44.45 | 3.08 |
+| Smaller of these two encodings for each term | 35.26 | 2.42 |
+| One byte and a two-byte ordinal per occupied frame window | 59.08 | 4.08 |
+| One byte per occupied 16-row group, with an eight-bit presence mask and two-byte window ordinal | 65.24 | 4.57 |
+| Window maximum and 16-row presence mask, with ordinals when sparser | 53.07 | 3.72 |
+
+I counted distinct window or group ordinals from the exact posting rows. The model includes 64 bytes per cache entry for the allocation and map slot. The `(usize, f64)` frame estimate uses populated lengths. BM2 admits those vectors by capacity, which can cost more. The 8 MiB budget applies to each reader. The mixed per-term encoding uses a dense byte array when the occupied-window ordinals would cost more than the zero placeholders.
+
+The trials cached saturation maxima for a fixed `k1`, `b`, and average document length. A byte rounds the maximum up in steps of `(k1 + 1) / 255`. The query applies IDF and query-term weighting after lookup, and competitive rows use the existing scorer. The reader derives the bytes from decoded postings in memory.
+
+### Paired local text results for the first implementation
+
+I ran fresh servers in ABBA order with all six server vCPUs pinned to 0–5 and 16 clients on vCPU 6. The remaining review tests were confined to vCPU 7. Every cell warmed the first 1,500 distinct queries, then ran three timed passes of two repetitions. Both binaries served the same read-only file store and included only IDs. The table uses the median within each arm and the median of the two arms. Counters are millions per query, and the throughput column is queries per second. Ordered ID and `$dist` digests matched in every arm and repetition.
+
+| Shape | `k` | Instructions, main → compact | Cycles, main → compact | Queries/s, main → compact |
+|---|---:|---:|---:|---:|
+| BM25 | 10 | 39.95 → 28.13 | 39.91 → 32.52 | 364.84 → 452.29 |
+| BM25 | 50 | 52.41 → 47.05 | 53.18 → 54.94 | 291.53 → 277.43 |
+| Boost | 10 | 45.14 → 35.67 | 45.60 → 42.03 | 331.54 → 347.54 |
+| Boost | 50 | 85.14 → 84.27 | 81.03 → 85.86 | 199.35 → 193.81 |
+
+The first implementation ranked with the compact term maxima, then computed exact small-term partial scores in windows that could still compete. At `k=10`, throughput rose 1.24× and cycles fell 1.23×. At `k=50`, plain BM25 saved 10% of instructions. Cycles rose 3%, and throughput fell 5%. Boost at `k=50` saved about 1% of instructions and spent 6% more cycles. The improvement at the smaller limit fell short of 1.25×, and the larger limit lost throughput.
+
+### Reusing exact scores and skipping unnecessary refinement
+
+I next reused a surviving window's exact small-term scores when evaluating its rows. I also skipped the exact small-term scan when the other terms' bound already cleared the floor and the gate. This preserved answers in the same paired text workload, with these independent medians.
+
+| Shape | `k` | Instructions, main → candidate | Cycles, main → candidate | Queries/s, main → candidate |
+|---|---:|---:|---:|---:|
+| BM25 | 10 | 40.12 → 28.24 | 45.56 → 38.15 | 262.51 → 333.51 |
+| BM25 | 50 | 52.68 → 46.72 | 58.75 → 61.52 | 233.23 → 232.03 |
+| Boost | 10 | 45.36 → 35.56 | 49.36 → 45.56 | 290.11 → 310.93 |
+| Boost | 50 | 85.60 → 82.47 | 88.07 → 94.89 | 174.69 → 165.79 |
+
+At `k=50`, throughput remained within 1% for BM25, and cycles increased 5%. The shared host was busier during this pair. The two baseline arms returned 221 and 304 q/s at `k=10` and 199 and 267 q/s at `k=50`.
+
+To isolate the added search work, I traced 300 queries after warming the 1,500-query set at each limit. The count is windows queued in posting batches, including some that drop out as the floor rises. All 300 queries finished in the first `Sum` round in every case. Both candidates queued about 2.07× as many windows at `k=10` and 2.56× as many at `k=50`. The coarse bound adds maxima for different rows in the same window. Exact refinement downstream can recover the original bound, but by then the extra windows have entered the search batches.
+
+| Variant | Windows queued per query, `k=10` | Windows queued per query, `k=50` |
+|---|---:|---:|
+| Main | 1,121 | 1,914 |
+| Compact maxima | 2,317 | 4,899 |
+| Compact maxima with score reuse | 2,316 | 4,899 |
+
+### Presence masks for rows in the same window
+
+I stored a window maximum and one byte of presence bits for its eight 16-row groups. A term contributes its ceiling only to the groups it occupies. The largest group sum bounds every row in the window. The largest reader needed 3.72 MiB, including accounting overhead, which fits a 4 MiB reservation within the existing 8 MiB budget.
+
+Computing the group totals up front reduced windows queued at `k=50` from 4,899 to 3,199. It also materialized eight `f64` totals for each window. The group pass roughly doubled cycles and halved plain BM25 throughput. I then kept the cheap window sum for the first pass and checked the presence mask just before a window entered a posting batch. Deferred masks queued 3,180 windows at `k=50` and 1,543 at `k=10`. The corresponding baseline counts on that trace were 1,913 and 1,118. Every traced query still finished in the first round.
+
+These two local comparisons used fresh ABBA starts and three timed passes of one repetition per cell. Each pass still contained all 1,500 distinct queries, and every ordered ID and score digest matched.
+
+| Variant | Shape | `k` | Instructions, main → candidate | Cycles, main → candidate | Queries/s, main → candidate |
+|---|---|---:|---:|---:|---:|
+| Up-front masks | BM25 | 10 | 40.29 → 33.84 | 39.84 → 76.92 | 374.89 → 189.62 |
+| Up-front masks | BM25 | 50 | 52.88 → 49.98 | 52.72 → 101.33 | 288.35 → 145.22 |
+| Up-front masks | Boost | 10 | 45.46 → 40.26 | 45.33 → 85.84 | 316.59 → 170.66 |
+| Up-front masks | Boost | 50 | 85.90 → 84.13 | 81.29 → 118.58 | 200.54 → 133.85 |
+| Deferred masks | BM25 | 10 | 40.04 → 27.41 | 39.57 → 32.79 | 364.36 → 413.32 |
+| Deferred masks | BM25 | 50 | 52.54 → 45.61 | 52.03 → 53.48 | 289.27 → 259.63 |
+| Deferred masks | Boost | 10 | 45.18 → 34.78 | 45.87 → 40.66 | 312.58 → 336.54 |
+| Deferred masks | Boost | 50 | 85.55 → 82.75 | 80.72 → 83.63 | 201.89 → 187.26 |
+
+### Hybrid control and ARM confirmation
+
+I chose the score-reuse variant for confirmation. It gave the closest local throughput result across the two plain BM25 limits, with `k=50` nearly level. The first full-vector run crossed the server RSS guard. Limiting both caches to 1.5 GiB then made the run slow, so I used a 1 GiB block cache and a 4 GiB decoded cache for the paired hybrid controls. Both arms read the same 58-segment, 2,681,468-row vector and text store. Hybrid used the PL3 driver with eventual consistency, 50 candidates per leg, and RRF. Each of the four fresh server starts warmed and then timed one pass of the 1,500 distinct queries at each limit.
+
+| Local hybrid | `k` | Instructions, main → candidate | Cycles, main → candidate | Queries/s, main → candidate |
+|---|---:|---:|---:|---:|
+| Score reuse | 10 | 144.05 → 117.84 | 172.22 → 165.91 | 101.49 → 108.28 |
+| Score reuse | 50 | 145.65 → 117.92 | 181.62 → 170.15 | 99.12 → 97.31 |
+
+The ordered IDs and `$dist` bits matched for both hybrid limits. Cycles fell 4% and 6%. Throughput rose 7% at `k=10` and fell 2% at `k=50`.
+
+I confirmed the score-reuse variant on one on-demand `m7gd.2xlarge`, with both binaries on the same host. Both used the same indexed stores on local NVMe, six server vCPUs, and the PL3 driver at 16 clients with eventual consistency. Text used three timed passes per arm. Hybrid used one timed pass per arm and the same cache limits as the local hybrid control. Each pass used 1,500 distinct queries, and the starts followed ABBA order.
+
+| EC2 | `k` | Instructions, main → candidate | Cycles, main → candidate | Queries/s, main → candidate |
+|---|---:|---:|---:|---:|
+| BM25 | 10 | 37.32 → 25.50 | 21.77 → 17.93 | 572.71 → 674.07 |
+| BM25 | 50 | 49.20 → 41.81 | 29.22 → 28.07 | 444.18 → 455.69 |
+| Boost | 10 | 42.39 → 32.16 | 24.88 → 21.11 | 510.42 → 591.61 |
+| Boost | 50 | 80.27 → 73.99 | 45.88 → 45.09 | 289.49 → 296.92 |
+| Hybrid | 10 | 173.39 → 146.73 | 85.65 → 78.06 | 167.33 → 182.86 |
+| Hybrid | 50 | 173.18 → 146.58 | 85.26 → 77.60 | 168.23 → 184.11 |
+
+Every ordered ID and `$dist` digest matched on ARM. Plain BM25 used 1.21× and 1.04× fewer cycles at `k=10` and `k=50`, respectively. Throughput increased 18% and 3%. Boost and hybrid improved in both ARM limits.
+
+### Verdict
+
+The compact cache fit the budget. The experiments stayed below the 1.25× performance bar at the two plain BM25 limits. Queue counts show why `k=50` was harder. The per-term maxima lost co-occurrence information, and even the deferred group masks queued about 1,270 more windows per query than the baseline. The branch keeps the BM2 review fixes. `ObjectReader.file` documents which manifest fields it carries, the masked search seeks to the next occupied window, and the tests cover block-sparse masks, partial final windows, and dense bounds with randomized normalization.
