@@ -625,7 +625,15 @@ mod tests {
         std::panic::set_hook({
             let panics = panics.clone();
             Box::new(move |info| {
-                panics.lock().unwrap().push(info.to_string());
+                // Tests share this process: keep only the dead-driver panic this test guards
+                // against, not another test's injected one.
+                let text = info.to_string();
+                if text.contains("shutdown")
+                    || text.contains("shut down")
+                    || text.contains("shutting down")
+                {
+                    panics.lock().unwrap().push(text);
+                }
                 previous(info);
             })
         });
