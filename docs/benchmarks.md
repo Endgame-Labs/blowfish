@@ -31762,3 +31762,38 @@ fell 6.9%, and the two control arms recorded 50.96 M and 59.94 M cycles
 per query. BM25 at `k=10`, both boost limits, and both hybrid limits
 cleared the 0.98× cycle floor. The exact candidate remains on the BM5
 worker branch for review.
+
+## Round VX3: an exact open-addressed visited table for HotGraph walks (killed by its own gate)
+
+**Hypothesis (Neon 10:30).** `Visited` in `warm_graph/navigation.rs` is a generation bitset of N/32 words: 670 KiB per scratch on NQ (2,681,468 rows), 2.5 MiB at 10M. Replace it with a small exact `u32` open-addressed table that stays in
+L1 or L2, with the bitset as a fallback. The walk's results must not change, and the bar was at least 1.10× fewer cycles per query at `ef` 185 with no shape below 0.98×.
+
+**Setup.** The full NQ corpus (2,681,468 rows, 1,024-d f16), the production `HotGraphBuilder` (12.5 minutes on 6 workers), release build, one thread, all 3,452 NQ queries per pass, on the shared 8-vCPU VM (AMD EPYC 9354P, 1 MiB L2 per core, load
+average about 20 while I measured). I temporarily kept both visited sets in one binary and flipped between them per pass, so each pair ran on one graph in one process. Cycles, instructions, and L1d load misses came from `perf_event_open`
+counters on the measuring thread (the LLC counter is not exposed on this VM). Each cell: one warm pass per arm, then six passes in ABBA order. `NB1 len_bucket<50` has no local fixture, so the filtered shape is `ef` 326, 100 candidates,
+with 1 row in 8 live. The table started at the next power of two at or above `ef × DEGREE` slots (DEGREE 48, so 16,384 slots or 64 KiB at `ef` 185), doubled when half full, and handed over to the bitset when it would cost as much.
+
+**Results.** The candidates and the evaluation counts were identical for every query in every cell. Counts are per query; the ratio is bitset cycles over table cycles, the median of six paired passes (range in brackets).
+
+| Shape | Unique nodes per walk | Cycles, bitset | Cycles, table | Paired ratio | Instructions, bitset → table | L1d misses, bitset → table |
+|---|---:|---:|---:|---:|---:|---:|
+| `ef` 185, 30 candidates | 4,718 | 4.82 M | 4.87 M | **0.99×** (0.90 to 1.07) | 2.239 M → 2.238 M | 65.3 k → 68.1 k |
+| `ef` 60, 30 | 1,923 | 2.08 M | 2.00 M | 1.04× (0.98 to 1.10) | 1.049 M → 1.075 M | 27.0 k → 28.3 k |
+| `ef` 326, 100 | 7,617 | 7.51 M | 7.57 M | 1.01× (0.91 to 1.05) | 3.530 M → 3.610 M | 107.5 k → 115.3 k |
+| `ef` 326, 100, 1 in 8 live | 7,617 | 8.78 M | 8.22 M | 1.06× (1.01 to 1.18) | 3.561 M → 3.642 M | 114.5 k → 118.3 k |
+| `ef` 185 with half the slots (32 KiB) | 4,718 | 5.08 M | 5.06 M | 1.00× (0.95 to 1.06) | 2.240 M → 2.332 M | 68.3 k → 73.6 k |
+| `ef` 60 with half the slots | 1,923 | 2.19 M | 2.19 M | 0.99× (0.95 to 1.08) | 1.050 M → 1.109 M | 28.8 k → 30.9 k |
+
+My first run, with a spill to the bitset in place of table growth, read 1.10× at `ef` 185 (passes 1.128, 1.063, 1.116, three passes only). The six-pass rerun shows that was noise: the pass-to-pass spread on this VM is about ±8%, wider than the effect.
+
+**Why there is nothing to win.**
+- A walk reads about 4,700 visited slots per query at `ef` 185 (the bitset does about 4,500 checks, 2,600 of them unseen), and the bitset's 670 KiB working set already sits in L2 (1 MiB per core here), not L3. Each check is an independent
+  load that the out-of-order core overlaps with the link and Hamming loads around it. Even if every check cost a full 14-cycle L2 hit and the table made them free, that is about 65 k of 4.8 M cycles, or 1.4 percent.
+- The table cannot become L1-resident beside everything else. A walk visits 1,900 to 7,600 distinct nodes, not Neon's 1,200 to 3,500, so even a half-loaded table needs 32 to 128 KiB of random slots, and the beam, link rows, and SQ8 codes already fill L1d.
+  L1d load misses did not fall: they rose 4 to 8 percent, because a probe sequence touches a random cache line where the bitset's word often sits beside a recent one.
+- Instructions rose 0 to 3 percent (hashing, probing, the clear, and the rehash on growth, which 33 percent of `ef` 60 and `ef` 326 walks needed).
+- Memory per scratch would fall from 670 KiB to 64 to 128 KiB on NQ, and from 2.5 MiB to the same at 10M. That is real, but the scratch count is small (one per query slot), and the saving did not show up as faster queries here.
+
+**Decision.** Killed: the paired median is 0.99× at `ef` 185 against a 1.10× bar, and it is within noise of 1.00× in every shape. I reverted the code and deleted the bench; the tree is unchanged, and there is no CHANGELOG line. Neon's kill gate
+(under 0.20 ms saved per query) also fires. If someone wants the memory saving alone at 10M or beyond, the table with growth and a bitset cap is about 60 lines and bit-identical, but it would be a memory change, not a speed change. ARM
+(larger L2, different prefetching) was not measured; the coordinator may confirm there, but I expect the same, since the checks are not on the critical path.
