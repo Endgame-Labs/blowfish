@@ -32540,6 +32540,40 @@ Every ordered ID and `$dist` digest matched across all arms and cells. Cycles ca
 ranged 15.2 to 18.9 M at BM25 `k=10`), so the instruction column is the one to trust: no cell regressed, and the plain
 BM25 `k=50` path executes 3.7% fewer instructions with the plain gate's term skipping.
 
+## Round CY3 — Cold hybrid rerank elision stopped at the certification check
+
+The RRF wire contract allows the proposed optimization in principle. An RRF
+request returns one fused result. The engine removes each leg's `$dist`, sums
+the weighted reciprocal ranks, sorts by fused score and then ID, and writes
+the fused score as `$dist`. The NQ shape returns 10 rows from two 50-row legs
+with a rank constant of 60. The exact vector rank still determines a returned
+row's score. An unfetched candidate that outranks a returned row in the vector
+leg can change that score even if the candidate itself misses the fused top 10.
+
+The production cold ANN path supplies statistical intervals. `Candidate::error`
+in `crates/bf-vector/src/index.rs` describes an error of about two standard
+deviations. The blocked scan in `fastscan.rs` scales the RaBitQ angular error
+by `1.9 / sqrt(D - 1)` and also estimates table rounding from a standard
+deviation. Fine-table rescoring reduces table rounding and keeps the same
+statistical angular term. The row-major scan in `rabitq.rs` uses the same
+angular scaling. The public reference estimator computes its interval
+separately using an unscaled geometric bound.
+
+The angular term can miss even with exact table lookups. For a unit rotated
+data residual `x`, unit sign code `b`, and `alpha = dot(x, b)`, the estimator's
+inner-product error against a query residual `q` is `dot(q, x - b / alpha)`.
+When `alpha < 1`, a query residual parallel to `x - b / alpha` attains the full
+geometric error for its norm. At 1,024 dimensions, that maximum is about 16.8
+times the scan's statistical angular term, before accounting for table
+rounding. The initial shortlist is filtered using these same statistical
+intervals, so its candidates' relative ranks still have that uncertainty.
+
+CY3 stopped at Step 0 on v0.1.146 (`20a53ed`). CY1's offline comparison had
+already confirmed the importance of the vector depth: truncating the vector
+leg to ten changed 94 of 100 fused answers. CY3 collected no candidate dumps,
+GET counts, or latency measurements because those runs could not establish
+the missing guarantee. No cloud resources were created for this round.
+
 ## In-flight write bodies (SF7)
 
 `FastJson` buffers a whole write body before the engine sees it, so memory grew with the number of
