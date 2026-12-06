@@ -1122,6 +1122,27 @@ fn search_floor(
     (floor > 0.0).then_some(f64::from(floor))
 }
 
+/// Pack the nonzero frequencies of a scoring lane into one bit per row.
+fn frequency_presence(frequencies: &[u8]) -> u64 {
+    let (words, tail) = frequencies.as_chunks::<8>();
+    let mut presence = 0;
+    for (i, word) in words.iter().enumerate() {
+        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+        const LOW_BITS: u64 = !HIGH_BITS;
+        let values = u64::from_le_bytes(*word);
+        // Adding 127 sets each nonzero low part's high bit without carrying
+        // into the next byte. Preserve high bits already set in the input.
+        let high = (((values & LOW_BITS) + LOW_BITS) | values) & HIGH_BITS;
+        // Move the high bits of the eight bytes into one consecutive byte.
+        let mask = ((high >> 7).wrapping_mul(0x0102_0408_1020_4080)) >> 56;
+        presence |= mask << (i * 8);
+    }
+    for (i, &frequency) in tail.iter().enumerate() {
+        presence |= u64::from(frequency != 0) << (words.len() * 8 + i);
+    }
+    presence
+}
+
 /// A term's upper bound on its score in each window, kept in the form it is computed from.
 enum WindowBounds {
     /// Not kept (a query too wide for the per-window tables): bound a window from its blocks.
@@ -1165,6 +1186,29 @@ impl SearchTerm {
         let blocks = &self.meta.blocks;
         blocks.partition_point(|b| (b.last as usize) < window * BLOCK)
             ..blocks.partition_point(|b| (b.first as usize) < (window + 1) * BLOCK)
+    }
+
+    /// Scoring visits the overlapping frames in order. Seek the first one,
+    /// then stop at the end of the window while visiting them.
+    fn scoring_blocks(&self, start: u32, end: u32) -> impl Iterator<Item = (usize, &Postings)> {
+        let first = self.meta.blocks.partition_point(|block| block.last < start);
+        self.meta.blocks[first..]
+            .iter()
+            .zip(&self.postings[first..])
+            .take_while(move |(block, _)| block.first < end)
+            .enumerate()
+            .filter_map(move |(i, (_, postings))| Some((first + i, postings.as_ref()?)))
+    }
+
+    /// The maxima record empty windows explicitly. An exact small-term bound
+    /// of zero also lets us skip its nonnegative contributions.
+    fn contributes_in_window(&self, window: usize) -> bool {
+        match &self.bounds {
+            WindowBounds::Exact(best) => best[window] != 0.0,
+            WindowBounds::Sparse(maxima) => maxima[window] >= 0.0,
+            WindowBounds::Dense(maxima) => maxima[window] >= 0.0,
+            WindowBounds::None => true,
+        }
     }
 
     fn bound(&self, window: usize, saturation: &Saturation) -> f64 {
@@ -3379,7 +3423,6 @@ impl SegmentReader {
         let merged = threshold.is_some_and(|threshold| threshold.merged.is_some());
         let mut kept_scores: Vec<f32> = Vec::new();
         let mut essential = vec![true; terms.len()];
-        let mut dense_candidates = Vec::with_capacity(32);
         while next < order.len() {
             let mut batch = if batch_size == usize::MAX {
                 // Everything left is one batch: keep what the floor allows without
@@ -3498,7 +3541,6 @@ impl SegmentReader {
                 let width = (end - start) as usize;
                 // Bit i set: row `start + i` may still compete.
                 let mut candidates = [u64::MAX; BLOCK / 64];
-                dense_candidates.clear();
                 if let Some(floor) = floor {
                     // Block-max MaxScore: low-impact terms cannot create a hit on
                     // their own. Generate candidates only from the essential terms.
@@ -3526,15 +3568,20 @@ impl SegmentReader {
                     }
                     if skipped > 0 {
                         candidates = [0; BLOCK / 64];
-                        for (t, term) in terms.iter().enumerate().filter(|(t, _)| essential[*t]) {
-                            if term.dense.is_some() {
-                                dense_candidates.push(t);
+                        for (term, &essential) in terms.iter().zip(&essential) {
+                            if !essential {
                                 continue;
                             }
-                            for b in term.span(window) {
-                                let Some(postings) = &term.postings[b] else {
-                                    continue;
-                                };
+                            if let Some(dense) = &term.dense {
+                                for (lane, frequencies) in candidates
+                                    .iter_mut()
+                                    .zip(dense.values[start as usize..end as usize].chunks(64))
+                                {
+                                    *lane |= frequency_presence(frequencies);
+                                }
+                                continue;
+                            }
+                            for (_, postings) in term.scoring_blocks(start, end) {
                                 for &(row, _) in postings.window(window) {
                                     let i = (row - start) as usize;
                                     candidates[i / 64] |= 1 << (i % 64);
@@ -3555,15 +3602,6 @@ impl SegmentReader {
                     let mut bits = bits;
                     if bits == u64::MAX && lane * 64 + 64 > width {
                         bits &= (1u64 << (width - lane * 64)) - 1;
-                    }
-                    if !dense_candidates.is_empty() {
-                        for (bit, row) in (start + lane as u32 * 64..end).take(64).enumerate() {
-                            if dense_candidates.iter().any(|&t| {
-                                terms[t].dense.as_ref().unwrap().values[row as usize] != 0
-                            }) {
-                                bits |= 1 << bit;
-                            }
-                        }
                     }
                     while bits != 0 {
                         let bit = bits.trailing_zeros();
@@ -3603,11 +3641,11 @@ impl SegmentReader {
                 let mut scores = [0.0f32; BLOCK];
                 let mut prefix_matches = [false; BLOCK];
                 for term in &terms {
+                    if !term.contributes_in_window(window) {
+                        continue;
+                    }
                     if !term.small_scores.is_empty() {
-                        for b in term.span(window) {
-                            let Some(postings) = &term.postings[b] else {
-                                continue;
-                            };
+                        for (b, postings) in term.scoring_blocks(start, end) {
                             let (start_at, entries) = postings.window_at(window);
                             let first = b * BLOCK + start_at;
                             let cached = &term.small_scores[first..first + entries.len()];
@@ -3635,10 +3673,7 @@ impl SegmentReader {
                         }
                         continue;
                     }
-                    for b in term.span(window) {
-                        let Some(postings) = &term.postings[b] else {
-                            continue;
-                        };
+                    for (_, postings) in term.scoring_blocks(start, end) {
                         let postings = postings.window(window);
                         let mut add = |row: u32, tf| {
                             let i = (row - start) as usize;
@@ -4653,8 +4688,66 @@ mod posting_cache_tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn scoring_seek_visits_loaded_frames_in_order_across_window_edges() {
+        let entries = [(4, 128), (129, 255), (300, 510), (511, 640)];
+        let blocks = entries
+            .map(|(first, last)| BlockMeta {
+                first,
+                last,
+                count: 2,
+                max_tf: 1,
+                min_length: 1,
+                offset: 0,
+                size: 0,
+                crc: 0,
+                positions: 0,
+                positions_size: 0,
+                positions_crc: 0,
+            })
+            .to_vec();
+        let params = FtsParams::default();
+        let mut term = SearchTerm::new(
+            Arc::new(TermMeta { df: 8, blocks }),
+            TermWeight::new(1, 8, &CorpusStats::default(), &params),
+            false,
+        );
+        term.postings = entries
+            .into_iter()
+            .map(|(first, last)| Some(vec![(first, 1), (last, 1)].into()))
+            .collect();
+        term.postings[2] = None;
+
+        for (window, end, expected) in [
+            (0, 128, &[0][..]),
+            (1, 256, &[0, 1][..]),
+            (2, 384, &[][..]),
+            (3, 512, &[3][..]),
+            (4, 640, &[3][..]),
+            (5, 641, &[3][..]),
+            (6, 769, &[][..]),
+        ] {
+            let actual: Vec<_> = term
+                .scoring_blocks(window * BLOCK as u32, end)
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(actual, expected, "window {window}");
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
+        #[test]
+        fn dense_candidate_bits_match_scalar_frequencies(
+            frequencies in proptest::collection::vec(prop_oneof![Just(0u8), any::<u8>()], 0..=64),
+        ) {
+            let expected = frequencies
+                .iter()
+                .enumerate()
+                .fold(0u64, |bits, (i, &tf)| bits | (u64::from(tf != 0) << i));
+            prop_assert_eq!(frequency_presence(&frequencies), expected);
+        }
+
         #[test]
         fn a_window_bound_is_never_below_a_score_it_covers(
             k1 in 0.001f32..32.0,
