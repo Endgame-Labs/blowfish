@@ -665,26 +665,37 @@ async fn query(
     let request = body(input.map(|FastJson(v)| Json(v)))?;
     // A plain ID-only vector query that the warm graph serves skips the documents and the
     // general result assembly; every other query (and any decline) takes the general path.
-    if let Some(answer) = s.engine.query_ids(&ns, &request).await? {
-        let mut out = Vec::with_capacity(512 + 40 * answer.row_count());
-        if answer.write_json(&mut out) {
-            // The typed path takes only plain approximate vector queries.
-            static ANN: OnceLock<metrics::Counter> = OnceLock::new();
-            ANN.get_or_init(|| metrics::counter!("blowfish_query_requests_total", "kind" => "ann"))
+    let mut ticket = None;
+    // This request's own arrival, taken before any probe: a decline ticket is only good for it.
+    let arrival = std::time::Instant::now();
+    match s.engine.query_ids_or_ticket(&ns, &request, arrival).await? {
+        bf_engine::Typed::Declined(t) => ticket = t,
+        bf_engine::Typed::Answer(answer) => {
+            let mut out = Vec::with_capacity(512 + 40 * answer.row_count());
+            if answer.write_json(&mut out) {
+                // The typed path takes only plain approximate vector queries.
+                static ANN: OnceLock<metrics::Counter> = OnceLock::new();
+                ANN.get_or_init(
+                    || metrics::counter!("blowfish_query_requests_total", "kind" => "ann"),
+                )
                 .increment(1);
-            return Ok((
-                [(
-                    axum::http::header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("application/json"),
-                )],
-                out,
-            )
-                .into_response());
+                return Ok((
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/json"),
+                    )],
+                    out,
+                )
+                    .into_response());
+            }
         }
     }
     let mut kinds = Vec::new();
     query_kinds(&request, &mut kinds);
-    let response = s.engine.query(&ns, request).await?;
+    let response = s
+        .engine
+        .query_declined(&ns, request, arrival, ticket)
+        .await?;
     for kind in kinds {
         metrics::counter!("blowfish_query_requests_total", "kind" => kind).increment(1);
     }

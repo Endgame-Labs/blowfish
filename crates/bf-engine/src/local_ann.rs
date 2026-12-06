@@ -5127,7 +5127,7 @@ mod tests {
             .await
             .unwrap();
         let request: bf_types::QueryRequest = serde_json::from_value(serde_json::json!({"rank_by":["vector","ANN",vector(17,5)],"top_k":2500,"include_attributes":["id"]})).unwrap();
-        let configured = engine.query_configured("test", request.clone());
+        let configured = engine.query_configured("test", request.clone(), None);
         assert!(
             std::mem::size_of_val(&configured) <= 32,
             "nested recall queries must keep a bounded future"

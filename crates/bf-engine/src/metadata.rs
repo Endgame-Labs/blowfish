@@ -124,7 +124,7 @@ impl Engine {
         ns: &str,
         handle: &Handle,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, ApiError> {
-        match self.fresh_state(ns).await? {
+        match self.fresh_state(ns, None).await? {
             Some(state) => {
                 // The probe found no newer slot: that is what lets the commit worker skip its
                 // own WAL listing before a write (see `refreshed`), as the snapshot did.

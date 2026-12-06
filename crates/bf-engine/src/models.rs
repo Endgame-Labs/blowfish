@@ -215,7 +215,7 @@ impl Engine {
             .filter(|v| v.is_object())
             .cloned();
         let Some(rerank) = rerank else {
-            let (mut response, diag) = self.query_inner(ns, request).await?;
+            let (mut response, diag) = self.query_inner(ns, request, None).await?;
             stats.query(&mut response.performance);
             return Ok((response, diag));
         };
@@ -246,7 +246,7 @@ impl Engine {
         } else {
             expose(&mut inner, &spec.attribute)
         };
-        let (mut response, diag) = self.query_inner(ns, inner).await?;
+        let (mut response, diag) = self.query_inner(ns, inner, None).await?;
         let candidates: Vec<Document> = if multi {
             let mut seen = std::collections::HashSet::new();
             let mut merged = vec![];
