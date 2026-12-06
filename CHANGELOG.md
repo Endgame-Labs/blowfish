@@ -6,6 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
+- Mixed-term BM25 has one scan for small terms: every scan saves each posting's exact score, and the recompute-at-scoring branch is gone. The window-maxima cache now holds exact frame maxima, compact maxima, and derived summaries under one 8 MiB budget with every byte charged, and evicts the least recently used entries, so terms that arrive after the cache fills are no longer refused for the reader's lifetime. Answers are bit-identical, and on a quiet EC2 host cycles were within 2% of the previous build in every cell (instructions equal or lower).
 - The BM25 window scoring loop seeks each term's first overlapping posting frame, skips terms with no posting in the window, and finds dense candidate rows eight at a time. Plain BM25 at `k=50` runs 6.9% fewer instructions per query, and every ordered ID and `$dist` bit is unchanged.
 
 ## [0.1.143] - 2026-12-06
