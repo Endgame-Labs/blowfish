@@ -709,19 +709,32 @@ mod tests {
         let _ = std::panic::take_hook();
         shared.shutdown_timeout(std::time::Duration::from_secs(1));
         let panics = panics.lock().unwrap().clone();
-        assert_eq!(
-            finished.load(Ordering::SeqCst),
-            1,
-            "the step never finished"
-        );
+        // The step is owned by its caller, which the reactor abandoned, so it may end at its
+        // next await without ever finishing (`finished == 0`) or may have finished first
+        // (`finished == 1`). What this guards is that it never polls a dead timer driver.
+        assert!(finished.load(Ordering::SeqCst) <= 1);
         assert!(panics.is_empty(), "a worker step panicked: {panics:#?}");
     }
     /// Dropping the awaiting caller must end a blocking run that is parked on something that
     /// never arrives (a fan-out share whose query was aborted), not leave it running. A bare
     /// `block_on_guarded` handle detaches, so this future is never dropped and the oneshot
     /// below never fires (it hung the cb1_sum_ids runtime drop, 1 run in ~30 under load).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_an_owned_run_ends_it_at_its_next_await() {
+    #[test]
+    fn dropping_an_owned_run_ends_it_at_its_next_await() {
+        // A detached run would block a normal runtime's drop forever, so fail cleanly instead.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.block_on(dropped_owned_run_ends())
+        }));
+        runtime.shutdown_background();
+        outcome.unwrap();
+    }
+
+    async fn dropped_owned_run_ends() {
         struct Dropped(Option<oneshot::Sender<()>>);
         impl Drop for Dropped {
             fn drop(&mut self) {
