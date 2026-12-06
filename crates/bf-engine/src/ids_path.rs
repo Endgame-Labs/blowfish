@@ -34,6 +34,61 @@ pub struct IdsAnswer {
     pub(crate) rows: Rows,
     pub(crate) performance: QueryPerformance,
 }
+/// What a strong typed query's WAL probe found, kept when the typed search then declines so the
+/// general path does not probe the same slot again. It is consumed by exactly one function,
+/// [`Engine::fresh_state`] (reached from [`Engine::query_declined`]).
+///
+/// **Linearizability.** A strong answer must reflect every write acknowledged before the query
+/// arrived. A write is acknowledged only after its WAL slot exists, so such a write is either in
+/// the state already (the state's `seq` covers it) or sits in slot `seq + 1`, or a later slot,
+/// which can only exist if slot `seq + 1` does (slots are appended in order). The ticket records
+/// that the probe of slot `seq + 1` found it missing, and that the probe was *called* at
+/// `probed_at`, no earlier than the query's `arrival` (the probe sharing in `wal_probe` starts a
+/// probe only after the caller joined, so a probe's `Missing` holds for every instant after the
+/// call). Therefore at `arrival` no acknowledged write was missing from the state of `seq`. The
+/// consumer accepts the ticket only when `probed_at >= arrival`, the key is the slot it would
+/// probe itself, the namespace handle is the same incarnation (same handle and `created_at`, so
+/// a deleted and recreated namespace never matches), and the published state still has the
+/// same `seq` and `manifest_seq` (a state that moved is re-probed from scratch). Any failure
+/// means the consumer probes as before.
+pub struct DeclineTicket {
+    handle: Arc<crate::Handle>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    key: Arc<str>,
+    arrival: Instant,
+    probed_at: Instant,
+    seq: u64,
+    manifest_seq: u64,
+}
+impl DeclineTicket {
+    /// Whether the probe may stand in for one of the general path's own, given the namespace's
+    /// `handle` and published `state` now and the slot `key` it would probe.
+    pub(crate) fn valid(
+        &self,
+        handle: &Arc<crate::Handle>,
+        state: &NamespaceState,
+        key: &str,
+    ) -> bool {
+        self.probed_at >= self.arrival
+            && Arc::ptr_eq(&self.handle, handle)
+            && self.created_at == state.created_at
+            && self.seq == state.seq
+            && self.manifest_seq == state.manifest_seq
+            && *self.key == *key
+    }
+    #[cfg(test)]
+    pub(crate) fn tamper(&mut self, f: impl FnOnce(&mut u64, &mut u64)) {
+        f(&mut self.seq, &mut self.manifest_seq)
+    }
+}
+/// The outcome of [`Engine::query_ids_or_ticket`].
+pub enum Typed {
+    /// The typed path answered.
+    Answer(IdsAnswer),
+    /// The caller runs the general path; the ticket, when present, carries a probe the
+    /// general path may reuse (see [`DeclineTicket`]).
+    Declined(Option<DeclineTicket>),
+}
 /// The rows of an [`IdsAnswer`].
 pub(crate) enum Rows {
     /// `(ID, distance)` pairs, nearest first.
@@ -337,16 +392,29 @@ impl Engine {
         ns: &str,
         request: &QueryRequest,
     ) -> Result<Option<IdsAnswer>, ApiError> {
+        Ok(match self.query_ids_or_ticket(ns, request).await? {
+            Typed::Answer(answer) => Some(answer),
+            Typed::Declined(_) => None,
+        })
+    }
+    /// [`Engine::query_ids`], but a decline after a strong probe found the next WAL slot
+    /// missing hands back a [`DeclineTicket`] for [`Engine::query_declined`].
+    pub async fn query_ids_or_ticket(
+        &self,
+        ns: &str,
+        request: &QueryRequest,
+    ) -> Result<Typed, ApiError> {
+        let none = || Ok(Typed::Declined(None));
         if !query_worker::is_reactor() {
-            return Ok(None);
+            return none();
         }
         let start = Instant::now();
         let Some(handle) = self.0.namespaces.load().get(ns).cloned() else {
-            return Ok(None);
+            return none();
         };
         let state = handle.state.load();
         let Some(shape) = plain_shape(&state, request) else {
-            return Ok(None);
+            return none();
         };
         let (attribute, vector, k) = (shape.attribute, shape.vector, shape.k);
         // Filtered and projected queries read attributes of one tier's rows.
@@ -360,7 +428,7 @@ impl Engine {
             || state.metric != DistanceMetric::CosineDistance
             || state.segments.is_empty()
         {
-            return Ok(None);
+            return none();
         }
         // One tier, or a base and its delta tiers: each answers from its own ready graph, and the
         // union of their top `k` is the answer. Every tier's graph must be ready and usable before
@@ -372,7 +440,7 @@ impl Engine {
             .filter(|sets| (1..=MAX_TIERS).contains(&sets.len()))
             .filter(|sets| !columnar || sets.len() == 1)
         else {
-            return Ok(None);
+            return none();
         };
         // Readiness and the graph's k limits are independent of placement and masks.
         if columnar
@@ -386,7 +454,7 @@ impl Engine {
                 shape.filter.is_some(),
             )
         {
-            return Ok(None);
+            return none();
         }
         // Freshness follows `snapshot_hinted`: an eventual query answers from the state while it
         // is within its staleness bound and its tail is within the scan cap, with no probe (else
@@ -403,7 +471,7 @@ impl Engine {
                     || age >= self.0.config.retention.div_f64(2.0)
                     || state.tail_bytes > self.0.config.eventual_tail_bytes
                 {
-                    return Ok(None);
+                    return none();
                 }
                 false
             }
@@ -414,13 +482,17 @@ impl Engine {
             && (needs_probe || sets.len() > 1)
             && !self.0.hot_graph.serves(ns, &state, request)
         {
-            return Ok(None);
+            return none();
         }
+        // The slot's key and the instant just before its probe is called: the ticket's evidence.
+        let evidence = std::sync::Mutex::new(None);
         let probe = async {
             if !needs_probe {
                 return Ok(true);
             }
             let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
+            *evidence.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((key.clone(), Instant::now()));
             match handle.wal_probe.exists(&self.0.store, &key).await {
                 Ok(false) => {
                     let current = handle.state.load();
@@ -449,8 +521,23 @@ impl Engine {
             }
         };
         let (probed, found) = tokio::join!(probe, search);
-        let (true, Some((rows, graph_answers))) = (probed?, found) else {
-            return Ok(None);
+        let probed = probed?;
+        let (true, Some((rows, graph_answers))) = (probed, found) else {
+            // A late decline after a probe that found the slot missing and the state unmoved:
+            // the general path may reuse that probe.
+            let ticket = match evidence.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Some((key, probed_at)) if probed => Some(DeclineTicket {
+                    handle: handle.clone(),
+                    created_at: state.created_at,
+                    key,
+                    arrival: start,
+                    probed_at,
+                    seq: state.seq,
+                    manifest_seq: state.manifest_seq,
+                }),
+                _ => None,
+            };
+            return Ok(Typed::Declined(ticket));
         };
         self.0.hot_graph.record_answers(graph_answers);
         // Which shapes the typed path answers (a filtered or projected query that misses it
@@ -504,7 +591,7 @@ impl Engine {
             embedding_ms: None,
             rerank_ms: None,
         };
-        Ok(Some(IdsAnswer { rows, performance }))
+        Ok(Typed::Answer(IdsAnswer { rows, performance }))
     }
 
     async fn inline_ids(

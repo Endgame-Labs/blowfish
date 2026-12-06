@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- **A strong ANN query whose typed path declines late no longer probes the WAL twice.** When the warm graph passes its readiness check but the walk then declines (too few eligible rows, duplicate IDs, or a lost slot), the typed path already knows the next WAL slot is missing, and the general path now reuses that probe through a decline ticket instead of issuing a second HEAD. The ticket is accepted only if the probe was called no earlier than the query's arrival, the slot key is the one the general path would probe, and the namespace is the same incarnation with unchanged `seq` and `manifest_seq`; otherwise the general path probes as before. Eventual queries are unchanged.
+
 ### Fixed
 
 - A cancelled cold decode or scan step of an ANN query (a lost speculative copy or a dropped request) now ends at its next await and frees its worker permit, instead of running on detached. If the runtime was dropped while such a step waited on a timer, it could panic with "being shutdown".

@@ -1964,6 +1964,178 @@ async fn typed_ids_path_trusts_a_sole_writer_like_the_general_path() {
     drop(held);
     assert!(e.shutdown(Duration::from_secs(5)).await);
 }
+/// Round SP2: a strong typed query that declines late (here, most rows deleted in the tail, so the
+/// walk finds fewer than `top_k` rows) hands the general path its probe: the pair makes exactly one
+/// HEAD. A ticket whose `seq` or `manifest_seq` moved, whose namespace was recreated, or that a
+/// write overtook is refused, and the general path probes and sees the write. Eventual queries
+/// never get a ticket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_typed_decline_hands_its_probe_to_the_general_path() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) =
+        typed_fixture_writer(false, false, false, false, false).await;
+    let io = tokio::runtime::Handle::current();
+    let engine = e.clone();
+    let queries = vectors.clone();
+    let reactor = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::query_worker::on_query_reactor(io, async move {
+                let write = |body: Value| {
+                    let engine = engine.clone();
+                    async move {
+                        engine
+                            .write("hot", serde_json::from_value::<WriteRequest>(body).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                };
+                let request = |consistency: Value| -> QueryRequest {
+                    serde_json::from_value(json!({
+                        "rank_by":["vector","ANN",queries[0]],"top_k":10,
+                        "include_attributes":["id"],"consistency":consistency,
+                    }))
+                    .unwrap()
+                };
+                let heads = |backend: &[bf_storage::BackendMeasurement]| -> u64 {
+                    backend
+                        .iter()
+                        .filter(|m| m.operation == "head")
+                        .map(|m| m.requests)
+                        .sum()
+                };
+                // The typed attempt's HEADs, and its outcome.
+                let typed = |request: QueryRequest| {
+                    let engine = engine.clone();
+                    async move {
+                        let stats = Arc::new(bf_storage::BackendStats::default());
+                        let outcome = stats
+                            .scope("typed", engine.query_ids_or_ticket("hot", &request))
+                            .await
+                            .unwrap();
+                        (outcome, stats.snapshot())
+                    }
+                };
+                // Leave 5 rows: the graph still has 2500 rows and passes `serves`, but the walk
+                // finds fewer than 10 eligible rows and declines after its probe.
+                write(json!({"deletes":(5..2500).collect::<Vec<u64>>()})).await;
+                let strong = request(json!({"level":"strong"}));
+
+                // 1. A late decline makes one HEAD in all.
+                let (outcome, backend) = typed(strong.clone()).await;
+                let crate::Typed::Declined(Some(ticket)) = outcome else {
+                    panic!("a strong late decline carries a ticket");
+                };
+                assert_eq!(heads(&backend), 1, "the typed attempt probes once");
+                let (response, diagnostics) = engine
+                    .query_with_ticket("hot", strong.clone(), Some(ticket))
+                    .await
+                    .unwrap();
+                assert_eq!(heads(&diagnostics.backend), 0, "the general path reuses it");
+                assert_eq!(response.result.rows.as_ref().unwrap().len(), 5);
+                // Control: without a ticket the general path probes itself.
+                let (_, diagnostics) = engine
+                    .query_with_diagnostics("hot", strong.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(heads(&diagnostics.backend), 1);
+
+                // 2. A write acknowledged before the query arrives is visible, and the ticket
+                // from before it is refused (its `seq` moved), so the general path probes.
+                let (outcome, _) = typed(strong.clone()).await;
+                let crate::Typed::Declined(Some(old)) = outcome else {
+                    panic!("ticket")
+                };
+                write(json!({"upsert_rows":[{"id":9500,"vector":queries[0],"group":0}]})).await;
+                let (response, diagnostics) = engine
+                    .query_with_ticket("hot", strong.clone(), Some(old))
+                    .await
+                    .unwrap();
+                let ids = |r: &bf_types::QueryResponse| -> Vec<u64> {
+                    r.result
+                        .rows
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["id"].as_u64().unwrap())
+                        .collect()
+                };
+                assert!(
+                    ids(&response).contains(&9500),
+                    "the acknowledged write is visible"
+                );
+                assert!(
+                    heads(&diagnostics.backend) >= 1,
+                    "a moved state is probed again"
+                );
+                // And the same write is seen by a query that arrives after it with a fresh ticket.
+                write(json!({"upsert_rows":[{"id":9501,"vector":queries[0],"group":0}]})).await;
+                let (outcome, _) = typed(strong.clone()).await;
+                let crate::Typed::Declined(Some(ticket)) = outcome else {
+                    panic!("ticket")
+                };
+                let response = engine
+                    .query_declined("hot", strong.clone(), Some(ticket))
+                    .await
+                    .unwrap();
+                assert!(ids(&response).contains(&9501));
+
+                // 3. A ticket with a changed `seq` or `manifest_seq` is refused: the path probes.
+                for which in 0..2 {
+                    let (outcome, _) = typed(strong.clone()).await;
+                    let crate::Typed::Declined(Some(mut ticket)) = outcome else {
+                        panic!("ticket")
+                    };
+                    ticket.tamper(|seq, manifest| {
+                        if which == 0 {
+                            *seq += 1
+                        } else {
+                            *manifest += 1
+                        }
+                    });
+                    let (_, diagnostics) = engine
+                        .query_with_ticket("hot", strong.clone(), Some(ticket))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        heads(&diagnostics.backend),
+                        1,
+                        "tampered field {which} is refused"
+                    );
+                }
+
+                // 4. Eventual queries never carry a ticket and probe nothing.
+                let eventual = request(json!({"level":"eventual"}));
+                let (outcome, backend) = typed(eventual).await;
+                assert!(matches!(outcome, crate::Typed::Declined(None)));
+                assert_eq!(heads(&backend), 0);
+
+                // 5. Another incarnation: the namespace is deleted and recreated, and the old
+                // ticket is refused (and the new rows are what the query sees).
+                let (outcome, _) = typed(strong.clone()).await;
+                let crate::Typed::Declined(Some(ticket)) = outcome else {
+                    panic!("ticket")
+                };
+                engine.delete_namespace("hot").await.unwrap();
+                write(json!({"distance_metric":"cosine_distance","upsert_rows":[
+                    {"id":77,"vector":queries[0]},
+                ]}))
+                .await;
+                let (response, diagnostics) = engine
+                    .query_with_ticket("hot", strong.clone(), Some(ticket))
+                    .await
+                    .unwrap();
+                assert_eq!(ids(&response), vec![77]);
+                assert!(heads(&diagnostics.backend) <= 1);
+            }))
+    });
+    reactor.await.unwrap();
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
 /// Round IP1 measurement (run with `--ignored --nocapture`): 1-client p50 and 16-client q/s of the
 /// typed path, strong and eventual, on an in-memory store with and without the single-writer trust.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

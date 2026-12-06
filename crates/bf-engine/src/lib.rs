@@ -45,7 +45,7 @@ mod tail_benchmark;
 mod text_upgrade;
 mod uncovered;
 mod wal_probe;
-pub use ids_path::IdsAnswer;
+pub use ids_path::{DeclineTicket, IdsAnswer, Typed};
 pub use indexer::{EngineConfig, SumSchedule};
 pub use recluster::{ReclusterOptions, ReclusterReport};
 pub use reindex::{LayoutCounts, ReindexOptions, ReindexReport};
@@ -1004,7 +1004,14 @@ impl Engine {
     /// The published state, when it is a loaded, checkpointed namespace and the next WAL slot does
     /// not exist yet (one shared probe), so it is as current as a strong snapshot would be: without
     /// taking the state lock or copying the state.
-    async fn fresh_state(&self, ns: &str) -> Result<Option<Arc<NamespaceState>>, ApiError> {
+    ///
+    /// `ticket` is a strong typed query's probe of this same slot (see [`DeclineTicket`]); when it
+    /// is valid the slot is known missing and no second probe is made.
+    async fn fresh_state(
+        &self,
+        ns: &str,
+        ticket: Option<&DeclineTicket>,
+    ) -> Result<Option<Arc<NamespaceState>>, ApiError> {
         let handle = self.handle(ns).await?;
         let state = handle.state.load();
         if state.exists
@@ -1017,7 +1024,12 @@ impl Engine {
                 return Ok(self.sole_writer_current(&state).then_some(state));
             }
             let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
-            match handle.wal_probe.exists(&self.0.store, &key).await {
+            let probed = if ticket.is_some_and(|t| t.valid(&handle, &state, &key)) {
+                Ok(false)
+            } else {
+                handle.wal_probe.exists(&self.0.store, &key).await
+            };
+            match probed {
                 Ok(false) => {
                     let current = handle.state.load();
                     if current.seq == state.seq
@@ -1040,9 +1052,10 @@ impl Engine {
         consistency: &Consistency,
         hint: snapshot::OpenHint,
         backend: &Arc<bf_storage::BackendStats>,
+        ticket: Option<&DeclineTicket>,
     ) -> Result<(Arc<NamespaceState>, bool), ApiError> {
         if matches!(consistency, Consistency::Strong)
-            && let Some(state) = self.fresh_state(ns).await?
+            && let Some(state) = self.fresh_state(ns, ticket).await?
         {
             return Ok((state, true));
         }
@@ -1185,6 +1198,26 @@ impl Engine {
         ns: &str,
         request: QueryRequest,
     ) -> Result<(QueryResponse, QueryDiagnostics), ApiError> {
+        self.query_with_ticket(ns, request, None).await
+    }
+    /// [`Engine::query`] for a request the typed path declined with `ticket`
+    /// (see [`Engine::query_ids_or_ticket`]); a ticket that no longer holds is ignored.
+    pub async fn query_declined(
+        &self,
+        ns: &str,
+        request: QueryRequest,
+        ticket: Option<DeclineTicket>,
+    ) -> Result<QueryResponse, ApiError> {
+        self.query_with_ticket(ns, request, ticket)
+            .await
+            .map(|(response, _)| response)
+    }
+    async fn query_with_ticket(
+        &self,
+        ns: &str,
+        request: QueryRequest,
+        ticket: Option<DeclineTicket>,
+    ) -> Result<(QueryResponse, QueryDiagnostics), ApiError> {
         if query_worker::is_reactor() {
             let resident = !(self.0.config.models.is_some() && models::needs_models(&request))
                 && self.0.namespaces.load().get(ns).is_some_and(|handle| {
@@ -1204,7 +1237,8 @@ impl Engine {
             if !resident {
                 let start = Instant::now();
                 let (engine, ns) = (self.clone(), ns.to_owned());
-                let query = Box::pin(async move { engine.query_configured(&ns, request).await });
+                let query =
+                    Box::pin(async move { engine.query_configured(&ns, request, ticket).await });
                 let runtime = query_worker::shared_runtime();
                 // Dropping the caller cancels the continuation and any nested search.
                 let result = query_worker::run_io(runtime, query).await?;
@@ -1214,7 +1248,7 @@ impl Engine {
                 });
             }
         }
-        self.query_configured(ns, request).await
+        self.query_configured(ns, request, ticket).await
     }
     // Model resolution, recall, and graph admission nest this path. Keep the complete
     // configured query off their stacks, including when recovery has already finished.
@@ -1222,11 +1256,12 @@ impl Engine {
         &'a self,
         ns: &'a str,
         request: QueryRequest,
+        ticket: Option<DeclineTicket>,
     ) -> futures::future::BoxFuture<'a, Result<(QueryResponse, QueryDiagnostics), ApiError>> {
         Box::pin(async move {
             match self.0.config.models.clone() {
                 Some(models) => self.query_with_models(models, ns, request).await,
-                None => self.query_inner(ns, request).await,
+                None => self.query_inner(ns, request, ticket).await,
             }
         })
     }
@@ -1234,6 +1269,7 @@ impl Engine {
         &self,
         ns: &str,
         request: QueryRequest,
+        ticket: Option<DeclineTicket>,
     ) -> Result<(QueryResponse, QueryDiagnostics), ApiError> {
         let start = Instant::now();
         if let Some(manager) = &self.0.read_cache.staging {
@@ -1303,7 +1339,7 @@ impl Engine {
             let result = backend
                 .scope(
                     "snapshot",
-                    self.query_snapshot(ns, &request.consistency, hint, &backend),
+                    self.query_snapshot(ns, &request.consistency, hint, &backend, ticket.as_ref()),
                 )
                 .await;
             (result, start.elapsed())
