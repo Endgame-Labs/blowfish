@@ -6,6 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
+- **A strong ANN query whose typed path declines late no longer probes the WAL twice.** When the warm graph passes its readiness check but the walk then declines (too few eligible rows, duplicate IDs, or a lost slot), the typed path already knows the next WAL slot is missing, and the general path now reuses that probe through a decline ticket instead of issuing a second HEAD. The ticket is accepted only if the probe was called no earlier than the query's arrival, the slot key is the one the general path would probe, and the namespace is the same incarnation with unchanged `seq` and `manifest_seq`; otherwise the general path probes as before. Eventual queries are unchanged.
 - Masked BM25 finds occupied scoring windows with one bitmap seek per window.
 
 ## [0.1.141] - 2026-12-05
