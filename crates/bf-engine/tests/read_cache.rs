@@ -905,13 +905,16 @@ async fn strong_ann_fallback_only_probes_in_the_general_path_when_the_graph_is_c
             .block_on(bf_engine::on_query_reactor(io, async move {
                 let query = || async {
                     let typed = Arc::new(bf_storage::BackendStats::default());
-                    assert!(
+                    assert!(matches!(
                         typed
-                            .scope("typed", reader.query_ids(ns, &request))
+                            .scope(
+                                "typed",
+                                reader.query_ids_or_ticket(ns, &request, std::time::Instant::now())
+                            )
                             .await
-                            .unwrap()
-                            .is_none()
-                    );
+                            .unwrap(),
+                        bf_engine::Typed::Declined(_)
+                    ));
                     assert!(typed.snapshot().iter().all(|op| op.operation != "head"));
                     reader
                         .query_with_diagnostics(ns, request.clone())

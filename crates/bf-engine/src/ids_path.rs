@@ -43,10 +43,17 @@ pub struct IdsAnswer {
 /// the state already (the state's `seq` covers it) or sits in slot `seq + 1`, or a later slot,
 /// which can only exist if slot `seq + 1` does (slots are appended in order). The ticket records
 /// that the probe of slot `seq + 1` found it missing, and that the probe was *called* at
-/// `probed_at`, no earlier than the query's `arrival` (the probe sharing in `wal_probe` starts a
-/// probe only after the caller joined, so a probe's `Missing` holds for every instant after the
-/// call). Therefore at `arrival` no acknowledged write was missing from the state of `seq`. The
-/// consumer accepts the ticket only when `probed_at >= arrival`, the key is the slot it would
+/// `probed_at` (the probe sharing in `wal_probe` starts a probe only after the caller joined, so a
+/// probe's `Missing` holds for every instant after the call). Therefore at `probed_at` no
+/// acknowledged write was missing from the state of `seq`.
+///
+/// **Contract.** The ticket answers for the request that received it and no other: the handler
+/// takes its own `arrival` instant before calling [`Engine::query_ids_or_ticket`], and hands the
+/// same instant, with the ticket by value, to [`Engine::query_declined`], which accepts the ticket
+/// only when `probed_at >= arrival`. A ticket is not `Clone`, so one request cannot spend it twice,
+/// and a ticket kept from an earlier request fails the arrival check: a write acknowledged
+/// between that request's probe and this one's arrival would otherwise be missed. The consumer
+/// also accepts the ticket only when the key is the slot it would
 /// probe itself, the namespace handle is the same incarnation (same handle and `created_at`, so
 /// a deleted and recreated namespace never matches), and the published state still has the
 /// same `seq` and `manifest_seq` (a state that moved is re-probed from scratch). Any failure
@@ -55,12 +62,16 @@ pub struct DeclineTicket {
     handle: Arc<crate::Handle>,
     created_at: chrono::DateTime<chrono::Utc>,
     key: Arc<str>,
-    arrival: Instant,
     probed_at: Instant,
     seq: u64,
     manifest_seq: u64,
 }
 impl DeclineTicket {
+    /// The ticket, when its probe was called at or after `arrival` (the consumer's own request
+    /// arrival); an older probe proves nothing about writes acknowledged since.
+    pub(crate) fn arrived_by(self, arrival: Instant) -> Option<Self> {
+        (self.probed_at >= arrival).then_some(self)
+    }
     /// Whether the probe may stand in for one of the general path's own, given the namespace's
     /// `handle` and published `state` now and the slot `key` it would probe.
     pub(crate) fn valid(
@@ -69,16 +80,28 @@ impl DeclineTicket {
         state: &NamespaceState,
         key: &str,
     ) -> bool {
-        self.probed_at >= self.arrival
-            && Arc::ptr_eq(&self.handle, handle)
+        Arc::ptr_eq(&self.handle, handle)
             && self.created_at == state.created_at
             && self.seq == state.seq
             && self.manifest_seq == state.manifest_seq
             && *self.key == *key
     }
+    /// Test hooks: change exactly one recorded fact.
     #[cfg(test)]
     pub(crate) fn tamper(&mut self, f: impl FnOnce(&mut u64, &mut u64)) {
         f(&mut self.seq, &mut self.manifest_seq)
+    }
+    #[cfg(test)]
+    pub(crate) fn tamper_key(&mut self, key: &str) {
+        self.key = key.into();
+    }
+    #[cfg(test)]
+    pub(crate) fn tamper_created_at(&mut self, at: chrono::DateTime<chrono::Utc>) {
+        self.created_at = at;
+    }
+    #[cfg(test)]
+    pub(crate) fn probed_at(&self) -> Instant {
+        self.probed_at
     }
 }
 /// The outcome of [`Engine::query_ids_or_ticket`].
@@ -382,27 +405,20 @@ fn render(shape: &Shape, found: &Hydrated) -> Option<(Vec<u8>, usize)> {
 
 impl Engine {
     /// Answer a supported approximate vector query through its warm graph and serialize its rows
-    /// without building documents. Returns `None` when [`Engine::query`] should handle the request,
-    /// for example when no graph can serve it or a columnar answer needs a winning tail document.
+    /// without building documents. Declines (`Typed::Declined`) when [`Engine::query`] should handle the request,
+    /// for example when no graph can serve it or a columnar answer needs a winning tail document. A
+    /// decline after a strong probe found the next WAL slot missing hands back a [`DeclineTicket`]
+    /// for [`Engine::query_declined`].
+    ///
+    /// `arrival` is the handler's own arrival instant for this request, taken before this call.
     ///
     /// The entry point runs on an HTTP reactor. Columnar search, tail scoring, and serialization run
     /// in one CPU-worker dispatch.
-    pub async fn query_ids(
-        &self,
-        ns: &str,
-        request: &QueryRequest,
-    ) -> Result<Option<IdsAnswer>, ApiError> {
-        Ok(match self.query_ids_or_ticket(ns, request).await? {
-            Typed::Answer(answer) => Some(answer),
-            Typed::Declined(_) => None,
-        })
-    }
-    /// [`Engine::query_ids`], but a decline after a strong probe found the next WAL slot
-    /// missing hands back a [`DeclineTicket`] for [`Engine::query_declined`].
     pub async fn query_ids_or_ticket(
         &self,
         ns: &str,
         request: &QueryRequest,
+        arrival: Instant,
     ) -> Result<Typed, ApiError> {
         let none = || Ok(Typed::Declined(None));
         if !query_worker::is_reactor() {
@@ -485,14 +501,18 @@ impl Engine {
             return none();
         }
         // The slot's key and the instant just before its probe is called: the ticket's evidence.
-        let evidence = std::sync::Mutex::new(None);
+        let mut evidence = None;
         let probe = async {
             if !needs_probe {
                 return Ok(true);
             }
             let key = handle.wal_key(&self.0.store, ns, state.seq + 1)?;
-            *evidence.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((key.clone(), Instant::now()));
+            let called = Instant::now();
+            debug_assert!(
+                called >= arrival,
+                "arrival is taken before the query starts"
+            );
+            evidence = Some((key.clone(), called));
             match handle.wal_probe.exists(&self.0.store, &key).await {
                 Ok(false) => {
                     let current = handle.state.load();
@@ -525,12 +545,11 @@ impl Engine {
         let (true, Some((rows, graph_answers))) = (probed, found) else {
             // A late decline after a probe that found the slot missing and the state unmoved:
             // the general path may reuse that probe.
-            let ticket = match evidence.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            let ticket = match evidence {
                 Some((key, probed_at)) if probed => Some(DeclineTicket {
                     handle: handle.clone(),
                     created_at: state.created_at,
                     key,
-                    arrival: start,
                     probed_at,
                     seq: state.seq,
                     manifest_seq: state.manifest_seq,

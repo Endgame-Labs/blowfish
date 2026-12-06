@@ -1659,6 +1659,22 @@ async fn typed_fixture_models(
     typed_fixture_writer(uuids, strings, staged, models, false).await
 }
 /// [`typed_fixture_models`] with `single_writer` choosing the store's single-writer mode.
+/// The typed path's answer, or `None` when it declined.
+async fn typed_ids(
+    engine: &Engine,
+    ns: &str,
+    request: &QueryRequest,
+) -> Result<Option<crate::IdsAnswer>, bf_types::ApiError> {
+    Ok(
+        match engine
+            .query_ids_or_ticket(ns, request, Instant::now())
+            .await?
+        {
+            crate::Typed::Answer(answer) => Some(answer),
+            crate::Typed::Declined(_) => None,
+        },
+    )
+}
 async fn typed_fixture_writer(
     uuids: bool,
     strings: bool,
@@ -1823,7 +1839,7 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                     let engine = engine.clone();
                     async move {
                         let request: QueryRequest = serde_json::from_value(request).unwrap();
-                        engine.query_ids("hot", &request).await.unwrap().map(|answer| {
+                        typed_ids(&engine, "hot", &request).await.unwrap().map(|answer| {
                             let mut answer = answer;
                             let mut performance = answer.performance().clone();
                             performance.server_total_ms = 0;
@@ -1898,11 +1914,11 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
                     json!({"rank_by":["vector","ANN",vec![1.;3]],"top_k":10}),
                 )
                 .unwrap();
-                assert!(engine.query_ids("hot", &bad).await.unwrap().is_none());
+                assert!(typed_ids(&engine, "hot", &bad).await.unwrap().is_none());
                 assert!(engine.query("hot", bad).await.is_err());
                 // A namespace that does not exist declines.
                 let request: QueryRequest = serde_json::from_value(ids_only_json(&queries[5])).unwrap();
-                assert!(engine.query_ids("nope", &request).await.unwrap().is_none());
+                assert!(typed_ids(&engine, "nope", &request).await.unwrap().is_none());
                 // Without a ready graph (the entry's usable flag off) it declines too.
                 taken
             }))
@@ -1911,7 +1927,7 @@ async fn typed_ids_path_is_byte_identical_to_the_general_path() {
     assert_eq!(taken, 6 * 104);
     // Off the reactor it never applies.
     let request: QueryRequest = serde_json::from_value(ids_only(5, 10)).unwrap();
-    assert!(e.query_ids("hot", &request).await.unwrap().is_none());
+    assert!(typed_ids(&e, "hot", &request).await.unwrap().is_none());
     e.delete_namespace("hot").await.unwrap();
     drop(held);
     assert!(e.shutdown(Duration::from_secs(5)).await);
@@ -1945,7 +1961,7 @@ async fn typed_ids_path_trusts_a_sole_writer_like_the_general_path() {
                         // The strong general query verified the state, so it is trusted now.
                         let state = engine.0.namespaces.load().get("hot").unwrap().state.load();
                         assert!(engine.sole_writer_current(&state));
-                        let mut answer = engine.query_ids("hot", &request).await.unwrap().expect("typed path serves it");
+                        let mut answer = typed_ids(&engine, "hot", &request).await.unwrap().expect("typed path serves it");
                         answer.performance.server_total_ms = 0;
                         answer.performance.query_execution_ms = 0;
                         // The general path reports its own cache counters; the rows and the rest agree.
@@ -2012,7 +2028,10 @@ async fn a_late_typed_decline_hands_its_probe_to_the_general_path() {
                     async move {
                         let stats = Arc::new(bf_storage::BackendStats::default());
                         let outcome = stats
-                            .scope("typed", engine.query_ids_or_ticket("hot", &request))
+                            .scope(
+                                "typed",
+                                engine.query_ids_or_ticket("hot", &request, Instant::now()),
+                            )
                             .await
                             .unwrap();
                         (outcome, stats.snapshot())
@@ -2077,7 +2096,7 @@ async fn a_late_typed_decline_hands_its_probe_to_the_general_path() {
                     panic!("ticket")
                 };
                 let response = engine
-                    .query_declined("hot", strong.clone(), Some(ticket))
+                    .query_declined("hot", strong.clone(), Instant::now(), Some(ticket))
                     .await
                     .unwrap();
                 assert!(ids(&response).contains(&9501));
@@ -2136,6 +2155,163 @@ async fn a_late_typed_decline_hands_its_probe_to_the_general_path() {
     drop(held);
     assert!(e.shutdown(Duration::from_secs(5)).await);
 }
+/// Runs `body(reader, second_writer, strong_request, vectors)` on a query reactor over the
+/// late-decline fixture: 2500 rows with all but five deleted, so a strong typed query probes and
+/// then declines. `second_writer` is another `Engine` on the same store.
+async fn on_declined_fixture<F, Fut>(body: F)
+where
+    F: FnOnce(Engine, Engine, QueryRequest, Vec<Vec<f32>>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let _exclusive = ADMISSION_GATE.write().await;
+    let (e, vectors, held, _cleanup) =
+        typed_fixture_writer(false, false, false, false, false).await;
+    let second = Engine::with_config(
+        e.0.store.clone(),
+        EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.,
+            ..Default::default()
+        },
+    );
+    let io = tokio::runtime::Handle::current();
+    let (reader, writer) = (e.clone(), second.clone());
+    let strong: QueryRequest = serde_json::from_value(json!({
+        "rank_by":["vector","ANN",vectors[0]],"top_k":10,
+        "include_attributes":["id"],"consistency":{"level":"strong"},
+    }))
+    .unwrap();
+    e.write(
+        "hot",
+        serde_json::from_value::<WriteRequest>(json!({"deletes":(5..2500).collect::<Vec<u64>>()}))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::query_worker::on_query_reactor(
+                io,
+                body(reader, writer, strong, vectors),
+            ))
+    })
+    .await
+    .unwrap();
+    assert!(second.shutdown(Duration::from_secs(5)).await);
+    e.delete_namespace("hot").await.unwrap();
+    drop(held);
+    assert!(e.shutdown(Duration::from_secs(5)).await);
+}
+async fn declined_ticket(engine: &Engine, request: &QueryRequest) -> crate::DeclineTicket {
+    match engine
+        .query_ids_or_ticket("hot", request, Instant::now())
+        .await
+        .unwrap()
+    {
+        crate::Typed::Declined(Some(ticket)) => ticket,
+        _ => panic!("a strong late decline carries a ticket"),
+    }
+}
+/// HEADs the general path makes when it is handed `ticket`.
+async fn heads_with(engine: &Engine, request: &QueryRequest, ticket: crate::DeclineTicket) -> u64 {
+    let (_, diagnostics) = engine
+        .query_with_ticket("hot", request.clone(), Some(ticket))
+        .await
+        .unwrap();
+    diagnostics
+        .backend
+        .iter()
+        .filter(|m| m.operation == "head")
+        .map(|m| m.requests)
+        .sum()
+}
+/// Each refusal reason in isolation: the control ticket is accepted (no HEAD), and the same ticket
+/// with exactly one recorded fact changed is refused (one HEAD). Removing that check from
+/// `DeclineTicket::valid` fails the matching case.
+async fn refuses_only_when(tamper: impl FnOnce(&mut crate::DeclineTicket) + Send + 'static) {
+    on_declined_fixture(|engine, _, strong, _| async move {
+        let control = declined_ticket(&engine, &strong).await;
+        assert_eq!(heads_with(&engine, &strong, control).await, 0, "control");
+        let mut ticket = declined_ticket(&engine, &strong).await;
+        tamper(&mut ticket);
+        assert_eq!(heads_with(&engine, &strong, ticket).await, 1, "refused");
+    })
+    .await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decline_ticket_with_another_seq_is_refused() {
+    refuses_only_when(|t| t.tamper(|seq, _| *seq += 1)).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decline_ticket_with_another_manifest_seq_is_refused() {
+    refuses_only_when(|t| t.tamper(|_, manifest| *manifest += 1)).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decline_ticket_for_another_slot_is_refused() {
+    refuses_only_when(|t| t.tamper_key("elsewhere")).await
+}
+/// A recreated namespace keeps its `Handle`, so `ptr_eq` holds and only `created_at` can tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decline_ticket_from_another_incarnation_is_refused() {
+    refuses_only_when(|t| t.tamper_created_at(chrono::Utc::now() + chrono::Duration::days(1))).await
+}
+/// The arrival check alone: a ticket whose probe began before the request arrived is dropped, and
+/// one whose probe began at or after it is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decline_ticket_probed_before_the_request_arrived_is_refused() {
+    on_declined_fixture(|engine, _, strong, _| async move {
+        let ticket = declined_ticket(&engine, &strong).await;
+        let probed_at = ticket.probed_at();
+        assert!(
+            ticket
+                .arrived_by(probed_at + Duration::from_millis(1))
+                .is_none()
+        );
+        let ticket = declined_ticket(&engine, &strong).await;
+        let probed_at = ticket.probed_at();
+        assert!(ticket.arrived_by(probed_at).is_some());
+    })
+    .await
+}
+/// Another node acknowledges a write after the ticket's probe. This engine's `seq` has not moved,
+/// so only the arrival check stands between the old ticket and a missed write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_by_another_node_is_seen_despite_an_older_ticket() {
+    on_declined_fixture(|engine, writer, strong, vectors| async move {
+        let ticket = declined_ticket(&engine, &strong).await;
+        let seq = || engine.0.namespaces.load()["hot"].state.load().seq;
+        let before = seq();
+        writer
+            .write(
+                "hot",
+                serde_json::from_value::<WriteRequest>(
+                    json!({"upsert_rows":[{"id":9500,"vector":vectors[0],"group":0}]}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq(), before, "this engine has not seen the write");
+        // The request arrives after the acknowledgement.
+        let arrival = Instant::now();
+        let response = engine
+            .query_declined("hot", strong, arrival, Some(ticket))
+            .await
+            .unwrap();
+        let ids: Vec<u64> = response
+            .result
+            .rows
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_u64().unwrap())
+            .collect();
+        assert!(ids.contains(&9500), "the acknowledged write is visible");
+    })
+    .await
+}
 /// Round IP1 measurement (run with `--ignored --nocapture`): 1-client p50 and 16-client q/s of the
 /// typed path, strong and eventual, on an in-memory store with and without the single-writer trust.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2176,7 +2352,7 @@ async fn ip1_measure_typed_ids_consistency() {
                                             if general {
                                                 e.query("hot", request).await.unwrap();
                                             } else {
-                                                assert!(e.query_ids("hot", &request).await.unwrap().is_some());
+                                                assert!(typed_ids(&e, "hot", &request).await.unwrap().is_some());
                                             }
                                             times.push(t.elapsed());
                                         }
@@ -2230,8 +2406,7 @@ async fn typed_ids_path_serves_plain_queries_with_models_configured() {
                 for i in [0, 17, 400, 1999] {
                     let body = json!({"rank_by":["vector","ANN",queries[i]],"top_k":10});
                     let request: QueryRequest = serde_json::from_value(body).unwrap();
-                    let answer = engine
-                        .query_ids("hot", &request)
+                    let answer = typed_ids(&engine, "hot", &request)
                         .await
                         .unwrap()
                         .expect("the typed path serves it with models configured");
@@ -2259,7 +2434,7 @@ async fn typed_ids_path_serves_plain_queries_with_models_configured() {
                 ] {
                     let request: QueryRequest = serde_json::from_value(body.clone()).unwrap();
                     assert!(
-                        engine.query_ids("hot", &request).await.unwrap().is_none(),
+                        typed_ids(&engine, "hot", &request).await.unwrap().is_none(),
                         "must decline {body}"
                     );
                 }
@@ -2302,8 +2477,7 @@ async fn typed_ids_path_merges_the_tail_like_the_general_path() {
                     let engine = engine.clone();
                     async move {
                         let request: QueryRequest = serde_json::from_value(request).unwrap();
-                        engine
-                            .query_ids("hot", &request)
+                        typed_ids(&engine, "hot", &request)
                             .await
                             .unwrap()
                             .map(|answer| {
@@ -2440,8 +2614,7 @@ where
                     let engine = typed_engine.clone();
                     async move {
                         let request: QueryRequest = serde_json::from_value(request).unwrap();
-                        engine
-                            .query_ids("hot", &request)
+                        typed_ids(&engine, "hot", &request)
                             .await
                             .unwrap()
                             .map(|mut answer| {

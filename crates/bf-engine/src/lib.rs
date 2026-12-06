@@ -1202,12 +1202,18 @@ impl Engine {
     }
     /// [`Engine::query`] for a request the typed path declined with `ticket`
     /// (see [`Engine::query_ids_or_ticket`]); a ticket that no longer holds is ignored.
+    ///
+    /// `arrival` must be the same instant the handler passed to `query_ids_or_ticket` for this
+    /// request, taken before it ran. The ticket is consumed, and is used only if its probe was
+    /// called at or after `arrival` (see [`DeclineTicket`]).
     pub async fn query_declined(
         &self,
         ns: &str,
         request: QueryRequest,
+        arrival: Instant,
         ticket: Option<DeclineTicket>,
     ) -> Result<QueryResponse, ApiError> {
+        let ticket = ticket.and_then(|t| t.arrived_by(arrival));
         self.query_with_ticket(ns, request, ticket)
             .await
             .map(|(response, _)| response)

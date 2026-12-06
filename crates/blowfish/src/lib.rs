@@ -666,7 +666,9 @@ async fn query(
     // A plain ID-only vector query that the warm graph serves skips the documents and the
     // general result assembly; every other query (and any decline) takes the general path.
     let mut ticket = None;
-    match s.engine.query_ids_or_ticket(&ns, &request).await? {
+    // This request's own arrival, taken before any probe: a decline ticket is only good for it.
+    let arrival = std::time::Instant::now();
+    match s.engine.query_ids_or_ticket(&ns, &request, arrival).await? {
         bf_engine::Typed::Declined(t) => ticket = t,
         bf_engine::Typed::Answer(answer) => {
             let mut out = Vec::with_capacity(512 + 40 * answer.row_count());
@@ -690,7 +692,10 @@ async fn query(
     }
     let mut kinds = Vec::new();
     query_kinds(&request, &mut kinds);
-    let response = s.engine.query_declined(&ns, request, ticket).await?;
+    let response = s
+        .engine
+        .query_declined(&ns, request, arrival, ticket)
+        .await?;
     for kind in kinds {
         metrics::counter!("blowfish_query_requests_total", "kind" => kind).increment(1);
     }
