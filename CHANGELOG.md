@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.147] - 2026-12-06
+
 ### Changed
 
 - Staged BM25 prunes eligible numeric boosts with exact popularity ceilings for physical windows and virtual bands. A segment keeps its popularity layout in memory, capped at a quarter of the 8 MiB bound budget and kept when a write changes corpus statistics, and the per-term maxima share the existing bound cache. The term-skipping gate also applies to plain staged BM25. Exact scores use the original summation order.
@@ -1061,7 +1063,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.146...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.147...HEAD
+[0.1.147]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.147
 [0.1.146]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.146
 [0.1.145]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.145
 [0.1.144]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.144
