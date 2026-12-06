@@ -18,8 +18,8 @@ pub use scoring::{CorpusStats, DocumentTerms, PreparedQuery, Query, score_docume
 mod segment;
 pub use segment::{
     BoostWindowGate, MemoryRangeRead, RangeRead, SearchHit, SearchMetrics, SearchThreshold,
-    SegmentBuilder, SegmentReader, TextHeader, WINDOW, WindowGate, subword_index_stats,
-    text_header, upgrade_segment,
+    SegmentBuilder, SegmentReader, TextHeader, WINDOW, WindowGate, strata_searches,
+    subword_index_stats, text_header, upgrade_segment,
 };
 
 mod fuzzy;

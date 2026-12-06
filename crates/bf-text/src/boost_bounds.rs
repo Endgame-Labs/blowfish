@@ -82,6 +82,23 @@ impl BoostLayout {
         }
     }
 
+    /// The most bytes of layouts one reader keeps. The shared bound budget holds four kinds of
+    /// entry (frame maxima, compact maxima, term summaries, and boost term maxima), so a quarter is
+    /// one kind's even share. Layouts live on the reader, outside that budget, so no layout can
+    /// evict the maxima a query needs.
+    pub(crate) const MAX_BYTES: usize = crate::scoring::Saturation::MAX_BOUND_BYTES / 4;
+
+    /// Whether a layout over `rows` rows, `windows` physical windows, and a dictionary of `codes`
+    /// values stays under [`Self::MAX_BYTES`] beside the `held` bytes of layouts already kept
+    /// (an upper bound on [`Self::bytes`]).
+    pub(crate) fn fits(held: usize, rows: usize, windows: usize, codes: usize) -> bool {
+        // A partially filled group can add at most seven extra virtual ceilings.
+        held + size_of::<Self>()
+            + rows
+            + (2 * windows + (u8::BITS as usize - 1) + codes) * size_of::<u16>()
+            <= Self::MAX_BYTES
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         size_of::<Self>()
             + self.rows.len()

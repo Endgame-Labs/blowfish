@@ -471,47 +471,7 @@ async fn long_dictionary_boost() {
 /// - `tie` makes hundreds of rows with the same text and the same `p`, so the `k`th total ties
 ///   exactly with the rows after it, across windows and segments.
 async fn boost_edges() {
-    let mut rng = Rng(0x1656_67B1_9E37_79F9);
-    let e = node(SumSchedule::Parallel).await;
-    let schema = json!({"title": {"type": "string", "full_text_search": true},
-        "text": {"type": "string", "full_text_search": true},
-        "p": {"type": "uint"}, "neg": {"type": "int"}, "tie": {"type": "uint"},
-        "f": {"type": "float"}});
-    for (i, start) in [0u64, 3000, 6000].into_iter().enumerate() {
-        // Each segment spans more windows than the staged round's first batch opens.
-        // IDs descend, so a tie is won by rows in the later windows.
-        let rows: Vec<Value> = (start..start + 3000)
-            .rev()
-            .map(|id| {
-                let mut row = json!({"id": id, "title": words(&mut rng, 1, 3),
-                    "text": words(&mut rng, 4, 14), "p": (id * 37) % 389,
-                    "f": ((id * 13) % 97) as f64 / 8.0 - 3.0});
-                if id % 3 != 0 {
-                    row["neg"] = json!(-1 - (id % 4) as i64);
-                }
-                if id % 2 == 0 {
-                    // Identical text and attribute: identical totals.
-                    row["title"] = json!("w0 w1");
-                    row["text"] = json!("w0 w1 w2 w3 w4 w5");
-                    row["tie"] = json!(7);
-                }
-                row
-            })
-            .collect();
-        let mut body = json!({"upsert_rows": rows});
-        if i == 0 {
-            body["schema"] = schema.clone();
-        }
-        write(&e, body).await;
-        e.index_namespace("t", true).await.unwrap();
-    }
-    // The tail raises `p` far above every segment's dictionary maximum (388), on rows whose
-    // text matches weakly and on one that matches not at all.
-    write(
-        &e,
-        json!({"patch_rows": [{"id": 1, "p": 5000}, {"id": 3001, "p": 9000}, {"id": 8999, "p": 7000}]}),
-    )
-    .await;
+    let e = edge_namespace(3000, 3).await;
     let texts = ["w0 w1", "w1 w2 w3", "w5", "absent", "w0 w9 w40"];
     let mut cases: Vec<Value> = Vec::new();
     for text in texts {
@@ -544,4 +504,89 @@ async fn boost_edges() {
             "{body}"
         );
     }
+}
+
+/// Segments of `size` rows, `segments` of them, with the edge attributes of `boost_edges`.
+async fn edge_namespace(size: u64, segments: u64) -> Engine {
+    let mut rng = Rng(0x1656_67B1_9E37_79F9);
+    let e = node(SumSchedule::Parallel).await;
+    let schema = json!({"title": {"type": "string", "full_text_search": true},
+        "text": {"type": "string", "full_text_search": true},
+        "p": {"type": "uint"}, "neg": {"type": "int"}, "tie": {"type": "uint"},
+        "f": {"type": "float"}});
+    for (i, start) in (0..segments).map(|i| i * size).enumerate() {
+        // Each segment spans more windows than the staged round's first batch opens.
+        // IDs descend, so a tie is won by rows in the later windows.
+        let rows: Vec<Value> = (start..start + size)
+            .rev()
+            .map(|id| {
+                let mut row = json!({"id": id, "title": words(&mut rng, 1, 3),
+                    "text": words(&mut rng, 4, 14), "p": (id * 37) % 389,
+                    "f": ((id * 13) % 97) as f64 / 8.0 - 3.0});
+                if id % 3 != 0 {
+                    row["neg"] = json!(-1 - (id % 4) as i64);
+                }
+                if id % 2 == 0 {
+                    // Identical text and attribute: identical totals.
+                    row["title"] = json!("w0 w1");
+                    row["text"] = json!("w0 w1 w2 w3 w4 w5");
+                    row["tie"] = json!(7);
+                }
+                row
+            })
+            .collect();
+        let mut body = json!({"upsert_rows": rows});
+        if i == 0 {
+            body["schema"] = schema.clone();
+        }
+        write(&e, body).await;
+        e.index_namespace("t", true).await.unwrap();
+    }
+    // The tail raises `p` far above every segment's dictionary maximum (388), on rows whose
+    // text matches weakly and on one that matches not at all.
+    write(
+        &e,
+        json!({"patch_rows": [{"id": 1, "p": 5000}, {"id": size + 1, "p": 9000},
+            {"id": size * segments - 1, "p": 7000}]}),
+    )
+    .await;
+    e
+}
+
+/// The staged boost bound with popularity strata, on segments big enough that the common terms
+/// are dense and the search takes its general path (a smaller segment scores every row at once).
+/// The shapes are not plain weighted attributes: a saturating curve over an attribute with many
+/// values, one over an attribute with missing (null) rows, and a weighted sum of both kinds.
+/// The tail raises `p` above every dictionary maximum, as in `boost_edges`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strata_match_the_exhaustive_path_on_dense_terms() {
+    let e = edge_namespace(10_000, 2).await;
+    let strata = bf_text::strata_searches();
+    let values = [
+        json!(["Attribute", "p"]),
+        json!(["Saturate", ["Attribute", "p"], {"midpoint": 120}]),
+        json!(["Saturate", ["Max", [["Attribute", "neg"]]], {"midpoint": 2}]),
+        json!(["Sum", [["Product", 0.5, ["Attribute", "p"]],
+            ["Product", 2.0, ["Saturate", ["Attribute", "f"], {"midpoint": 1}]]]]),
+    ];
+    for value in values {
+        for weight in [0.05, 3.0] {
+            for k in [10u64, 100] {
+                let body = json!({"rank_by": ["Sum", [
+                    ["Sum", [bm25("title", "w0 w1"), bm25("text", "w0 w1")]],
+                    ["Product", weight, value.clone()]]],
+                    "top_k": k, "include_attributes": ["id"]});
+                let q: QueryRequest = serde_json::from_value(body.clone()).unwrap();
+                assert_eq!(
+                    shown(&e.query("t", q.clone()).await.unwrap()),
+                    exhaustive(&e, &q).await,
+                    "{body}"
+                );
+            }
+        }
+    }
+    assert!(
+        bf_text::strata_searches() > strata,
+        "no query bounded its rows by popularity strata"
+    );
 }

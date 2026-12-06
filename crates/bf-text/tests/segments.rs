@@ -853,16 +853,36 @@ fn window_gate_keeps_every_row_that_can_reach_the_total() {
             .collect::<Vec<_>>()
     };
     let layout = text_reader
-        .boost_layout(&text_stats, &params, "popularity", &codes, values)
+        .boost_layout("filters-a", "popularity", &codes, values)
         .unwrap();
     assert!(Arc::ptr_eq(
         &layout,
         &text_reader
-            .boost_layout(&text_stats, &params, "popularity", &codes, || {
+            .boost_layout("filters-a", "popularity", &codes, || {
                 panic!("a warm boost layout was rebuilt")
             })
             .unwrap(),
     ));
+    // Changed corpus statistics replace the saturation table, but not the layout.
+    let changed = CorpusStats::from_documents(&texts[..rows / 2]);
+    let before = text_reader.boost_layouts_held();
+    let query = Query::new(tokenize("needle", &params), false);
+    block_on(text_reader.search(&query, &changed, &params, 10, None)).unwrap();
+    assert!(Arc::ptr_eq(
+        &layout,
+        &text_reader
+            .boost_layout("filters-a", "popularity", &codes, || {
+                panic!("a stats change rebuilt the strata")
+            })
+            .unwrap(),
+    ));
+    assert_eq!(text_reader.boost_layouts_held(), before);
+    // Other codes under the same attribute name get their own layout.
+    let other = text_reader
+        .boost_layout("filters-b", "popularity", &codes, values)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&layout, &other));
+    assert_eq!(text_reader.boost_layouts_held(), before + 1);
 
     // The cheap clause reports a bound for every window, and no row passes its window's bound.
     let (_, bounds) = block_on(title_reader.search_prefetched_shared_bounds(

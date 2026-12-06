@@ -365,6 +365,8 @@ struct DecodedPostings {
     subword_bytes: usize,
     /// Bytes of the saturation table's window maxima, charged with the memo.
     bounds: usize,
+    /// Bytes of the reader's boost layouts, charged with the memo.
+    layouts: usize,
 }
 impl Default for DecodedPostings {
     fn default() -> Self {
@@ -379,6 +381,7 @@ impl Default for DecodedPostings {
             arrays: 0,
             subword_bytes: 0,
             bounds: 0,
+            layouts: 0,
         }
     }
 }
@@ -392,6 +395,7 @@ impl DecodedPostings {
             + self.arrays
             + self.subword_bytes
             + self.bounds
+            + self.layouts
             + self.blocks.len() * PER_BLOCK) as u64
     }
     /// The charge to report to the cache if it moved enough since the last report.
@@ -1032,6 +1036,15 @@ pub struct BoostWindowGate<'a> {
 enum Gate<'a> {
     Plain(&'a WindowGate<'a>),
     Boost(&'a BoostWindowGate<'a>),
+}
+
+static STRATA_SEARCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Searches that bounded rows by popularity strata (a boost gate over a layout with more than one
+/// band), counted so tests can check that the strata path ran.
+#[doc(hidden)]
+pub fn strata_searches() -> u64 {
+    STRATA_SEARCHES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn cheap_cap(caps: &[f64], window: usize) -> f64 {
@@ -1728,6 +1741,9 @@ pub struct SegmentReader {
     /// Compound terms by subword, built on the first boolean token query (memory-only).
     subwords: SubwordIndex,
     saturation: std::sync::Mutex<Option<Arc<Saturation>>>,
+    /// Boost layouts by source and attribute. They depend on the segment's rows alone, so
+    /// changed corpus statistics (which replace `saturation`) leave them in place.
+    boosts: std::sync::RwLock<std::collections::HashMap<Box<str>, Arc<crate::BoostLayout>>>,
     /// Window maxima were remembered since the last charge report (see `report_bounds`).
     bounds_dirty: std::sync::atomic::AtomicBool,
     /// Directly addressable frequencies of the dense terms this reader has seen often (memory-only).
@@ -2068,6 +2084,7 @@ impl SegmentReader {
                 dense_select: Default::default(),
                 term_ids: Default::default(),
                 saturation: Default::default(),
+                boosts: Default::default(),
                 bounds_dirty: Default::default(),
             });
         }
@@ -2101,6 +2118,7 @@ impl SegmentReader {
                 dense_select: Default::default(),
                 term_ids: Default::default(),
                 saturation: Default::default(),
+                boosts: Default::default(),
                 bounds_dirty: Default::default(),
             });
         }
@@ -2169,6 +2187,7 @@ impl SegmentReader {
             dense_select: Default::default(),
             term_ids: Default::default(),
             saturation: Default::default(),
+            boosts: Default::default(),
             bounds_dirty: Default::default(),
         })
     }
@@ -2589,6 +2608,7 @@ impl SegmentReader {
             dense_select: Default::default(),
             term_ids: Default::default(),
             saturation: Default::default(),
+            boosts: Default::default(),
             bounds_dirty: Default::default(),
         })
     }
@@ -3112,14 +3132,16 @@ impl SegmentReader {
     }
     /// Get or build one numeric attribute's boost layout.
     ///
-    /// Callers must supply the same immutable row codes for the attribute on every call.
-    /// On a miss, `values` supplies their numeric values, with null ranked as zero.
+    /// `source` names the immutable row codes (the key of the filters file they came from), and
+    /// the layout is kept under `source` and `attribute`, so different codes never share one.
+    /// On a miss, `values` supplies the codes' numeric values, with null ranked as zero.
     /// Every code must be a valid index into that array and less than `u16::MAX`.
-    /// The result uses the same eviction and 8 MiB bound budget as posting maxima.
+    /// The layout depends only on the segment, so a change of corpus statistics keeps it.
+    /// A reader holds at most [`crate::BoostLayout::MAX_BYTES`] of layouts, and `None` means
+    /// this one did not fit.
     pub fn boost_layout(
         &self,
-        stats: &CorpusStats,
-        params: &FtsParams,
+        source: &str,
         attribute: &str,
         codes: &[u16],
         values: impl FnOnce() -> Vec<f64>,
@@ -3128,33 +3150,48 @@ impl SegmentReader {
         if codes.len() != rows {
             return None;
         }
-        let saturation = self.saturation(stats, params);
-        if let Some(maxima) = saturation.maxima.read().unwrap().boost(attribute) {
-            return Some(maxima);
+        let key = format!("{source}:{attribute}");
+        if let Some(layout) = self.boosts.read().unwrap().get(key.as_str()) {
+            return Some(layout.clone());
         }
+        let held: usize = self
+            .boosts
+            .read()
+            .unwrap()
+            .values()
+            .map(|l| l.bytes())
+            .sum();
         let values = values();
-        if !crate::scoring::BoundCache::boost_fits(
-            attribute,
-            rows,
-            rows.div_ceil(WINDOW),
-            values.len(),
-        ) {
+        if !crate::BoostLayout::fits(held, rows, rows.div_ceil(WINDOW), values.len()) {
             return None;
         }
-        let layout = Arc::new(crate::BoostLayout::new(attribute, codes, &values));
-        let admitted = {
-            let mut cache = saturation.maxima.write().unwrap();
-            if let Some(cached) = cache.boost(attribute) {
-                return Some(cached);
+        let layout = Arc::new(crate::BoostLayout::new(&key, codes, &values));
+        let held = {
+            let mut layouts = self.boosts.write().unwrap();
+            if let Some(cached) = layouts.get(key.as_str()) {
+                return Some(cached.clone());
             }
-            cache.admit_boost(layout.clone())
+            let held: usize = layouts.values().map(|l| l.bytes()).sum();
+            if held + layout.bytes() > crate::BoostLayout::MAX_BYTES {
+                return None;
+            }
+            layouts.insert(key.into(), layout.clone());
+            held + layout.bytes()
         };
-        if admitted {
-            self.bounds_dirty
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.report_bounds();
+        let report = {
+            let mut memo = self.decoded.lock().unwrap();
+            memo.layouts = held;
+            memo.report()
+        };
+        if let (Some(charge), Some(hook)) = (report, self.memo_charge.get()) {
+            hook(charge);
         }
         Some(layout)
+    }
+    /// Layout builds cached by this reader (a diagnostic for tests).
+    #[doc(hidden)]
+    pub fn boost_layouts_held(&self) -> usize {
+        self.boosts.read().unwrap().len()
     }
     /// [`Self::search_prefetched_shared`] with an optional gate, also returning the counters
     /// (a diagnostic, which tests use to check that the compact prefilter pruned).
@@ -3487,6 +3524,9 @@ impl SegmentReader {
         let mut strata = boost_gate
             .filter(|gate| gate.layout.bands() > 1 && query.prefix().is_none())
             .map(|gate| StratifiedBounds::new(gate.layout));
+        if strata.is_some() {
+            STRATA_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // A search for a mask's rows has no use for a window that holds none of them. Finding those
         // windows once costs less than asking the mask about every window, as the loop below does.
         let mut with_rows = vec![0u64; windows.div_ceil(64)];
@@ -3897,11 +3937,7 @@ impl SegmentReader {
                     let mut skipped = 0;
                     for &(t, bound) in &by_bound {
                         let upper = (nonessential + bound) * margin;
-                        if upper >= floor
-                            && gate.is_none_or(|gate| {
-                                !matches!(gate, Gate::Boost(_)) || gate.keeps(window, upper)
-                            })
-                        {
+                        if upper >= floor && gate.is_none_or(|gate| gate.keeps(window, upper)) {
                             break;
                         }
                         nonessential += bound;
@@ -5384,6 +5420,53 @@ mod posting_cache_tests {
             }
             assert!(saturation.bound_bytes() <= Saturation::MAX_BOUND_BYTES);
         });
+    }
+
+    /// A stratum ceiling narrowed to `f32` must round up: every row's exact `f64` factor stays
+    /// at or under its bucket's ceiling. One ulp too low would let a gate drop a tied row.
+    #[test]
+    fn stratum_ceilings_never_sit_below_an_exact_factor() {
+        let rows = 40 * BLOCK + 17;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let lengths: Vec<u32> = (0..rows).map(|_| 1 + (next() % 300) as u32).collect();
+        let values: Vec<u8> = (0..rows).map(|_| (next() % 12) as u8).collect();
+        let dense = DenseFrequencies {
+            values: values.clone().into(),
+            overflow: Box::default(),
+            frontier_start: Box::default(),
+            frontier: Box::default(),
+            bounds: Default::default(),
+        };
+        let stats = CorpusStats {
+            total_docs: rows as u64,
+            average_doc_length: 150.0,
+            ..Default::default()
+        };
+        let params = FtsParams::default();
+        let saturation = Arc::new(Saturation::new(&stats, &params));
+        let codes: Vec<u16> = (0..rows).map(|_| (next() % 64) as u16).collect();
+        let weights: Vec<f64> = (0..64).map(f64::from).collect();
+        let layout = crate::BoostLayout::new("s:popularity", &codes, &weights);
+        assert!(layout.bands() > 1);
+        let (ceilings, _) = dense.boost_bounds(&saturation, &layout, 7, &lengths);
+        let mut rounded_down = 0;
+        for row in 0..rows {
+            if values[row] == 0 {
+                continue;
+            }
+            let factor = saturation.factor(u32::from(values[row]), lengths[row]);
+            let ceiling = f64::from(ceilings[layout.bucket(row)]);
+            assert!(ceiling >= factor, "row {row}: {ceiling} under {factor}");
+            rounded_down += usize::from(f64::from(factor as f32) < factor);
+        }
+        // The input must be one where plain narrowing would have rounded some factor down.
+        assert!(rounded_down > 0);
     }
 
     #[test]

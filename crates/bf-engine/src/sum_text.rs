@@ -637,6 +637,21 @@ impl SumPlan<'_> {
                 }
             }
         }
+        // The usual shapes (two clauses and one row-wise term, added) skip the recursion. They add
+        // in the same order as `go`, so the total is the same bit for bit.
+        if let Expr::Sum(nodes) = &self.expr {
+            match nodes.as_slice() {
+                [Expr::Sum(inner), Expr::Doc(j)] | [Expr::Doc(j), Expr::Sum(inner)] => {
+                    if let [Expr::Text(a), Expr::Text(b)] = inner.as_slice() {
+                        return (text(*a) + text(*b)) + doc(*j);
+                    }
+                }
+                [Expr::Text(a), Expr::Text(b), Expr::Doc(j)] => {
+                    return (text(*a) + text(*b)) + doc(*j);
+                }
+                _ => {}
+            }
+        }
         go(&self.expr, text, bonus, doc)
     }
     /// True when a round can share one floor per clause across segments (`SharedRound`): plain
@@ -713,6 +728,8 @@ pub(crate) struct SegmentSum {
     /// code at or past the entry count means no entry holds the row. This is the table
     /// `segment::entry_codes` keeps in the decoded cache, which counts its bytes.
     codes: Vec<Option<Arc<segment::GroupCodes>>>,
+    /// The key of the filters file that `codes` were inverted from: they never change under it.
+    codes_source: String,
     /// For each row-wise term with `codes`, the bits of its value for each entry of the stream's
     /// dictionary, filled as rows need them (`EMPTY_SCORE` until then): a query asks for a few of
     /// the entries, again and again. A value is a pure function of its entry, so a racing fill
@@ -874,6 +891,11 @@ pub(crate) async fn open(
         id_ordered,
         streams,
         codes,
+        codes_source: seg
+            .files
+            .get("filters")
+            .map(|file| file.key.clone())
+            .unwrap_or_default(),
         entry_scores,
     }))
 }
@@ -1885,8 +1907,7 @@ impl SegmentSum {
             (Some(_), [doc], [Some(codes)]) => {
                 let dictionary = &self.streams[0].as_ref().expect("coded dictionary").values;
                 let layout = reader_b.boost_layout(
-                    clause_b.stats,
-                    &clause_b.cfg,
+                    &self.codes_source,
                     doc.stream.as_deref().expect("staged boost attribute"),
                     &codes.codes,
                     || {
@@ -1915,23 +1936,8 @@ impl SegmentSum {
         };
         let listed = match (&caps, &boost) {
             (Some(caps), Some((layout, scores))) => {
-                // This shape has the same two additions as `total`. Exact row scores still
-                // use the full evaluator for every shape.
-                let additive = match &plan.expr {
-                    Expr::Sum(nodes) => match nodes.as_slice() {
-                        [Expr::Sum(text), Expr::Doc(0)] | [Expr::Doc(0), Expr::Sum(text)] => {
-                            matches!(text.as_slice(), [Expr::Text(0), Expr::Text(1)])
-                        }
-                        [Expr::Text(0), Expr::Text(1), Expr::Doc(0)] => true,
-                        _ => false,
-                    },
-                    _ => false,
-                };
                 let keeps = |cap, bound, code| {
                     let upper = scores[usize::from(code)];
-                    if additive {
-                        return (cap + bound) + upper >= lower;
-                    }
                     plan.total(&|i| if i == a { cap } else { bound }, &[], &|_| upper) >= lower
                 };
                 reader_b
