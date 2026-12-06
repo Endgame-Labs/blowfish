@@ -31763,6 +31763,98 @@ per query. BM25 at `k=10`, both boost limits, and both hybrid limits
 cleared the 0.98× cycle floor. The exact candidate remains on the BM5
 worker branch for review.
 
+## Round BM6: BM4 and BM5 review follow-ups
+
+Main at `c0d6d4b` (BM4 plus BM5) was the control. The round changed no format, setting,
+or environment variable.
+
+### What changed
+
+- **One scan for small terms.** The refinement used to have two paths: a scan over only the
+  surviving windows that saved each posting's score (when the compact summaries were complete
+  and pruned something), and a full scan that recomputed the scores of candidate rows at
+  scoring time (the fallback when the pool was full, when no floor or gate existed, or when
+  nothing was pruned). Now every small term's scan saves its scores, whether it walks the
+  surviving windows through the compact maxima or every live posting, and the recompute branch
+  is gone. The same scores are added in the same dictionary order, so answers are bit-identical.
+  The "nothing was pruned" fallback was nearly dead: a trace of 300 queries over 4,187 complete
+  prefilter calls found 11 that pruned nothing.
+- **The trace walk.** The `BF_TRACE_STAGES` block that counted every small posting by window now
+  sits in a cold, non-inlined function and the flag is read once, not once per search.
+- **One bound cache budget.** `MAX_COMPACT_BYTES = MAX_BOUND_BYTES / 2` rested on a modeled
+  working set, halved the exact frame pool from 8 to 4 MiB, and never evicted compact entries,
+  so terms arriving after the pool filled kept the old path for the reader's lifetime. Frames,
+  compact maxima, and the derived term summaries now draw on the existing 8 MiB, and every byte
+  of every entry is charged to it. Derived summaries go first when space is needed. After that,
+  frames and compact entries are evicted by last use, whichever kind they are. An eviction pass
+  frees one sixteenth of the budget (512 KiB) beyond the entry being admitted, so its scan over
+  every entry runs once per 512 KiB admitted. The recency clock advances on the same step, so
+  reads of a hot entry write it at most once per 512 KiB of churn instead of on every read,
+  which would bounce its cache line between cores. In the 1,500-query NQ run the cache held
+  about 14.7 thousand frames (5.3 MB) and 3.2 thousand compact entries (3.1 MB), and the
+  eviction pass ran 17 times over 3,000 queries.
+- **Tests.**
+  - The compact property test now covers length 0, an average length below 1, and the full
+    weighted score (IDF and query weight) of every posting.
+  - The regression proptest asserts that compact maxima were admitted and pruned windows.
+  - New cases: an unfiltered query with a threshold, multiple segments with different average
+    lengths, concurrent admission while summaries are dropped, and an entry larger than the whole
+    budget refused without evicting anything (a unit test of the cache). A search with one term
+    admitted and one refused is not tested end to end: a refusal needs an entry over 8 MiB, which
+    is more than 100 million rows, so a segment test cannot build one.
+  - A dense essential term with another term skipped in a window whose row count is not a
+    multiple of 64.
+  - A direct check that the Sparse, Dense, and Exact window tables never show -1 or 0 where the
+    term scores.
+  - A search that stays exact while its cache is full and evicting.
+  - That test fills the cache with three times its budget (derived from `MAX_BOUND_BYTES` and the
+    measured per-entry charge) and asserts that early entries were evicted, so it fails if
+    `make_room` evicts nothing.
+- **Eviction cost (BM6b).** Admitting a 100-window frame costs 1.56 microseconds on average while
+  the cache fills and 1.26 microseconds once it is full and evicting (release build, 40,000
+  admissions, 35,264 of them in steady state). The eviction pass runs once per 512 KiB admitted,
+  and dropping the term summaries there only forces a rebuild that any new frame already forces,
+  since each admitted frame bumps the generation whether or not the cache is full. Eviction itself
+  does not bump it. So no change to the generation rule was made. This is a microbenchmark of the
+  cache, not a paired search run.
+- **Saved scores (BM6b).** The per-term saved-score arrays come from a per-thread pool
+  (`scratch::Scores`, at most 8 MiB retained per thread) instead of a fresh allocation per term
+  per search, so the steady state allocates nothing.
+
+### Paired results
+
+One on-demand `c7i.2xlarge` (8 vCPUs, Ubuntu 24.04, kernel 7.0, `perf` counters available) in
+us-west-2. The shared build host's load average was 20 to 30 during this round, and an ABBA of
+the control binary against a copy of itself there gave cycle ratios of 0.92 to 1.00, so no
+cycle comparison on it can resolve 2%. Both binaries were built on that host, and both opened
+the same 2,681,468-row, 14-segment text store read-only, with the server on cores 0 to 5 and
+the clients on cores 6 and 7. Each arm started a fresh server on a fresh copy of the store,
+warmed on all 1,500 distinct NQ queries, then timed three passes at 16 clients with `perf stat`
+on the server PID. The order was ABBA-ABBA (four arms per binary). Each arm reports the median of
+its three passes, the table takes the mean of the four arms, and the ordered ID and `$dist`
+digest matched in every cell and arm.
+
+| Shape | `k` | Cycles, control → candidate (M) | Cycle ratio | Instructions, control → candidate (M) | Queries/s, control → candidate |
+|---|---:|---:|---:|---:|---:|
+| BM25 | 10 | 22.60 → 22.98 | 0.984× | 27.68 → 27.70 | 751 → 741 |
+| BM25 | 50 | 35.20 → 35.48 | 0.992× | 43.42 → 43.15 | 500 → 496 |
+| Boost | 10 | 27.40 → 27.82 | 0.985× | 34.00 → 33.90 | 629 → 622 |
+| Boost | 50 | 57.02 → 56.90 | 1.002× | 79.58 → 78.12 | 314 → 315 |
+
+All four text cells clear the 0.98× cycle floor, narrowly at `k=10`. The candidate used equal or
+fewer instructions in every cell. Hybrid was not measured: the hybrid store needs the full
+vector build, and this round changed only the text-side scan and cache that its text leg shares
+with these cells.
+
+Earlier ABBA runs of intermediate builds on the shared host agreed on instructions (equal to
+1.8% fewer in every cell) and on identical digests, but their cycle ratios ranged from 0.90 to
+1.03, the same spread as between identical binaries, so they are not used.
+
+### Not done
+
+The optional advisor ideas (joint cross-field compact maxima and band-wise group bounds) were
+not tried: the time went to measuring the required changes on a quiet host.
+
 ## Round CY1 — Late cold hybrid waits for a slower ANN scan and rerank
 
 On main `5350570` (v0.1.142), late cold hybrid took **101.0 ms p50**. ANN alone took

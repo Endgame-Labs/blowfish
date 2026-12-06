@@ -7,6 +7,8 @@ struct Pool {
     rows: Option<RowStorage>,
     windows: Vec<Vec<f64>>,
     window_bytes: usize,
+    scores: Vec<Vec<f32>>,
+    score_bytes: usize,
 }
 
 thread_local! {
@@ -123,6 +125,61 @@ impl Drop for Windows {
             if pool.window_bytes + bytes <= Self::MAX_BYTES {
                 pool.window_bytes += bytes;
                 pool.windows.push(std::mem::take(&mut self.0));
+            }
+        });
+    }
+}
+
+/// Reusable saved-score arrays for small terms: one per term per search, up to 4 bytes per
+/// posting. The pool keeps what a few terms of a 10-million-row segment need, a small fraction of
+/// the row accumulator kept beside it.
+#[derive(Default)]
+pub(crate) struct Scores(Vec<f32>);
+
+impl Scores {
+    const MAX_BYTES: usize = 8 << 20;
+
+    pub(crate) fn take(len: usize) -> Self {
+        let mut values = POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let index = pool.scores.iter().position(|v| v.capacity() >= len);
+            let values = index
+                .map(|i| pool.scores.swap_remove(i))
+                .or_else(|| pool.scores.pop())
+                .unwrap_or_default();
+            pool.score_bytes -= values.capacity() * std::mem::size_of::<f32>();
+            values
+        });
+        values.clear();
+        values.resize(len, 0.0);
+        Self(values)
+    }
+}
+
+impl Deref for Scores {
+    type Target = [f32];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Scores {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Scores {
+    fn drop(&mut self) {
+        let bytes = self.0.capacity() * std::mem::size_of::<f32>();
+        if bytes == 0 || bytes > Self::MAX_BYTES {
+            return;
+        }
+        let _ = POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.score_bytes + bytes <= Self::MAX_BYTES {
+                pool.score_bytes += bytes;
+                pool.scores.push(std::mem::take(&mut self.0));
             }
         });
     }

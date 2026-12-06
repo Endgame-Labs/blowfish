@@ -2,6 +2,7 @@ use crate::{FtsParams, Token};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{align_of, size_of};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Namespace-wide statistics, including all segments and the unindexed WAL tail.
@@ -148,19 +149,38 @@ impl std::hash::Hasher for OffsetHasher {
 pub(crate) type OffsetMap<V> =
     std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<OffsetHasher>>;
 
+/// The exact `(window, maximum)` pairs of one decoded posting frame.
+pub(crate) type FrameMaxima = Arc<[(usize, f64)]>;
+
+/// One cached entry and the admission epoch of its last use.
+struct Stamped<V> {
+    value: V,
+    used: AtomicU64,
+}
+
 #[derive(Default)]
 pub(crate) struct BoundCache {
-    pub(crate) frames: OffsetMap<Arc<[(usize, f64)]>>,
+    frames: OffsetMap<Stamped<FrameMaxima>>,
     // Term maxima use -1 for windows without any posting. This keeps
     // prefix presence separate from a zero normalization value.
     terms: OffsetMap<TermBounds>,
-    compact: OffsetMap<CompactMaxima>,
+    compact: OffsetMap<Stamped<CompactMaxima>>,
     frame_bytes: usize,
     term_bytes: usize,
     compact_bytes: usize,
+    /// Frames admitted so far. A term summary built from fewer is stale: a new frame can only
+    /// tighten it. Evicting a frame never invalidates a summary, which stays a valid bound.
+    generation: u64,
+    /// The clock for recency: an entry's stamp is the clock when it was last admitted or read. It
+    /// advances once per `EVICT_HEADROOM` bytes admitted, the amount an eviction pass frees, so
+    /// an entry in steady use is written once per that much churn and not on every read: a
+    /// write per read would bounce the entry's cache line between the cores of a busy server.
+    clock: AtomicU64,
+    /// Bytes admitted since the clock last advanced.
+    admitted: usize,
 }
 struct TermBounds {
-    known_frames: usize,
+    known_frames: u64,
     maxima: Arc<[f64]>,
 }
 
@@ -266,23 +286,153 @@ impl BoundCache {
         self.frame_bytes + self.term_bytes + self.compact_bytes
     }
 
-    /// Frames and compact maxima are bounded independently. The derived exact term summaries
-    /// borrow their unused space and can be rebuilt from the frames when either cache grows.
-    fn reclaim_terms(&mut self, charge: usize) {
-        if self.bytes() + charge > Saturation::MAX_BOUND_BYTES {
-            self.terms = OffsetMap::default();
-            self.term_bytes = 0;
+    fn frame_charge(windows: &[(usize, f64)]) -> usize {
+        // The Arc holds exactly the populated slice.
+        std::mem::size_of_val(windows) + bound_entry_bytes::<Stamped<FrameMaxima>>()
+    }
+
+    fn compact_charge(maxima: &CompactMaxima) -> usize {
+        maxima.bytes() + bound_entry_bytes::<Stamped<CompactMaxima>>()
+    }
+
+    /// Count an admission, advancing the clock after every `EVICT_HEADROOM` bytes.
+    fn admitted(&mut self, charge: usize) {
+        self.admitted += charge;
+        if self.admitted >= Saturation::EVICT_HEADROOM {
+            self.admitted = 0;
+            self.clock.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn stamp<V>(&self, value: V) -> Stamped<V> {
+        Stamped {
+            value,
+            used: AtomicU64::new(self.clock.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn touch<V>(&self, entry: &Stamped<V>) {
+        let now = self.clock.load(Ordering::Relaxed);
+        if entry.used.load(Ordering::Relaxed) != now {
+            entry.used.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// The exact window maxima of the frame at `offset`, counted as a use.
+    pub(crate) fn frame(&self, offset: u64) -> Option<FrameMaxima> {
+        let entry = self.frames.get(&offset)?;
+        self.touch(entry);
+        Some(entry.value.clone())
+    }
+
+    pub(crate) fn has_frame(&self, offset: u64) -> bool {
+        self.frames.contains_key(&offset)
+    }
+
+    /// Frames admitted so far: the version a term summary is checked against.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn compact(&self, offset: u64) -> Option<CompactMaxima> {
+        let entry = self.compact.get(&offset)?;
+        self.touch(entry);
+        Some(entry.value.clone())
+    }
+
+    /// Admit one frame, evicting older entries if the budget requires. Returns whether it fit.
+    pub(crate) fn admit_frame(&mut self, offset: u64, windows: FrameMaxima) -> bool {
+        if self.frames.contains_key(&offset) {
+            return false;
+        }
+        let charge = Self::frame_charge(&windows);
+        if !self.make_room(charge) {
+            return false;
+        }
+        self.admitted(charge);
+        self.frame_bytes += charge;
+        self.generation += 1;
+        let entry = self.stamp(windows);
+        self.frames.insert(offset, entry);
+        true
+    }
+
+    /// Admit one compact entry under the same budget and policy as frames.
+    fn admit_compact(&mut self, offset: u64, maxima: CompactMaxima) -> bool {
+        let charge = Self::compact_charge(&maxima);
+        if !self.make_room(charge) {
+            return false;
+        }
+        self.admitted(charge);
+        self.compact_bytes += charge;
+        let entry = self.stamp(maxima);
+        self.compact.insert(offset, entry);
+        true
+    }
+
+    /// Free enough space for `charge` bytes under the shared budget. Every cached byte counts
+    /// against `MAX_BOUND_BYTES`. The derived term summaries go first, since they can be rebuilt
+    /// from the frames. Then frames and compact entries, which are rebuilt from postings, are
+    /// evicted in order of last use, whichever kind they are. Eviction frees down to
+    /// `EVICT_HEADROOM` below the budget, so the scan over every entry is paid once per that many
+    /// admitted bytes rather than once per admission.
+    fn make_room(&mut self, charge: usize) -> bool {
+        if charge > Saturation::MAX_BOUND_BYTES {
+            return false;
+        }
+        if self.bytes() + charge <= Saturation::MAX_BOUND_BYTES {
+            return true;
+        }
+        self.terms = OffsetMap::default();
+        self.term_bytes = 0;
+        if self.bytes() + charge <= Saturation::MAX_BOUND_BYTES {
+            return true;
+        }
+        let target = (Saturation::MAX_BOUND_BYTES - Saturation::EVICT_HEADROOM).max(charge);
+        let mut by_use: Vec<(u64, u64, bool, usize)> = self
+            .frames
+            .iter()
+            .map(|(&offset, e)| {
+                (
+                    e.used.load(Ordering::Relaxed),
+                    offset,
+                    true,
+                    Self::frame_charge(&e.value),
+                )
+            })
+            .chain(self.compact.iter().map(|(&offset, e)| {
+                (
+                    e.used.load(Ordering::Relaxed),
+                    offset,
+                    false,
+                    Self::compact_charge(&e.value),
+                )
+            }))
+            .collect();
+        by_use.sort_unstable();
+        for (_, offset, frame, bytes) in by_use {
+            if self.bytes() + charge <= target {
+                break;
+            }
+            if frame {
+                self.frames.remove(&offset);
+                self.frame_bytes -= bytes;
+            } else {
+                self.compact.remove(&offset);
+                self.compact_bytes -= bytes;
+            }
+        }
+        true
     }
 
     pub(crate) fn term(&self, offset: u64) -> Option<Arc<[f64]>> {
         self.terms
             .get(&offset)
-            .filter(|term| term.known_frames == self.frames.len())
+            .filter(|term| term.known_frames == self.generation)
             .map(|term| term.maxima.clone())
     }
 
-    pub(crate) fn remember_term(&mut self, offset: u64, windows: Arc<[f64]>, known_frames: usize) {
+    pub(crate) fn remember_term(&mut self, offset: u64, windows: Arc<[f64]>, known_frames: u64) {
         if self
             .terms
             .get(&offset)
@@ -295,6 +445,7 @@ impl BoundCache {
         let old_charge = self.terms.get(&offset).map_or(0, |term| {
             std::mem::size_of_val(term.maxima.as_ref()) + entry
         });
+        // Summaries only borrow space no frame or compact entry holds.
         if self.bytes() - old_charge + charge <= Saturation::MAX_BOUND_BYTES {
             self.term_bytes = self.term_bytes - old_charge + charge;
             self.terms.insert(
@@ -310,10 +461,20 @@ impl BoundCache {
 impl Saturation {
     const LENGTHS: usize = 1025;
     const FREQUENCIES: usize = 17;
+    /// One budget for everything a reader caches about window maxima: exact frame maxima,
+    /// compact maxima, and the derived term summaries. It is the 8 MiB the frames always had.
+    /// There is no fixed split between the kinds: a split can only be a guess at the workload
+    /// (a halved frame pool queued more windows at `k=50`, and a full compact pool refused every
+    /// later term for the reader's lifetime). Instead every byte of every entry is charged to
+    /// this one limit, and when it is reached the entries least recently used go first,
+    /// whichever kind they are (see `BoundCache::make_room`). Derived summaries borrow what the
+    /// other two leave and are dropped before either is evicted.
     pub(crate) const MAX_BOUND_BYTES: usize = 8 << 20;
-    // The modeled 2.42 MiB compact working set fits in half the existing budget.
-    const MAX_COMPACT_BYTES: usize = Self::MAX_BOUND_BYTES / 2;
-    const MAX_FRAME_BYTES: usize = Self::MAX_BOUND_BYTES - Self::MAX_COMPACT_BYTES;
+    /// Bytes an eviction pass frees beyond the entry being admitted: one sixteenth of the
+    /// budget (512 KiB). The pass scans every entry, and this keeps that cost to one scan per
+    /// 512 KiB admitted, which is about 6 of the largest compact entries (78 KB at 10M rows)
+    /// and far more of the small ones.
+    const EVICT_HEADROOM: usize = Self::MAX_BOUND_BYTES / 16;
     /// The normalization table, which every reader that has searched holds. The window maxima
     /// (up to `MAX_BOUND_BYTES`) are charged as they grow (`bound_bytes`), not up front: a flat
     /// worst case of 16 MB per reader made a namespace of a few dozen segments overflow the
@@ -322,6 +483,10 @@ impl Saturation {
     /// Bytes the window maxima hold now, with their map entries.
     pub(crate) fn bound_bytes(&self) -> usize {
         self.maxima.read().unwrap().bytes()
+    }
+    /// Compact entries cached now.
+    pub(crate) fn compact_entries(&self) -> usize {
+        self.maxima.read().unwrap().compact.len()
     }
     pub(crate) fn compact_bound_bytes(&self) -> usize {
         self.maxima.read().unwrap().compact_bytes
@@ -381,18 +546,12 @@ impl Saturation {
         window_rows: usize,
         windows: usize,
     ) -> Option<(CompactMaxima, bool)> {
-        let entry = bound_entry_bytes::<CompactMaxima>();
-        let available = {
-            let cache = self.maxima.read().unwrap();
-            if let Some(cached) = cache.compact.get(&offset) {
-                return Some((cached.clone(), false));
-            }
-            let available = Self::MAX_COMPACT_BYTES - cache.compact_bytes;
-            if available < entry {
-                return None;
-            }
-            available - entry
-        };
+        if let Some(cached) = self.maxima.read().unwrap().compact(offset) {
+            return Some((cached, false));
+        }
+        // An entry that cannot fit even in an empty cache is not worth building.
+        let available =
+            Self::MAX_BOUND_BYTES.checked_sub(bound_entry_bytes::<Stamped<CompactMaxima>>())?;
         if windows > usize::from(u16::MAX) + 1 && windows > available {
             return None;
         }
@@ -420,18 +579,13 @@ impl Saturation {
             occupied.push((current, byte(maximum)));
         }
         let maxima = CompactMaxima::new(windows, &occupied, available)?;
-        let charge = maxima.bytes() + entry;
         let mut cache = self.maxima.write().unwrap();
-        if let Some(cached) = cache.compact.get(&offset) {
-            return Some((cached.clone(), false));
+        if let Some(cached) = cache.compact(offset) {
+            return Some((cached, false));
         }
-        if cache.compact_bytes + charge > Self::MAX_COMPACT_BYTES {
-            return None;
-        }
-        cache.reclaim_terms(charge);
-        cache.compact_bytes += charge;
-        cache.compact.insert(offset, maxima.clone());
-        Some((maxima, true))
+        cache
+            .admit_compact(offset, maxima.clone())
+            .then_some((maxima, true))
     }
 
     pub(crate) fn remember(
@@ -441,11 +595,8 @@ impl Saturation {
         lengths: &[u32],
         window_rows: usize,
     ) {
-        {
-            let maxima = self.maxima.read().unwrap();
-            if maxima.frame_bytes >= Self::MAX_FRAME_BYTES || maxima.frames.contains_key(&offset) {
-                return;
-            }
+        if self.maxima.read().unwrap().has_frame(offset) {
+            return;
         }
         let mut windows: Vec<(usize, f64)> = Vec::new();
         for &(row, tf) in postings {
@@ -460,18 +611,11 @@ impl Saturation {
                 windows.push((window, saturation));
             }
         }
-        // The Arc holds exactly the populated slice. The temporary Vec's spare capacity drops.
-        let charge =
-            windows.len() * size_of::<(usize, f64)>() + bound_entry_bytes::<Arc<[(usize, f64)]>>();
-        let windows = windows.into();
-        let mut maxima = self.maxima.write().unwrap();
-        if maxima.frame_bytes + charge <= Self::MAX_FRAME_BYTES
-            && !maxima.frames.contains_key(&offset)
-        {
-            maxima.reclaim_terms(charge);
-            maxima.frame_bytes += charge;
-            maxima.frames.insert(offset, windows);
-        }
+        // The temporary Vec's spare capacity drops when it becomes the exact-size Arc.
+        self.maxima
+            .write()
+            .unwrap()
+            .admit_frame(offset, windows.into());
     }
 }
 
@@ -666,13 +810,21 @@ mod tests {
         fn compact_maxima_bound_every_exact_window_maximum(
             k1 in prop_oneof![0.001f32..32.0, Just(f32::MIN_POSITIVE), Just(f32::MAX)],
             b in prop_oneof![0.0f32..1.0, Just(0.0), Just(1.0)],
-            average in 1.0f64..1_000_000.0,
-            lengths in prop::collection::vec(1u32..250_000, 1..1_025),
+            // An average below one is not a real corpus, but the bound must hold for it too.
+            average in prop_oneof![0.01f64..1.0, 1.0f64..1_000_000.0],
+            // Length zero normalizes like an empty field.
+            lengths in prop::collection::vec(prop_oneof![Just(0u32), 1u32..250_000], 1..1_025),
             frequencies in prop::collection::vec(0u32..50, 1..257),
+            df in 1u64..1_000,
+            qf in 1u32..6,
         ) {
             const WINDOW_ROWS: usize = 128;
             let params = FtsParams { k1, b, ..Default::default() };
-            let stats = CorpusStats { average_doc_length: average, ..Default::default() };
+            let stats = CorpusStats {
+                total_docs: 1_000,
+                average_doc_length: average,
+                ..Default::default()
+            };
             let table = Saturation::new(&stats, &params);
             let postings: Vec<_> = frequencies.iter().cycle().zip(&lengths).enumerate()
                 .filter(|&(_, (&tf, _))| tf > 0)
@@ -704,72 +856,192 @@ mod tests {
                     prop_assert!(bound >= exact, "{bound} < {exact}");
                     prop_assert_eq!(bound == 0.0, exact == 0.0);
                 }
+                // The weighted bound the prefilter adds covers every row's full score,
+                // with IDF and query weight, as the scorer rounds it. A k1 near f32::MAX
+                // overflows the score's f32 itself, so it is left to the saturation check.
+                if k1 < 1.0e6 {
+                    let weight = TermWeight::new(qf, df, &stats, &params);
+                    let mut weighted = vec![0.0; windows];
+                    maxima.add_bounds(&mut weighted, weight.bound(table.compact_unit()));
+                    for &(row, tf) in &postings {
+                        let row = row as usize;
+                        let score = f64::from(weight.score_cached(tf, lengths[row], &table));
+                        prop_assert!(
+                            weighted[row / WINDOW_ROWS] >= score,
+                            "row {row}: {} < {score}", weighted[row / WINDOW_ROWS]
+                        );
+                    }
+                }
             }
         }
     }
 
+    fn flat_table() -> Saturation {
+        Saturation::new(
+            &CorpusStats {
+                average_doc_length: 1.0,
+                ..Default::default()
+            },
+            &FtsParams::default(),
+        )
+    }
+
+    /// Recompute every charge from the maps, so a drifted counter fails.
+    fn audit(cache: &BoundCache) {
+        let frames: usize = cache
+            .frames
+            .values()
+            .map(|e| BoundCache::frame_charge(&e.value))
+            .sum();
+        let compact: usize = cache
+            .compact
+            .values()
+            .map(|e| BoundCache::compact_charge(&e.value))
+            .sum();
+        let terms: usize = cache
+            .terms
+            .values()
+            .map(|t| size_of_val(t.maxima.as_ref()) + bound_entry_bytes::<TermBounds>())
+            .sum();
+        assert_eq!(cache.frame_bytes, frames);
+        assert_eq!(cache.compact_bytes, compact);
+        assert_eq!(cache.term_bytes, terms);
+        assert!(cache.bytes() <= Saturation::MAX_BOUND_BYTES);
+    }
+
     #[test]
-    fn compact_admission_stops_at_its_share_of_the_bound_budget() {
+    fn one_budget_evicts_frames_and_compact_entries_by_last_use() {
         const WINDOW_ROWS: usize = 128;
         const WINDOWS: usize = 1024;
         let lengths = vec![1; WINDOWS * WINDOW_ROWS];
         let postings = (0..WINDOWS)
             .step_by(2)
             .map(|w| ((w * WINDOW_ROWS) as u32, 1));
-        let table = Saturation::new(
-            &CorpusStats {
-                average_doc_length: 1.0,
-                ..Default::default()
-            },
-            &FtsParams::default(),
-        );
-        table.remember(0, &[(0, 1)], &lengths, WINDOW_ROWS);
-        let exact = table.bound_bytes();
-        let charge = WINDOWS + bound_entry_bytes::<CompactMaxima>();
-        let entries = Saturation::MAX_COMPACT_BYTES / charge;
-        for offset in 0..entries as u64 {
+        let table = flat_table();
+        // Older frames and compact entries first, then enough compact entries to overflow.
+        table.remember(1_000, &[(0, 1)], &lengths, WINDOW_ROWS);
+        table.remember(1_001, &[(0, 1)], &lengths, WINDOW_ROWS);
+        let charge = WINDOWS + bound_entry_bytes::<Stamped<CompactMaxima>>();
+        let fits = Saturation::MAX_BOUND_BYTES / charge;
+        // Twice what fits, so the cache evicts several times over.
+        for offset in 0..2 * fits as u64 {
             let (maxima, admitted) = table
                 .compact_maxima(offset, postings.clone(), &lengths, WINDOW_ROWS, WINDOWS)
                 .unwrap();
             assert!(admitted);
             assert!(matches!(maxima, CompactMaxima::Dense(_)));
+            // Keep the first compact entry and the second frame in use.
+            let cache = table.maxima.read().unwrap();
+            assert!(cache.frame(1_001).is_some());
+            assert!(cache.compact(0).is_some());
+            drop(cache);
+            audit(&table.maxima.read().unwrap());
         }
-        let compact = entries * charge;
-        assert_eq!(table.compact_bound_bytes(), compact);
-        assert_eq!(table.bound_bytes(), exact + compact);
-        assert!(
-            table
-                .compact_maxima(
-                    entries as u64,
-                    postings.clone(),
-                    &lengths,
-                    WINDOW_ROWS,
-                    WINDOWS
-                )
-                .is_none()
-        );
+        {
+            let cache = table.maxima.read().unwrap();
+            assert!(!cache.has_frame(1_000), "the idle frame was evicted first");
+            assert!(cache.has_frame(1_001), "the frame in use stayed");
+            assert!(cache.compact(0).is_some(), "the entry in use stayed");
+            assert!(cache.compact(1).is_none(), "an idle entry was evicted");
+            // New arrivals are never refused for want of room, but the total never exceeds it.
+            assert!(cache.bytes() <= Saturation::MAX_BOUND_BYTES);
+        }
+        // Terms that arrive after the cache fills are admitted too, and an entry already
+        // present is found, not admitted twice.
+        let late = 3 * fits as u64;
         let (_, admitted) = table
-            .compact_maxima(0, postings, &lengths, WINDOW_ROWS, WINDOWS)
+            .compact_maxima(late, postings.clone(), &lengths, WINDOW_ROWS, WINDOWS)
+            .unwrap();
+        assert!(admitted);
+        let (_, admitted) = table
+            .compact_maxima(late, postings, &lengths, WINDOW_ROWS, WINDOWS)
             .unwrap();
         assert!(!admitted);
-        assert_eq!(table.bound_bytes(), exact + compact);
+        audit(&table.maxima.read().unwrap());
+    }
+
+    #[test]
+    fn an_entry_larger_than_the_whole_budget_is_refused_and_evicts_nothing() {
+        let table = flat_table();
+        table.remember(1, &[(0, 1)], &[1], 128);
+        let windows = Saturation::MAX_BOUND_BYTES + 1;
+        assert!(
+            table
+                .compact_maxima(2, [(0, 1)].into_iter(), &[1], 128, windows)
+                .is_none()
+        );
+        let cache = table.maxima.read().unwrap();
+        assert!(cache.has_frame(1));
+        audit(&cache);
+    }
+
+    #[test]
+    fn concurrent_admission_while_summaries_are_dropped_keeps_every_charge_exact() {
+        const WINDOW_ROWS: usize = 128;
+        const WINDOWS: usize = 700;
+        let table = Arc::new(flat_table());
+        let lengths = Arc::new(vec![1u32; WINDOWS * WINDOW_ROWS]);
+        let handles: Vec<_> = (0..6u64)
+            .map(|thread| {
+                let (table, lengths) = (table.clone(), lengths.clone());
+                std::thread::spawn(move || {
+                    for i in 0..4_000u64 {
+                        let offset = thread * 1_000_000 + i;
+                        match thread % 3 {
+                            // Compact entries.
+                            0 => {
+                                let postings = (0..WINDOWS)
+                                    .step_by(3)
+                                    .map(|w| ((w * WINDOW_ROWS) as u32, 1));
+                                let _ = table.compact_maxima(
+                                    offset,
+                                    postings,
+                                    &lengths,
+                                    WINDOW_ROWS,
+                                    WINDOWS,
+                                );
+                            }
+                            // Frames, which also invalidate summaries.
+                            1 => table.remember(
+                                offset,
+                                &[(0, 1), (128, 1), (256, 1)],
+                                &lengths,
+                                WINDOW_ROWS,
+                            ),
+                            // Derived summaries, which every admission may drop.
+                            _ => {
+                                let mut cache = table.maxima.write().unwrap();
+                                let generation = cache.generation();
+                                cache.remember_term(offset, vec![1.0; 4_096].into(), generation);
+                            }
+                        }
+                        if i % 97 == 0 {
+                            audit(&table.maxima.read().unwrap());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        audit(&table.maxima.read().unwrap());
     }
 
     #[test]
     fn compact_admission_reclaims_only_the_derived_term_summaries() {
-        let table = Saturation::new(
-            &CorpusStats {
-                average_doc_length: 1.0,
-                ..Default::default()
-            },
-            &FtsParams::default(),
-        );
+        let table = flat_table();
         table.remember(10, &[(0, 1)], &[1], 128);
         let frames = table.bound_bytes();
         let available = Saturation::MAX_BOUND_BYTES - frames - bound_entry_bytes::<TermBounds>();
         {
             let mut cache = table.maxima.write().unwrap();
-            cache.remember_term(10, vec![1.0; available / size_of::<f64>()].into(), 1);
+            let generation = cache.generation();
+            cache.remember_term(
+                10,
+                vec![1.0; available / size_of::<f64>()].into(),
+                generation,
+            );
             assert!(cache.term(10).is_some());
         }
         let (_, admitted) = table
@@ -778,7 +1050,7 @@ mod tests {
         assert!(admitted);
         let cache = table.maxima.read().unwrap();
         assert!(cache.term(10).is_none());
-        assert!(cache.frames.contains_key(&10));
+        assert!(cache.has_frame(10));
         assert_eq!(cache.bytes(), frames + cache.compact_bytes);
     }
 
@@ -826,7 +1098,7 @@ mod tests {
             &FtsParams::default(),
         );
         table.remember(10, &[(0, 1)], &[1; 256], 128);
-        let old_generation = table.maxima.read().unwrap().frames.len();
+        let old_generation = table.maxima.read().unwrap().generation();
         let old: Arc<[f64]> = vec![2.0, 2.0].into();
         table.remember(20, &[(128, 1)], &[1; 256], 128);
         {

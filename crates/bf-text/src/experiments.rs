@@ -174,8 +174,7 @@ fn query_msmarco() {
                     sat.maxima
                         .write()
                         .unwrap()
-                        .frames
-                        .insert(b.offset, maxima.into_iter().collect());
+                        .admit_frame(b.offset, maxima.into_iter().collect());
                 }
             }
         }
