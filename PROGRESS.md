@@ -4,6 +4,8 @@ Newest first. Each entry says what works now and how it was checked.
 
 ## 2026-12-06
 
+- **v0.1.143: mixed-term BM25 prefilters windows with compact one-byte saturation maxima (BM4).** Each small term keeps one rounded-up byte per 128-row window, inside the existing 8 MiB per-reader bound budget (largest charge seen 2.88 MiB). Windows whose compact bound cannot reach the floor are skipped, and only the survivors get exact row-aligned bounds, so the number of queued windows stays at main's. Exact small-term scores are reused in dictionary order, so every answer is bit-identical. Paired ARM NQ runs, 1,500 distinct queries, 16 clients: plain BM25 1.23x q/s at k=10 and 1.06x at k=50, boost 1.16x and 1.00x, hybrid 1.13x and 1.12x. An independent review found the bounds safe for every valid k1, b, and length; follow-ups (one fallback path left, the pool split, eviction, and edge-case tests) are queued.
+
 - **v0.1.142: a strong ANN query whose typed path declines late makes one WAL probe instead of two (SP2), and masked BM25 finds occupied windows with one bitmap seek each (BM3 follow-ups).** The typed path hands its post-arrival probe to the general path through a ticket bound to the request's own arrival; the ticket is refused when `seq`, `manifest_seq`, the slot key, or the namespace's creation time changed, or when its probe started before the request arrived. Each refusal reason has its own test, including a write by a second node. Checked by the full debug workspace suite (1,106 passed).
 
 ## 2026-12-05

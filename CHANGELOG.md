@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.143] - 2026-12-06
+
 ### Changed
 
 - Mixed-term BM25 uses compact saturation maxima to reject windows before computing exact bounds. On paired ARM NQ runs, plain BM25 throughput rose 23% at `k=10` and 6% at `k=50`. Boost throughput at `k=50` stayed level, and all ordered IDs and `$dist` bits matched.
@@ -1037,7 +1039,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.142...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.143...HEAD
+[0.1.143]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.143
 [0.1.142]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.142
 [0.1.141]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.141
 [0.1.140]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.140
