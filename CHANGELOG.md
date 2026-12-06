@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Masked BM25 finds occupied scoring windows with one bitmap seek per window.
+
 ## [0.1.140] - 2026-12-05
 
 ### Changed
