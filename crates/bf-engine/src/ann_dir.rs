@@ -346,8 +346,10 @@ pub(crate) async fn on_worker<T: Send + 'static>(
     // thread (every tier of a namespace with a delta) used to cost the query nothing, so the cost
     // model saw IVF at a tenth of its real price and called a graph that saves most of it a loss.
     let cpu = context.cpu_nanos.clone();
-    // Counted and stoppable, on the shared runtime (never a reactor's own).
-    crate::query_worker::block_on_guarded(crate::query_worker::shared_runtime(), async move {
+    // Counted and stoppable, on the shared runtime (never a reactor's own). Owned: a cancelled
+    // caller (a lost speculative copy, a dropped request) ends the step at its next await and
+    // frees the worker permit, instead of leaving it running detached.
+    crate::query_worker::block_on_owned(crate::query_worker::shared_runtime(), async move {
         let _permit = permit;
         crate::warm_graph::measure_cpu(cpu, read_cache::scope(context, fut)).await
     })

@@ -14,7 +14,7 @@ use serde_json::json;
 use std::{
     fmt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -22,6 +22,9 @@ use std::{
 
 const SEGMENTS: usize = 25;
 const DELAY: Duration = Duration::from_millis(20);
+/// The longest a continuation takes between its parent read finishing and issuing the next
+/// read (decode and planning, in a debug build).
+const LINK: Duration = Duration::from_millis(10);
 
 /// An in-memory store whose reads each take `DELAY` once `slow` is set, counting them and the
 /// most that were in flight at once.
@@ -32,10 +35,13 @@ struct Delayed {
     reads: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
-    /// The deepest finished read chain, where a read's depth is one more than the deepest read
-    /// that had finished when it started: reads that overlap share a depth, reads that wait for
-    /// one another stack. It counts round trips, so the test needs no wall-clock bound.
-    done_depth: AtomicUsize,
+    /// Finished reads as (finish time, depth). A read's depth is one more than the deepest read
+    /// it continues: one that finished at most `LINK` before it started, which is how long a
+    /// continuation takes to issue its next read. Reads that overlap share a depth, and reads
+    /// that wait for one another stack. A read that merely starts late (a starved thread) is
+    /// not a continuation of reads that finished long before, so CPU starvation cannot stack
+    /// depth. It counts round trips, so the test needs no wall-clock bound.
+    finished: Mutex<Vec<(Instant, usize)>>,
     max_depth: AtomicUsize,
 }
 impl fmt::Display for Delayed {
@@ -65,10 +71,19 @@ impl ObjectStore for Delayed {
             self.reads.fetch_add(1, Ordering::SeqCst);
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
-            let depth = self.done_depth.load(Ordering::SeqCst) + 1;
+            let began = Instant::now();
+            let depth = 1 + self
+                .finished
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(at, _)| began.saturating_duration_since(*at) <= LINK)
+                .map(|&(_, depth)| depth)
+                .max()
+                .unwrap_or(0);
             self.max_depth.fetch_max(depth, Ordering::SeqCst);
             tokio::time::sleep(DELAY).await;
-            self.done_depth.fetch_max(depth, Ordering::SeqCst);
+            self.finished.lock().unwrap().push((Instant::now(), depth));
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
         self.inner.get_opts(path, opts).await
@@ -142,7 +157,7 @@ async fn segments_overlap_their_reads_in_each_round() {
         let engine = Engine::with_config(open(&backend).await, config(schedule));
         backend.reads.store(0, Ordering::SeqCst);
         backend.max_in_flight.store(0, Ordering::SeqCst);
-        backend.done_depth.store(0, Ordering::SeqCst);
+        backend.finished.lock().unwrap().clear();
         backend.max_depth.store(0, Ordering::SeqCst);
         backend.slow.store(true, Ordering::SeqCst);
         let started = Instant::now();
