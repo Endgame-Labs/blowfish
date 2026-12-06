@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.146] - 2026-12-06
+
 ### Changed
 
 - Cold hybrid queries (the first search of a namespace on a remote store) start ANN on its own query continuation, give staged BM25 a share of the available cores, and group dense BM25 term frequencies before building exact window bounds. On paired S3 NQ runs, hybrid p50 fell from 101.5 to 85.8 ms, p90 fell from 139.8 to 121.4 ms, and ordered IDs and scores matched.
@@ -1055,7 +1057,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.145...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.146...HEAD
+[0.1.146]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.146
 [0.1.145]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.145
 [0.1.144]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.144
 [0.1.143]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.143
