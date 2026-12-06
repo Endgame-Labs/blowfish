@@ -155,7 +155,8 @@ pub(crate) struct BoundCache {
     // prefix presence separate from a zero normalization value.
     terms: OffsetMap<TermBounds>,
     compact: OffsetMap<CompactMaxima>,
-    bytes: usize,
+    frame_bytes: usize,
+    term_bytes: usize,
     compact_bytes: usize,
 }
 struct TermBounds {
@@ -261,6 +262,19 @@ const fn bound_entry_bytes<V>() -> usize {
 }
 
 impl BoundCache {
+    fn bytes(&self) -> usize {
+        self.frame_bytes + self.term_bytes + self.compact_bytes
+    }
+
+    /// Frames and compact maxima are bounded independently. The derived exact term summaries
+    /// borrow their unused space and can be rebuilt from the frames when either cache grows.
+    fn reclaim_terms(&mut self, charge: usize) {
+        if self.bytes() + charge > Saturation::MAX_BOUND_BYTES {
+            self.terms = OffsetMap::default();
+            self.term_bytes = 0;
+        }
+    }
+
     pub(crate) fn term(&self, offset: u64) -> Option<Arc<[f64]>> {
         self.terms
             .get(&offset)
@@ -281,8 +295,8 @@ impl BoundCache {
         let old_charge = self.terms.get(&offset).map_or(0, |term| {
             std::mem::size_of_val(term.maxima.as_ref()) + entry
         });
-        if self.bytes - old_charge + charge <= Saturation::MAX_EXACT_BYTES {
-            self.bytes = self.bytes - old_charge + charge;
+        if self.bytes() - old_charge + charge <= Saturation::MAX_BOUND_BYTES {
+            self.term_bytes = self.term_bytes - old_charge + charge;
             self.terms.insert(
                 offset,
                 TermBounds {
@@ -299,7 +313,7 @@ impl Saturation {
     pub(crate) const MAX_BOUND_BYTES: usize = 8 << 20;
     // The modeled 2.42 MiB compact working set fits in half the existing budget.
     const MAX_COMPACT_BYTES: usize = Self::MAX_BOUND_BYTES / 2;
-    const MAX_EXACT_BYTES: usize = Self::MAX_BOUND_BYTES - Self::MAX_COMPACT_BYTES;
+    const MAX_FRAME_BYTES: usize = Self::MAX_BOUND_BYTES - Self::MAX_COMPACT_BYTES;
     /// The normalization table, which every reader that has searched holds. The window maxima
     /// (up to `MAX_BOUND_BYTES`) are charged as they grow (`bound_bytes`), not up front: a flat
     /// worst case of 16 MB per reader made a namespace of a few dozen segments overflow the
@@ -307,8 +321,7 @@ impl Saturation {
     pub(crate) const TABLE_BYTES: usize = Self::LENGTHS * Self::FREQUENCIES * 8 + 64;
     /// Bytes the window maxima hold now, with their map entries.
     pub(crate) fn bound_bytes(&self) -> usize {
-        let maxima = self.maxima.read().unwrap();
-        maxima.bytes + maxima.compact_bytes
+        self.maxima.read().unwrap().bytes()
     }
     pub(crate) fn compact_bound_bytes(&self) -> usize {
         self.maxima.read().unwrap().compact_bytes
@@ -415,6 +428,7 @@ impl Saturation {
         if cache.compact_bytes + charge > Self::MAX_COMPACT_BYTES {
             return None;
         }
+        cache.reclaim_terms(charge);
         cache.compact_bytes += charge;
         cache.compact.insert(offset, maxima.clone());
         Some((maxima, true))
@@ -429,7 +443,7 @@ impl Saturation {
     ) {
         {
             let maxima = self.maxima.read().unwrap();
-            if maxima.bytes >= Self::MAX_EXACT_BYTES || maxima.frames.contains_key(&offset) {
+            if maxima.frame_bytes >= Self::MAX_FRAME_BYTES || maxima.frames.contains_key(&offset) {
                 return;
             }
         }
@@ -446,13 +460,16 @@ impl Saturation {
                 windows.push((window, saturation));
             }
         }
-        // Include vector capacity, map capacity, and allocation overhead in admission.
-        let charge = windows.capacity() * size_of::<(usize, f64)>()
-            + bound_entry_bytes::<Arc<[(usize, f64)]>>();
+        // The Arc holds exactly the populated slice. The temporary Vec's spare capacity drops.
+        let charge =
+            windows.len() * size_of::<(usize, f64)>() + bound_entry_bytes::<Arc<[(usize, f64)]>>();
         let windows = windows.into();
         let mut maxima = self.maxima.write().unwrap();
-        if maxima.bytes + charge <= Self::MAX_EXACT_BYTES && !maxima.frames.contains_key(&offset) {
-            maxima.bytes += charge;
+        if maxima.frame_bytes + charge <= Self::MAX_FRAME_BYTES
+            && !maxima.frames.contains_key(&offset)
+        {
+            maxima.reclaim_terms(charge);
+            maxima.frame_bytes += charge;
             maxima.frames.insert(offset, windows);
         }
     }
@@ -739,6 +756,33 @@ mod tests {
     }
 
     #[test]
+    fn compact_admission_reclaims_only_the_derived_term_summaries() {
+        let table = Saturation::new(
+            &CorpusStats {
+                average_doc_length: 1.0,
+                ..Default::default()
+            },
+            &FtsParams::default(),
+        );
+        table.remember(10, &[(0, 1)], &[1], 128);
+        let frames = table.bound_bytes();
+        let available = Saturation::MAX_BOUND_BYTES - frames - bound_entry_bytes::<TermBounds>();
+        {
+            let mut cache = table.maxima.write().unwrap();
+            cache.remember_term(10, vec![1.0; available / size_of::<f64>()].into(), 1);
+            assert!(cache.term(10).is_some());
+        }
+        let (_, admitted) = table
+            .compact_maxima(10, [(0, 1)].into_iter(), &[1], 128, 1)
+            .unwrap();
+        assert!(admitted);
+        let cache = table.maxima.read().unwrap();
+        assert!(cache.term(10).is_none());
+        assert!(cache.frames.contains_key(&10));
+        assert_eq!(cache.bytes(), frames + cache.compact_bytes);
+    }
+
+    #[test]
     fn term_bounds_refresh_after_new_frames_and_share_the_admission_budget() {
         let params = FtsParams::default();
         let stats = CorpusStats {
@@ -759,14 +803,14 @@ mod tests {
             maxima.term(10).is_none(),
             "a new frame tightens the summary"
         );
-        let bytes = maxima.bytes;
+        let bytes = maxima.bytes();
         maxima.remember_term(10, vec![1.0, 1.0].into(), 2);
-        assert_eq!(maxima.bytes, bytes, "replacement charges only one vector");
+        assert_eq!(maxima.bytes(), bytes, "replacement charges only one vector");
         assert_eq!(maxima.term(10).as_deref(), Some([1.0, 1.0].as_slice()));
         for offset in 100..300 {
             maxima.remember_term(offset, vec![1.0; 8192].into(), 2);
         }
-        assert!(maxima.bytes <= Saturation::MAX_BOUND_BYTES);
+        assert!(maxima.bytes() <= Saturation::MAX_BOUND_BYTES);
         assert!(maxima.terms.len() < 200);
         assert_eq!(maxima.term(10).as_deref(), Some([1.0, 1.0].as_slice()));
     }
