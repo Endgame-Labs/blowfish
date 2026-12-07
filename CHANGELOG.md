@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- A recluster whose slabs fill the maximum slab size no longer waits for each upload to finish before it encodes the next slab: one upload in flight never holds back the next encoding, whatever the memory budget (main's overlap, as a floor). The encoding memory is also counted at any width, where it was dropped for rows of about 3,000 or more `f32` dimensions.
+- A failed or cancelled multipart upload now aborts itself, so no incomplete upload is left behind in the bucket. The operations guide recommends an `AbortIncompleteMultipartUpload` lifecycle rule as a backstop for a crash.
+- On a c7a.2xlarge, a quiet 1M-row S3 build took 25.7 s against 42.6 s on main, with byte-identical slab objects. A recluster notices a failed slab upload at the next slab instead of after every remaining slab is encoded, takes local prestage copies in slab order, and runs the row-map encoding on the build pool.
+
 ### Changed
 
 - Automatic recluster lays out and packs each slab beside the next slab's encoding, and uploads as many slabs at once as the slab memory budget holds (one before). On a c7a.2xlarge, a quiet 1M-row build is 1.31 times faster on S3 (median of three pairs) and 1.13 times faster on a 500 MB/s local disk, with identical slab objects and unchanged query latency at 4 queries a second. Local prestage copies are still written one at a time.

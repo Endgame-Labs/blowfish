@@ -34341,3 +34341,46 @@ Both binaries loaded the same frozen 300,000-row WAL (indexing off) and answered
 four at a time. Ordered IDs and `$dist` values matched in all 3,600 comparisons: 1,000 Euclidean strong
 (unit norm), 1,000 Euclidean strong (non-unit), 600 cosine strong, and 1,000 Euclidean eventual (which scans
 20,000 rows).
+
+## Round RC3c — Review fixes for the recluster slab loop (EC2, short check)
+
+The independent durability review of RC3b said ship, and asked for these fixes. No setting, environment variable, or
+format changed.
+
+- **Budget floor, dimension-aware.** At `[1024]f16`, an upload charges 4,448 bytes a row and an encoding 9,776, so at
+  full-size slabs the next encoding waited for the whole previous upload (main overlapped them). One upload in flight
+  now never holds back the next encoding (main's overlap as a floor; the budget limits only a second upload and
+  beyond), and the encoding charge is the reference 12,000 bytes a row scaled by this build's blob row, so it no
+  longer saturates to zero at about 3,000 f32 dimensions. At the reference width the numbers are unchanged.
+- **Multipart uploads** abort on error and when dropped (a failed part, a cancelled build); the completing request
+  runs detached. Operators are told to add an `AbortIncompleteMultipartUpload` rule as a backstop for a crash.
+- **Early failure:** finished uploads are reaped every slab, so a failed upload stops the loop at the next slab.
+- **Prestage turns** go in source order (a ticket per slab), so `rows_after` assumes the right order. The row map
+  (`membership` and its sparse encoding) runs on the build pool.
+- **Tests:** a panicking upload, the next slab encoding while an upload is held (slabs near the cap), cancelling
+  cuts off an upload that is provably in flight (a gate each upload task holds), an early failure stops the loop, the
+  budget at 1,024, 4,096, and 8,192 dimensions, multipart abort on a failed part and on cancel, and the upper
+  bound on orphans restored. Not done: an old-versus-new layout bytes unit test (the RC3b transform test and the S3
+  byte-compare below cover it) and a unit test of the prestage turn order.
+
+**Measurement** (one on-demand `c7a.2xlarge`, us-west-2, about 1.5 hours, roughly $0.55; same method as RC3b; S3
+store, 1M NQ rows, 32 slabs, 12 GB cgroup, CPUs 0-5). Main against the candidate, ABBA:
+
+| Run | Build (s) |
+|---|---:|
+| main (warm-up) | 47.0 |
+| main | 41.2 |
+| candidate | 24.7 |
+| candidate | 26.6 |
+| main | 44.0 |
+
+Ratio 1.66x (pairs 1.67x and 1.65x), above the 1.3x seen before; main was slower here than in RC3 (about 34 s),
+probably S3 variance on this host, so read it as "at least as good as before".
+
+**Byte-compare:** all 65 objects of one build per arm (32 ANN files, 32 row maps, 1 coarse file) match in name
+(job id and uuid normalized), size, and sha256, with bytes 8-23 of each object zeroed (a random write id sits there
+on S3 too; I did not check that nothing else in those 16 bytes varies).
+
+**Not measured:** the max-size-slab case. At 1M rows the largest coarse cell is 53,390 rows and the smallest allowed
+cap is 50,000, so slabs cannot fill the maximum; it needs the full 2.68M-row corpus. The floor is covered by the held-upload
+test and the budget unit test, not by a timing.
