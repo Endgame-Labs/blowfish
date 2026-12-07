@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.151] - 2026-12-07
+
 ### Changed
 
 - Automatic recluster uses spare cores for independent batches while no query, write, or index pass is running, and keeps one core clear for queries. Batches are sized to hold a helper for at most 262 microseconds, so a light query load sees about the same p90 as before (2.8 vs 2.5 ms at 4 q/s). On a six-core, 1M-row NQ run, the median quiet build fell from 37.2 to 30.4 seconds, the saturated build from 63.0 to 57.1 seconds, and a bulk load into another namespace ingested no slower (24.1 vs 20.7 thousand rows/s, median of two). A machine with no spare core (two cores) keeps main's large batches and builds as fast as main. No setting and no format change.
@@ -1086,7 +1088,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.150...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.151...HEAD
+[0.1.151]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.151
 [0.1.150]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.150
 [0.1.149]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.149
 [0.1.148]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.148
