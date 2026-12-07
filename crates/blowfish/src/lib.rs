@@ -657,20 +657,12 @@ async fn charge_write_body(
         .extensions
         .get::<MatchedPath>()
         .is_some_and(|path| path.as_str() == "/v1/namespaces/{ns}");
-    let owner = budget.owner((
-        parts.extensions.get::<Principal>().map(Principal::id),
-        parts.headers.get("x-blowfish-project"),
-        parts.uri.path(),
-        exact,
-        parts.headers.get("idempotency-key"),
-    ));
     let expect_continue = matches!(parts.version, Version::HTTP_10 | Version::HTTP_11)
         && parts
             .headers
             .get(header::EXPECT)
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     let upload = body_budget::Upload {
-        owner,
         exact,
         expect_continue,
         legacy,

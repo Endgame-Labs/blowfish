@@ -25,20 +25,24 @@ async fn server() -> (axum::Router, Arc<BodyBudget>) {
 }
 
 async fn server_with_limit(limit: usize) -> (axum::Router, Arc<BodyBudget>) {
-    let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+    server_with_store(test_store().await, limit, None).await
+}
+
+async fn test_store() -> bf_storage::Storage {
+    bf_storage::Storage::open(&bf_storage::StorageConfig {
         url: "memory://".into(),
         ..Default::default()
     })
     .await
-    .unwrap();
-    server_with_store(store, limit).await
+    .unwrap()
 }
 
 async fn server_with_store(
     store: bf_storage::Storage,
     limit: usize,
+    key: Option<&str>,
 ) -> (axum::Router, Arc<BodyBudget>) {
-    let keys = KeyStore::from_storage(store.clone(), None, Duration::from_secs(5))
+    let keys = KeyStore::from_storage(store.clone(), key, Duration::from_secs(5))
         .await
         .unwrap();
     let engine = Engine::with_config(
@@ -49,7 +53,15 @@ async fn server_with_store(
             ..Default::default()
         },
     );
-    let state = app_state(engine, keys, ServerOptions::default(), limit);
+    let state = app_state(
+        engine,
+        keys,
+        ServerOptions {
+            auth_enabled: key.is_some(),
+            ..Default::default()
+        },
+        limit,
+    );
     let budget = state.write_bodies.clone();
     (app(state), budget)
 }
@@ -211,7 +223,7 @@ async fn gzip_and_chunked_uploads_charge_decoded_bytes() {
 
     let (address, stop, serving) = listen(app.clone()).await;
     for limited in [true, false] {
-        let held = limited.then(|| budget.reserve(3 * budget.capacity / 4, None).unwrap());
+        let held = limited.then(|| hold(&budget, 3 * budget.capacity / 4));
         let expected = if limited {
             StatusCode::TOO_MANY_REQUESTS
         } else {
@@ -320,7 +332,7 @@ async fn a_body_larger_than_the_reserve_is_admitted_alone() {
 #[tokio::test]
 async fn declared_body_larger_than_socket_buffers_receives_a_429() {
     let (app, budget) = server_with_limit(16 << 20).await;
-    let _held = budget.reserve(budget.capacity, None).unwrap();
+    let _held = hold(&budget, budget.capacity);
     let (address, stop, serving) = listen(app).await;
     let response = reqwest::Client::builder()
         .http1_only()
@@ -349,7 +361,7 @@ async fn midstream_refusals_drain_large_chunked_and_gzip_uploads() {
     gzip.write_all(&raw).unwrap();
     let gzip = gzip.finish().unwrap();
     for compressed in [false, true] {
-        let _held = budget.reserve(3 * budget.capacity / 4, None).unwrap();
+        let _held = hold(&budget, 3 * budget.capacity / 4);
         let headers = if compressed {
             format!(
                 "Content-Encoding: gzip\r\nContent-Length: {}\r\n",
@@ -386,7 +398,7 @@ async fn midstream_refusals_drain_large_chunked_and_gzip_uploads() {
         .await
         .unwrap();
         // Exercise the second encoding from a fresh turn.
-        *budget.next_large.lock().unwrap() = None;
+        *budget.claim.lock().unwrap() = None;
     }
     stop.send(()).unwrap();
     serving.await.unwrap();
@@ -404,61 +416,139 @@ async fn send_write(app: &axum::Router, namespace: &str, raw: Vec<u8>) -> Respon
         .unwrap()
 }
 
-#[tokio::test]
+fn hold(budget: &BodyBudget, units: usize) -> OwnedSemaphorePermit {
+    budget.reserve(units, 0, Admission::Write).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_exclusive_write_gets_the_next_turn_under_steady_small_load() {
     let (app, budget) = server().await;
-    let first_small = budget.reserve(1, None).unwrap();
-    let oversized = payload(BUDGET as usize + 1);
-    let first = send_write(&app, "large", oversized.clone()).await;
-    assert_eq!(first.status(), StatusCode::TOO_MANY_REQUESTS);
-    for _ in 0..8 {
+    let mut held = Some(hold(&budget, 1));
+    let mut oversized = payload(BUDGET as usize + 1);
+    let mut retries = 0;
+    loop {
+        // A small write arrives before every attempt. Once the first large
+        // refusal records the claim, small commits cannot refill the reserve.
         let small = send_write(&app, "small", payload(128)).await;
-        assert_eq!(small.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_ne!(
-            small.headers()["retry-after-ms"],
-            first.headers()["retry-after-ms"]
-        );
-    }
-    drop(first_small);
-    // New small requests keep arriving between attempts. None can take the last
-    // permit the claimant needs, even after prior traffic has drained.
-    for _ in 0..8 {
         assert_eq!(
-            send_write(&app, "small", payload(128)).await.status(),
-            StatusCode::TOO_MANY_REQUESTS
+            small.status(),
+            if retries == 0 {
+                StatusCode::OK
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            },
         );
+        let response = send_write(&app, "large", oversized.clone()).await;
+        if response.status() == StatusCode::OK {
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        retries += 1;
+        assert!(retries <= 2);
+        assert_ne!(
+            small.headers().get("retry-after-ms"),
+            response.headers().get("retry-after-ms")
+        );
+        if retries == 2 {
+            drop(held.take());
+            // The turn depends on size, so a different body can take it.
+            oversized[33] = b'b';
+        }
+        tokio::time::advance(Duration::from_millis(250)).await;
     }
-    let mut another = oversized.clone();
-    another[33] = b'b';
-    assert_eq!(
-        send_write(&app, "large", another).await.status(),
-        StatusCode::TOO_MANY_REQUESTS,
-        "a competing upload has the same route, length, and principal"
-    );
-    assert_eq!(
-        send_write(&app, "large", oversized).await.status(),
-        StatusCode::OK
-    );
+    assert_eq!(retries, 2);
+    assert!(budget.claim.lock().unwrap().is_none());
     assert_eq!(
         send_write(&app, "small", payload(128)).await.status(),
         StatusCode::OK
     );
 }
 
+async fn send_gzip(app: &axum::Router, raw: &[u8]) -> Response {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw).unwrap();
+    let compressed = encoder.finish().unwrap();
+    app.clone()
+        .oneshot(
+            write("shared")
+                .header("authorization", "Bearer same-principal")
+                .header("content-encoding", "gzip")
+                .header("content-length", compressed.len())
+                .body(Body::from(compressed))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
 #[tokio::test(start_paused = true)]
-async fn an_abandoned_turn_expires() {
+async fn a_same_route_gzip_write_fits_beside_an_unrelated_claim() {
+    let (app, budget) =
+        server_with_store(test_store().await, BODY_LIMIT, Some("same-principal")).await;
+    let held = hold(&budget, 85);
+    let large = payload(13 << 10);
+    let small = payload(128);
+    assert_eq!(
+        send_gzip(&app, &large).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let claim = budget.claim.lock().unwrap().unwrap();
+    assert!(claim.units > budget.capacity / 2);
+    let small_charge = budget.units(shape::working_set(&small, small.len(), false));
+    assert!(claim.units + small_charge < budget.capacity);
+    assert_eq!(
+        send_gzip(&app, &small).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(held);
+    assert_eq!(send_gzip(&app, &small).await.status(), StatusCode::OK);
+    assert_eq!(budget.claim.lock().unwrap().unwrap().units, claim.units);
+    assert_eq!(send_gzip(&app, &large).await.status(), StatusCode::OK);
+    assert!(budget.claim.lock().unwrap().is_none());
+    assert_eq!(send_gzip(&app, &small).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_chunked_retry_can_take_the_claim_with_different_frames() {
     let (app, budget) = server().await;
-    let held = budget.reserve(1, None).unwrap();
+    let held = hold(&budget, 85);
+    let raw = payload(13 << 10);
+    let frames = raw
+        .chunks(7 << 10)
+        .map(|chunk| Ok::<_, Infallible>(Bytes::copy_from_slice(chunk)))
+        .collect::<Vec<_>>();
+    let response = app
+        .clone()
+        .oneshot(
+            write("shared")
+                .body(Body::from_stream(stream::iter(frames)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let claim = budget.claim.lock().unwrap().unwrap();
+    assert_eq!(
+        claim.units,
+        budget.units(shape::working_set(&raw, raw.len(), false))
+    );
+    drop(held);
+    let response = app
+        .oneshot(write("shared").body(Body::from(raw)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(budget.claim.lock().unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_turn_expires_even_with_repeated_small_refusals() {
+    let (app, budget) = server().await;
+    let held = hold(&budget, 1);
     let large = send_write(&app, "large", payload(BUDGET as usize + 1)).await;
     assert_eq!(large.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(held);
-    let hint = large.headers()["retry-after"]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let bound = Duration::from_secs(hint) * 4;
-    tokio::time::advance(bound - Duration::from_millis(1)).await;
+    tokio::time::advance(CLAIM_TTL - Duration::from_millis(1)).await;
     assert_eq!(
         send_write(&app, "small", payload(128)).await.status(),
         StatusCode::TOO_MANY_REQUESTS
@@ -481,7 +571,7 @@ async fn the_legacy_tree_has_its_own_memory_charge() {
     let packed = budget.units(shape::working_set(&raw, raw.len(), false));
     let legacy = budget.units(shape::working_set(&raw, raw.len(), true));
     assert!(legacy > packed);
-    let _held = budget.reserve(budget.capacity - packed, None).unwrap();
+    let held = hold(&budget, budget.capacity - packed);
     let response = app
         .clone()
         .oneshot(
@@ -494,6 +584,7 @@ async fn the_legacy_tree_has_its_own_memory_charge() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(held);
     assert_eq!(send_write(&app, "v2", raw).await.status(), StatusCode::OK);
 }
 
@@ -504,12 +595,17 @@ async fn writes_reserve_for_the_working_set_after_receiving_the_body() {
         .iter()
         .map(|id| format!(r#"{{"id":{id},"x":0,"y":1,"z":[]}}"#))
         .collect::<Vec<_>>();
+    let mut wide = serde_json::Map::from_iter([("id".into(), json!([0, 1, 2, 3, 4, 5, 6, 7]))]);
+    for column in 0..16 {
+        wide.insert(format!("attr_{column}"), json!([0, 0, 0, 0, 0, 0, 0, 0]));
+    }
     for raw in [
         format!(
             r#"{{"schema":{{"z":"[]int"}},"upsert_rows":[{}]}}"#,
             rows.join(",")
         ),
         format!(r#"{{"upsert_colu\u006dns":{{"id":[{}]}}}}"#, ids.join(",")),
+        json!({"upsert_columns": wide}).to_string(),
         format!(
             r#"{{"schema":{{"text":{{"type":"string","filterable":false}}}},
                 "upsert_rows":[{{"id":1,"text":"{}"}}]}}"#,
@@ -517,7 +613,7 @@ async fn writes_reserve_for_the_working_set_after_receiving_the_body() {
         ),
     ] {
         let (app, budget) = server().await;
-        let held = budget.reserve(3 * budget.capacity / 4, None).unwrap();
+        let held = hold(&budget, 3 * budget.capacity / 4);
         let raw = raw.into_bytes();
         let response = send_write(&app, "expanded", raw.clone()).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -530,7 +626,7 @@ async fn writes_reserve_for_the_working_set_after_receiving_the_body() {
 }
 
 #[tokio::test]
-async fn a_compact_upload_can_claim_a_large_turn_when_refused_at_receive() {
+async fn a_compact_upload_can_grow_its_claim_after_refusal_at_receive() {
     let (app, budget) = server().await;
     let ids = (0..48).map(|id| id.to_string()).collect::<Vec<_>>();
     let raw = format!(r#"{{"upsert_columns":{{"id":[{}]}}}}"#, ids.join(",")).into_bytes();
@@ -538,29 +634,30 @@ async fn a_compact_upload_can_claim_a_large_turn_when_refused_at_receive() {
     let expanded = budget.units(shape::working_set(&raw, raw.len(), false));
     assert!(receive < budget.capacity / 2);
     assert!(expanded > budget.capacity / 2);
-    let held = budget.reserve(budget.capacity, None).unwrap();
+    let full = hold(&budget, budget.capacity);
     assert_eq!(
         send_write(&app, "columns", raw.clone()).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    drop(held);
-    let claimed = budget.next_large.lock().unwrap().unwrap().units;
-    assert!(claimed >= expanded);
-    assert!(
-        budget
-            .reserve(budget.capacity - claimed + 1, None)
-            .is_none()
+    drop(full);
+    let partial = hold(&budget, budget.capacity - expanded + 1);
+    assert_eq!(
+        send_write(&app, "columns", raw.clone()).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
     );
+    drop(partial);
+    assert_eq!(budget.claim.lock().unwrap().unwrap().units, expanded);
     assert_eq!(
         send_write(&app, "columns", raw).await.status(),
         StatusCode::OK
     );
+    assert!(budget.claim.lock().unwrap().is_none());
 }
 
 #[tokio::test]
 async fn the_request_limit_applies_to_wire_and_decoded_bodies() {
     let (app, budget) = server().await;
-    let _full = budget.reserve(budget.capacity, None).unwrap();
+    let _full = hold(&budget, budget.capacity);
     let response = app
         .clone()
         .oneshot(
@@ -577,18 +674,24 @@ async fn the_request_limit_applies_to_wire_and_decoded_bodies() {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(&payload(BODY_LIMIT + 1)).unwrap();
     let gzip = encoder.finish().unwrap();
-    let response = app
-        .oneshot(
-            write("too-large")
-                .header("content-encoding", "gzip")
-                .header("content-length", gzip.len())
-                .body(Body::from(gzip))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(budget.permits.available_permits(), budget.capacity);
+    for full in [false, true] {
+        let held = full.then(|| hold(&budget, budget.capacity));
+        let response = app
+            .clone()
+            .oneshot(
+                write("too-large")
+                    .header("content-encoding", "gzip")
+                    .header("content-length", gzip.len())
+                    .body(Body::from(gzip.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(budget.claim.lock().unwrap().is_none());
+        drop(held);
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
+    }
 }
 
 mod queued {
@@ -680,7 +783,7 @@ mod queued {
         )
         .await
         .unwrap();
-        let (app, budget) = server_with_store(storage, BODY_LIMIT).await;
+        let (app, budget) = server_with_store(storage, BODY_LIMIT, None).await;
         (app, budget, gate)
     }
 

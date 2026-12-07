@@ -11,9 +11,7 @@ use axum::{
 };
 use bf_types::ApiError;
 use http_body_util::BodyExt;
-use sha2::{Digest, Sha256};
 use std::{
-    hash::{Hash, RandomState},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -32,6 +30,8 @@ const UNIT: usize = 1024;
 const RECEIVE_PER_BYTE: usize = 2;
 /// Bound silence between wire frames, including while decoding or discarding gzip uploads.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Four whole-second retry hints. Only a strictly larger refusal starts a new turn.
+const CLAIM_TTL: Duration = Duration::from_secs(4);
 
 /// Measure idle time between wire frames, before gzip can consume input without emitting data.
 pub(crate) async fn limit_idle(req: Request, next: Next) -> Response {
@@ -48,28 +48,24 @@ pub(crate) struct BodyBudget {
     permits: Arc<Semaphore>,
     capacity: usize,
     limit: usize,
-    owner_hash: RandomState,
-    next_large: Mutex<Option<Claim>>,
+    claim: Mutex<Option<Claim>>,
     retry_sequence: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
 struct Claim {
-    owner: Owner,
     units: usize,
     expires: TokioInstant,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Owner {
-    metadata: u64,
-    // Expect: 100-continue can refuse an upload before the client sends its bytes.
-    body: Option<[u8; 32]>,
+#[derive(PartialEq, Eq)]
+enum Admission {
+    Receive,
+    Write,
 }
 
-/// A retry's admission identity, derived from stable request metadata.
+/// Information needed to receive a decoded write body.
 pub(crate) struct Upload {
-    pub owner: u64,
     pub exact: Option<usize>,
     pub expect_continue: bool,
     pub legacy: bool,
@@ -91,19 +87,13 @@ impl BodyBudget {
             permits: Arc::new(Semaphore::new(capacity)),
             capacity,
             limit,
-            owner_hash: RandomState::new(),
-            next_large: Mutex::new(None),
+            claim: Mutex::new(None),
             retry_sequence: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn limit(&self) -> usize {
         self.limit
-    }
-
-    pub(crate) fn owner(&self, metadata: impl Hash) -> u64 {
-        use std::hash::BuildHasher as _;
-        self.owner_hash.hash_one(metadata)
     }
 
     fn check_size(&self, size: usize) -> Result<(), HttpError> {
@@ -119,63 +109,37 @@ impl BodyBudget {
         bytes.div_ceil(UNIT).clamp(1, self.capacity)
     }
 
-    fn reserve(
-        &self,
-        units: usize,
-        metadata: Option<u64>,
-    ) -> Option<(OwnedSemaphorePermit, Option<Owner>)> {
-        let mut next = self.next_large.lock().expect("large write claim");
-        expire(&mut next);
-        let claimant = next.as_ref().filter(|c| metadata == Some(c.owner.metadata));
-        let wanted = claimant.map_or(units, |c| units.max(c.units));
-        let permit = self.acquire(wanted, *next, claimant.map(|c| c.owner))?;
-        Some((permit, claimant.map(|c| c.owner)))
-    }
-
-    fn acquire(
-        &self,
-        units: usize,
-        next: Option<Claim>,
-        turn: Option<Owner>,
-    ) -> Option<OwnedSemaphorePermit> {
-        if next.is_some_and(|c| {
-            turn != Some(c.owner)
-                && units.saturating_add(c.units) > self.permits.available_permits()
-        }) {
+    fn reserve(&self, units: usize, held: usize, stage: Admission) -> Option<OwnedSemaphorePermit> {
+        let mut next = self.claim.lock().expect("large write claim");
+        let now = TokioInstant::now();
+        if next.is_some_and(|claim| claim.expires <= now) {
+            *next = None;
+        }
+        // Include the request's existing permits when deciding whether its full
+        // charge fits. Other requests cannot acquire permits during this check.
+        let free = self.permits.available_permits() + held;
+        if units > free {
+            if stage == Admission::Write {
+                remember_claim(&mut next, units, now);
+            }
             return None;
+        }
+        if let Some(claim) = *next {
+            if units < claim.units && free - units < claim.units {
+                // Before the body is available, its final charge is unknown. Once
+                // the claimed space has drained, let an upload reach sizing with
+                // its normal receive charge. Enforce the claim before parsing.
+                if stage == Admission::Write || free < claim.units {
+                    return None;
+                }
+            } else if stage == Admission::Write && units >= claim.units {
+                *next = None;
+            }
         }
         self.permits
             .clone()
-            .try_acquire_many_owned(units as u32)
+            .try_acquire_many_owned(units.saturating_sub(held) as u32)
             .ok()
-    }
-
-    fn claim(&self, owner: Owner, units: usize, retry_ms: u64, turn: Option<Owner>) {
-        if units <= self.capacity / 2 {
-            return;
-        }
-        let mut next = self.next_large.lock().expect("large write claim");
-        expire(&mut next);
-        if next
-            .as_ref()
-            .is_none_or(|claim| claim.owner == owner || turn == Some(claim.owner))
-        {
-            // Allow four whole-second retry hints so clients using either header get a turn.
-            let retry = Duration::from_secs(retry_ms.div_ceil(1000));
-            let units = next.as_ref().map_or(units, |c| units.max(c.units));
-            *next = Some(Claim {
-                owner,
-                units,
-                expires: TokioInstant::now() + retry * 4,
-            });
-        }
-    }
-
-    fn take_turn(&self, turn: Owner) {
-        let mut next = self.next_large.lock().expect("large write claim");
-        if next.as_ref().is_some_and(|claim| claim.owner == turn) {
-            *next = None;
-        }
     }
 
     fn retry_ms(&self) -> u64 {
@@ -190,23 +154,18 @@ impl BodyBudget {
     async fn refuse(
         &self,
         mut body: Body,
-        upload: &Upload,
-        prefix: Option<DiscardedBody>,
+        units: usize,
+        mut size: usize,
+        skip_upload: bool,
     ) -> HttpError {
-        let retry_ms = self.retry_ms();
-        let mut owner = Owner {
-            metadata: upload.owner,
-            body: None,
-        };
         // Polling a fresh Expect request would tell the client to send an upload we
         // already refused. Everyone else needs the body consumed before the final status.
-        let estimate = if prefix.is_some() || !upload.expect_continue {
-            let mut discard = prefix.unwrap_or_default();
+        if !skip_upload {
             loop {
                 match next_data(&mut body).await {
                     Ok(Some(data)) => {
-                        discard.add(&data);
-                        if let Err(error) = self.check_size(discard.size) {
+                        size = size.saturating_add(data.len());
+                        if let Err(error) = self.check_size(size) {
                             return error;
                         }
                     }
@@ -214,17 +173,16 @@ impl BodyBudget {
                     Err(error) => return error,
                 }
             }
-            // A compact body can expand into an exclusive write. Estimate even when the
-            // upload was refused at its smaller receive charge, so that case gets a turn.
-            owner.body = Some(discard.hash.finalize().into());
-            discard
-                .shape
-                .working_set(discard.size, discard.size, upload.legacy, None)
-        } else {
-            shape::minimum_working_set(upload.exact.unwrap_or_default())
-        };
-        self.claim(owner, self.units(estimate), retry_ms, None);
-        exhausted(retry_ms)
+        }
+        // The exact structural charge is only known when the body is buffered.
+        // The decoded byte floor also accounts for uploads refused early in receipt.
+        let units = units.max(self.units(shape::minimum_working_set(size)));
+        remember_claim(
+            &mut self.claim.lock().expect("large write claim"),
+            units,
+            TokioInstant::now(),
+        );
+        exhausted(self.retry_ms())
     }
 
     /// Read decoded bytes without waiting for space. A refused upload is discarded frame
@@ -239,8 +197,15 @@ impl BodyBudget {
         let declared = exact.unwrap_or_default();
         self.check_size(declared)?;
         let units = self.units(declared.saturating_mul(RECEIVE_PER_BYTE));
-        let Some((mut charge, turn)) = self.reserve(units, Some(upload.owner)) else {
-            return Err(self.refuse(body, &upload, None).await);
+        let Some(mut charge) = self.reserve(units, 0, Admission::Receive) else {
+            return Err(self
+                .refuse(
+                    body,
+                    units,
+                    if upload.expect_continue { declared } else { 0 },
+                    upload.expect_continue,
+                )
+                .await);
         };
         let mut chunk = match next_data(&mut body).await? {
             Some(data) if exact == Some(data.len()) => {
@@ -248,7 +213,7 @@ impl BodyBudget {
                     return Err(length_mismatch());
                 }
                 let reservation =
-                    self.finish_receiving(charge, turn, &upload, &data, data.len())?;
+                    self.finish_receiving(charge, upload.legacy, &data, data.len())?;
                 return Ok((data, ReceiveTime(start.elapsed()), reservation));
             }
             chunk => chunk,
@@ -263,15 +228,11 @@ impl BodyBudget {
                 }
             } else {
                 self.check_size(size)?;
-                if !self.grow(&mut bytes, &mut charge, size, turn) {
-                    // Hash the received prefix before dropping its buffer and reservation.
-                    let mut prefix = DiscardedBody::default();
-                    prefix.add(&bytes);
-                    prefix.add(&data);
+                if let Err(units) = self.grow(&mut bytes, &mut charge, size) {
                     drop(bytes);
                     drop(data);
                     drop(charge);
-                    return Err(self.refuse(body, &upload, Some(prefix)).await);
+                    return Err(self.refuse(body, units, size, false).await);
                 }
             }
             bytes.extend_from_slice(&data);
@@ -281,7 +242,12 @@ impl BodyBudget {
         if exact.is_some_and(|declared| declared != bytes.len()) {
             return Err(length_mismatch());
         }
-        let reservation = self.finish_receiving(charge, turn, &upload, &bytes, bytes.capacity())?;
+        if exact.is_none() {
+            // Frame sizes can change on retry. Release buffer slack so the final
+            // charge depends on the decoded body. The receive charge covers a copy.
+            bytes.shrink_to_fit();
+        }
+        let reservation = self.finish_receiving(charge, upload.legacy, &bytes, bytes.capacity())?;
         Ok((
             Bytes::from(bytes),
             ReceiveTime(start.elapsed()),
@@ -292,36 +258,17 @@ impl BodyBudget {
     fn finish_receiving(
         &self,
         mut charge: OwnedSemaphorePermit,
-        turn: Option<Owner>,
-        upload: &Upload,
+        legacy: bool,
         bytes: &[u8],
         capacity: usize,
     ) -> Result<Reservation, HttpError> {
-        let estimate = shape::working_set(bytes, capacity, upload.legacy);
-        let expected = turn.and_then(|turn| turn.body);
-        let digest = expected.map(|_| <[u8; 32]>::from(Sha256::digest(bytes)));
-        if expected != digest {
-            return Err(exhausted(self.retry_ms()));
-        }
-        if !self.try_grow(&mut charge, estimate, turn) {
-            let retry_ms = self.retry_ms();
-            let units = self.units(estimate);
-            if units > self.capacity / 2 {
-                let owner = Owner {
-                    metadata: upload.owner,
-                    body: Some(digest.unwrap_or_else(|| Sha256::digest(bytes).into())),
-                };
-                self.claim(owner, units, retry_ms, turn);
-            }
-            return Err(exhausted(retry_ms));
-        }
-        if let Some(turn) = turn {
-            self.take_turn(turn);
-        }
-        // A discarded columnar upload used an upper bound on its row count. Now
-        // that the ID column is available, return any excess from that reservation.
-        let excess = charge.num_permits().saturating_sub(self.units(estimate));
-        drop(charge.split(excess));
+        let units = self.units(shape::working_set(bytes, capacity, legacy));
+        let held = charge.num_permits();
+        let extra = self
+            .reserve(units, held, Admission::Write)
+            .ok_or_else(|| exhausted(self.retry_ms()))?;
+        charge.merge(extra);
+        drop(charge.split(held.saturating_sub(units)));
         Ok(Reservation(Arc::new(charge)))
     }
 
@@ -330,8 +277,7 @@ impl BodyBudget {
         bytes: &mut Vec<u8>,
         charge: &mut OwnedSemaphorePermit,
         size: usize,
-        turn: Option<Owner>,
-    ) -> bool {
+    ) -> Result<(), usize> {
         let current = bytes.capacity();
         let needed = size.max(current);
         // A speculative buffer allocation must not enter exclusive admission when the
@@ -353,61 +299,38 @@ impl BodyBudget {
         };
         // During a growth copy, the old capacity is smaller than the new decoded size.
         // The working-set share covers that transient allocation before parsing starts.
-        let capacity = if self.try_grow(charge, preferred.saturating_add(working_set), turn) {
-            preferred
-        } else if preferred != needed
-            && self.try_grow(charge, needed.saturating_add(working_set), turn)
+        let held = charge.num_permits();
+        let required = self.units(needed.saturating_add(working_set));
+        let preferred_units = self.units(preferred.saturating_add(working_set));
+        let (capacity, permit) = if preferred_units <= held {
+            (preferred, None)
+        } else if let Some(permit) = self.reserve(preferred_units, held, Admission::Receive) {
+            (preferred, Some(permit))
+        } else if required <= held {
+            (needed, None)
+        } else if required != preferred_units
+            && let Some(permit) = self.reserve(required, held, Admission::Receive)
         {
-            needed
+            (needed, Some(permit))
         } else {
-            return false;
+            return Err(required);
         };
+        if let Some(permit) = permit {
+            charge.merge(permit);
+        }
         if capacity > current {
             bytes.reserve_exact(capacity - bytes.len());
         }
-        true
-    }
-
-    fn try_grow(
-        &self,
-        charge: &mut OwnedSemaphorePermit,
-        bytes: usize,
-        turn: Option<Owner>,
-    ) -> bool {
-        let growth = self.units(bytes).saturating_sub(charge.num_permits());
-        if growth > 0 {
-            let mut next = self.next_large.lock().expect("large write claim");
-            expire(&mut next);
-            let Some(permit) = self.acquire(growth, *next, turn) else {
-                return false;
-            };
-            charge.merge(permit);
-        }
-        true
+        Ok(())
     }
 }
 
-#[derive(Default)]
-struct DiscardedBody {
-    size: usize,
-    hash: Sha256,
-    shape: shape::Shape,
-}
-
-impl DiscardedBody {
-    fn add(&mut self, bytes: &[u8]) {
-        self.size = self.size.saturating_add(bytes.len());
-        self.hash.update(bytes);
-        self.shape.add(bytes);
-    }
-}
-
-fn expire(next: &mut Option<Claim>) {
-    if next
-        .as_ref()
-        .is_some_and(|c| c.expires <= TokioInstant::now())
-    {
-        *next = None;
+fn remember_claim(next: &mut Option<Claim>, units: usize, now: TokioInstant) {
+    if next.is_none_or(|claim| units > claim.units || claim.expires <= now) {
+        *next = Some(Claim {
+            units,
+            expires: now + CLAIM_TTL,
+        });
     }
 }
 
