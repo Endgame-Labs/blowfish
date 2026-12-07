@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.148] - 2026-12-06
+
 ### Fixed
 
 - Namespace writes share a memory reserve that covers decoded input, each entry and key in expanded columnar rows, and commit. An oversized write can take the reserve exclusively within the existing 512 MiB request limit. A refusal sets an expiring claim by size, and any write large enough to use the claimed space can take the turn. Competing writes that would use the claimed space receive HTTP 429 with a varying retry hint. The server discards the body before returning 429 for clients already sending it. Queued and asynchronous writes retain their reservation through commit, and 60 seconds of silence between upload frames returns HTTP 408.
@@ -1069,7 +1071,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.147...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.148...HEAD
+[0.1.148]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.148
 [0.1.147]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.147
 [0.1.146]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.146
 [0.1.145]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.145
