@@ -32936,3 +32936,54 @@ run reversed the order in which the two servers started.
 
 Every timed query returned identical ordered rows. The server execution median was the
 same for both builds in each run and mode.
+
+## Round RC1 — Recluster on every core at idle priority
+
+**Verdict: not merged.** Running the recluster pool on every core makes a quiet recluster 1.2× to 1.35× faster, with the same output.
+But under 16 saturating query clients the recluster takes 1.14× to 1.27× longer than main (and 6× longer if every worker is idle priority). No code ships; the two candidate diffs are described below.
+
+**Setup.** Release builds of main (v0.1.147, `9ab238f`) and the candidate, a local `file://` store, the server pinned to CPUs 0 to 5 (so `available_parallelism` is 6 and main's pool is 3 threads), and the clients pinned to CPUs 6 and 7. The load is IG1's: the first 1,000,000 NQ rows (`[1024]f16`, cosine, vectors only), `bench/nq/load.py`, and a 4 q/s eventual query loop throughout. The saturated runs start 16 client processes (eventual, `top_k` 10) the moment the load ends and keep them running until the recluster installs, so q/s, p50, and p90 are over the recluster window. Runs were interleaved A B B A, and every run starts from an empty store.
+
+The shared VM was not usable for timing (load average 10 to 25 from other workers' builds, which beat `SCHED_IDLE` threads and nice 19 alike), so the paired numbers come from two dedicated EC2 hosts in us-west-2, one run at a time: a `c7i.2xlarge` (Xeon 8488C, 2 threads per core, so the server's 6 vCPUs are only 4 physical cores) and a `c7a.2xlarge` (EPYC 9R14, one thread per core). About 1.5 hours each, roughly $1 in all.
+
+**Candidates.**
+- **All idle.** A pool of `cores` workers, every one at `SCHED_IDLE` plus nice 19 through `warm_graph::background_priority` (made `pub(crate)`).
+- **Split.** A pool of `cores` workers where the first `cores / 2` stay at normal priority (main's guaranteed share) and the rest run at idle priority. This is the coordinator's design.
+
+Both are about 10 lines in `recluster.rs::pool()`. Tests would build the pool at normal priority and the existing `warm_graph` test would keep asserting the helper's priority.
+
+**Quiet recluster, 1M rows (seconds from the recluster build metric; wall from the load's end to install, which adds 3 to 7 s).**
+
+| Host | Main | Split | Speedup (build / wall) |
+|---|---|---|---|
+| c7a, real cores (4 runs main, 3 split) | 39.95, 41.14, 40.28, 40.59 (median 40.4 s); wall 43.4 to 47.5 | 30.06, 30.16, 29.95 (median 30.1 s); wall 32.3 to 35.4 | **1.34× / 1.27×** |
+| c7i, SMT (2 runs each) | 42.6, 41.7 (wall 45.5, 48.6) | 37.7, 36.7 (wall 40.5, 39.5) | 1.12× / 1.18× |
+
+On the shared VM (noise: load average 8 to 16) the first pair was 55.1 s on main and 35.9 s all idle, but later runs of either binary ranged from 54 to 67 s, so I do not use them. The SMT host gets less because the three extra workers share physical cores with the first three, and because the `upload` and `spill_random_read` stages do not speed up (they are bandwidth and I/O bound and overlap the compute stages).
+
+**Saturated: 16 clients during the recluster (same A B B A).**
+
+| Host | Main recluster (s) | Split recluster (s) | Main q/s (p50 / p90 ms) | Split q/s (p50 / p90 ms) |
+|---|---|---|---|---|
+| c7a | 69.5, 61.2 (wall 72.2, 70.2) | 83.4, 85.9 (wall 85.5, 94.8) | 941, 975 (16.0 / 23.2) | 1,041, 1,083 (14.4 / 22.0, 13.8 / 21.6) |
+| c7i | 76.3, 77.7 (wall 80.4, 80.5) | 84.5, 90.7 (wall 88.7, 93.9) | 776, 782 (19.9 / 27.9) | 811, 852 (18.8 / 28.1, 17.9 / 26.3) |
+| Shared VM, all-idle pool in the split columns (one run) | 104.9 (wall 117) | 685.8 (wall 689) | 432 (34.6 / 51.6) | 514 (29.4 / 43.3) |
+
+- **Foreground** is better than main in every pair: 1.07× to 1.11× q/s with the split, 1.19× with all idle, and lower p50 and p90. The 0.97× bar is met.
+- **Starvation.** With every worker idle, the recluster still finished, but took 689 s against 117 s on main, with the VM at saturation, so queries stay on the slower pre-recluster path for six more minutes. I did not add a knob.
+- **The split is also slower than main under saturation**, by 14 percent (c7i) to 27 percent (c7a) on wall time, outside the run-to-run spread (main's two c7i runs differ by 0.1 s). The three normal workers should give main's share, so I think the cause is stragglers: rayon lets an idle-priority worker steal a large chunk of a parallel loop, the worker then gets almost no CPU, and the loop's join waits for that chunk. This is a design limit of idle workers in a shared rayon pool. A fix would have to keep idle workers from taking chunks, for example a separate pool that only runs whole independent slabs, and I did not try it.
+
+**Output identity.** To compare the same input, I loaded once, kept the segments, and reclustered three copies of that store on the c7i with main, the split binary, and main again. Every one of the 64 slab files (`ann` objects and their row maps) has the same size in all three, and each differs from main in exactly 16 bytes at offset 8: the build's random slab ID. Main against main differs in the same 16 bytes. So the split pool's output is the same as main's apart from the ID. Recall@10 against exact cosine top 10 on 300 queries was 0.955 to 0.964 for both binaries, but that varies the same way between two main runs (0.9587, 0.9603, 0.9617, 0.9633, 0.963), because each load slices its segments differently, so it says nothing about the pool.
+
+**Bars.**
+- Quiet at least 1.30×: met on real cores by build time (1.34×; 1.27× by wall time), not on SMT hosts (1.12× to 1.18×).
+- Saturated recluster time no worse than main: **not met** (+14 percent to +27 percent).
+- Foreground q/s at least 0.97×: met (1.07× to 1.11×).
+- Identical outputs: met, apart from the random slab ID.
+
+**Options for Kyle.**
+- **A. Leave it.** Main's half-cores normal-priority pool stays.
+- **B. Ship the split anyway:** 1.3× faster recluster on an idle server, 7 to 11 percent more foreground q/s while reclustering, and a recluster that takes 14 to 27 percent longer under saturation.
+- **C. Try the idle workers as a separate pool** that takes whole slabs only (no chunk stealing). It might get the quiet speedup without the straggler cost, and it needs its own round.
+
+Raw material (not kept): the run directories on the two EC2 hosts and `.scratch/rc1/drive.py`, `det.py`, and `abba.sh`.
