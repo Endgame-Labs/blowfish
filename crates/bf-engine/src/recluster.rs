@@ -16,8 +16,9 @@
 //!
 //! The build runs as the automatic recluster's job (`auto_recluster.rs`): it reads a manifest
 //! snapshot, claims nothing, and hands the finished tier to the indexer, which installs it in its
-//! next fenced publication. It runs on a pool of half the cores, and between slabs it waits while
-//! the indexer flushes or compacts.
+//! next fenced publication. Half the cores process work throughout the build, and the rest can
+//! help with independent batches between queries. Between slabs the build waits while the
+//! indexer flushes or compacts.
 use crate::{
     Engine, ann_dir,
     auto_recluster::{Job, Kind, Target},
@@ -31,10 +32,13 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 mod assignment;
+mod elastic;
 #[cfg(test)]
 mod experiment;
 mod math;
 pub(crate) mod spill;
+
+pub(crate) use elastic::wake_elastic_workers;
 
 /// Wall time within one build stage. Concurrent uploads overlap CPU stages; aggregate I/O times
 /// across workers are service time, so neither is added to the total build's wall time.
@@ -113,7 +117,7 @@ pub(crate) struct Built {
     pub prestage: Option<crate::local_ann::Prestage>,
 }
 
-/// The pool builds run on: half the cores (at least one), so queries keep the rest.
+/// The guaranteed build pool uses half the available cores, with a minimum of one worker.
 fn pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -442,9 +446,8 @@ impl Engine {
                 });
                 let _assignment = Stage::new("coarse_assignment");
                 let packed = math::Centers::new(centers.iter().map(Vec::as_slice));
-                let assignment: Vec<u16> = present
-                    .par_chunks(128)
-                    .map_init(Vec::new, |buf, ids| {
+                let assignment =
+                    elastic::map_chunks(&present, ROW_BATCH, Vec::new, |buf, _, ids| {
                         if stop.stopping() {
                             return None;
                         }
@@ -457,18 +460,15 @@ impl Engine {
                                 .map(|c| c as u16)
                                 .collect::<Vec<_>>(),
                         )
-                    })
-                    .while_some()
-                    .flatten_iter()
-                    .collect();
+                    })?;
                 if stop.stopping() {
                     return None;
                 }
                 let mut cell_rows: Vec<Vec<u32>> = vec![Vec::new(); centers.len()];
-                for (g, c) in present.iter().zip(&assignment) {
-                    cell_rows[*c as usize].push(*g);
+                for (g, c) in present.iter().zip(assignment.into_iter().flatten()) {
+                    cell_rows[c as usize].push(*g);
                 }
-                Some((assignment.len(), cell_rows, centers))
+                Some((present.len(), cell_rows, centers))
             })
             .await?
             .ok_or_else(shutting_down)?
@@ -558,11 +558,7 @@ impl Engine {
                 let reading = Stage::new("spill_read");
                 // Rows stay packed at the stored precision (about 2 KB each at 1,024 dims in f16).
                 let mut data = vec![0u8; rows.len() * width];
-                for (g, chunk) in rows.iter().zip(data.chunks_exact_mut(width)) {
-                    spill
-                        .read_exact_at(chunk, u64::from(spill_offsets[*g as usize]) * width as u64)
-                        .map_err(segment::index_error)?;
-                }
+                read_slab(&spill, &spill_offsets, &rows, width, &mut data)?;
                 drop(reading);
                 let encoding = Stage::new("encoding");
                 let params = bf_vector::BuildParams {
@@ -821,6 +817,47 @@ type LeafGroups = (Vec<Vec<f32>>, Vec<Vec<u32>>);
 
 /// Rows compared with their candidate centers together (see `assign_leaves`).
 const ASSIGN_BLOCK: usize = 4;
+/// Use the coarse assignment kernel's row batch for the row reads and four-row scoring blocks
+/// that do not already have a matrix batch. The boundary is a multiple of the scoring width.
+const ROW_BATCH: usize = 128;
+
+/// Read disjoint batches directly into their final slots in the slab's packed vector buffer.
+fn read_slab(
+    spill: &std::fs::File,
+    offsets: &[u32],
+    rows: &[u32],
+    width: usize,
+    data: &mut [u8],
+) -> Result<(), ApiError> {
+    let batches: Vec<_> = rows
+        .chunks(ROW_BATCH)
+        .zip(
+            data.chunks_mut(ROW_BATCH * width)
+                .map(std::sync::Mutex::new),
+        )
+        .collect();
+    let reads = elastic::map_items(
+        &batches,
+        || (),
+        |(), (rows, bytes)| {
+            let mut bytes = bytes
+                .lock()
+                .expect("slab batch was not read by another worker");
+            Some(
+                rows.iter()
+                    .zip(bytes.chunks_exact_mut(width))
+                    .try_for_each(|(row, bytes)| {
+                        spill.read_exact_at(bytes, u64::from(offsets[*row as usize]) * width as u64)
+                    }),
+            )
+        },
+    )
+    .expect("slab reads cannot be cancelled");
+    reads
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .map_err(segment::index_error)
+}
 
 /// The leaf for a row whose norm-expansion distances to every candidate were non-finite (the
 /// expansion `|a|^2 + |b|^2 - 2ab` overflows to infinity or NaN once a squared norm passes
@@ -958,44 +995,45 @@ fn reassign_nearby(
         by_leaf[*l as usize].push(p as u32);
     }
     let norms: Vec<f32> = leaves.par_iter().map(|l| norm2(l)).collect();
-    let moved: Vec<Vec<(u32, u32)>> = by_leaf
-        .par_iter()
-        .zip(neighbors.par_iter())
+    let batches: Vec<_> = by_leaf
+        .iter()
+        .zip(neighbors)
         .enumerate()
-        .map_init(Vec::new, |buf, (leaf, (rows, near))| {
-            if stopping() {
-                return None;
-            }
-            let vectors: Vec<Vec<f32>> = rows
-                .iter()
-                .map(|p| read_row(present[*p as usize], buf))
-                .collect();
-            let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
-            let row_norms: Vec<f32> = vectors.iter().map(|v| norm2(v)).collect();
-            let d = block_distances(&refs, &row_norms, near.len(), |n| {
-                let j = near[n] as usize;
-                (leaves[j].as_slice(), norms[j])
-            });
-            let mut out = Vec::new();
-            for ((row, ds), vector) in rows.iter().zip(d).zip(&vectors) {
-                let mut best = (f32::INFINITY, u32::MAX);
-                for (x, j) in ds.iter().zip(near) {
-                    if *x < best.0 || (*x == best.0 && *j < best.1) {
-                        best = (*x, *j);
-                    }
-                }
-                if best.1 == u32::MAX {
-                    // Every distance was non-finite: keep the row's leaf unless an exact
-                    // distance finds a finite, nearer one.
-                    best.1 = exact_nearest(vector, leaves, near.iter().copied());
-                }
-                if best.1 != leaf as u32 {
-                    out.push((*row, best.1));
+        .flat_map(|(leaf, (rows, near))| rows.chunks(ROW_BATCH).map(move |rows| (leaf, rows, near)))
+        .collect();
+    let moved = elastic::map_items(&batches, Vec::new, |buf, &(leaf, rows, near)| {
+        if stopping() {
+            return None;
+        }
+        let vectors: Vec<Vec<f32>> = rows
+            .iter()
+            .map(|p| read_row(present[*p as usize], buf))
+            .collect();
+        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        let row_norms: Vec<f32> = vectors.iter().map(|v| norm2(v)).collect();
+        let d = block_distances(&refs, &row_norms, near.len(), |n| {
+            let j = near[n] as usize;
+            (leaves[j].as_slice(), norms[j])
+        });
+        let mut out = Vec::new();
+        for ((row, ds), vector) in rows.iter().zip(d).zip(&vectors) {
+            let mut best = (f32::INFINITY, u32::MAX);
+            for (x, j) in ds.iter().zip(near) {
+                if *x < best.0 || (*x == best.0 && *j < best.1) {
+                    best = (*x, *j);
                 }
             }
-            Some(out)
-        })
-        .collect::<Option<_>>()?;
+            if best.1 == u32::MAX {
+                // Every distance was non-finite: keep the row's leaf unless an exact
+                // distance finds a finite, nearer one.
+                best.1 = exact_nearest(vector, leaves, near.iter().copied());
+            }
+            if best.1 != leaf as u32 {
+                out.push((*row, best.1));
+            }
+        }
+        Some(out)
+    })?;
     let mut count = 0;
     for (p, l) in moved.into_iter().flatten() {
         leaf_of[p as usize] = l;
@@ -1217,32 +1255,42 @@ fn assign_leaves(
             (group, packed)
         };
         let nearest_group: Vec<u32> = if cache_neighbors {
-            let nearest_and_cells: Vec<_> = present
-                .par_iter()
-                .enumerate()
-                .map_init(Vec::new, |buf, (i, g)| {
+            let nearest_and_cells =
+                elastic::map_chunks(present, ROW_BATCH, Vec::new, |buf, batch, rows| {
                     if stopping() {
                         return None;
                     }
-                    let v = read_row(*g, buf);
-                    Some(nearest(&v, near_cells_cache.get().map(|cells| &cells[i])))
-                })
-                .collect::<Option<_>>()?;
-            let (nearest_group, cells): (Vec<_>, Vec<_>) = nearest_and_cells.into_iter().unzip();
+                    let cells = near_cells_cache.get();
+                    Some(
+                        rows.iter()
+                            .enumerate()
+                            .map(|(i, g)| {
+                                let v = read_row(*g, buf);
+                                nearest(&v, cells.map(|cells| &cells[batch * ROW_BATCH + i]))
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })?;
+            let (nearest_group, cells): (Vec<_>, Vec<_>) =
+                nearest_and_cells.into_iter().flatten().unzip();
             if near_cells_cache.get().is_none() {
                 let _ = near_cells_cache.set(cells);
             }
             nearest_group
         } else {
-            present
-                .par_iter()
-                .map_init(Vec::new, |buf, g| {
-                    if stopping() {
-                        return None;
-                    }
-                    Some(nearest(&read_row(*g, buf), None).0)
-                })
-                .collect::<Option<_>>()?
+            elastic::map_chunks(present, ROW_BATCH, Vec::new, |buf, _, rows| {
+                if stopping() {
+                    return None;
+                }
+                Some(
+                    rows.iter()
+                        .map(|g| nearest(&read_row(*g, buf), None).0)
+                        .collect::<Vec<_>>(),
+                )
+            })?
+            .into_iter()
+            .flatten()
+            .collect()
         };
         // A counting sort of row positions by nearest group.
         let mut starts = vec![0usize; group_count + 1];
@@ -1361,9 +1409,11 @@ fn assign_leaves(
         let reduced = native;
         let scorer =
             batched.then(|| assignment::Scorer::with_bf16(leaves, &leaf_norms, &groups, reduced));
-        let ordered: Vec<u32> = order
-            .par_chunks(if batched { batch_rows } else { ASSIGN_BLOCK })
-            .map_init(Vec::new, |buf, batch| {
+        let ordered = elastic::map_chunks(
+            &order,
+            if batched { batch_rows } else { ROW_BATCH },
+            Vec::new,
+            |buf, _, batch| {
                 let blocks: Vec<_> = batch
                     .chunks(ASSIGN_BLOCK)
                     .map(|block| route(buf, block))
@@ -1397,10 +1447,8 @@ fn assign_leaves(
                     }
                 }
                 Some(out)
-            })
-            .while_some()
-            .flatten_iter()
-            .collect();
+            },
+        )?;
         drop(score_stage);
         if profile {
             Stage::record(
@@ -1438,7 +1486,6 @@ fn assign_leaves(
                 total + verification
             );
         }
-        // `while_some` ends at the first block skipped for shutdown.
         if stopping() {
             return None;
         }
@@ -1447,7 +1494,7 @@ fn assign_leaves(
             compared.into_inner() as f64 / present.len().max(1) as f64
         );
         let mut leaf_of = vec![0u32; present.len()];
-        for (i, l) in order.iter().zip(ordered) {
+        for (i, l) in order.iter().zip(ordered.into_iter().flatten()) {
             leaf_of[*i as usize] = l;
         }
         #[cfg(test)]

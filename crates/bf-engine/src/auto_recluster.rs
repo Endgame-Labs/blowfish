@@ -1553,7 +1553,7 @@ pub(crate) async fn acquire(kind: Kind) -> Running {
 }
 
 /// Run `f` on drop.
-fn scopeguard(f: impl FnOnce()) -> impl Drop {
+pub(crate) fn scopeguard(f: impl FnOnce()) -> impl Drop {
     struct Guard<F: FnOnce()>(Option<F>);
     impl<F: FnOnce()> Drop for Guard<F> {
         fn drop(&mut self) {

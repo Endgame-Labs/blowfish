@@ -606,7 +606,9 @@ impl InFlight {
 }
 impl Drop for InFlight {
     fn drop(&mut self) {
-        QUERIES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if QUERIES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            recluster::wake_elastic_workers();
+        }
         let held = PERMITS_HELD[self.0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1;
         Self::publish(self.0, held);
     }

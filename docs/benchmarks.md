@@ -33474,3 +33474,79 @@ On the shared VM (noise: load average 8 to 16) the first pair was 55.1 s on main
 - **C. Try the idle workers as a separate pool** that takes whole slabs only (no chunk stealing). It might get the quiet speedup without the straggler cost, and it needs its own round.
 
 Raw material (not kept): the run directories on the two EC2 hosts and `.scratch/rc1/drive.py`, `det.py`, and `abba.sh`.
+
+## Round RC2 — Foreground-gated recluster workers (EC2)
+
+The candidate kept main's `(cores / 2).max(1)` Rayon workers and let the remaining normal-priority
+workers claim batches from an atomic cursor. A helper parks before claiming when the process's existing
+in-flight query count is positive. When the last query leaves that count, a condition variable wakes the
+helpers. The guaranteed workers can claim every remaining batch, and a helper always finishes its
+current batch before parking. A base and a delta share the extra workers across the process.
+
+Batch boundaries come from the existing kernels. Coarse and Lloyd training batches contain 128 rows.
+Row ordering, slab reads, and the scalar assignment and reassignment paths reuse the coarse batch size,
+which keeps the order and lanes of the four-row scoring kernel. BF16 scoring retains the existing
+2,048-row matrix batch. Each batch writes to its indexed output slot, and the caller consumes those
+slots in source order. Slab reads write directly to disjoint pieces of the packed slab, and the write
+and publication sequence stays in slab order. This round covers recluster.
+
+**Setup.** One on-demand `c7a.2xlarge` in us-west-2 with a local gp3-backed `file://` store. The
+server ran on CPUs 0–5, with one hardware thread per core. Clients ran on CPUs 6–7. Both builds used
+Rust 1.100.0 with release optimizations and `target-cpu=native`. Main was `a486349` (v0.1.149).
+The server binaries were built separately from the digest example, and their modification times were
+checked. Each fresh load used `bench/nq/load.py` with the first 1,000,000 NQ vectors, 1,024-dimensional
+cosine f16, 5,000 rows per write, and four writes in flight. A 4 q/s eventual ANN loop ran through
+ingest. For quiet runs it continued through install. For saturated runs 16 closed-loop eventual ANN
+clients took over at the end of the load. Queries asked for the top 10 and returned IDs and distances.
+Build time is the installed build metric. Wall time runs from the load's completion to install.
+Throughput and client latencies count requests completed within the build window. Each scenario ran in
+ABBA order on the same machine, with a fresh store per run. The one-minute load average at launch
+ranged from 3.57 to 13.27, including the preceding build or serving pass.
+
+| Arm | Quiet build (s) | Quiet wall (s) | Saturated build (s) | Saturated wall (s) | q/s | p50 (ms) | p90 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Main A1 | 39.05 | 43.01 | 56.87 | 63.74 | 1,769 | 8.41 | 13.31 |
+| Elastic B1 | 28.30 | 32.83 | 57.07 | 63.42 | 1,685 | 8.86 | 14.04 |
+| Elastic B2 | 29.08 | 33.89 | 56.88 | 63.97 | 1,590 | 9.45 | 14.70 |
+| Main A2 | 36.01 | 40.68 | 56.93 | 64.19 | 1,678 | 8.96 | 13.92 |
+
+The quiet median went from **37.53 to 28.69 s (1.31×)** for the build and from **41.85 to 33.36 s
+(1.25×)** from the end of the load to install. The 4 q/s client had about 2.1 ms p50 in both arms.
+Its p90 rose from 2.48–2.56 ms to 9.56–9.78 ms while helpers competed for cores during a batch.
+Saturated build medians were 56.90 and 56.97 s. The difference was 0.07 s across runs ranging from
+56.87 to 57.07 s.
+
+Leaf assignment took 10.12–10.29 s on main and 5.54–5.60 s on the candidate. Leaf training
+took 3.40–3.42 s and 2.11–2.13 s, respectively. The summed slab-read time fell from 1.95–1.98 s to
+0.42 s. Slab reads overlap uploads, whose summed times were 14.75–14.88 s and 15.31–16.60 s,
+respectively. Copying the input spill took 3.04 s in main A1 and about 0.51 s in each of the other
+quiet runs, so the build median clears 1.30× by a small margin.
+
+Fresh-load foreground throughput was **1,723 vs 1,638 q/s (0.95×)** by median. The fresh
+loads produced different segment layouts before recluster ran. Main entered the build with six
+and seven segments, and the candidate with seven and eight. The two fresh runs that both had
+seven segments delivered 1,678 and 1,685 q/s.
+
+The controlled saturation comparison repeated ABBA with copies of one fully indexed,
+pre-recluster checkpoint from the same 1M load. Each server compacted the nine-segment
+checkpoint to eight segments before beginning recluster. There were no writes from the
+load driver in these runs.
+
+| Arm | Build (s) | q/s | p50 (ms) | p90 (ms) |
+|---|---:|---:|---:|---:|
+| Main A1 | 57.31 | 1,624 | 9.06 | 14.15 |
+| Elastic B1 | 57.31 | 1,660 | 8.98 | 13.99 |
+| Elastic B2 | 57.04 | 1,669 | 8.97 | 14.04 |
+| Main A2 | 61.48 | 1,688 | 8.89 | 13.88 |
+
+With a shared starting layout, the median was **1,656 vs 1,664 q/s (1.005×)**, clearing
+the 0.97× bar. The median p50 was 8.98 vs 8.97 ms, and both median p90s were 14.01 ms.
+Build medians were 59.39 and 57.17 s, with most of the difference coming from main A2.
+
+For byte verification, both binaries explicitly reclustered separate copies of that same
+checkpoint. Each produced 32 slabs and 4,985 leaves. All 64 ANN and row-map objects matched
+in size and SHA-256 after masking bytes 8–23, the random write UUID in the local conditional-put
+header. The coarse center payload also matched.
+
+The on-demand host ran for about 0.70 hours, or about $0.29 in compute. The instance,
+root volume, key pair, and security group were removed after measurement.
