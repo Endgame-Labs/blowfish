@@ -17,10 +17,10 @@ fn decode(bytes: &[u8]) -> Result<OperationRecord, HttpError> {
     serde_json::from_slice(bytes)
         .map_err(|_| ApiError::new(500, "stored operation is corrupt").into())
 }
-pub(super) fn authorize_copy(
+pub(super) fn authorize_copy<D>(
     s: &AppState,
     p: &Principal,
-    request: &WriteRequest,
+    request: &WriteInput<D>,
 ) -> Result<(), HttpError> {
     // Copies and branches both read the source namespace, so both need Query access to it.
     for source in [&request.copy_from_namespace, &request.branch_from_namespace]
@@ -40,7 +40,8 @@ pub(super) fn authorize_copy(
 pub(super) async fn start(
     s: AppState,
     ns: String,
-    request: WriteRequest,
+    request: PackedWriteRequest,
+    reservation: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     apply_preference: bool,
 ) -> Result<Response, HttpError> {
     validate_namespace(&ns)?;
@@ -67,7 +68,11 @@ pub(super) async fn start(
         percent_encoding::utf8_percent_encode(&ns, percent_encoding::NON_ALPHANUMERIC)
     );
     tokio::spawn(async move {
-        let result = match s.engine.write(&ns, request).await {
+        let result = match s
+            .engine
+            .write_packed_with_reservation(&ns, request, reservation)
+            .await
+        {
             Ok(response) => json!({"success":response}),
             Err(error) => json!({"error":{"status_code":error.status,"detail":error.body()}}),
         };
@@ -108,11 +113,12 @@ pub(super) async fn start_copy(
     Extension(s): Extension<AppState>,
     Path(ns): Path<String>,
     Extension(p): Extension<Principal>,
-    input: Result<Json<WriteRequest>, JsonRejection>,
+    reservation: Option<Extension<body_budget::Reservation>>,
+    input: Result<FastJson<PackedWriteRequest>, JsonRejection>,
 ) -> Result<Response, HttpError> {
-    let request = body(input)?;
+    let request = body(input.map(|FastJson(v)| Json(v)))?;
     authorize_copy(&s, &p, &request)?;
-    start(s, ns, request, false).await
+    start(s, ns, request, reservation.map(|Extension(r)| r.0), false).await
 }
 pub(super) async fn poll(
     Extension(s): Extension<AppState>,

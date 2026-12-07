@@ -2,9 +2,11 @@
 mod ast;
 mod schema;
 mod wire;
+mod write_document;
 pub use ast::*;
 pub use schema::*;
 pub use wire::*;
+pub use write_document::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -195,22 +197,8 @@ pub fn decode_vector(value: &Value) -> Result<Vec<f32>, ApiError> {
         ));
     }
 
-    use base64::Engine;
     let values = if let Some(s) = value.as_str() {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(s)
-            .map_err(|_| ApiError::bad("invalid base64 vector"))?;
-        if bytes.len() % 4 != 0 {
-            return Err(ApiError::bad(
-                "base64 vector length must be a multiple of four",
-            ));
-        }
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()
+        return decode_base64_vector(s);
     } else if let Some(a) = value.as_array() {
         a.iter()
             .map(|x| {
@@ -224,14 +212,53 @@ pub fn decode_vector(value: &Value) -> Result<Vec<f32>, ApiError> {
     };
     check_vector(values)
 }
+fn base64_vector_bytes(value: &str) -> Result<Vec<u8>, ApiError> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .map_err(|_| ApiError::bad("invalid base64 vector"))?;
+    if bytes.len() % 4 != 0 {
+        return Err(ApiError::bad(
+            "base64 vector length must be a multiple of four",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn vector_components(bytes: &[u8]) -> impl ExactSizeIterator<Item = f32> + '_ {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+}
+
+fn decode_base64_vector(value: &str) -> Result<Vec<f32>, ApiError> {
+    check_vector(vector_components(&base64_vector_bytes(value)?).collect())
+}
+
+/// Validate an already encoded f32 vector and return its width without allocating a float array.
+pub fn base64_vector_dimensions(value: &str) -> Result<usize, ApiError> {
+    let bytes = base64_vector_bytes(value)?;
+    check_vector_components(vector_components(&bytes))
+}
 /// The checks [`decode_vector`] applies to every decoded vector.
 pub(crate) fn check_vector(values: Vec<f32>) -> Result<Vec<f32>, ApiError> {
-    if values.is_empty() || values.iter().any(|n| !n.is_finite()) {
+    check_vector_components(values.iter().copied())?;
+    Ok(values)
+}
+
+fn check_vector_components(
+    mut values: impl ExactSizeIterator<Item = f32>,
+) -> Result<usize, ApiError> {
+    let dimensions = values.len();
+    if dimensions == 0 || values.any(|n| !n.is_finite()) {
         return Err(ApiError::bad(
             "vectors must contain finite numbers and at least one dimension",
         ));
     }
-    Ok(values)
+    Ok(dimensions)
 }
 /// Encode a vector in its declared element width for responses.
 pub fn encode_vector(values: &[f32], f16: bool) -> String {

@@ -150,10 +150,9 @@ struct Config {
     /// Embedding and reranking models, keyed by the model name clients use.
     models: bf_models::ModelsConfig,
 }
-/// After SIGTERM or Ctrl-C: how long requests in flight and background jobs get to finish.
-/// systemd's default stop timeout is 90 s; this stays well inside it.
+/// After SIGTERM or Ctrl-C, the time allowed for in-flight requests and background jobs
+/// to finish. systemd's default stop timeout is 90 seconds.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
