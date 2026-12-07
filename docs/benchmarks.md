@@ -33929,14 +33929,15 @@ that survive get the exact `f32` kernel, so results are bit-identical to main. T
 
 Both are lowered before comparing with `worst`. Nothing is tuned; each term is derived:
 
-- **Kernel rounding:** the exact kernel sums `n` squares in `f32`, so its result is at least
-  `(1 - (n + 3) 2^-24)` of the real distance for any summation order. The bound is scaled by
-  `1 - (n + 4) 2^-23`, twice that, to cover fused multiply-adds (`n` is the query's dimension).
+- **Kernel rounding:** the exact kernel sums `n` squared differences `(q_i - p_i)^2` in `f32`. Every
+  term is non-negative, so its error is relative to the distance, not to the norms, and the result is
+  at least `(1 - (n + 3) 2^-24)` of the real distance for any summation order, with or without fused
+  multiply-adds. The bound is scaled by `1 - (n + 4) 2^-23`, a twofold margin (`n` is the query's dimension).
 - **Stored norms:** they are rounded up by `1e-9` relative, which moves `|q|^2 + |p|^2` and the gap's
   square by under `3e-9 (|q|^2 + |p|^2)`, and the `f64` sums cancel at that scale times `1e-15`. The
   absolute slack is `1e-8 (|q|^2 + |p|^2)`.
-- **Underflow:** squares below `f32::MIN_POSITIVE` may flush to zero in the kernel: up to `n` of them,
-  so the slack adds `n * f32::MIN_POSITIVE`.
+- **Underflow:** squares below `f32::MIN_POSITIVE` round as subnormals, losing less than
+  `f32::MIN_POSITIVE` each, so the slack adds `n * f32::MIN_POSITIVE`.
 
 Rows with no screen (zero, non-finite, out of the `1e-17..1e17` magnitude range, or the wrong
 dimension) are always scored exactly, as for cosine. Rows at exactly `worst` are never skipped.

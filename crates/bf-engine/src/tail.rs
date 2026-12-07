@@ -135,12 +135,14 @@ impl Screen {
     /// Both are on the real distance, so each is lowered by what separates it from the exact kernel's
     /// `f32` result, which this proves farther than `worst` only when the bound still clears it:
     ///
-    /// * the kernel's relative error, at most `(n + 3)` roundings of `2^-24` for any summation order
-    ///   (doubled for fused multiply-adds): `(n + 4) * 2^-23`;
+    /// * the kernel's relative error: it sums squared differences `(q_i - p_i)^2`, all non-negative,
+    ///   so its error is relative to the distance itself, never to the norms, and stays under
+    ///   `(n + 3)` roundings of `2^-24` in any summation order, with or without fused multiply-adds;
+    ///   `(n + 4) * 2^-23` covers that twice over;
     /// * the stored norms are rounded up by `1e-9` relative, which moves `|q|^2 + |p|^2` and the
     ///   gap's square by under `3e-9 (|q|^2 + |p|^2)`, and the f64 sums cancel at most that scale
     ///   times `1e-15`: together under `1e-8 (|q|^2 + |p|^2)`;
-    /// * squares below `f32::MIN_POSITIVE` may flush to zero in the kernel: `n` of them at most.
+    /// * squares below `f32::MIN_POSITIVE` round as subnormals: `n * f32::MIN_POSITIVE` bounds that loss.
     fn euclidean_excludes(
         &self,
         codes: &[i8],
