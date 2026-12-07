@@ -32870,3 +32870,69 @@ process received each query first, with one request in flight. After 512 warm-up
 per process, the next 1,024 per process gave client p50 and p90 of 3.88 and 5.79 ms on main,
 and 3.76 and 5.41 ms on the patch. The server execution medians were 3.07 and 2.95 ms, and
 the ordered results matched for every pair.
+
+## Round TQ1b — Keep capped WAL views reusable on lagging readers
+
+An eventual query borrows a fresh resident view when its whole tail fits. Otherwise it uses a
+separately cached snapshot. A view replayed from storage remains usable while the local resident
+lags its checkpoint. Reuse requires both the WAL refresh and checkpoint refresh to be younger
+than the request's staleness limit and half the retention window. Cache hits bypass the refresh
+lock, and the same path handles stale residents on either side of the scan cap. A bounded
+replay loads the full checkpoint manifest so ordered, ANN, and BM25 queries can share its WAL
+overlay. A newer observed checkpoint or incarnation can retire the cached value. The warm ANN
+planner can use the cached view to qualify for inline execution too.
+
+Resident-derived prefixes share document and checkpoint allocations with the resident state.
+The cache charges for the reader's B-tree nodes, owned IDs, schema, and directory metadata using
+their in-memory sizes. A replay also charges for the documents and checkpoint it loaded. The
+reader holds the shadowed IDs and documents needed for search, and drops the marks and entry list
+that are only used to replay and adopt checkpoints. A 650,000-row prefix at the 128 MiB cap fits
+the general LRU at the minimum 512 MiB total decoded-cache budget.
+
+The differential test compares resident prefixes against bounded reads of the same WAL across
+four seeded mutation sequences and hundreds of byte limits. It covers segment-only IDs updated
+in the omitted suffix, overwrites, grouped same-ID upserts, ID and filter deletes, schema and
+metric changes, namespace deletion and recreation, copies, and index flushes. Separate engine
+tests verify that an append-only query shares the resident's document allocations, and that a
+lagging reader can refresh without the writer lock and alternate text and non-text queries with
+zero snapshot storage requests on cache hits.
+
+Main was `9ab238f`, and TQ1b was `bdc5a6f`. Both release binaries were built with
+`cargo build --release -p blowfish --bin blowfish`, with each executable's modification time
+checked. Runs used the first 1,000,000 shared NQ vectors
+(1,024 dimensions, f16 cosine), a fresh local file store, 5,000-row writes at four in flight, and
+a serial ANN client capped at 4 queries/s with `top_k` 10. The server was pinned to CPUs 0–5 in a
+12 GiB cgroup on a shared AMD EPYC 9354P VM, and clients to CPUs 6–7. The eventual and strong
+arms each used one query client. The percentiles cover successful queries during ingest.
+
+### Queries during ingest
+
+| Mode | Pair order | Queries, main / TQ1b | Main p50 / p90 (ms) | TQ1b p50 / p90 (ms) | Main / TQ1b rows/s |
+|---|---|---:|---:|---:|---:|
+| Eventual | Main then TQ1b | 150 / 117 | 663.4 / 1,105.8 | 49.4 / 608.3 | 10,369 / 25,514 |
+| Eventual | TQ1b then main | 175 / 114 | 650.2 / 1,269.2 | 72.5 / 694.1 | 8,841 / 25,053 |
+| Strong | TQ1b then main | 100 / 108 | 466.0 / 1,067.7 | 491.2 / 975.9 | 17,254 / 16,543 |
+| Strong | Main then TQ1b | 108 / 116 | 499.5 / 1,033.7 | 525.1 / 1,037.5 | 15,363 / 14,357 |
+
+Eventual p50 improved 9.0–13.4×, p90 fell 45%, and ingest throughput rose 2.46–2.83×.
+Both builds scanned at most 20,000 WAL rows in the eventual arm. With strong queries, p50
+was 5% higher in both pairs, p90 varied from 9% lower to 0.4% higher, and ingest ran 4–7%
+slower. Both strong pairs scanned up to 310,000 rows, with median row counts of 185k/190k
+and 210k/212.5k for main/TQ1b. Peak sampled server-plus-loader RSS across all eight loads
+ranged from 4.81 to 5.79 GiB.
+
+### Warm comparison
+
+Two interleaved runs used the same read-only, reclustered 1M-row checkpoint with zero WAL
+rows. Both modes used 512 warm-up and 1,024 timed queries per build in each run. The second
+run reversed the order in which the two servers started.
+
+| Mode | Run | Main p50 / p90 (ms) | TQ1b p50 / p90 (ms) |
+|---|---:|---:|---:|
+| Eventual | 1 | 3.40 / 5.94 | 3.24 / 5.40 |
+| Eventual | 2 | 3.35 / 5.59 | 3.22 / 5.35 |
+| Strong | 1 | 3.56 / 5.32 | 3.52 / 5.42 |
+| Strong | 2 | 4.16 / 6.46 | 4.12 / 6.43 |
+
+Every timed query returned identical ordered rows. The server execution median was the
+same for both builds in each run and mode.

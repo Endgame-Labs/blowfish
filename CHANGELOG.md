@@ -6,7 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Fixed
 
-- Eventual queries during bulk ingest reuse capped WAL snapshots and their prepared vectors. Commits and indexing keep access to the full resident WAL head.
+- Eventual queries during bulk ingest reuse capped WAL snapshots and prepared vectors while commits and indexing keep the full resident WAL head. Lagging query nodes reuse remote checkpoints across text and non-text queries, and the decoded cache charges for reader-owned allocations.
 
 ## [0.1.147] - 2026-12-06
 
