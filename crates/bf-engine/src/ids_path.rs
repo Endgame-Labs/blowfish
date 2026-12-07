@@ -216,15 +216,7 @@ fn plain_shape<'a>(state: &NamespaceState, request: &'a QueryRequest) -> Option<
         && request.queries.is_none()
         && request.rerank_by.is_none()
         && request.distance_metric.is_none()
-        && request.extra.is_empty()
-        // `vector_encoding` names how returned vectors are encoded, and no vector is returned.
-        && match request.consistency {
-            Consistency::Strong => true,
-            // The general path rejects any other bound; it reports the error.
-            Consistency::Eventual { max_staleness_seconds } => {
-                (1..=3600).contains(&max_staleness_seconds)
-            }
-        })
+        && request.extra.is_empty())
     .then_some(Shape {
         attribute: attribute.as_str(),
         vector: vector.as_slice(),
@@ -428,7 +420,23 @@ impl Engine {
         let Some(handle) = self.0.namespaces.load().get(ns).cloned() else {
             return none();
         };
-        let state = handle.state.load();
+        let resident = handle.state.load();
+        let state = match request.consistency {
+            Consistency::Strong => resident,
+            Consistency::Eventual {
+                max_staleness_seconds,
+            } => {
+                if !(1..=3600).contains(&max_staleness_seconds) {
+                    return none();
+                }
+                let Some(view) =
+                    self.eventual_view(&handle, &resident, max_staleness_seconds, false)
+                else {
+                    return none();
+                };
+                view
+            }
+        };
         let Some(shape) = plain_shape(&state, request) else {
             return none();
         };
@@ -472,26 +480,8 @@ impl Engine {
         {
             return none();
         }
-        // Freshness follows `snapshot_hinted`: an eventual query answers from the state while it
-        // is within its staleness bound and its tail is within the scan cap, with no probe (else
-        // the general path refreshes); a strong query on a trusted sole writer needs no probe
-        // either; any other strong query probes for the next WAL slot while the search runs, and
-        // the search is valid only if the namespace did not move meanwhile.
-        let needs_probe = match &request.consistency {
-            Consistency::Strong => !self.sole_writer_current(&state),
-            Consistency::Eventual {
-                max_staleness_seconds,
-            } => {
-                let age = state.refreshed.elapsed();
-                if age.as_secs() >= *max_staleness_seconds
-                    || age >= self.0.config.retention.div_f64(2.0)
-                    || state.tail_bytes > self.0.config.eventual_tail_bytes
-                {
-                    return none();
-                }
-                false
-            }
-        };
+        let needs_probe =
+            matches!(request.consistency, Consistency::Strong) && !self.sole_writer_current(&state);
         // Leave the WAL check to the general path if we already know the typed search will
         // decline. A single cold tier would otherwise wait for its own HEAD before falling back.
         if !columnar

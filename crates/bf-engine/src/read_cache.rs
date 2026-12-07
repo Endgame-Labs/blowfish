@@ -777,6 +777,28 @@ impl DecodedCache {
     pub(crate) fn insert<T: Any + Send + Sync>(&self, key: &str, bytes: u64, value: Arc<T>) {
         self.install(key, bytes, value, false);
     }
+    /// Retire an obsolete decoded value without removing a concurrent replacement.
+    pub(crate) fn remove_if<T: Any + Send + Sync>(
+        &self,
+        key: &str,
+        obsolete: impl FnOnce(&T) -> bool,
+    ) {
+        let key = (TypeId::of::<T>(), self.key(key));
+        let mut entries = self.entries.lock().expect("decoded cache lock");
+        let Some(value) = entries
+            .values
+            .get(&key)
+            .and_then(|entry| entry.value.downcast_ref::<T>())
+        else {
+            return;
+        };
+        if obsolete(value) {
+            let retired = entries.values.remove(&key).expect("cache entry");
+            entries.bytes -= retired.bytes;
+            drop(entries);
+            drop(retired);
+        }
+    }
     /// Change the charge of the cached value `ptr` (the address `Arc::as_ptr` gave when it was
     /// admitted) under `key` to `bytes`, evicting the least recently used other entries if the
     /// total now exceeds the budget. Does nothing if the key holds a different value or none, and

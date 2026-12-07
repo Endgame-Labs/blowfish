@@ -1618,6 +1618,8 @@ impl Engine {
                 .backlog
                 .store(truncated, std::sync::atomic::Ordering::Release);
         }
+        drop(current);
+        self.retire_capped_view(&wal, &handle.state.load());
         crate::ann::stage(t0, "idx done");
         Ok(true)
     }

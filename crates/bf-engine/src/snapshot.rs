@@ -15,6 +15,15 @@ use std::{
 /// A reader's bounded WAL overlay, keyed by namespace in the decoded cache.
 pub(crate) struct CappedSnapshot(pub(crate) Arc<NamespaceState>);
 impl CappedSnapshot {
+    pub(crate) fn reader(mut state: NamespaceState) -> Self {
+        // Queries need the shadowed IDs and documents. Sequence marks and entries are
+        // only used for WAL replay or checkpoint adoption on the resident state.
+        state.marks = Default::default();
+        state.entries = Vec::new();
+        state.sole_verified = None;
+        Self(Arc::new(state))
+    }
+
     /// Recover a capped prefix from the resident WAL by omitting later entries whose
     /// effects are entirely in their own row marks. Reuse the original document Arcs.
     pub(crate) fn from_resident(current: &NamespaceState, cap: u64) -> Option<Self> {
@@ -49,62 +58,193 @@ impl CappedSnapshot {
         view.updated_at = last.updated_at;
         view.tail_since = Some(first.at);
         view.tail_bytes = bytes;
-        view.entries.truncate(kept);
-        view.sole_verified = None;
-        for (id, &seq) in current.marks.iter().filter(|(_, seq)| **seq <= last.seq) {
-            view.marks.insert(id.clone(), seq);
+        for (id, _) in current.marks.iter().filter(|(_, seq)| **seq <= last.seq) {
             view.shadowed.insert(id.clone());
             if let Some(doc) = current.docs.get(id) {
                 view.docs.insert(id.clone(), doc.clone());
             }
         }
-        Some(Self(Arc::new(view)))
+        Some(Self::reader(view))
     }
 
-    /// Reuse requires the same indexed WAL boundary and namespace incarnation, a manifest
-    /// at least as recent as the writer's, and a known next WAL entry that still cannot fit.
-    /// An indexer can publish its lease before the writer adopts that manifest.
-    pub(crate) fn is_prefix_of(&self, current: &NamespaceState, cap: u64) -> bool {
-        let prefix = &self.0;
-        prefix.created_at == current.created_at
-            && prefix.manifest_seq >= current.manifest_seq
-            && prefix.indexed_through == current.indexed_through
-            && prefix.tail_bytes <= cap
-            && current
-                .entries
-                .iter()
-                .find(|entry| entry.seq > prefix.seq)
-                .is_some_and(|entry| {
-                    entry.seq == prefix.seq + 1 && entry.bytes > cap - prefix.tail_bytes
-                })
+    /// A storage replay may know about a checkpoint or WAL entries the resident has yet to see.
+    /// WAL sequence numbers span namespace incarnations. A newer resident can invalidate the
+    /// cached view by observing a deletion, a new incarnation, or a slot that fits the cap.
+    pub(crate) fn is_usable_with(&self, current: &NamespaceState, cap: u64) -> bool {
+        let view = &self.0;
+        if current.manifest_seq > view.manifest_seq
+            || current.indexed_through > view.indexed_through
+        {
+            return false;
+        }
+        if current.seq <= view.seq {
+            return true;
+        }
+        current.exists
+            && current.created_at == view.created_at
+            && (current.indexed_through < view.indexed_through
+                || current
+                    .entries
+                    .iter()
+                    .find(|entry| entry.seq > view.seq)
+                    .is_some_and(|entry| {
+                        entry.seq == view.seq + 1 && entry.bytes > cap - view.tail_bytes
+                    }))
     }
 
-    /// Charge the retained overlay and checkpoint metadata to the general decoded cache.
-    pub(crate) fn cache_bytes(&self) -> Option<u64> {
+    /// Charge what this cache entry allocated. A resident-derived view has fresh B-tree
+    /// nodes and owned keys, schema, and directories. Its document and checkpoint
+    /// Arcs already belong to the resident. A storage replay owns those payloads as well.
+    pub(crate) fn cache_bytes(&self, shares_payloads: bool) -> u64 {
         let state = &self.0;
-        let metadata = crate::indexer::json_size(&(
-            &state.schema,
-            &**state.segments,
-            &*state.stats,
-            state.text_stats.as_deref(),
-            &state.ann_dirs,
-            &*state.ann_tiers,
-            &*state.lineage,
-            &*state.corpus,
-        ))
-        .ok()?;
-        let documents = state.docs.values().fold(0u64, |sum, doc| {
-            sum.saturating_add(crate::document_bytes(doc) as u64)
-        });
-        Some(
-            documents
-                .max(state.tail_bytes)
-                .saturating_mul(2)
-                .saturating_add((state.marks.len() as u64).saturating_mul(512))
-                .saturating_add(metadata.saturating_mul(8))
-                .saturating_add(size_of::<NamespaceState>() as u64),
-        )
+        let rows = tree_slots::<Id>(state.shadowed.len())
+            + tree_slots::<(Id, Arc<Document>)>(state.docs.len())
+            // The set and map hold independent copies of string IDs, up to two per mark.
+            + state
+                .shadowed
+                .iter()
+                .map(|id| match id {
+                    Id::Uint(_) => 0,
+                    Id::String(s) => 2 * s.capacity(),
+                })
+                .sum::<usize>();
+        let metadata = size_of::<NamespaceState>()
+            + schema_bytes(&state.schema)
+            + string_map_bytes(&state.ann_dirs, file_bytes);
+        let owned_payloads = if shares_payloads {
+            0
+        } else {
+            state
+                .docs
+                .values()
+                .map(|doc| {
+                    size_of::<Document>() + 2 * size_of::<usize>() + crate::document_bytes(doc)
+                })
+                .sum::<usize>()
+                + checkpoint_bytes(state)
+        };
+        (rows + metadata + owned_payloads) as u64
     }
+}
+
+/// Estimate B-tree storage from the actual key and value slots, a pointer per slot for
+/// tree links and node headers, and half occupancy to allow for node splits.
+fn tree_slots<T>(len: usize) -> usize {
+    2 * len * (size_of::<T>() + size_of::<usize>())
+}
+
+fn string_map_bytes<V>(map: &BTreeMap<String, V>, heap_bytes: impl Fn(&V) -> usize) -> usize {
+    tree_slots::<(String, V)>(map.len())
+        + map
+            .iter()
+            .map(|(k, v)| k.capacity() + heap_bytes(v))
+            .sum::<usize>()
+}
+
+fn schema_bytes(schema: &Schema) -> usize {
+    fn json_heap(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::String(s) => s.capacity(),
+            serde_json::Value::Array(a) => {
+                a.capacity() * size_of::<serde_json::Value>()
+                    + a.iter().map(json_heap).sum::<usize>()
+            }
+            serde_json::Value::Object(o) => {
+                tree_slots::<(String, serde_json::Value)>(o.len())
+                    + o.iter()
+                        .map(|(k, v)| k.capacity() + json_heap(v))
+                        .sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    string_map_bytes(schema, |attr| {
+        [
+            &attr.full_text_search,
+            &attr.ann,
+            &attr.embed,
+            &attr.sparse_knn,
+        ]
+        .into_iter()
+        .filter_map(Option::as_ref)
+        .map(json_heap)
+        .sum()
+    })
+}
+
+fn file_bytes(file: &bf_wal::SegmentFile) -> usize {
+    fn chunks_bytes(chunks: &Vec<(String, u64, u32, u32)>) -> usize {
+        chunks.capacity() * size_of::<(String, u64, u32, u32)>()
+            + chunks
+                .iter()
+                .map(|(term, ..)| term.capacity())
+                .sum::<usize>()
+    }
+    file.key.capacity()
+        + file.stats_index.as_ref().map_or(0, |index| {
+            string_map_bytes(&index.fields, |field| chunks_bytes(&field.chunks))
+        })
+        + file.text_header.as_ref().map_or(0, |header| {
+            header.footer.capacity() + chunks_bytes(&header.chunks)
+        })
+}
+
+fn checkpoint_bytes(state: &NamespaceState) -> usize {
+    fn segments_bytes(segments: &Vec<bf_wal::Segment>) -> usize {
+        segments.capacity() * size_of::<bf_wal::Segment>()
+            + segments
+                .iter()
+                .map(|seg| {
+                    seg.id.capacity()
+                        + schema_bytes(&seg.schema)
+                        + string_map_bytes(&seg.files, file_bytes)
+                        + file_bytes(&seg.live)
+                })
+                .sum::<usize>()
+    }
+    segments_bytes(&state.segments)
+        + size_of::<bf_wal::NamespaceStats>()
+        + string_map_bytes(&state.stats.text, |field| {
+            string_map_bytes(&field.document_frequencies, |_| 0)
+        })
+        + string_map_bytes(&state.corpus, |field| {
+            string_map_bytes(&field.document_frequencies, |_| 0)
+        })
+        + state.text_stats.as_deref().map_or(0, |file| {
+            size_of::<bf_wal::SegmentFile>() + file_bytes(file)
+        })
+        + state.lineage.capacity() * size_of::<bf_wal::Lineage>()
+        + state
+            .lineage
+            .iter()
+            .map(|entry| {
+                entry.source.capacity()
+                    + entry.parts.capacity() * size_of::<bf_wal::LineagePart>()
+                    + entry
+                        .parts
+                        .iter()
+                        .map(|part| part.target.capacity() + file_bytes(&part.map))
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+        + string_map_bytes(&state.ann_tiers, |tiers| {
+            tiers.capacity() * size_of::<bf_wal::SlabSet>()
+                + tiers
+                    .iter()
+                    .map(|tier| {
+                        tier.covered.capacity() * size_of::<bf_wal::SlabCover>()
+                            + tier
+                                .covered
+                                .iter()
+                                .map(|cover| cover.segment.capacity())
+                                .sum::<usize>()
+                            + segments_bytes(&tier.slabs)
+                            + file_bytes(&tier.dir)
+                            + tier.pages.as_ref().map_or(0, file_bytes)
+                            + tier.coarse.as_ref().map_or(0, file_bytes)
+                    })
+                    .sum::<usize>()
+        })
 }
 
 /// What a query will open, so a cold snapshot can fetch it in parallel with the WAL tail.
@@ -799,7 +939,8 @@ async fn catch_up_hinted_inner(
         // A query that needs no text header reads the compact reader copy of the manifest;
         // everything else (writers, indexers, text queries) wants the full one, which also
         // replaces a compact one this state holds.
-        let want_full = hint.is_none_or(OpenHint::wants_text);
+        // A capped query view can serve the next query too, including one that needs text.
+        let want_full = cap.is_some() || hint.is_none_or(OpenHint::wants_text);
         let (view, known) = if !want_full {
             (bf_wal::ManifestView::Reader, state.manifest_seq)
         } else if state.root_only {

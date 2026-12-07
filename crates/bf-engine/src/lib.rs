@@ -907,7 +907,8 @@ impl Engine {
         ns: &str,
         consistency: &Consistency,
     ) -> Result<(NamespaceState, bool), ApiError> {
-        self.snapshot_hinted(ns, consistency, None, false).await
+        let (state, warm) = self.snapshot_hinted(ns, consistency, None, false).await?;
+        Ok((Arc::unwrap_or_clone(state), warm))
     }
     /// A snapshot that, when it has to read a newer checkpoint, opens the files the query
     /// will need while the WAL tail is being read.
@@ -917,36 +918,25 @@ impl Engine {
         consistency: &Consistency,
         hint: Option<snapshot::OpenHint>,
         refresh_pending_checkpoint: bool,
-    ) -> Result<(NamespaceState, bool), ApiError> {
+    ) -> Result<(Arc<NamespaceState>, bool), ApiError> {
         let handle = self.handle(ns).await?;
+        if let Consistency::Eventual {
+            max_staleness_seconds,
+        } = consistency
+        {
+            if !(1..=3600).contains(max_staleness_seconds) {
+                return Err(ApiError::bad(
+                    "max_staleness_seconds must be between 1 and 3600",
+                ));
+            }
+            let (view, warm) = self
+                .capped_snapshot(&handle, *max_staleness_seconds, hint.as_ref())
+                .await?;
+            self.check_snapshot(ns, &handle.wal, &view, true).await?;
+            return Ok((view, warm));
+        }
         let mut state = handle.state.lock().await;
         let warm = state.seq > 0;
-        let (refresh, cap) = match consistency {
-            Consistency::Strong => (true, None),
-            Consistency::Eventual {
-                max_staleness_seconds,
-            } => {
-                if !(1..=3600).contains(max_staleness_seconds) {
-                    return Err(ApiError::bad(
-                        "max_staleness_seconds must be between 1 and 3600",
-                    ));
-                }
-                let cap = self.0.config.eventual_tail_bytes;
-                if state.tail_bytes > cap {
-                    drop(state);
-                    let view = self
-                        .capped_snapshot(&handle, cap, *max_staleness_seconds, hint.as_ref())
-                        .await?;
-                    return self
-                        .snapshot_result(ns, &handle.wal, &view, Some(cap), warm)
-                        .await;
-                }
-                let refresh = state.seq == 0
-                    || state.refreshed.elapsed().as_secs() >= *max_staleness_seconds
-                    || state.refreshed.elapsed() >= self.0.config.retention.div_f64(2.0);
-                (refresh, Some(cap))
-            }
-        };
         let wal = &handle.wal;
         // A retained checkpoint remains valid independently of newer index publications.
         // Bound its age separately from WAL freshness, so repeated strong reads cannot
@@ -956,12 +946,10 @@ impl Engine {
             // Metadata polling must see remote index publications even without a new write.
             // Finished checkpoints retain the ordinary strong-read fast path.
             && !(refresh_pending_checkpoint && (state.tail_bytes > 0 || !state.docs.is_empty()));
-        let skipped = matches!(consistency, Consistency::Strong)
-            && checkpoint_valid
-            && self.sole_writer_current(&state);
+        let skipped = checkpoint_valid && self.sole_writer_current(&state);
         let unchanged = if skipped {
             true
-        } else if matches!(consistency, Consistency::Strong) && checkpoint_valid {
+        } else if checkpoint_valid {
             let observed = (state.seq, state.manifest_seq);
             // Keep independent consistency requests off the namespace state lock.
             // Reconcile after the HEAD so a concurrent commit cannot be overwritten.
@@ -983,30 +971,37 @@ impl Engine {
         } else {
             false
         };
-        if refresh && !unchanged {
-            snapshot::catch_up_hinted(wal, &mut state, cap, &self.0.store, hint.as_ref()).await?;
+        let generation = state.manifest_seq;
+        if !unchanged {
+            snapshot::catch_up_hinted(wal, &mut state, None, &self.0.store, hint.as_ref()).await?;
         }
-        if matches!(consistency, Consistency::Strong) && !skipped {
+        if !skipped {
             // A strong catch-up read the log to its head, or a probe found no newer slot.
             state.sole_verified = Some(Instant::now());
         }
-        self.snapshot_result(ns, wal, &state, cap, warm).await
+        let adopted = state.manifest_seq != generation;
+        let view = Arc::new(state.clone());
+        drop(state);
+        if adopted {
+            self.retire_capped_view(wal, &handle.state.load());
+        }
+        self.check_snapshot(ns, wal, &view, false).await?;
+        Ok((view, warm))
     }
 
-    async fn snapshot_result(
+    async fn check_snapshot(
         &self,
         ns: &str,
         wal: &Wal,
         state: &NamespaceState,
-        cap: Option<u64>,
-        warm: bool,
-    ) -> Result<(NamespaceState, bool), ApiError> {
+        capped: bool,
+    ) -> Result<(), ApiError> {
         if !state.exists {
             self.0.hot_graph.delete(ns);
             if let Some(manager) = &self.0.read_cache.staging {
                 manager.remove_namespace(&self.0.read_cache.key(""), ns);
             }
-            if cap.is_some() && wal.head().await.map_err(log_error)? > state.seq {
+            if capped && wal.head().await.map_err(log_error)? > state.seq {
                 return Err(ApiError::new(
                     409,
                     "eventual WAL tail exceeds the scan limit; wait for indexing",
@@ -1014,7 +1009,51 @@ impl Engine {
             }
             return Err(ApiError::not_found(ns));
         }
-        Ok((state.clone(), warm))
+        Ok(())
+    }
+
+    fn eventual_fresh(&self, state: &NamespaceState, max_staleness_seconds: u64) -> bool {
+        let age = state
+            .refreshed
+            .elapsed()
+            .max(state.checkpoint_refreshed.elapsed());
+        state.seq > 0
+            && age.as_secs() < max_staleness_seconds
+            && age < self.0.config.retention.div_f64(2.0)
+    }
+
+    /// A warm eventual read borrows either the whole resident tail or a cached bounded view.
+    /// The checkpoint's retention clock is independent of the last WAL refresh.
+    fn eventual_view(
+        &self,
+        handle: &Handle,
+        current: &Arc<NamespaceState>,
+        max_staleness_seconds: u64,
+        needs_text: bool,
+    ) -> Option<Arc<NamespaceState>> {
+        let cap = self.0.config.eventual_tail_bytes;
+        if current.tail_bytes <= cap
+            && (!current.root_only || !needs_text)
+            && self.eventual_fresh(current, max_staleness_seconds)
+        {
+            return Some(current.clone());
+        }
+        self.0
+            .read_cache
+            .get::<snapshot::CappedSnapshot>(handle.wal.namespace())
+            .filter(|cached| {
+                self.eventual_fresh(&cached.0, max_staleness_seconds)
+                    && cached.is_usable_with(current, cap)
+            })
+            .map(|cached| cached.0.clone())
+    }
+
+    fn retire_capped_view(&self, wal: &Wal, state: &NamespaceState) {
+        self.0
+            .read_cache
+            .remove_if::<snapshot::CappedSnapshot>(wal.namespace(), |view| {
+                !view.is_usable_with(state, self.0.config.eventual_tail_bytes)
+            });
     }
 
     /// A capped read must leave the writer's known WAL head intact. Cache one bounded WAL
@@ -1023,53 +1062,52 @@ impl Engine {
     async fn capped_snapshot(
         &self,
         handle: &Handle,
-        cap: u64,
         max_staleness_seconds: u64,
         hint: Option<&snapshot::OpenHint>,
-    ) -> Result<Arc<NamespaceState>, ApiError> {
+    ) -> Result<(Arc<NamespaceState>, bool), ApiError> {
+        let cap = self.0.config.eventual_tail_bytes;
+        let needs_text = hint.is_none_or(snapshot::OpenHint::wants_text);
+        if let Some(view) = self.eventual_view(
+            handle,
+            &handle.state.load(),
+            max_staleness_seconds,
+            needs_text,
+        ) {
+            return Ok((view, true));
+        }
         let _refresh = handle.capped_refresh.lock().await;
         let current = handle.state.load();
-        let fresh = |view: &NamespaceState| {
-            let age = view
-                .refreshed
-                .elapsed()
-                .max(view.checkpoint_refreshed.elapsed());
-            view.exists
-                && age.as_secs() < max_staleness_seconds
-                && age < self.0.config.retention.div_f64(2.0)
-                && (!view.root_only || hint.is_some_and(|hint| !hint.wants_text()))
-        };
-        // A checkpoint may have drained the tail while this query waited to refresh.
-        if current.tail_bytes <= cap && fresh(&current) {
-            return Ok(current);
-        }
-        let key = handle.wal.namespace();
-        let cache = &self.0.read_cache;
-        if let Some(cached) = cache.get::<snapshot::CappedSnapshot>(key)
-            && fresh(&cached.0)
-            && cached.is_prefix_of(&current, cap)
+        if let Some(view) = self.eventual_view(handle, &current, max_staleness_seconds, needs_text)
         {
-            return Ok(cached.0.clone());
+            return Ok((view, true));
         }
-        let cached = if fresh(&current)
+        let warm = current.seq > 0;
+        let key = handle.wal.namespace();
+        let (cached, shares_payloads) = if current.exists
+            && !current.root_only
+            && self.eventual_fresh(&current, max_staleness_seconds)
             && let Some(prefix) = snapshot::CappedSnapshot::from_resident(&current, cap)
         {
-            prefix
+            (prefix, true)
         } else {
             drop(current);
             let mut view = NamespaceState::default();
             snapshot::catch_up_hinted(&handle.wal, &mut view, Some(cap), &self.0.store, hint)
                 .await?;
-            snapshot::CappedSnapshot(Arc::new(view))
+            (snapshot::CappedSnapshot::reader(view), false)
         };
         let view = cached.0.clone();
-        if view.exists
-            && cached.is_prefix_of(&handle.state.load(), cap)
-            && let Some(bytes) = cached.cache_bytes()
-        {
-            cache.insert(key, bytes, Arc::new(cached));
+        let observed = handle.state.load();
+        if view.seq > 0 && cached.is_usable_with(&observed, cap) {
+            self.0
+                .read_cache
+                .insert(key, cached.cache_bytes(shares_payloads), Arc::new(cached));
+            let current = handle.state.load();
+            if !Arc::ptr_eq(&current, &observed) {
+                self.retire_capped_view(&handle.wal, &current);
+            }
         }
-        Ok(view)
+        Ok((view, warm))
     }
     /// Whether `state` is the whole log without asking the bucket: this process is the prefix's
     /// sole writer (see `Storage::is_sole_writer`), the state was verified within
@@ -1147,6 +1185,21 @@ impl Engine {
             return Ok((state, true));
         }
         if query_worker::is_reactor() {
+            if let Consistency::Eventual {
+                max_staleness_seconds,
+            } = consistency
+                && (1..=3600).contains(max_staleness_seconds)
+                && let Some(handle) = self.0.namespaces.load().get(ns)
+                && let Some(view) = self.eventual_view(
+                    handle,
+                    &handle.state.load(),
+                    *max_staleness_seconds,
+                    hint.wants_text(),
+                )
+                && view.exists
+            {
+                return Ok((view, true));
+            }
             let (engine, ns, consistency) = (self.clone(), ns.to_owned(), consistency.clone());
             let backend = backend.clone();
             return query_worker::run_io(query_worker::shared_runtime(), async move {
@@ -1156,13 +1209,11 @@ impl Engine {
                         engine.snapshot_hinted(&ns, &consistency, Some(hint), false),
                     )
                     .await
-                    .map(|(state, warm)| (Arc::new(state), warm))
             })
             .await?;
         }
         self.snapshot_hinted(ns, consistency, Some(hint), false)
             .await
-            .map(|(state, warm)| (Arc::new(state), warm))
     }
 
     /// Atomically validate, group, and durably commit all operations in one request.
@@ -1312,22 +1363,31 @@ impl Engine {
         ticket: Option<DeclineTicket>,
     ) -> Result<(QueryResponse, QueryDiagnostics), ApiError> {
         if query_worker::is_reactor() {
-            let resident = !(self.0.config.models.is_some() && models::needs_models(&request))
+            let inline = !(self.0.config.models.is_some() && models::needs_models(&request))
                 && self.0.namespaces.load().get(ns).is_some_and(|handle| {
                     let state = handle.state.load();
-                    state.exists
-                        && state.seq > 0
-                        && state.checkpoint_refreshed.elapsed()
-                            < self.0.config.retention.div_f64(2.0)
-                        && warm_ann::inline_plan(
+                    let view = match request.consistency {
+                        Consistency::Strong => (state.exists
+                            && state.seq > 0
+                            && state.checkpoint_refreshed.elapsed()
+                                < self.0.config.retention.div_f64(2.0))
+                        .then_some(state),
+                        // The inline plan requires an unfiltered, single ANN query.
+                        Consistency::Eventual {
+                            max_staleness_seconds,
+                        } => self.eventual_view(handle, &state, max_staleness_seconds, false),
+                    };
+                    view.filter(|view| view.exists).is_some_and(|view| {
+                        warm_ann::inline_plan(
                             &self.0.read_cache,
-                            &state,
+                            &view,
                             &request,
                             &self.0.config,
-                            self.inline_rows(ns, &state, &request),
+                            self.inline_rows(ns, &view, &request),
                         )
+                    })
                 });
-            if !resident {
+            if !inline {
                 let start = Instant::now();
                 let (engine, ns) = (self.clone(), ns.to_owned());
                 let query =
@@ -1824,6 +1884,7 @@ impl Engine {
             .commits
             .submit(Operation::Delete(handle.backpressure.begin()))
             .await??;
+        self.retire_capped_view(&handle.wal, &handle.state.load());
         self.0.hot_graph.delete(ns);
         if let Some(manager) = &self.0.read_cache.staging {
             // Drain startup adoption before removing this namespace's retained stages.
@@ -2218,7 +2279,7 @@ async fn commit_front(
                             // Another node may have committed intervening slots.
                             catch_up(wal, &mut current, store).await
                         } else {
-                            // A concurrent snapshot already replayed or checkpointed the slot.
+                            // A strong read or indexing already incorporated this slot.
                             Ok(())
                         };
                         match replayed {
@@ -2845,6 +2906,13 @@ mod tail_tests {
         assert_eq!(strong.docs[&Id::Uint(1)]["pad"], "x".repeat(4096));
 
         engine.index_namespace("capped", true).await.unwrap();
+        assert!(
+            engine
+                .0
+                .read_cache
+                .get::<snapshot::CappedSnapshot>("capped")
+                .is_none()
+        );
         write(json!([{"id":4,"pad":"fourth"}])).await;
         write(json!([{"id":4,"pad":"y".repeat(4096)},{"id":5,"pad":"fifth"}])).await;
         let (generation, mut manifest) = handle.wal.latest_manifest().await.unwrap().unwrap();
@@ -2991,6 +3059,8 @@ mod recall_sampler_tests {
     }
 }
 
+#[cfg(test)]
+mod capped_tests;
 #[cfg(test)]
 mod text_benchmark;
 mod warm_graph;
