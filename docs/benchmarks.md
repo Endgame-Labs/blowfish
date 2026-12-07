@@ -32867,3 +32867,114 @@ an upper bound on any gain from skipping it. Results are from a throwaway patch,
 
 Raw material (not kept; the run directory is deleted): `.scratch/ig1/drive.py` drove the load, the query loop, and the
 metrics poller.
+
+## Round BM7 — Small-term BM25 refinement after BS2
+
+Not merged: Graviton q/s was 0.98× to 0.99× on every shape measured, so only these notes ship. The candidate is commit `e6af7af` on the round branch.
+
+The control was main `18d05ac` (v0.1.146). I built a text-only store
+from all 2,681,468 BEIR NQ passages with the H5 loader and its
+deterministic popularity attribute. The frozen file store held 14 indexed
+segments. The driver used the first 1,500 distinct strings in Cohere's NQ
+test-query order, eventual consistency, ID-only projection, and 16 clients.
+The boost was `Sum(Sum(BM25(title), BM25(text)), Product(0.05, popularity))`.
+
+### Baseline profile
+
+The release server ran on local vCPUs 0–5, and the driver on vCPUs 6–7.
+I warmed all 1,500 queries before each shape, attached `perf stat` to the
+server for three measured passes, and recorded user-mode cycle samples at 97 Hz
+with DWARF call stacks on a separate pass. The profile assigns each sample
+to one stage using source lines and call stacks. Masked searches include
+their setup and scoring. Setup includes term lookup, metadata, memo probes,
+and the initial posting reads. Window bounds include compact prefiltering
+and ordering.
+
+| Stage | Plain 10 | Plain 50 | Boost 10 | Boost 50 |
+|---|---:|---:|---:|---:|
+| Small-term pass | 23.80% | 25.96% | 21.20% | 19.84% |
+| Window bounds and ordering | 11.19% | 11.83% | 16.69% | 13.15% |
+| Scoring loop | 12.78% | 20.19% | 12.85% | 18.88% |
+| Masked search | 15.49% | 13.56% | 17.06% | 10.87% |
+| Round and reader setup | 15.51% | 10.18% | 12.44% | 9.01% |
+| Top-k heap | 6.77% | 5.57% | 4.75% | 4.41% |
+| Boost values and totals | 0.34% | 0.14% | 2.27% | 1.64% |
+| Other | 14.12% | 12.56% | 12.73% | 22.20% |
+| Sample count | 7,449 | 8,321 | 8,198 | 10,258 |
+| Median cycles/query (M) | 29.64 | 47.89 | 36.65 | 69.14 |
+| Median instructions/query (M) | 27.04 | 41.66 | 33.00 | 66.38 |
+
+Plain BM25 at `k=50` was the target. Its compact-window refinement
+alone accounted for 19.17% of cycles, and the full refinement scan
+accounted for 4.42%. Across the whole search, saturation-table lookups
+accounted for 5.03% of the samples at the instruction where they landed.
+The control creates the reader's search state for each call.
+
+### Paired local runs
+
+Each fresh arm warmed the 1,500 queries, then timed three passes over
+those same queries. The values below are medians of passes within each
+arm, then medians of the two arms in ABBA order. The server used a 1 GiB
+block cache and a 4 GiB decoded cache. The digest includes the ordered
+64-bit IDs and decoded `$dist` bits for every query.
+
+| Candidate | BM25 10 cycle ratio | BM25 50 | Boost 10 | Boost 50 |
+|---|---:|---:|---:|---:|
+| Eight-posting batches and frequency-major saturation | 0.963× | 1.018× | 0.998× | 0.929× |
+| Batches, frequency-major saturation, and exact `f32` maxima | 1.006× | 1.026× | 1.062× | 1.012× |
+| Add disjoint row stripes to the compact prefilter | 0.944× | 1.027× | 0.925× | 1.022× |
+| Batch across compact-window boundaries | 0.957× | 1.018× | 0.945× | 1.039× |
+
+The row-stripe prototype stored one presence byte per compact maximum,
+charged it to the same bound cache, and used the greater ceiling when
+the stripe unions were disjoint. It was exact and slowed both `k=10`
+shapes. Batching across window boundaries filled more eight-posting
+batches, and the extra buffering lowered the local cycle ratios at
+`k=10`. Each prototype matched every baseline digest.
+
+The candidate selected for ARM (`e6af7af`) puts the exact saturation table in
+frequency-major order, issues eight independent length loads before
+looking up scores in a full batch, and updates the scores in posting
+order. Exact small-term window maxima are stored as `f32` and widened
+when used by the combined bound. Saved posting arrays reuse their old
+storage, and refinement overwrites the entries the scorer will read.
+The broad-query path clears saved scores when it lacks an exact window
+table to identify zero-contribution windows. The cache and scratch
+pool limits are the existing limits. A unit test checks batch order
+and reference score bits, including a partial batch and frequencies
+and lengths outside the saturation table. Test builds poison the reused
+scores to exercise the write-before-read contract.
+
+| Local | `k` | M cycles, main → candidate | Cycle ratio | M instructions, main → candidate | q/s, main → candidate | q/s ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| BM25 | 10 | 32.90 → 32.69 | 1.006× | 27.10 → 25.86 | 419.9 → 421.8 | 1.005× |
+| BM25 | 50 | 52.79 → 51.47 | 1.026× | 41.76 → 40.81 | 279.3 → 277.8 | 0.995× |
+| Boost | 10 | 41.94 → 39.48 | 1.062× | 33.05 → 31.90 | 332.8 → 380.6 | 1.143× |
+| Boost | 50 | 75.91 → 75.04 | 1.012× | 66.51 → 65.64 | 210.1 → 204.6 | 0.974× |
+
+The selected version cleared the local regression floor in every shape.
+Plain BM25 at `k=50` used 1.026× fewer cycles, short of 1.10×. Its main
+arms used 52.91 M and 52.68 M cycles per query, and its candidate arms
+used 51.67 M and 51.28 M. The shared VM's load varied during the
+comparisons.
+
+### Paired Graviton run
+
+One on-demand `m7gd.2xlarge` in us-west-2 ran both release servers.
+The frozen store was copied to local NVMe. Each arm used the same
+six server vCPUs, two client vCPUs, 16 clients, warm-up, and three
+measured passes as the local runs.
+
+| Graviton | `k` | M cycles, main → candidate | Cycle ratio | M instructions, main → candidate | q/s, main → candidate | q/s ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| BM25 | 10 | 16.14 → 16.20 | 0.997× | 25.43 → 24.41 | 792.4 → 783.0 | 0.988× |
+| BM25 | 50 | 25.49 → 26.00 | 0.980× | 38.96 → 38.20 | 514.9 → 506.4 | 0.983× |
+| Boost | 10 | 19.62 → 19.84 | 0.989× | 30.66 → 29.62 | 659.6 → 652.4 | 0.989× |
+| Boost | 50 | 37.61 → 37.77 | 0.996× | 60.88 → 60.15 | 360.1 → 359.0 | 0.997× |
+
+Every ordered ID and `$dist` digest matched across all arms, repetitions,
+and architectures. Graviton throughput cleared the 0.98× floor in all
+four shapes. In the target shape, throughput was 0.983×, short of
+1.07×. The instructions per query fell in every local and ARM cell.
+The candidate stays on the worker branch for that reduction. The
+release speedup bars were missed.
