@@ -1483,8 +1483,7 @@ impl Engine {
             let state = handle.state.load();
             // A local writer can move a large vector tail during the probe. Wait for the
             // confirmed snapshot in that case so the query only prepares and scans it once.
-            let active_tail = state.metric == bf_types::DistanceMetric::CosineDistance
-                && state.docs.len() >= tail::PARALLEL_MIN_ROWS
+            let active_tail = state.docs.len() >= tail::PARALLEL_MIN_ROWS
                 && handle.backpressure.writing(start)
                 && request.queries.is_none()
                 && request.filters.is_none()

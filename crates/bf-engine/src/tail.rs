@@ -29,6 +29,7 @@ pub(crate) const PARALLEL_MIN_ROWS: usize = 2048;
 /// A float vector as `scale * codes`, with its real norm and the norm of the quantization error.
 /// Both are bounds, rounded up, so the lower bound on a distance below is never too high.
 pub(crate) struct Screen {
+    metric: DistanceMetric,
     pub(crate) codes: Vec<i8>,
     pub(crate) scale: f64,
     pub(crate) norm: f64,
@@ -91,14 +92,19 @@ impl Screen {
             && values.len() <= SCREEN_MAX_DIMS
             && ScreenBounds::scale(values).is_some()
     }
+    /// An upper bound on `<q, p>` for the vector `p` with the given codes, scale, and bounds. With `q'`
+    /// and `p'` the decoded codes, `<q, p> - <q', p'> = <q - q', p> + <q', p - p'>` is at most
+    /// `|q - q'||p| + |q'||p - p'|` (Cauchy-Schwarz), and `|q'| <= |q| + |q - q'|`.
+    fn dot_upper(&self, codes: &[i8], scale: f64, norm: f64, error: f64) -> f64 {
+        let approx =
+            self.scale * scale * f64::from(bf_vector::warm_graph::dot_i8(&self.codes, codes));
+        approx + (self.error * norm + (self.norm + self.error) * error) * 1.001
+    }
     /// A value no greater than the cosine distance between this vector and another with the
     /// given codes, scale, and bounds (see [`Scorer::lower_bound`] for the derivation). The one
     /// formula behind every screen: the unindexed tail and the resident scan of small segments.
     pub(crate) fn lower_bound(&self, codes: &[i8], scale: f64, norm: f64, error: f64) -> f64 {
-        let approx =
-            self.scale * scale * f64::from(bf_vector::warm_graph::dot_i8(&self.codes, codes));
-        let bound = (self.error * norm + (self.norm + self.error) * error) * 1.001;
-        1. - (approx + bound) / (self.norm * norm) - screen_slack()
+        1. - self.dot_upper(codes, scale, norm, error) / (self.norm * norm) - screen_slack()
     }
     /// Whether the screen proves a vector is farther than `worst` (the current `k`th distance), so
     /// it could not enter the top `k`. Vectors at exactly `worst` are never excluded.
@@ -110,21 +116,65 @@ impl Screen {
         error: f64,
         worst: f64,
     ) -> bool {
-        let out = worst < 2.0 && self.lower_bound(codes, scale, norm, error) > worst;
+        let out = match self.metric {
+            DistanceMetric::CosineDistance => {
+                worst < 2.0 && self.lower_bound(codes, scale, norm, error) > worst
+            }
+            DistanceMetric::EuclideanSquared => {
+                self.euclidean_excludes(codes, scale, norm, error, worst)
+            }
+        };
         #[cfg(test)]
         if out {
             SCREENED_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         out
     }
+    /// Euclidean-squared screen. `|q - p|^2 = |q|^2 + |p|^2 - 2<q, p>` and `|q - p|^2 >= (|q| - |p|)^2`
+    /// give two lower bounds: the norm gap, which reads no codes, and the one from [`Self::dot_upper`].
+    /// Both are on the real distance, so each is lowered by what separates it from the exact kernel's
+    /// `f32` result, which this proves farther than `worst` only when the bound still clears it:
+    ///
+    /// * the kernel's relative error: it sums squared differences `(q_i - p_i)^2`, all non-negative,
+    ///   so its error is relative to the distance itself, never to the norms, and stays under
+    ///   `(n + 3)` roundings of `2^-24` in any summation order, with or without fused multiply-adds;
+    ///   `(n + 4) * 2^-23` covers that twice over;
+    /// * the stored norms are rounded up by `1e-9` relative, which moves `|q|^2 + |p|^2` and the
+    ///   gap's square by under `3e-9 (|q|^2 + |p|^2)`, and the f64 sums cancel at most that scale
+    ///   times `1e-15`: together under `1e-8 (|q|^2 + |p|^2)`;
+    /// * squares below `f32::MIN_POSITIVE` round as subnormals: `n * f32::MIN_POSITIVE` bounds that loss.
+    fn euclidean_excludes(
+        &self,
+        codes: &[i8],
+        scale: f64,
+        norm: f64,
+        error: f64,
+        worst: f64,
+    ) -> bool {
+        let dims = self.codes.len() as f64;
+        let kernel = 1. - (dims + 4.) * f64::powi(2., -23);
+        let squares = self.norm * self.norm + norm * norm;
+        let slack = 1e-8 * squares + dims * f64::from(f32::MIN_POSITIVE);
+        let gap = self.norm - norm;
+        if (gap * gap) * kernel - slack > worst {
+            return true;
+        }
+        let lower = squares - 2. * self.dot_upper(codes, scale, norm, error);
+        lower * kernel - slack > worst
+    }
     /// `None` when the vector cannot be screened within the bound of the exact kernel.
     pub(crate) fn new(values: &[f32]) -> Option<Self> {
+        Self::for_metric(DistanceMetric::CosineDistance, values)
+    }
+    /// A screen for `metric`: cosine or Euclidean-squared distances to other screened vectors.
+    pub(crate) fn for_metric(metric: DistanceMetric, values: &[f32]) -> Option<Self> {
         if values.is_empty() || values.len() > SCREEN_MAX_DIMS {
             return None;
         }
         let mut codes = vec![0; values.len()];
         let ScreenBounds { scale, norm, error } = ScreenBounds::encode::<true>(values, &mut codes)?;
         Some(Self {
+            metric,
             codes,
             scale,
             norm,
@@ -194,9 +244,7 @@ pub(crate) static SCREENED_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic
 impl<'a> Scorer<'a> {
     pub(crate) fn new(metric: DistanceMetric, query: &'a [f32]) -> Self {
         Self {
-            screen: (metric == DistanceMetric::CosineDistance)
-                .then(|| Screen::new(query))
-                .flatten(),
+            screen: Screen::for_metric(metric, query),
             metric,
             query,
             cosine: (metric == DistanceMetric::CosineDistance)
@@ -899,6 +947,197 @@ mod tests {
             }
         }
         assert!(checked > 1000, "the screen declined too much: {checked}");
+    }
+
+    /// Proof-style check for the Euclidean screen: it never excludes a row whose exact distance is
+    /// the current `k`th (`worst` equal to the exact `f32` distance), across magnitudes, norm gaps,
+    /// duplicates, and near duplicates, and it does exclude rows far past `worst`.
+    #[test]
+    fn euclidean_screen_never_excludes_a_row_at_its_exact_distance() {
+        let attribute: Arc<str> = "vector".into();
+        let cache = VectorCache::new(64 << 20, crate::read_cache::Fence::default());
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+        };
+        let (mut checked, mut pruned) = (0, 0);
+        for dims in [1usize, 2, 7, 16, 64, 300, 1024, 4096] {
+            let shaped = |kind: usize, next: &mut dyn FnMut() -> f32| -> Vec<f32> {
+                (0..dims)
+                    .map(|i| match kind {
+                        0 => next(),
+                        1 => next() * 1e-6,
+                        2 => next() * 1e6,
+                        3 => {
+                            if i % 97 == 0 {
+                                next() * 1000.
+                            } else {
+                                next() * 0.01
+                            }
+                        }
+                        4 => {
+                            if i % 13 == 0 {
+                                next()
+                            } else {
+                                0.0
+                            }
+                        }
+                        5 => next() * 1e15,
+                        6 => next() * 1e-15,
+                        _ => 1.0 + next() * 1e-3,
+                    })
+                    .collect()
+            };
+            let queries: Vec<Vec<f32>> = (0..8).map(|k| shaped(k, &mut next)).collect();
+            for q in &queries {
+                let scorer = Scorer::new(DistanceMetric::EuclideanSquared, q);
+                let Some(query) = scorer.screen() else {
+                    continue;
+                };
+                for kind in 0..8 {
+                    for round in 0..8 {
+                        let mut v = shaped(kind, &mut next);
+                        if kind == 7 || round == 0 {
+                            // A duplicate, or nearly one, so the distance is near zero.
+                            let wobble = if round == 0 { 0.0 } else { 1e-4 };
+                            v = q.iter().map(|x| x + next() * wobble * x.abs()).collect();
+                        } else if round == 1 {
+                            // Same direction, another norm: only the norm gap tells them apart.
+                            let factor = 10f32.powf(next() * 3.);
+                            v = q.iter().map(|x| x * factor).collect();
+                        }
+                        let doc: Arc<Document> =
+                            Arc::new(serde_json::from_value(json!({"id":1,"vector":v})).unwrap());
+                        let Values::Resident(p) = cache.get(&doc, &attribute, true).unwrap() else {
+                            unreachable!()
+                        };
+                        let exact = scorer.resident(&p);
+                        let Some(row) = Screen::new(&v) else {
+                            continue;
+                        };
+                        assert!(
+                            !query.excludes(&row.codes, row.scale, row.norm, row.error, exact),
+                            "d={dims} kind={kind} round={round}: excluded a row at its own distance {exact}"
+                        );
+                        // Slightly below `worst` too: a bound within the kernel's rounding of the
+                        // exact distance must not cross it either.
+                        assert!(
+                            !query.excludes(
+                                &row.codes,
+                                row.scale,
+                                row.norm,
+                                row.error,
+                                exact * (1. + 1e-3)
+                            ),
+                            "d={dims} kind={kind} round={round}: excluded a row nearer than worst"
+                        );
+                        checked += 1;
+                        pruned += u32::from(query.excludes(
+                            &row.codes,
+                            row.scale,
+                            row.norm,
+                            row.error,
+                            exact / 4.,
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "the screen declined too much: {checked}");
+        assert!(pruned > 0, "the screen never excluded anything");
+    }
+
+    /// An Euclidean screened scan equals the unscreened one bit for bit on awkward data: rows of
+    /// wildly different norms, duplicates, zero vectors, huge and tiny magnitudes, a `k` above the
+    /// row count, a seeded bound, and a filter.
+    #[tokio::test]
+    async fn euclidean_screened_scan_equals_the_exact_scan_on_awkward_data() {
+        use crate::indexed::{HitKey, offer, score_tail};
+        let cache = VectorCache::new(256 << 20, crate::read_cache::Fence::default());
+        let mut seed = 0x5851_f42d_4c95_7f2du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+        };
+        let dims = 64;
+        let filter = bf_types::Filter::parse(json!(["n", "Gt", 3])).unwrap();
+        for rows in [40usize, 5000] {
+            let mut state = crate::NamespaceState {
+                metric: DistanceMetric::EuclideanSquared,
+                ..Default::default()
+            };
+            let query: Vec<f32> = (0..dims).map(|_| next()).collect();
+            for id in 0..rows as u64 {
+                let factor = 10f32.powf(next() * 3.);
+                let v: Vec<f32> = match id % 11 {
+                    0 => query.iter().map(|x| x + next() * 0.1).collect(),
+                    1 => query.clone(),
+                    2 => vec![0.0; dims],
+                    3 => (0..dims).map(|_| next() * 1e15).collect(),
+                    4 => (0..dims).map(|_| next() * 1e-15).collect(),
+                    5 => query.iter().map(|x| x * factor).collect(),
+                    _ => (0..dims).map(|_| next() * factor).collect(),
+                };
+                state.docs.insert(
+                    bf_types::Id::Uint(id),
+                    Arc::new(
+                        serde_json::from_value(json!({"id":id,"n":id % 9,"vector":v})).unwrap(),
+                    ),
+                );
+            }
+            for k in [1usize, 10, 100, rows + 5] {
+                for (seeded, filtered) in [(false, false), (true, false), (false, true)] {
+                    let run = async |screened: bool| {
+                        let mut heap: std::collections::BinaryHeap<HitKey> = Default::default();
+                        if seeded {
+                            for i in 0..k.min(20) as u64 {
+                                offer(
+                                    &mut heap,
+                                    &bf_types::Id::Uint(1_000_000 + i),
+                                    0.5 + i as f64 * 0.1,
+                                    false,
+                                    k,
+                                );
+                            }
+                        }
+                        score_tail(
+                            &state,
+                            filtered.then_some(&filter),
+                            "vector",
+                            &query,
+                            false,
+                            k,
+                            screened.then_some((&cache, true)),
+                            &mut heap,
+                            &mut Default::default(),
+                        )
+                        .await
+                        .unwrap();
+                        let mut out: Vec<_> = heap.into_vec();
+                        out.sort_unstable();
+                        out.into_iter()
+                            .map(|hit| (hit.id, hit.score.to_bits()))
+                            .collect::<Vec<_>>()
+                    };
+                    let before = SCREENED_OUT.load(std::sync::atomic::Ordering::Relaxed);
+                    let screened = run(true).await;
+                    let skipped = SCREENED_OUT.load(std::sync::atomic::Ordering::Relaxed) - before;
+                    assert_eq!(
+                        screened,
+                        run(false).await,
+                        "rows {rows} k {k} seeded {seeded} filtered {filtered}"
+                    );
+                    if rows == 5000 && k <= 10 && !filtered {
+                        assert!(skipped > rows as u64 / 2, "skipped only {skipped}");
+                    }
+                }
+            }
+        }
     }
 
     /// A screened scan of a tail returns exactly the rows and distance bits of an unscreened one,
