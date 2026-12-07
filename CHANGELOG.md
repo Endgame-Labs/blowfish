@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.153] - 2026-12-07
+
 ### Changed
 
 - Automatic recluster lays out and packs each slab beside the next slab's encoding, and uploads as many slabs at once as the slab memory budget holds (one before). On a c7a.2xlarge, a quiet 1M-row build is 1.31 times faster on S3 (median of three pairs) and 1.13 times faster on a 500 MB/s local disk, with identical slab objects and unchanged query latency at 4 queries a second. One upload in flight never holds back the next slab's encoding, whatever the slab size, so large namespaces keep at least the previous overlap. A failed slab upload stops the build at the next slab, and a failed or cancelled multipart upload aborts itself, leaving no incomplete upload in the bucket (the operations guide also recommends an `AbortIncompleteMultipartUpload` lifecycle rule as a backstop for a crash). Local prestage copies are still written one at a time, in slab order.
@@ -1101,7 +1103,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.152...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.153...HEAD
+[0.1.153]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.153
 [0.1.152]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.152
 [0.1.151]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.151
 [0.1.150]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.150
