@@ -32754,3 +32754,185 @@ four shapes. In the target shape, throughput was 0.983×, short of
 1.07×. The instructions per query fell in every local and ARM cell.
 The candidate stays on the worker branch for that reduction. The
 release speedup bars were missed.
+
+## Round TQ1 — Reuse capped WAL snapshots during bulk ingest
+
+A local reproduction of IG1 put the time in WAL replay and tail vector preparation. The profiled
+main run took 718 ms p50 and 1,228 ms p90 over the full load, or 721 and 1,206 ms over the first
+60 seconds. On the writer, each eventual query
+that found more than 128 MiB of resident WAL could replace the namespace head with a capped replay.
+The next write or index pass then had to catch up again. The replay also allocated new documents
+for the same WAL rows, so the next query missed the prepared-vector cache.
+
+**Setup.** Release build from main `d671a23`, 1,000,000 NQ vectors from the shared fixture
+(1,024 dimensions, f16 cosine, ID and vector only), and a local file store on a shared AMD EPYC
+9354P VM. The server used CPUs 0–5 and a 12 GiB cgroup, and the client used CPUs 6–7. The
+`bench/nq/load.py` driver sent 5,000 rows per request and kept four requests in flight. A serial
+eventual ANN client requested ID and distance at up to 4 queries/s, with `top_k` 10 and a different
+NQ query on each request. Latency excludes the initial requests made before the namespace exists.
+
+### Where the time went
+
+The durable uncheckpointed WAL held a median 35,000 rows, p90 65,000, and at most 75,000 in the
+profiled main run. The median row counts in successive ten-second intervals were 30k, 35k, 35k,
+45k, 45k, 60k, 30k, 45k, 40k, 40k, and 25k. These counts come from the WAL slot and manifest
+publication times. The eventual queries scanned a smaller, capped prefix. Of 151 successful
+during-load queries, 106 scanned 20,000 rows and the others scanned 0 to 15,000.
+
+| Main, at 20,000 scanned rows | Snapshot | Segment IVF and hydration | Tail preparation | Tail scan | Merge | Other execution |
+|---|---:|---:|---:|---:|---:|---:|
+| During the profiled load, median ms | 377.61 | 24.78 | 387.08 | 15.03 | 0.05 | 2.21 |
+| Idle, same size and query shape, median ms | 0.02 | — | 0.02 | 2.38 | 0.02 | 0.32 |
+
+The prepared idle scan took 0.28, 0.97, 1.26, and 2.38 ms at 5k, 10k, 15k, and 20k rows.
+It grew with row count, with 55–119 ns per row on these tails and 751 ns per row at 20k during
+ingest. At 20k the in-load scan was 6.3× slower than the idle scan. The first idle query after
+growing the tail to 20k spent 94 ms preparing vectors. WAL replay and preparation dominated
+during ingest even after accounting for contention in the scan.
+
+Four of the profiled queries saw the exact 20,000-row prefix before the first checkpoint. The
+same queries against those original WAL slots on an idle server returned the same IDs and
+distances. Median end-to-end latency was 906 ms during ingest and 4.53 ms on the idle server
+after preparation.
+
+A 199 Hz `perf record` of the server during the load captured 46,670 samples. WAL replay stacks
+accounted for 24% of samples and tail scoring and preparation accounted for 10%.
+`nk_dot_i8_icelake` appeared in the tail stack, confirming the certified eight-bit screen was active.
+Replay widened the packed f16 WAL vectors and encoded them as the documents' f32 base64 strings.
+Tail preparation decoded those strings and built the norm and screen. Subsequent queries on the
+same resident snapshot scanned those prepared vectors. Decoder and screen construction dominated
+the sampled tail stack.
+
+### Change
+
+Capped eventual reads retain the writer's full resident WAL head and replay into a separate
+snapshot. The existing decoded cache charges for that snapshot's documents, WAL metadata, and
+checkpoint metadata. A later capped read can reuse it while it satisfies the request's staleness
+bound, covers the same indexed WAL boundary, and the next immutable WAL entry still exceeds its
+remaining byte allowance. Different queries can then reuse the same prepared vectors. The reader
+can hold a newer manifest generation than the writer after an indexer lease claim. A checkpoint
+that advances the indexed WAL boundary requires a fresh capped snapshot.
+
+The reader can build that snapshot from resident rows when the omitted WAL suffix leaves
+earlier tail IDs and namespace metadata intact. WAL sequence marks recover the documents and
+shadowed IDs of the capped prefix, and the reader reuses the original document allocations.
+The reader uses bounded WAL replay when an omitted entry overwrites an earlier tail row,
+changes the schema, or otherwise requires the original WAL entries.
+
+### Exactness
+
+Both binaries ran all 3,452 NQ queries against the same frozen 40,000-row WAL. Ordered IDs and
+distance bits matched on all 6,904 comparisons, covering eventual reads of the 20,000-row
+capped prefix and strong reads of the full tail. A regression test checks that an oversized
+overwrite leaves the older row visible in the capped prefix, that appends reuse its document
+allocations, and that a reader still reuses its prefix after an indexer lease claim advances the
+manifest generation. A second test covers recovering the resident prefix with its original
+documents, deletion markers, and write timestamp.
+
+### Paired results
+
+Two uninstrumented pairs ran in patch–main and main–patch order. The table covers the entire
+load for each run. The query driver kept at most one request in flight, so a slow request lowered
+its offered rate.
+
+| Pair | Build | Successful queries | Query p50 (ms) | Query p90 (ms) | Ingest (s) | Rows/s |
+|---|---|---:|---:|---:|---:|---:|
+| 1 | Main | 140 | 756.6 | 1,191.7 | 103.2 | 9,687 |
+| 1 | Patch | 107 | 34.1 | 574.5 | 35.5 | 28,163 |
+| 2 | Main | 153 | 779.9 | 1,273.1 | 113.9 | 8,780 |
+| 2 | Patch | 103 | 48.5 | 634.0 | 36.4 | 27,439 |
+
+Median latency improved 16.1–22.2×, p90 fell 50–52%, and ingest throughput improved 2.91–3.13×.
+With IG1's 60-second cutoff, main measured p50 of 739 and 766 ms and p90 of 1,172 and 1,240 ms.
+Both patch loads completed before the cutoff.
+The first prototype that cached WAL replays improved the median but missed the p90
+bar in one of two uninstrumented pairs. Recovering eligible prefixes directly from resident documents
+removed that replay cost on cache misses during the append-only load.
+
+The durable tail had a median 160,000 rows with the patch and 35,000 on main in both pairs.
+Both builds still scanned at most 20,000 tail rows per eventual query. Sampled peak server RSS
+during the four loads ranged from 2.7 to 4.1 GiB.
+
+Warm comparisons used the same reclustered, zero-tail checkpoint, with 512 warm-up queries
+and 512 timed queries per restart. The server reported a 2 ms median query execution time
+in all four runs. The first patch process also had the slowest warm-up, at 6.89 ms p50
+versus 3.85–3.89 ms for the other processes.
+
+| Pair | Build | Warm client p50 (ms) | Warm client p90 (ms) |
+|---|---|---:|---:|
+| 1 | Main | 3.06 | 5.14 |
+| 1 | Patch | 3.51 | 6.72 |
+| 2 | Main | 2.85 | 4.22 |
+| 2 | Patch | 2.99 | 3.86 |
+
+A follow-up kept both processes resident on the same checkpoint and alternated which
+process received each query first, with one request in flight. After 512 warm-up queries
+per process, the next 1,024 per process gave client p50 and p90 of 3.88 and 5.79 ms on main,
+and 3.76 and 5.41 ms on the patch. The server execution medians were 3.07 and 2.95 ms, and
+the ordered results matched for every pair.
+
+## Round TQ1b — Keep capped WAL views reusable on lagging readers
+
+An eventual query borrows a fresh resident view when its whole tail fits. Otherwise it uses a
+separately cached snapshot. A view replayed from storage remains usable while the local resident
+lags its checkpoint. Reuse requires both the WAL refresh and checkpoint refresh to be younger
+than the request's staleness limit and half the retention window. Cache hits bypass the refresh
+lock, and the same path handles stale residents on either side of the scan cap. A bounded
+replay loads the full checkpoint manifest so ordered, ANN, and BM25 queries can share its WAL
+overlay. A newer observed checkpoint or incarnation can retire the cached value. The warm ANN
+planner can use the cached view to qualify for inline execution too.
+
+Resident-derived prefixes share document and checkpoint allocations with the resident state.
+The cache charges for the reader's B-tree nodes, owned IDs, schema, and directory metadata using
+their in-memory sizes. A replay also charges for the documents and checkpoint it loaded. The
+reader holds the shadowed IDs and documents needed for search, and drops the marks and entry list
+that are only used to replay and adopt checkpoints. A 650,000-row prefix at the 128 MiB cap fits
+the general LRU at the minimum 512 MiB total decoded-cache budget.
+
+The differential test compares resident prefixes against bounded reads of the same WAL across
+four seeded mutation sequences and hundreds of byte limits. It covers segment-only IDs updated
+in the omitted suffix, overwrites, grouped same-ID upserts, ID and filter deletes, schema and
+metric changes, namespace deletion and recreation, copies, and index flushes. Separate engine
+tests verify that an append-only query shares the resident's document allocations, and that a
+lagging reader can refresh without the writer lock and alternate text and non-text queries with
+zero snapshot storage requests on cache hits.
+
+Main was `9ab238f`, and TQ1b was `bdc5a6f`. Both release binaries were built with
+`cargo build --release -p blowfish --bin blowfish`, with each executable's modification time
+checked. Runs used the first 1,000,000 shared NQ vectors
+(1,024 dimensions, f16 cosine), a fresh local file store, 5,000-row writes at four in flight, and
+a serial ANN client capped at 4 queries/s with `top_k` 10. The server was pinned to CPUs 0–5 in a
+12 GiB cgroup on a shared AMD EPYC 9354P VM, and clients to CPUs 6–7. The eventual and strong
+arms each used one query client. The percentiles cover successful queries during ingest.
+
+### Queries during ingest
+
+| Mode | Pair order | Queries, main / TQ1b | Main p50 / p90 (ms) | TQ1b p50 / p90 (ms) | Main / TQ1b rows/s |
+|---|---|---:|---:|---:|---:|
+| Eventual | Main then TQ1b | 150 / 117 | 663.4 / 1,105.8 | 49.4 / 608.3 | 10,369 / 25,514 |
+| Eventual | TQ1b then main | 175 / 114 | 650.2 / 1,269.2 | 72.5 / 694.1 | 8,841 / 25,053 |
+| Strong | TQ1b then main | 100 / 108 | 466.0 / 1,067.7 | 491.2 / 975.9 | 17,254 / 16,543 |
+| Strong | Main then TQ1b | 108 / 116 | 499.5 / 1,033.7 | 525.1 / 1,037.5 | 15,363 / 14,357 |
+
+Eventual p50 improved 9.0–13.4×, p90 fell 45%, and ingest throughput rose 2.46–2.83×.
+Both builds scanned at most 20,000 WAL rows in the eventual arm. With strong queries, p50
+was 5% higher in both pairs, p90 varied from 9% lower to 0.4% higher, and ingest ran 4–7%
+slower. Both strong pairs scanned up to 310,000 rows, with median row counts of 185k/190k
+and 210k/212.5k for main/TQ1b. Peak sampled server-plus-loader RSS across all eight loads
+ranged from 4.81 to 5.79 GiB.
+
+### Warm comparison
+
+Two interleaved runs used the same read-only, reclustered 1M-row checkpoint with zero WAL
+rows. Both modes used 512 warm-up and 1,024 timed queries per build in each run. The second
+run reversed the order in which the two servers started.
+
+| Mode | Run | Main p50 / p90 (ms) | TQ1b p50 / p90 (ms) |
+|---|---:|---:|---:|
+| Eventual | 1 | 3.40 / 5.94 | 3.24 / 5.40 |
+| Eventual | 2 | 3.35 / 5.59 | 3.22 / 5.35 |
+| Strong | 1 | 3.56 / 5.32 | 3.52 / 5.42 |
+| Strong | 2 | 4.16 / 6.46 | 4.12 / 6.43 |
+
+Every timed query returned identical ordered rows. The server execution median was the
+same for both builds in each run and mode.
