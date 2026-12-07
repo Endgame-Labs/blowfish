@@ -1012,14 +1012,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Staleness is the age of the WAL refresh: the tail covers everything past the
+    /// checkpoint, so an older checkpoint does not make results stale. The checkpoint's
+    /// age is bounded only by retention, as on the strong path.
     fn eventual_fresh(&self, state: &NamespaceState, max_staleness_seconds: u64) -> bool {
-        let age = state
-            .refreshed
-            .elapsed()
-            .max(state.checkpoint_refreshed.elapsed());
+        let half_retention = self.0.config.retention.div_f64(2.0);
+        let refreshed = state.refreshed.elapsed();
         state.seq > 0
-            && age.as_secs() < max_staleness_seconds
-            && age < self.0.config.retention.div_f64(2.0)
+            && refreshed.as_secs() < max_staleness_seconds
+            && refreshed < half_retention
+            && state.checkpoint_refreshed.elapsed() < half_retention
     }
 
     /// A warm eventual read borrows either the whole resident tail or a cached bounded view.
@@ -1098,7 +1100,7 @@ impl Engine {
         };
         let view = cached.0.clone();
         let observed = handle.state.load();
-        if view.seq > 0 && cached.is_usable_with(&observed, cap) {
+        if view.seq > 0 && view.exists && cached.is_usable_with(&observed, cap) {
             self.0
                 .read_cache
                 .insert(key, cached.cache_bytes(shares_payloads), Arc::new(cached));

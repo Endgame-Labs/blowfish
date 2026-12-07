@@ -88,7 +88,8 @@ impl CappedSnapshot {
                     .iter()
                     .find(|entry| entry.seq > view.seq)
                     .is_some_and(|entry| {
-                        entry.seq == view.seq + 1 && entry.bytes > cap - view.tail_bytes
+                        entry.seq == view.seq + 1
+                            && entry.bytes > cap.saturating_sub(view.tail_bytes)
                     }))
     }
 

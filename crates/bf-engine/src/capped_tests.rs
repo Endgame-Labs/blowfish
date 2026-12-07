@@ -196,7 +196,7 @@ async fn a_small_row_prefix_at_the_scan_cap_fits_the_decoded_budget() {
 }
 
 #[tokio::test]
-async fn eventual_freshness_respects_both_clocks_and_retention() {
+async fn eventual_freshness_uses_the_wal_clock_and_bounds_the_checkpoint_by_retention() {
     let now = Instant::now();
     let state = NamespaceState {
         seq: 1,
@@ -213,8 +213,19 @@ async fn eventual_freshness_respects_both_clocks_and_retention() {
             ..Default::default()
         },
     );
-    assert!(!engine.eventual_fresh(&state, 1));
+    // A checkpoint older than the staleness bound is still fresh: the tail covers it.
+    assert!(engine.eventual_fresh(&state, 1));
     assert!(engine.eventual_fresh(&state, 60));
+    let expired_checkpoint = NamespaceState {
+        checkpoint_refreshed: now - Duration::from_secs(6),
+        ..state.clone()
+    };
+    assert!(!engine.eventual_fresh(&expired_checkpoint, 60));
+    let lagging = NamespaceState {
+        refreshed: now - Duration::from_secs(2),
+        ..state.clone()
+    };
+    assert!(!engine.eventual_fresh(&lagging, 1));
     let fresh = NamespaceState {
         checkpoint_refreshed: now,
         ..state
