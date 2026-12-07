@@ -9,9 +9,49 @@ use super::{
 use parking_lot::RwLock;
 use rayon::prelude::*;
 use std::{
+    ops::Range,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
+
+/// Who runs a build's per-point work, and on how many cores. The graph build hands its points to a
+/// crew in whole batches, so a crew can add helpers that claim batches only while cores are idle
+/// (the engine's does, see `Engine::construct_hot_graph`). `bf-vector` depends on no other
+/// `bf-*` crate, so the engine passes its crew in.
+#[allow(clippy::needless_lifetimes)] // `'a` ties the worker to the `make` closure that builds it
+pub trait Crew: Sync {
+    /// Run `worker` over every item of `0..items` exactly once, in batches of consecutive items,
+    /// and return when all are done. `make` is called once on each thread that joins and returns
+    /// that thread's worker, which is dropped when the thread leaves (it may keep scratch state
+    /// and report it on drop). `ns_per_item` is what one item costs a core, which a crew may use
+    /// to bound how long a thread holds a batch.
+    fn run<'a>(
+        &self,
+        items: usize,
+        ns_per_item: u64,
+        make: &'a (dyn Fn() -> Box<dyn FnMut(Range<usize>) + 'a> + Sync),
+    );
+}
+/// The default crew: the current rayon pool, in batches of [`RAYON_BATCH`] items.
+pub struct Rayon;
+/// Items per batch on the default crew: enough to amortize a task, few enough to balance.
+const RAYON_BATCH: usize = 16;
+#[allow(clippy::needless_lifetimes)]
+impl Crew for Rayon {
+    fn run<'a>(
+        &self,
+        items: usize,
+        _ns_per_item: u64,
+        make: &'a (dyn Fn() -> Box<dyn FnMut(Range<usize>) + 'a> + Sync),
+    ) {
+        (0..items.div_ceil(RAYON_BATCH))
+            .into_par_iter()
+            .for_each_init(make, |work, batch| {
+                let start = batch * RAYON_BATCH;
+                work(start..(start + RAYON_BATCH).min(items));
+            });
+    }
+}
 
 /// Reusable per-thread construction state. Nothing here allocates after warm-up.
 struct Work {
@@ -277,6 +317,22 @@ impl Drop for Meter<'_> {
         t.scores.fetch_add(l.scores, Ordering::Relaxed);
     }
 }
+/// What one insertion costs a core regardless of the beam: the point's own prune and its reverse
+/// edges. Round GB2 fitted the two constants to the two passes on a c7a.2xlarge (1M NQ rows, 2 workers, one
+/// per core, nothing else running): pass 1 (beam 96) took 101.5 s of wall, which is 203 us a
+/// point, and pass 2 (beam 24, closing prune included) took 45.0 s, which is 90 us a point.
+/// `INSERT_BEAM_NS` is their difference over the 72 beam slots between them (1.57 us, rounded to
+/// 1,600 ns), and `INSERT_BASE_NS` the remainder (about 52 us, rounded to 50,000 ns).
+const INSERT_BASE_NS: u64 = 50_000;
+/// What each slot of the construction beam adds to one insertion (search steps and their scores).
+const INSERT_BEAM_NS: u64 = 1_600;
+/// What inserting one point costs a core in a pass of beam `beam`, for a crew's batch sizing.
+fn insert_ns(beam: usize) -> u64 {
+    INSERT_BASE_NS + INSERT_BEAM_NS * beam as u64
+}
+/// What one list's closing prune costs a core (Round GB2 measured it on the same host; see
+/// `docs/benchmarks.md`).
+const CLEANUP_NS: u64 = 20_000;
 fn ns(since: Instant) -> u64 {
     since.elapsed().as_nanos() as u64
 }
@@ -289,6 +345,7 @@ pub(super) fn build(
     entry: u32,
     plan: &Plan,
     between_passes: &mut BetweenPasses<'_>,
+    crew: &dyn Crew,
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> crate::Result<(Vec<RwLock<Neighbors>>, Vec<PassProfile>)> {
     let n = v.scales.len();
@@ -326,128 +383,137 @@ pub(super) fn build(
         let totals = Totals::default();
         let from = ((n as f64 * pass.from) as usize).min(n);
         let to = ((n as f64 * pass.to) as usize).clamp(from, n);
-        ids[from..to].par_iter().for_each_init(
-            || {
-                (
-                    Work::new(n),
-                    Meter {
-                        total: &totals,
-                        local: Local::default(),
-                    },
-                )
-            },
-            |(w, m), &point| {
-                if cancelled() {
-                    return;
-                }
-                let own = bits.row(point);
-                {
-                    let beam = pass.beam;
-                    let t = Instant::now();
-                    w.expanded.clear();
-                    let Work {
-                        search, expanded, ..
-                    } = w;
-                    let scored = search.search_with(
-                        |id, out| {
-                            let row = links[id as usize].read();
-                            let row = row.as_slice();
-                            out[..row.len()].copy_from_slice(row);
-                            row.len()
-                        },
-                        entry,
-                        beam,
-                        |id| bits.distance(own, id),
-                        |id| bits.prefetch(id),
-                        |hit| expanded.push(hit),
-                        None,
-                    );
-                    m.local.scores += scored as u64;
-                    m.local.search += ns(t);
-                    // Steering used Hamming distance; the prune test needs true distances. Only the
-                    // expanded nodes are measured, a small fraction of everything the search scored.
-                    let t = Instant::now();
-                    for i in 0..w.expanded.len() {
-                        if let Some(next) = w.expanded.get(i + 4) {
-                            v.prefetch(next.id);
-                        }
-                        let id = w.expanded[i].id;
-                        w.expanded[i].distance = v.between(point, id);
-                    }
-                    m.local.dist += ns(t);
-                    let t = Instant::now();
-                    let mut current = links[point as usize].write();
-                    // Candidates are unique, so only current neighbors they miss cost another score.
-                    w.pool.clear();
-                    w.pool.extend_from_slice(&w.expanded);
-                    w.expanded.sort_unstable_by_key(|h| h.id);
-                    for &id in current.as_slice() {
-                        if w.expanded.binary_search_by_key(&id, |h| h.id).is_err() {
-                            w.pool.push(Hit {
-                                id,
-                                distance: v.between(point, id),
-                            });
-                        }
-                    }
-                    w.prune(v, point, degree, pass.alpha);
-                    current.replace(&w.picked);
-                    drop(current);
-                    m.local.own += ns(t);
-                }
+        let order = &ids[from..to];
+        let insert = |w: &mut Work, m: &mut Meter<'_>, point: u32| {
+            if cancelled() {
+                return;
+            }
+            let own = bits.row(point);
+            {
+                let beam = pass.beam;
                 let t = Instant::now();
-                w.targets.clear();
-                w.targets.extend_from_slice(&w.picked);
-                for target in 0..w.targets.len() {
-                    let neighbor = w.targets[target];
-                    let waited = Instant::now();
-                    let mut incoming = links[neighbor as usize].write();
-                    m.local.lock_wait += ns(waited);
-                    if incoming.as_slice().contains(&point) {
-                        continue;
+                w.expanded.clear();
+                let Work {
+                    search, expanded, ..
+                } = w;
+                let scored = search.search_with(
+                    |id, out| {
+                        let row = links[id as usize].read();
+                        let row = row.as_slice();
+                        out[..row.len()].copy_from_slice(row);
+                        row.len()
+                    },
+                    entry,
+                    beam,
+                    |id| bits.distance(own, id),
+                    |id| bits.prefetch(id),
+                    |hit| expanded.push(hit),
+                    None,
+                );
+                m.local.scores += scored as u64;
+                m.local.search += ns(t);
+                // Steering used Hamming distance; the prune test needs true distances. Only the
+                // expanded nodes are measured, a small fraction of everything the search scored.
+                let t = Instant::now();
+                for i in 0..w.expanded.len() {
+                    if let Some(next) = w.expanded.get(i + 4) {
+                        v.prefetch(next.id);
                     }
-                    if incoming.as_slice().len() < degree * 2 {
-                        incoming.push(point);
-                        m.local.pushes += 1;
-                    } else {
-                        let over = Instant::now();
-                        w.pool.clear();
-                        w.pool
-                            .extend(incoming.as_slice().iter().chain([&point]).map(|&id| Hit {
-                                id,
-                                distance: v.between(neighbor, id),
-                            }));
-                        w.prune(v, neighbor, degree, pass.alpha);
-                        incoming.replace(&w.picked);
-                        m.local.overflow += ns(over);
-                        m.local.overflows += 1;
+                    let id = w.expanded[i].id;
+                    w.expanded[i].distance = v.between(point, id);
+                }
+                m.local.dist += ns(t);
+                let t = Instant::now();
+                let mut current = links[point as usize].write();
+                // Candidates are unique, so only current neighbors they miss cost another score.
+                w.pool.clear();
+                w.pool.extend_from_slice(&w.expanded);
+                w.expanded.sort_unstable_by_key(|h| h.id);
+                for &id in current.as_slice() {
+                    if w.expanded.binary_search_by_key(&id, |h| h.id).is_err() {
+                        w.pool.push(Hit {
+                            id,
+                            distance: v.between(point, id),
+                        });
                     }
                 }
-                m.local.reverse += ns(t);
-                m.local.points += 1;
-            },
-        );
+                w.prune(v, point, degree, pass.alpha);
+                current.replace(&w.picked);
+                drop(current);
+                m.local.own += ns(t);
+            }
+            let t = Instant::now();
+            w.targets.clear();
+            w.targets.extend_from_slice(&w.picked);
+            for target in 0..w.targets.len() {
+                let neighbor = w.targets[target];
+                let waited = Instant::now();
+                let mut incoming = links[neighbor as usize].write();
+                m.local.lock_wait += ns(waited);
+                if incoming.as_slice().contains(&point) {
+                    continue;
+                }
+                if incoming.as_slice().len() < degree * 2 {
+                    incoming.push(point);
+                    m.local.pushes += 1;
+                } else {
+                    let over = Instant::now();
+                    w.pool.clear();
+                    w.pool
+                        .extend(incoming.as_slice().iter().chain([&point]).map(|&id| Hit {
+                            id,
+                            distance: v.between(neighbor, id),
+                        }));
+                    w.prune(v, neighbor, degree, pass.alpha);
+                    incoming.replace(&w.picked);
+                    m.local.overflow += ns(over);
+                    m.local.overflows += 1;
+                }
+            }
+            m.local.reverse += ns(t);
+            m.local.points += 1;
+        };
+        crew.run(order.len(), insert_ns(pass.beam), &|| {
+            let mut state = (
+                Work::new(n),
+                Meter {
+                    total: &totals,
+                    local: Local::default(),
+                },
+            );
+            Box::new(move |batch: Range<usize>| {
+                for &point in &order[batch] {
+                    insert(&mut state.0, &mut state.1, point);
+                }
+            })
+        });
         super::check(cancelled)?;
         let cleanup_ns = AtomicU64::new(0);
-        links.par_iter().enumerate().for_each_init(
-            || Work::new(0),
-            |w, (point, row)| {
-                if cancelled() {
-                    return;
+        let cleanup = |w: &mut Work, point: usize| {
+            if cancelled() {
+                return;
+            }
+            let mut row = links[point].write();
+            if row.as_slice().len() > degree {
+                let t = Instant::now();
+                w.pool.clear();
+                w.pool.extend(row.as_slice().iter().map(|&id| Hit {
+                    id,
+                    distance: v.between(point as u32, id),
+                }));
+                w.prune(v, point as u32, degree, pass.alpha);
+                row.replace(&w.picked);
+                cleanup_ns.fetch_add(ns(t), Ordering::Relaxed);
+            }
+        };
+        crew.run(n, CLEANUP_NS, &|| {
+            let mut w = Work::new(0);
+            Box::new(move |batch: Range<usize>| {
+                for point in batch {
+                    cleanup(&mut w, point);
                 }
-                let mut row = row.write();
-                if row.as_slice().len() > degree {
-                    let t = Instant::now();
-                    w.pool.clear();
-                    w.pool.extend(row.as_slice().iter().map(|&id| Hit {
-                        id,
-                        distance: v.between(point as u32, id),
-                    }));
-                    w.prune(v, point as u32, degree, pass.alpha);
-                    row.replace(&w.picked);
-                    cleanup_ns.fetch_add(ns(t), Ordering::Relaxed);
-                }
-            },
-        );
+            })
+        });
         super::check(cancelled)?;
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         profiles.push(PassProfile {
@@ -548,6 +614,7 @@ mod tests {
                 0,
                 &Plan::production(),
                 &mut |_, _| Ok(()),
+                &Rayon,
                 &|| checks.fetch_add(1, Ordering::Relaxed) >= 2000,
             )
         });
@@ -563,6 +630,7 @@ mod tests {
                     0,
                     &Plan::production(),
                     &mut |_, _| Ok(()),
+                    &Rayon,
                     &|| false,
                 )
             })

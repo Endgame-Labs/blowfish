@@ -59,6 +59,13 @@ impl Drop for WriteWork {
     }
 }
 
+/// Items per batch for work that costs `ns_per_item` an item: as many as fit the latency budget,
+/// at least one, at most `cap`. For work with no scoring lanes (a graph insertion), where
+/// [`rows_within_budget`]'s four-row blocks would overshoot the budget.
+pub(crate) fn items_within_budget(ns_per_item: u64, cap: usize) -> usize {
+    ((BATCH_BUDGET_NS / ns_per_item.max(1)) as usize).clamp(1, cap)
+}
+
 /// Whether queries, writes, or index passes need cores now.
 fn foreground() -> bool {
     crate::QUERIES_IN_FLIGHT.load(Relaxed) > 0
@@ -81,7 +88,7 @@ pub(crate) fn wake_elastic_workers() {
 /// guaranteed pool), and a machine with none to spare has no helpers at all. A phase without
 /// helpers keeps the large batches that suit the guaranteed workers, and the latency-bounded
 /// ones are only for work a helper can claim. Rows score the same in any batch.
-pub(super) struct Phase {
+pub(crate) struct Phase {
     rows: usize,
     helpers: usize,
     _lease: Option<Lease>,
@@ -113,7 +120,7 @@ fn cores() -> usize {
 
 impl Phase {
     /// Plan a phase over `len` rows. `small` rows per batch if helpers run, `large` if not.
-    pub(super) fn new(len: usize, small: usize, large: usize) -> Self {
+    pub(crate) fn new(len: usize, small: usize, large: usize) -> Self {
         Self::plan(len, small, large, cores(), &LEASED)
     }
 
@@ -159,6 +166,22 @@ impl Phase {
             let end = start.saturating_add(batch).min(rows.len());
             map(state, start, &rows[start..end])
         })
+    }
+
+    /// Run `work` over consecutive ranges of `0..len`, each item once. Each thread that joins calls
+    /// `init` once, and gets its own state.
+    pub(crate) fn for_chunks<S>(
+        &self,
+        len: usize,
+        init: impl Fn() -> S + Sync,
+        work: impl Fn(&mut S, std::ops::Range<usize>) + Sync,
+    ) {
+        let batch = self.rows;
+        self.map_batches(len.div_ceil(batch), init, |state, index| {
+            let start = index * batch;
+            work(state, start..start.saturating_add(batch).min(len));
+            Some(())
+        });
     }
 
     pub(super) fn map_items<T: Sync, S, R: Send + Sync>(
@@ -310,6 +333,35 @@ pub(super) mod tests {
         }));
         assert!(outcome.is_err(), "a helper's panic must reach the caller");
         assert!(!OWN.load(Ordering::Acquire), "the lease must be released");
+    }
+
+    #[test]
+    fn chunks_cover_every_item_once_with_and_without_helpers() {
+        static OWN: AtomicBool = AtomicBool::new(false);
+        let guaranteed = rayon::current_num_threads();
+        for (cores, helpers) in [(1, false), (guaranteed + 3, true)] {
+            let phase = Phase::plan(1000, 3, 16, cores, &OWN);
+            assert_eq!(phase.helpers > 0, helpers);
+            let seen: Vec<_> = (0..1000).map(|_| AtomicUsize::new(0)).collect();
+            phase.for_chunks(
+                seen.len(),
+                || (),
+                |(), range| {
+                    assert!(range.len() <= phase.rows());
+                    for i in range {
+                        seen[i].fetch_add(1, Relaxed);
+                    }
+                },
+            );
+            assert!(seen.iter().all(|n| n.load(Relaxed) == 1));
+        }
+    }
+
+    #[test]
+    fn items_within_budget_is_at_least_one_and_at_most_the_cap() {
+        assert_eq!(items_within_budget(BATCH_BUDGET_NS * 4, 128), 1);
+        assert_eq!(items_within_budget(BATCH_BUDGET_NS / 3, 128), 3);
+        assert_eq!(items_within_budget(1, 128), 128);
     }
 
     #[test]

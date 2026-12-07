@@ -24,7 +24,7 @@ use std::sync::{
 };
 pub use stitch::{BRIDGES, Candidate, Stitch, StitchStats, UP_CAP};
 use vamana::LINKS;
-pub use vamana::{Pass, PassProfile, Plan};
+pub use vamana::{Crew, Pass, PassProfile, Plan, Rayon};
 /// Bytes of one flat link row.
 const LINK_ROW: usize = LINKS * 4;
 /// Minimum rows in a parallel scan chunk or a separately packed scan.

@@ -2734,6 +2734,37 @@ fn stitch_pool() -> &'static rayon::ThreadPool {
             .expect("warm graph stitch pool")
     })
 }
+/// The graph build's crew: the build pool's guaranteed workers, plus the spare cores while no query,
+/// write, or index pass runs (Round GB2). The helpers are the recluster's (`recluster::Phase`): they
+/// claim batches through one cursor and park between batches whenever foreground work exists, so
+/// they add no memory-bandwidth pressure while queries run, which is what capped Round GB1's pool.
+/// A helper claims at most as many points as fit the recluster's latency budget (`ns_per_item` each,
+/// at least one), so a query waits at most that long for its core. Helpers run at the pool's
+/// background priority. With no spare core, or another phase holding them, the batches are
+/// [`GRAPH_BATCH`] points, as on the default crew.
+struct BuildCrew;
+/// Points per batch with no helpers, and the most per batch with them.
+const GRAPH_BATCH: usize = 16;
+#[allow(clippy::needless_lifetimes)]
+impl bf_vector::warm_graph::Crew for BuildCrew {
+    fn run<'a>(
+        &self,
+        items: usize,
+        ns_per_item: u64,
+        make: &'a (dyn Fn() -> Box<dyn FnMut(std::ops::Range<usize>) + 'a> + Sync),
+    ) {
+        let small = crate::recluster::items_within_budget(ns_per_item, 128);
+        crate::recluster::Phase::new(items, small, GRAPH_BATCH).for_chunks(
+            items,
+            || {
+                #[cfg(not(all(test, target_os = "linux")))]
+                background_priority();
+                make()
+            },
+            |work, batch| work(batch),
+        );
+    }
+}
 fn pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -2876,6 +2907,7 @@ impl Engine {
                     // of its own (the codes and the source handles are shared) and carry on with the
                     // second pass; the caller swaps the finished graph in.
                     Some(tx) => builder
+                        .with_crew(Arc::new(BuildCrew))
                         .finish_staged(
                             &bf_vector::warm_graph::Plan::production(),
                             |graph| {
@@ -2908,7 +2940,7 @@ impl Engine {
                             &cancelled,
                         )
                         .map(|(graph, _)| graph),
-                    None => builder.finish(&cancelled),
+                    None => builder.with_crew(Arc::new(BuildCrew)).finish(&cancelled),
                 }
                 .map_err(segment::index_error)?;
                 let after: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
