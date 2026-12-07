@@ -34198,3 +34198,31 @@ threads, 226 on seven; pass 2 87 us, 91 on seven, the closing prune apart). On t
 either arm). One server size (six cores); on a 16-core host the cap is not "six workers" any more, it is every core
 but one while queries are absent, and the fixed-`ef` recall loss was measured only up to seven builders. Raw
 outputs were deleted with the host; the numbers above are copied from them.
+
+## Round GB2b — Review fixes for the elastic warm graph build
+
+Local only (no EC2). An independent review of Round GB2 found the construction sound (no race, no deadlock,
+bounded degree, cancellation and liveness good) and flagged these, all fixed:
+
+- **Build CPU was undercounted.** The build read its CPU from `pool().broadcast(thread_cpu)` before and after,
+  which sees only the pool's threads; helpers are scoped threads that exit before the second read. Each helper
+  now carries a `CpuGuard` that adds its thread's CPU delta to the crew's counter when it leaves, and the build's CPU is the pool's plus that counter. It feeds `build_seconds`, the promotion payback test, and `build_estimate`. Test:
+  a thread's guard counts its CPU (0.05 s of spin reads between 0.05 and 0.5 s) and the total includes it.
+- **Recluster takes the spare cores from a graph build.** The lease is now an owner token, not a flag, and a graph phase is
+  `yielding`. A recluster phase planning helpers takes the lease at once from a yielding holder; the graph's helpers
+  see `keep()` false between batches and leave (also when parked), so they stop within one batch (at most the
+  262.5 us latency budget). No new setting. Tests: a recluster phase takes the lease from a graph phase and the
+  graph's helpers then run no batch; a parked helper leaves when the lease is taken; two graph phases, or two
+  recluster phases, never take it from each other.
+- **Memory.** The `FIXED` comment is corrected, and the reservation takes the number of building threads and charges
+  one visitation bitset each (rows/4 bytes), where the 1/16 margin alone would not cover a many-core host or a
+  low-dimension graph (at 128 padded dimensions the margin is about 12 bytes a row, 63 threads need 16). The engine passes
+  the larger of the pool and all spare cores. `map_batches` kept one `OnceLock` per batch, 4 bytes a row in pass 1
+  (400 MB at 100M rows); both the graph build and recluster's `for_chunks` now run through a no-output `for_batches`.
+- **Fixed-`ef` recall** is documented as a known trade-off with its serving-CPU cost in `docs/design/hot-tier-graph.md`.
+  Whether pass 2's in-order batch claiming explains it was **not tested**: it needs a 1M-row build per arm.
+- **Per-point constant refit without the closing prune.** The GB2 fit used pass 2's wall with the 3.45 s closing prune
+  inside it. Without it, pass 1 is 201 us a point and pass 2 83 us, the slope 1.63 us a beam slot (still 1,600 ns), and
+  the base 46,000 ns (was 50,000). Pass 2's helper batch becomes three points (253 us at 84 us a point) instead of two.
+  **This change was not measured on EC2:** the batch is within the same latency budget by the derivation, and
+  nothing else changes build timing, but the quiet build time and 4 q/s p90 were not re-run.

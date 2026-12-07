@@ -2742,7 +2742,43 @@ fn stitch_pool() -> &'static rayon::ThreadPool {
 /// at least one), so a query waits at most that long for its core. Helpers run at the pool's
 /// background priority. With no spare core, or another phase holding them, the batches are
 /// [`GRAPH_BATCH`] points, as on the default crew.
-struct BuildCrew;
+#[derive(Default)]
+struct BuildCrew {
+    /// CPU nanoseconds the helper threads spent, added as each leaves. The build pool's own threads
+    /// are not in it: their CPU is read from the pool (`pool().broadcast`), which the helpers, being
+    /// scoped threads that end with every batch run, are not part of.
+    helper_cpu_ns: AtomicU64,
+}
+/// Adds its thread's CPU time since creation to a counter when it drops.
+struct CpuGuard<'a> {
+    counter: &'a AtomicU64,
+    started: f64,
+}
+impl<'a> CpuGuard<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        Self {
+            counter,
+            started: thread_cpu(),
+        }
+    }
+}
+impl Drop for CpuGuard<'_> {
+    fn drop(&mut self) {
+        let spent = (thread_cpu() - self.started).max(0.);
+        self.counter
+            .fetch_add((spent * 1e9) as u64, Ordering::Relaxed);
+    }
+}
+impl BuildCrew {
+    /// CPU seconds the helpers have spent so far.
+    fn helper_cpu(&self) -> f64 {
+        self.helper_cpu_ns.load(Ordering::Relaxed) as f64 / 1e9
+    }
+    /// CPU seconds of the build so far: the pool's threads, and the helpers that have finished.
+    fn build_cpu(&self) -> f64 {
+        pool().broadcast(|_| thread_cpu()).into_iter().sum::<f64>() + self.helper_cpu()
+    }
+}
 /// Points per batch with no helpers, and the most per batch with them.
 const GRAPH_BATCH: usize = 16;
 #[allow(clippy::needless_lifetimes)]
@@ -2754,14 +2790,18 @@ impl bf_vector::warm_graph::Crew for BuildCrew {
         make: &'a (dyn Fn() -> Box<dyn FnMut(std::ops::Range<usize>) + 'a> + Sync),
     ) {
         let small = crate::recluster::items_within_budget(ns_per_item, 128);
-        crate::recluster::Phase::new(items, small, GRAPH_BATCH).for_chunks(
+        crate::recluster::Phase::new_yielding(items, small, GRAPH_BATCH).for_chunks(
             items,
             || {
                 #[cfg(not(all(test, target_os = "linux")))]
                 background_priority();
-                make()
+                // A thread outside the pool is a helper: count its CPU when it leaves.
+                let guard = rayon::current_thread_index()
+                    .is_none()
+                    .then(|| CpuGuard::new(&self.helper_cpu_ns));
+                (make(), guard)
             },
-            |work, batch| work(batch),
+            |(work, _), batch| work(batch),
         );
     }
 }
@@ -2824,13 +2864,17 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let Some(estimate) = HotGraph::reservation(count, dims, workers)
-            .and_then(|n| n.checked_add(metadata.saturating_mul(3)))
-            .and_then(|n| n.checked_add(count as u64 * 20))
-            // The first pass's graph (flat links, row tables) is built while the adjacency lives on.
-            .and_then(|n| n.checked_add(count as u64 * HotGraph::OWN_BYTES_PER_ROW))
-            .and_then(|n| n.checked_add(1 << 20))
-        else {
+        let Some(estimate) = HotGraph::reservation(
+            count,
+            dims,
+            workers,
+            build_threads().max(crate::recluster::spare_cores()),
+        )
+        .and_then(|n| n.checked_add(metadata.saturating_mul(3)))
+        .and_then(|n| n.checked_add(count as u64 * 20))
+        // The first pass's graph (flat links, row tables) is built while the adjacency lives on.
+        .and_then(|n| n.checked_add(count as u64 * HotGraph::OWN_BYTES_PER_ROW))
+        .and_then(|n| n.checked_add(1 << 20)) else {
             return Ok(None);
         };
         let limit = bf_alloc::memory_limit_bytes();
@@ -2894,7 +2938,8 @@ impl Engine {
                 let source_cpu = (thread_cpu() - source_started).max(0.);
                 let source_wall = source_wall_started.elapsed().as_secs_f64();
                 let finish_started = Instant::now();
-                let before: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
+                let crew = Arc::new(BuildCrew::default());
+                let before = crew.build_cpu();
                 let checks = AtomicU64::new(0);
                 let cancelled = || c.cancelled() || stop.stopping() || overcommitted()
                     || (checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(16384) && !memory_available(build_floor(limit) / 2));
@@ -2907,11 +2952,11 @@ impl Engine {
                     // of its own (the codes and the source handles are shared) and carry on with the
                     // second pass; the caller swaps the finished graph in.
                     Some(tx) => builder
-                        .with_crew(Arc::new(BuildCrew))
+                        .with_crew(crew.clone())
                         .finish_staged(
                             &bf_vector::warm_graph::Plan::production(),
                             |graph| {
-                                let cpu: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
+                                let cpu = crew.build_cpu();
                                 let phases = graph.phases();
                                 tracing::info!(
                                     rows = count,
@@ -2940,10 +2985,10 @@ impl Engine {
                             &cancelled,
                         )
                         .map(|(graph, _)| graph),
-                    None => builder.with_crew(Arc::new(BuildCrew)).finish(&cancelled),
+                    None => builder.with_crew(crew.clone()).finish(&cancelled),
                 }
                 .map_err(segment::index_error)?;
-                let after: f64 = pool().broadcast(|_| thread_cpu()).into_iter().sum();
+                let after = crew.build_cpu();
                 Ok::<_, ApiError>(Built { graph, sources, locations, source_cpu, build_cpu: (after-before).max(0.), source_wall, finish_wall: finish_started.elapsed().as_secs_f64(), reservation, ids, _slot, _running: worker_running })
             })
         }).await.map_err(segment::index_error)??;
@@ -4623,5 +4668,29 @@ mod plan_tests {
             assert!(now.0 >= last.0 && now.1 >= last.1 && now.0 >= now.1);
             last = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod crew_tests {
+    use super::*;
+
+    /// The CPU of a helper thread, which no pool broadcast sees, reaches the build's total.
+    #[test]
+    fn a_helper_thread_counts_its_cpu_when_it_leaves() {
+        let crew = BuildCrew::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = CpuGuard::new(&crew.helper_cpu_ns);
+                let started = thread_cpu();
+                let mut x = 1u64;
+                while thread_cpu() - started < 0.05 {
+                    x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+                }
+            });
+        });
+        let counted = crew.helper_cpu();
+        assert!((0.05..0.5).contains(&counted), "counted {counted} s");
+        assert!(crew.build_cpu() >= counted);
     }
 }

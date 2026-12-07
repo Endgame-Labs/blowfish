@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use std::{
     sync::{
         Condvar, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
 };
@@ -91,22 +91,62 @@ pub(crate) fn wake_elastic_workers() {
 pub(crate) struct Phase {
     rows: usize,
     helpers: usize,
-    _lease: Option<Lease>,
+    lease: Option<Lease>,
 }
 
-static LEASED: AtomicBool = AtomicBool::new(false);
-/// The spare cores, borrowed until dropped.
-struct Lease(&'static AtomicBool);
+/// Who holds the spare cores: zero if nobody, else a phase's token shifted left once, with the low
+/// bit set if that phase gives way (a graph build, see [`Phase::new_yielding`]).
+static LEASED: AtomicU64 = AtomicU64::new(0);
+static TOKENS: AtomicU64 = AtomicU64::new(1);
+/// The spare cores, borrowed until dropped or taken over by a recluster phase.
+struct Lease {
+    slot: &'static AtomicU64,
+    held: u64,
+}
+impl Lease {
+    /// Take the spare cores if nobody holds them. A phase that does not give way also takes them
+    /// from one that does: the recluster's automatic phases come first, so a graph build's helpers
+    /// leave at their next batch (within the latency budget) and the recluster's own start at once.
+    fn acquire(slot: &'static AtomicU64, yields: bool) -> Option<Self> {
+        let held = (TOKENS.fetch_add(1, Ordering::Relaxed) << 1) | u64::from(yields);
+        let taken = slot
+            .compare_exchange(0, held, Ordering::Acquire, Ordering::Relaxed)
+            .or_else(|current| {
+                if !yields && current & 1 == 1 {
+                    slot.compare_exchange(current, held, Ordering::Acquire, Ordering::Relaxed)
+                } else {
+                    Err(current)
+                }
+            })
+            .ok()?;
+        if taken != 0 {
+            // Parked helpers of the phase that lost the cores must see it.
+            wake_elastic_workers();
+        }
+        Some(Self { slot, held })
+    }
+    fn held(&self) -> bool {
+        self.slot.load(Ordering::Acquire) == self.held
+    }
+}
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        // A no-op if another phase took the cores over.
+        let _ = self
+            .slot
+            .compare_exchange(self.held, 0, Ordering::Release, Ordering::Relaxed);
     }
 }
 
-/// Whether a phase holds the spare cores.
+/// Whether any phase holds the spare cores.
 #[cfg(test)]
 pub(super) fn leased() -> bool {
-    LEASED.load(Ordering::Acquire)
+    LEASED.load(Ordering::Acquire) != 0
+}
+
+/// Cores that helpers and the guaranteed workers may use together: all but [`FOREGROUND_CORES`].
+pub(crate) fn spare_cores() -> usize {
+    cores().saturating_sub(FOREGROUND_CORES)
 }
 
 /// Cores the process may use. Tests can fix it to exercise the helper path on any machine.
@@ -121,7 +161,13 @@ fn cores() -> usize {
 impl Phase {
     /// Plan a phase over `len` rows. `small` rows per batch if helpers run, `large` if not.
     pub(crate) fn new(len: usize, small: usize, large: usize) -> Self {
-        Self::plan(len, small, large, cores(), &LEASED)
+        Self::plan(len, small, large, cores(), &LEASED, false)
+    }
+
+    /// Like [`Phase::new`], for work that gives the cores to a recluster phase that wants them
+    /// (the graph build): its helpers leave within one batch of that phase starting.
+    pub(crate) fn new_yielding(len: usize, small: usize, large: usize) -> Self {
+        Self::plan(len, small, large, cores(), &LEASED, true)
     }
 
     fn plan(
@@ -129,26 +175,29 @@ impl Phase {
         small: usize,
         large: usize,
         cores: usize,
-        leased: &'static AtomicBool,
+        leased: &'static AtomicU64,
+        yields: bool,
     ) -> Self {
         let guaranteed = rayon::current_num_threads();
         let helpers = cores
             .saturating_sub(FOREGROUND_CORES)
             .min(len.div_ceil(small))
             .saturating_sub(guaranteed);
-        if helpers > 0 && !leased.swap(true, Ordering::Acquire) {
+        if helpers > 0
+            && let Some(lease) = Lease::acquire(leased, yields)
+        {
             #[cfg(test)]
             tests::PLANNED.fetch_add(helpers, Relaxed);
             return Self {
                 rows: small,
                 helpers,
-                _lease: Some(Lease(leased)),
+                lease: Some(lease),
             };
         }
         Self {
             rows: large,
             helpers: 0,
-            _lease: None,
+            lease: None,
         }
     }
 
@@ -177,10 +226,10 @@ impl Phase {
         work: impl Fn(&mut S, std::ops::Range<usize>) + Sync,
     ) {
         let batch = self.rows;
-        self.map_batches(len.div_ceil(batch), init, |state, index| {
+        self.for_batches(len.div_ceil(batch), init, |state, index| {
             let start = index * batch;
             work(state, start..start.saturating_add(batch).min(len));
-            Some(())
+            true
         });
     }
 
@@ -205,54 +254,92 @@ impl Phase {
         map: impl Fn(&mut S, usize) -> Option<R> + Sync,
     ) -> Option<Vec<R>> {
         if self.helpers > 0 {
-            return run(
-                len,
-                init,
-                map,
-                rayon::current_num_threads(),
-                self.helpers.min(len),
-                foreground,
-            );
+            let output: Vec<_> = (0..len).map(|_| OnceLock::new()).collect();
+            let finished = self.for_batches(len, init, |state, index| {
+                map(state, index).is_some_and(|result| output[index].set(result).is_ok())
+            });
+            if !finished {
+                return None;
+            }
+            return output.into_iter().map(OnceLock::into_inner).collect();
         }
         (0..len).into_par_iter().map_init(&init, &map).collect()
     }
+
+    /// Run `work` over batch indices `0..len`, each once, until one returns `false`. It keeps no
+    /// output, so it costs no memory per batch. Returns whether every batch ran.
+    fn for_batches<S>(
+        &self,
+        len: usize,
+        init: impl Fn() -> S + Sync,
+        work: impl Fn(&mut S, usize) -> bool + Sync,
+    ) -> bool {
+        let keep = || self.lease.as_ref().is_none_or(Lease::held);
+        if self.helpers > 0 {
+            return run(
+                len,
+                init,
+                work,
+                rayon::current_num_threads(),
+                self.helpers.min(len),
+                foreground,
+                keep,
+            );
+        }
+        let ok = AtomicBool::new(true);
+        (0..len)
+            .into_par_iter()
+            .for_each_init(&init, |state, index| {
+                if !work(state, index) {
+                    ok.store(false, Relaxed);
+                }
+            });
+        ok.load(Relaxed)
+    }
 }
 
-fn run<S, R: Send + Sync>(
+/// Run `work` over `0..len` on `guaranteed` pool workers and up to `helpers` extra threads. A
+/// helper parks while `foreground()` and leaves for good once `keep()` is false, only ever between
+/// batches. Returns whether every batch ran (`work` returned `true` each time).
+fn run<S>(
     len: usize,
     init: impl Fn() -> S + Sync,
-    map: impl Fn(&mut S, usize) -> Option<R> + Sync,
+    work: impl Fn(&mut S, usize) -> bool + Sync,
     guaranteed: usize,
     helpers: usize,
     foreground: impl Fn() -> bool + Sync,
-) -> Option<Vec<R>> {
+    keep: impl Fn() -> bool + Sync,
+) -> bool {
     let next = AtomicUsize::new(0);
-    let output: Vec<_> = (0..len).map(|_| OnceLock::new()).collect();
+    let complete = AtomicBool::new(true);
     let work = |state: &mut S, elastic: bool| {
         while next.load(Relaxed) < len {
+            if elastic && !keep() {
+                break;
+            }
             if elastic && foreground() {
                 // Check again under the same mutex used to wake helpers. While parked, this
                 // worker owns no work, so the guaranteed workers can claim every remaining batch.
                 drop(
                     QUIET
                         .wait_while(WAIT.lock().unwrap_or_else(PoisonError::into_inner), |()| {
-                            next.load(Relaxed) < len && foreground()
+                            next.load(Relaxed) < len && foreground() && keep()
                         })
                         .unwrap_or_else(PoisonError::into_inner),
                 );
-                if next.load(Relaxed) >= len {
+                if next.load(Relaxed) >= len || !keep() {
                     break;
                 }
             }
             let index = next.fetch_add(1, Relaxed);
-            let Some(slot) = output.get(index) else {
+            if index >= len {
                 break;
-            };
-            let Some(result) = map(state, index) else {
+            }
+            if !work(state, index) {
+                complete.store(false, Relaxed);
                 next.store(len, Relaxed);
                 break;
-            };
-            assert!(slot.set(result).is_ok());
+            }
         }
     };
     thread::scope(|scope| {
@@ -284,7 +371,7 @@ fn run<S, R: Send + Sync>(
             .into_par_iter()
             .for_each_init(&init, |state, _| work(state, false));
     });
-    output.into_iter().map(OnceLock::into_inner).collect()
+    complete.load(Relaxed)
 }
 
 #[cfg(test)]
@@ -297,18 +384,114 @@ pub(super) mod tests {
     /// Helpers planned across every phase.
     pub(crate) static PLANNED: AtomicUsize = AtomicUsize::new(0);
 
+    /// [`run`] with one output slot per batch, as `map_batches` keeps them.
+    fn run_map<R: Send + Sync>(
+        len: usize,
+        init: impl Fn() + Sync,
+        map: impl Fn(&mut (), usize) -> Option<R> + Sync,
+        guaranteed: usize,
+        helpers: usize,
+        foreground: impl Fn() -> bool + Sync,
+    ) -> Option<Vec<R>> {
+        let output: Vec<_> = (0..len).map(|_| OnceLock::new()).collect();
+        let complete = run(
+            len,
+            init,
+            |state, index| map(state, index).is_some_and(|r| output[index].set(r).is_ok()),
+            guaranteed,
+            helpers,
+            foreground,
+            || true,
+        );
+        complete.then(|| output.into_iter().map(OnceLock::into_inner).collect())?
+    }
+
+    #[test]
+    fn a_recluster_phase_takes_the_cores_from_a_yielding_one_and_its_helpers_leave() {
+        static OWN: AtomicU64 = AtomicU64::new(0);
+        let guaranteed = rayon::current_num_threads();
+        let graph = Phase::plan(1000, 1, 16, guaranteed + 2, &OWN, true);
+        assert!(graph.helpers > 0 && graph.lease.as_ref().unwrap().held());
+        // Another yielding phase cannot take them, but a recluster phase can, at once.
+        let other_graph = Phase::plan(1000, 1, 16, guaranteed + 2, &OWN, true);
+        assert_eq!(other_graph.helpers, 0);
+        let recluster = Phase::plan(1000, 1, 16, guaranteed + 2, &OWN, false);
+        assert!(recluster.helpers > 0 && recluster.lease.as_ref().unwrap().held());
+        assert!(!graph.lease.as_ref().unwrap().held());
+        // The graph's helpers do no batch once they have lost the cores: only the pool runs it.
+        let ran_on_helper = AtomicBool::new(false);
+        let finished = graph.for_batches(
+            200,
+            || (),
+            |(), _| {
+                if thread::current()
+                    .name()
+                    .is_some_and(|n| n.starts_with("bf-recluster-elastic"))
+                {
+                    ran_on_helper.store(true, Relaxed);
+                }
+                true
+            },
+        );
+        assert!(finished && !ran_on_helper.load(Relaxed));
+        // The graph's end does not release the cores the recluster now holds.
+        drop(graph);
+        assert!(OWN.load(Ordering::Acquire) != 0);
+        // A recluster phase never gives way to another.
+        let second = Phase::plan(1000, 1, 16, guaranteed + 2, &OWN, false);
+        assert_eq!(second.helpers, 0);
+        drop((recluster, second));
+        assert_eq!(OWN.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_parked_helper_leaves_when_the_cores_are_taken() {
+        let keep = AtomicBool::new(true);
+        let (parked, wait_for_park) = mpsc::sync_channel(1);
+        let wait_for_park = Mutex::new(wait_for_park);
+        let finished = thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                run(
+                    4,
+                    || (),
+                    |(), _| {
+                        // The pool's workers wait until the helper has parked and then left.
+                        wait_for_park
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        true
+                    },
+                    1,
+                    1,
+                    || true,
+                    || keep.load(Relaxed),
+                )
+            });
+            thread::sleep(Duration::from_millis(100));
+            keep.store(false, Relaxed);
+            wake_elastic_workers();
+            for _ in 0..4 {
+                parked.send(()).unwrap();
+            }
+            runner.join().unwrap()
+        });
+        assert!(finished);
+    }
+
     #[test]
     fn a_panicking_helper_propagates_and_releases_the_lease() {
-        static OWN: AtomicBool = AtomicBool::new(false);
+        static OWN: AtomicU64 = AtomicU64::new(0);
         let (claimed, wait_for_claim) = mpsc::channel();
         let wait_for_claim = Mutex::new(wait_for_claim);
         let guaranteed = rayon::current_num_threads();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let phase = Phase::plan(2, 1, 8, guaranteed + 2, &OWN);
-            assert!(OWN.load(Ordering::Acquire) && phase.helpers > 0);
+            let phase = Phase::plan(2, 1, 8, guaranteed + 2, &OWN, false);
+            assert!((OWN.load(Ordering::Acquire) != 0) && phase.helpers > 0);
             // The guaranteed workers hold their batches until the helper has claimed the other,
             // so the helper always runs one, and its panic is the only one.
-            run(
+            run_map(
                 2,
                 || (),
                 |(), _| {
@@ -332,15 +515,18 @@ pub(super) mod tests {
             )
         }));
         assert!(outcome.is_err(), "a helper's panic must reach the caller");
-        assert!(!OWN.load(Ordering::Acquire), "the lease must be released");
+        assert!(
+            OWN.load(Ordering::Acquire) == 0,
+            "the lease must be released"
+        );
     }
 
     #[test]
     fn chunks_cover_every_item_once_with_and_without_helpers() {
-        static OWN: AtomicBool = AtomicBool::new(false);
+        static OWN: AtomicU64 = AtomicU64::new(0);
         let guaranteed = rayon::current_num_threads();
         for (cores, helpers) in [(1, false), (guaranteed + 3, true)] {
-            let phase = Phase::plan(1000, 3, 16, cores, &OWN);
+            let phase = Phase::plan(1000, 3, 16, cores, &OWN, false);
             assert_eq!(phase.helpers > 0, helpers);
             let seen: Vec<_> = (0..1000).map(|_| AtomicUsize::new(0)).collect();
             phase.for_chunks(
@@ -366,17 +552,17 @@ pub(super) mod tests {
 
     #[test]
     fn a_phase_without_helpers_keeps_the_large_batches() {
-        static OWN: AtomicBool = AtomicBool::new(false);
+        static OWN: AtomicU64 = AtomicU64::new(0);
         let guaranteed = rayon::current_num_threads();
-        let off = Phase::plan(100_000, 12, 2048, 1, &OWN);
-        let on = Phase::plan(100_000, 12, 2048, guaranteed + 4, &OWN);
+        let off = Phase::plan(100_000, 12, 2048, 1, &OWN, false);
+        let on = Phase::plan(100_000, 12, 2048, guaranteed + 4, &OWN, false);
         // A second phase cannot borrow the cores while the first holds them.
-        let second = Phase::plan(100_000, 12, 2048, guaranteed + 4, &OWN);
+        let second = Phase::plan(100_000, 12, 2048, guaranteed + 4, &OWN, false);
         assert_eq!((off.rows(), off.helpers), (2048, 0));
         assert_eq!((on.rows(), on.helpers > 0), (12, true));
         assert_eq!((second.rows(), second.helpers), (2048, 0));
         drop((off, on, second));
-        assert!(!OWN.load(Ordering::Acquire));
+        assert!(OWN.load(Ordering::Acquire) == 0);
     }
 
     #[test]
@@ -385,7 +571,7 @@ pub(super) mod tests {
         let wait_for_park = Mutex::new(wait_for_park);
         let checked = AtomicBool::new(false);
         let items: Vec<_> = (0..64).collect();
-        let output = run(
+        let output = run_map(
             items.len(),
             || (),
             |(), index| {
@@ -419,7 +605,7 @@ pub(super) mod tests {
         let wait_for_claim = Mutex::new(wait_for_claim);
         let foreground = AtomicBool::new(true);
         let items = [7, 4];
-        let output = run(
+        let output = run_map(
             items.len(),
             || (),
             |(), index| {

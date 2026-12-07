@@ -93,7 +93,7 @@ impl HotGraphBuilder {
     /// Reserve final SQ8 arrays without creating temporary files. At most `count` rows may
     /// be appended, in immutable source-leaf order. The caller reserves the complete build.
     pub fn new(dims: usize, count: usize) -> Result<Self> {
-        if HotGraph::reservation(count, dims, 1).is_none() {
+        if HotGraph::reservation(count, dims, 1, 1).is_none() {
             return Err(Error::InvalidInput("unsupported graph source shape".into()));
         }
         Ok(Self {

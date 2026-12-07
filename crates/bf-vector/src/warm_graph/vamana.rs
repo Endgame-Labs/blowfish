@@ -130,9 +130,9 @@ impl Neighbors {
         self.len += 1;
     }
 }
-/// Fixed allowance on top of the per-row peak: per-thread visitation bitsets and construction
-/// scratch for the largest build pool (six threads), the beam and neighbor scratch, and allocator
-/// slack. Round GM1 measured the real fixed part far below it.
+/// Fixed allowance on top of the per-row peak: the beam and neighbor scratch of every thread, and
+/// allocator slack. The per-thread visitation bitset grows with the rows, so it is charged apart
+/// (`threads` in [`reservation`]). Round GM1 measured the real fixed part far below it.
 const FIXED: u64 = 64 << 20;
 /// Safety margin on the per-row peak, as a fraction: 1/16, covering allocator rounding of the
 /// large arrays and the capacities the build's vectors grow to. Round GM1 measured the true peak
@@ -171,9 +171,11 @@ fn retained_bytes_per_row(padded: u64) -> Option<u64> {
 /// margin, or the retained graph with `queries` simultaneous visitation arrays, whichever is
 /// larger. Round GM1 replaced a 25% surcharge on a doubled per-row estimate by this exact
 /// breakdown, which a test checks against a counting allocator.
-pub(super) fn reservation(rows: u64, padded: u64, queries: u64) -> Option<u64> {
+pub(super) fn reservation(rows: u64, padded: u64, queries: u64, threads: u64) -> Option<u64> {
+    // Each building thread owns a visitation bitset (`Work::new`): 8 bytes a 32 rows, like a query's.
     let construction = rows
         .checked_mul(peak_bytes_per_row(padded)?)?
+        .checked_add(threads.checked_mul(rows.div_ceil(32).checked_mul(8)?)?)?
         .checked_add(FIXED)?;
     let serving = rows
         .checked_mul(retained_bytes_per_row(padded)?)?
@@ -319,11 +321,13 @@ impl Drop for Meter<'_> {
 }
 /// What one insertion costs a core regardless of the beam: the point's own prune and its reverse
 /// edges. Round GB2 fitted the two constants to the two passes on a c7a.2xlarge (1M NQ rows, 2 workers, one
-/// per core, nothing else running): pass 1 (beam 96) took 101.5 s of wall, which is 203 us a
-/// point, and pass 2 (beam 24, closing prune included) took 45.0 s, which is 90 us a point.
-/// `INSERT_BEAM_NS` is their difference over the 72 beam slots between them (1.57 us, rounded to
-/// 1,600 ns), and `INSERT_BASE_NS` the remainder (about 52 us, rounded to 50,000 ns).
-const INSERT_BASE_NS: u64 = 50_000;
+/// per core, nothing else running), with each pass's closing prune taken out, since it is a separate
+/// crew run with its own cost ([`CLEANUP_NS`]). Pass 1 (beam 96) took 101.5 s of wall, less 1.15 s of
+/// closing prune (2.3 us a row over two workers): 100.4 s, which is 201 us a point. Pass 2 (beam 24)
+/// took 45.0 s, less 3.45 s of closing prune (6.9 us a row): 41.6 s, which is 83 us a point.
+/// `INSERT_BEAM_NS` is their difference over the 72 beam slots between them (1.63 us, rounded to
+/// 1,600 ns), and `INSERT_BASE_NS` the remainder, 47 us from pass 1 and 45 us from pass 2: 46,000 ns.
+const INSERT_BASE_NS: u64 = 46_000;
 /// What each slot of the construction beam adds to one insertion (search steps and their scores).
 const INSERT_BEAM_NS: u64 = 1_600;
 /// What inserting one point costs a core in a pass of beam `beam`, for a crew's batch sizing.

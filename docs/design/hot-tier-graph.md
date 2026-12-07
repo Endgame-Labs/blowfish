@@ -79,6 +79,23 @@ not deterministic across thread counts, and was not before: concurrent inserts r
 neighbors a full list keeps depends on interleaving. Calibration measures the finished graph, so serving quality is
 checked either way (recall at the default effort matched main's in Round GB2).
 
+Known trade-off: at a fixed `ef`, five to seven concurrent builders lose 0.004 to 0.007 recall@10 against main's
+two-thread build (the same graph at `ef` 75 recalls about what main's reaches at `ef` 60). Calibration absorbs it
+by choosing a larger `ef`, so the price is serving CPU: up to one effort step, about a quarter more navigation per
+query, in the worst case. End to end on a six-core server it measured as p90 at 4 q/s 1.03 times main's and
+16-client throughput 0.993 times main's (Round GB2). The cause is not established. Whether pass 2's in-order batch
+claiming explains it was not tested (it needs a 1M-row build per arm).
+
+Memory: every thread that builds, helpers included, owns a visitation bitset of 8 bytes per 32 rows (`Work`). The
+reservation charges one per thread that may run (the larger of the pool and all spare cores), apart from the
+per-row peak and its 1/16 margin, so a many-core host is not left to the margin.
+
+Priority: the helpers' lease is shared with automatic recluster, and recluster wins. A graph build's phase is
+`yielding`: when a recluster phase plans helpers while a graph phase holds the spare cores, the recluster phase
+takes the lease at once and the graph's helpers (parked or running) leave at their next batch, within the
+latency budget. The pool's guaranteed workers carry on, and the graph's next pass can borrow the cores again if
+they are free. A recluster phase never gives way to another phase.
+
 Source decoding, local I/O, and construction all run on that pool. The blocking job retains the
 memory charge, construction slot, spill owner, and shutdown tracking if its async waiter is cancelled.
 A running build checks the current manifest every 30 seconds, and checks its source again before
