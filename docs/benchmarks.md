@@ -33628,3 +33628,282 @@ the coarse centers matched.
 
 The host ran about 0.95 hours (about $0.39 in compute). The instance, volume, key pair, and security group
 were deleted.
+
+## Round RC2c — Helpers yield to writes and index passes, and a machine with no helpers keeps large batches (EC2)
+
+The independent review of RC2b said ship, with three follow-ups. This round made them and measured them.
+
+**Changes** (no settings, no environment variables, no format change).
+- **Helpers park for any foreground work.** Before, only queries parked them. Now a helper also parks while a
+  write is received, parsed, or committed (a guard in the write path and in the HTTP write middleware) and
+  while an index pass runs (the existing `INDEXING` counter, which already paused builds between slabs). The
+  last of any of these to end wakes them. With writes constantly arriving, a build runs on its guaranteed
+  half of the cores, as it did on main.
+- **Latency-sized batches only where a helper can claim them.** Each phase now plans itself (`elastic::Phase`):
+  if it gets the spare cores, it uses the 12-row BF16 and 36-row scalar batches, and if there are no
+  spare cores (one or two cores, or another build holds them) it uses main's 2,048 and 128 rows. Batch
+  size never changes results.
+- **Constants stated exactly.** The budget is `2,100,000 / 8 = 262,500 ns`, so the batches are 36 rows
+  (`262,500 / 7,000`, down to a multiple of four) and 12 rows (`262,500 / 20,000`). The 7,000 and 20,000 ns row
+  costs are the measured 6.8 and 19 µs rounded up. They stay constants rather than a first-batch timing:
+  a phase's batch size has to exist before its first batch, and a timing would make batch boundaries
+  differ between runs.
+- `WAIT` and the condition variable no longer panic on a poisoned mutex.
+- **Tests.** `assign_leaves` (scalar and BF16 matrix scoring) and `reassign_nearby` run under the build's own
+  pool with helpers planned and with none, and their outputs are equal. A mid-phase cancel returns `None` at
+  every stop point and frees the spare cores. A helper that panics reaches the caller, and the lease is released.
+
+**Setup.** As RC2b: one on-demand `c7a.2xlarge` in us-west-2 (0.8 hours, about $0.32), the same 1M-row NQ
+checkpoint for every run (seven segments this time), server on CPUs 0–5 and clients on CPUs 6–7, Rust
+1.100.0 with `target-cpu=native`. Three binaries from one target directory: main `a486349`, RC2b
+`aff04a5`, and this round, with their modification times and hashes checked. The checkpoint's `main` is
+the same code as RC2b's baseline. Runs went in ABBA order (ABC–CBA for the write case).
+
+**Results** (build seconds from the installed metric; medians of the runs listed).
+
+| Scenario | Main | RC2b | RC2c |
+|---|---:|---:|---:|
+| Quiet build (s) | 35.92, 38.71, 37.18, 37.69, 36.93 (**37.18**) | 29.41, 29.15 (29.28) | 30.44, 29.15, 30.66, 30.41, 30.15 (**30.41**, 1.22×) |
+| 4 q/s p90 (ms) | 2.57, 2.67, 2.45, 2.51, 2.46 (**2.51**) | 33.5, 2.68 | 2.82, 83.7, 2.86, 2.59, 2.95 (**2.86**, 1.14×) |
+| Saturated build (s) | 63.37, 62.62 | | 57.09, 57.09 (**1.10×**) |
+| Saturated q/s | 1,812, 1,816 | | 1,854, 1,855 |
+| Saturated p50 / p90 (ms) | 8.2 / 12.9 | | 8.1 / 12.4 |
+| Two CPUs, build (s) | 71.33, 71.58 | 74.58, 74.34 | 70.83, 70.58 (**0.99×** of main) |
+| Two CPUs, 4 q/s p90 (ms) | 3.42, 3.41 | 3.34, 3.26 | 3.41, 3.45 |
+
+The 83.7 and 33.5 ms p90s are one-off runs (a cold copy of the checkpoint), as in RC2b. Without the 83.7 ms run,
+RC2c's p90 median is 2.84 ms. The quiet build is about 1 s (3 percent) slower than RC2b's in the same session; the
+stage timings show no single cause (`leaf_kmeans` 3.18 against 3.03 s, the rest within 0.05 s), so I treat
+it as run-to-run spread plus the 36-row against 32-row batches.
+
+**The no-helper path (two CPUs).** RC2b's 12-row BF16 batches cost it 4.4 percent there (74.5 against 71.4 s),
+which is the review's second finding. RC2c matches main (70.7 against 71.4 s), since a phase with no helpers
+uses main's batches.
+
+**The write case.** A bulk load of 1,000,000 NQ rows (vectors only, 5,000 a write, four in flight) into a second
+namespace while the 1M-row namespace's recluster ran. A first attempt with 400,000 rows ended its load
+in 19 seconds, well before the 43-second build, so the overlap was short. With 1,000,000 rows it ran about 42 seconds
+of the 64-second build. The unindexed tail is the namespace's `unindexed_bytes`, sampled every second.
+
+| Arm | Ingest (rows/s) | Build (s) | Tail mean / max (GB) |
+|---|---:|---:|---:|
+| Main | 17,783, 23,612 (20,698) | 77.2, 65.6 | 1.39 / 2.06, 1.00 / 1.56 |
+| RC2b | 21,992, 21,739 (21,866) | 62.6, 64.1 | 0.87 / 1.48, 0.97 / 1.51 |
+| RC2c | 24,118, 24,097 (**24,108**) | 63.9, 64.4 | 0.96 / 1.59, 0.95 / 1.56 |
+
+Ingest and tail are no worse than main's (the first main run was slow for reasons I did not find; the second,
+23,612 rows/s, is within 2 percent of RC2c). RC2b did not starve ingest here either: the loader is one Python
+process, which at about 24,000 rows/s leaves cores idle, so the helpers had little to take. The change
+protects the case where writes saturate the cores, by construction (a helper never starts a batch while a
+write is in flight), but this measurement does not show a difference.
+
+**Identity.** Main and RC2c reclustered separate copies of the checkpoint on six cores and on two. Each
+tier had 64 slab objects. All of them matched in size and SHA-256 after masking bytes 8–23, and the coarse
+centers matched.
+
+Gates: workspace clippy clean; debug workspace tests pass (counts in the worker report). The instance,
+volume, key pair, and security group were deleted.
+
+## Round TQ2 — Reuse certified cosine screens over the strong WAL tail
+
+### Baseline profile
+
+The baseline was main `2872f80` (v0.1.148), and the candidate code was `b757048`.
+The profile and paired runs used a dedicated
+on-demand c7a.2xlarge in us-west-2, a local file store, and Ubuntu 24.04 with Rust 1.100.0.
+The server used six physical cores in a 12 GiB cgroup, and the clients used two separate cores.
+`bench/nq/load.py` loaded the first 1M NQ vectors (1,024-dimensional f16 cosine, ID and vector
+only), with 5,000 rows per write and four writes in flight. A serial client sent different NQ
+queries at up to 4 q/s, with top-k 10 and ID-only projection. Both timing binaries were built
+with `cargo build --release -p blowfish --bin blowfish`, and their modification times were
+checked. The paired runs disabled background recall sampling.
+
+The profiled strong load returned 85 queries, at 248 ms p50 and 507 ms p90. The tail had a
+median of 195,000 live rows and a maximum of 300,000. Main's full decoded block fits about
+50,000 rows in its 256 MiB allowance. It was unavailable in 84 of 90 scans, including the
+scans of versions abandoned after a WAL probe. The six fitting scans built five blocks.
+Above the cutoff, the setup was cheap and screening was absent. Each scan fetched or decoded
+full vectors and scored them again.
+
+| Median wall time (ms) | Oversized live scans | Live at the chosen 300k tail | Idle, same six queries and same tail |
+|---|---:|---:|---:|
+| Snapshot with WAL probe | 0.052 | 0.053 | 0.043 |
+| Segment search and hydration, when present | 10.92 | 1.34 | 32.432 |
+| Tail preparation | 0.006 | 0.006 | 0.006 |
+| Tail scoring | 226.71 | 264.77 | 194.675 |
+| Result merge | 0.022 | 0.022 | 0.022 |
+
+Per-row sampling in one of every 32 rows attributed 812 worker-ms to cache lookup and decoding
+and 287 worker-ms to exact distance for the median oversized live scan. These are summed
+worker elapsed times, so they are higher than wall time. Screening took zero time there.
+Five of the 79 oversized requests ran a catch-up, with a median of 45 ms among those five.
+The six matched idle queries ran against a copy of the same manifest and immutable WAL slots.
+Their rows matched exactly. The live tail scan was about 1.36× slower, and decoding still
+accounted for most of the sampled work without the writer.
+
+### Change
+
+The tail cache reserves three quarters of its existing share for contiguous i8 cosine screens
+and one quarter for exact decoded vectors. Each slab holds up to 4,096 rows. A query snapshot
+orders references to the live rows, sharing existing slabs by immutable document identity
+across writes and checkpoint advances. New allocations carry their charge until the last query
+releases them. If a tail exceeds the screen budget, its uncached suffix takes the exact path.
+
+The screen bounds cosine distance using the actual vector norm and a conservative quantization
+error. It prunes only when the bound is strictly past the kth exact distance, including a bound
+shared by completed scan chunks. Screen survivors use the original exact scoring kernel. Missing
+screens, other metrics, and requests that need every score go through exact scoring. Preparation
+and screened fan-out use the existing query pool, which schedules them independently of
+segment construction.
+
+Strong vector queries on a locally active, large tail wait for the usual WAL confirmation before
+searching, so a query whose probe observes a newer version avoids preparing and scanning the
+old tail first. On the first prototype, each new snapshot prepared a median of 15,000 new rows,
+and writes and indexing could still delay that work for hundreds of milliseconds. With a
+checkpoint to seed top-k, the screen eliminated more than 99% of sampled exact scores in
+that profile.
+
+### Paired bulk-load measurements
+
+Each mode ran in ABBA order with a fresh store for each arm. The query client kept one request
+in flight and recorded successful queries started during the load.
+
+| Mode | Pair order | Queries, main / TQ2 | Main p50 / p90 (ms) | TQ2 p50 / p90 (ms) | Main / TQ2 rows/s |
+|---|---|---:|---:|---:|---:|
+| Strong | Main then TQ2 | 85 / 72 | 254.38 / 706.56 | 82.74 / 357.38 | 33,009 / 46,847 |
+| Strong | TQ2 then main | 87 / 75 | 260.58 / 479.90 | 76.46 / 346.65 | 33,550 / 46,711 |
+| Eventual | Main then TQ2 | 71 / 74 | 17.74 / 394.20 | 13.93 / 309.07 | 48,070 / 48,522 |
+| Eventual | TQ2 then main | 73 / 73 | 17.31 / 364.61 | 15.11 / 325.43 | 48,452 / 48,742 |
+
+Strong p50 improved 3.07–3.41×, p90 fell 28–49%, and ingest improved 1.39–1.42×.
+Strong queries scanned median tails of 205k and 215k rows on main and 175k and 170k rows
+on TQ2. The peak tails were 310k on main and 280k on TQ2. Eventual reads still scanned at
+most 20k WAL rows in each arm, with lower p50 and p90 in both pairs.
+
+### Warm queries
+
+Both versions queried the same read-only, reclustered 1M-row checkpoint with zero WAL rows.
+Each arm ran 512 warm-up queries and 1,024 timed queries, with one request in flight.
+
+| Mode | Pair order | Main p50 / p90 (ms) | TQ2 p50 / p90 (ms) |
+|---|---|---:|---:|
+| Strong | Main then TQ2 | 1.44 / 2.64 | 1.44 / 2.61 |
+| Strong | TQ2 then main | 1.42 / 2.61 | 1.45 / 2.59 |
+| Eventual | Main then TQ2 | 1.43 / 2.60 | 1.44 / 2.62 |
+| Eventual | TQ2 then main | 1.43 / 2.58 | 1.42 / 2.60 |
+
+The warm p50 and p90 measurements differed by at most 0.04 ms, and ordered IDs and distance
+bits matched in all 4,096 paired comparisons.
+
+### Correctness
+
+Both binaries ran all 3,452 NQ queries in each mode against the same frozen checkpoint and WAL.
+The full strong tail held 300,000 rows, and the capped eventual view held 20,000. Ordered IDs
+and exact distance bits matched in all 6,904 comparisons.
+
+The engine tests exercise reuse across interleaved appends, replacements, and checkpoint
+advances, and verify that queries still score the uncached suffix of an oversized tail. The
+strong-query test checks that an acknowledged write is visible to the next query whether the
+write was committed by the querying engine or by a peer sharing its store. The existing
+differential tests cover exact ranking, filters, ties, and concurrent checkpoint publication.
+
+## Rounds TQ2b and TQ2c — Concurrent strong queries, Euclidean, and overwrite loads
+
+Candidate `f59e070` against main `a486349` (v0.1.149). TQ2b made the change: queries on the same
+snapshot wait for one screen build instead of scoring the tail exactly, other metrics keep a
+prepared exact block, `reserve` stops evicting other namespaces when that frees nothing, mostly
+dead slabs are replaced, the wait branch keeps its prefetch, and the screen bound compares
+negative distances correctly. TQ2c measured it, because TQ2b's worker ran out of credits first.
+The tests added cover a second query getting the screen, a replaced document with an unchanged
+identity (the check fails the test when removed), a negative shared bound, scans of more than
+two chunks, overwrite coverage, and a budget that cannot be released.
+
+Setup: one on-demand c7a.2xlarge in us-west-2 (0.79 instance-hours), six cores for the server and
+two for the clients, 1M NQ vectors (1,024-d f16, ID and vector only), 5,000 rows per write, and
+four writes in flight. Both binaries were built with `cargo build --release -p blowfish`, and
+their modification times were checked. Cases ran ABBA, each arm on a fresh store, and recall
+sampling was off. Queries were top-k 10 on a fixed set of NQ vectors.
+
+### Cosine during the load
+
+| Case | Arm | Queries | p50 / p90 (ms) | Rows/s | Large tail (100k+ rows) p50 / p90 (ms) | Small tail p50 / p90 (ms) |
+|---|---|---:|---:|---:|---|---|
+| Strong, 1 client | main | 117, 111 | 274.0 / 532.0, 280.1 / 561.4 | 24,135, 25,109 | | |
+| Strong, 1 client | TQ2c | 110, 113 | 64.8 / 240.7, 58.2 / 216.0 | 32,524, 31,837 | | |
+| Eventual, 1 client | main | 105, 105 | 5.2 / 430.7, 6.7 / 326.6 | 32,818, 33,355 | | |
+| Eventual, 1 client | TQ2c | 113, 116 | 4.8 / 125.6, 3.9 / 114.3 | 32,991, 31,909 | | |
+| Strong, 4 clients | main | 1,827, 1,829 | 0.87 / 9.0, 0.90 / 22.5 | 25,831, 26,297 | 1,229 / 1,893, 1,192 / 1,883 | 0.85 / 2.2, 0.88 / 3.3 |
+| Strong, 4 clients | TQ2c | 5,872, 5,846 | 3.6 / 59.7, 3.4 / 59.6 | 28,708, 28,862 | 32.0 / 107.0, 31.9 / 115.0 | 0.76 / 6.6, 0.70 / 6.6 |
+| Strong, 16 clients | main | 5,933, 5,665 | 1.36 / 6.0, 1.34 / 7.1 | 20,879, 20,208 | 3,661 / 5,907, 3,567 / 5,549 | 1.34 / 4.0, 1.32 / 4.0 |
+| Strong, 16 clients | TQ2c | 11,402, 11,530 | 11.0 / 179.2, 6.4 / 176.0 | 21,851, 22,465 | 135.8 / 222.0, 136.5 / 224.0 | 1.79 / 19.5, 1.49 / 18.0 |
+
+- **One client:** strong p50 improved 4.2–4.8×, p90 fell 55–62%, and ingest rose 1.3×. Eventual p90
+  fell by 3×.
+- **Four and 16 clients:** the overall p50 rises for TQ2c, but only because main answers a few
+  large-tail queries slowly while the others finish in under a millisecond. In the same window TQ2c
+  answered 3.2× (four clients) and 1.9× (16 clients) as many queries, and a query that saw a large
+  tail took 32 ms instead of 1.2 s (four clients) and 136 ms instead of 3.6 s (16 clients).
+  Ingest was 11% (four clients) and 8% (16 clients) faster. Because main finishes fewer heavy
+  queries, the idle-pool queries that run alongside them are fewer: small-tail p50 is equal or
+  better (0.70–0.76 against 0.85–0.88 ms at four clients), and 1.5–1.8 against 1.3 ms at 16
+  clients, but small-tail p90 is higher (6.6 against 2.2–3.3 ms, and 18–20 against 4 ms), since
+  TQ2c's workers are busier with the large-tail work that main skipped by being slow.
+  This tradeoff is not iso-load, and it is the one place the "no shape slower" bar is not met on a
+  raw percentile.
+
+### Euclidean during the load
+
+| Case | Arm | p50 / p90 (ms) | Rows/s | Large tail p50 / p90 (ms) |
+|---|---|---:|---:|---|
+| Strong, 1 client | main | 273.1 / 511.9, 275.8 / 529.2 | 26,481, 24,794 | |
+| Strong, 1 client | TQ2c | 266.4 / 526.3, 272.5 / 489.3 | 25,634, 25,867 | |
+| Eventual, 1 client | main | 9.9 / 324.4, 9.0 / 282.7 | 33,773, 33,202 | |
+| Eventual, 1 client | TQ2c | 6.4 / 153.4, 6.3 / 195.3 | 32,209, 32,017 | |
+| Strong, 4 clients | main | 1.65 / 354.4, 1.57 / 150.8 | 25,881, 26,707 | 1,175 / 2,181, 1,215 / 2,128 |
+| Strong, 4 clients | TQ2c | 1.24 / 29.2, 1.19 / 26.5 | 25,775, 26,432 | 1,208 / 1,867, 1,204 / 1,971 |
+
+Euclidean strong is at parity, as intended: only cosine has a screen. Euclidean eventual and
+four-client strong are faster.
+
+### Overwrite load
+
+The load wrote 1M rows over 100,000 IDs (each ID about ten times) with indexing off, so the
+tail held 100,000 live rows.
+
+| Arm | Strong p50 / p90 (ms) | Rows/s | Screen coverage (min) | Peak screen memory (MiB) |
+|---|---:|---:|---:|---:|
+| main | 81.9 / 105.4, 118.6 / 143.1 | 22,524, 52,082 | | |
+| TQ2c | 47.1 / 65.4, 47.0 / 60.4 | 55,777, 57,017 | 1.0, 1.0 | 114.1, 113.6 |
+
+Every screen covered every live row, and its charged memory stayed under 115 MiB. TQ2b's final
+matrix stopped on "load failed" for the main arm of this case. Its log was lost with the instance,
+and the same harness ran cleanly here and locally at 300,000 rows, so the failure was not a
+bug in main or in the harness commands that I could reproduce.
+
+### Warm
+
+Read-only 40,000-row checkpoint with zero WAL rows, a 32,000-row reclustered segment, and an
+8,000-row indexed segment. 512 warm-up queries and 1,024 timed queries per arm.
+
+| Case | Main p50 / p90 (ms) | TQ2c p50 / p90 (ms) |
+|---|---:|---:|
+| Cosine strong | 1.50 / 1.99 (1.78 / 4.78 first) | 1.46 / 1.97, 1.49 / 1.98 |
+| Cosine eventual | 1.50 / 1.98, 1.48 / 1.97 | 1.46 / 1.96, 1.47 / 1.96 |
+| Euclidean strong | 1.34 / 4.19 (first), 1.11 / 1.61 | 1.14 / 1.68, 1.13 / 1.67 |
+| Euclidean eventual | 1.08 / 1.58, 1.07 / 1.58 | 1.14 / 1.67, 1.12 / 1.67 |
+
+Cosine warm is at parity or slightly faster, which covers the small uncovered segment path: it
+screens with each row's measured bound, as main does. Euclidean warm is consistently slower by
+0.04 ms (3.5% p50, 5% p90), in every order: an extra eight-arm run alternating patch and
+main gave 1.12–1.13 ms against 1.08–1.09 ms. No TQ2 code runs on this path (an empty tail returns
+before scoring, and uncovered segments are cosine only). A `perf` profile of both
+binaries shows the same functions, with the time moving between unchanged `bf-vector` generic
+instantiations (`rerank_with_norms` 3.1% against 5.2% of samples, and `scan_avx512` 3.6% against
+1.9%), so I attribute it to code generation in the engine crate and not to logic. It is left as is.
+All 4,096 paired warm responses per case matched on ordered IDs and distance bits.
+
+### Correctness
+
+Both binaries ran all 3,452 NQ queries in each mode against the same frozen 300,000-row WAL
+(strong scans 300,000 rows, eventual 20,000). Ordered IDs and distance bits matched
+in all 6,904 comparisons.

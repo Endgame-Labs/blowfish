@@ -1034,7 +1034,7 @@ impl LoadBackpressure {
             .is_some_and(|(epoch, until)| epoch == generation && now < until)
     }
 
-    fn writing(&self, now: Instant) -> bool {
+    pub(crate) fn writing(&self, now: Instant) -> bool {
         let activity = self.0.lock().unwrap_or_else(|e| e.into_inner());
         activity.pending > 0 || activity.quiet_until.is_some_and(|until| now < until)
     }
