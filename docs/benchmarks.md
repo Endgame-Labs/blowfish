@@ -33792,20 +33792,21 @@ loop's waits (not kept).
 | Two CPUs, build (s) | 70.8, 71.2 | 73.8, 71.5 | 1.02× | no slower: see below |
 | Outputs (6 and 2 cores) | | | identical | met |
 
-- **Quiet, local.** The loop fell from 9.1 to about 4.4 s (encoding 6.7 to 4.6 s over five workers, the container
-  copy and layout hidden behind it), and the build from 22.6 to 17.9 s. A 1.3× build is 17.4 s, which needs the
-  loop at 3.9 s with the 13 s before it unchanged. The loop is now bound by about 18 thread-seconds of
-  encoding, layout, and container copying over at most five workers (one core stays clear for queries), plus
-  0.6 s of reads, so it cannot get below about 4.2 s by scheduling. What remains is CPU in the loop (RaBitQ's
-  f64 transform is 11.6 µs a row, and the container copy repeats the layout's copy of the vectors).
+- **Quiet, local.** The loop fell from 9.1 to about 4.9 s (encoding 6.7 to 4.6 s over five workers, with the
+  container copy and layout hidden behind it), and the build from 22.6 to 17.9 s. A 1.3× build is 17.4 s, so the
+  loop would need to be about 4.4 s with the 13 s before it unchanged. The loop is now bound by about 18
+  thread-seconds of encoding, layout, and container copying over at most five workers (one core stays clear for
+  queries), plus 0.6 s of reads. That is a floor of about 4.2 s with perfect packing, so the bar is out of reach by
+  scheduling alone. What remains is CPU in the loop (RaBitQ's f64 transform is 11.6 µs a row, and the container copy
+  repeats the layout's copy of the vectors).
 - **Quiet, S3.** Uploads went from 14.5 s serial to overlapping the encoding, and the build from 34.3 to
   23.0 s. The S3 query p90 is dominated by S3 read latency (p50 84–104 ms); concurrent uploads add about
   17 percent.
 - **4 q/s p90, local.** About 100 queries a run make a p90 noisy: main alone spans 3.7–7.3 ms. Pooling the eight
   runs of the final binary and main (402 and 328 queries) gives 4.70 and 6.08 ms (1.29×). Before the slab loop
   the two arms are alike (p90 4.05 and 4.38 ms). Inside the loop, which is shorter and now runs five workers,
-  main's p90 is 6.9 ms and RC3's 13.5 ms, and p50 2.7 and 3.9 ms; a mean of 5.2 against 2.5 cores is busy there
-  (`mpstat`). Two controls: with no helpers in the loop (the pipeline alone) the build is no faster than main
+  main's p90 is 6.9 ms and RC3's 13.5 ms, and p50 2.7 and 3.9 ms; about five cores are busy there against 2.5
+  for main (`mpstat`). Two controls: with no helpers in the loop (the pipeline alone) the build is no faster than main
   (22.0, 22.8 s) and p90 is main's (5.0, 4.2 ms); with two cores kept clear everywhere the build is also no faster
   (21.7, 22.0, 21.7 s) and p90 is still high (6.0, 5.6, 4.1 ms). So the speed-up and the extra latency both
   come from the helpers, and I could not separate them with the constants this design allows. RC3 also shows
