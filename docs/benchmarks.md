@@ -33704,6 +33704,139 @@ centers matched.
 Gates: workspace clippy clean; debug workspace tests pass (counts in the worker report). The instance,
 volume, key pair, and security group were deleted.
 
+## Round RC3 — The recluster slab-emission loop (EC2)
+
+RC2 left the slab-emission loop (`recluster.rs`: read a slab's rows, encode them, lay out the blob, pack the ANN
+container, upload) on the fixed half-cores pool with one upload in flight. This round profiled it, moved the row
+encoding onto RC2's elastic phase, and let uploads overlap by bytes. No setting, environment variable, or format
+changed.
+
+**Setup.** One on-demand `c7a.2xlarge` in us-west-2 (about 1.5 hours, roughly $0.55), Ubuntu 24.04, Rust 1.100.1
+with `target-cpu=native`, gp3 root volume provisioned at 500 MB/s (a default 125 MB/s gp3 volume would make the
+local-disk case upload-bound, see the profile). The server ran on CPUs 0–5 and the clients on CPUs 6–7. The
+checkpoint is one load of the first 1,000,000 NQ vectors (`[1024]f16`, cosine, `bench/nq/load.py`) with the
+server stopped when the recluster began: six segments, all indexed, no tier. Every run copied that checkpoint
+(`cp -a`, or `aws s3 sync` for S3 under a scratch `tmp/` prefix, deleted afterwards) and started a server on the
+copy, so the recluster starts from the same bytes each time. Build time is the installed
+`tier installed … seconds` log line. Arms ran in ABBA order; main is `v0.1.151` (`77ddbbb`), and the
+candidate binaries were built separately from the same target directory with their modification times checked.
+
+### Profile (main, quiet, 6 cores)
+
+Stage times are summed per-slab durations from the recluster's stage log, with temporary extra stages around the
+loop's waits (not kept).
+
+| | Local disk | S3 |
+|---|---:|---:|
+| Build (s) | 22.8 | 31.7 |
+| Until "slabs planned" (s) | 13 | 15 |
+| Slab loop (s) | 9.1 (40%) | 16.7 (53%) |
+| `spill_read` | 0.45 | 0.6 |
+| `encoding` (the blob build, 3 pool threads) | 6.7 | 7.0 |
+| `packing_container` (the ANN container copy) | 1.8 | 1.8 |
+| `upload` (summed, one at a time) | 2.3 | 14.5 |
+| of it: put plus local prestage | 1.7 | 12.7 |
+| Loop waiting on the previous upload | 0.0 | 5.0 |
+
+- **The brief's "22.8 s of the loop" did not reproduce.** On this volume the loop is 9.1 s of a 22.8 s build, and
+  on S3 it is 16.7 s of 31.7 s. The 15–16 s upload sums that RC2 measured match a 125 MB/s gp3 volume, which
+  this host did not have.
+- **Local disk is encode-bound.** Uploads total 2.3 s and hide entirely behind the encoding. Both suspected
+  bottlenecks are present, but only the first costs anything here: `build_blob`'s `par_iter` runs on the 3-thread
+  pool, and the encoding is 16.4 thread-seconds (RaBitQ 13.2, row decoding 1.5, code layout 1.3, checksums 0.4)
+  for 1.14M rows counted by the build, so about 14.4 µs a row.
+- **S3 is upload-bound.** One upload at a time costs 14.5 s of the 16.7 s loop, and the loop waits 5 s for it.
+- The 13–15 s before the loop are RC2's phases and are unchanged here.
+
+### Changes
+
+- **Row encoding on the elastic phase.** `bf-vector` gets a `Spread` trait (`map_batches`: run a function over
+  consecutive row ranges and return the results in order) with a rayon default, and
+  `IndexBuilder::encode_packed_assigned` takes one. The per-row work (decoding, RaBitQ code, fast-scan factor,
+  checksum) is the same code, now per row instead of per cluster; a cluster's vector checksum is the
+  combination of its rows' (`crc32fast` `combine`), which equals the checksum of the concatenation. The engine's
+  `Encoder` implements `Spread` over `elastic::Phase::map_chunks_of`, so the batches are claimed by the pool's
+  workers and by the helpers, which park for queries, writes, and index passes as in RC2. A cancelled build
+  returns an error from the batch that saw the stop.
+- **One phase for the whole loop.** The loop plans a single `Phase` (inside the build pool, so it counts the pool's
+  workers) and holds the spare cores until the loop ends, so the per-slab row reads and the encoding use the same
+  helpers.
+- **Layout and packing off the critical path.** `encode_packed_assigned` returns an `EncodedIndex`; its
+  `finish()` lays out the blob (`encoding` stage, as before), and `Fragment::build_ann` packs it, both inside the
+  upload task on the build pool, beside the next slab's encoding.
+- **Uploads bounded by bytes.** A slab waits to be built until the slabs still in flight plus its own working set fit
+  the slab memory budget, `max_slab_rows × SLAB_ROW_BYTES` (the same figure the automatic recluster already
+  sizes slabs from). Its own working set is `rows × (SLAB_ROW_BYTES − blob_row)`, since the per-row figure
+  already counts one previous blob; a slab in flight is charged two blob-sized buffers (`rows × 2 × blob_row`: its
+  rows and the blob laid out from them, then the blob and its container), where `blob_row` is the row's bytes
+  plus its sign bits plus the 48 bytes of per-row code overhead the prestage uses (now one shared constant).
+  Uploads run in a `JoinSet`, so dropping the build (shutdown) aborts them, and a failed build aborts and awaits
+  the rest before returning, so no upload outlives the build's job prefix. With 31 K-row slabs the budget on a 16 GB
+  host holds every slab at once; a slab as large as the whole budget still overlaps nothing.
+- **Local prestage copies take turns.** Each slab's local copy (compress and `fsync` on a blocking thread, outside
+  the pool) is written one at a time, as before the change, so concurrent uploads do not each take a thread
+  from the queries. This did not measurably move the query p90.
+- **Constant.** `ENCODE_NS = 15,000` ns a row is the measured 14.4 µs rounded up; with RC2's 262,500 ns
+  budget that is 17 rows, 16 in whole scoring blocks. Without helpers the batch is RC2's 128 rows.
+
+### Results (c7a.2xlarge, 1M rows)
+
+| Scenario | Main | RC3 | Ratio | Bar |
+|---|---:|---:|---:|---|
+| Quiet build, local disk (s) | 24.3, 22.3, 22.6, 23.2, 22.0, 22.6 (**22.6**) | 18.4, 19.0, 17.6, 17.6, 18.2, 17.9, 17.6, 18.8, 18.0, 17.9, 17.9, 17.9 (**17.9**) | **1.26×** | ≥ 1.3×: not met |
+| Quiet build, S3 (s) | 33.0, 35.6, 39.3, 31.7 (**34.3**) | 22.9, 23.5, 22.6, 23.1 (**23.0**) | **1.49×** | ≥ 1.3×: met |
+| 4 q/s p90, local (ms) | 5.1, 3.7, 5.6, 7.3, 4.5, 4.1, 4.0, 4.7, 4.1, 4.9, 4.3 (**4.5**) | 6.9, 5.0, 7.8, 7.3, 5.7, 4.5, 4.2 (**5.7**) | **1.25×** | ≤ 1.2×: not met |
+| 4 q/s p90, S3 (ms) | 178, 186 | 213, 212 | 1.17× | ≤ 1.2×: met |
+| Saturated q/s, local | 1,416, 1,412 | 1,405, 1,393 | **0.99×** | ≥ 0.97×: met |
+| Saturated build (s) | 50.8, 49.5 | 48.0, 47.5 | 0.96× | |
+| Two CPUs, build (s) | 70.8, 71.2 | 73.8, 71.5 | 1.02× | no slower: see below |
+| Outputs (6 and 2 cores) | | | identical | met |
+
+- **Quiet, local.** The loop fell from 9.1 to about 4.4 s (encoding 6.7 to 4.6 s over five workers, the container
+  copy and layout hidden behind it), and the build from 22.6 to 17.9 s. A 1.3× build is 17.4 s, which needs the
+  loop at 3.9 s with the 13 s before it unchanged. The loop is now bound by about 18 thread-seconds of
+  encoding, layout, and container copying over at most five workers (one core stays clear for queries), plus
+  0.6 s of reads, so it cannot get below about 4.2 s by scheduling. What remains is CPU in the loop (RaBitQ's
+  f64 transform is 11.6 µs a row, and the container copy repeats the layout's copy of the vectors).
+- **Quiet, S3.** Uploads went from 14.5 s serial to overlapping the encoding, and the build from 34.3 to
+  23.0 s. The S3 query p90 is dominated by S3 read latency (p50 84–104 ms); concurrent uploads add about
+  17 percent.
+- **4 q/s p90, local.** About 100 queries a run make a p90 noisy: main alone spans 3.7–7.3 ms. Pooling the eight
+  runs of the final binary and main (402 and 328 queries) gives 4.70 and 6.08 ms (1.29×). Before the slab loop
+  the two arms are alike (p90 4.05 and 4.38 ms). Inside the loop, which is shorter and now runs five workers,
+  main's p90 is 6.9 ms and RC3's 13.5 ms, and p50 2.7 and 3.9 ms; a mean of 5.2 against 2.5 cores is busy there
+  (`mpstat`). Two controls: with no helpers in the loop (the pipeline alone) the build is no faster than main
+  (22.0, 22.8 s) and p90 is main's (5.0, 4.2 ms); with two cores kept clear everywhere the build is also no faster
+  (21.7, 22.0, 21.7 s) and p90 is still high (6.0, 5.6, 4.1 ms). So the speed-up and the extra latency both
+  come from the helpers, and I could not separate them with the constants this design allows. RC3 also shows
+  about 200 ms outliers (p99) that main does not, once per 80–100 queries; I did not find their cause.
+- **Saturated.** 16 clients during the build: q/s is 0.99× (measured on the build before the prestage turn
+  change, which only serializes a blocking write).
+- **Two CPUs.** The slab loop is 20 s on both (stage log), and with no helpers the batches are main's 128 rows.
+  The build totals differ by 0.2–2.9 s because of the earlier leaf-assignment phase (27.2–29.7 s in RC3 runs and
+  27.6 s in main's), which this round did not touch.
+- **Identity.** Main and RC3 reclustered separate copies of the checkpoint on six cores and on two. Each had 65
+  slab-tier objects (32 slabs with their row maps, and the coarse centers); all matched in size and SHA-256
+  after zeroing bytes 8–23 (the random write ID in the local conditional-put header) and normalizing the build's
+  job ID in the path. This was checked on the build before the prestage turn change, which does not touch slab
+  bytes. The S3 path was not byte-compared (the slab bytes do not depend on the store).
+
+**Options.** (A) Ship it: 1.49× on S3 and 1.26× on local disk, saturated and two-CPU cases unchanged, p90 at
+4 q/s 1.25× on local disk. (B) A follow-up that cuts the loop's CPU rather than its scheduling: build the final
+container directly from the encoded rows instead of laying out a blob and copying it, and look at the RaBitQ
+transform's cost; that is what stands between 1.26× and 1.3× on local disk. (C) For the p90, find the 200 ms
+outliers and the in-loop latency with `perf sched`; reserving two cores does not help.
+
+**Tests.** One existing integration test changed: `a_build_that_dies_midway…` expected exactly two orphan objects
+after a fault on the third slab put, which assumed one upload at a time; with overlapping uploads it expects at least two.
+New: `slab_encoding_is_identical_with_helpers` (the encoder under the real pool, helpers planned or not,
+equal blobs), `a_stopped_slab_build_fails_and_returns_the_cores` (cancellation mid-encode),
+`a_failed_upload_publishes_nothing_and_a_retry_succeeds` (the third slab's upload fails with others in flight: no
+manifest, no object written after the build returned, the retry installs),
+`a_cancelled_build_leaves_no_upload_running` (the build dropped at four points), and
+`overlapping_uploads_keep_slab_objects_and_order_stable` (two builds have equal slab objects). The instance,
+volume, key pair, security group, and the bucket's scratch prefix were deleted.
+
 ## Round TQ2 — Reuse certified cosine screens over the strong WAL tail
 
 ### Baseline profile

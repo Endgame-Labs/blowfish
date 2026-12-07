@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Automatic recluster encodes each slab's rows on the same elastic phase as its other steps, lays out and packs a slab beside the next slab's encoding, and uploads as many slabs at once as the slab memory budget holds (one before). A quiet 1M-row build is 1.26 times faster on local disk and 1.49 times faster on S3 on a c7a.2xlarge, with identical slab objects. Local prestage copies are still written one at a time.
+
 ## [0.1.152] - 2026-12-07
 
 ### Changed
