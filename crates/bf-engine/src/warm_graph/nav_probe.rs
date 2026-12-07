@@ -178,7 +178,14 @@ async fn same_graph_navigation_cpu() {
     let set = &state.ann_tiers["vector"][0];
     let count = usize::try_from(set.rows()).unwrap();
     let workers = engine.0.config.query_concurrency.max(1);
-    let reserve = HotGraph::reservation(count, queries[0].len(), workers).unwrap() + (256 << 20);
+    let reserve = HotGraph::reservation(
+        count,
+        queries[0].len(),
+        workers,
+        crate::recluster::spare_cores().max(2),
+    )
+    .unwrap()
+        + (256 << 20);
     let reservation = Reservation::new(
         reserve,
         bf_alloc::memory_limit_bytes() * 4 / 5 - FOREGROUND.load(Ordering::Relaxed),

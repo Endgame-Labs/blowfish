@@ -40,7 +40,7 @@ mod experiment;
 mod math;
 pub(crate) mod spill;
 
-pub(crate) use elastic::wake_elastic_workers;
+pub(crate) use elastic::{Phase, items_within_budget, spare_cores, wake_elastic_workers};
 pub use elastic::{WriteWork, write_work};
 
 /// Wall time within one build stage. Concurrent uploads overlap CPU stages; aggregate I/O times

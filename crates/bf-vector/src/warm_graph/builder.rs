@@ -87,12 +87,13 @@ pub struct HotGraphBuilder {
     first: Vec<f32>,
     norms: Vec<crate::CosineNorm>,
     encode_seconds: f64,
+    crew: Option<Arc<dyn vamana::Crew + Send>>,
 }
 impl HotGraphBuilder {
     /// Reserve final SQ8 arrays without creating temporary files. At most `count` rows may
     /// be appended, in immutable source-leaf order. The caller reserves the complete build.
     pub fn new(dims: usize, count: usize) -> Result<Self> {
-        if HotGraph::reservation(count, dims, 1).is_none() {
+        if HotGraph::reservation(count, dims, 1, 1).is_none() {
             return Err(Error::InvalidInput("unsupported graph source shape".into()));
         }
         Ok(Self {
@@ -110,6 +111,7 @@ impl HotGraphBuilder {
             first: Vec::new(),
             norms: Vec::with_capacity(count),
             encode_seconds: 0.,
+            crew: None,
         })
     }
     /// Append little-endian f16 rows. Immutable tier coordinates are preserved explicitly;
@@ -165,6 +167,12 @@ impl HotGraphBuilder {
         self.rows.extend_from_slice(rows);
         self.encode_seconds += started.elapsed().as_secs_f64();
         Ok(())
+    }
+    /// Run the graph's point insertions on `crew` instead of the current rayon pool.
+    #[must_use]
+    pub fn with_crew(mut self, crew: Arc<dyn vamana::Crew + Send>) -> Self {
+        self.crew = Some(crew);
+        self
     }
     /// Build one monolithic degree-48 SQ8 Vamana graph, with two passes and bounded adjacency.
     /// Construction checks cancellation between source rows, graph points, and bounded phases.
@@ -312,6 +320,7 @@ impl HotGraphBuilder {
                 graph.phases.layout = layout.elapsed().as_secs_f64();
                 first(graph)
             },
+            self.crew.as_deref().unwrap_or(&vamana::Rayon),
             cancelled,
         )?;
         let layout_started = std::time::Instant::now();

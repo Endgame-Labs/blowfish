@@ -24,7 +24,7 @@ use std::sync::{
 };
 pub use stitch::{BRIDGES, Candidate, Stitch, StitchStats, UP_CAP};
 use vamana::LINKS;
-pub use vamana::{Pass, PassProfile, Plan};
+pub use vamana::{Crew, Pass, PassProfile, Plan, Rayon};
 /// Bytes of one flat link row.
 const LINK_ROW: usize = LINKS * 4;
 /// Minimum rows in a parallel scan chunk or a separately packed scan.
@@ -134,12 +134,18 @@ impl HotGraph {
             + self.nodes.capacity() * 4) as u64
     }
     /// Conservative construction/load reservation, excluding source-index metadata.
-    /// `workers` is the maximum number of simultaneous query scratch arrays.
-    pub fn reservation(rows: usize, dims: usize, workers: usize) -> Option<u64> {
+    /// `workers` is the maximum number of simultaneous query scratch arrays, and `threads` the most
+    /// threads that build at once, each with a scratch array of its own.
+    pub fn reservation(rows: usize, dims: usize, workers: usize, threads: usize) -> Option<u64> {
         if rows == 0 || rows > u32::MAX as usize || dims == 0 || dims > 4096 {
             return None;
         }
-        vamana::reservation(rows as u64, dims.next_power_of_two() as u64, workers as u64)
+        vamana::reservation(
+            rows as u64,
+            dims.next_power_of_two() as u64,
+            workers as u64,
+            threads as u64,
+        )
     }
     /// `bytes` plus the one stated safety margin (1/16) every graph reservation carries.
     pub fn with_margin(bytes: u64) -> u64 {
@@ -632,7 +638,7 @@ mod tests {
             );
         }
 
-        assert!(graph.resident_bytes() < HotGraph::reservation(n, dims, 2).unwrap());
+        assert!(graph.resident_bytes() < HotGraph::reservation(n, dims, 2, 2).unwrap());
     }
 
     #[test]
