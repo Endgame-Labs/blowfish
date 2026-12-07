@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Automatic recluster uses spare cores for independent batches while no query, write, or index pass is running, and keeps one core clear for queries. Batches are sized to hold a helper for at most 262 microseconds, so a light query load sees about the same p90 as before (2.8 vs 2.5 ms at 4 q/s). On a six-core, 1M-row NQ run, the median quiet build fell from 37.2 to 30.4 seconds, the saturated build from 63.0 to 57.1 seconds, and a bulk load into another namespace ingested no slower (24.1 vs 20.7 thousand rows/s, median of two). A machine with no spare core (two cores) keeps main's large batches and builds as fast as main. No setting and no format change.
+
 ## [0.1.150] - 2026-12-07
 
 ### Changed

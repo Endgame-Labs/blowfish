@@ -33475,6 +33475,235 @@ On the shared VM (noise: load average 8 to 16) the first pair was 55.1 s on main
 
 Raw material (not kept): the run directories on the two EC2 hosts and `.scratch/rc1/drive.py`, `det.py`, and `abba.sh`.
 
+## Round RC2 — Foreground-gated recluster workers (EC2)
+
+The candidate kept main's `(cores / 2).max(1)` Rayon workers and let the remaining normal-priority
+workers claim batches from an atomic cursor. A helper parks before claiming when the process's existing
+in-flight query count is positive. When the last query leaves that count, a condition variable wakes the
+helpers. The guaranteed workers can claim every remaining batch, and a helper always finishes its
+current batch before parking. A base and a delta share the extra workers across the process.
+
+Batch boundaries come from the existing kernels. Coarse and Lloyd training batches contain 128 rows.
+Row ordering, slab reads, and the scalar assignment and reassignment paths reuse the coarse batch size,
+which keeps the order and lanes of the four-row scoring kernel. BF16 scoring retains the existing
+2,048-row matrix batch. Each batch writes to its indexed output slot, and the caller consumes those
+slots in source order. Slab reads write directly to disjoint pieces of the packed slab, and the write
+and publication sequence stays in slab order. This round covers recluster.
+
+**Setup.** One on-demand `c7a.2xlarge` in us-west-2 with a local gp3-backed `file://` store. The
+server ran on CPUs 0–5, with one hardware thread per core. Clients ran on CPUs 6–7. Both builds used
+Rust 1.100.0 with release optimizations and `target-cpu=native`. Main was `a486349` (v0.1.149).
+The server binaries were built separately from the digest example, and their modification times were
+checked. Each fresh load used `bench/nq/load.py` with the first 1,000,000 NQ vectors, 1,024-dimensional
+cosine f16, 5,000 rows per write, and four writes in flight. A 4 q/s eventual ANN loop ran through
+ingest. For quiet runs it continued through install. For saturated runs 16 closed-loop eventual ANN
+clients took over at the end of the load. Queries asked for the top 10 and returned IDs and distances.
+Build time is the installed build metric. Wall time runs from the load's completion to install.
+Throughput and client latencies count requests completed within the build window. Each scenario ran in
+ABBA order on the same machine, with a fresh store per run. The one-minute load average at launch
+ranged from 3.57 to 13.27, including the preceding build or serving pass.
+
+| Arm | Quiet build (s) | Quiet wall (s) | Saturated build (s) | Saturated wall (s) | q/s | p50 (ms) | p90 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Main A1 | 39.05 | 43.01 | 56.87 | 63.74 | 1,769 | 8.41 | 13.31 |
+| Elastic B1 | 28.30 | 32.83 | 57.07 | 63.42 | 1,685 | 8.86 | 14.04 |
+| Elastic B2 | 29.08 | 33.89 | 56.88 | 63.97 | 1,590 | 9.45 | 14.70 |
+| Main A2 | 36.01 | 40.68 | 56.93 | 64.19 | 1,678 | 8.96 | 13.92 |
+
+The quiet median went from **37.53 to 28.69 s (1.31×)** for the build and from **41.85 to 33.36 s
+(1.25×)** from the end of the load to install. The 4 q/s client had about 2.1 ms p50 in both arms.
+Its p90 rose from 2.48–2.56 ms to 9.56–9.78 ms while helpers competed for cores during a batch.
+Saturated build medians were 56.90 and 56.97 s. The difference was 0.07 s across runs ranging from
+56.87 to 57.07 s.
+
+Leaf assignment took 10.12–10.29 s on main and 5.54–5.60 s on the candidate. Leaf training
+took 3.40–3.42 s and 2.11–2.13 s, respectively. The summed slab-read time fell from 1.95–1.98 s to
+0.42 s. Slab reads overlap uploads, whose summed times were 14.75–14.88 s and 15.31–16.60 s,
+respectively. Copying the input spill took 3.04 s in main A1 and about 0.51 s in each of the other
+quiet runs, so the build median clears 1.30× by a small margin.
+
+Fresh-load foreground throughput was **1,723 vs 1,638 q/s (0.95×)** by median. The fresh
+loads produced different segment layouts before recluster ran. Main entered the build with six
+and seven segments, and the candidate with seven and eight. The two fresh runs that both had
+seven segments delivered 1,678 and 1,685 q/s.
+
+The controlled saturation comparison repeated ABBA with copies of one fully indexed,
+pre-recluster checkpoint from the same 1M load. Each server compacted the nine-segment
+checkpoint to eight segments before beginning recluster. There were no writes from the
+load driver in these runs.
+
+| Arm | Build (s) | q/s | p50 (ms) | p90 (ms) |
+|---|---:|---:|---:|---:|
+| Main A1 | 57.31 | 1,624 | 9.06 | 14.15 |
+| Elastic B1 | 57.31 | 1,660 | 8.98 | 13.99 |
+| Elastic B2 | 57.04 | 1,669 | 8.97 | 14.04 |
+| Main A2 | 61.48 | 1,688 | 8.89 | 13.88 |
+
+With a shared starting layout, the median was **1,656 vs 1,664 q/s (1.005×)**, clearing
+the 0.97× bar. The median p50 was 8.98 vs 8.97 ms, and both median p90s were 14.01 ms.
+Build medians were 59.39 and 57.17 s, with most of the difference coming from main A2.
+
+For byte verification, both binaries explicitly reclustered separate copies of that same
+checkpoint. Each produced 32 slabs and 4,985 leaves. All 64 ANN and row-map objects matched
+in size and SHA-256 after masking bytes 8–23, the random write UUID in the local conditional-put
+header. The coarse center payload also matched.
+
+The on-demand host ran for about 0.70 hours, or about $0.29 in compute. The instance,
+root volume, key pair, and security group were removed after measurement.
+
+## Round RC2b — Bounding light-load latency during the elastic recluster (EC2)
+
+RC2 left one problem: at 4 q/s during a quiet build, query p90 rose from about 2.5 to 9.7 ms. This round
+found where that came from and bounded it.
+
+**Setup.** One on-demand `c7a.2xlarge` in us-west-2, server on CPUs 0–5 and clients on CPUs 6–7, `file://`
+store on gp3, Rust 1.100.0 with `target-cpu=native`, main `a486349` (v0.1.149). Every run started from
+the same fully indexed, pre-recluster 1M-row NQ checkpoint (nine segments, 1,024-d cosine f16). The
+server binaries were built separately from the examples, and their modification times were checked. The 4 q/s
+client is one eventual top-10 ANN loop. The saturated runs used 16 closed-loop clients. Build time is the
+installed build metric, and the latencies count requests completed inside the build window.
+
+**Where the p90 came from.** Per-batch timings showed two causes.
+- The BF16 scoring batch (2,048 rows) took **52 ms on average and 85 ms at most**, about 25 µs a row on
+  one worker. That phase (`assignment_score`) is 4.3 s of a 29 s build, 15% of it, which is more than the
+  10% that decides a p90. Every other phase's batches took 0.26–1.15 ms.
+- Short batches are not enough. With every batch at 16 rows (about 0.3 ms), p90 across the whole build
+  was still 5.8 ms, and 24 of 28 slow queries fell in the first ten seconds. All six cores were running
+  recluster threads, and a query (which fans out over other threads) had no idle core to land on, even
+  though the helpers parked within a batch.
+
+Single runs from the sweep (overall p90 at 4 q/s, main was 2.65–2.69 ms):
+
+| Elastic variant | Overall p90 (ms) | Slow queries (>3.5 ms) |
+|---|---:|---:|
+| RC2 (BF16 batch 2,048, no reserved core) | 9.6 | 35 |
+| BF16 batch 16–64, no reserved core | 4.0–5.2 (one run hit 69) | not recorded |
+| BF16 batch 2,048, one core reserved | 3.7–3.8 | 19–23 |
+| BF16 batch 32, one core reserved | 3.3–3.5 | 11–12 |
+| All batches 32 rows, one core reserved | 2.8–2.9 | 5–7 |
+
+Smaller batches were also faster to score: `leaf_assignment` fell from 5.5 s at 2,048 rows to 4.4 s at
+16, 32, and 64 rows. Rows are sorted by cell, so a small batch still shares its center groups, and the
+working set stays in cache.
+
+**The change.** Two derived rules, and no new settings.
+- Helpers leave one core clear (`FOREGROUND_CORES`), which is the least a lone query needs. They number
+  `min(cores - 1, batches) - guaranteed`, so the guaranteed workers never use it either.
+- Every batch is sized from a latency budget: `rows = BATCH_BUDGET_NS / ns_per_row`, in whole four-row
+  blocks, from one block to 128 rows. The budget is 250 µs, one eighth of the warm query p50 (2.1 ms), so
+  a query waits a fraction of its own runtime at most. The per-row costs were measured on this host:
+  the slowest single-row phase (scalar coarse routing) took 6.8 µs a row, which gives 32-row batches (rounded
+  to 7 µs), and a BF16 scoring row took 19 µs (rounded to 20 µs), which gives 12-row batches. The training
+  block follows the row batch. On slower CPUs a batch simply lasts longer.
+
+Batch boundaries do not change results. `Scorer::nearest` verifies every winner exactly with the original
+four-row kernel, and batch starts remain multiples of the four-row lane width.
+
+**Results** (ABBA on one host, from the same checkpoint; quiet is six runs per arm, saturated is two).
+
+| Measure | Main | RC2b | Ratio |
+|---|---:|---:|---:|
+| Quiet build, median (s) | 36.95 | 29.29 | **1.26×** faster |
+| Quiet wall, median (s) | 37.13 | 29.47 | 1.26× faster |
+| 4 q/s p50, median (ms) | 2.2 | 2.2 | 1.0 |
+| 4 q/s p90, median (ms) | 2.68 | 2.87 | **1.07×** |
+| 4 q/s p90, runs after the first 8 s (ms) | 2.56 | 2.51 | 0.98× |
+| Saturated build (s) | 57.81, 57.09 | 57.10, 57.35 | 0.996× |
+| Saturated q/s | 1,676, 1,666 | 1,767, 1,778 | 1.06× |
+| Saturated p50 / p90 (ms) | 8.95–9.02 / 13.92–13.93 | 8.45–8.52 / 12.90–12.93 | lower |
+
+Quiet runs, in order (build s, p90 ms). Main: 36.69/118.2, 37.95/2.74, 35.94/2.65, 37.44/2.68, 36.20/2.65,
+37.20/2.68. RC2b: 29.67/33.3, 28.90/2.95, 29.41/3.21, 29.16/2.79, 29.66/2.66, 29.15/2.76. The 118 and 33 ms
+p90s are the first run of each arm after the checkpoint copy and the identity runs (cold caches or
+writeback on the host, unrelated to the arm), so the medians are the figures to read.
+
+The bars: p90 within 1.25× of main (1.07×), quiet build at least 1.25× faster (1.26×, narrowly: the
+reserved core cost about 0.5 s against RC2's 28.7 s), and saturated equal or better (build 0.996×, q/s
+1.06×). RC2's quiet speedup of 1.31× came from using all six cores. The one reserved core trades about
+0.05× of it for the light-load p90.
+
+**Identity.** Both binaries reclustered separate copies of the checkpoint (32 slabs, 4,985 leaves). All 64
+ANN and row-map objects matched in size and SHA-256 after masking bytes 8–23 (the random write UUID), and
+the coarse centers matched.
+
+The host ran about 0.95 hours (about $0.39 in compute). The instance, volume, key pair, and security group
+were deleted.
+
+## Round RC2c — Helpers yield to writes and index passes, and a machine with no helpers keeps large batches (EC2)
+
+The independent review of RC2b said ship, with three follow-ups. This round made them and measured them.
+
+**Changes** (no settings, no environment variables, no format change).
+- **Helpers park for any foreground work.** Before, only queries parked them. Now a helper also parks while a
+  write is received, parsed, or committed (a guard in the write path and in the HTTP write middleware) and
+  while an index pass runs (the existing `INDEXING` counter, which already paused builds between slabs). The
+  last of any of these to end wakes them. With writes constantly arriving, a build runs on its guaranteed
+  half of the cores, as it did on main.
+- **Latency-sized batches only where a helper can claim them.** Each phase now plans itself (`elastic::Phase`):
+  if it gets the spare cores, it uses the 12-row BF16 and 36-row scalar batches, and if there are no
+  spare cores (one or two cores, or another build holds them) it uses main's 2,048 and 128 rows. Batch
+  size never changes results.
+- **Constants stated exactly.** The budget is `2,100,000 / 8 = 262,500 ns`, so the batches are 36 rows
+  (`262,500 / 7,000`, down to a multiple of four) and 12 rows (`262,500 / 20,000`). The 7,000 and 20,000 ns row
+  costs are the measured 6.8 and 19 µs rounded up. They stay constants rather than a first-batch timing:
+  a phase's batch size has to exist before its first batch, and a timing would make batch boundaries
+  differ between runs.
+- `WAIT` and the condition variable no longer panic on a poisoned mutex.
+- **Tests.** `assign_leaves` (scalar and BF16 matrix scoring) and `reassign_nearby` run under the build's own
+  pool with helpers planned and with none, and their outputs are equal. A mid-phase cancel returns `None` at
+  every stop point and frees the spare cores. A helper that panics reaches the caller, and the lease is released.
+
+**Setup.** As RC2b: one on-demand `c7a.2xlarge` in us-west-2 (0.8 hours, about $0.32), the same 1M-row NQ
+checkpoint for every run (seven segments this time), server on CPUs 0–5 and clients on CPUs 6–7, Rust
+1.100.0 with `target-cpu=native`. Three binaries from one target directory: main `a486349`, RC2b
+`aff04a5`, and this round, with their modification times and hashes checked.
+Runs went in ABBA order (ABC–CBA for the write case).
+
+**Results** (build seconds from the installed metric; medians of the runs listed).
+
+| Scenario | Main | RC2b | RC2c |
+|---|---:|---:|---:|
+| Quiet build (s) | 35.92, 38.71, 37.18, 37.69, 36.93 (**37.18**) | 29.41, 29.15 (29.28) | 30.44, 29.15, 30.66, 30.41, 30.15 (**30.41**, 1.22×) |
+| 4 q/s p90 (ms) | 2.57, 2.67, 2.45, 2.51, 2.46 (**2.51**) | 33.5, 2.68 | 2.82, 83.7, 2.86, 2.59, 2.95 (**2.86**, 1.14×) |
+| Saturated build (s) | 63.37, 62.62 | | 57.09, 57.09 (**1.10×**) |
+| Saturated q/s | 1,812, 1,816 | | 1,854, 1,855 |
+| Saturated p50 / p90 (ms) | 8.2 / 12.9 | | 8.1 / 12.4 |
+| Two CPUs, build (s) | 71.33, 71.58 | 74.58, 74.34 | 70.83, 70.58 (**0.99×** of main) |
+| Two CPUs, 4 q/s p90 (ms) | 3.42, 3.41 | 3.34, 3.26 | 3.41, 3.45 |
+
+The 83.7 and 33.5 ms p90s are one-off runs (a cold copy of the checkpoint), as in RC2b. Without the 83.7 ms run,
+RC2c's p90 median is 2.84 ms. The quiet build is about 1 s (3 percent) slower than RC2b's in the same session; the
+stage timings show no single cause (`leaf_kmeans` 3.18 against 3.03 s, the rest within 0.05 s), so I treat
+it as run-to-run spread plus the 36-row against 32-row batches.
+
+**The no-helper path (two CPUs).** RC2b's 12-row BF16 batches cost it 4.4 percent there (74.5 against 71.4 s),
+which is the review's second finding. RC2c matches main (70.7 against 71.4 s), since a phase with no helpers
+uses main's batches.
+
+**The write case.** A bulk load of 1,000,000 NQ rows (vectors only, 5,000 a write, four in flight) into a second
+namespace while the 1M-row namespace's recluster ran. A first attempt with 400,000 rows ended its load
+in 19 seconds, well before the 43-second build, so the overlap was short. With 1,000,000 rows it ran about 42 seconds
+of the 64-second build. The unindexed tail is the namespace's `unindexed_bytes`, sampled every second.
+
+| Arm | Ingest (rows/s) | Build (s) | Tail mean / max (GB) |
+|---|---:|---:|---:|
+| Main | 17,783, 23,612 (20,698) | 77.2, 65.6 | 1.39 / 2.06, 1.00 / 1.56 |
+| RC2b | 21,992, 21,739 (21,866) | 62.6, 64.1 | 0.87 / 1.48, 0.97 / 1.51 |
+| RC2c | 24,118, 24,097 (**24,108**) | 63.9, 64.4 | 0.96 / 1.59, 0.95 / 1.56 |
+
+Ingest and tail are no worse than main's (the first main run was slow for reasons I did not find; the second,
+23,612 rows/s, is within 2 percent of RC2c). RC2b did not starve ingest here either: the loader is one Python
+process, which at about 24,000 rows/s leaves cores idle, so the helpers had little to take. The change
+protects the case where writes saturate the cores, by construction (a helper never starts a batch while a
+write is in flight), but this measurement does not show a difference.
+
+**Identity.** Main and RC2c reclustered separate copies of the checkpoint on six cores and on two. Each
+tier had 64 slab objects. All of them matched in size and SHA-256 after masking bytes 8–23, and the coarse
+centers matched.
+
+Gates: workspace clippy clean; debug workspace tests pass (counts in the worker report). The instance,
+volume, key pair, and security group were deleted.
+
 ## Round TQ2 — Reuse certified cosine screens over the strong WAL tail
 
 ### Baseline profile
