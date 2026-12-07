@@ -191,7 +191,7 @@ impl Fence {
     }
     /// Whether the current request began before the latest clear. Work outside any request is
     /// never stale.
-    fn stale(&self) -> bool {
+    pub(crate) fn stale(&self) -> bool {
         CURRENT
             .try_with(|c| c.generation != self.current())
             .unwrap_or(false)
@@ -217,7 +217,7 @@ pub(crate) struct DecodedCache {
     clusters: ClusterCache,
     /// Decoded document column blocks (256 rows each), for hydrating results.
     columns: Arc<PredicateColumns>,
-    /// Decoded resident WAL vectors; charged to the same total budget as immutable metadata.
+    /// Tail screens and decoded vectors, charged to the same budget as immutable metadata.
     pub(crate) tail_vectors: crate::tail::VectorCache,
     /// Immutable WAL term counts, charged to this cache's total budget.
     pub(crate) text_terms: Arc<ClockCache<Arc<crate::text_tail::Analysis>, crate::text_tail::Key>>,

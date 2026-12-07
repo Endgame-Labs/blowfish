@@ -141,6 +141,8 @@ pub(crate) struct NamespaceState {
     pub metric: DistanceMetric,
     /// Only the unindexed tail stays resident. Materialized views are query-local.
     pub docs: imbl::OrdMap<Id, std::sync::Arc<Document>>,
+    /// Cache identity shared by resident and capped views, including across checkpoint adoption.
+    tail_identity: Arc<()>,
     pub shadowed: imbl::OrdSet<Id>,
     /// The last tail entry that wrote or deleted each tail ID, so a publication can drop
     /// exactly the IDs it indexed without re-reading the WAL.
@@ -186,6 +188,7 @@ impl Default for NamespaceState {
             schema: Schema::new(),
             metric: DistanceMetric::default(),
             docs: Default::default(),
+            tail_identity: Arc::default(),
             shadowed: Default::default(),
             marks: Default::default(),
             entries: vec![],
@@ -276,6 +279,7 @@ impl NamespaceState {
             schema: self.schema.clone(),
             metric: self.metric,
             docs: Default::default(),
+            tail_identity: self.tail_identity.clone(),
             shadowed,
             marks: Default::default(),
             entries: self.entries.clone(),
@@ -1471,15 +1475,29 @@ impl Engine {
         let ann_rows = context.ann_rows.clone();
         let local_ann_bytes = context.local_ann_bytes.clone();
         let document_scan_rows = context.document_scan_rows.clone();
-        let cached = if matches!(request.consistency, Consistency::Strong) {
+        let (cached, search_while_probing) = if matches!(request.consistency, Consistency::Strong) {
             let handle = self.handle(ns).await?;
             let state = handle.state.load();
-            (state.exists
+            // A local writer can move a large vector tail during the probe. Wait for the
+            // confirmed snapshot in that case so the query only prepares and scans it once.
+            let active_tail = state.metric == bf_types::DistanceMetric::CosineDistance
+                && state.docs.len() >= tail::PARALLEL_MIN_ROWS
+                && handle.backpressure.writing(start)
+                && request.queries.is_none()
+                && request.filters.is_none()
+                && request
+                    .limit
+                    .as_ref()
+                    .and_then(bf_types::Limit::per)
+                    .is_none()
+                && matches!(&request.rank_by, Some(RankBy::Vector { vector, .. })
+                    if tail::Screen::supports(vector));
+            let warm = state.exists
                 && state.seq > 0
-                && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0))
-            .then_some(state)
+                && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0);
+            (warm.then_some(state), !active_tail)
         } else {
-            None
+            (None, false)
         };
         let staged = if cached.is_none()
             && matches!(request.consistency, Consistency::Strong)
@@ -1509,9 +1527,9 @@ impl Engine {
             &request,
             context.clone(),
             &self.0.config,
-            // With a resident checkpoint the query searches speculatively, concurrently with the
-            // snapshot: prefetching its scan as well would read the same ranges twice.
-            cached.is_none() && staged.is_none(),
+            // A full speculative search already fetches these ranges. A query waiting for
+            // the WAL can still prefetch them when the checkpoint has to reopen.
+            (cached.is_none() || !search_while_probing) && staged.is_none(),
         );
         hint.searching = staged.is_some();
         if cached.is_none() && staged.is_none() && self.0.config.search_speculation {
@@ -1531,7 +1549,7 @@ impl Engine {
         // A concurrent write, index publication, or deletion discards even errors
         // from the old search, and executes against the refreshed state instead.
         let (state, mut response, execution_elapsed, snapshot_elapsed) = if let Some(cached) =
-            cached
+            cached.filter(|_| search_while_probing)
         {
             let ((snapshot, elapsed), searched) = tokio::join!(
                 snapshot,
