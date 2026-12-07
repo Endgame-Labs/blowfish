@@ -57,12 +57,14 @@ pub(super) fn working_set(body: &[u8], capacity: usize, legacy: bool) -> usize {
         || (memmem::find(body, b"_columns").is_some()
             && column_upper_bound(body, slots, fields) > byte_floor.saturating_sub(expanded))
     {
-        // A backslash can spell an escaped column key. Let bodies whose shape
-        // cannot be determined reach the wire parser with the full reserve.
-        let Ok(shape) = serde_json::from_slice::<ColumnShape>(body) else {
-            return usize::MAX;
-        };
-        shape.bytes(legacy)
+        // A backslash can spell an escaped column key. A body whose shape cannot
+        // be read is charged the punctuation bound instead: most such bodies are
+        // malformed, and the wire parser rejects them, so they must not take the
+        // whole reserve and serialize every other write behind a 4xx.
+        match serde_json::from_slice::<ColumnShape>(body) {
+            Ok(shape) => shape.bytes(legacy),
+            Err(_) => column_upper_bound(body, slots, fields),
+        }
     } else {
         0
     };
@@ -218,6 +220,23 @@ mod tests {
             .unwrap()
             .bytes(false);
         assert!(column_upper_bound(body, slots, fields) >= exact);
+    }
+
+    #[test]
+    fn a_malformed_body_is_charged_its_bound_not_the_whole_reserve() {
+        let capacity = 1 << 30;
+        for body in [
+            &br#"{"upsert_columns":[1,2]}"#[..],
+            br#"{"upserts":[{"id":1,"text":"a
+b"}"#,
+            br#"{"ids":[1,2"#,
+        ] {
+            for legacy in [false, true] {
+                let charge = working_set(body, capacity, legacy);
+                assert!(charge > capacity);
+                assert!(charge < capacity + (1 << 20), "{charge}");
+            }
+        }
     }
 
     #[test]
