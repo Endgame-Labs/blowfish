@@ -1,6 +1,6 @@
 //! Estimate transient write allocations before materializing the write values.
 
-use memchr::{memchr, memmem};
+use memchr::{memchr, memchr_iter, memmem, memrchr};
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -33,30 +33,12 @@ const COLUMN_KEY_COPIES: usize = 5;
 /// encoding. Allow five copies beside the receive buffer. See the SF7e allocation probe.
 const BYTES_BEYOND_BUFFER: usize = 5;
 
-pub(super) fn minimum_working_set(bytes: usize) -> usize {
-    bytes.saturating_mul(1 + BYTES_BEYOND_BUFFER)
-}
-
 pub(super) fn working_set(body: &[u8], capacity: usize, legacy: bool) -> usize {
-    let columns =
-        if legacy || memmem::find(body, b"_columns").is_some() || memchr(b'\\', body).is_some() {
-            // A backslash can spell an escaped column key. Let bodies whose shape
-            // cannot be determined reach the wire parser with the full reserve.
-            let Ok(shape) = serde_json::from_slice::<ColumnShape>(body) else {
-                return usize::MAX;
-            };
-            shape.bytes(legacy)
-        } else {
-            0
-        };
-
-    // Count punctuation conservatively, including occurrences in strings.
-    let objects = body.iter().filter(|&&byte| byte == b'{').count();
-    let slots = body
-        .iter()
-        .filter(|&&byte| byte == b',' || byte == b'[')
-        .count();
-    let fields = body.iter().filter(|&&byte| byte == b':').count();
+    // Use memchr's bulk counts for the conservative punctuation totals, including
+    // occurrences in strings.
+    let objects = memchr_iter(b'{', body).count();
+    let slots = memchr_iter(b',', body).count() + memchr_iter(b'[', body).count();
+    let fields = memchr_iter(b':', body).count();
     let value_bytes = if legacy {
         LEGACY_VALUE_BYTES
     } else {
@@ -65,15 +47,40 @@ pub(super) fn working_set(body: &[u8], capacity: usize, legacy: bool) -> usize {
     let structure = objects
         .saturating_mul(MAP_BYTES)
         .saturating_add(slots.saturating_mul(value_bytes))
-        .saturating_add(fields.saturating_mul(FIELD_BYTES))
-        .saturating_add(columns);
+        .saturating_add(fields.saturating_mul(FIELD_BYTES));
     // Count both the retained buffer and either the byte-dominated working
     // set (e.g. string copies and WAL serialization) or the expanded values.
-    capacity.saturating_add(
-        body.len()
-            .saturating_mul(BYTES_BEYOND_BUFFER)
-            .max(body.len().saturating_add(structure)),
-    )
+    let byte_floor = body.len().saturating_mul(BYTES_BEYOND_BUFFER);
+    let expanded = body.len().saturating_add(structure);
+    let columns = if legacy
+        || memchr(b'\\', body).is_some()
+        || (memmem::find(body, b"_columns").is_some()
+            && column_upper_bound(body, slots, fields) > byte_floor.saturating_sub(expanded))
+    {
+        // A backslash can spell an escaped column key. Let bodies whose shape
+        // cannot be determined reach the wire parser with the full reserve.
+        let Ok(shape) = serde_json::from_slice::<ColumnShape>(body) else {
+            return usize::MAX;
+        };
+        shape.bytes(legacy)
+    } else {
+        0
+    };
+    capacity.saturating_add(byte_floor.max(expanded.saturating_add(columns)))
+}
+
+/// Bound v2 column growth in bodies without escapes. The punctuation totals
+/// bound the number of rows and entries. Every column key ends in a quote
+/// followed by a colon, with optional space between them.
+fn column_upper_bound(body: &[u8], slots: usize, fields: usize) -> usize {
+    let key_bytes = memchr_iter(b':', body)
+        .filter_map(|colon| body[..colon].trim_ascii_end().strip_suffix(b"\""))
+        .filter_map(|key| memrchr(b'"', key).map(|start| key.len() - start - 1))
+        .fold(0, usize::saturating_add);
+    let row_bytes = MAP_BYTES
+        .saturating_add(fields.saturating_mul(COLUMN_ENTRY_BYTES))
+        .saturating_add(key_bytes.saturating_mul(COLUMN_KEY_COPIES));
+    slots.saturating_mul(row_bytes)
 }
 
 #[derive(Deserialize)]
@@ -200,6 +207,18 @@ impl<'de> Deserialize<'de> for ArrayLength {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unescaped_bound_covers_expanded_rows_and_names() {
+        let body = r#"{"upsert_columns":{"id":[1,2],"étiquette" :[0,0],"x":["x:y","z"]},"patch_columns":{"id":[3],"y":[1]}}"#;
+        let body = body.as_bytes();
+        let slots = memchr_iter(b',', body).count() + memchr_iter(b'[', body).count();
+        let fields = memchr_iter(b':', body).count();
+        let exact = serde_json::from_slice::<ColumnShape>(body)
+            .unwrap()
+            .bytes(false);
+        assert!(column_upper_bound(body, slots, fields) >= exact);
+    }
 
     #[test]
     fn charges_each_expanded_column_entry_and_name() {

@@ -48,7 +48,7 @@ struct AppState {
     options: ServerOptions,
     started: Instant,
     projects: Arc<ProjectEngines>,
-    /// Bytes of write bodies in flight (see `body_budget`).
+    /// Reserve for parsing and committing fully received writes.
     write_bodies: Arc<body_budget::BodyBudget>,
 }
 /// One engine per project, created on first use. `default` is the root engine itself.
@@ -633,7 +633,7 @@ fn is_write_body(req: &Request) -> bool {
         && has_json_content_type(req.headers())
 }
 
-/// Charge only authenticated namespace writes, after decompression and wire-size checks.
+/// Receive authenticated namespace writes before waiting for parse and commit capacity.
 async fn charge_write_body(
     State(budget): State<Arc<body_budget::BodyBudget>>,
     req: Request,
@@ -644,7 +644,7 @@ async fn charge_write_body(
     }
     let (mut parts, body) = req.into_parts();
     // The decompression layer removes Content-Length for gzip. Chunked requests also have
-    // no length. Only identity bodies with a declared size can reserve once before reading.
+    // no length. A declared identity length lets the collector size its buffer in advance.
     let exact = if parts.headers.contains_key(header::CONTENT_ENCODING) {
         None
     } else {
@@ -657,18 +657,8 @@ async fn charge_write_body(
         .extensions
         .get::<MatchedPath>()
         .is_some_and(|path| path.as_str() == "/v1/namespaces/{ns}");
-    let expect_continue = matches!(parts.version, Version::HTTP_10 | Version::HTTP_11)
-        && parts
-            .headers
-            .get(header::EXPECT)
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let upload = body_budget::Upload {
-        exact,
-        expect_continue,
-        legacy,
-    };
-    let (bytes, received, reservation) = match budget.receive(body, upload).await {
-        Ok(admission) => admission,
+    let (bytes, received, reservation) = match budget.receive(body, exact, legacy).await {
+        Ok(received) => received,
         Err(error) => {
             let mut response = error.into_response();
             if response.status() == StatusCode::REQUEST_TIMEOUT

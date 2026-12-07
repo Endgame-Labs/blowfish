@@ -33008,6 +33008,59 @@ median, with 1,451 MiB peak RSS and 86 retries overall. SF7f took 4.266 s, with
 The most-retried client needed 9–11 retries on the previous code and 11–12 on
 SF7f. Both drivers waited for every acknowledgment.
 
+### FIFO admission after upload (SF7g)
+
+An upload uses no parse and commit permits while the server receives it. The fully
+received body enters a process-wide Tokio semaphore queue and holds its charge
+through durable acknowledgment. A request larger than the reserve takes every
+permit when it reaches the front. A disconnected waiter drops out of the queue.
+The 512 MiB request limit and 60 s wire idle timeout apply during upload. The queue
+removes admission 429s. Unindexed WAL backpressure still returns 429.
+
+The columnar allowance still counts every expanded row entry and repeated key.
+For unescaped v2 JSON, the punctuation totals bound the number of rows and
+entries, and the quoted names bound the bytes copied across rows. When the
+decoded-byte floor covers that upper bound, the sizing pass can skip the
+structural traversal without changing the estimate for valid writes. Legacy
+and escaped inputs still use the structural traversal. On the same host, the
+first FIFO build with the traversal on every columnar request reached 0.953×
+main in twelve paired 10 MB trials.
+
+Release builds ran on one on-demand `c7a.2xlarge` in us-west-2, against local
+main (`2872f80`). Each arm started with a fresh local file store. The driver
+used uncompressed base64 f32 vectors with 384 dimensions, an f16 schema,
+sixteen persistent HTTP/1.1 clients, and 320 batches of 490 rows or 96 batches
+of 4,900 rows. The throughput runs used background indexing and a
+2,000,000,000-byte reserve. Each pair ran in opposite order from the previous
+pair. Timing includes reading the prepared bodies and ends at the last durable
+acknowledgment. RSS is Linux `VmHWM`.
+
+| Batch, sixteen writers | Main median rows/s | SF7g median rows/s | Median paired ratio (range) | Main p50 / p90 | SF7g p50 / p90 | Median peak RSS, main / SF7g |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 MB, 12 pairs | 88,968 | 88,734 | 0.989× (0.784–1.204) | 74.5 / 119.4 ms | 74.8 / 123.2 ms | 793 / 791 MiB |
+| 10 MB, 12 pairs | 139,399 | 143,304 | 1.048× (0.896–1.205) | 446.7 / 878.2 ms | 463.5 / 693.5 ms | 1,765 / 1,653 MiB |
+
+Both paired median throughput ratios cleared 0.98×, and both workloads completed
+with zero HTTP 429s in both builds.
+
+The following workloads disabled indexing and ran six pairs each. The burst
+sent sixteen 50,587,101-byte writes to separate namespaces with a 1 GiB reserve.
+The 202,397,815-byte single write used a 512 MiB reserve. For idle latency, one
+persistent client sent sixteen warm-up writes and 150 timed writes of one row
+each.
+
+| Workload | Main median | SF7g median | Main peak RSS | SF7g peak RSS |
+|---|---:|---:|---:|---:|
+| 16 × 50.59 MB, all durable acknowledgments | 2.044 s | 3.236 s | 2,661 MiB | 1,493 MiB |
+| One 202.40 MB write | 2.041 s | 1.948 s | 773 MiB | 752 MiB |
+| Idle small-write p50 | 2.675 ms | 3.232 ms | | |
+
+Peak RSS columns show medians. All 96 burst writes per build returned HTTP 200
+on their first attempt. SF7g used 44% less peak RSS in the burst, and its median
+paired completion time was 1.601× main (1.517–1.639). Waiting bodies contribute to
+RSS outside the reserve. The median paired idle p50 ratio was 1.013×
+(0.976–1.504).
+
 ## Round IG1 — How much of a bulk load is per-segment index work that recluster throws away?
 
 **Verdict: measured, nothing coded.** Per-segment IVF accounts for 21 to 24 percent of ingest wall time and 34 percent of

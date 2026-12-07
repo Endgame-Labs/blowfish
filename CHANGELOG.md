@@ -8,7 +8,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Fixed
 
-- Namespace writes share a memory reserve that covers decoded input, each entry and key in expanded columnar rows, and commit. An oversized write can take the reserve exclusively within the existing 512 MiB request limit. A refusal sets an expiring claim by size, and any write large enough to use the claimed space can take the turn. Competing writes that would use the claimed space receive HTTP 429 with a varying retry hint. The server discards the body before returning 429 for clients already sending it. Queued and asynchronous writes retain their reservation through commit, and 60 seconds of silence between upload frames returns HTTP 408.
+- Namespace writes wait in FIFO order for a shared parse and commit reserve after the server receives the full body. A write whose estimated working set exceeds the reserve takes it exclusively, and writes retain their charge through durable commit. Uploads can be up to 512 MiB, and 60 seconds of silence between upload frames returns HTTP 408. The server still returns HTTP 429 for unindexed WAL backpressure.
 - v2 writes parse rows and columns into compact values. Packed, in-process, and embedding writes use the same document-size estimate for WAL grouping and pacing.
 - Eventual queries during bulk ingest reuse capped WAL snapshots and prepared vectors while commits and indexing keep the full resident WAL head. Lagging query nodes reuse remote checkpoints across text and non-text queries, and the decoded cache charges for reader-owned allocations.
 
