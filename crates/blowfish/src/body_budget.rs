@@ -1,5 +1,7 @@
 //! Nonblocking, process-wide admission for decoded namespace writes.
 
+mod shape;
+
 use crate::{HttpError, body_read_error, body_too_large};
 use axum::{
     body::{Body, Bytes},
@@ -9,23 +11,27 @@ use axum::{
 };
 use bf_types::ApiError;
 use http_body_util::BodyExt;
-use std::time::{Duration, Instant};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use sha2::{Digest, Sha256};
+use std::{
+    hash::{Hash, RandomState},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant as TokioInstant,
+};
 use tower_http::timeout::TimeoutBody;
 
 /// A permit accounts for a KiB, rounded up once per request.
 const UNIT: usize = 1024;
-/// In release allocation measurements, input plus the compact parser peaked at 1.84 times
-/// decoded bytes for vector rows, 2.48 for mixed attributes, and 3.19 for compact numeric
-/// attributes. Round the worst shape up to 4, about 26% headroom. See SF7d in docs/benchmarks.md.
-const MEMORY_PER_BODY_BYTE: usize = 4;
-/// Bound silence between upload frames. Hyper's 30-second header timeout ends before the
-/// body, and axum supplies no body idle timeout. Use the Python SDK's 60-second
-/// default write timeout for this phase.
+/// The input buffer and one input-sized share for copying it during growth.
+const RECEIVE_PER_BYTE: usize = 2;
+/// Bound silence between wire frames, including while decoding or discarding gzip uploads.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Match the SDK's initial backoff scale. A quarter second kept the reserve busy in the
-/// 16-writer release benchmark (SF7c in docs/benchmarks.md).
-const BODY_RETRY_AFTER_MS: u64 = 250;
 
 /// Measure idle time between wire frames, before gzip can consume input without emitting data.
 pub(crate) async fn limit_idle(req: Request, next: Next) -> Response {
@@ -39,28 +45,65 @@ pub(crate) async fn limit_idle(req: Request, next: Next) -> Response {
 
 /// The write reserve is shared by all projects and held through parse and commit.
 pub(crate) struct BodyBudget {
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     capacity: usize,
     limit: usize,
+    owner_hash: RandomState,
+    next_large: Mutex<Option<Claim>>,
+    retry_sequence: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct Claim {
+    owner: Owner,
+    units: usize,
+    expires: TokioInstant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    metadata: u64,
+    // Expect: 100-continue can refuse an upload before the client sends its bytes.
+    body: Option<[u8; 32]>,
+}
+
+/// A retry's admission identity, derived from stable request metadata.
+pub(crate) struct Upload {
+    pub owner: u64,
+    pub exact: Option<usize>,
+    pub expect_continue: bool,
+    pub legacy: bool,
 }
 
 /// Time spent receiving a write body.
 #[derive(Clone, Copy)]
 pub(crate) struct ReceiveTime(pub Duration);
 
+/// Held by the request up to submission and by the commit worker until the write finishes.
+#[derive(Clone)]
+pub(crate) struct Reservation(pub Arc<OwnedSemaphorePermit>);
+
 impl BodyBudget {
     pub(crate) fn new(bytes: u64, limit: usize) -> Self {
         let max_permits = Semaphore::MAX_PERMITS.min(u32::MAX as usize);
         let capacity = (bytes / UNIT as u64).clamp(1, max_permits as u64) as usize;
         Self {
-            permits: Semaphore::new(capacity),
+            permits: Arc::new(Semaphore::new(capacity)),
             capacity,
             limit,
+            owner_hash: RandomState::new(),
+            next_large: Mutex::new(None),
+            retry_sequence: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn limit(&self) -> usize {
         self.limit
+    }
+
+    pub(crate) fn owner(&self, metadata: impl Hash) -> u64 {
+        use std::hash::BuildHasher as _;
+        self.owner_hash.hash_one(metadata)
     }
 
     fn check_size(&self, size: usize) -> Result<(), HttpError> {
@@ -76,32 +119,137 @@ impl BodyBudget {
         bytes.div_ceil(UNIT).clamp(1, self.capacity)
     }
 
-    fn try_reserve(&self, units: usize) -> Option<SemaphorePermit<'_>> {
-        if units > self.capacity {
-            return None;
-        }
-        self.permits.try_acquire_many(units as u32).ok()
+    fn reserve(
+        &self,
+        units: usize,
+        metadata: Option<u64>,
+    ) -> Option<(OwnedSemaphorePermit, Option<Owner>)> {
+        let mut next = self.next_large.lock().expect("large write claim");
+        expire(&mut next);
+        let claimant = next.as_ref().filter(|c| metadata == Some(c.owner.metadata));
+        let wanted = claimant.map_or(units, |c| units.max(c.units));
+        let permit = self.acquire(wanted, *next, claimant.map(|c| c.owner))?;
+        Some((permit, claimant.map(|c| c.owner)))
     }
 
-    /// Read decoded bytes without waiting for space. The caller holds the returned charge
-    /// until the write is answered or abandoned.
+    fn acquire(
+        &self,
+        units: usize,
+        next: Option<Claim>,
+        turn: Option<Owner>,
+    ) -> Option<OwnedSemaphorePermit> {
+        if next.is_some_and(|c| {
+            turn != Some(c.owner)
+                && units.saturating_add(c.units) > self.permits.available_permits()
+        }) {
+            return None;
+        }
+        self.permits
+            .clone()
+            .try_acquire_many_owned(units as u32)
+            .ok()
+    }
+
+    fn claim(&self, owner: Owner, units: usize, retry_ms: u64, turn: Option<Owner>) {
+        if units <= self.capacity / 2 {
+            return;
+        }
+        let mut next = self.next_large.lock().expect("large write claim");
+        expire(&mut next);
+        if next
+            .as_ref()
+            .is_none_or(|claim| claim.owner == owner || turn == Some(claim.owner))
+        {
+            // Allow four whole-second retry hints so clients using either header get a turn.
+            let retry = Duration::from_secs(retry_ms.div_ceil(1000));
+            let units = next.as_ref().map_or(units, |c| units.max(c.units));
+            *next = Some(Claim {
+                owner,
+                units,
+                expires: TokioInstant::now() + retry * 4,
+            });
+        }
+    }
+
+    fn take_turn(&self, turn: Owner) {
+        let mut next = self.next_large.lock().expect("large write claim");
+        if next.as_ref().is_some_and(|claim| claim.owner == turn) {
+            *next = None;
+        }
+    }
+
+    fn retry_ms(&self) -> u64 {
+        // Permute the millisecond delays so successive refusals spread across the window.
+        175 + self
+            .retry_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(37)
+            % 151
+    }
+
+    async fn refuse(
+        &self,
+        mut body: Body,
+        upload: &Upload,
+        prefix: Option<DiscardedBody>,
+    ) -> HttpError {
+        let retry_ms = self.retry_ms();
+        let mut owner = Owner {
+            metadata: upload.owner,
+            body: None,
+        };
+        // Polling a fresh Expect request would tell the client to send an upload we
+        // already refused. Everyone else needs the body consumed before the final status.
+        let estimate = if prefix.is_some() || !upload.expect_continue {
+            let mut discard = prefix.unwrap_or_default();
+            loop {
+                match next_data(&mut body).await {
+                    Ok(Some(data)) => {
+                        discard.add(&data);
+                        if let Err(error) = self.check_size(discard.size) {
+                            return error;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => return error,
+                }
+            }
+            // A compact body can expand into an exclusive write. Estimate even when the
+            // upload was refused at its smaller receive charge, so that case gets a turn.
+            owner.body = Some(discard.hash.finalize().into());
+            discard
+                .shape
+                .working_set(discard.size, discard.size, upload.legacy, None)
+        } else {
+            shape::minimum_working_set(upload.exact.unwrap_or_default())
+        };
+        self.claim(owner, self.units(estimate), retry_ms, None);
+        exhausted(retry_ms)
+    }
+
+    /// Read decoded bytes without waiting for space. A refused upload is discarded frame
+    /// by frame under the same idle timeout.
     pub(crate) async fn receive(
         &self,
         mut body: Body,
-        exact: Option<usize>,
-    ) -> Result<(Bytes, ReceiveTime, SemaphorePermit<'_>), HttpError> {
+        upload: Upload,
+    ) -> Result<(Bytes, ReceiveTime, Reservation), HttpError> {
         let start = Instant::now();
+        let exact = upload.exact;
         let declared = exact.unwrap_or_default();
         self.check_size(declared)?;
-        let mut charge = self
-            .try_reserve(self.units(declared.saturating_mul(MEMORY_PER_BODY_BYTE)))
-            .ok_or_else(exhausted)?;
+        let units = self.units(declared.saturating_mul(RECEIVE_PER_BYTE));
+        let Some((mut charge, turn)) = self.reserve(units, Some(upload.owner)) else {
+            return Err(self.refuse(body, &upload, None).await);
+        };
         let mut chunk = match next_data(&mut body).await? {
             Some(data) if exact == Some(data.len()) => {
                 if next_data(&mut body).await?.is_some() {
                     return Err(length_mismatch());
                 }
-                return Ok((data, ReceiveTime(start.elapsed()), charge));
+                let reservation =
+                    self.finish_receiving(charge, turn, &upload, &data, data.len())?;
+                return Ok((data, ReceiveTime(start.elapsed()), reservation));
             }
             chunk => chunk,
         };
@@ -115,7 +263,16 @@ impl BodyBudget {
                 }
             } else {
                 self.check_size(size)?;
-                self.grow(&mut bytes, &mut charge, size)?;
+                if !self.grow(&mut bytes, &mut charge, size, turn) {
+                    // Hash the received prefix before dropping its buffer and reservation.
+                    let mut prefix = DiscardedBody::default();
+                    prefix.add(&bytes);
+                    prefix.add(&data);
+                    drop(bytes);
+                    drop(data);
+                    drop(charge);
+                    return Err(self.refuse(body, &upload, Some(prefix)).await);
+                }
             }
             bytes.extend_from_slice(&data);
             drop(data);
@@ -124,20 +281,62 @@ impl BodyBudget {
         if exact.is_some_and(|declared| declared != bytes.len()) {
             return Err(length_mismatch());
         }
-        Ok((Bytes::from(bytes), ReceiveTime(start.elapsed()), charge))
+        let reservation = self.finish_receiving(charge, turn, &upload, &bytes, bytes.capacity())?;
+        Ok((
+            Bytes::from(bytes),
+            ReceiveTime(start.elapsed()),
+            reservation,
+        ))
     }
 
-    fn grow<'a>(
-        &'a self,
+    fn finish_receiving(
+        &self,
+        mut charge: OwnedSemaphorePermit,
+        turn: Option<Owner>,
+        upload: &Upload,
+        bytes: &[u8],
+        capacity: usize,
+    ) -> Result<Reservation, HttpError> {
+        let estimate = shape::working_set(bytes, capacity, upload.legacy);
+        let expected = turn.and_then(|turn| turn.body);
+        let digest = expected.map(|_| <[u8; 32]>::from(Sha256::digest(bytes)));
+        if expected != digest {
+            return Err(exhausted(self.retry_ms()));
+        }
+        if !self.try_grow(&mut charge, estimate, turn) {
+            let retry_ms = self.retry_ms();
+            let units = self.units(estimate);
+            if units > self.capacity / 2 {
+                let owner = Owner {
+                    metadata: upload.owner,
+                    body: Some(digest.unwrap_or_else(|| Sha256::digest(bytes).into())),
+                };
+                self.claim(owner, units, retry_ms, turn);
+            }
+            return Err(exhausted(retry_ms));
+        }
+        if let Some(turn) = turn {
+            self.take_turn(turn);
+        }
+        // A discarded columnar upload used an upper bound on its row count. Now
+        // that the ID column is available, return any excess from that reservation.
+        let excess = charge.num_permits().saturating_sub(self.units(estimate));
+        drop(charge.split(excess));
+        Ok(Reservation(Arc::new(charge)))
+    }
+
+    fn grow(
+        &self,
         bytes: &mut Vec<u8>,
-        charge: &mut SemaphorePermit<'a>,
+        charge: &mut OwnedSemaphorePermit,
         size: usize,
-    ) -> Result<(), HttpError> {
+        turn: Option<Owner>,
+    ) -> bool {
         let current = bytes.capacity();
         let needed = size.max(current);
         // A speculative buffer allocation must not enter exclusive admission when the
         // bytes received so far still fit in the shared reserve.
-        let working_set = size.saturating_mul(MEMORY_PER_BODY_BYTE - 1);
+        let working_set = size.saturating_mul(RECEIVE_PER_BYTE - 1);
         let preferred = if size > current {
             let headroom = self
                 .capacity
@@ -154,28 +353,61 @@ impl BodyBudget {
         };
         // During a growth copy, the old capacity is smaller than the new decoded size.
         // The working-set share covers that transient allocation before parsing starts.
-        let capacity = if self.try_grow(charge, preferred.saturating_add(working_set)) {
+        let capacity = if self.try_grow(charge, preferred.saturating_add(working_set), turn) {
             preferred
-        } else if preferred != needed && self.try_grow(charge, needed.saturating_add(working_set)) {
+        } else if preferred != needed
+            && self.try_grow(charge, needed.saturating_add(working_set), turn)
+        {
             needed
         } else {
-            return Err(exhausted());
+            return false;
         };
         if capacity > current {
             bytes.reserve_exact(capacity - bytes.len());
         }
-        Ok(())
+        true
     }
 
-    fn try_grow<'a>(&'a self, charge: &mut SemaphorePermit<'a>, bytes: usize) -> bool {
+    fn try_grow(
+        &self,
+        charge: &mut OwnedSemaphorePermit,
+        bytes: usize,
+        turn: Option<Owner>,
+    ) -> bool {
         let growth = self.units(bytes).saturating_sub(charge.num_permits());
         if growth > 0 {
-            let Some(permit) = self.try_reserve(growth) else {
+            let mut next = self.next_large.lock().expect("large write claim");
+            expire(&mut next);
+            let Some(permit) = self.acquire(growth, *next, turn) else {
                 return false;
             };
             charge.merge(permit);
         }
         true
+    }
+}
+
+#[derive(Default)]
+struct DiscardedBody {
+    size: usize,
+    hash: Sha256,
+    shape: shape::Shape,
+}
+
+impl DiscardedBody {
+    fn add(&mut self, bytes: &[u8]) {
+        self.size = self.size.saturating_add(bytes.len());
+        self.hash.update(bytes);
+        self.shape.add(bytes);
+    }
+}
+
+fn expire(next: &mut Option<Claim>) {
+    if next
+        .as_ref()
+        .is_some_and(|c| c.expires <= TokioInstant::now())
+    {
+        *next = None;
     }
 }
 
@@ -190,10 +422,10 @@ async fn next_data(body: &mut Body) -> Result<Option<Bytes>, HttpError> {
     Ok(None)
 }
 
-fn exhausted() -> HttpError {
+fn exhausted(retry_ms: u64) -> HttpError {
     HttpError(
         ApiError::new(429, "in-flight writes exceed write memory reserve")
-            .with_retry_after_ms(BODY_RETRY_AFTER_MS),
+            .with_retry_after_ms(retry_ms),
     )
 }
 
@@ -205,331 +437,4 @@ fn length_mismatch() -> HttpError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ServerOptions, app, app_state};
-    use axum::http::{Request, StatusCode};
-    use bf_auth::KeyStore;
-    use bf_engine::{Engine, EngineConfig};
-    use flate2::{Compression, write::GzEncoder};
-    use serde_json::{Value, json};
-    use std::{io::Write, net::SocketAddr, sync::Arc};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-        sync::oneshot,
-        task::JoinHandle,
-        time::{sleep, timeout},
-    };
-    use tower::ServiceExt;
-
-    const BUDGET: u64 = 128 << 10;
-    const BODY_LIMIT: usize = 512 << 10;
-    const PROGRESS: Duration = Duration::from_secs(3);
-
-    async fn server() -> (axum::Router, Arc<BodyBudget>) {
-        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
-            url: "memory://".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let keys = KeyStore::from_storage(store.clone(), None, Duration::from_secs(5))
-            .await
-            .unwrap();
-        let engine = Engine::with_config(
-            store,
-            EngineConfig {
-                max_unindexed_bytes: BUDGET,
-                ..Default::default()
-            },
-        );
-        let state = app_state(engine, keys, ServerOptions::default(), BODY_LIMIT);
-        let budget = state.write_bodies.clone();
-        (app(state), budget)
-    }
-
-    async fn listen(app: axum::Router) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (stop, stopped) = oneshot::channel();
-        let serving = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
-        });
-        (address, stop, serving)
-    }
-
-    async fn upload(address: SocketAddr, route: &str, headers: &str) -> TcpStream {
-        let mut socket = TcpStream::connect(address).await.unwrap();
-        let head = format!(
-            "POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{headers}\r\n"
-        );
-        socket.write_all(head.as_bytes()).await.unwrap();
-        socket
-    }
-
-    async fn until(mut progressed: impl FnMut() -> bool) {
-        timeout(PROGRESS, async {
-            while !progressed() {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the server stopped making progress");
-    }
-
-    fn payload(size: usize) -> Vec<u8> {
-        let mut bytes = br#"{"upsert_rows":[{"id":1,"title":"sample"}]}"#.to_vec();
-        bytes.resize(size, b' ');
-        bytes
-    }
-
-    fn write(namespace: &str) -> axum::http::request::Builder {
-        Request::post(format!("/v2/namespaces/{namespace}"))
-            .header("content-type", "application/json")
-    }
-
-    #[tokio::test]
-    async fn idle_gzip_upload_releases_its_charge_and_closes_the_connection() {
-        let (app, budget) = server().await;
-        let (address, stop, serving) = listen(app).await;
-        let mut socket = upload(
-            address,
-            "/v2/namespaces/idle",
-            "Content-Encoding: gzip\r\nContent-Length: 4096\r\n",
-        )
-        .await;
-        let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
-        gzip.write_all(&payload(4096)).unwrap();
-        gzip.flush().unwrap();
-        // Send a valid prefix without the gzip footer or the rest of the declared wire body.
-        let sent = Instant::now();
-        socket.write_all(gzip.get_ref()).await.unwrap();
-        until(|| budget.permits.available_permits() < budget.capacity).await;
-
-        let mut response = String::new();
-        timeout(
-            BODY_IDLE_TIMEOUT + PROGRESS,
-            socket.read_to_string(&mut response),
-        )
-        .await
-        .expect("the stalled connection must close")
-        .unwrap();
-        assert!(sent.elapsed() >= BODY_IDLE_TIMEOUT);
-        assert!(response.starts_with("HTTP/1.1 408 "), "{response}");
-        assert!(response.contains("connection: close\r\n"), "{response}");
-        assert_eq!(budget.permits.available_permits(), budget.capacity);
-        stop.send(()).unwrap();
-        serving.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn full_reserve_rejects_another_project_before_reading_its_body() {
-        let (app, budget) = server().await;
-        let project = Request::post("/_blowfish/v1/projects")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"id":"other-project","name":"Other project"}"#,
-            ))
-            .unwrap();
-        assert_eq!(
-            app.clone().oneshot(project).await.unwrap().status(),
-            StatusCode::CREATED
-        );
-
-        let (address, stop, serving) = listen(app).await;
-        let fully_charged = BUDGET as usize / MEMORY_PER_BODY_BYTE;
-        let held = upload(
-            address,
-            "/v2/namespaces/stalled",
-            &format!("Content-Length: {fully_charged}\r\n"),
-        )
-        .await;
-        until(|| budget.permits.available_permits() == 0).await;
-
-        let mut other = upload(
-            address,
-            "/v2/namespaces/other",
-            "X-Blowfish-Project: other-project\r\nContent-Length: 128\r\nConnection: close\r\n",
-        )
-        .await;
-        let mut response = String::new();
-        timeout(PROGRESS, other.read_to_string(&mut response))
-            .await
-            .expect("429 must arrive without waiting for anyone to upload")
-            .unwrap();
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        assert!(headers.starts_with("HTTP/1.1 429 "), "{headers}");
-        assert!(headers.contains("\r\nretry-after: 1\r\n"), "{headers}");
-        assert!(headers.contains("\r\nretry-after-ms: 250\r\n"), "{headers}");
-        assert!(
-            headers.contains("\r\nx-should-retry: true\r\n"),
-            "{headers}"
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(body).unwrap(),
-            json!({"status":"error","error":"in-flight writes exceed write memory reserve"})
-        );
-        assert_eq!(budget.permits.available_permits(), 0);
-
-        drop(held);
-        until(|| budget.permits.available_permits() == budget.capacity).await;
-        stop.send(()).unwrap();
-        serving.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn gzip_and_chunked_uploads_charge_decoded_bytes() {
-        let (app, budget) = server().await;
-        let raw = payload(BUDGET as usize + 1);
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&raw).unwrap();
-        let gzip = encoder.finish().unwrap();
-
-        let (address, stop, serving) = listen(app.clone()).await;
-        for limited in [true, false] {
-            let held = limited.then(|| budget.try_reserve(3 * budget.capacity / 4).unwrap());
-            let expected = if limited {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::OK
-            };
-            let response = app
-                .clone()
-                .oneshot(
-                    write("gzip")
-                        .header("content-encoding", "gzip")
-                        .header("content-length", gzip.len())
-                        .body(Body::from(gzip.clone()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), expected);
-
-            let mut chunked = upload(
-                address,
-                "/v2/namespaces/chunked",
-                "Transfer-Encoding: chunked\r\nConnection: close\r\n",
-            )
-            .await;
-            let mut wire = Vec::new();
-            for data in raw.chunks(513) {
-                write!(&mut wire, "{:x}\r\n", data.len()).unwrap();
-                wire.extend_from_slice(data);
-                wire.extend_from_slice(b"\r\n");
-            }
-            wire.extend_from_slice(b"0\r\n\r\n");
-            chunked.write_all(&wire).await.unwrap();
-            let mut response = String::new();
-            timeout(PROGRESS, chunked.read_to_string(&mut response))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(
-                response.starts_with(&format!("HTTP/1.1 {} ", expected.as_u16())),
-                "{response}"
-            );
-            drop(held);
-            assert_eq!(budget.permits.available_permits(), budget.capacity);
-        }
-        stop.send(()).unwrap();
-        serving.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn disconnect_releases_a_partial_chunked_body() {
-        let (app, budget) = server().await;
-        let (address, stop, serving) = listen(app).await;
-        let mut socket = upload(
-            address,
-            "/v1/namespaces/cancelled",
-            "Transfer-Encoding: chunked\r\n",
-        )
-        .await;
-        socket.write_all(b"80\r\n").await.unwrap();
-        socket.write_all(&[b' '; 128]).await.unwrap();
-        socket.write_all(b"\r\n").await.unwrap();
-        until(|| budget.permits.available_permits() < budget.capacity).await;
-        drop(socket);
-        until(|| budget.permits.available_permits() == budget.capacity).await;
-        stop.send(()).unwrap();
-        serving.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_body_larger_than_the_reserve_is_admitted_alone() {
-        let (app, budget) = server().await;
-        let raw = payload(BUDGET as usize + 1);
-        let (address, stop, serving) = listen(app.clone()).await;
-        let first = upload(
-            address,
-            "/v2/namespaces/exclusive",
-            &format!("Content-Length: {}\r\nConnection: close\r\n", raw.len()),
-        )
-        .await;
-        until(|| budget.permits.available_permits() == 0).await;
-        for length in [None, Some(raw.len()), Some(128)] {
-            let mut request = write("blocked");
-            if let Some(length) = length {
-                request = request.header("content-length", length);
-            }
-            let response = app
-                .clone()
-                .oneshot(request.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        }
-        let mut first = first;
-        first.write_all(&raw).await.unwrap();
-        let mut response = String::new();
-        timeout(PROGRESS, first.read_to_string(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-        assert_eq!(budget.permits.available_permits(), budget.capacity);
-        stop.send(()).unwrap();
-        serving.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_request_limit_applies_to_wire_and_decoded_bodies() {
-        let (app, budget) = server().await;
-        let _full = budget.try_reserve(budget.capacity).unwrap();
-        let response = app
-            .clone()
-            .oneshot(
-                write("too-large")
-                    .header("content-length", BODY_LIMIT + 1)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        drop(_full);
-
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&payload(BODY_LIMIT + 1)).unwrap();
-        let gzip = encoder.finish().unwrap();
-        let response = app
-            .oneshot(
-                write("too-large")
-                    .header("content-encoding", "gzip")
-                    .header("content-length", gzip.len())
-                    .body(Body::from(gzip))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(budget.permits.available_permits(), budget.capacity);
-    }
-}
+mod tests;

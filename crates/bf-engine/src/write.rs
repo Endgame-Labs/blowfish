@@ -860,6 +860,12 @@ fn expand_rows(
     columns: &Option<WriteDocument>,
     schema: &Schema,
 ) -> Result<Vec<Document>, ApiError> {
+    if rows.as_ref().is_none_or(Vec::is_empty) {
+        return columns
+            .as_ref()
+            .map(|columns| columns_to_rows(columns, schema, true))
+            .unwrap_or_else(|| Ok(Vec::new()));
+    }
     let mut rows: Vec<_> = rows
         .iter()
         .flatten()

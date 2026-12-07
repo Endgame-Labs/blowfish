@@ -41,6 +41,7 @@ pub(super) async fn start(
     s: AppState,
     ns: String,
     request: PackedWriteRequest,
+    reservation: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     apply_preference: bool,
 ) -> Result<Response, HttpError> {
     validate_namespace(&ns)?;
@@ -67,7 +68,11 @@ pub(super) async fn start(
         percent_encoding::utf8_percent_encode(&ns, percent_encoding::NON_ALPHANUMERIC)
     );
     tokio::spawn(async move {
-        let result = match s.engine.write_packed(&ns, request).await {
+        let result = match s
+            .engine
+            .write_packed_with_reservation(&ns, request, reservation)
+            .await
+        {
             Ok(response) => json!({"success":response}),
             Err(error) => json!({"error":{"status_code":error.status,"detail":error.body()}}),
         };
@@ -108,11 +113,12 @@ pub(super) async fn start_copy(
     Extension(s): Extension<AppState>,
     Path(ns): Path<String>,
     Extension(p): Extension<Principal>,
+    reservation: Option<Extension<body_budget::Reservation>>,
     input: Result<FastJson<PackedWriteRequest>, JsonRejection>,
 ) -> Result<Response, HttpError> {
     let request = body(input.map(|FastJson(v)| Json(v)))?;
     authorize_copy(&s, &p, &request)?;
-    start(s, ns, request, false).await
+    start(s, ns, request, reservation.map(|Extension(r)| r.0), false).await
 }
 pub(super) async fn poll(
     Extension(s): Extension<AppState>,

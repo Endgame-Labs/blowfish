@@ -538,6 +538,7 @@ dependencies = [
 name = "blowfish"
 version = "0.1.147"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bf-alloc",
@@ -549,9 +550,11 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "futures",
  "http-body-util",
  "humantime",
  "libc",
+ "memchr",
  "metrics",
  "metrics-exporter-prometheus",
  "mime",
@@ -560,6 +563,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tokio",
  "toml",
  "tower",

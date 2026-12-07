@@ -4,10 +4,10 @@ use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use std::collections::BTreeSet;
 
 fn object(value: Value) -> Result<serde_json::Map<String, Value>, HttpError> {
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| ApiError::malformed("request must be an object").into())
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(ApiError::malformed("request must be an object").into()),
+    }
 }
 fn deserialize<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HttpError> {
     serde_json::from_value(value).map_err(|_| {
@@ -53,13 +53,15 @@ fn translate_write(value: Value) -> Result<WriteRequest, HttpError> {
     let mut rows = Vec::new();
     let mut deletes = Vec::new();
     if let Some(ids) = input.remove("ids") {
-        let ids = ids
-            .as_array()
-            .ok_or_else(|| ApiError::malformed("ids must be an array"))?;
-        let vectors = input.remove("vectors").unwrap_or(Value::Null);
-        let vectors = vectors.as_array().ok_or_else(|| {
-            ApiError::bad("vectors must contain one value per id; use null entries for deletes")
-        })?;
+        let Value::Array(ids) = ids else {
+            return Err(ApiError::malformed("ids must be an array").into());
+        };
+        let Some(Value::Array(vectors)) = input.remove("vectors") else {
+            return Err(ApiError::bad(
+                "vectors must contain one value per id; use null entries for deletes",
+            )
+            .into());
+        };
         if ids.len() != vectors.len() {
             return Err(ApiError::bad("column lengths must match ids").into());
         }
@@ -77,26 +79,38 @@ fn translate_write(value: Value) -> Result<WriteRequest, HttpError> {
         if attributes.contains_key("id") || attributes.contains_key("vector") {
             return Err(ApiError::bad("legacy attributes cannot contain id or vector").into());
         }
-        for (index, (id, vector)) in ids.iter().zip(vectors).enumerate() {
-            if vector.is_null() {
-                deletes.push(id.clone());
-                continue;
+        let mut plan: Vec<_> = ids
+            .into_iter()
+            .zip(vectors)
+            .map(|(id, vector)| {
+                if vector.is_null() {
+                    deletes.push(id);
+                    return None;
+                }
+                Some(Document::from_iter([
+                    ("id".into(), id),
+                    ("vector".into(), vector),
+                ]))
+            })
+            .collect();
+        for (name, values) in attributes {
+            let Value::Array(values) = values else {
+                unreachable!("column lengths were validated")
+            };
+            for (row, value) in plan.iter_mut().zip(values) {
+                if let Some(row) = row {
+                    row.insert(name.clone(), value);
+                }
             }
-            let mut row: Document = attributes
-                .iter()
-                .map(|(k, v)| (k.clone(), v[index].clone()))
-                .collect();
-            row.insert("id".into(), id.clone());
-            row.insert("vector".into(), vector.clone());
-            rows.push(row);
         }
+        rows.extend(plan.into_iter().flatten());
     }
     if let Some(upserts) = input.remove("upserts") {
-        for row in upserts
-            .as_array()
-            .ok_or_else(|| ApiError::malformed("upserts must be an array"))?
-        {
-            let row = flatten_row(row.clone())?;
+        let Value::Array(upserts) = upserts else {
+            return Err(ApiError::malformed("upserts must be an array").into());
+        };
+        for row in upserts {
+            let row = flatten_row(row)?;
             if row.get("vector").is_some_and(Value::is_null) {
                 deletes.push(
                     row.get("id")
@@ -109,25 +123,38 @@ fn translate_write(value: Value) -> Result<WriteRequest, HttpError> {
         }
     }
     if !rows.is_empty() {
-        input.insert("upsert_rows".into(), json!(rows));
+        input.remove("upsert_rows");
     }
     if !deletes.is_empty() {
-        input.insert("deletes".into(), json!(deletes));
+        input.insert("deletes".into(), Value::Array(deletes));
     }
     if let Some(value) = input.remove("delete_by_filter").filter(|v| !v.is_null()) {
         input.insert("delete_by_filter".into(), filter(value)?);
     }
-    deserialize(Value::Object(input))
+    let mut request: WriteRequest = deserialize(Value::Object(input))?;
+    if !rows.is_empty() {
+        request.upsert_rows = Some(rows);
+    }
+    Ok(request)
 }
 pub(super) async fn write(
     Extension(s): Extension<AppState>,
     Path(ns): Path<String>,
     Extension(p): Extension<Principal>,
+    reservation: Option<Extension<body_budget::Reservation>>,
     input: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<WriteResponse>, HttpError> {
     let request = translate_write(body(input)?)?;
     operations::authorize_copy(&s, &p, &request)?;
-    Ok(Json(s.engine.write(&ns, request).await?))
+    Ok(Json(
+        s.engine
+            .write_packed_with_reservation(
+                &ns,
+                request.into_packed(),
+                reservation.map(|Extension(r)| r.0),
+            )
+            .await?,
+    ))
 }
 fn translate_query(value: Value) -> Result<(QueryRequest, bool, bool), HttpError> {
     let mut input = object(value)?;

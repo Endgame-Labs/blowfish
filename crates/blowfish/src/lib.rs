@@ -653,7 +653,29 @@ async fn charge_write_body(
             .get(header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok()?.parse().ok())
     };
-    let (bytes, received, _charge) = match budget.receive(body, exact).await {
+    let legacy = parts
+        .extensions
+        .get::<MatchedPath>()
+        .is_some_and(|path| path.as_str() == "/v1/namespaces/{ns}");
+    let owner = budget.owner((
+        parts.extensions.get::<Principal>().map(Principal::id),
+        parts.headers.get("x-blowfish-project"),
+        parts.uri.path(),
+        exact,
+        parts.headers.get("idempotency-key"),
+    ));
+    let expect_continue = matches!(parts.version, Version::HTTP_10 | Version::HTTP_11)
+        && parts
+            .headers
+            .get(header::EXPECT)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let upload = body_budget::Upload {
+        owner,
+        exact,
+        expect_continue,
+        legacy,
+    };
+    let (bytes, received, reservation) = match budget.receive(body, upload).await {
         Ok(admission) => admission,
         Err(error) => {
             let mut response = error.into_response();
@@ -668,6 +690,7 @@ async fn charge_write_body(
         }
     };
     parts.extensions.insert(received);
+    parts.extensions.insert(reservation);
     let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     next.run(req).await
 }
@@ -675,6 +698,7 @@ async fn write(
     Extension(s): Extension<AppState>,
     Path(ns): Path<String>,
     Extension(p): Extension<Principal>,
+    reservation: Option<Extension<body_budget::Reservation>>,
     headers: HeaderMap,
     input: Result<FastJson<PackedWriteRequest, true>, JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -688,9 +712,12 @@ async fn write(
             })
         })
     {
-        return operations::start(s, ns, request, true).await;
+        return operations::start(s, ns, request, reservation.map(|Extension(r)| r.0), true).await;
     }
-    let response = s.engine.write_packed(&ns, request).await?;
+    let response = s
+        .engine
+        .write_packed_with_reservation(&ns, request, reservation.map(|Extension(r)| r.0))
+        .await?;
     for (kind, count) in [
         ("upserted", response.rows_upserted),
         ("patched", response.rows_patched),
