@@ -32907,6 +32907,107 @@ Across seven pairs, main's median p50 and p90 were 8.371 and 8.897 ms, and SF7e'
 were 8.218 and 8.689 ms. The median paired p50 ratio was 1.019× (0.955–1.068).
 Python compatibility passed 121/121 scenarios in normal and forced-indexing modes.
 
+### Size-based write turns and wide columns (SF7f)
+
+A refusal reserves space for four seconds by size. A larger refusal can raise that
+claim. The first admitted write that needs at least that much space consumes it.
+Smaller writes can use space outside the claim. When the claimed space becomes
+available, a request can receive its body within the reserve so the server can
+measure the final charge, including for gzip, chunked, and compact JSON uploads.
+Streamed bodies release spare buffer capacity before sizing, so wire frame boundaries
+cannot change the charge on retry. The server applies the claim before building the
+write values. If it refuses a write during receipt, it uses the greater of the receive
+charge at that point and the decoded byte floor of the discarded body. A compact body
+whose expansion dominates can increase its claim on a subsequent attempt.
+
+Columnar admission now counts each materialized row entry and the bytes of the
+key repeated in each row. The structural scan runs before parsing because its
+charge covers the parser itself.
+
+The release allocation probe sent 20,000-row writes through the HTTP router and
+the in-memory store with indexing disabled. A jemalloc wrapper tracked live
+requested bytes above idle, including the input, overlap during buffer growth,
+and the WAL through acknowledgment. Each case ran in a fresh process on an empty
+namespace and again after seeding its schema. The table uses the higher peak.
+Short keys were four bytes, short strings were `hi`, and numeric attributes were
+`0`. Legacy row writes used nested `attributes`, and legacy column writes also had
+a two-component vector per row.
+
+| Input | Decoded MB | Peak MB | Charge MB |
+|---|---:|---:|---:|
+| v2 ID-only columns | 0.11 | 18.9 | 33.8 |
+| v2 numeric columns, 32 / 128 | 1.39 / 5.23 | 96.7 / 343.6 | 161.8 / 545.8 |
+| v2 short-string columns, 32 / 128 | 3.31 / 12.91 | 107.3 / 385.8 | 165.7 / 561.2 |
+| v2 short-string columns, 128 with 128-byte keys | 12.93 | 1,525.3 | 2,148.4 |
+| v1 numeric row-form upserts, 32 / 128 | 6.31 / 23.59 | 126.1 / 386.3 | 194.4 / 566.9 |
+| v1 numeric columns, 128 | 5.35 | 625.0 | 802.0 |
+| v1 short-string columns, 128 | 13.03 | 643.0 | 817.4 |
+| v2 rows with 128 short floats in a non-vector array | 10.71 | 165.2 | 264.6 |
+
+Going from 32 to 128 short-string columns added about 145 live bytes per v2
+cell. The legacy short-string column probe peaked at 251 bytes per cell, including
+input and row overhead. The charge adds 96 bytes per v2 column entry and 176 per
+legacy entry, alongside their respective 80-byte and 96-byte value slots. Each
+additional byte in a column key added 3.6 live bytes per row. Accounting for five
+copies keeps the charge above the peak as keys grow. The packed value allowance
+rose from 64 to 80 bytes against the short-float peak of roughly 65 bytes per
+element. The existing 80-byte row field allowance also covers the wide legacy
+row probe with 47% headroom alongside its other charges.
+
+For the end-to-end measurements, release builds of local main (`e711a7d`) and
+SF7f ran on one on-demand `c7i.2xlarge` in us-west-2. Each arm started with a fresh
+file store, and the order alternated within pairs. The vector inputs used
+base64-encoded 384-dimensional f32 vectors with an f16 schema. The 1 MB and 10 MB
+loads used 320 and 96 batches, respectively, sixteen persistent clients,
+background indexing, and a 2,000,000,000-byte reserve. Timing ended at the last
+durable acknowledgment. Both builds had zero retries and zero WAL pacing events
+in these two workloads.
+
+| Batch, sixteen writers | Main rows/s | SF7f rows/s | Paired throughput ratio (range) | Main p50 / p90, ms | SF7f p50 / p90, ms | Peak RSS, main / SF7f |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 MB, seven pairs | 63,860 | 62,347 | 0.948× (0.324–1.200) | 98 / 186 | 99 / 204 | 780 / 753 MiB |
+| 10 MB, seven pairs | 122,736 | 108,022 | 0.866× (0.825–0.989) | 526 / 871 | 576 / 1,010 | 1,727 / 1,647 MiB |
+
+Throughput, latency, and RSS use medians. One SF7f 1 MB trial took 8.88 s. Its 1,638 ms p90 was
+the highest in that cell, and it had no retries. SF7f was slower in all seven
+10 MB pairs.
+
+The large-write runs disabled indexing and used Linux `VmHWM` for peak RSS.
+The sixteen-write burst used a 1 GiB reserve and one namespace per client. The
+single 202 MB write used 512 MiB, and the wide columnar write used 4 GiB so its
+working-set charge was uncapped. Every write was acknowledged.
+
+| Workload | Main elapsed time | SF7f elapsed time | Main peak RSS | SF7f peak RSS |
+|---|---:|---:|---:|---:|
+| 16 × 50.59 MB, seven pairs | 2.387 s | 4.095 s | 2,581 MiB | 1,441 MiB |
+| One 202.40 MB write, two pairs | 2.020 s | 2.066 s | 803 MiB | 756 MiB |
+| One 49.89 MB write, 128 short-string columns, two pairs | 5.501 s | 5.301 s | 1,748 MiB | 1,427 MiB |
+
+The burst generated 81–89 admission 429s per SF7f trial. The busiest client
+needed 11–12 retries. The driver honored the retry hints and allowed more
+attempts than the default Python SDK. The sixfold decoded-byte floor alone
+permits up to three fully charged requests at that size. RSS also includes
+allocator pages and other server memory outside the write reserve.
+
+The wide write expanded 77,250 rows and 9,888,000 attribute entries. The server
+charged 2,067 MiB, and its highest observed RSS was 1,428 MiB, or 69% of the charge.
+Both single-write workloads completed without a retry.
+
+A separate release comparison paired SF7f with the previous admission code
+(`5369ede`) grafted onto the same merged engine. Seven pairs per workload ran on
+a second `c7i.2xlarge`. The 10 MB throughput medians were 111,437 rows/s for the
+previous admission code and 103,594 for SF7f. The median paired ratio was 0.989×
+(0.814–2.959), including a 13.80 s trial on the previous code. The median run
+mean for receive, which includes sizing, was 60.4 ms per request before and
+52.8 ms with SF7f. Parse averaged 18.7 and 18.4 ms by the same measure. Both arms
+recorded zero retries and zero WAL pacing events on the 10 MB load.
+
+In the 16 × 50.59 MB burst, the previous admission code took 5.149 s at the
+median, with 1,451 MiB peak RSS and 86 retries overall. SF7f took 4.266 s, with
+1,455 MiB and 85 retries. Its paired throughput ratio was 1.204× (1.154–1.311).
+The most-retried client needed 9–11 retries on the previous code and 11–12 on
+SF7f. Both drivers waited for every acknowledgment.
+
 ## Round IG1 — How much of a bulk load is per-segment index work that recluster throws away?
 
 **Verdict: measured, nothing coded.** Per-segment IVF accounts for 21 to 24 percent of ingest wall time and 34 percent of
