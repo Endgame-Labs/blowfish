@@ -2253,20 +2253,31 @@ mod helper_tests {
         let spare = std::thread::available_parallelism().map_or(2, |n| n.get());
         CORES.store(spare + 8, Relaxed);
         for stop_after in [0usize, 1, 7, 100] {
-            let calls = std::sync::atomic::AtomicUsize::new(0);
-            let stopping = || calls.fetch_add(1, Relaxed) >= stop_after;
-            let mut leaf_of: Vec<u32> = (0..vectors.len()).map(|i| (i % 60) as u32).collect();
-            let moved = pool().install(|| {
-                reassign_nearby(
-                    &present,
-                    &read,
-                    &leaves,
-                    &neighbors,
-                    &mut leaf_of,
-                    &stopping,
-                )
-            });
-            assert!(moved.is_none(), "stop after {stop_after} calls");
+            // A phase that did not get the spare cores (another test holds them, as a whole
+            // slab loop does) has large batches, and finishes before a late stop is asked
+            // for: try again until it plans helpers.
+            let mut stopped = false;
+            for _ in 0..200 {
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                let stopping = || calls.fetch_add(1, Relaxed) >= stop_after;
+                let mut leaf_of: Vec<u32> = (0..vectors.len()).map(|i| (i % 60) as u32).collect();
+                let moved = pool().install(|| {
+                    reassign_nearby(
+                        &present,
+                        &read,
+                        &leaves,
+                        &neighbors,
+                        &mut leaf_of,
+                        &stopping,
+                    )
+                });
+                if moved.is_none() {
+                    stopped = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(stopped, "stop after {stop_after} calls");
         }
         CORES.store(0, Relaxed);
         // The cores are free for the next phase (another test may borrow them for a moment).
