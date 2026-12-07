@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.148] - 2026-12-06
+
 ### Fixed
 
 - Eventual queries during bulk ingest reuse capped WAL snapshots and prepared vectors while commits and indexing keep the full resident WAL head. Lagging query nodes reuse remote checkpoints across text and non-text queries, and the decoded cache charges for reader-owned allocations.
@@ -1067,7 +1069,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.147...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.148...HEAD
+[0.1.148]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.148
 [0.1.147]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.147
 [0.1.146]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.146
 [0.1.145]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.145
