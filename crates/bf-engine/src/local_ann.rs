@@ -2792,6 +2792,10 @@ struct PreInner {
     taken: AtomicBool,
     /// Bytes per row a stage's codes will need, to keep room for the slabs still to come.
     code_row_bytes: u64,
+    /// One slab's local copy is written at a time: it compresses and syncs on a blocking thread,
+    /// outside the build's pool and its elastic phases, so slabs that upload together must not
+    /// also take a thread each from the queries.
+    turn: Arc<tokio::sync::Semaphore>,
 }
 impl Drop for PreInner {
     fn drop(&mut self) {
@@ -2911,6 +2915,7 @@ impl PrestageWriter {
         let (path, name) = (pre.dir.clone(), source_name(key));
         let local = async {
             let pre = pre.clone();
+            let _turn = pre.turn.clone().acquire_owned().await.ok()?;
             tokio::task::spawn_blocking(move || {
                 let code_len = code_len.min(bytes.len() as u64);
                 let vector_len = vector_len.min(bytes.len() as u64);
@@ -3022,6 +3027,7 @@ impl Prestage {
             active: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             code_row_bytes: (dims.next_power_of_two() / 8 + CODE_ROW_OVERHEAD) as u64,
+            turn: Arc::new(tokio::sync::Semaphore::new(1)),
         })))
     }
     /// Register the finished tier. Its bytes stay inert until [`Prestage::activate`].

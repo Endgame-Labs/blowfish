@@ -2388,6 +2388,22 @@ mod pipeline_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_build_leaves_no_upload_running() {
+        // Dropping the build (as a shutdown does) at several points, some of them while slabs
+        // are encoding or uploading: whatever it had put stays put, and nothing more arrives.
+        for wait in [20u64, 60, 150, 400] {
+            let ns = format!("pipeline_cancel_{wait}");
+            let (e, store) = setup(&ns).await;
+            let timeout = std::time::Duration::from_millis(wait);
+            let _ = tokio::time::timeout(timeout, recluster(&e, &ns, 3000)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let settled = keys(&store).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(keys(&store).await, settled, "after {wait} ms");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn overlapping_uploads_keep_slab_objects_and_order_stable() {
         // Slabs upload while later ones encode, and finish in any order. The objects are the
         // same in every run, and the directory lists the slabs by id.
