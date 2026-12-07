@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Strong Euclidean-squared queries during bulk ingest use the certified `i8` screen of WAL tail rows that cosine already had, with an O(1) norm-gap prefilter, so they skip rows that provably cannot enter the top `k` and score the rest exactly (results are bit-identical). On a c7a.2xlarge with a 1M-row load, strong p50 fell from 271 to 25 ms with one client and from 1.1 s to 48 ms with four, and ingest was 1.2 to 1.3x faster.
+
 ## [0.1.151] - 2026-12-07
 
 ### Changed
