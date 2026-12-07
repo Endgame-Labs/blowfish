@@ -16,7 +16,7 @@ type Key = (usize, Arc<str>);
 /// obsolete documents alive. It prevents pointer reuse from aliasing a newer document's vector.
 pub(crate) struct Vector {
     _source: Weak<Document>,
-    values: Vec<f32>,
+    values: Box<[f32]>,
     valid: bool,
     zero: bool,
     norm: Option<CosineNorm>,
@@ -41,7 +41,7 @@ struct ScreenBounds {
     error: f64,
 }
 impl ScreenBounds {
-    fn encode(values: &[f32], codes: &mut [i8]) -> Option<Self> {
+    fn scale(values: &[f32]) -> Option<f64> {
         let mut largest = 0f32;
         for x in values {
             if !x.is_finite() {
@@ -54,25 +54,43 @@ impl ScreenBounds {
         if !(1e-17..=1e17).contains(&largest) {
             return None;
         }
-        let scale = f64::from(largest) / 127.;
+        Some(f64::from(largest) / 127.)
+    }
+
+    fn encode<const MEASURE_ERROR: bool>(values: &[f32], codes: &mut [i8]) -> Option<Self> {
+        let scale = Self::scale(values)?;
         let inverse = 1. / scale;
         let mut norm = 0f64;
+        let mut error = 0f64;
         for (&x, code) in values.iter().zip(codes) {
             let x = f64::from(x);
             // The offset puts [-127, 127] in the positive range before truncation.
             *code = ((x * inverse + 128.5) as i32 - 128) as i8;
             norm += x * x;
+            if MEASURE_ERROR {
+                let residual = x - scale * f64::from(*code);
+                error += residual * residual;
+            }
         }
         // Rounding costs at most half a step in each coordinate. Round the Euclidean
         // error bound up to cover the reciprocal, multiplication, and addition in f64.
         Some(Self {
             scale,
             norm: norm.sqrt() * (1. + 1e-9),
-            error: scale * 0.501 * (values.len() as f64).sqrt(),
+            error: if MEASURE_ERROR {
+                error.sqrt() * (1. + 1e-9) + 1e-300
+            } else {
+                scale * 0.501 * (values.len() as f64).sqrt()
+            },
         })
     }
 }
 impl Screen {
+    pub(crate) fn supports(values: &[f32]) -> bool {
+        !values.is_empty()
+            && values.len() <= SCREEN_MAX_DIMS
+            && ScreenBounds::scale(values).is_some()
+    }
     /// A value no greater than the cosine distance between this vector and another with the
     /// given codes, scale, and bounds (see [`Scorer::lower_bound`] for the derivation). The one
     /// formula behind every screen: the unindexed tail and the resident scan of small segments.
@@ -105,7 +123,7 @@ impl Screen {
             return None;
         }
         let mut codes = vec![0; values.len()];
-        let ScreenBounds { scale, norm, error } = ScreenBounds::encode(values, &mut codes)?;
+        let ScreenBounds { scale, norm, error } = ScreenBounds::encode::<true>(values, &mut codes)?;
         Some(Self {
             codes,
             scale,
@@ -123,7 +141,7 @@ impl Vector {
             zero: values.iter().all(|x| *x == 0.0),
             norm: valid.then(|| CosineNorm::new(&values).ok()).flatten(),
             valid,
-            values,
+            values: values.into_boxed_slice(),
             attribute_bytes: attribute.len(),
         })
     }
@@ -169,22 +187,14 @@ fn screen_slack() -> f64 {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SLACK_OVERRIDE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
-    /// Makes this thread's [`Scorer::new`] build a scorer without the screen.
-    static NO_SCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// Rows a screen skipped (tests check that it skips, not only that it is right).
 #[cfg(test)]
 pub(crate) static SCREENED_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 impl<'a> Scorer<'a> {
     pub(crate) fn new(metric: DistanceMetric, query: &'a [f32]) -> Self {
-        Self::build(metric, query, true)
-    }
-    fn build(metric: DistanceMetric, query: &'a [f32], screened: bool) -> Self {
-        // Tests can turn the screen off for this thread, to compare against the exact scan.
-        #[cfg(test)]
-        let screened = screened && !NO_SCREEN.with(std::cell::Cell::get);
         Self {
-            screen: (screened && metric == DistanceMetric::CosineDistance)
+            screen: (metric == DistanceMetric::CosineDistance)
                 .then(|| Screen::new(query))
                 .flatten(),
             metric,
@@ -223,23 +233,60 @@ impl<'a> Scorer<'a> {
     }
 }
 
-/// Immutable eight-bit codes laid out consecutively. A weak pointer keeps each source identity
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    Screen,
+    Exact,
+}
+
+enum SlabRows {
+    Screen {
+        bounds: Box<[ScreenBounds]>,
+        codes: Box<[i8]>,
+    },
+    Exact(Box<[Option<Vector>]>),
+}
+
+/// Immutable prepared rows. A weak pointer keeps each source identity
 /// unambiguous, including when copy-on-write replaces a document or reuses an ID.
 struct Slab {
     sources: Box<[Weak<Document>]>,
-    bounds: Box<[ScreenBounds]>,
-    codes: Box<[i8]>,
+    rows: SlabRows,
     _lease: Lease,
 }
 const SLAB_ROWS: usize = 4096;
 impl Slab {
-    fn build(
+    fn build(docs: &[(usize, &Arc<Document>)], slot: &Slot, lease: Lease, parallel: bool) -> Self {
+        let rows = match slot.layout {
+            Layout::Screen => Self::encode(docs, &slot.attribute, slot.dims, parallel),
+            Layout::Exact => {
+                let decode = |&(_, doc): &(usize, &Arc<Document>)| {
+                    doc.contains_key(slot.attribute.as_ref())
+                        .then(|| Vector::new(doc, &slot.attribute).ok())
+                        .flatten()
+                        .filter(|vector| vector.values.len() == slot.dims)
+                };
+                let rows = if parallel {
+                    docs.par_iter().with_min_len(256).map(decode).collect()
+                } else {
+                    docs.iter().map(decode).collect()
+                };
+                SlabRows::Exact(rows)
+            }
+        };
+        Self {
+            sources: docs.iter().map(|(_, doc)| Arc::downgrade(doc)).collect(),
+            rows,
+            _lease: lease,
+        }
+    }
+
+    fn encode(
         docs: &[(usize, &Arc<Document>)],
         attribute: &str,
         dims: usize,
-        lease: Lease,
         parallel: bool,
-    ) -> Self {
+    ) -> SlabRows {
         let mut codes = vec![0; docs.len() * dims].into_boxed_slice();
         let mut bounds: Box<[ScreenBounds]> = std::iter::repeat_with(ScreenBounds::default)
             .take(docs.len())
@@ -247,7 +294,7 @@ impl Slab {
         let encode = |((_, doc), (bound, codes)): (&(_, &Arc<Document>), (&mut _, &mut [i8]))| {
             if let Some(values) = doc.get(attribute).and_then(|v| decode_vector(v).ok())
                 && values.len() == dims
-                && let Some(screen) = ScreenBounds::encode(&values, codes)
+                && let Some(screen) = ScreenBounds::encode::<false>(&values, codes)
             {
                 *bound = screen;
             }
@@ -262,12 +309,7 @@ impl Slab {
                 .zip(bounds.iter_mut().zip(codes.chunks_exact_mut(dims)))
                 .for_each(encode);
         }
-        Self {
-            sources: docs.iter().map(|(_, doc)| Arc::downgrade(doc)).collect(),
-            bounds,
-            codes,
-            _lease: lease,
-        }
+        SlabRows::Screen { bounds, codes }
     }
 }
 
@@ -286,6 +328,19 @@ pub(crate) struct Block {
     _lease: Lease,
 }
 impl Block {
+    fn row(&self, index: usize, doc: &Arc<Document>) -> Option<(&SlabRows, usize)> {
+        let at = self.positions.get(index).copied().flatten()?;
+        let slab = &self.slabs[at.slab];
+        (slab.sources[at.row].as_ptr() == Arc::as_ptr(doc)).then_some((&slab.rows, at.row))
+    }
+
+    pub(crate) fn exact(&self, index: usize, doc: &Arc<Document>) -> Option<&Vector> {
+        let (SlabRows::Exact(rows), row) = self.row(index, doc)? else {
+            return None;
+        };
+        rows[row].as_ref()
+    }
+
     /// The query may skip this exact distance only when the document's identity matches and
     /// the bound is strictly greater than the current kth distance.
     pub(crate) fn excludes(
@@ -295,16 +350,14 @@ impl Block {
         query: &Screen,
         worst: f64,
     ) -> bool {
-        let Some(Some(at)) = self.positions.get(index) else {
+        let Some((SlabRows::Screen { bounds, codes }, row)) = self.row(index, doc) else {
             return false;
         };
-        let slab = &self.slabs[at.slab];
-        let bounds = &slab.bounds[at.row];
+        let bounds = &bounds[row];
         let dims = query.codes.len();
         bounds.scale != 0.
-            && slab.sources[at.row].as_ptr() == Arc::as_ptr(doc)
             && query.excludes(
-                &slab.codes[at.row * dims..(at.row + 1) * dims],
+                &codes[row * dims..(row + 1) * dims],
                 bounds.scale,
                 bounds.norm,
                 bounds.error,
@@ -312,17 +365,18 @@ impl Block {
             )
     }
 
-    fn reuse<'a>(
+    fn reuse<'a, I: Iterator<Item = &'a Arc<Document>>>(
         &self,
-        docs: impl Iterator<Item = &'a Arc<Document>>,
+        docs: impl Fn() -> I,
         positions: &mut [Option<Position>],
         slabs: &mut Vec<Arc<Slab>>,
     ) -> Vec<(usize, &'a Arc<Document>)> {
         let mut prior = self.positions.iter().copied();
         let mut remap = vec![None; self.slabs.len()];
+        let mut live = Vec::with_capacity(self.slabs.len());
         let mut sources = None;
         let mut missing = Vec::new();
-        for (index, (doc, position)) in docs.zip(positions).enumerate() {
+        for (index, (doc, position)) in docs().zip(&mut *positions).enumerate() {
             let source = Arc::as_ptr(doc);
             let at = if let Some(sources) = &sources {
                 HashMap::get(sources, &source).copied()
@@ -350,11 +404,44 @@ impl Block {
                 let slab = *remap[at.slab].get_or_insert_with(|| {
                     let index = slabs.len();
                     slabs.push(self.slabs[at.slab].clone());
+                    live.push(0);
                     index
                 });
+                live[slab] += 1;
                 *position = Some(Position { slab, row: at.row });
             } else {
                 missing.push((index, doc));
+            }
+        }
+        // Below half live, repacking the survivors costs fewer row bytes than it frees.
+        // Release these slabs before reserving space for new rows or evicting other slots.
+        if slabs
+            .iter()
+            .zip(&live)
+            .any(|(slab, &live)| live * 2 < slab.sources.len())
+        {
+            let mut remap = Vec::with_capacity(slabs.len());
+            let mut kept = Vec::new();
+            for (slab, live) in slabs.drain(..).zip(live) {
+                if live * 2 < slab.sources.len() {
+                    remap.push(None);
+                } else {
+                    remap.push(Some(kept.len()));
+                    kept.push(slab);
+                }
+            }
+            *slabs = kept;
+            missing.clear();
+            for (index, (doc, position)) in docs().zip(positions).enumerate() {
+                *position = position.and_then(|at| {
+                    Some(Position {
+                        slab: remap[at.slab]?,
+                        row: at.row,
+                    })
+                });
+                if position.is_none() {
+                    missing.push((index, doc));
+                }
             }
         }
         missing
@@ -393,7 +480,8 @@ struct Slot {
     identity: Arc<()>,
     attribute: Arc<str>,
     dims: usize,
-    latest: Mutex<Option<Arc<Block>>>,
+    layout: Layout,
+    latest: tokio::sync::Mutex<Option<Arc<Block>>>,
 }
 
 /// The WAL's share of the existing decoded cache. Screens and exact vectors have
@@ -418,7 +506,6 @@ impl VectorCache {
         size_of::<Weak<Document>>() + size_of::<Document>() + 2 * size_of::<usize>();
     const SLAB_BYTES: usize = size_of::<Slab>() + 2 * size_of::<usize>();
     const BLOCK_BYTES: usize = size_of::<Block>() + 2 * size_of::<usize>();
-    const ROW_BYTES: usize = size_of::<ScreenBounds>() + Self::SOURCE_BYTES;
     // Include capacity for the slab pointers and their snapshot-order positions.
     const POSITION_BYTES: usize = size_of::<Option<Position>>() + 2 * size_of::<Arc<Slab>>();
 
@@ -455,6 +542,14 @@ impl VectorCache {
         rows as u64 <= self.decoded_bytes / per_row
     }
 
+    fn fits_exact_block(&self, rows: usize, dimensions: usize, attribute_bytes: usize) -> bool {
+        let per_row = (dimensions as u64)
+            .saturating_mul((size_of::<f32>() + 1) as u64)
+            .saturating_add(attribute_bytes as u64)
+            .saturating_add(256);
+        rows as u64 <= (self.decoded_bytes + self.budget.limit) / 2 / per_row
+    }
+
     /// Document Arcs are immutable. Schema changes use copy-on-write, and replacements
     /// allocate a new Arc, so neither can return a stale cached vector.
     pub(crate) fn get(
@@ -476,32 +571,42 @@ impl VectorCache {
         Ok(Values::Resident(vector))
     }
 
-    fn slot(&self, identity: &Arc<()>, attribute: &Arc<str>, dims: usize) -> Arc<Slot> {
+    fn slot(
+        &self,
+        identity: &Arc<()>,
+        attribute: &Arc<str>,
+        dims: usize,
+        layout: Layout,
+    ) -> Option<Arc<Slot>> {
         let mut slots = self.slots.lock().expect("tail slots");
-        let slot = slots
-            .iter()
-            .position(|slot| {
-                Arc::ptr_eq(&slot.identity, identity)
-                    && slot.attribute == *attribute
-                    && slot.dims == dims
+        let existing = slots.iter().position(|slot| {
+            Arc::ptr_eq(&slot.identity, identity)
+                && slot.attribute == *attribute
+                && slot.dims == dims
+                && slot.layout == layout
+        });
+        let slot = if let Some(at) = existing {
+            slots.remove(at).expect("existing tail slot")
+        } else {
+            if slots.len() == Self::LATEST {
+                let idle = slots
+                    .iter()
+                    .position(|other| Arc::strong_count(other) == 1)?;
+                slots.remove(idle);
+            }
+            Arc::new(Slot {
+                identity: identity.clone(),
+                attribute: attribute.clone(),
+                dims,
+                layout,
+                latest: Default::default(),
             })
-            .and_then(|index| slots.remove(index))
-            .unwrap_or_else(|| {
-                Arc::new(Slot {
-                    identity: identity.clone(),
-                    attribute: attribute.clone(),
-                    dims,
-                    latest: Default::default(),
-                })
-            });
-        if slots.len() == Self::LATEST {
-            slots.pop_front();
-        }
+        };
         slots.push_back(slot.clone());
-        slot
+        Some(slot)
     }
 
-    fn reserve(&self, slot: &Arc<Slot>, bytes: usize) -> Option<Lease> {
+    fn reserve(&self, bytes: usize) -> Option<Lease> {
         let bytes = bytes as u64;
         if bytes > self.budget.limit {
             return None;
@@ -512,63 +617,80 @@ impl VectorCache {
             }
             let evicted = {
                 let mut slots = self.slots.lock().expect("tail slots");
-                let at = slots.iter().position(|other| !Arc::ptr_eq(other, slot))?;
+                let at = slots.iter_mut().position(|other| {
+                    // Only an idle slot exclusively owned by the list can release space.
+                    // An older snapshot may still hold some slabs, but this block's
+                    // position table is guaranteed to be released.
+                    Arc::get_mut(other)
+                        .and_then(|other| other.latest.get_mut().as_ref())
+                        .is_some_and(|block| Arc::strong_count(block) == 1)
+                })?;
                 slots.remove(at)
             };
             drop(evicted);
         }
     }
 
-    /// Prepare a bounded prefix of this snapshot's documents. An oversized tail, a concurrent
-    /// build on the same query pool, or a row without a usable screen can still be scored exactly.
-    pub(crate) fn block(
+    /// Prepare this snapshot's documents once per version. Cosine can screen a bounded
+    /// prefix of an oversized tail. Exact blocks are only useful when the tail fits.
+    pub(crate) async fn block(
         &self,
         state: &crate::NamespaceState,
         attribute: &Arc<str>,
         dims: usize,
+        layout: Layout,
         parallel: bool,
     ) -> Option<Arc<Block>> {
         if self.fence.stale() || state.docs.is_empty() {
             return None;
         }
         let version = (state.seq, state.indexed_through);
-        let per_row =
-            dims + Self::ROW_BYTES + Self::POSITION_BYTES + Self::SLAB_BYTES.div_ceil(SLAB_ROWS);
+        let row_bytes = Self::SOURCE_BYTES
+            + match layout {
+                Layout::Screen => dims + size_of::<ScreenBounds>(),
+                Layout::Exact => dims * size_of::<f32>() + size_of::<Option<Vector>>(),
+            };
+        // Preserve the exact path's original admission limit. An oversized scan uses
+        // transient decodes without building a large intermediate snapshot.
+        if layout == Layout::Exact
+            && !self.fits_exact_block(state.docs.len(), dims, attribute.len())
+        {
+            return None;
+        }
+        let per_row = row_bytes + Self::POSITION_BYTES + Self::SLAB_BYTES.div_ceil(SLAB_ROWS);
         // Include one partial slab as well as the per-row charge for whole slabs.
-        let row_bytes =
+        let payload_bytes =
             (self.budget.limit as usize).saturating_sub(Self::BLOCK_BYTES + Self::SLAB_BYTES);
-        let rows = state.docs.len().min(row_bytes / per_row);
+        let rows = state.docs.len().min(payload_bytes / per_row);
         if rows == 0 {
             return None;
         }
-        let slot = self.slot(&state.tail_identity, attribute, dims);
-        // A Rayon worker may help run another query during preparation. Keep the competing
-        // query off this lock so it can make progress even when every worker has work.
-        let mut latest = slot.latest.try_lock().ok()?;
+        let slot = self.slot(&state.tail_identity, attribute, dims, layout)?;
+        // A Rayon worker may poll a second query during an install or join. Waiting
+        // asynchronously gives the worker back to the builder even in that case.
+        let mut latest = slot.latest.lock().await;
+        if self.fence.stale() {
+            return None;
+        }
         if let Some(old) = latest.as_ref()
-            && old.version == version
-            && old.positions.len() == rows
+            && (old.version > version || (old.version == version && old.positions.len() == rows))
         {
+            // A late arrival can use the matching rows of a newer block. Preparing
+            // its own older version would hold room for rows we already replaced.
             return Some(old.clone());
         }
         let mut positions = vec![None; rows].into_boxed_slice();
         let mut slabs = Vec::new();
-        let docs = state.docs.values().take(rows);
+        let docs = || state.docs.values().take(rows);
         let missing = match latest.as_ref() {
             Some(old) => old.reuse(docs, &mut positions, &mut slabs),
-            None => docs.enumerate().collect(),
+            None => docs().enumerate().collect(),
         };
-        let keep = latest.as_ref().is_none_or(|old| version >= old.version);
-        if keep {
-            *latest = None;
-        }
-        let lease = self.reserve(&slot, Self::BLOCK_BYTES + rows * Self::POSITION_BYTES)?;
+        *latest = None;
+        let lease = self.reserve(Self::BLOCK_BYTES + rows * Self::POSITION_BYTES)?;
         let mut jobs = Vec::with_capacity(missing.len().div_ceil(SLAB_ROWS));
         for chunk in missing.chunks(SLAB_ROWS) {
-            let Some(reserved) = self.reserve(
-                &slot,
-                Self::SLAB_BYTES + chunk.len() * (dims + Self::ROW_BYTES),
-            ) else {
+            let Some(reserved) = self.reserve(Self::SLAB_BYTES + chunk.len() * row_bytes) else {
                 break;
             };
             let slab = slabs.len() + jobs.len();
@@ -577,8 +699,7 @@ impl VectorCache {
             }
             jobs.push((chunk, reserved));
         }
-        let build =
-            |(docs, reserved)| Arc::new(Slab::build(docs, attribute, dims, reserved, parallel));
+        let build = |(docs, reserved)| Arc::new(Slab::build(docs, &slot, reserved, parallel));
         if parallel && !jobs.is_empty() {
             // After storage I/O the caller may be on a blocking thread. A segment
             // build on global Rayon should not hold up preparation of the query's screens.
@@ -594,9 +715,15 @@ impl VectorCache {
             slabs,
             _lease: lease,
         });
-        if keep {
-            *latest = Some(block.clone());
+        if layout == Layout::Screen && tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                rows = state.docs.len(),
+                prepared = block.positions.iter().flatten().count(),
+                charged_bytes = self.budget.used.load(Ordering::Relaxed),
+                "prepared WAL screen"
+            );
         }
+        *latest = Some(block.clone());
         Some(block)
     }
 }
@@ -776,8 +903,8 @@ mod tests {
 
     /// A screened scan of a tail returns exactly the rows and distance bits of an unscreened one,
     /// in the serial and the parallel branch, with a seeded bound, and it skips most rows.
-    #[test]
-    fn screened_tail_scan_returns_the_same_top_k_as_the_exact_scan() {
+    #[tokio::test]
+    async fn screened_tail_scan_returns_the_same_top_k_as_the_exact_scan() {
         use crate::indexed::{HitKey, offer, score_tail};
         let attribute = "vector";
         let cache = VectorCache::new(256 << 20, crate::read_cache::Fence::default());
@@ -789,7 +916,8 @@ mod tests {
             (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
         };
         let dims = 96;
-        for rows in [300usize, 3000] {
+        // The large case spans four 2,048-row screened chunks.
+        for rows in [300usize, 7000] {
             let mut state = crate::NamespaceState {
                 metric: DistanceMetric::CosineDistance,
                 ..Default::default()
@@ -811,8 +939,7 @@ mod tests {
             }
             for k in [1usize, 10, 100] {
                 for seeded in [false, true] {
-                    let run = |screened: bool| {
-                        NO_SCREEN.with(|flag| flag.set(!screened));
+                    let run = async |screened: bool| {
                         let mut heap: std::collections::BinaryHeap<HitKey> = Default::default();
                         if seeded {
                             // Rows from "the index", some better than any tail row.
@@ -833,12 +960,12 @@ mod tests {
                             &query,
                             false,
                             k,
-                            Some((&cache, true)),
+                            screened.then_some((&cache, true)),
                             &mut heap,
                             &mut Default::default(),
                         )
+                        .await
                         .unwrap();
-                        NO_SCREEN.with(|flag| flag.set(false));
                         let mut out: Vec<_> = heap.into_vec();
                         out.sort_unstable();
                         out.into_iter()
@@ -846,10 +973,14 @@ mod tests {
                             .collect::<Vec<_>>()
                     };
                     let before = SCREENED_OUT.load(std::sync::atomic::Ordering::Relaxed);
-                    let screened = run(true);
+                    let screened = run(true).await;
                     let skipped = SCREENED_OUT.load(std::sync::atomic::Ordering::Relaxed) - before;
-                    assert_eq!(screened, run(false), "rows {rows} k {k} seeded {seeded}");
-                    if rows == 3000 && k <= 10 {
+                    assert_eq!(
+                        screened,
+                        run(false).await,
+                        "rows {rows} k {k} seeded {seeded}"
+                    );
+                    if rows == 7000 && k <= 10 {
                         assert!(
                             skipped > rows as u64 / 2,
                             "skipped only {skipped} of {rows}"
@@ -858,6 +989,155 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn same_version_screen_cannot_exclude_a_replaced_document() {
+        use crate::{NamespaceState, OrdMapExt};
+        let attribute: Arc<str> = "vector".into();
+        let cache = VectorCache::new(1 << 20, crate::read_cache::Fence::default());
+        let mut state = NamespaceState {
+            seq: 4,
+            indexed_through: 1,
+            docs: crate::shared(
+                serde_json::from_value::<Vec<Document>>(json!([
+                    {"id":0,"vector":[1.0,1.0]},
+                    {"id":1,"vector":[-1.0,0.0]}
+                ]))
+                .unwrap()
+                .into_iter()
+                .enumerate()
+                .map(|(id, doc)| (bf_types::Id::Uint(id as u64), doc))
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        let prepare = async |state: &NamespaceState| {
+            cache
+                .block(state, &attribute, 2, Layout::Screen, false)
+                .await
+                .unwrap()
+        };
+        let original = prepare(&state).await;
+        let query = [1.0, 0.0];
+        let screen = Screen::new(&query).unwrap();
+        assert!(original.excludes(1, state.docs.values().next_back().unwrap(), &screen, 0.3));
+        state.docs.each_value_mut(|doc| {
+            if doc["id"] == 1 {
+                Arc::make_mut(doc).insert("vector".into(), json!(query));
+            }
+        });
+        assert!(Arc::ptr_eq(&original, &prepare(&state).await));
+        let top = async |cache| {
+            let mut heap = Default::default();
+            crate::indexed::score_tail(
+                &state,
+                None,
+                &attribute,
+                &query,
+                false,
+                1,
+                cache,
+                &mut heap,
+                &mut Default::default(),
+            )
+            .await
+            .unwrap();
+            let winner = heap.pop().unwrap();
+            (winner.id, winner.score.to_bits())
+        };
+        let exact = top(None).await;
+        assert_eq!(exact, (bf_types::Id::Uint(1), 0f64.to_bits()));
+        assert_eq!(top(Some((&cache, true))).await, exact);
+    }
+
+    #[tokio::test]
+    async fn same_version_query_waits_for_screen_publication() {
+        let attribute: Arc<str> = "vector".into();
+        let cache = VectorCache::new(1 << 20, crate::read_cache::Fence::default());
+        let mut state = crate::NamespaceState::default();
+        state.docs.insert(
+            bf_types::Id::Uint(0),
+            Arc::new(serde_json::from_value(json!({"id":0,"vector":[1.0,0.0]})).unwrap()),
+        );
+        let prepare = || cache.block(&state, &attribute, 2, Layout::Screen, false);
+        let original = prepare().await.unwrap();
+        let slot = cache
+            .slot(&state.tail_identity, &attribute, 2, Layout::Screen)
+            .unwrap();
+        let mut latest = slot.latest.lock().await;
+        // Pause publication at the point where the builder owns the slot.
+        *latest = None;
+        let mut second = std::pin::pin!(prepare());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        *latest = Some(original.clone());
+        drop(latest);
+        assert!(Arc::ptr_eq(&original, &second.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn overwrite_replaces_mostly_dead_slabs_and_preserves_coverage() {
+        use bf_types::Id;
+        let attribute: Arc<str> = "vector".into();
+        let cache = VectorCache::new(1 << 20, crate::read_cache::Fence::default());
+        let mut state = crate::NamespaceState::default();
+        let prepare = async |state: &crate::NamespaceState| {
+            cache
+                .block(state, &attribute, 64, Layout::Screen, false)
+                .await
+                .unwrap()
+        };
+        let doc = |id, value| {
+            Arc::new(serde_json::from_value(json!({"id":id,"vector":vec![value;64]})).unwrap())
+        };
+        for id in 0..SLAB_ROWS as u64 {
+            state.docs.insert(Id::Uint(id), doc(id, 1.0));
+        }
+        let mut block = prepare(&state).await;
+        let pristine = cache.budget.used.load(Ordering::Relaxed);
+        for version in 1..=8 {
+            let previous = Arc::downgrade(&block.slabs[0]);
+            drop(block);
+            state.seq = version;
+            // Rotate the overwrite so some original live rows remain in each published snapshot.
+            for i in 0..SLAB_ROWS as u64 * 3 / 4 {
+                let id = (version * 997 + i) % SLAB_ROWS as u64;
+                state
+                    .docs
+                    .insert(Id::Uint(id), doc(id, version as f32 + 1.0));
+            }
+            block = prepare(&state).await;
+            assert!(previous.upgrade().is_none());
+            assert!(block.positions.iter().all(Option::is_some));
+            assert_eq!(cache.budget.used.load(Ordering::Relaxed), pristine);
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_pressure_does_not_evict_slots_that_cannot_release_bytes() {
+        let attribute: Arc<str> = "vector".into();
+        let cache = VectorCache::new(1 << 16, crate::read_cache::Fence::default());
+        let mut state = crate::NamespaceState::default();
+        state.docs.insert(
+            bf_types::Id::Uint(0),
+            Arc::new(serde_json::from_value(json!({"id":0,"vector":[1.0,0.0]})).unwrap()),
+        );
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            state.tail_identity = Arc::new(());
+            held.push(
+                cache
+                    .block(&state, &attribute, 2, Layout::Screen, false)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let limit = cache.budget.limit as usize;
+        assert!(cache.reserve(limit).is_none());
+        assert_eq!(cache.slots.lock().unwrap().len(), 3);
+        drop(held);
+        assert!(cache.reserve(limit).is_some());
+        assert!(cache.slots.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -884,8 +1164,8 @@ mod tests {
         assert_eq!(disabled.cache.resident_bytes(), 0);
     }
 
-    #[test]
-    fn blocks_and_cached_vectors_stay_within_one_budget() {
+    #[tokio::test]
+    async fn blocks_and_cached_vectors_stay_within_one_budget() {
         use bf_types::Id;
         let attribute: Arc<str> = "vector".into();
         let budget = 256 * 1024u64;
@@ -903,10 +1183,16 @@ mod tests {
             cache.get(&row, &attribute, true).unwrap();
             state.docs.insert(Id::Uint(id), row);
         }
-        let before = cache.block(&state, &attribute, 64, false).unwrap();
+        let before = cache
+            .block(&state, &attribute, 64, Layout::Screen, false)
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(
             &before,
-            &cache.block(&state, &attribute, 64, false).unwrap()
+            &cache
+                .block(&state, &attribute, 64, Layout::Screen, false)
+                .await
+                .unwrap()
         ));
         // A checkpoint drops an ID, and the following write inserts between existing IDs
         // and replaces a document. Only the new allocations need new codes.
@@ -915,7 +1201,10 @@ mod tests {
         state.docs.remove(&Id::Uint(0));
         state.docs.insert(Id::Uint(3), doc(3));
         state.docs.insert(Id::Uint(4), doc(4));
-        let after = cache.block(&state, &attribute, 64, false).unwrap();
+        let after = cache
+            .block(&state, &attribute, 64, Layout::Screen, false)
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&before.slabs[0], &after.slabs[0]));
         assert_eq!(after.slabs[1].sources.len(), 2);
         check();
@@ -925,7 +1214,9 @@ mod tests {
             for id in 0..1000 {
                 other.docs.insert(Id::Uint(id), doc(id + salt * 1000));
             }
-            cache.block(&other, &attribute, 64, false);
+            cache
+                .block(&other, &attribute, 64, Layout::Screen, false)
+                .await;
             check();
         }
         cache.clear();
@@ -935,8 +1226,8 @@ mod tests {
         assert_eq!(cache.budget.used.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn a_tail_larger_than_the_screen_budget_scores_its_uncached_suffix() {
+    #[tokio::test]
+    async fn a_tail_larger_than_the_screen_budget_scores_its_uncached_suffix() {
         use bf_types::Id;
         let attribute: Arc<str> = "vector".into();
         let cache = VectorCache::new(4 << 10, crate::read_cache::Fence::default());
@@ -952,7 +1243,10 @@ mod tests {
                 Arc::new(serde_json::from_value(json!({"id":id,"vector":vec![value;64]})).unwrap()),
             );
         }
-        let block = cache.block(&state, &attribute, query.len(), false).unwrap();
+        let block = cache
+            .block(&state, &attribute, query.len(), Layout::Screen, false)
+            .await
+            .unwrap();
         assert!(block.positions.len() < state.docs.len());
         assert!(block.positions.iter().any(Option::is_some));
         let mut heap = Default::default();
@@ -967,6 +1261,7 @@ mod tests {
             &mut heap,
             &mut Default::default(),
         )
+        .await
         .unwrap();
         let hit = heap.pop().unwrap();
         assert_eq!(hit.id, Id::Uint(31));

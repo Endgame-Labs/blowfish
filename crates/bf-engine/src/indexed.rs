@@ -337,6 +337,24 @@ fn improves(id: &Id, score: f64, descending: bool, worst: &HitKey) -> bool {
         .then(id.cmp(&worst.id))
         .is_lt()
 }
+
+fn tighten_tail_bound(bound: &std::sync::atomic::AtomicU64, distance: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = bound.try_update(Relaxed, Relaxed, |old| {
+        (distance < f64::from_bits(old)).then(|| distance.to_bits())
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn shared_tail_bound_can_tighten_below_zero() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let bound = AtomicU64::new(f64::INFINITY.to_bits());
+    for distance in [0.15, -1e-8, -1e-7, -1e-9, 0.0] {
+        tighten_tail_bound(&bound, distance);
+    }
+    assert_eq!(f64::from_bits(bound.load(Relaxed)), -1e-7);
+}
 /// Keep only the globally competitive candidates while merging segment-local top-k lists.
 fn trim_candidates(state: &mut NamespaceState, q: &QueryRequest) {
     if state.scores.is_empty() {
@@ -427,7 +445,7 @@ async fn prepare(
         {
             let mut out = result_state(state);
             out.docs = crate::shared(docs);
-            let scores = merge_tail(state, q, attribute, vector, false, scores, &mut out)?;
+            let scores = merge_tail(state, q, attribute, vector, false, scores, &mut out).await?;
             out.scores.insert(rank_key(rank), scores);
             return Ok(out);
         }
@@ -748,7 +766,7 @@ async fn prepare_one(
             segment::projected_documents(store, seg, &rows, Some(&columns)).await?,
         ));
     }
-    let scores = merge_tail(state, q, attribute, vector, all, scores, &mut out)?;
+    let scores = merge_tail(state, q, attribute, vector, all, scores, &mut out).await?;
     out.scores.insert(rank_key(rank), scores);
     Ok(out)
 }
@@ -757,7 +775,7 @@ async fn prepare_one(
 /// `k + offset` from the union with indexed hits, using the same ID tie-break as the evaluator.
 /// Dropped rows therefore cannot change top-k. Diversified limits retain every candidate.
 #[allow(clippy::too_many_arguments)]
-fn merge_tail(
+async fn merge_tail(
     state: &NamespaceState,
     q: &QueryRequest,
     attribute: &str,
@@ -786,7 +804,8 @@ fn merge_tail(
         tail,
         &mut heap,
         &mut scores,
-    )?;
+    )
+    .await?;
     if !all {
         scores = heap.into_iter().map(|hit| (hit.id, hit.score)).collect();
     }
@@ -806,7 +825,7 @@ fn merge_tail(
 /// (without one, each vector is decoded for this query only). Shared by the document path's
 /// [`merge_tail`] and the typed ID-only path, so both score the tail with the same kernel.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn score_tail(
+pub(crate) async fn score_tail(
     state: &NamespaceState,
     filters: Option<&Filter>,
     attribute: &str,
@@ -817,6 +836,9 @@ pub(crate) fn score_tail(
     heap: &mut BinaryHeap<HitKey>,
     scores: &mut BTreeMap<Id, f64>,
 ) -> Result<(), ApiError> {
+    if state.docs.is_empty() {
+        return Ok(());
+    }
     let attribute_key: std::sync::Arc<str> = attribute.into();
     let admit = tail.is_some_and(|(cache, admit)| {
         admit && cache.fits(state.docs.len(), vector.len(), attribute.len())
@@ -829,9 +851,18 @@ pub(crate) fn score_tail(
         && crate::fan_out()
         && rayon::current_num_threads() > 1;
     let screen = scorer.screen().filter(|_| !all);
-    let block = tail
-        .filter(|(_, admit)| *admit && screen.is_some())
-        .and_then(|(cache, _)| cache.block(state, &attribute_key, vector.len(), parallel));
+    let layout = if screen.is_some() {
+        crate::tail::Layout::Screen
+    } else {
+        crate::tail::Layout::Exact
+    };
+    let block = if let Some((cache, true)) = tail {
+        cache
+            .block(state, &attribute_key, vector.len(), layout, parallel)
+            .await
+    } else {
+        None
+    };
     // `worst` is the distance the top `k` must beat. A row the eight-bit screen proves is
     // farther than that is not scored exactly and is not offered, as it could not enter.
     let score = |index: usize,
@@ -839,10 +870,14 @@ pub(crate) fn score_tail(
                  key: &std::sync::Arc<str>,
                  worst: Option<f64>|
      -> Result<Option<f64>, ApiError> {
-        if let (Some(block), Some(screen), Some(worst)) = (&block, screen, worst)
-            && block.excludes(index, doc, screen, worst)
-        {
-            return Ok(None);
+        if let Some(block) = &block {
+            if let Some(screen) = screen {
+                if worst.is_some_and(|worst| block.excludes(index, doc, screen, worst)) {
+                    return Ok(None);
+                }
+            } else if let Some(row) = block.exact(index, doc) {
+                return Ok(Some(scorer.resident(row)));
+            }
         }
         doc.get(attribute)
             .map(|v| {
@@ -859,15 +894,15 @@ pub(crate) fn score_tail(
 
         let rows: Vec<_> = state.docs.iter().collect();
         let bound = heap.peek().filter(|_| heap.len() == k);
-        let shared = block
-            .as_ref()
+        let shared = screen
+            .filter(|_| block.is_some())
             .map(|_| AtomicU64::new(bound.map_or(f64::INFINITY, |worst| worst.score).to_bits()));
         let chunk_rows = if shared.is_some() { 2048 } else { 512 };
         // Each chunk retains its best k rows with the evaluator's identical total order.
         // A discarded row has k better rows in its own chunk, so it cannot win globally.
         // For a screened cosine scan, any completed chunk with k hits can lower the bound
-        // other chunks use to rule out candidates. Distances are nonnegative, and the
-        // screen still keeps every tie at the shared bound.
+        // other chunks use to rule out candidates. The screen keeps every tie. Compare
+        // distances as floats because rounding can make a cosine distance slightly negative.
         let scan = || {
             rows.par_chunks(chunk_rows)
                 .enumerate()
@@ -898,13 +933,13 @@ pub(crate) fn score_tail(
                     if let Some(shared) = &shared
                         && let Some(worst) = local.peek().filter(|_| local.len() == k)
                     {
-                        shared.fetch_min(worst.score.to_bits(), Ordering::Relaxed);
+                        tighten_tail_bound(shared, worst.score);
                     }
                     Ok(local)
                 })
                 .collect::<Result<Vec<_>, ApiError>>()
         };
-        let chunks = if block.is_some() {
+        let chunks = if shared.is_some() {
             crate::query_worker::workers().install(scan)
         } else {
             scan()

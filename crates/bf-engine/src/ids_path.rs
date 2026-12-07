@@ -228,7 +228,7 @@ fn plain_shape<'a>(state: &NamespaceState, request: &'a QueryRequest) -> Option<
 
 /// The best `k` of the graph's rows and the state's tail documents that pass `filter`, in the
 /// general path's order (distance, then ID). `None` on a tail error (the general path reports it).
-fn tail_winners(
+async fn tail_winners(
     state: &NamespaceState,
     filter: Option<&Filter>,
     attribute: &str,
@@ -256,6 +256,7 @@ fn tail_winners(
         &mut heap,
         &mut std::collections::BTreeMap::new(),
     )
+    .await
     .ok()?;
     let mut winners = heap.into_vec();
     winners.sort_unstable();
@@ -266,7 +267,7 @@ fn tail_winners(
 /// `merge_tail` and result evaluator order them (distance, then ID). `None` when the answer is
 /// not plain: a tail error (the general path reports it), a winner whose ID is a string that is not a canonical UUID in an answer of UUIDs,
 /// or an ID twice.
-fn merge_tail(
+async fn merge_tail(
     state: &NamespaceState,
     attribute: &str,
     vector: &[f32],
@@ -285,7 +286,8 @@ fn merge_tail(
         hits.into_iter()
             .map(|(id, distance)| (id.to_id(), distance)),
         tail,
-    )?;
+    )
+    .await?;
     let merged = winners
         .into_iter()
         .map(|hit| {
@@ -737,7 +739,8 @@ impl Engine {
                 k,
                 hits,
                 &self.0.read_cache.tail_vectors,
-            )?
+            )
+            .await?
         };
         Some((Rows::Ids(hits), graph_answers))
     }
@@ -902,7 +905,8 @@ impl Engine {
                 k,
                 hits.iter().map(|hit| (hit.id.clone(), hit.distance)),
                 &self.0.read_cache.tail_vectors,
-            )?;
+            )
+            .await?;
             if winners.iter().any(|hit| state.docs.contains_key(&hit.id)) {
                 return None;
             }

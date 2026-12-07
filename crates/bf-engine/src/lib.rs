@@ -1480,9 +1480,18 @@ impl Engine {
             let state = handle.state.load();
             // A local writer can move a large vector tail during the probe. Wait for the
             // confirmed snapshot in that case so the query only prepares and scans it once.
-            let active_tail = matches!(request.rank_by, Some(RankBy::Vector { .. }))
+            let active_tail = state.metric == bf_types::DistanceMetric::CosineDistance
                 && state.docs.len() >= tail::PARALLEL_MIN_ROWS
-                && handle.backpressure.writing(start);
+                && handle.backpressure.writing(start)
+                && request.queries.is_none()
+                && request.filters.is_none()
+                && request
+                    .limit
+                    .as_ref()
+                    .and_then(bf_types::Limit::per)
+                    .is_none()
+                && matches!(&request.rank_by, Some(RankBy::Vector { vector, .. })
+                    if tail::Screen::supports(vector));
             let warm = state.exists
                 && state.seq > 0
                 && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0);
@@ -1518,9 +1527,9 @@ impl Engine {
             &request,
             context.clone(),
             &self.0.config,
-            // With a resident checkpoint the query searches speculatively, concurrently with the
-            // snapshot: prefetching its scan as well would read the same ranges twice.
-            cached.is_none() && staged.is_none(),
+            // A full speculative search already fetches these ranges. A query waiting for
+            // the WAL can still prefetch them when the checkpoint has to reopen.
+            (cached.is_none() || !search_while_probing) && staged.is_none(),
         );
         hint.searching = staged.is_some();
         if cached.is_none() && staged.is_none() && self.0.config.search_speculation {
