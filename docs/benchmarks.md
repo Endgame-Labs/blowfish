@@ -34521,3 +34521,68 @@ bounded degree, cancellation and liveness good) and flagged these, all fixed:
   the base 46,000 ns (was 50,000). Pass 2's helper batch becomes three points (253 us at 84 us a point) instead of two.
   **This change was not measured on EC2:** the batch is within the same latency budget by the derivation, and
   nothing else changes build timing, but the quiet build time and 4 q/s p90 were not re-run.
+
+## Round HY2: fork the hybrid legs whenever cores are spare (warm included)
+
+**Hypothesis (an advisor's).** A warm hybrid query ran its ANN and BM25 legs one after the other, because CY2b limited the ANN fork to cold queries. Fork them
+whenever the server has spare cores, and 1-client p50 becomes about `max(legs)` plus overhead.
+
+**Profile on main (1 client, eventual, warm, NQ hybrid, 50 candidates per leg).** Vector-only p50 is 4.1 ms and BM25-only 3.0 ms (limit 10); hybrid is 6.5 to 7.1 ms, the sum of the two
+plus RRF and hydration: the legs do run serially, and the fork gate (`Outer::contends`: cold, remote, multi-leg) is false on a warm query. `BF_TRACE_STAGES` was too intrusive to attribute
+the rest (the traced query took 22 ms), so I did not split RRF and hydration out.
+
+**Change.** `Outer::contends` is now just "more than one leg with an ANN leg, and `crate::fan_out()`", decided once in `Outer::of` so the ANN fork and the BM25 core split agree.
+`fan_out()` is the existing spare-core test (in-flight queries, this one included, at most half the CPUs the process may use, which is "in-flight times 2 is at most the cores"): each query
+can have two cores, so a lone query on six cores forks, and from four queries up the legs run inline. No new constant. The `cold` flag and the mapped-store condition are gone (the cold case is covered, since the predicate
+holds for it too, and a warm query on a mapped store forks like a remote one; I did not measure a local mapped store). The fork's cancel test, `cy2_fork_cancel`, and the panic mapping are untouched.
+
+**Box.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, PL3's setup: server on CPUs 0 to 5 in a 24 GiB scope, clients on CPUs 6 and 7, NVMe disk cache, S3 in the same region), about 0.95 instance-hour.
+Both binaries are release builds with `target-cpu=neoverse-v1` from the same checkout: main (`7dd8c23`) and the change on top of it, built one after the other (mtimes are in `results/hy2/hy2-bins.txt`). The NB2 hybrid store (2,681,468 rows) was
+loaded once (190 s) and every arm opened it. Each arm: a fresh server, OS cache dropped, disk cache kept; eventual first, then strong; per shape (hybrid, vector, BM25; IDs only, limit 10, 50 candidates per hybrid leg)
+a digest pass over the queries, then at 1, 4, and 16 clients a discarded warm-up pass and a timed pass (1,000, 2,000, and 3,000 requests, per-request latency over all clients). Order: main, candidate, candidate, main.
+Harness: `bench/players/hy2_run.sh`, `hy2_drive.py`, `hy2_report.py`; raw lines are in `bench/players/results/hy2/`. Every status read after a run had zero graph answers.
+
+| Consistency | Shape | Clients | p50 ms (main -> HY2) | p90 ms | p99 ms | q/s | p50 ratio | q/s ratio |
+| --- | --- | ---: | --- | --- | --- | --- | ---: | ---: |
+| eventual | hybrid | 1 | 6.8 -> 5.7 | 9.3 -> 9.0 | 21.6 -> 23.6 | 131.5 -> 145.6 | 1.20x | 1.11x |
+| eventual | hybrid | 4 | 14.8 -> 14.2 | 25.7 -> 26.1 | 51.6 -> 53.3 | 232.8 -> 238.4 | 1.04x | 1.02x |
+| eventual | hybrid | 16 | 43.8 -> 43.0 | 66.3 -> 67.6 | 110.2 -> 105.9 | 332.5 -> 334.2 | 1.02x | 1.01x |
+| eventual | vector | 1 | 4.1 -> 4.1 | 4.6 -> 4.5 | 5.2 -> 5.3 | 235.1 -> 235.5 | 1.00x | 1.00x |
+| eventual | vector | 4 | 4.3 -> 4.3 | 4.9 -> 4.9 | 7.5 -> 7.2 | 878.0 -> 886.4 | 1.01x | 1.01x |
+| eventual | vector | 16 | 11.1 -> 10.9 | 14.9 -> 15.1 | 20.3 -> 20.8 | 1343.0 -> 1349.3 | 1.01x | 1.00x |
+| eventual | bm25 | 1 | 3.0 -> 2.9 | 4.5 -> 4.4 | 8.8 -> 8.5 | 299.1 -> 306.6 | 1.03x | 1.03x |
+| eventual | bm25 | 4 | 6.7 -> 6.7 | 11.8 -> 11.6 | 23.1 -> 24.2 | 505.5 -> 503.5 | 1.00x | 1.00x |
+| eventual | bm25 | 16 | 20.5 -> 20.2 | 32.6 -> 32.0 | 53.1 -> 51.9 | 700.1 -> 709.0 | 1.01x | 1.01x |
+| strong | hybrid | 1 | 10.7 -> 11.0 | 22.8 -> 23.4 | 34.3 -> 35.0 | 72.8 -> 71.9 | 0.97x | 0.99x |
+| strong | hybrid | 4 | 15.9 -> 15.9 | 28.6 -> 29.0 | 57.6 -> 55.8 | 208.5 -> 213.9 | 1.00x | 1.03x |
+| strong | hybrid | 16 | 51.3 -> 47.0 | 79.5 -> 75.7 | 135.6 -> 132.5 | 280.7 -> 299.6 | 1.09x | 1.07x |
+| strong | vector | 1 | 12.1 -> 12.4 | 21.5 -> 23.5 | 31.0 -> 35.7 | 71.0 -> 68.0 | 0.98x | 0.96x |
+| strong | vector | 4 | 11.4 -> 11.4 | 16.8 -> 18.0 | 27.2 -> 32.7 | 310.1 -> 299.6 | 1.00x | 0.97x |
+| strong | vector | 16 | 12.9 -> 13.0 | 18.3 -> 18.3 | 31.5 -> 32.8 | 1066.3 -> 1052.5 | 0.99x | 0.99x |
+| strong | bm25 | 1 | 12.4 -> 12.5 | 20.5 -> 24.0 | 32.1 -> 37.2 | 71.5 -> 68.1 | 0.99x | 0.95x |
+| strong | bm25 | 4 | 11.8 -> 11.6 | 18.7 -> 16.8 | 36.7 -> 32.8 | 287.9 -> 301.4 | 1.02x | 1.05x |
+| strong | bm25 | 16 | 24.7 -> 25.1 | 41.3 -> 41.2 | 72.4 -> 70.0 | 537.2 -> 543.6 | 0.98x | 1.01x |
+
+(Each cell is the mean of the arm's two runs.) The 1-client eventual hybrid p50, run by run: main 7.09 and 6.49 ms, HY2 5.76 and 5.57 ms.
+
+**Digests.** The SHA-256 of every ordered ID and the bits of every `$dist` is identical in all four runs, in both consistency modes: hybrid over all 3,452 queries
+(`ee6cdf8172a419b0...`), vector and BM25 over the first 1,000 (`b04b3b7c3bb6c036...` and `fa76177247f45fd0...`).
+
+**Core split.** The text leg's core count (`cpus.div_ceil(shares)`) was tried as three throwaway variants in one binary, hybrid eventual on a fresh server, two runs each: all cores, all but one, and the half it has now.
+1-client p50 5.84 and 5.78 (all), 5.68 and 5.56 (all but one), and 5.69 and 5.66 ms (half); 16-client q/s 360 (all), 364 and 367 (all but one), 362 (half). The text leg is not core-bound at one client, so I left the split as it was (`results/hy2/var.jsonl`).
+
+**Against the bars.**
+
+| Bar | Result |
+| --- | --- |
+| 1-client warm hybrid eventual p50 at least 1.3x main (6 ms or better) | **missed on the ratio: 1.20x** (6.8 -> 5.7 ms); the 6 ms target is met, and 5.7 ms is under Qdrant's 6.1 |
+| 4 clients no worse | met: 1.04x p50 and 1.02x q/s |
+| 16-client q/s at least 0.98x | met: 1.01x |
+| Digests identical | met |
+
+Vector-only and BM25-only rows are at parity (0.99x to 1.03x), as expected: a single-leg query never forks. Strong hybrid at 1 client is 0.97x (10.7 -> 11.0 ms), within the spread of strong runs (the bucket check
+dominates and p99 is 34 to 35 ms); at 16 clients strong is 1.09x p50 and 1.07x q/s.
+
+**Why it falls short of `max(legs)`.** Hybrid's 50-candidate BM25 leg is longer than the limit-10 BM25 row above (an earlier trace put it near 4.8 ms against 3.5 ms for the ANN leg), so the BM25 leg is the long pole, and
+it does not speed up with more cores (the split variants), so forking the ANN leg can hide only the 4 ms it overlaps, not the extra ~1 ms of join, fusion, and hydration. The remaining gain needs a faster BM25 leg, not more overlap.
+Whether to ship a 1.20x 1-client gain that misses the 1.3x bar is the coordinator's call: no bar regresses.
