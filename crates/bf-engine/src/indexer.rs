@@ -1618,6 +1618,8 @@ impl Engine {
                 .backlog
                 .store(truncated, std::sync::atomic::Ordering::Release);
         }
+        drop(current);
+        self.retire_capped_view(&wal, &handle.state.load());
         crate::ann::stage(t0, "idx done");
         Ok(true)
     }
@@ -1952,8 +1954,8 @@ fn pick(candidates: &[&bf_wal::Segment], config: &EngineConfig) -> Vec<String> {
     if ids.len() >= 2 { ids } else { vec![] }
 }
 
-/// The length of a document's compact JSON, counted without allocating it.
-fn json_size(doc: &bf_types::Document) -> Result<u64, ApiError> {
+/// The length of compact JSON, counted without allocating it.
+pub(crate) fn json_size(value: &impl serde::Serialize) -> Result<u64, ApiError> {
     struct Count(u64);
     impl std::io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -1965,7 +1967,7 @@ fn json_size(doc: &bf_types::Document) -> Result<u64, ApiError> {
         }
     }
     let mut count = Count(0);
-    serde_json::to_writer(&mut count, doc).map_err(segment::index_error)?;
+    serde_json::to_writer(&mut count, value).map_err(segment::index_error)?;
     Ok(count.0)
 }
 
@@ -1995,7 +1997,10 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Syn
         docs.values()
             .collect::<Vec<_>>()
             .par_iter()
-            .map(|doc| json_size(std::borrow::Borrow::borrow(*doc)))
+            .map(|doc| {
+                let doc: &bf_types::Document = (*doc).borrow();
+                json_size(doc)
+            })
             .collect::<Result<Vec<u64>, ApiError>>()
     })?;
     for ((id, doc), size) in docs.iter().zip(sizes) {
