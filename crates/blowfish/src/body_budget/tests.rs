@@ -1,0 +1,554 @@
+use super::*;
+use crate::{ServerOptions, app, app_state};
+use axum::http::{Request, StatusCode};
+use bf_auth::KeyStore;
+use bf_engine::{Engine, EngineConfig};
+use flate2::{Compression, write::GzEncoder};
+use futures::{StreamExt, future::join_all, poll, stream};
+use serde_json::json;
+use std::{convert::Infallible, io::Write, net::SocketAddr, pin::pin, sync::Arc};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time::{Instant as TokioInstant, sleep, timeout},
+};
+use tower::ServiceExt;
+
+const BUDGET: u64 = 128 << 10;
+const BODY_LIMIT: usize = 512 << 10;
+const PROGRESS: Duration = Duration::from_secs(3);
+
+async fn server() -> (axum::Router, Arc<BodyBudget>) {
+    server_with_limit(BODY_LIMIT).await
+}
+
+async fn server_with_limit(limit: usize) -> (axum::Router, Arc<BodyBudget>) {
+    server_with_store(test_store().await, limit).await
+}
+
+async fn test_store() -> bf_storage::Storage {
+    bf_storage::Storage::open(&bf_storage::StorageConfig {
+        url: "memory://".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+async fn server_with_store(
+    store: bf_storage::Storage,
+    limit: usize,
+) -> (axum::Router, Arc<BodyBudget>) {
+    let keys = KeyStore::from_storage(store.clone(), None, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let engine = Engine::with_config(
+        store,
+        EngineConfig {
+            max_unindexed_bytes: BUDGET,
+            indexing: false,
+            ..Default::default()
+        },
+    );
+    let state = app_state(engine, keys, ServerOptions::default(), limit);
+    let budget = state.write_bodies.clone();
+    (app(state), budget)
+}
+
+async fn listen(app: axum::Router) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(async move {
+        crate::reactors::serve(listener, app, async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    (address, stop, serving)
+}
+
+async fn upload(address: SocketAddr, route: &str, headers: &str) -> TcpStream {
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{headers}\r\n"
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket
+}
+
+async fn until(mut progressed: impl FnMut() -> bool) {
+    timeout(PROGRESS, async {
+        while !progressed() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the server stopped making progress");
+}
+
+fn payload(size: usize) -> Vec<u8> {
+    let mut bytes = br#"{"upsert_rows":[{"id":1,"title":"sample"}]}"#.to_vec();
+    bytes.resize(size, b' ');
+    bytes
+}
+
+fn write(namespace: &str) -> axum::http::request::Builder {
+    Request::post(format!("/v2/namespaces/{namespace}")).header("content-type", "application/json")
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_gzip_upload_closes_the_connection() {
+    let (app, budget) = server().await;
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip.write_all(&payload(4096)).unwrap();
+    gzip.flush().unwrap();
+    // Send a valid prefix without the gzip footer or the rest of the declared wire body.
+    let prefix = Ok::<_, Infallible>(Bytes::copy_from_slice(gzip.get_ref()));
+    let body = Body::from_stream(stream::iter([prefix]).chain(stream::pending()));
+    let sent = TokioInstant::now();
+    let response = app
+        .oneshot(
+            write("idle")
+                .header("content-encoding", "gzip")
+                .header("content-length", "4096")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.elapsed(), BODY_IDLE_TIMEOUT);
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(response.headers()["connection"], "close");
+    assert_eq!(budget.permits.available_permits(), budget.capacity);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_upload_may_take_longer_than_the_idle_timeout() {
+    let (app, budget) = server().await;
+    let raw = payload(1024);
+    let frames = raw
+        .chunks(256)
+        .map(Bytes::copy_from_slice)
+        .collect::<Vec<_>>();
+    let stream = stream::iter(frames).then(|frame| async move {
+        sleep(Duration::from_secs(25)).await;
+        Ok::<_, Infallible>(frame)
+    });
+    let start = TokioInstant::now();
+    let response = app
+        .oneshot(write("slow").body(Body::from_stream(stream)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(start.elapsed() > BODY_IDLE_TIMEOUT);
+    assert_eq!(budget.permits.available_permits(), budget.capacity);
+}
+
+#[tokio::test]
+async fn a_stalled_upload_holds_no_reserve() {
+    let (app, budget) = server().await;
+    let prefix = Ok::<_, Infallible>(Bytes::from_static(b"{"));
+    let body = Body::from_stream(stream::iter([prefix]).chain(stream::pending()));
+    let mut stalled = pin!(
+        app.clone().oneshot(
+            write("stalled")
+                .header("content-length", BUDGET)
+                .body(body)
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut stalled).is_pending());
+    assert_eq!(budget.permits.available_permits(), budget.capacity);
+    assert_eq!(
+        send_write(&app, "oversized", payload(BUDGET as usize + 1))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(poll!(&mut stalled).is_pending());
+}
+
+#[tokio::test]
+async fn gzip_and_chunked_uploads_wait_for_their_decoded_charge() {
+    let (app, budget) = server().await;
+    let raw = payload(BUDGET as usize + 1);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&raw).unwrap();
+    let gzip = encoder.finish().unwrap();
+    let request = write("gzip")
+        .header("content-encoding", "gzip")
+        .header("content-length", gzip.len())
+        .body(Body::from(gzip))
+        .unwrap();
+
+    let frames = raw
+        .chunks(513)
+        .map(|chunk| Ok::<_, Infallible>(Bytes::copy_from_slice(chunk)))
+        .collect::<Vec<_>>();
+    let chunked = write("chunked")
+        .body(Body::from_stream(stream::iter(frames)))
+        .unwrap();
+    for request in [request, chunked] {
+        let held = hold(&budget, 1);
+        let mut waiting = pin!(app.clone().oneshot(request));
+        assert!(poll!(&mut waiting).is_pending());
+        assert_eq!(budget.permits.available_permits(), 0);
+        drop(held);
+        assert_eq!(waiting.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
+    }
+}
+
+#[tokio::test]
+async fn a_disconnected_waiter_leaves_the_queue_intact() {
+    let (app, budget) = server().await;
+    let held = hold(&budget, 1);
+    let (address, stop, serving) = listen(app.clone()).await;
+    let raw = payload(BUDGET as usize + 1);
+    let mut cancelled = upload(
+        address,
+        "/v2/namespaces/cancelled",
+        &format!("Content-Length: {}\r\n", raw.len()),
+    )
+    .await;
+    cancelled.write_all(&raw).await.unwrap();
+    // The head waiter has collected every available permit and still needs one.
+    until(|| budget.permits.available_permits() == 0).await;
+    let mut next = pin!(send_write(&app, "next", payload(128)));
+    assert!(poll!(&mut next).is_pending());
+    drop(cancelled);
+    // The following write needs less than the remaining capacity and can proceed.
+    assert_eq!(
+        timeout(PROGRESS, next).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(budget.permits.available_permits(), budget.capacity - 1);
+    let cancelled = Request::get("/v2/namespaces/cancelled/metadata")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(cancelled).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    drop(held);
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sixteen_by_fifty_mb_burst_needs_no_retries() {
+    // Share the immutable input between requests. Each still receives, waits,
+    // parses, and commits independently through the router.
+    const WRITE_BYTES: usize = 50_000_000;
+    let (app, budget) = server_with_limit(WRITE_BYTES).await;
+    let body = Bytes::from(payload(WRITE_BYTES));
+    let held = hold(&budget, budget.capacity);
+    let mut burst = pin!(join_all((0..16).map(|client| {
+        let request = write(&format!("burst-{client}"))
+            .header("content-length", WRITE_BYTES)
+            .body(Body::from(body.clone()))
+            .unwrap();
+        app.clone().oneshot(request)
+    })));
+    assert!(poll!(&mut burst).is_pending());
+    drop(held);
+    for response in burst.await {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+    assert_eq!(budget.permits.available_permits(), budget.capacity);
+}
+
+async fn send_write(app: &axum::Router, namespace: &str, raw: Vec<u8>) -> Response {
+    app.clone()
+        .oneshot(
+            write(namespace)
+                .header("content-length", raw.len())
+                .body(Body::from(raw))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+fn hold(budget: &BodyBudget, units: usize) -> OwnedSemaphorePermit {
+    budget
+        .permits
+        .clone()
+        .try_acquire_many_owned(units as u32)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_legacy_tree_has_its_own_memory_charge() {
+    let (app, budget) = server().await;
+    let raw = format!(
+        r#"{{"upsert_rows":[{{"id":1,"scores":[{}]}}]}}"#,
+        "0,".repeat(500) + "0"
+    )
+    .into_bytes();
+    let packed = shape::working_set(&raw, raw.len(), false).div_ceil(UNIT);
+    let legacy = shape::working_set(&raw, raw.len(), true).div_ceil(UNIT);
+    assert!(legacy > packed);
+    let held = hold(&budget, budget.capacity - packed);
+    let request = Request::post("/v1/namespaces/legacy")
+        .header("content-type", "application/json")
+        .header("content-length", raw.len())
+        .body(Body::from(raw.clone()))
+        .unwrap();
+    assert_eq!(send_write(&app, "v2", raw).await.status(), StatusCode::OK);
+    let mut waiting = pin!(app.oneshot(request));
+    assert!(poll!(&mut waiting).is_pending());
+    drop(held);
+    assert_eq!(waiting.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn writes_reserve_for_the_working_set_after_receiving_the_body() {
+    let ids = (0..48).map(|id| id.to_string()).collect::<Vec<_>>();
+    let rows = ids
+        .iter()
+        .map(|id| format!(r#"{{"id":{id},"x":0,"y":1,"z":[]}}"#))
+        .collect::<Vec<_>>();
+    let mut wide = serde_json::Map::from_iter([("id".into(), json!([0, 1, 2, 3, 4, 5, 6, 7]))]);
+    for column in 0..16 {
+        wide.insert(format!("attr_{column}"), json!([0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+    for raw in [
+        format!(
+            r#"{{"schema":{{"z":"[]int"}},"upsert_rows":[{}]}}"#,
+            rows.join(",")
+        ),
+        format!(r#"{{"upsert_colu\u006dns":{{"id":[{}]}}}}"#, ids.join(",")),
+        json!({"upsert_columns": wide}).to_string(),
+        format!(
+            r#"{{"schema":{{"text":{{"type":"string","filterable":false}}}},
+                "upsert_rows":[{{"id":1,"text":"{}"}}]}}"#,
+            "a".repeat(6_000),
+        ),
+    ] {
+        let (app, budget) = server().await;
+        let held = hold(&budget, 3 * budget.capacity / 4);
+        let mut waiting = pin!(send_write(&app, "expanded", raw.into_bytes()));
+        assert!(poll!(&mut waiting).is_pending());
+        drop(held);
+        assert_eq!(waiting.await.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn the_request_limit_applies_to_wire_and_decoded_bodies() {
+    let (app, budget) = server().await;
+    let _full = hold(&budget, budget.capacity);
+    let response = app
+        .clone()
+        .oneshot(
+            write("too-large")
+                .header("content-length", BODY_LIMIT + 1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    drop(_full);
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&payload(BODY_LIMIT + 1)).unwrap();
+    let gzip = encoder.finish().unwrap();
+    for full in [false, true] {
+        let held = full.then(|| hold(&budget, budget.capacity));
+        let response = app
+            .clone()
+            .oneshot(
+                write("too-large")
+                    .header("content-encoding", "gzip")
+                    .header("content-length", gzip.len())
+                    .body(Body::from(gzip.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        drop(held);
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
+    }
+}
+
+mod queued {
+    use super::*;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
+        memory::InMemory, path::Path as ObjectPath,
+    };
+    use std::fmt;
+    use tokio::sync::Notify;
+
+    #[derive(Debug, Default)]
+    struct CommitGate {
+        inner: InMemory,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl fmt::Display for CommitGate {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("write admission test store")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CommitGate {
+        async fn put_opts(
+            &self,
+            path: &ObjectPath,
+            payload: PutPayload,
+            options: PutOptions,
+        ) -> StoreResult<PutResult> {
+            if path.as_ref().contains("/held/wal/") {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.put_opts(path, payload, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &ObjectPath,
+            options: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(path, options).await
+        }
+
+        async fn get_opts(&self, path: &ObjectPath, options: GetOptions) -> StoreResult<GetResult> {
+            self.inner.get_opts(path, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, StoreResult<ObjectPath>>,
+        ) -> BoxStream<'static, StoreResult<ObjectPath>> {
+            self.inner.delete_stream(paths)
+        }
+
+        fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> StoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: CopyOptions,
+        ) -> StoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    async fn gated_server() -> (axum::Router, Arc<BodyBudget>, Arc<CommitGate>) {
+        let gate = Arc::new(CommitGate::default());
+        let storage = bf_storage::Storage::from_backend(
+            gate.clone(),
+            ObjectPath::from("body-budget"),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let (app, budget) = server_with_store(storage, BODY_LIMIT).await;
+        (app, budget, gate)
+    }
+
+    #[tokio::test]
+    async fn an_oversized_write_gets_the_next_turn_under_steady_small_load() {
+        let (app, budget, gate) = gated_server().await;
+        let held = hold(&budget, 1);
+        for _ in 0..4 {
+            assert_eq!(
+                send_write(&app, "small", payload(128)).await.status(),
+                StatusCode::OK
+            );
+        }
+        let mut large = pin!(send_write(&app, "held", payload(BUDGET as usize + 1)));
+        assert!(poll!(&mut large).is_pending());
+        let mut small = pin!(join_all((0..16).map(|_| send_write(
+            &app,
+            "small",
+            payload(128)
+        ))));
+        assert!(poll!(&mut small).is_pending());
+        drop(held);
+
+        // The oversized write reaches the WAL first and holds the whole reserve there.
+        tokio::select! {
+            response = &mut large => panic!("write finished before the WAL gate: {}", response.status()),
+            entered = timeout(PROGRESS, gate.entered.notified()) => entered.unwrap(),
+        }
+        assert!(poll!(&mut small).is_pending());
+        gate.release.notify_one();
+        assert_eq!(
+            timeout(PROGRESS, large).await.unwrap().status(),
+            StatusCode::OK
+        );
+        for response in timeout(PROGRESS, small).await.unwrap() {
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
+    }
+
+    #[tokio::test]
+    async fn disconnect_does_not_release_a_submitted_writes_charge() {
+        let (app, budget, gate) = gated_server().await;
+        let handler = tokio::spawn({
+            let app = app.clone();
+            async move { send_write(&app, "held", payload(BUDGET as usize)).await }
+        });
+        timeout(PROGRESS, gate.entered.notified()).await.unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        assert_eq!(budget.permits.available_permits(), 0);
+        let mut second = pin!(send_write(&app, "second", payload(128)));
+        assert!(poll!(&mut second).is_pending());
+        gate.release.notify_one();
+        assert_eq!(
+            timeout(PROGRESS, second).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
+    }
+
+    #[tokio::test]
+    async fn an_async_copy_owns_the_reservation_after_the_202() {
+        let (app, budget, gate) = gated_server().await;
+        assert_eq!(
+            send_write(&app, "source", payload(128)).await.status(),
+            StatusCode::OK
+        );
+        let mut body = br#"{"copy_from_namespace":"source"}"#.to_vec();
+        body.resize(BUDGET as usize, b' ');
+        let accepted = send_write(&app, "held/async", body).await;
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        timeout(PROGRESS, gate.entered.notified()).await.unwrap();
+        assert_eq!(budget.permits.available_permits(), 0);
+        let mut second = pin!(send_write(&app, "second", payload(128)));
+        assert!(poll!(&mut second).is_pending());
+        gate.release.notify_one();
+        assert_eq!(
+            timeout(PROGRESS, second).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
+    }
+}

@@ -32574,6 +32574,493 @@ leg to ten changed 94 of 100 fused answers. CY3 collected no candidate dumps,
 GET counts, or latency measurements because those runs could not establish
 the missing guarantee. No cloud resources were created for this round.
 
+## In-flight write bodies (SF7)
+
+`FastJson` buffers a whole write body before the engine sees it, so memory grew with the number of
+large bodies in flight. The original SF7 implementation charged each write to a budget equal to
+`max_unindexed_bytes` before it read the body, and held the charge until the response. Writes waited
+in arrival order within separate small and large pools. The charge was `Content-Length` times
+four (the buffered body and the parsed rows peaked at 3.5 to 3.8 times the wire bytes for a single
+52 MB body), times four again if `Content-Encoding` is set (the decompressed size is unknown), and
+an eighth of the budget when no length is declared.
+
+Method: debug build, local file store, 16 concurrent writes of 20,000 rows of 128-dimension
+vectors (52 MB each, 16 namespaces), peak server RSS sampled every 20 ms, with a small write
+(one row) sent every 200 ms during the load. The "unbudgeted" row sets the limit to 2 GB, which
+admits all 16.
+
+| Limit (budget) | Peak RSS | Peak above idle (50 MB) | Small write during load p50 / p90 | All 16 writes |
+|---|---|---|---|---|
+| 2,000,000,000 (admits all) | 1,887 MB | 1,837 MB | 35 / 229 ms | 200, 19 s |
+| 268 MB (256 MiB) | 386 MB | 336 MB (1.25x budget) | 17 / 51 ms | 200, 77 s |
+| 537 MB (512 MiB) | 544 MB | 494 MB (0.92x budget) | 19 / 59 ms | 200, 44 s |
+
+Idle small-write latency (30 sequential writes, nothing else running) was 18 to 21 ms p50 in all
+three runs. At 256 MiB, RSS above idle exceeded the budget because one 52 MB body peaked near
+200 MB, and the allocator kept freed pages between writes.
+
+### Decoded write admission (SF7b)
+
+Both namespace write routes now reserve memory as decoded chunks are buffered. The input byte and
+three bytes for processing make up the four-byte working-set estimate. Another input-sized share
+leaves room for transport, decompression, and allocator overhead. The receive pool charges buffer
+capacity in KiB, including both allocations during growth. A small write fits in one 16 KiB HTTP/2
+DATA frame. The server reserves room to receive and execute one such write per HTTP reactor,
+subject to the server's budget. The small receive pool accepts bodies with a decoded upper bound
+of one frame. Completed requests acquire capacity in FIFO order within each execution pool.
+
+When the receive pool fills, uploads reserve space in a bounded disk pool and spill to anonymous
+temporary files. The disk pool allows a maximum-size upload beside another such upload or a
+memory budget's worth of smaller uploads, whichever is larger. Each spill reserves its decoded
+upper bound before opening a file, so it can finish once it starts. A buffered upload charges an
+additional three times the decoded size at execution, and a spilled upload charges four times
+because the server must read it back. A write whose estimated memory exceeds the large execution
+pool takes that pool exclusively. Resident memory also includes the server's other work and
+allocator retention. See the memory sizing notes in [configuration.md](configuration.md) for the
+independent index-pass reserve.
+
+The rerun used debug builds, the same local file store configuration, and a 512 MiB HTTP
+reserve on an eight-core Linux VM. Sixteen clients started together and each wrote 20,000
+rows of 128-dimensional vectors to its own namespace. Each uncompressed body was 50,688,943
+bytes. A one-row write ran every 200 ms during the large load, and server RSS was sampled every
+20 ms.
+
+| Build | Idle RSS | Peak RSS | Peak above idle | Small write under load p50 / p90 | Time for all 16 |
+|---|---:|---:|---:|---:|---:|
+| SF7 (`a1a360a`) | 61.5 MiB | 638.2 MiB | 576.7 MiB | 16.5 / 35.2 ms | 41.7 s |
+| SF7b run 1 | 61.7 MiB | 445.6 MiB | 383.9 MiB | 15.7 / 29.4 ms | 65.1 s |
+| SF7b run 2 | 62.5 MiB | 451.8 MiB | 389.3 MiB | 15.1 / 30.2 ms | 61.5 s |
+
+All writes returned HTTP 200. Peak server RSS stayed below 512 MiB in both SF7b runs. The
+tighter execution reserve lets fewer large bodies parse and commit together. The 16 writes
+took 20–23 seconds longer in these runs.
+
+Small writes used persistent HTTP connections and one 128-dimensional row per request. Each
+trial measured 150 serial writes and then 80 writes per client on 16 concurrent clients.
+Five paired trials alternated build order. Latencies and throughput below are medians of the
+five trial summaries.
+
+| Build | Idle p50 / p90 | 16-client p50 / p90 | 16-client throughput |
+|---|---:|---:|---:|
+| SF7 | 7.6 / 16.8 ms | 11.9 / 20.4 ms | 1,144 writes/s |
+| SF7b | 8.3 / 16.9 ms | 11.2 / 18.9 ms | 1,270 writes/s |
+
+The idle p50 ranged from 5.8 to 13.1 ms on SF7 and 6.5 to 8.9 ms on SF7b. The 16-client p50
+ranged from 10.9 to 15.2 ms and 10.9 to 15.0 ms, respectively. Run-to-run variation was larger
+than the median latency differences.
+
+### Immediate write-body admission (SF7c)
+
+Namespace writes share a single process-wide reserve equal to `max_unindexed_bytes`. The
+server reserves space for a declared identity body before reading it and allocates its buffer
+once. Gzip and chunked uploads charge their decoded bytes and any spare receive-buffer capacity
+as data arrives. The working-set charge also covers the brief overlap during a buffer growth
+copy. Writes that exceed available space receive the ordinary JSON 429 immediately. The
+millisecond retry hint is 250 ms, with `Retry-After: 1` for clients that use whole seconds.
+A decoded body that cannot fit an empty reserve gets a 413 naming its limit. A body that
+stops delivering wire data for the server's five-second connection drain bound gets a 408.
+The reservation is released on errors, timeouts, and disconnects.
+
+An optimized Rust allocation probe tracked the high-water mark while parsing 20,000 rows,
+including the decoded input and both allocations during a realloc. The probe parsed directly
+into `WriteRequest` and measured the intermediate `serde_json::Value` path separately. Vector
+rows had 128 decimal components. The mixed rows had 30 numeric, Boolean, string, and
+short-array attributes. The compact rows had 32 short-named 0-or-1 attributes.
+
+| Input | Decoded bytes | Peak / decoded bytes, direct | Peak / decoded bytes, via JSON value |
+|---|---:|---:|---:|
+| Vector rows | 45,014,205 | 3.12× | 3.14× |
+| Mixed attribute rows | 11,267,673 | 8.32× | 8.38× |
+| Compact numeric attribute rows | 5,200,017 | 16.44× | 16.59× |
+
+The admission estimate rounds the largest observed ratio up to 17. It covers these measured
+shapes and leaves the charge in place through the write. Allocator retention, the indexer,
+and other server work also affect process RSS.
+
+Release builds of local main (`c6523e7`) and SF7c ran on the same on-demand c7i.2xlarge
+with a fresh local file store for every trial. The 16-client load sent prepared,
+uncompressed 128-dimensional vector rows over persistent HTTP/1.1 connections and checked
+every durable acknowledgment. Each writer submitted 20 batches of 400 rows (1,002,760 bytes
+per request) or six batches of 4,000 rows (10,027,360 bytes) to one namespace. These tests used
+the 2,000,000,000-byte reserve and normal background indexing. Timing starts when the writers
+begin sending and includes all advertised HTTP 429 retry delays. Five pairs alternated
+build order.
+
+| Batch | Main median rows/s | SF7c median rows/s | Median paired throughput ratio (range) | SF7c 429 retries per run |
+|---|---:|---:|---:|---:|
+| 1 MB | 86,004 | 85,687 | 1.020× (0.971–1.090×) | 0 |
+| 10 MB | 98,974 | 99,319 | 0.991× (0.965–1.041×) | 45–48 |
+
+The main runs had no retries. All 429s in the candidate came from body admission. An initial
+10 MB pilot using the default one-second hint reached 0.904× main. In two follow-up pilot
+pairs, a client using a 250 ms delay reached 0.991–1.005× main with 45 retries per run.
+A 100 ms delay generated 111 retries per run, so SF7c advertises 250 ms.
+
+The stress test sent sixteen 50,763,444-byte bodies to separate namespaces, one per
+writer, with indexing disabled. The 17× estimate allows one such request at a time with
+a 1 GiB reserve. Both builds used that setting, and two pairs alternated build order.
+Peak RSS is Linux `VmHWM` for the server process.
+
+| Build | Idle RSS | Peak RSS across trials | Time for all 16 | 429 retries per run |
+|---|---:|---:|---:|---:|
+| Main | 24.3–24.8 MiB | 1,992–2,163 MiB | 2.19–2.83 s | 0 |
+| SF7c | 24.1–24.3 MiB | 889–964 MiB | 8.16–8.61 s | 184–205 |
+
+With a 512 MiB reserve, the same declared body returned a 413 before upload. The response
+named the decoded limit of 31,580,641 bytes. The stress driver used a higher retry cap than
+the SDK default to obtain all 16 acknowledgments under deliberate contention.
+
+Idle latency used 150 sequential one-row, 128-dimensional writes after 16 warm-up writes.
+The medians of the five trial p50/p90 values were 8.41/8.80 ms on main and 8.34/8.93 ms on
+SF7c. The paired p50 and p90 ratios were 1.008× and 1.015×, respectively.
+
+### Large-write compatibility and compact parsing (SF7d)
+
+The 512 MiB request limit applies to wire and decoded bodies. If a write's estimated memory
+exceeds an empty reserve, it can take all the permits. Concurrent writes still get an
+immediate retryable 429. Gzip and chunked requests can take the full reserve as they grow.
+
+The v2 serde parser stores row and column values contiguously, with packed numeric elements
+and offsets that let ID lookups skip other attributes. Write preparation reads against the
+schema used to commit the write. Dense vectors reach the existing packed WAL representation
+without a JSON number per component, and columns materialize directly into their destination
+rows. Preparation still builds the row maps the engine uses for validation and commit.
+
+A release probe tracked peak requested allocation, including the decoded input and both
+allocations during growth, for 20,000 rows of each shape. The direct main parser already
+deserialized to `WriteRequest`. The separate JSON-tree column measures parsing a full
+`serde_json::Value` first and then converting it. The small difference between those columns
+locates the allocation cost in vector elements and row maps, along with their owned keys
+and values. Timing was measured separately with the normal allocator, excluding destruction
+of the result. Values are medians of nine runs after warm-up.
+
+| Input | Decoded bytes | Main peak / input | Via JSON tree peak / input | SF7d peak / input | Main parse ms/MB | SF7d parse ms/MB |
+|---|---:|---:|---:|---:|---:|---:|
+| 128-component vector rows | 50,388,898 | 2.90× | 2.91× | 1.83× | 1.836 | 1.541 |
+| 30 mixed numeric, Boolean, string, and array attributes | 14,559,931 | 7.39× | 7.44× | 2.48× | 6.175 | 2.094 |
+| 32 compact numeric attributes per row | 5,168,907 | 16.54× | 16.68× | 3.18× | 11.363 | 3.869 |
+
+Admission charges four bytes per decoded byte, about 26% above the highest observed parse
+peak. The charge stays with the HTTP write through the response. Row preparation, WAL
+buffers, indexing, and allocator retention also contribute to process RSS.
+
+The upload idle limit is 60 seconds between wire frames, matching the Python SDK's default
+write timeout. The TypeScript SDK allows 60 seconds for the request, and Go has no default
+per-request deadline. Hyper's HTTP/1 timeout covers reading headers, and axum does not add
+a request-body idle limit. The upload timer is independent of shutdown.
+[Python SDK defaults](https://github.com/turbopuffer/turbopuffer-python/blob/main/src/turbopuffer/_constants.py),
+[TypeScript SDK defaults](https://github.com/turbopuffer/turbopuffer-typescript/blob/main/src/client.ts),
+[Go SDK timeouts](https://github.com/turbopuffer/turbopuffer-go#timeouts),
+[hyper HTTP/1 builder](https://docs.rs/hyper/1.12.0/hyper/server/conn/http1/struct.Builder.html),
+[axum serve](https://github.com/tokio-rs/axum/blob/axum-v0.8.9/axum/src/serve/mod.rs).
+
+The first compact-parser pilot reached 0.956× main on 1 MB batches. Preparation still built
+a temporary float array while packing each vector, rebuilt a float array to validate the resulting
+base64, and round-tripped row IDs through serde. The final build writes numeric components
+straight to little-endian bytes, validates encoded f32 in the decoded bytes, and normalizes IDs
+directly from their scalar values.
+
+The end-to-end release runs paired local main (`d671a23`) with SF7d on one on-demand
+c7i.2xlarge in us-west-2. Each run used a fresh local file store and persistent HTTP/1.1
+connections. Both builds received the same uncompressed vector rows with 128 components
+and distinct IDs within each namespace. Seven pairs alternated order. The clock included
+retries and their delays and stopped at the last durable acknowledgment.
+
+| Batch, 16 writers | Main median rows/s | SF7d median rows/s | Median paired ratio (range) | 429 retries |
+|---|---:|---:|---:|---:|
+| 1,010,849 bytes, 20 batches per writer | 96,152 | 104,516 | 1.070× (1.025–1.154) | 0 |
+| 10,108,282 bytes, 6 batches per writer | 148,830 | 231,993 | 1.559× (1.491–1.668) | 0 |
+
+Those runs used a 2,000,000,000-byte reserve, a single namespace, and normal background
+indexing. Median server peak RSS was 412 MiB on main and 424 MiB on SF7d for the 1 MB
+batches, and 1,135 MiB on main and 951 MiB on SF7d for the 10 MB batches.
+
+The large-write runs disabled indexing and measured server peak RSS with Linux `VmHWM`.
+Both single-write pairs acknowledged the 202,165,017-byte body with a 512 MiB reserve.
+The stress case used a 1 GiB reserve and sixteen simultaneous 50,541,282-byte uploads to
+distinct namespaces. All sixteen writes were acknowledged in every pair.
+
+| Workload | Main peak RSS | SF7d peak RSS | Main time | SF7d time |
+|---|---:|---:|---:|---:|
+| One 202 MB write, 2 pairs | 930–968 MiB | 393.8–393.9 MiB | 1.570–1.585 s | 0.803–0.865 s |
+| 16 × 50.5 MB, 7 pairs | 2,544–2,782 MiB | 836–971 MiB | 1.232–1.293 s | 1.212–1.326 s |
+
+The stress driver honored `retry-after-ms` and used a higher retry cap than the SDK defaults
+to wait for all acknowledgments. SF7d needed 25–33 HTTP 429 retries across the sixteen writers
+per run and one additional connection retry in one run. Main needed zero retries.
+
+Idle latency used 150 sequential one-row writes after 16 warm-up writes in each of seven pairs.
+The medians of the per-run p50 and p90 values were 8.255 and 8.825 ms on main and 8.286 and
+8.899 ms on SF7d. The paired p50 ratio was 1.004× (0.955–1.051).
+
+A release HTTP differential matched main's status and error body for 41 malformed writes.
+It also matched the results of six valid writes and two queries, and checked that a rejected
+batch left its first row and the rest of the namespace intact. The Python compatibility suite
+passed 121/121 in normal and forced-indexing modes, and the TypeScript SDK smoke passed in both.
+
+### Write admission through commit (SF7e)
+
+The reserve initially covers the input buffer and its growth. Before handing the
+complete body to the JSON parser, the server increases the charge based on decoded bytes,
+value slots, field names, and row maps, including rows that only exist after column expansion.
+The legacy route uses a larger per-value allowance for its JSON tree. Pure column writes
+pass the expanded row vector straight to preparation. The commit worker owns the
+reservation through commit, including for asynchronous writes and disconnected clients.
+
+The allocation probe submitted 20,000-row writes through the release HTTP router using the
+in-memory object store, with indexing disabled. Each case ran in its own process,
+both on a new namespace and after a schema-seeding write. The allocator recorded the
+highest live requested bytes above idle, including the input, both allocations when
+a buffer moved during growth, row expansion, normalization, and the WAL through
+commit. A fixed multiplier would charge long vector rows and very short columnar IDs
+alike even though their measured peaks differed by more than an order of magnitude.
+
+| Decoded input, 20,000 rows | Decoded size | Peak / input | Charge / input |
+|---|---:|---:|---:|
+| v2 ordinary decimal vector rows | 49.11 MB | 2.25× | 6.11× |
+| v2 ordinary decimal vector columns | 48.79 MB | 2.09× | 6.07× |
+| v2 vector rows of `0.5` | 10.71 MB | 10.33× | 20.83× |
+| v2 vector columns of `0.5` | 10.39 MB | 9.84× | 21.10× |
+| v2 flat vector column of `0.5` | 10.35 MB | 9.87× | 21.05× |
+| v2 small-int vector rows | 5.59 MB | 13.38× | 38.07× |
+| v2 small-int vector columns | 5.27 MB | 13.82× | 39.66× |
+| v2 rows with 32 numeric attributes | 5.17 MB | 17.93× | 26.58× |
+| v2 rows with 128 numeric attributes | 21.09 MB | 17.28× | 21.13× |
+| v2 long string rows | 58.05 MB | 4.96× | 6.00× |
+| v2 non-vector arrays of `0.5` | 10.71 MB | 15.42× | 20.83× |
+| v2 rows with empty arrays | 388.93 kB | 54.10× | 102.39× |
+| v2 columns with empty arrays | 168.95 kB | 113.88× | 214.17× |
+| v2 ID-only rows | 248.91 kB | 81.88× | 142.14× |
+| v2 ID-only columns | 108.92 kB | 174.05× | 307.57× |
+| v1 ordinary decimal vector columns | 48.79 MB | 3.93× | 7.77× |
+| v1 vector columns of `0.5` | 10.39 MB | 18.44× | 29.11× |
+| v1 small-int vector columns | 5.27 MB | 36.37× | 55.45× |
+
+The table reports the higher peak from the two namespace states. The tightest
+case was long string rows, with 21% headroom. The 128-attribute rows had 22%
+headroom, and legacy small-int columns had 52%. The compact column parser's growth
+and the row maps materialized during preparation are both included in the peak.
+
+A refused large upload gets one expiring claim on the permits it needs. Other uploads
+can use the permits outside that claim. The server discards an already-started upload by
+reading frames under the idle timeout, then returns 429. A digest identifies the discarded
+body on retry, and a structural scan estimates its expansion. HTTP/1 clients with
+`Expect: 100-continue` can receive the initial refusal before sending data, so the claim
+uses request metadata and the declared length. Millisecond retry hints range from 175 to
+325 ms. The turn expires after four whole-second retry hints.
+
+Packed documents now preserve main's JSON-equivalent estimate for grouping, pacing, and
+early normalization, including last-value handling for duplicate keys. To isolate the
+estimate's effect, three release builds ran seven interleaved trials per batch size on
+the same on-demand c7i.2xlarge in us-west-2. The estimate-only build changed SF7d's
+size calculation while keeping the rest of its HTTP and engine path. Each trial used a
+fresh file store, indexing on, sixteen persistent HTTP/1.1 clients, and distinct IDs
+throughout the load. The clock stopped at the last acknowledgment.
+
+| Batch | Main rows/s | SF7d rows/s (paired ratio) | Estimate-only rows/s (paired ratio) | Median WAL groups, main / SF7d / estimate-only |
+|---|---:|---:|---:|---:|
+| 1,010,849 bytes × 20 batches per writer | 102,099 | 107,104 (1.049×) | 110,700 (1.115×) | 118 / 132 / 123 |
+| 10,108,282 bytes × 6 batches per writer | 138,624 | 208,858 (1.480×) | 193,627 (1.368×) | 49 / 37 / 49 |
+
+Pacing contributed **0 ms** in every trial, and all three builds had zero retries.
+The two loads wrote about 92 MB and 275 MB of uncompressed WAL in total, below the
+1 GB pacing threshold even before the indexer drained anything. In the 10 MB workload,
+the estimate-only build retained a 1.37× gain with the original group count. SF7d
+gained a further 1.08× alongside the larger groups. For 1 MB batches, the paired
+ranges overlapped, and restoring the estimate preserved the observed gain. Parsing stage
+time in the estimate-only build fell from 2.61 to 2.30 ms per MB for 1 MB batches,
+and from 3.71 to 3.46 ms per MB for 10 MB batches. The remaining compact-path gain also
+includes preparation and the way stages overlap. The old estimate for a 10 MB batch
+is 12.48 MB against about 2.86 MB of uncompressed WAL. The measurements left open
+how that ratio affects active pacing above the threshold.
+
+The final SF7e build was paired with local main (`9ab238f`) on the same host,
+with the same prepared bodies, and with alternating run order. The bulk loads
+used a 2,000,000,000-byte reserve and background indexing. All bulk-load trials
+finished with zero retries, and all pacing stage counts were zero.
+
+| Batch, sixteen writers | Main median rows/s | SF7e median rows/s | Median paired ratio (range) | Median peak RSS, main / SF7e |
+|---|---:|---:|---:|---:|
+| 1 MB, seven pairs | 97,090 | 100,066 | 1.040× (0.942–1.520) | 411 / 422 MiB |
+| 10 MB, seven pairs | 140,009 | 183,918 | 1.308× (1.244–1.343) | 1,140 / 972 MiB |
+
+The large-write trials disabled indexing and measured server peak RSS with Linux
+`VmHWM`. The single write was 202,165,017 bytes with a 512 MiB reserve. The stress
+run used a 1 GiB reserve and sixteen concurrent 50,541,282-byte writes to distinct
+namespaces. Every write was acknowledged, and network retries were zero.
+
+| Workload | Main elapsed time | SF7e elapsed time | Main peak RSS | SF7e peak RSS |
+|---|---:|---:|---:|---:|
+| One 202 MB write, two pairs | 1.530–1.534 s | 1.229–1.230 s | 874–898 MiB | 397–398 MiB |
+| 16 × 50.5 MB, seven pairs | 1.262–1.337 s | 2.534–2.858 s | 2,507–2,772 MiB | 771–814 MiB |
+
+The stress driver honored the retry hint and allowed more attempts than the SDK's
+default. SF7e returned 38–46 admission 429s per trial, with the slowest writer
+making five or six retries. An earlier variant that reserved the full byte-based
+floor before reading a declared body took 3.345 s at the median and returned
+48–52 admission 429s. The final version reserves the input and its growth first,
+then charges expansion before parsing. Its median was 2.739 s, with a median
+807 MiB peak RSS.
+
+Idle latency used 150 sequential one-row writes after sixteen warm-up writes.
+Across seven pairs, main's median p50 and p90 were 8.371 and 8.897 ms, and SF7e's
+were 8.218 and 8.689 ms. The median paired p50 ratio was 1.019× (0.955–1.068).
+Python compatibility passed 121/121 scenarios in normal and forced-indexing modes.
+
+### Size-based write turns and wide columns (SF7f)
+
+A refusal reserves space for four seconds by size. A larger refusal can raise that
+claim. The first admitted write that needs at least that much space consumes it.
+Smaller writes can use space outside the claim. When the claimed space becomes
+available, a request can receive its body within the reserve so the server can
+measure the final charge, including for gzip, chunked, and compact JSON uploads.
+Streamed bodies release spare buffer capacity before sizing, so wire frame boundaries
+cannot change the charge on retry. The server applies the claim before building the
+write values. If it refuses a write during receipt, it uses the greater of the receive
+charge at that point and the decoded byte floor of the discarded body. A compact body
+whose expansion dominates can increase its claim on a subsequent attempt.
+
+Columnar admission now counts each materialized row entry and the bytes of the
+key repeated in each row. The structural scan runs before parsing because its
+charge covers the parser itself.
+
+The release allocation probe sent 20,000-row writes through the HTTP router and
+the in-memory store with indexing disabled. A jemalloc wrapper tracked live
+requested bytes above idle, including the input, overlap during buffer growth,
+and the WAL through acknowledgment. Each case ran in a fresh process on an empty
+namespace and again after seeding its schema. The table uses the higher peak.
+Short keys were four bytes, short strings were `hi`, and numeric attributes were
+`0`. Legacy row writes used nested `attributes`, and legacy column writes also had
+a two-component vector per row.
+
+| Input | Decoded MB | Peak MB | Charge MB |
+|---|---:|---:|---:|
+| v2 ID-only columns | 0.11 | 18.9 | 33.8 |
+| v2 numeric columns, 32 / 128 | 1.39 / 5.23 | 96.7 / 343.6 | 161.8 / 545.8 |
+| v2 short-string columns, 32 / 128 | 3.31 / 12.91 | 107.3 / 385.8 | 165.7 / 561.2 |
+| v2 short-string columns, 128 with 128-byte keys | 12.93 | 1,525.3 | 2,148.4 |
+| v1 numeric row-form upserts, 32 / 128 | 6.31 / 23.59 | 126.1 / 386.3 | 194.4 / 566.9 |
+| v1 numeric columns, 128 | 5.35 | 625.0 | 802.0 |
+| v1 short-string columns, 128 | 13.03 | 643.0 | 817.4 |
+| v2 rows with 128 short floats in a non-vector array | 10.71 | 165.2 | 264.6 |
+
+Going from 32 to 128 short-string columns added about 145 live bytes per v2
+cell. The legacy short-string column probe peaked at 251 bytes per cell, including
+input and row overhead. The charge adds 96 bytes per v2 column entry and 176 per
+legacy entry, alongside their respective 80-byte and 96-byte value slots. Each
+additional byte in a column key added 3.6 live bytes per row. Accounting for five
+copies keeps the charge above the peak as keys grow. The packed value allowance
+rose from 64 to 80 bytes against the short-float peak of roughly 65 bytes per
+element. The existing 80-byte row field allowance also covers the wide legacy
+row probe with 47% headroom alongside its other charges.
+
+For the end-to-end measurements, release builds of local main (`e711a7d`) and
+SF7f ran on one on-demand `c7i.2xlarge` in us-west-2. Each arm started with a fresh
+file store, and the order alternated within pairs. The vector inputs used
+base64-encoded 384-dimensional f32 vectors with an f16 schema. The 1 MB and 10 MB
+loads used 320 and 96 batches, respectively, sixteen persistent clients,
+background indexing, and a 2,000,000,000-byte reserve. Timing ended at the last
+durable acknowledgment. Both builds had zero retries and zero WAL pacing events
+in these two workloads.
+
+| Batch, sixteen writers | Main rows/s | SF7f rows/s | Paired throughput ratio (range) | Main p50 / p90, ms | SF7f p50 / p90, ms | Peak RSS, main / SF7f |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 MB, seven pairs | 63,860 | 62,347 | 0.948× (0.324–1.200) | 98 / 186 | 99 / 204 | 780 / 753 MiB |
+| 10 MB, seven pairs | 122,736 | 108,022 | 0.866× (0.825–0.989) | 526 / 871 | 576 / 1,010 | 1,727 / 1,647 MiB |
+
+Throughput, latency, and RSS use medians. One SF7f 1 MB trial took 8.88 s. Its 1,638 ms p90 was
+the highest in that cell, and it had no retries. SF7f was slower in all seven
+10 MB pairs.
+
+The large-write runs disabled indexing and used Linux `VmHWM` for peak RSS.
+The sixteen-write burst used a 1 GiB reserve and one namespace per client. The
+single 202 MB write used 512 MiB, and the wide columnar write used 4 GiB so its
+working-set charge was uncapped. Every write was acknowledged.
+
+| Workload | Main elapsed time | SF7f elapsed time | Main peak RSS | SF7f peak RSS |
+|---|---:|---:|---:|---:|
+| 16 × 50.59 MB, seven pairs | 2.387 s | 4.095 s | 2,581 MiB | 1,441 MiB |
+| One 202.40 MB write, two pairs | 2.020 s | 2.066 s | 803 MiB | 756 MiB |
+| One 49.89 MB write, 128 short-string columns, two pairs | 5.501 s | 5.301 s | 1,748 MiB | 1,427 MiB |
+
+The burst generated 81–89 admission 429s per SF7f trial. The busiest client
+needed 11–12 retries. The driver honored the retry hints and allowed more
+attempts than the default Python SDK. The sixfold decoded-byte floor alone
+permits up to three fully charged requests at that size. RSS also includes
+allocator pages and other server memory outside the write reserve.
+
+The wide write expanded 77,250 rows and 9,888,000 attribute entries. The server
+charged 2,067 MiB, and its highest observed RSS was 1,428 MiB, or 69% of the charge.
+Both single-write workloads completed without a retry.
+
+A separate release comparison paired SF7f with the previous admission code
+(`5369ede`) grafted onto the same merged engine. Seven pairs per workload ran on
+a second `c7i.2xlarge`. The 10 MB throughput medians were 111,437 rows/s for the
+previous admission code and 103,594 for SF7f. The median paired ratio was 0.989×
+(0.814–2.959), including a 13.80 s trial on the previous code. The median run
+mean for receive, which includes sizing, was 60.4 ms per request before and
+52.8 ms with SF7f. Parse averaged 18.7 and 18.4 ms by the same measure. Both arms
+recorded zero retries and zero WAL pacing events on the 10 MB load.
+
+In the 16 × 50.59 MB burst, the previous admission code took 5.149 s at the
+median, with 1,451 MiB peak RSS and 86 retries overall. SF7f took 4.266 s, with
+1,455 MiB and 85 retries. Its paired throughput ratio was 1.204× (1.154–1.311).
+The most-retried client needed 9–11 retries on the previous code and 11–12 on
+SF7f. Both drivers waited for every acknowledgment.
+
+### FIFO admission after upload (SF7g)
+
+An upload uses no parse and commit permits while the server receives it. The fully
+received body enters a process-wide Tokio semaphore queue and holds its charge
+through durable acknowledgment. A request larger than the reserve takes every
+permit when it reaches the front. A disconnected waiter drops out of the queue.
+The 512 MiB request limit and 60 s wire idle timeout apply during upload. The queue
+removes admission 429s. Unindexed WAL backpressure still returns 429.
+
+The columnar allowance still counts every expanded row entry and repeated key.
+For unescaped v2 JSON, the punctuation totals bound the number of rows and
+entries, and the quoted names bound the bytes copied across rows. When the
+decoded-byte floor covers that upper bound, the sizing pass can skip the
+structural traversal without changing the estimate for valid writes. Legacy
+and escaped inputs still use the structural traversal. On the same host, the
+first FIFO build with the traversal on every columnar request reached 0.953×
+main in twelve paired 10 MB trials.
+
+Release builds ran on one on-demand `c7a.2xlarge` in us-west-2, against local
+main (`2872f80`). Each arm started with a fresh local file store. The driver
+used uncompressed base64 f32 vectors with 384 dimensions, an f16 schema,
+sixteen persistent HTTP/1.1 clients, and 320 batches of 490 rows or 96 batches
+of 4,900 rows. The throughput runs used background indexing and a
+2,000,000,000-byte reserve. Each pair ran in opposite order from the previous
+pair. Timing includes reading the prepared bodies and ends at the last durable
+acknowledgment. RSS is Linux `VmHWM`.
+
+| Batch, sixteen writers | Main median rows/s | SF7g median rows/s | Median paired ratio (range) | Main p50 / p90 | SF7g p50 / p90 | Median peak RSS, main / SF7g |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 MB, 12 pairs | 88,968 | 88,734 | 0.989× (0.784–1.204) | 74.5 / 119.4 ms | 74.8 / 123.2 ms | 793 / 791 MiB |
+| 10 MB, 12 pairs | 139,399 | 143,304 | 1.048× (0.896–1.205) | 446.7 / 878.2 ms | 463.5 / 693.5 ms | 1,765 / 1,653 MiB |
+
+Both paired median throughput ratios cleared 0.98×, and both workloads completed
+with zero HTTP 429s in both builds.
+
+The following workloads disabled indexing and ran six pairs each. The burst
+sent sixteen 50,587,101-byte writes to separate namespaces with a 1 GiB reserve.
+The 202,397,815-byte single write used a 512 MiB reserve. For idle latency, one
+persistent client sent sixteen warm-up writes and 150 timed writes of one row
+each.
+
+| Workload | Main median | SF7g median | Main peak RSS | SF7g peak RSS |
+|---|---:|---:|---:|---:|
+| 16 × 50.59 MB, all durable acknowledgments | 2.044 s | 3.236 s | 2,661 MiB | 1,493 MiB |
+| One 202.40 MB write | 2.041 s | 1.948 s | 773 MiB | 752 MiB |
+| Idle small-write p50 | 2.675 ms | 3.232 ms | | |
+
+Peak RSS columns show medians. All 96 burst writes per build returned HTTP 200
+on their first attempt. SF7g used 44% less peak RSS in the burst, and its median
+paired completion time was 1.601× main (1.517–1.639). Waiting bodies contribute to
+RSS outside the reserve. The median paired idle p50 ratio was 1.013×
+(0.976–1.504).
+
 ## Round IG1 — How much of a bulk load is per-segment index work that recluster throws away?
 
 **Verdict: measured, nothing coded.** Per-segment IVF accounts for 21 to 24 percent of ingest wall time and 34 percent of

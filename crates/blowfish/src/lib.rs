@@ -1,5 +1,6 @@
 //! HTTP adapter for the exhaustive engine, with replaceable authorization.
 mod admin;
+mod body_budget;
 mod legacy;
 mod operations;
 pub mod reactors;
@@ -10,7 +11,7 @@ use axum::{
         DefaultBodyLimit, FromRequest, MatchedPath, Path, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -47,6 +48,8 @@ struct AppState {
     options: ServerOptions,
     started: Instant,
     projects: Arc<ProjectEngines>,
+    /// Reserve for parsing and committing fully received writes.
+    write_bodies: Arc<body_budget::BodyBudget>,
 }
 /// One engine per project, created on first use. `default` is the root engine itself.
 struct ProjectEngines {
@@ -141,18 +144,35 @@ fn router_with_body_limit(
     options: ServerOptions,
     body_limit: usize,
 ) -> Router {
-    prometheus_handle();
-    let state = AppState {
+    app(app_state(engine, auth, options, body_limit))
+}
+
+fn app_state(
+    engine: Engine,
+    auth: KeyStore,
+    options: ServerOptions,
+    body_limit: usize,
+) -> AppState {
+    AppState {
         auth,
         options,
         started: Instant::now(),
+        write_bodies: Arc::new(body_budget::BodyBudget::new(
+            engine.max_unindexed_bytes(),
+            body_limit,
+        )),
         projects: Arc::new(ProjectEngines {
             root: engine.clone(),
             engines: Default::default(),
         }),
         engine,
-    };
+    }
+}
+
+fn app(state: AppState) -> Router {
+    prometheus_handle();
     sync_project_engines(&state);
+    let body_limit = state.write_bodies.limit();
     Router::new()
         .route("/", get(|| async { Json(json!({"status":"🐡"})) }))
         .route("/metrics", get(metrics_endpoint))
@@ -219,10 +239,16 @@ fn router_with_body_limit(
             HttpError(ApiError::new(405, "method is not allowed"))
         })
         .layer(DefaultBodyLimit::max(body_limit))
+        .layer(middleware::from_fn_with_state(
+            state.write_bodies.clone(),
+            charge_write_body,
+        ))
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
         .layer(RequestDecompressionLayer::new())
-        // Bound compressed input as well as the decompressed JSON extractor body.
+        .layer(middleware::from_fn(body_budget::limit_idle))
+        // Reject oversized wire bodies before decoding or admitting them. Admission sees
+        // decoded bytes, and the extractor limit also covers routes that bypass admission.
         .layer(RequestBodyLimitLayer::new(body_limit))
         .layer(middleware::from_fn(json_errors))
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
@@ -336,16 +362,42 @@ impl IntoResponse for HttpError {
         response
     }
 }
+fn has_body_error<T: std::error::Error + 'static>(
+    mut error: &(dyn std::error::Error + 'static),
+) -> bool {
+    // A streaming body error can be wrapped by both tower and axum.
+    loop {
+        if error.is::<T>() {
+            return true;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
+}
+
+fn body_read_error(error: &(dyn std::error::Error + 'static)) -> HttpError {
+    if has_body_error::<tower_http::timeout::TimeoutError>(error) {
+        HttpError(ApiError::new(408, "write body read timed out"))
+    } else if has_body_error::<http_body_util::LengthLimitError>(error) {
+        body_too_large()
+    } else {
+        HttpError(ApiError::new(
+            422,
+            "failed to deserialize the JSON body into the target type",
+        ))
+    }
+}
+
+fn body_too_large() -> HttpError {
+    HttpError(ApiError::new(413, "request body exceeds size limit"))
+}
+
 fn body<T>(result: Result<Json<T>, JsonRejection>) -> Result<T, HttpError> {
     result.map(|Json(v)| v).map_err(|e| {
-        // A streaming compressed-input limit can be wrapped by both tower and axum.
-        // Inspect the source chain so all body-size failures retain HTTP 413.
-        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
-        while let Some(error) = cause {
-            if error.is::<http_body_util::LengthLimitError>() {
-                return HttpError(ApiError::new(413, "request body exceeds size limit"));
-            }
-            cause = error.source();
+        if has_body_error::<http_body_util::LengthLimitError>(&e) {
+            return body_too_large();
         }
         let detail = e.body_text();
         if matches!(e, JsonRejection::JsonSyntaxError(_)) {
@@ -570,12 +622,67 @@ async fn json_errors(request: Request, next: Next) -> Response {
         response
     }
 }
+fn is_write_body(req: &Request) -> bool {
+    req.method() == Method::POST
+        && req.extensions().get::<MatchedPath>().is_some_and(|path| {
+            matches!(
+                path.as_str(),
+                "/v2/namespaces/{ns}" | "/v1/namespaces/{ns}" | "/v2/namespaces/{ns}/async"
+            )
+        })
+        && has_json_content_type(req.headers())
+}
+
+/// Receive authenticated namespace writes before waiting for parse and commit capacity.
+async fn charge_write_body(
+    State(budget): State<Arc<body_budget::BodyBudget>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_write_body(&req) {
+        return next.run(req).await;
+    }
+    let (mut parts, body) = req.into_parts();
+    // The decompression layer removes Content-Length for gzip. Chunked requests also have
+    // no length. A declared identity length lets the collector size its buffer in advance.
+    let exact = if parts.headers.contains_key(header::CONTENT_ENCODING) {
+        None
+    } else {
+        parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse().ok())
+    };
+    let legacy = parts
+        .extensions
+        .get::<MatchedPath>()
+        .is_some_and(|path| path.as_str() == "/v1/namespaces/{ns}");
+    let (bytes, received, reservation) = match budget.receive(body, exact, legacy).await {
+        Ok(received) => received,
+        Err(error) => {
+            let mut response = error.into_response();
+            if response.status() == StatusCode::REQUEST_TIMEOUT
+                && matches!(parts.version, Version::HTTP_10 | Version::HTTP_11)
+            {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            return response;
+        }
+    };
+    parts.extensions.insert(received);
+    parts.extensions.insert(reservation);
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    next.run(req).await
+}
 async fn write(
     Extension(s): Extension<AppState>,
     Path(ns): Path<String>,
     Extension(p): Extension<Principal>,
+    reservation: Option<Extension<body_budget::Reservation>>,
     headers: HeaderMap,
-    input: Result<FastJson<WriteRequest, true>, JsonRejection>,
+    input: Result<FastJson<PackedWriteRequest, true>, JsonRejection>,
 ) -> Result<Response, HttpError> {
     let request = body(input.map(|FastJson(v)| Json(v)))?;
     operations::authorize_copy(&s, &p, &request)?;
@@ -587,9 +694,12 @@ async fn write(
             })
         })
     {
-        return operations::start(s, ns, request, true).await;
+        return operations::start(s, ns, request, reservation.map(|Extension(r)| r.0), true).await;
     }
-    let response = s.engine.write(&ns, request).await?;
+    let response = s
+        .engine
+        .write_packed_with_reservation(&ns, request, reservation.map(|Extension(r)| r.0))
+        .await?;
     for (kind, count) in [
         ("upserted", response.rows_upserted),
         ("patched", response.rows_patched),
@@ -604,6 +714,17 @@ fn trace_query_stages() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BF_TRACE_STAGES").is_some())
 }
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        .is_some_and(|m| {
+            m.type_() == "application"
+                && (m.subtype() == "json" || m.suffix().is_some_and(|s| s == "json"))
+        })
+}
+
 /// `Json<T>`, with the same rejections, that parses a valid body without
 /// `serde_path_to_error`'s per-value path tracking (several percent of a vector query's CPU).
 /// Only a body that fails to parse is parsed again through `Json`, for its error path.
@@ -616,30 +737,27 @@ where
     type Rejection = JsonRejection;
     async fn from_request(req: Request, state: &S) -> Result<Self, JsonRejection> {
         // As `Json` decides it, so every other body gets `Json`'s own rejection.
-        let json = req
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<mime::Mime>().ok())
-            .is_some_and(|m| {
-                m.type_() == "application"
-                    && (m.subtype() == "json" || m.suffix().is_some_and(|s| s == "json"))
-            });
-        if !json {
+        if !has_json_content_type(req.headers()) {
             return Json::<T>::from_request(req, state)
                 .await
                 .map(|Json(v)| Self(v));
         }
-        let started = std::time::Instant::now();
+        let received = if STAGES {
+            req.extensions().get::<body_budget::ReceiveTime>().copied()
+        } else {
+            None
+        };
+        let started = Instant::now();
         let bytes = axum::body::Bytes::from_request(req, state).await?;
-        let collected = started.elapsed();
+        let local_collection = started.elapsed();
+        let collected = received.map_or(local_collection, |time| time.0);
         let parsed = serde_json::from_slice(&bytes);
         if STAGES {
             let seconds = |d: std::time::Duration| d.as_secs_f64();
             metrics::histogram!("blowfish_commit_stage_seconds", "stage" => "http_receive")
                 .record(seconds(collected));
             metrics::histogram!("blowfish_commit_stage_seconds", "stage" => "http_parse")
-                .record(seconds(started.elapsed() - collected));
+                .record(seconds(started.elapsed() - local_collection));
         }
         match parsed {
             Ok(v) => {
@@ -647,7 +765,7 @@ where
                     eprintln!(
                         "HTTP collect={}us decode={}us bytes={}",
                         collected.as_micros(),
-                        (started.elapsed() - collected).as_micros(),
+                        (started.elapsed() - local_collection).as_micros(),
                         bytes.len()
                     );
                 }
@@ -857,6 +975,39 @@ mod body_limit_tests {
     use http_body_util::BodyExt;
     use std::io::Write;
     use tower::ServiceExt;
+
+    #[test]
+    fn packed_write_parser_preserves_main_json_errors() {
+        fn rejection<T: serde::de::DeserializeOwned>(payload: &[u8]) -> (u16, String) {
+            match body(Json::<T>::from_bytes(payload)) {
+                Err(HttpError(error)) => (error.status, error.message),
+                Ok(_) => panic!("malformed input was accepted"),
+            }
+        }
+
+        for payload in [
+            r#""string""#,
+            r#"{"upsert_rows":[1]}"#,
+            r#"{"patch_rows":[null]}"#,
+            r#"{"upsert_columns":[]}"#,
+            r#"{"patch_columns":17}"#,
+            r#"{"upsert_rows":[{"vector":[1,]}]}"#,
+            r#"{"upsert_rows":[{"v":{"key":}}]}"#,
+            r#"{"upsert_rows":[{"id":1e1000}]}"#,
+            r#"{"upsert_rows":[{"v":"\uFFFF\uD800"}]}"#,
+            r#"{"upsert_rows":[{"id":1}"#,
+            r#"{"upsert_rows":null,"upsert_rows":[]}"#,
+            r#"{"return_affected_ids":"yes"}"#,
+            r#"{"delete_by_filter":["n","InvalidOperator",12]}"#,
+            r#"{"upsert_rows":[]} trailing"#,
+        ] {
+            assert_eq!(
+                rejection::<PackedWriteRequest>(payload.as_bytes()),
+                rejection::<WriteRequest>(payload.as_bytes()),
+                "{payload}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn bounds_compressed_and_decompressed_bodies_with_json_errors() {

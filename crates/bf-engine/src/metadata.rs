@@ -15,7 +15,7 @@ pub(super) struct SettingsCache(std::sync::Mutex<Option<(u64, Arc<Settings>)>>);
 impl Engine {
     pub(crate) async fn settings_for_copy(
         &self,
-        request: &WriteRequest,
+        request: &PackedWriteRequest,
         source: &NamespaceState,
     ) -> Result<bool, ApiError> {
         let name = match request

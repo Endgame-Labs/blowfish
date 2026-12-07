@@ -1636,7 +1636,7 @@ pub(crate) struct ForWrites {
 }
 
 /// A request that only deletes by filter: nothing else in it reads or writes a document.
-fn is_pure_delete(req: &WriteRequest) -> bool {
+fn is_pure_delete(req: &PackedWriteRequest) -> bool {
     req.delete_by_filter.is_some()
         && req.upsert_rows.is_none()
         && req.upsert_columns.is_none()
@@ -1687,67 +1687,28 @@ async fn for_writes_inner(
         {
             filters.push(f);
         }
-        for row in req
-            .upsert_rows
-            .iter()
-            .flatten()
-            .chain(req.patch_rows.iter().flatten())
-        {
-            if let Some(value) = row.get("id")
-                && let Ok(id) = serde_json::from_value::<Id>(value.clone())
-            {
-                wanted.insert(id);
-            }
-        }
-        for columns in req.upsert_columns.iter().chain(req.patch_columns.iter()) {
-            if let Some(ids) = columns.get("id").and_then(serde_json::Value::as_array) {
-                for value in ids {
-                    if let Ok(id) = serde_json::from_value::<Id>(value.clone()) {
-                        wanted.insert(id);
-                    }
-                }
-            }
-        }
-        // Replacements never inspect old rows unless they have a condition. Patches and
-        // deletes need their old values (and existence), including earlier in-flight groups.
-        if req.upsert_condition.is_some() {
-            for row in req.upsert_rows.iter().flatten() {
-                if let Some(value) = row.get("id")
-                    && let Ok(id) = serde_json::from_value::<Id>(value.clone())
-                {
-                    hydrate.insert(id);
-                }
-            }
-            if let Some(ids) = req
-                .upsert_columns
+        // Replacements only read old values for a condition. Patches always need them.
+        for (rows, columns, needs_old) in [
+            (
+                &req.upsert_rows,
+                &req.upsert_columns,
+                req.upsert_condition.is_some(),
+            ),
+            (&req.patch_rows, &req.patch_columns, true),
+        ] {
+            let column_ids = columns
                 .as_ref()
                 .and_then(|c| c.get("id"))
-                .and_then(serde_json::Value::as_array)
+                .and_then(WriteValue::array);
+            let row_ids = rows.iter().flatten().filter_map(|row| row.get("id"));
+            for id in row_ids
+                .chain(column_ids.into_iter().flatten())
+                .filter_map(WriteValue::id)
             {
-                for value in ids {
-                    if let Ok(id) = serde_json::from_value::<Id>(value.clone()) {
-                        hydrate.insert(id);
-                    }
+                if needs_old {
+                    hydrate.insert(id.clone());
                 }
-            }
-        }
-        for row in req.patch_rows.iter().flatten() {
-            if let Some(value) = row.get("id")
-                && let Ok(id) = serde_json::from_value::<Id>(value.clone())
-            {
-                hydrate.insert(id);
-            }
-        }
-        if let Some(ids) = req
-            .patch_columns
-            .as_ref()
-            .and_then(|c| c.get("id"))
-            .and_then(serde_json::Value::as_array)
-        {
-            for value in ids {
-                if let Ok(id) = serde_json::from_value::<Id>(value.clone()) {
-                    hydrate.insert(id);
-                }
+                wanted.insert(id);
             }
         }
         // A request that also filters evaluates its filters over every loaded row, so its deletes

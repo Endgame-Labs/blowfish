@@ -748,12 +748,15 @@ const PRENORMALIZE_WRITES: usize = 4;
 /// Smaller writes are cheaper to normalize in place than to hand to another thread and back.
 const PRENORMALIZE_MIN_BYTES: usize = 64 << 10;
 type PreSlot = std::sync::Mutex<Option<write::Prepared>>;
+type WriteReservation = Arc<tokio::sync::OwnedSemaphorePermit>;
 enum Operation {
     Write(
-        Box<WriteRequest>,
+        Box<PackedWriteRequest>,
         Option<Box<branch::Source>>,
         auto_recluster::PendingWrite,
         PreSlot,
+        // The commit worker owns this even if the caller stops waiting for its reply.
+        Option<WriteReservation>,
     ),
     Delete(auto_recluster::PendingWrite),
 }
@@ -805,6 +808,12 @@ impl Engine {
         self.0.read_cache.clear();
         self.0.store.drop_caches();
         self.0.namespaces.lock().await.clear();
+    }
+
+    /// The unindexed-WAL limit this engine runs with (`max_unindexed_bytes`): an eighth of the
+    /// process's memory unless configured. A server sizes its in-flight write bodies from it.
+    pub fn max_unindexed_bytes(&self) -> u64 {
+        self.0.config.max_unindexed_bytes
     }
 
     /// An engine over a sub-prefix of this one's storage, such as a project's namespaces. It
@@ -1219,10 +1228,26 @@ impl Engine {
     }
 
     /// Atomically validate, group, and durably commit all operations in one request.
-    pub async fn write(
+    pub async fn write(&self, ns: &str, request: WriteRequest) -> Result<WriteResponse, ApiError> {
+        self.write_packed(ns, request.into_packed()).await
+    }
+
+    /// Validate and commit a write whose decoded row and column input is compact.
+    pub async fn write_packed(
         &self,
         ns: &str,
-        mut request: WriteRequest,
+        request: PackedWriteRequest,
+    ) -> Result<WriteResponse, ApiError> {
+        self.write_packed_with_reservation(ns, request, None).await
+    }
+
+    /// Commit a decoded write and retain its caller's memory reservation through preparation
+    /// and commit, including when the caller stops waiting for the reply.
+    pub async fn write_packed_with_reservation(
+        &self,
+        ns: &str,
+        mut request: PackedWriteRequest,
+        reservation: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Result<WriteResponse, ApiError> {
         if self.0.store.is_read_only() {
             return Err(ApiError::new(403, "server is read-only"));
@@ -1280,9 +1305,10 @@ impl Engine {
             let permit = handle.prenormalize.clone().acquire_owned().await.ok();
             let state = handle.state.load();
             let shared = Arc::new(request);
-            let (shared, prepared) = tokio::task::spawn_blocking(move || {
+            let preparing = reservation.clone();
+            let (shared, prepared, _preparing) = tokio::task::spawn_blocking(move || {
                 let prepared = write::pre_normalize(&shared, &state);
-                (shared, prepared)
+                (shared, prepared, preparing)
             })
             .await
             .map_err(segment::index_error)?;
@@ -1303,6 +1329,7 @@ impl Engine {
                 copy,
                 handle.backpressure.begin(),
                 std::sync::Mutex::new(pre),
+                reservation,
             ))
             .await??;
         if inherited_read_only {
@@ -2370,9 +2397,8 @@ async fn drain(
     }
 }
 
-/// Estimate document bytes without serializing or copying a queued request. String lengths
-/// dominate encoded vectors; scalar and collection overhead is rounded up. This is a batching
-/// budget, not a hard bound on the serialized WAL size or on an individual request.
+/// Preserve the materialized JSON estimate used for grouping and WAL pacing. It approximates
+/// document bytes before schema normalization, regardless of the HTTP parser's storage cost.
 fn request_document_bytes(op: &Operation) -> usize {
     let Operation::Write(req, ..) = op else {
         return 0;
@@ -2399,14 +2425,14 @@ fn document_bytes(doc: &Document) -> usize {
 }
 
 /// `request_document_bytes` of one write request.
-fn write_document_bytes(req: &WriteRequest) -> usize {
+fn write_document_bytes(req: &PackedWriteRequest) -> usize {
     req.upsert_rows
         .iter()
         .flatten()
         .chain(req.patch_rows.iter().flatten())
         .chain(req.upsert_columns.iter())
         .chain(req.patch_columns.iter())
-        .fold(0usize, |n, doc| n.saturating_add(document_bytes(doc)))
+        .fold(0usize, |n, doc| n.saturating_add(doc.estimated_bytes()))
         .saturating_add(
             req.deletes
                 .as_ref()
@@ -2590,7 +2616,7 @@ async fn commit_worker(
         let mut batches = vec![];
         let mut results = vec![];
         for (index, p) in pending.iter().enumerate() {
-            let Operation::Write(req, None, _activity, pre) = &p.request else {
+            let Operation::Write(req, None, _activity, pre, _reservation) = &p.request else {
                 unreachable!("barriers never reach the pipeline")
             };
             match write::prepare(
@@ -3074,6 +3100,99 @@ mod filtered_recall_tests;
 mod commit_group_tests {
     use super::*;
 
+    #[test]
+    fn packed_and_json_requests_have_the_same_pacing_and_grouping_weight() {
+        let payload = br#"{
+            "upsert_rows":[{"id":7,"vector":[0,1,-2,0.5],"name":"old",
+                "a":[{"x":true,"x":[2,3]}],"extra":null,"name":"abc"}],
+            "upsert_columns":{"id":[8],"vector":[[0,1,2,3]],"a":[[1,2]]},
+            "patch_columns":{"id":[9],"name":[null]},
+            "patch_rows":[{"id":10,"a":[1,2]}],
+            "deletes":[11]
+        }"#;
+        let packed: PackedWriteRequest = serde_json::from_slice(payload).unwrap();
+        let json: WriteRequest = serde_json::from_slice(payload).unwrap();
+        assert_eq!(
+            write_document_bytes(&packed),
+            write_document_bytes(&json.into_packed()),
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_and_in_process_writes_persist_the_same_rows_schema_and_wal() {
+        let store = Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let engine = Engine::with_config(
+            store.clone(),
+            EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                ..Default::default()
+            },
+        );
+        let requests = [
+            r#"{"distance_metric":"cosine_distance","upsert_rows":[
+                {"id":2,"vector":[1,0.5,-2],"nums":[]},
+                {"id":1,"vector":[0.5,1,2],"nums":[0,1]}]}"#,
+            r#"{"distance_metric":"cosine_distance","upsert_columns":{
+                "id":[11,12],"vector":[[1,0.5,-2],[0.5,1,2]],
+                "nums":[[],[1]],"title":["foo",null]}}"#,
+            r#"{"distance_metric":"cosine_distance","schema":{"vector":{"type":"[3]f16","ann":true}},
+                "upsert_columns":{"id":[21,22],"vector":[[1,0.5001,-2],[0.5001,1,2]]}}"#,
+            r#"{"distance_metric":"cosine_distance","upsert_columns":{
+                "id":[31,32],"vector":[1,0.5,-2,0.5,1,2]}}"#,
+        ];
+        for (i, payload) in requests.into_iter().enumerate() {
+            let wire = format!("wire-{i}");
+            let plain = format!("plain-{i}");
+            engine
+                .write_packed(&wire, serde_json::from_str(payload).unwrap())
+                .await
+                .unwrap();
+            engine
+                .write(&plain, serde_json::from_str(payload).unwrap())
+                .await
+                .unwrap();
+            let query: QueryRequest = serde_json::from_value(json!({
+                "rank_by": ["id", "asc"], "top_k": 10, "include_attributes": true
+            }))
+            .unwrap();
+            // Replay from the store in a second engine so this checks durable rows.
+            let reader = Engine::with_config(store.clone(), engine.0.config.clone());
+            let a = reader.query(&wire, query.clone()).await.unwrap();
+            let b = reader.query(&plain, query).await.unwrap();
+            assert_eq!(a.result.rows.as_ref().unwrap().len(), 2);
+            assert_eq!(a.result.rows, b.result.rows, "{payload}");
+            assert_eq!(
+                reader.schema(&wire).await.unwrap(),
+                reader.schema(&plain).await.unwrap()
+            );
+
+            let read = async |ns: &str| {
+                Wal::new(store.clone(), ns)
+                    .unwrap()
+                    .read(1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut a = read(&wire).await;
+            let b = read(&plain).await;
+            // Slot identities and commit times are generated independently for each write.
+            a.write_id = b.write_id;
+            a.committed_at = b.committed_at;
+            for (a, b) in a.batches.iter_mut().zip(&b.batches) {
+                a.created_at = b.created_at;
+                a.updated_at = b.updated_at;
+            }
+            assert_eq!(a.encode().unwrap(), b.encode().unwrap(), "{payload}");
+        }
+    }
+
     fn operation(id: u64, bytes: usize) -> Op {
         let activity = Arc::new(auto_recluster::LoadBackpressure::default()).begin();
         let (reply, _) = tokio::sync::oneshot::channel();
@@ -3088,6 +3207,7 @@ mod commit_group_tests {
                 None,
                 activity,
                 PreSlot::default(),
+                None,
             ),
             reply,
         }
@@ -3100,7 +3220,10 @@ mod commit_group_tests {
                 let Operation::Write(req, ..) = &p.request else {
                     panic!("expected a write")
                 };
-                req.upsert_rows.as_ref().unwrap()[0]["id"].as_u64().unwrap()
+                match req.upsert_rows.as_ref().unwrap()[0].get("id").unwrap().id() {
+                    Some(Id::Uint(id)) => id,
+                    _ => unreachable!(),
+                }
             })
             .collect()
     }

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 /// evaluated again: the ID set is the delete batch.
 pub(crate) fn prepare(
     current: &NamespaceState,
-    request: &WriteRequest,
+    request: &PackedWriteRequest,
     copy: Option<&crate::branch::Source>,
     resolved: Option<Vec<Id>>,
     pre: Option<Prepared>,
@@ -156,14 +156,9 @@ pub(crate) fn prepare(
     let (mut upserts, mut patches) = match pre {
         Some(p) => (p.upserts, p.patches),
         None => {
-            let mut upserts = request.upsert_rows.clone().unwrap_or_default();
-            let mut patches = request.patch_rows.clone().unwrap_or_default();
-            if let Some(columns) = &request.upsert_columns {
-                upserts.extend(columns_to_rows(columns, &state.schema)?);
-            }
-            if let Some(columns) = &request.patch_columns {
-                patches.extend(columns_to_rows(columns, &state.schema)?);
-            }
+            let upserts =
+                expand_rows(&request.upsert_rows, &request.upsert_columns, &state.schema)?;
+            let patches = expand_rows(&request.patch_rows, &request.patch_columns, &state.schema)?;
             (upserts, patches)
         }
     };
@@ -188,15 +183,10 @@ pub(crate) fn prepare(
         .chain(patches.iter_mut())
         .filter(|_| !prenormalized)
     {
-        let id = normalize_id(
-            row.get("id")
-                .ok_or_else(|| ApiError::bad("row is missing id"))?,
-            &mut state.schema,
-        )?;
-        if !seen.insert(id.clone()) {
+        let id = normalize_row_id(row, &mut state.schema)?;
+        if !seen.insert(id) {
             return Err(ApiError::bad("duplicate document ID in write request"));
         }
-        row.insert("id".into(), id.value());
     }
     let mut deletes = Vec::new();
     for id in request.deletes.as_deref().unwrap_or_default() {
@@ -503,7 +493,7 @@ impl Prepared {
 
 /// Whether `pre_normalize` could apply to this request at all (a cheap check, before it waits
 /// for a permit).
-pub(crate) fn can_prenormalize(request: &WriteRequest) -> bool {
+pub(crate) fn can_prenormalize(request: &PackedWriteRequest) -> bool {
     request.schema.is_none()
         && request.distance_metric.is_none()
         && request.patch_by_filter.is_none()
@@ -521,26 +511,22 @@ pub(crate) fn can_prenormalize(request: &WriteRequest) -> bool {
 /// Do `prepare`'s row work against `current`'s schema, for a write that cannot change the
 /// schema. Returns `None` for anything else, and for any row that would fail: the serial path
 /// then runs in full and reports exactly the error it always reported.
-pub(crate) fn pre_normalize(request: &WriteRequest, current: &NamespaceState) -> Option<Prepared> {
+pub(crate) fn pre_normalize(
+    request: &PackedWriteRequest,
+    current: &NamespaceState,
+) -> Option<Prepared> {
     if !current.exists || !can_prenormalize(request) {
         return None;
     }
     let mut schema = current.schema.clone();
-    let mut upserts = request.upsert_rows.clone().unwrap_or_default();
-    let mut patches = request.patch_rows.clone().unwrap_or_default();
-    if let Some(columns) = &request.upsert_columns {
-        upserts.extend(columns_to_rows(columns, &schema).ok()?);
-    }
-    if let Some(columns) = &request.patch_columns {
-        patches.extend(columns_to_rows(columns, &schema).ok()?);
-    }
+    let mut upserts = expand_rows(&request.upsert_rows, &request.upsert_columns, &schema).ok()?;
+    let mut patches = expand_rows(&request.patch_rows, &request.patch_columns, &schema).ok()?;
     let mut seen = BTreeSet::new();
     for row in upserts.iter_mut().chain(patches.iter_mut()) {
-        let id = normalize_id(row.get("id")?, &mut schema).ok()?;
-        if !seen.insert(id.clone()) {
+        let id = normalize_row_id(row, &mut schema).ok()?;
+        if !seen.insert(id) {
             return None;
         }
-        row.insert("id".into(), id.value());
     }
     if schema != current.schema {
         return None;
@@ -608,9 +594,27 @@ fn validate_name(name: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
+fn normalize_row_id(row: &mut Document, schema: &mut Schema) -> Result<Id, ApiError> {
+    let value = row
+        .get_mut("id")
+        .ok_or_else(|| ApiError::bad("row is missing id"))?;
+    let id = normalize_id(value, schema)?;
+    if let Id::String(text) = &id
+        && value.as_str() != Some(text.as_str())
+    {
+        *value = Value::String(text.clone());
+    }
+    Ok(id)
+}
+
 fn normalize_id(value: &Value, schema: &mut Schema) -> Result<Id, ApiError> {
-    let mut id: Id = serde_json::from_value(value.clone())
-        .map_err(|_| ApiError::bad("id must be a uint, UUID, or string"))?;
+    let mut id = if let Some(number) = value.as_u64() {
+        Id::Uint(number)
+    } else if let Some(text) = value.as_str() {
+        Id::String(text.to_owned())
+    } else {
+        return Err(ApiError::bad("id must be a uint, UUID, or string"));
+    };
     id.validate()?;
     if !schema.contains_key("id") {
         let t = match id {
@@ -651,10 +655,12 @@ fn normalize_document(doc: &mut Document, schema: &Schema) -> Result<(), ApiErro
         // base64 always contains f32 values, including values rounded for f16 storage.
         // Decode, validate, and encode once, without building a JSON number per element.
         if let Some(AttributeType::Vector { dimensions, f16 }) = &cfg.data_type {
-            *value = Value::String(encode_vector(
-                &normalize_vector(value, *dimensions, *f16)?,
-                false,
-            ));
+            if !f16 && let Some(encoded) = value.as_str() {
+                check_dimensions(base64_vector_dimensions(encoded)?, *dimensions)?;
+            } else {
+                let normalized = normalize_vector(value, *dimensions, *f16)?;
+                *value = Value::String(encode_vector(&normalized, false));
+            }
             continue;
         }
         *value = normalize_value(
@@ -731,12 +737,7 @@ fn validate_document_size(doc: &Document, schema: &Schema) -> Result<(), ApiErro
 /// the attribute is stored that way. The result holds exactly the f32 values to store.
 fn normalize_vector(value: &Value, dimensions: usize, f16: bool) -> Result<Vec<f32>, ApiError> {
     let mut v = decode_vector(value)?;
-    if v.len() != dimensions {
-        return Err(ApiError::bad(format!(
-            "invalid vector dimensions: expected {dimensions}, got {}",
-            v.len()
-        )));
-    }
+    check_dimensions(v.len(), dimensions)?;
     if f16 {
         for n in &mut v {
             *n = half::f16::from_f32(*n).to_f32();
@@ -746,6 +747,15 @@ fn normalize_vector(value: &Value, dimensions: usize, f16: bool) -> Result<Vec<f
         }
     }
     Ok(v)
+}
+
+fn check_dimensions(got: usize, expected: usize) -> Result<(), ApiError> {
+    if got != expected {
+        return Err(ApiError::bad(format!(
+            "invalid vector dimensions: expected {expected}, got {got}"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate and canonicalize a non-null attribute or filter operand.
@@ -845,36 +855,56 @@ pub(crate) fn normalize_value(value: &Value, t: &AttributeType) -> Result<Value,
         }),
     }
 }
-pub(crate) fn columns_to_rows(
-    columns: &Document,
+fn expand_rows(
+    rows: &Option<Vec<WriteDocument>>,
+    columns: &Option<WriteDocument>,
     schema: &Schema,
 ) -> Result<Vec<Document>, ApiError> {
+    if rows.as_ref().is_none_or(Vec::is_empty) {
+        return columns
+            .as_ref()
+            .map(|columns| columns_to_rows(columns, schema, true))
+            .unwrap_or_else(|| Ok(Vec::new()));
+    }
+    let mut rows: Vec<_> = rows
+        .iter()
+        .flatten()
+        .map(|row| row.row(Some(schema)))
+        .collect();
+    if let Some(columns) = columns {
+        rows.extend(columns_to_rows(columns, schema, true)?);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn columns_to_rows(
+    columns: &WriteDocument,
+    schema: &Schema,
+    pack: bool,
+) -> Result<Vec<Document>, ApiError> {
+    let mut columns = columns.columns();
     let ids = columns
-        .get("id")
-        .and_then(Value::as_array)
+        .remove("id")
+        .and_then(WriteValue::array)
         .ok_or_else(|| ApiError::bad("columnar write requires an id array"))?;
     let count = ids.len();
     let mut rows: Vec<_> = ids
-        .iter()
         .map(|id| {
             let mut d = Document::new();
-            d.insert("id".into(), id.clone());
+            d.insert("id".into(), id.json());
             d
         })
         .collect();
     for (name, values) in columns {
-        if name == "id" {
-            continue;
-        }
         let dims = schema
             .get(name)
             .and_then(|s| s.data_type.as_ref())
             .and_then(AttributeType::dimensions);
-        let flat = values
-            .as_array()
-            .is_some_and(|a| a.first().is_some_and(Value::is_number));
-        if (dims.is_some() || name == "vector") && (values.is_string() || flat) {
-            let vector = decode_vector(values)?;
+        if (dims.is_some() || name == "vector")
+            && (values.string().is_some()
+                || values.array().and_then(|mut a| a.next()?.float()).is_some())
+        {
+            let vector = values.flat_vector()?;
             let width = dims
                 .or_else(|| (count > 0 && vector.len() % count == 0).then(|| vector.len() / count))
                 .ok_or_else(|| ApiError::bad("flat vector column has invalid dimensions"))?;
@@ -883,19 +913,28 @@ pub(crate) fn columns_to_rows(
                     "flat vector column length does not match id column",
                 ));
             }
+            let dense = pack && packs_dense(name, schema);
             for (row, chunk) in rows.iter_mut().zip(vector.chunks(width)) {
-                row.insert(name.clone(), json!(chunk));
+                let value = if dense {
+                    Value::String(encode_vector(chunk, false))
+                } else {
+                    json!(chunk)
+                };
+                row.insert(name.to_owned(), value);
             }
             continue;
         }
         let values = values
-            .as_array()
+            .array()
             .ok_or_else(|| ApiError::bad("columns must be arrays"))?;
         if values.len() != count {
             return Err(ApiError::bad("column lengths must match id column"));
         }
         for (row, value) in rows.iter_mut().zip(values) {
-            row.insert(name.clone(), value.clone());
+            row.insert(
+                name.to_owned(),
+                value.row_value(name, pack.then_some(schema)),
+            );
         }
     }
     Ok(rows)
@@ -942,7 +981,7 @@ mod prenormalize_tests {
         state
     }
 
-    fn request(body: Value) -> WriteRequest {
+    fn request(body: Value) -> PackedWriteRequest {
         serde_json::from_value(body).unwrap()
     }
 

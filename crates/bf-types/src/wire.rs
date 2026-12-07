@@ -20,18 +20,18 @@ pub enum CopyFrom {
         options: BTreeMap<String, Value>,
     },
 }
-/// Atomic namespace write input.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Atomic namespace write input for a given row and column representation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct WriteRequest {
+pub struct WriteInput<D> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub upsert_rows: Option<Vec<Document>>,
+    pub upsert_rows: Option<Vec<D>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub upsert_columns: Option<Document>,
+    pub upsert_columns: Option<D>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub patch_rows: Option<Vec<Document>>,
+    pub patch_rows: Option<Vec<D>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub patch_columns: Option<Document>,
+    pub patch_columns: Option<D>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletes: Option<Vec<Id>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,6 +61,87 @@ pub struct WriteRequest {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+
+impl<D> Default for WriteInput<D> {
+    fn default() -> Self {
+        Self {
+            upsert_rows: None,
+            upsert_columns: None,
+            patch_rows: None,
+            patch_columns: None,
+            deletes: None,
+            delete_by_filter: None,
+            patch_by_filter: None,
+            delete_by_filter_allow_partial: false,
+            patch_by_filter_allow_partial: false,
+            upsert_condition: None,
+            patch_condition: None,
+            delete_condition: None,
+            distance_metric: None,
+            schema: None,
+            copy_from_namespace: None,
+            branch_from_namespace: None,
+            create_namespace: None,
+            return_affected_ids: false,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl WriteInput<Document> {
+    /// Move an in-process request into the write pipeline without copying its documents.
+    pub fn into_packed(self) -> PackedWriteRequest {
+        let Self {
+            upsert_rows,
+            upsert_columns,
+            patch_rows,
+            patch_columns,
+            deletes,
+            delete_by_filter,
+            patch_by_filter,
+            delete_by_filter_allow_partial,
+            patch_by_filter_allow_partial,
+            upsert_condition,
+            patch_condition,
+            delete_condition,
+            distance_metric,
+            schema,
+            copy_from_namespace,
+            branch_from_namespace,
+            create_namespace,
+            return_affected_ids,
+            extra,
+        } = self;
+        PackedWriteRequest {
+            upsert_rows: upsert_rows
+                .map(|rows| rows.into_iter().map(WriteDocument::from).collect()),
+            upsert_columns: upsert_columns.map(WriteDocument::from),
+            patch_rows: patch_rows.map(|rows| rows.into_iter().map(WriteDocument::from).collect()),
+            patch_columns: patch_columns.map(WriteDocument::from),
+            deletes,
+            delete_by_filter,
+            patch_by_filter,
+            delete_by_filter_allow_partial,
+            patch_by_filter_allow_partial,
+            upsert_condition,
+            patch_condition,
+            delete_condition,
+            distance_metric,
+            schema,
+            copy_from_namespace,
+            branch_from_namespace,
+            create_namespace,
+            return_affected_ids,
+            extra,
+        }
+    }
+}
+
+/// Atomic namespace write input for in-process clients.
+pub type WriteRequest = WriteInput<Document>;
+
+/// A wire write parsed into compact row and column values pending schema validation.
+pub type PackedWriteRequest = WriteInput<WriteDocument>;
 /// Query limit and optional diversification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
