@@ -8,8 +8,104 @@ use futures::{FutureExt, TryFutureExt};
 use roaring::RoaringBitmap;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Instant,
 };
+
+/// A reader's bounded WAL overlay, keyed by namespace in the decoded cache.
+pub(crate) struct CappedSnapshot(pub(crate) Arc<NamespaceState>);
+impl CappedSnapshot {
+    /// Recover a capped prefix from the resident WAL by omitting later entries whose
+    /// effects are entirely in their own row marks. Reuse the original document Arcs.
+    pub(crate) fn from_resident(current: &NamespaceState, cap: u64) -> Option<Self> {
+        let first = current.entries.first()?;
+        if first.seq != current.indexed_through + 1
+            || current.entries.len() as u64 != current.seq.saturating_sub(current.indexed_through)
+            || current.entries.iter().any(|entry| entry.copy)
+        {
+            return None;
+        }
+        let mut bytes = 0u64;
+        let kept = current
+            .entries
+            .iter()
+            .take_while(|entry| {
+                let next = bytes.saturating_add(entry.bytes);
+                if next > cap {
+                    return false;
+                }
+                bytes = next;
+                true
+            })
+            .count();
+        let (prefix, suffix) = current.entries.split_at(kept);
+        let last = prefix.last()?;
+        if suffix.is_empty() || suffix.iter().any(|entry| !entry.can_omit) {
+            return None;
+        }
+
+        let mut view = current.skeleton(Default::default());
+        view.seq = last.seq;
+        view.updated_at = last.updated_at;
+        view.tail_since = Some(first.at);
+        view.tail_bytes = bytes;
+        view.entries.truncate(kept);
+        view.sole_verified = None;
+        for (id, &seq) in current.marks.iter().filter(|(_, seq)| **seq <= last.seq) {
+            view.marks.insert(id.clone(), seq);
+            view.shadowed.insert(id.clone());
+            if let Some(doc) = current.docs.get(id) {
+                view.docs.insert(id.clone(), doc.clone());
+            }
+        }
+        Some(Self(Arc::new(view)))
+    }
+
+    /// Reuse requires the same indexed WAL boundary and namespace incarnation, a manifest
+    /// at least as recent as the writer's, and a known next WAL entry that still cannot fit.
+    /// An indexer can publish its lease before the writer adopts that manifest.
+    pub(crate) fn is_prefix_of(&self, current: &NamespaceState, cap: u64) -> bool {
+        let prefix = &self.0;
+        prefix.created_at == current.created_at
+            && prefix.manifest_seq >= current.manifest_seq
+            && prefix.indexed_through == current.indexed_through
+            && prefix.tail_bytes <= cap
+            && current
+                .entries
+                .iter()
+                .find(|entry| entry.seq > prefix.seq)
+                .is_some_and(|entry| {
+                    entry.seq == prefix.seq + 1 && entry.bytes > cap - prefix.tail_bytes
+                })
+    }
+
+    /// Charge the retained overlay and checkpoint metadata to the general decoded cache.
+    pub(crate) fn cache_bytes(&self) -> Option<u64> {
+        let state = &self.0;
+        let metadata = crate::indexer::json_size(&(
+            &state.schema,
+            &**state.segments,
+            &*state.stats,
+            state.text_stats.as_deref(),
+            &state.ann_dirs,
+            &*state.ann_tiers,
+            &*state.lineage,
+            &*state.corpus,
+        ))
+        .ok()?;
+        let documents = state.docs.values().fold(0u64, |sum, doc| {
+            sum.saturating_add(crate::document_bytes(doc) as u64)
+        });
+        Some(
+            documents
+                .max(state.tail_bytes)
+                .saturating_mul(2)
+                .saturating_add((state.marks.len() as u64).saturating_mul(512))
+                .saturating_add(metadata.saturating_mul(8))
+                .saturating_add(size_of::<NamespaceState>() as u64),
+        )
+    }
+}
 
 /// What a query will open, so a cold snapshot can fetch it in parallel with the WAL tail.
 #[derive(Clone)]
@@ -120,7 +216,7 @@ fn tiers_cover_all(
 impl OpenHint {
     /// Whether the query ranks by text or filters on a text index, which read the segments' text
     /// headers from the manifest.
-    fn wants_text(&self) -> bool {
+    pub(crate) fn wants_text(&self) -> bool {
         !self.text.is_empty() || !self.bm25.is_empty()
     }
     /// A hybrid query's ANN half needs only the directory (or the tier that replaces it), so it

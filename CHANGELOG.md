@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- Eventual queries during bulk ingest reuse capped WAL snapshots and their prepared vectors. Commits and indexing keep access to the full resident WAL head.
+
 ## [0.1.147] - 2026-12-06
 
 ### Changed

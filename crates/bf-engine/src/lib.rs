@@ -85,6 +85,9 @@ pub(crate) struct TailEntry {
     pub seq: u64,
     pub bytes: u64,
     pub at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// Applying the entry left the schema and all previously touched tail IDs intact.
+    pub can_omit: bool,
     /// A copy or branch install: its effect is not captured by `docs` and `shadowed`.
     pub copy: bool,
 }
@@ -300,8 +303,14 @@ impl NamespaceState {
     fn apply(&mut self, b: &WriteBatch, seq: u64) {
         self.apply_owned(b.clone(), seq);
     }
-    /// Apply a batch, moving its documents into the state instead of copying them.
-    fn apply_owned(&mut self, b: WriteBatch, seq: u64) {
+    /// Apply a batch, moving its documents into the state. Return whether a capped reader
+    /// can recover the previous overlay by omitting the IDs this batch touched.
+    fn apply_owned(&mut self, b: WriteBatch, seq: u64) -> bool {
+        let mut can_omit = self.exists
+            && self.schema == b.schema
+            && self.metric == b.distance_metric
+            && self.created_at == b.created_at
+            && b.deletes.is_empty();
         self.exists = true;
         if self.schema.keys().any(|name| !b.schema.contains_key(name)) {
             self.docs.each_value_mut(|doc| {
@@ -323,10 +332,11 @@ impl NamespaceState {
             let id: Id = serde_json::from_value(doc["id"].clone()).expect("validated ID");
             self.shadowed.insert(id.clone());
             if seq > 0 {
-                self.marks.insert(id.clone(), seq);
+                can_omit &= self.marks.insert(id.clone(), seq).is_none();
             }
             self.docs.insert(id, Arc::new(doc));
         }
+        can_omit
     }
     /// Apply a not-yet-committed batch for write evaluation: its schema and metric, and only the
     /// deletes and upserts that name an ID in `wanted`.
@@ -368,8 +378,9 @@ impl NamespaceState {
             *self = Self::default();
             self.manifest_seq = manifest_seq;
         }
+        let mut can_omit = !tombstone;
         for batch in entry.batches {
-            self.apply_owned(batch, seq);
+            can_omit &= self.apply_owned(batch, seq);
         }
         self.tail_since.get_or_insert(at);
         self.seq = seq;
@@ -378,6 +389,8 @@ impl NamespaceState {
             seq,
             bytes,
             at,
+            updated_at: self.updated_at,
+            can_omit,
             copy: false,
         });
     }
@@ -469,6 +482,8 @@ struct Handle {
     wal: Wal,
     settings: metadata::SettingsCache,
     commits: GroupCommit<Operation, Result<WriteResponse, ApiError>>,
+    /// Serializes capped reads without holding the writer's state lock during replay.
+    capped_refresh: tokio::sync::Mutex<()>,
     backpressure: Arc<auto_recluster::LoadBackpressure>,
     row_map_probe: std::sync::atomic::AtomicUsize,
     /// Bounds the writes whose rows are being normalized or wait, normalized, for the commit worker.
@@ -864,6 +879,7 @@ impl Engine {
             wal: wal.clone(),
             settings: metadata::SettingsCache::default(),
             commits,
+            capped_refresh: tokio::sync::Mutex::new(()),
             backpressure: backpressure.clone(),
             row_map_probe: std::sync::atomic::AtomicUsize::new(0),
             prenormalize: Arc::new(tokio::sync::Semaphore::new(PRENORMALIZE_WRITES)),
@@ -905,8 +921,8 @@ impl Engine {
         let handle = self.handle(ns).await?;
         let mut state = handle.state.lock().await;
         let warm = state.seq > 0;
-        let refresh = match consistency {
-            Consistency::Strong => true,
+        let (refresh, cap) = match consistency {
+            Consistency::Strong => (true, None),
             Consistency::Eventual {
                 max_staleness_seconds,
             } => {
@@ -915,17 +931,22 @@ impl Engine {
                         "max_staleness_seconds must be between 1 and 3600",
                     ));
                 }
-                state.seq == 0
+                let cap = self.0.config.eventual_tail_bytes;
+                if state.tail_bytes > cap {
+                    drop(state);
+                    let view = self
+                        .capped_snapshot(&handle, cap, *max_staleness_seconds, hint.as_ref())
+                        .await?;
+                    return self
+                        .snapshot_result(ns, &handle.wal, &view, Some(cap), warm)
+                        .await;
+                }
+                let refresh = state.seq == 0
                     || state.refreshed.elapsed().as_secs() >= *max_staleness_seconds
-                    || state.refreshed.elapsed() >= self.0.config.retention.div_f64(2.0)
+                    || state.refreshed.elapsed() >= self.0.config.retention.div_f64(2.0);
+                (refresh, Some(cap))
             }
         };
-        let cap = matches!(consistency, Consistency::Eventual { .. })
-            .then_some(self.0.config.eventual_tail_bytes);
-        let over_cap = cap.is_some_and(|cap| state.tail_bytes > cap);
-        if over_cap {
-            *state = NamespaceState::default();
-        }
         let wal = &handle.wal;
         // A retained checkpoint remains valid independently of newer index publications.
         // Bound its age separately from WAL freshness, so repeated strong reads cannot
@@ -962,13 +983,24 @@ impl Engine {
         } else {
             false
         };
-        if (refresh || over_cap) && !unchanged {
+        if refresh && !unchanged {
             snapshot::catch_up_hinted(wal, &mut state, cap, &self.0.store, hint.as_ref()).await?;
         }
         if matches!(consistency, Consistency::Strong) && !skipped {
             // A strong catch-up read the log to its head, or a probe found no newer slot.
             state.sole_verified = Some(Instant::now());
         }
+        self.snapshot_result(ns, wal, &state, cap, warm).await
+    }
+
+    async fn snapshot_result(
+        &self,
+        ns: &str,
+        wal: &Wal,
+        state: &NamespaceState,
+        cap: Option<u64>,
+        warm: bool,
+    ) -> Result<(NamespaceState, bool), ApiError> {
         if !state.exists {
             self.0.hot_graph.delete(ns);
             if let Some(manager) = &self.0.read_cache.staging {
@@ -983,6 +1015,61 @@ impl Engine {
             return Err(ApiError::not_found(ns));
         }
         Ok((state.clone(), warm))
+    }
+
+    /// A capped read must leave the writer's known WAL head intact. Cache one bounded WAL
+    /// prefix per namespace so successive queries share its document allocations and their
+    /// prepared vectors, even while more writes commit beyond that prefix.
+    async fn capped_snapshot(
+        &self,
+        handle: &Handle,
+        cap: u64,
+        max_staleness_seconds: u64,
+        hint: Option<&snapshot::OpenHint>,
+    ) -> Result<Arc<NamespaceState>, ApiError> {
+        let _refresh = handle.capped_refresh.lock().await;
+        let current = handle.state.load();
+        let fresh = |view: &NamespaceState| {
+            let age = view
+                .refreshed
+                .elapsed()
+                .max(view.checkpoint_refreshed.elapsed());
+            view.exists
+                && age.as_secs() < max_staleness_seconds
+                && age < self.0.config.retention.div_f64(2.0)
+                && (!view.root_only || hint.is_some_and(|hint| !hint.wants_text()))
+        };
+        // A checkpoint may have drained the tail while this query waited to refresh.
+        if current.tail_bytes <= cap && fresh(&current) {
+            return Ok(current);
+        }
+        let key = handle.wal.namespace();
+        let cache = &self.0.read_cache;
+        if let Some(cached) = cache.get::<snapshot::CappedSnapshot>(key)
+            && fresh(&cached.0)
+            && cached.is_prefix_of(&current, cap)
+        {
+            return Ok(cached.0.clone());
+        }
+        let cached = if fresh(&current)
+            && let Some(prefix) = snapshot::CappedSnapshot::from_resident(&current, cap)
+        {
+            prefix
+        } else {
+            drop(current);
+            let mut view = NamespaceState::default();
+            snapshot::catch_up_hinted(&handle.wal, &mut view, Some(cap), &self.0.store, hint)
+                .await?;
+            snapshot::CappedSnapshot(Arc::new(view))
+        };
+        let view = cached.0.clone();
+        if view.exists
+            && cached.is_prefix_of(&handle.state.load(), cap)
+            && let Some(bytes) = cached.cache_bytes()
+        {
+            cache.insert(key, bytes, Arc::new(cached));
+        }
+        Ok(view)
     }
     /// Whether `state` is the whole log without asking the bucket: this process is the prefix's
     /// sole writer (see `Storage::is_sole_writer`), the state was verified within
@@ -2128,7 +2215,7 @@ async fn commit_front(
                             current.sole_verified = Some(Instant::now());
                             Ok(())
                         } else if current.seq < front.seq {
-                            // An eventual snapshot can reset the state to a capped view.
+                            // Another node may have committed intervening slots.
                             catch_up(wal, &mut current, store).await
                         } else {
                             // A concurrent snapshot already replayed or checkpointed the slot.
@@ -2230,8 +2317,8 @@ fn request_document_bytes(op: &Operation) -> usize {
     write_document_bytes(req)
 }
 
-/// `request_document_bytes` of one write request.
-fn write_document_bytes(req: &WriteRequest) -> usize {
+/// Estimate a document's resident size for byte-budget accounting.
+fn document_bytes(doc: &Document) -> usize {
     fn value_bytes(value: &Value) -> usize {
         match value {
             Value::String(s) => s.len().saturating_add(8),
@@ -2242,12 +2329,14 @@ fn write_document_bytes(req: &WriteRequest) -> usize {
             _ => 24,
         }
     }
-    fn document_bytes(doc: &Document) -> usize {
-        doc.iter().fold(8usize, |n, (name, value)| {
-            n.saturating_add(name.len())
-                .saturating_add(value_bytes(value))
-        })
-    }
+    doc.iter().fold(8usize, |n, (name, value)| {
+        n.saturating_add(name.len())
+            .saturating_add(value_bytes(value))
+    })
+}
+
+/// `request_document_bytes` of one write request.
+fn write_document_bytes(req: &WriteRequest) -> usize {
     req.upsert_rows
         .iter()
         .flatten()
@@ -2699,6 +2788,115 @@ mod tail_tests {
             .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["pad"], "x".repeat(70000));
+    }
+
+    #[tokio::test]
+    async fn capped_read_reuses_its_prefix_without_replacing_the_writer_head() {
+        let store = Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let engine = Engine::with_config(
+            store,
+            EngineConfig {
+                indexing: false,
+                eventual_tail_bytes: 2048,
+                ..Default::default()
+            },
+        );
+        let write = async |rows: Value| {
+            engine
+                .write(
+                    "capped",
+                    serde_json::from_value(json!({"upsert_rows":rows})).unwrap(),
+                )
+                .await
+                .unwrap();
+        };
+        let eventual = Consistency::Eventual {
+            max_staleness_seconds: 60,
+        };
+        write(json!([{"id":1,"pad":"first"}])).await;
+        write(json!([{"id":1,"pad":"x".repeat(4096)},{"id":2,"pad":"second"}])).await;
+        let handle = engine.handle("capped").await.unwrap();
+        let writer = handle.state.load();
+        assert_eq!(writer.docs.len(), 2);
+        assert!(writer.tail_bytes > engine.0.config.eventual_tail_bytes);
+
+        let (first, _) = engine.snapshot("capped", &eventual).await.unwrap();
+        assert_eq!(first.docs.len(), 1);
+        assert_eq!(first.docs[&Id::Uint(1)]["pad"], "first");
+        assert!(Arc::ptr_eq(&writer, &handle.state.load()));
+
+        write(json!([{"id":3,"pad":"third"}])).await;
+        let (again, _) = engine.snapshot("capped", &eventual).await.unwrap();
+        assert_eq!(again.seq, first.seq);
+        assert!(Arc::ptr_eq(
+            &again.docs[&Id::Uint(1)],
+            &first.docs[&Id::Uint(1)]
+        ));
+        let (strong, _) = engine
+            .snapshot("capped", &Consistency::Strong)
+            .await
+            .unwrap();
+        assert_eq!(strong.docs.len(), 3);
+        assert_eq!(strong.docs[&Id::Uint(1)]["pad"], "x".repeat(4096));
+
+        engine.index_namespace("capped", true).await.unwrap();
+        write(json!([{"id":4,"pad":"fourth"}])).await;
+        write(json!([{"id":4,"pad":"y".repeat(4096)},{"id":5,"pad":"fifth"}])).await;
+        let (generation, mut manifest) = handle.wal.latest_manifest().await.unwrap().unwrap();
+        let epoch = manifest.indexer_epoch;
+        manifest.indexer_epoch += 1;
+        let claim = handle
+            .wal
+            .publish_fenced(generation, epoch, &manifest)
+            .await
+            .unwrap();
+        let (advanced, _) = engine.snapshot("capped", &eventual).await.unwrap();
+        assert!(advanced.manifest_seq > first.manifest_seq);
+        assert_eq!(advanced.manifest_seq, claim);
+        assert!(handle.state.load().manifest_seq < claim);
+        assert_eq!(advanced.docs.len(), 1);
+        assert_eq!(advanced.docs[&Id::Uint(4)]["pad"], "fourth");
+        let (again, _) = engine.snapshot("capped", &eventual).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &again.docs[&Id::Uint(4)],
+            &advanced.docs[&Id::Uint(4)]
+        ));
+    }
+
+    #[test]
+    fn resident_capped_prefix_preserves_earlier_documents_and_tombstones() {
+        let first = entry(&[1], &[2]);
+        let cap = serialized_size(&first);
+        let created_at = first.batches[0].created_at;
+        let mut state = NamespaceState::default();
+        state.replay(1, &first);
+
+        let mut append = entry(&[3], &[]);
+        append.batches[0].created_at = created_at;
+        state.replay(2, &append);
+        let prefix = snapshot::CappedSnapshot::from_resident(&state, cap)
+            .unwrap()
+            .0;
+        assert_eq!(prefix.seq, 1);
+        assert_eq!(prefix.tail_bytes, cap);
+        assert_eq!(prefix.updated_at, first.batches[0].updated_at);
+        assert_eq!(prefix.docs.len(), 1);
+        assert!(Arc::ptr_eq(
+            &prefix.docs[&Id::Uint(1)],
+            &state.docs[&Id::Uint(1)]
+        ));
+        assert_eq!(prefix.shadowed.len(), 2);
+        assert!(prefix.shadowed.contains(&Id::Uint(2)));
+
+        let mut overwrite = entry(&[1], &[]);
+        overwrite.batches[0].created_at = created_at;
+        state.replay(3, &overwrite);
+        assert!(snapshot::CappedSnapshot::from_resident(&state, cap).is_none());
     }
 }
 

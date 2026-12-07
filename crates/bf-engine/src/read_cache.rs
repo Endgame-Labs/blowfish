@@ -774,7 +774,7 @@ impl DecodedCache {
         drop(retired);
         value
     }
-    fn insert<T: Any + Send + Sync>(&self, key: &str, bytes: u64, value: Arc<T>) {
+    pub(crate) fn insert<T: Any + Send + Sync>(&self, key: &str, bytes: u64, value: Arc<T>) {
         self.install(key, bytes, value, false);
     }
     /// Change the charge of the cached value `ptr` (the address `Arc::as_ptr` gave when it was
