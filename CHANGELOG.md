@@ -6,7 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
-- Automatic recluster uses spare cores for independent batches while foreground queries are idle. On a six-core, 1M-row NQ run, the median quiet build fell from 37.5 to 28.7 seconds.
+- Automatic recluster uses spare cores for independent batches while foreground queries are idle, and keeps one core clear for queries. Batches are sized to hold a helper for at most 250 microseconds, so a light query load sees the same p90 as before (2.9 vs 2.7 ms at 4 q/s). On a six-core, 1M-row NQ run, the median quiet build fell from 37.0 to 29.3 seconds.
 
 ## [0.1.149] - 2026-12-07
 

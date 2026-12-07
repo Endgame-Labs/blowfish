@@ -10,6 +10,30 @@ use std::{
     thread,
 };
 
+/// The longest a helper may keep a core once a query arrives, since it parks only between
+/// batches. It is one eighth of the warm eventual ANN query's p50 (2.1 ms on a c7a.2xlarge, 1M
+/// rows of 1,024 f16 dimensions), so a query waits for a fraction of its own runtime at most.
+const BATCH_BUDGET_NS: u64 = 250_000;
+
+/// Cores kept clear of recluster helpers so a query's own thread and its fan-out tasks find an
+/// idle core. A core is the least a lone query needs. The guaranteed workers never use it either,
+/// since they are at most half the cores.
+const FOREGROUND_CORES: usize = 1;
+
+/// Rows per batch for a phase that costs `ns_per_row` per row: as many as fit the latency budget,
+/// in whole scoring blocks of four rows (the lanes of the four-row kernels), between one block
+/// and 128 rows.
+pub(super) const fn rows_within_budget(ns_per_row: u64) -> usize {
+    let rows = (BATCH_BUDGET_NS / ns_per_row) as usize / 4 * 4;
+    if rows < 4 {
+        4
+    } else if rows > 128 {
+        128
+    } else {
+        rows
+    }
+}
+
 static QUIET: Condvar = Condvar::new();
 static WAIT: Mutex<()> = Mutex::new(());
 
@@ -52,7 +76,10 @@ fn map_batches<S, R: Send + Sync>(
     static LEASED: AtomicBool = AtomicBool::new(false);
     let guaranteed = rayon::current_num_threads();
     let cores = thread::available_parallelism().map_or(2, |n| n.get());
-    let helpers = cores.min(len).saturating_sub(guaranteed);
+    let helpers = cores
+        .saturating_sub(FOREGROUND_CORES)
+        .min(len)
+        .saturating_sub(guaranteed);
     if helpers > 0 && !LEASED.swap(true, Ordering::Acquire) {
         let _lease = crate::auto_recluster::scopeguard(|| LEASED.store(false, Ordering::Release));
         return run(len, init, map, guaranteed, helpers, || {

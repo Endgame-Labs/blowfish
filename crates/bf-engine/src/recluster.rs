@@ -817,9 +817,16 @@ type LeafGroups = (Vec<Vec<f32>>, Vec<Vec<u32>>);
 
 /// Rows compared with their candidate centers together (see `assign_leaves`).
 const ASSIGN_BLOCK: usize = 4;
-/// Use the coarse assignment kernel's row batch for the row reads and four-row scoring blocks
-/// that do not already have a matrix batch. The boundary is a multiple of the scoring width.
-const ROW_BATCH: usize = 128;
+/// Measured on a c7a.2xlarge at 1M rows of 1,024 dimensions. The slowest of the single-row
+/// phases (the scalar coarse routing) took 6.8 us a row, and one BF16 scoring row 19 us.
+const ROW_NS: u64 = 7_000;
+const BF16_ROW_NS: u64 = 20_000;
+/// Rows per batch for the row reads, ordering, routing, and scalar scoring blocks. The matrix
+/// batch below sizes the BF16 scorer. Each is a multiple of the scoring width, and no batch holds
+/// a helper for longer than the elastic latency budget. Rows score the same in any batch
+/// (`Scorer::nearest` verifies exactly, and the kernels keep their four-row lanes).
+const ROW_BATCH: usize = elastic::rows_within_budget(ROW_NS);
+const BF16_BATCH: usize = elastic::rows_within_budget(BF16_ROW_NS);
 
 /// Read disjoint batches directly into their final slots in the slab's packed vector buffer.
 fn read_slab(
@@ -1157,9 +1164,9 @@ fn assign_leaves(
     let batch_rows = std::env::var("RR4_BATCH_ROWS")
         .ok()
         .map(|s| s.parse::<usize>().unwrap())
-        .unwrap_or(2048);
+        .unwrap_or(BF16_BATCH);
     #[cfg(not(test))]
-    let batch_rows: usize = 2048;
+    let batch_rows: usize = BF16_BATCH;
     assert!(batch_rows > 0 && batch_rows.is_multiple_of(ASSIGN_BLOCK));
     let assign = |leaves: &[Vec<f32>]| -> Option<Vec<u32>> {
         let _assignment = Stage::new("leaf_assignment");

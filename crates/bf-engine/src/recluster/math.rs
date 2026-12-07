@@ -2,7 +2,8 @@
 //! controls parallelism, and matrixmultiply's optional thread pool is disabled.
 use super::elastic;
 
-const TRAIN_BLOCK: usize = 128;
+/// Training and coarse assignment batches use the same row budget as the other recluster phases.
+const TRAIN_BLOCK: usize = super::ROW_BATCH;
 
 /// Centers packed once for repeated batches of rows.
 pub(super) struct Centers {

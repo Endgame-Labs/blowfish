@@ -33550,3 +33550,81 @@ header. The coarse center payload also matched.
 
 The on-demand host ran for about 0.70 hours, or about $0.29 in compute. The instance,
 root volume, key pair, and security group were removed after measurement.
+
+## Round RC2b — Bounding light-load latency during the elastic recluster (EC2)
+
+RC2 left one problem: at 4 q/s during a quiet build, query p90 rose from about 2.5 to 9.7 ms. This round
+found where that came from and bounded it.
+
+**Setup.** One on-demand `c7a.2xlarge` in us-west-2, server on CPUs 0–5 and clients on CPUs 6–7, `file://`
+store on gp3, Rust 1.100.0 with `target-cpu=native`, main `a486349` (v0.1.149). Every run started from
+the same fully indexed, pre-recluster 1M-row NQ checkpoint (nine segments, 1,024-d cosine f16). The
+server binaries were built separately from the examples, and their modification times were checked. The 4 q/s
+client is one eventual top-10 ANN loop. The saturated runs used 16 closed-loop clients. Build time is the
+installed build metric, and the latencies count requests completed inside the build window.
+
+**Where the p90 came from.** Per-batch timings showed two causes.
+- The BF16 scoring batch (2,048 rows) took **52 ms on average and 85 ms at most**, about 25 µs a row on
+  one worker. That phase (`assignment_score`) is 4.3 s of a 29 s build, 15% of it, which is more than the
+  10% that decides a p90. Every other phase's batches took 0.26–1.15 ms.
+- Short batches are not enough. With every batch at 16 rows (about 0.3 ms), p90 across the whole build
+  was still 5.8 ms, and 24 of 28 slow queries fell in the first ten seconds. All six cores were running
+  recluster threads, and a query (which fans out over other threads) had no idle core to land on, even
+  though the helpers parked within a batch.
+
+Single runs from the sweep (overall p90 at 4 q/s, main was 2.65–2.69 ms):
+
+| Elastic variant | Overall p90 (ms) | Slow queries (>3.5 ms) |
+|---|---:|---:|
+| RC2 (BF16 batch 2,048, no reserved core) | 9.6 | 35 |
+| BF16 batch 32, no reserved core | 4.4–8.4 | 30–49 |
+| BF16 batch 2,048, one core reserved | 3.7–3.8 | 19–23 |
+| BF16 batch 32, one core reserved | 3.3–3.5 | 11–12 |
+| All batches 32 rows, one core reserved | 2.8–2.9 | 5–7 |
+
+Smaller batches were also faster to score: `leaf_assignment` fell from 5.5 s at 2,048 rows to 4.4 s at
+16, 32, and 64 rows. Rows are sorted by cell, so a small batch still shares its center groups, and the
+working set stays in cache.
+
+**The change.** Two derived rules, and no new settings.
+- Helpers leave one core clear (`FOREGROUND_CORES`), which is the least a lone query needs. They number
+  `min(cores - 1, batches) - guaranteed`, so the guaranteed workers never use it either.
+- Every batch is sized from a latency budget: `rows = BATCH_BUDGET_NS / ns_per_row`, in whole four-row
+  blocks, from one block to 128 rows. The budget is 250 µs, one eighth of the warm query p50 (2.1 ms), so
+  a query waits a fraction of its own runtime at most. The per-row costs were measured on this host:
+  the slowest single-row phase (scalar coarse routing) took 6.8 µs a row, which gives 32-row batches (rounded
+  to 7 µs), and a BF16 scoring row took 19 µs (rounded to 20 µs), which gives 12-row batches. The training
+  block follows the row batch. On slower CPUs a batch simply lasts longer.
+
+Batch boundaries do not change results. `Scorer::nearest` verifies every winner exactly with the original
+four-row kernel, and batch starts remain multiples of the four-row lane width.
+
+**Results** (ABBA on one host, from the same checkpoint; quiet is six runs per arm, saturated is two).
+
+| Measure | Main | RC2b | Ratio |
+|---|---:|---:|---:|
+| Quiet build, median (s) | 36.95 | 29.29 | **1.26×** faster |
+| Quiet wall, median (s) | 37.13 | 29.47 | 1.26× faster |
+| 4 q/s p50, median (ms) | 2.2 | 2.2 | 1.0 |
+| 4 q/s p90, median (ms) | 2.68 | 2.87 | **1.07×** |
+| 4 q/s p90, runs after the first 8 s (ms) | 2.56 | 2.51 | 0.98× |
+| Saturated build (s) | 57.81, 57.09 | 57.10, 57.35 | 0.996× |
+| Saturated q/s | 1,676, 1,666 | 1,767, 1,778 | 1.06× |
+| Saturated p50 / p90 (ms) | 8.95–9.02 / 13.92–13.93 | 8.45–8.52 / 12.90–12.93 | lower |
+
+Quiet runs, in order (build s, p90 ms). Main: 36.69/118.2, 37.95/2.74, 35.94/2.65, 37.44/2.68, 36.20/2.65,
+37.20/2.68. RC2b: 29.67/33.3, 28.90/2.95, 29.41/3.21, 29.16/2.79, 29.66/2.66, 29.15/2.76. The 118 and 33 ms
+p90s are the first run of each arm after the checkpoint copy and the identity runs (cold caches or
+writeback on the host, unrelated to the arm), so the medians are the figures to read.
+
+The bars: p90 within 1.25× of main (1.07×), quiet build at least 1.25× faster (1.26×, narrowly: the
+reserved core cost about 0.5 s against RC2's 28.7 s), and saturated equal or better (build 0.996×, q/s
+1.06×). RC2's quiet speedup of 1.31× came from using all six cores. The one reserved core trades about
+0.05× of it for the light-load p90.
+
+**Identity.** Both binaries reclustered separate copies of the checkpoint (32 slabs, 4,985 leaves). All 64
+ANN and row-map objects matched in size and SHA-256 after masking bytes 8–23 (the random write UUID), and
+the coarse centers matched.
+
+The host ran about 0.95 hours (about $0.39 in compute). The instance, volume, key pair, and security group
+were deleted.
