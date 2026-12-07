@@ -33907,3 +33907,123 @@ All 4,096 paired warm responses per case matched on ordered IDs and distance bit
 Both binaries ran all 3,452 NQ queries in each mode against the same frozen 300,000-row WAL
 (strong scans 300,000 rows, eventual 20,000). Ordered IDs and distance bits matched
 in all 6,904 comparisons.
+
+## Round TQ3 — Certified `i8` screen for Euclidean strong tail scans
+
+Candidate `wt/tq3` against main `222b2b7` (v0.1.150 plus the RC2 merge). TQ2 reused certified `i8`
+screens of WAL tail rows for cosine only, so strong Euclidean queries during bulk ingest still scored
+every tail row with exact `f32`. TQ3 gives `EuclideanSquared` the same screen, on the same slabs, cache,
+and budget: no second cache, no new setting, and no per-row field beyond what the cosine screen
+already stores (`scale`, the real norm rounded up, and the quantization error bound).
+
+### Mechanism
+
+With `q'` and `p'` the decoded codes and `|.|` the real norms, `|q - p|^2 = |q|^2 + |p|^2 - 2<q, p>`
+and `<q, p> <= <q', p'> + |q - q'||p| + |q'||p - p'|` (Cauchy-Schwarz). A row is skipped, never
+scored, only when a lower bound on its distance is above the current `k`th distance (`worst`). Rows
+that survive get the exact `f32` kernel, so results are bit-identical to main. Two bounds apply, in order:
+
+1. **Norm gap, O(1), before any code is read:** `(|q| - |p|)^2 <= |q - p|^2`.
+2. **`i8` bound:** `|q|^2 + |p|^2 - 2 (approx + bound)`, with `approx` the screen's `i8` dot and `bound`
+   the certified error already used by the cosine screen.
+
+Both are lowered before comparing with `worst`. Nothing is tuned; each term is derived:
+
+- **Kernel rounding:** the exact kernel sums `n` squares in `f32`, so its result is at least
+  `(1 - (n + 3) 2^-24)` of the real distance for any summation order. The bound is scaled by
+  `1 - (n + 4) 2^-23`, twice that, to cover fused multiply-adds (`n` is the query's dimension).
+- **Stored norms:** they are rounded up by `1e-9` relative, which moves `|q|^2 + |p|^2` and the gap's
+  square by under `3e-9 (|q|^2 + |p|^2)`, and the `f64` sums cancel at that scale times `1e-15`. The
+  absolute slack is `1e-8 (|q|^2 + |p|^2)`.
+- **Underflow:** squares below `f32::MIN_POSITIVE` may flush to zero in the kernel: up to `n` of them,
+  so the slack adds `n * f32::MIN_POSITIVE`.
+
+Rows with no screen (zero, non-finite, out of the `1e-17..1e17` magnitude range, or the wrong
+dimension) are always scored exactly, as for cosine. Rows at exactly `worst` are never skipped.
+The gate that made only cosine queries wait for a shared confirmed snapshot during ingest now applies to every metric.
+
+Tests: `euclidean_screen_never_excludes_a_row_at_its_exact_distance` checks that the screen never
+excludes a row whose `worst` equals its exact `f32` distance, or one a thousandth above it, over 8
+dimensions (1 to 4,096), magnitudes `1e-15` to `1e15`, duplicates, near duplicates, and same-direction
+rows with norms 0.1× to 10× (and that it does exclude rows past `worst / 4`).
+`euclidean_screened_scan_equals_the_exact_scan_on_awkward_data` compares screened and exhaustive scans
+bit for bit, serial and parallel, on rows of norms 0.1× to 10×, duplicates, zero vectors, `1e15` and `1e-15`
+magnitudes, `k` of 1, 10, 100, and more than the row count, a seeded bound, and a filter.
+
+### Setup
+
+One on-demand c7a.2xlarge (Ubuntu 24.04) in us-west-2, 0.72 instance-hours, six cores for the server
+and two for the clients, 1M NQ vectors (1,024-d f16, ID and vector only), 5,000 rows per write, and
+four writes in flight. Both binaries were built with `cargo build --release -p blowfish --bin blowfish`
+(modification times checked) and stripped. Cases ran ABBA, each arm on a fresh store, queries were top-k 10
+on NQ vectors, and the harness was rebuilt for this round. The **non-unit** dataset multiplies each row by a
+log-uniform factor in 0.1 to 10 (query vectors unscaled), so row norms spread over two decades while the
+nearest rows are mostly the small ones.
+
+The harness starts the clients when 100,000 rows are acknowledged, so every query runs against a
+tail the old path scans in full (TQ2c's shape). A run in which the clients start at row zero adds
+thousands of sub-millisecond small-tail queries, which makes the overall p50 sub-millisecond for either
+arm; that run is reported for eventual reads only.
+
+### Euclidean during the load (clients start at 100k rows)
+
+| Case | Arm | Queries | p50 / p90 (ms) | Rows/s |
+|---|---|---:|---:|---:|
+| Strong, 1 client, unit | main | 84, 84 | 270.6 / 684.7, 291.6 / 563.7 | 32,804, 33,062 |
+| Strong, 1 client, unit | TQ3 | 418, 446 | 25.2 / 92.0, 23.9 / 82.5 | 44,787, 44,034 |
+| Strong, 4 clients, unit | main | 100, 95 | 1,082 / 1,646, 1,124 / 1,736 | 34,143, 33,556 |
+| Strong, 4 clients, unit | TQ3 | 1,403, 1,327 | 48.0 / 116.6, 50.5 / 118.9 | 39,503, 40,109 |
+| Strong, 1 client, non-unit | main | 88, 85 | 294.9 / 593.8, 291.7 / 610.1 | 31,143, 31,499 |
+| Strong, 1 client, non-unit | TQ3 | 375, 388 | 29.7 / 97.0, 31.6 / 92.1 | 44,251, 44,310 |
+
+Strong p50 is 11 to 12× faster with one client, 22× with four, and 9.5× on the non-unit data (bar: 2.5×).
+The 1-client run answers 4.9 to 5.3× the queries, and the 4-client run 14× as many, in the same window.
+Ingest is 1.3× (1 client) and 1.2× (4 clients) faster, because the writers no longer wait behind
+exact scans. The non-unit data is a little slower for TQ3 than the unit data (30 against 25 ms) while main is
+unchanged (293 against 281 ms), so the speedup there is smaller. The screen still removes most rows, but
+with nearest rows mostly of small norm, many others sit within its error of `worst`. This round did not
+show a larger win from the norm gap, and I did not instrument how many rows it alone removes, so I make
+no claim about the split between the two bounds.
+
+### Eventual and clients from row zero
+
+| Case | Arm | Queries | p50 / p90 (ms) | Rows/s |
+|---|---|---:|---:|---:|
+| Eventual, 1 client | main | 2,180, 2,168 | 4.59 / 13.2, 4.57 / 13.3 | 45,000, 45,618 |
+| Eventual, 1 client | TQ3 | 3,492, 3,613 | 2.11 / 10.3, 1.92 / 9.7 | 46,875, 46,653 |
+
+Strong Euclidean with clients from row zero: large-tail (100k+ rows) p50 295 to 310 ms on main
+against 25 ms on TQ3 (1 client), 1,162 to 1,295 against 45 to 56 (4 clients), and 294 to 296 against 34
+to 35 on the non-unit data. Overall p50 in that shape is bimodal (sub-millisecond small-tail queries
+dominate by count), and it is higher for TQ3 for the same reason as in TQ2c: TQ3 completes 1.7 to 2.8×
+the queries, so more of them are the slow ones that main never finishes.
+
+### Cosine (must not regress)
+
+| Case | Arm | Queries | p50 / p90 (ms) | Rows/s |
+|---|---|---:|---:|---:|
+| Strong, 1 client | main | 460, 458 | 24.1 / 81.0, 23.7 / 78.9 | 43,212, 43,430 |
+| Strong, 1 client | TQ3 | 462, 448 | 24.8 / 75.2, 25.0 / 82.0 | 42,936, 42,536 |
+
+Mean p50 is 23.9 ms on main and 24.9 ms on TQ3 (+4%, inside the 1 ms spread between the two pairs of
+the same arm in the clients-from-zero run, where cosine large-tail p50 was 27.5 on main and 24.9 on TQ3).
+Ingest is 1% lower. I read that as noise; the cosine path changed only by a `match` on the metric.
+
+### Warm
+
+Read-only reclustered 1M-row checkpoint, no WAL rows, 512 warm-up queries and 1,024 timed queries,
+one client, each arm on its own copy of the store.
+
+| Case | Main p50 / p90 (ms) | TQ3 p50 / p90 (ms) |
+|---|---:|---:|
+| Euclidean strong | 1.54 / 1.98, 1.52 / 1.96 | 1.54 / 1.93, 1.55 / 1.98 |
+| Cosine strong | 1.64 / 22.3 (cold first run), 1.54 / 3.0 | 1.65 / 20.2, 1.54 / 1.97 |
+
+Warm is at parity (the cosine pair's first run of each arm included a cold page cache).
+
+### Correctness
+
+Both binaries loaded the same frozen 300,000-row WAL (indexing off) and answered the same NQ queries
+four at a time. Ordered IDs and `$dist` values matched in all 3,600 comparisons: 1,000 Euclidean strong
+(unit norm), 1,000 Euclidean strong (non-unit), 600 cosine strong, and 1,000 Euclidean eventual (which scans
+20,000 rows).
