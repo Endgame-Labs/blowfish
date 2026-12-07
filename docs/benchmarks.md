@@ -32987,3 +32987,106 @@ On the shared VM (noise: load average 8 to 16) the first pair was 55.1 s on main
 - **C. Try the idle workers as a separate pool** that takes whole slabs only (no chunk stealing). It might get the quiet speedup without the straggler cost, and it needs its own round.
 
 Raw material (not kept): the run directories on the two EC2 hosts and `.scratch/rc1/drive.py`, `det.py`, and `abba.sh`.
+
+## Round TQ2 — Reuse certified cosine screens over the strong WAL tail
+
+### Baseline profile
+
+The baseline was main `2872f80` (v0.1.148), and the candidate code was `b757048`.
+The profile and paired runs used a dedicated
+on-demand c7a.2xlarge in us-west-2, a local file store, and Ubuntu 24.04 with Rust 1.100.0.
+The server used six physical cores in a 12 GiB cgroup, and the clients used two separate cores.
+`bench/nq/load.py` loaded the first 1M NQ vectors (1,024-dimensional f16 cosine, ID and vector
+only), with 5,000 rows per write and four writes in flight. A serial client sent different NQ
+queries at up to 4 q/s, with top-k 10 and ID-only projection. Both timing binaries were built
+with `cargo build --release -p blowfish --bin blowfish`, and their modification times were
+checked. The paired runs disabled background recall sampling.
+
+The profiled strong load returned 85 queries, at 248 ms p50 and 507 ms p90. The tail had a
+median of 195,000 live rows and a maximum of 300,000. Main's full decoded block fits about
+50,000 rows in its 256 MiB allowance. It was unavailable in 84 of 90 scans, including the
+scans of versions abandoned after a WAL probe. The six fitting scans built five blocks.
+Above the cutoff, the setup was cheap and screening was absent. Each scan fetched or decoded
+full vectors and scored them again.
+
+| Median wall time (ms) | Oversized live scans | Live at the chosen 300k tail | Idle, same six queries and same tail |
+|---|---:|---:|---:|
+| Snapshot with WAL probe | 0.052 | 0.053 | 0.043 |
+| Segment search and hydration, when present | 10.92 | 1.34 | 32.432 |
+| Tail preparation | 0.006 | 0.006 | 0.006 |
+| Tail scoring | 226.71 | 264.77 | 194.675 |
+| Result merge | 0.022 | 0.022 | 0.022 |
+
+Per-row sampling in one of every 32 rows attributed 812 worker-ms to cache lookup and decoding
+and 287 worker-ms to exact distance for the median oversized live scan. These are summed
+worker elapsed times, so they are higher than wall time. Screening took zero time there.
+Five of the 79 oversized requests ran a catch-up, with a median of 45 ms among those five.
+The six matched idle queries ran against a copy of the same manifest and immutable WAL slots.
+Their rows matched exactly. The live tail scan was about 1.36× slower, and decoding still
+accounted for most of the sampled work without the writer.
+
+### Change
+
+The tail cache reserves three quarters of its existing share for contiguous i8 cosine screens
+and one quarter for exact decoded vectors. Each slab holds up to 4,096 rows. A query snapshot
+orders references to the live rows, sharing existing slabs by immutable document identity
+across writes and checkpoint advances. New allocations carry their charge until the last query
+releases them. If a tail exceeds the screen budget, its uncached suffix takes the exact path.
+
+The screen bounds cosine distance using the actual vector norm and a conservative quantization
+error. It prunes only when the bound is strictly past the kth exact distance, including a bound
+shared by completed scan chunks. Screen survivors use the original exact scoring kernel. Missing
+screens, other metrics, and requests that need every score go through exact scoring. Preparation
+and screened fan-out use the existing query pool, which schedules them independently of
+segment construction.
+
+Strong vector queries on a locally active, large tail wait for the usual WAL confirmation before
+searching, so a query whose probe observes a newer version avoids preparing and scanning the
+old tail first. On the first prototype, each new snapshot prepared a median of 15,000 new rows,
+and writes and indexing could still delay that work for hundreds of milliseconds. With a
+checkpoint to seed top-k, the screen eliminated more than 99% of sampled exact scores in
+that profile.
+
+### Paired bulk-load measurements
+
+Each mode ran in ABBA order with a fresh store for each arm. The query client kept one request
+in flight and recorded successful queries started during the load.
+
+| Mode | Pair order | Queries, main / TQ2 | Main p50 / p90 (ms) | TQ2 p50 / p90 (ms) | Main / TQ2 rows/s |
+|---|---|---:|---:|---:|---:|
+| Strong | Main then TQ2 | 85 / 72 | 254.38 / 706.56 | 82.74 / 357.38 | 33,009 / 46,847 |
+| Strong | TQ2 then main | 87 / 75 | 260.58 / 479.90 | 76.46 / 346.65 | 33,550 / 46,711 |
+| Eventual | Main then TQ2 | 71 / 74 | 17.74 / 394.20 | 13.93 / 309.07 | 48,070 / 48,522 |
+| Eventual | TQ2 then main | 73 / 73 | 17.31 / 364.61 | 15.11 / 325.43 | 48,452 / 48,742 |
+
+Strong p50 improved 3.07–3.41×, p90 fell 28–49%, and ingest improved 1.39–1.42×.
+Strong queries scanned median tails of 205k and 215k rows on main and 175k and 170k rows
+on TQ2. The peak tails were 310k on main and 280k on TQ2. Eventual reads still scanned at
+most 20k WAL rows in each arm, with lower p50 and p90 in both pairs.
+
+### Warm queries
+
+Both versions queried the same read-only, reclustered 1M-row checkpoint with zero WAL rows.
+Each arm ran 512 warm-up queries and 1,024 timed queries, with one request in flight.
+
+| Mode | Pair order | Main p50 / p90 (ms) | TQ2 p50 / p90 (ms) |
+|---|---|---:|---:|
+| Strong | Main then TQ2 | 1.44 / 2.64 | 1.44 / 2.61 |
+| Strong | TQ2 then main | 1.42 / 2.61 | 1.45 / 2.59 |
+| Eventual | Main then TQ2 | 1.43 / 2.60 | 1.44 / 2.62 |
+| Eventual | TQ2 then main | 1.43 / 2.58 | 1.42 / 2.60 |
+
+The warm p50 and p90 measurements differed by at most 0.04 ms, and ordered IDs and distance
+bits matched in all 4,096 paired comparisons.
+
+### Correctness
+
+Both binaries ran all 3,452 NQ queries in each mode against the same frozen checkpoint and WAL.
+The full strong tail held 300,000 rows, and the capped eventual view held 20,000. Ordered IDs
+and exact distance bits matched in all 6,904 comparisons.
+
+The engine tests exercise reuse across interleaved appends, replacements, and checkpoint
+advances, and verify that queries still score the uncached suffix of an oversized tail. The
+strong-query test checks that an acknowledged write is visible to the next query whether the
+write was committed by the querying engine or by a peer sharing its store. The existing
+differential tests cover exact ranking, filters, ties, and concurrent checkpoint publication.

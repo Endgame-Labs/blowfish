@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Reuse certified cosine screens across WAL appends and checkpoints to speed up strong queries during bulk ingest.
+
 ## [0.1.148] - 2026-12-06
 
 ### Fixed
