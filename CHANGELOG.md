@@ -6,7 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Fixed
 
-- Concurrent namespace writes share one memory reserve. The server returns HTTP 429 immediately when the reserve is full, HTTP 413 when one decoded body cannot fit, and HTTP 408 when an upload is idle for five seconds.
+- Concurrent namespace writes share one memory reserve. A large write can take the whole reserve on its own, keeping the existing 512 MiB request limit. Contending writes receive a retryable HTTP 429 immediately. v2 writes parse rows and columns into compact values before validation, and an upload that delivers no data for 60 seconds receives HTTP 408.
 
 ## [0.1.147] - 2026-12-06
 

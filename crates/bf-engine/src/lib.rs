@@ -735,7 +735,7 @@ const PRENORMALIZE_MIN_BYTES: usize = 64 << 10;
 type PreSlot = std::sync::Mutex<Option<write::Prepared>>;
 enum Operation {
     Write(
-        Box<WriteRequest>,
+        Box<PackedWriteRequest>,
         Option<Box<branch::Source>>,
         auto_recluster::PendingWrite,
         PreSlot,
@@ -1085,10 +1085,15 @@ impl Engine {
     }
 
     /// Atomically validate, group, and durably commit all operations in one request.
-    pub async fn write(
+    pub async fn write(&self, ns: &str, request: WriteRequest) -> Result<WriteResponse, ApiError> {
+        self.write_packed(ns, request.into_packed()).await
+    }
+
+    /// Validate and commit a write whose decoded row and column input is compact.
+    pub async fn write_packed(
         &self,
         ns: &str,
-        mut request: WriteRequest,
+        mut request: PackedWriteRequest,
     ) -> Result<WriteResponse, ApiError> {
         if self.0.store.is_read_only() {
             return Err(ApiError::new(403, "server is read-only"));
@@ -2237,30 +2242,14 @@ fn request_document_bytes(op: &Operation) -> usize {
 }
 
 /// `request_document_bytes` of one write request.
-fn write_document_bytes(req: &WriteRequest) -> usize {
-    fn value_bytes(value: &Value) -> usize {
-        match value {
-            Value::String(s) => s.len().saturating_add(8),
-            Value::Array(values) => values
-                .iter()
-                .fold(8usize, |n, v| n.saturating_add(value_bytes(v))),
-            Value::Object(doc) => document_bytes(doc),
-            _ => 24,
-        }
-    }
-    fn document_bytes(doc: &Document) -> usize {
-        doc.iter().fold(8usize, |n, (name, value)| {
-            n.saturating_add(name.len())
-                .saturating_add(value_bytes(value))
-        })
-    }
+fn write_document_bytes(req: &PackedWriteRequest) -> usize {
     req.upsert_rows
         .iter()
         .flatten()
         .chain(req.patch_rows.iter().flatten())
         .chain(req.upsert_columns.iter())
         .chain(req.patch_columns.iter())
-        .fold(0usize, |n, doc| n.saturating_add(document_bytes(doc)))
+        .fold(0usize, |n, doc| n.saturating_add(doc.estimated_bytes()))
         .saturating_add(
             req.deletes
                 .as_ref()
@@ -2836,7 +2825,10 @@ mod commit_group_tests {
                 let Operation::Write(req, ..) = &p.request else {
                     panic!("expected a write")
                 };
-                req.upsert_rows.as_ref().unwrap()[0]["id"].as_u64().unwrap()
+                match req.upsert_rows.as_ref().unwrap()[0].get("id").unwrap().id() {
+                    Some(Id::Uint(id)) => id,
+                    _ => unreachable!(),
+                }
             })
             .collect()
     }

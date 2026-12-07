@@ -55,7 +55,7 @@ impl Engine {
     pub(crate) async fn embed_for_write(
         &self,
         ns: &str,
-        request: &mut WriteRequest,
+        request: &mut PackedWriteRequest,
     ) -> Result<Option<(u64, u64)>, ApiError> {
         let adds_embed = request.schema.iter().flatten().any(|(_, c)| {
             matches!(c, SchemaInput::Config(a) if a.embed.as_ref().is_some_and(|v| !v.is_null()))
@@ -93,14 +93,15 @@ impl Engine {
         if targets.is_empty() {
             return Ok(None);
         }
-        if let Some(columns) = request.upsert_columns.take() {
-            let rows = crate::write::columns_to_rows(&columns, &schema)?;
-            request
-                .upsert_rows
-                .get_or_insert_with(Vec::new)
-                .extend(rows);
+        let mut rows: Vec<_> = request
+            .upsert_rows
+            .iter()
+            .flatten()
+            .map(|r| r.row(None))
+            .collect();
+        if let Some(columns) = &request.upsert_columns {
+            rows.extend(crate::write::columns_to_rows(columns, &schema, false)?);
         }
-        let rows = request.upsert_rows.get_or_insert_with(Vec::new);
         if rows.len() > MAX_EMBED_ROWS {
             return Err(ApiError::bad(format!(
                 "upserts to a namespace with embedded attributes are limited to {MAX_EMBED_ROWS} rows"
@@ -120,6 +121,9 @@ impl Engine {
             }
         }
         if jobs.is_empty() {
+            if request.upsert_columns.take().is_some() || request.upsert_rows.is_none() {
+                request.upsert_rows = Some(rows.into_iter().map(WriteDocument::from).collect());
+            }
             return Ok(None);
         }
         let start = Instant::now();
@@ -144,6 +148,8 @@ impl Engine {
                 }
             }
         }
+        request.upsert_columns = None;
+        request.upsert_rows = Some(rows.into_iter().map(WriteDocument::from).collect());
         Ok(Some((tokens, start.elapsed().as_millis() as u64)))
     }
 
@@ -494,7 +500,7 @@ fn resolve_expression(
 fn plan_targets(
     models: &Models,
     schema: &mut Schema,
-    request: &mut WriteRequest,
+    request: &mut PackedWriteRequest,
     new_namespace: bool,
 ) -> Result<Vec<Target>, ApiError> {
     let specs: Vec<(String, EmbedSpec)> = schema

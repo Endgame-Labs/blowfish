@@ -82,9 +82,6 @@ pub async fn serve(
     serve_count(listener, app, shutdown, count, Arc::default()).await
 }
 
-/// Time allowed for in-flight HTTP requests and background jobs to finish at shutdown.
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-
 /// The longest [`Reactors`]' drop waits for reactor threads to exit before leaving them behind.
 const JOIN_DEADLINE: Duration = Duration::from_secs(5);
 

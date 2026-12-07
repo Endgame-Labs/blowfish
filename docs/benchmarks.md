@@ -32714,6 +32714,90 @@ Idle latency used 150 sequential one-row, 128-dimensional writes after 16 warm-u
 The medians of the five trial p50/p90 values were 8.41/8.80 ms on main and 8.34/8.93 ms on
 SF7c. The paired p50 and p90 ratios were 1.008× and 1.015×, respectively.
 
+### Large-write compatibility and compact parsing (SF7d)
+
+The 512 MiB request limit applies to wire and decoded bodies. If a write's estimated memory
+exceeds an empty reserve, it can take all the permits. Concurrent writes still get an
+immediate retryable 429. Gzip and chunked requests can take the full reserve as they grow.
+
+The v2 serde parser stores row and column values contiguously, with packed numeric elements
+and offsets that let ID lookups skip other attributes. Write preparation reads against the
+schema used to commit the write. Dense vectors reach the existing packed WAL representation
+without a JSON number per component, and columns materialize directly into their destination
+rows. Preparation still builds the row maps the engine uses for validation and commit.
+
+A release probe tracked peak requested allocation, including the decoded input and both
+allocations during growth, for 20,000 rows of each shape. The direct main parser already
+deserialized to `WriteRequest`. The separate JSON-tree column measures parsing a full
+`serde_json::Value` first and then converting it. The small difference between those columns
+locates the allocation cost in vector elements and row maps, along with their owned keys
+and values. Timing was measured separately with the normal allocator, excluding destruction
+of the result. Values are medians of nine runs after warm-up.
+
+| Input | Decoded bytes | Main peak / input | Via JSON tree peak / input | SF7d peak / input | Main parse ms/MB | SF7d parse ms/MB |
+|---|---:|---:|---:|---:|---:|---:|
+| 128-component vector rows | 50,388,898 | 2.90× | 2.91× | 1.83× | 1.836 | 1.541 |
+| 30 mixed numeric, Boolean, string, and array attributes | 14,559,931 | 7.39× | 7.44× | 2.48× | 6.175 | 2.094 |
+| 32 compact numeric attributes per row | 5,168,907 | 16.54× | 16.68× | 3.18× | 11.363 | 3.869 |
+
+Admission charges four bytes per decoded byte, about 26% above the highest observed parse
+peak. The charge stays with the HTTP write through the response. Row preparation, WAL
+buffers, indexing, and allocator retention also contribute to process RSS.
+
+The upload idle limit is 60 seconds between wire frames, matching the Python SDK's default
+write timeout. The TypeScript SDK allows 60 seconds for the request, and Go has no default
+per-request deadline. Hyper's HTTP/1 timeout covers reading headers, and axum does not add
+a request-body idle limit. The upload timer is independent of shutdown.
+[Python SDK defaults](https://github.com/turbopuffer/turbopuffer-python/blob/main/src/turbopuffer/_constants.py),
+[TypeScript SDK defaults](https://github.com/turbopuffer/turbopuffer-typescript/blob/main/src/client.ts),
+[Go SDK timeouts](https://github.com/turbopuffer/turbopuffer-go#timeouts),
+[hyper HTTP/1 builder](https://docs.rs/hyper/1.12.0/hyper/server/conn/http1/struct.Builder.html),
+[axum serve](https://github.com/tokio-rs/axum/blob/axum-v0.8.9/axum/src/serve/mod.rs).
+
+The first compact-parser pilot reached 0.956× main on 1 MB batches. Preparation still built
+a temporary float array while packing each vector, rebuilt a float array to validate the resulting
+base64, and round-tripped row IDs through serde. The final build writes numeric components
+straight to little-endian bytes, validates encoded f32 in the decoded bytes, and normalizes IDs
+directly from their scalar values.
+
+The end-to-end release runs paired local main (`d671a23`) with SF7d on one on-demand
+c7i.2xlarge in us-west-2. Each run used a fresh local file store and persistent HTTP/1.1
+connections. Both builds received the same uncompressed vector rows with 128 components
+and distinct IDs within each namespace. Seven pairs alternated order. The clock included
+retries and their delays and stopped at the last durable acknowledgment.
+
+| Batch, 16 writers | Main median rows/s | SF7d median rows/s | Median paired ratio (range) | 429 retries |
+|---|---:|---:|---:|---:|
+| 1,010,849 bytes, 20 batches per writer | 96,152 | 104,516 | 1.070× (1.025–1.154) | 0 |
+| 10,108,282 bytes, 6 batches per writer | 148,830 | 231,993 | 1.559× (1.491–1.668) | 0 |
+
+Those runs used a 2,000,000,000-byte reserve, a single namespace, and normal background
+indexing. Median server peak RSS was 412 MiB on main and 424 MiB on SF7d for the 1 MB
+batches, and 1,135 MiB on main and 951 MiB on SF7d for the 10 MB batches.
+
+The large-write runs disabled indexing and measured server peak RSS with Linux `VmHWM`.
+Both single-write pairs acknowledged the 202,165,017-byte body with a 512 MiB reserve.
+The stress case used a 1 GiB reserve and sixteen simultaneous 50,541,282-byte uploads to
+distinct namespaces. All sixteen writes were acknowledged in every pair.
+
+| Workload | Main peak RSS | SF7d peak RSS | Main time | SF7d time |
+|---|---:|---:|---:|---:|
+| One 202 MB write, 2 pairs | 930–968 MiB | 393.8–393.9 MiB | 1.570–1.585 s | 0.803–0.865 s |
+| 16 × 50.5 MB, 7 pairs | 2,544–2,782 MiB | 836–971 MiB | 1.232–1.293 s | 1.212–1.326 s |
+
+The stress driver honored `retry-after-ms` and used a higher retry cap than the SDK defaults
+to wait for all acknowledgments. SF7d needed 25–33 HTTP 429 retries across the sixteen writers
+per run and one additional connection retry in one run. Main needed zero retries.
+
+Idle latency used 150 sequential one-row writes after 16 warm-up writes in each of seven pairs.
+The medians of the per-run p50 and p90 values were 8.255 and 8.825 ms on main and 8.286 and
+8.899 ms on SF7d. The paired p50 ratio was 1.004× (0.955–1.051).
+
+A release HTTP differential matched main's status and error body for 41 malformed writes.
+It also matched the results of six valid writes and two queries, and checked that a rejected
+batch left its first row and the rest of the namespace intact. The Python compatibility suite
+passed 121/121 in normal and forced-indexing modes, and the TypeScript SDK smoke passed in both.
+
 ## Round IG1 — How much of a bulk load is per-segment index work that recluster throws away?
 
 **Verdict: measured, nothing coded.** Per-segment IVF accounts for 21 to 24 percent of ingest wall time and 34 percent of

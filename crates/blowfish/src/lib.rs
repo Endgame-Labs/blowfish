@@ -676,7 +676,7 @@ async fn write(
     Path(ns): Path<String>,
     Extension(p): Extension<Principal>,
     headers: HeaderMap,
-    input: Result<FastJson<WriteRequest, true>, JsonRejection>,
+    input: Result<FastJson<PackedWriteRequest, true>, JsonRejection>,
 ) -> Result<Response, HttpError> {
     let request = body(input.map(|FastJson(v)| Json(v)))?;
     operations::authorize_copy(&s, &p, &request)?;
@@ -690,7 +690,7 @@ async fn write(
     {
         return operations::start(s, ns, request, true).await;
     }
-    let response = s.engine.write(&ns, request).await?;
+    let response = s.engine.write_packed(&ns, request).await?;
     for (kind, count) in [
         ("upserted", response.rows_upserted),
         ("patched", response.rows_patched),
@@ -966,6 +966,39 @@ mod body_limit_tests {
     use http_body_util::BodyExt;
     use std::io::Write;
     use tower::ServiceExt;
+
+    #[test]
+    fn packed_write_parser_preserves_main_json_errors() {
+        fn rejection<T: serde::de::DeserializeOwned>(payload: &[u8]) -> (u16, String) {
+            match body(Json::<T>::from_bytes(payload)) {
+                Err(HttpError(error)) => (error.status, error.message),
+                Ok(_) => panic!("malformed input was accepted"),
+            }
+        }
+
+        for payload in [
+            r#""string""#,
+            r#"{"upsert_rows":[1]}"#,
+            r#"{"patch_rows":[null]}"#,
+            r#"{"upsert_columns":[]}"#,
+            r#"{"patch_columns":17}"#,
+            r#"{"upsert_rows":[{"vector":[1,]}]}"#,
+            r#"{"upsert_rows":[{"v":{"key":}}]}"#,
+            r#"{"upsert_rows":[{"id":1e1000}]}"#,
+            r#"{"upsert_rows":[{"v":"\uFFFF\uD800"}]}"#,
+            r#"{"upsert_rows":[{"id":1}"#,
+            r#"{"upsert_rows":null,"upsert_rows":[]}"#,
+            r#"{"return_affected_ids":"yes"}"#,
+            r#"{"delete_by_filter":["n","InvalidOperator",12]}"#,
+            r#"{"upsert_rows":[]} trailing"#,
+        ] {
+            assert_eq!(
+                rejection::<PackedWriteRequest>(payload.as_bytes()),
+                rejection::<WriteRequest>(payload.as_bytes()),
+                "{payload}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn bounds_compressed_and_decompressed_bodies_with_json_errors() {

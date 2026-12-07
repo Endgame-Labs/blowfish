@@ -1,6 +1,6 @@
 //! Nonblocking, process-wide admission for decoded namespace writes.
 
-use crate::{HttpError, body_read_error, body_too_large, reactors::SHUTDOWN_GRACE};
+use crate::{HttpError, body_read_error, body_too_large};
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -15,12 +15,14 @@ use tower_http::timeout::TimeoutBody;
 
 /// A permit accounts for a KiB, rounded up once per request.
 const UNIT: usize = 1024;
-/// In release allocation measurements, buffered input plus parsing peaked at 3.14 times
-/// decoded bytes for vector rows, 8.38 for mixed attributes, and 16.59 for compact numeric
-/// attributes. Round the largest observation up. See SF7c in docs/benchmarks.md.
-const MEMORY_PER_BODY_BYTE: usize = 17;
-/// Use the server's HTTP connection drain bound for an upload that stops making progress.
-const BODY_IDLE_TIMEOUT: Duration = SHUTDOWN_GRACE;
+/// In release allocation measurements, input plus the compact parser peaked at 1.84 times
+/// decoded bytes for vector rows, 2.48 for mixed attributes, and 3.19 for compact numeric
+/// attributes. Round the worst shape up to 4, about 26% headroom. See SF7d in docs/benchmarks.md.
+const MEMORY_PER_BODY_BYTE: usize = 4;
+/// Bound silence between upload frames. Hyper's 30-second header timeout ends before the
+/// body, and axum supplies no body idle timeout. Use the Python SDK's 60-second
+/// default write timeout for this phase.
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Match the SDK's initial backoff scale. A quarter second kept the reserve busy in the
 /// 16-writer release benchmark (SF7c in docs/benchmarks.md).
 const BODY_RETRY_AFTER_MS: u64 = 250;
@@ -61,22 +63,17 @@ impl BodyBudget {
         self.limit
     }
 
-    fn memory_limit(&self) -> usize {
-        self.capacity.saturating_mul(UNIT) / MEMORY_PER_BODY_BYTE
-    }
-
     fn check_size(&self, size: usize) -> Result<(), HttpError> {
         if size > self.limit {
             return Err(body_too_large());
         }
-        let max_body = self.memory_limit();
-        if size > max_body {
-            return Err(HttpError(ApiError::new(
-                413,
-                format!("decoded write body exceeds the {max_body} byte in-flight write limit"),
-            )));
-        }
         Ok(())
+    }
+
+    // A request larger than an empty reserve takes every permit. Keep at least one permit
+    // even before an unknown-length body arrives so an exclusive writer excludes it too.
+    fn units(&self, bytes: usize) -> usize {
+        bytes.div_ceil(UNIT).clamp(1, self.capacity)
     }
 
     fn try_reserve(&self, units: usize) -> Option<SemaphorePermit<'_>> {
@@ -97,7 +94,7 @@ impl BodyBudget {
         let declared = exact.unwrap_or_default();
         self.check_size(declared)?;
         let mut charge = self
-            .try_reserve(declared.saturating_mul(MEMORY_PER_BODY_BYTE).div_ceil(UNIT))
+            .try_reserve(self.units(declared.saturating_mul(MEMORY_PER_BODY_BYTE)))
             .ok_or_else(exhausted)?;
         let mut chunk = match next_data(&mut body).await? {
             Some(data) if exact == Some(data.len()) => {
@@ -138,15 +135,25 @@ impl BodyBudget {
     ) -> Result<(), HttpError> {
         let current = bytes.capacity();
         let needed = size.max(current);
+        // A speculative buffer allocation must not enter exclusive admission when the
+        // bytes received so far still fit in the shared reserve.
+        let working_set = size.saturating_mul(MEMORY_PER_BODY_BYTE - 1);
         let preferred = if size > current {
-            let max_capacity = self.limit.min(self.memory_limit());
+            let headroom = self
+                .capacity
+                .saturating_mul(UNIT)
+                .saturating_sub(working_set);
+            let max_capacity = if needed > headroom {
+                self.limit
+            } else {
+                headroom.min(self.limit)
+            };
             needed.max(current.saturating_mul(2).min(max_capacity))
         } else {
             current
         };
         // During a growth copy, the old capacity is smaller than the new decoded size.
         // The working-set share covers that transient allocation before parsing starts.
-        let working_set = size.saturating_mul(MEMORY_PER_BODY_BYTE - 1);
         let capacity = if self.try_grow(charge, preferred.saturating_add(working_set)) {
             preferred
         } else if preferred != needed && self.try_grow(charge, needed.saturating_add(working_set)) {
@@ -161,7 +168,7 @@ impl BodyBudget {
     }
 
     fn try_grow<'a>(&'a self, charge: &mut SemaphorePermit<'a>, bytes: usize) -> bool {
-        let growth = bytes.div_ceil(UNIT) - charge.num_permits();
+        let growth = self.units(bytes).saturating_sub(charge.num_permits());
         if growth > 0 {
             let Some(permit) = self.try_reserve(growth) else {
                 return false;
@@ -379,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn gzip_and_chunked_uploads_charge_decoded_bytes() {
         let (app, budget) = server().await;
-        let raw = payload(budget.memory_limit());
+        let raw = payload(BUDGET as usize + 1);
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(&raw).unwrap();
         let gzip = encoder.finish().unwrap();
@@ -456,25 +463,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_individually_oversized_decoded_body_gets_413() {
+    async fn a_body_larger_than_the_reserve_is_admitted_alone() {
         let (app, budget) = server().await;
-        let max = BUDGET as usize / MEMORY_PER_BODY_BYTE;
+        let raw = payload(BUDGET as usize + 1);
+        let (address, stop, serving) = listen(app.clone()).await;
+        let first = upload(
+            address,
+            "/v2/namespaces/exclusive",
+            &format!("Content-Length: {}\r\nConnection: close\r\n", raw.len()),
+        )
+        .await;
+        until(|| budget.permits.available_permits() == 0).await;
+        for length in [None, Some(raw.len()), Some(128)] {
+            let mut request = write("blocked");
+            if let Some(length) = length {
+                request = request.header("content-length", length);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+        let mut first = first;
+        first.write_all(&raw).await.unwrap();
+        let mut response = String::new();
+        timeout(PROGRESS, first.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_request_limit_applies_to_wire_and_decoded_bodies() {
+        let (app, budget) = server().await;
         let _full = budget.try_reserve(budget.capacity).unwrap();
         let response = app
+            .clone()
             .oneshot(
-                write("oversized")
-                    .header("content-length", max + 1)
+                write("too-large")
+                    .header("content-length", BODY_LIMIT + 1)
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let error = serde_json::from_slice::<Value>(&bytes).unwrap();
-        assert_eq!(
-            error["error"],
-            format!("decoded write body exceeds the {max} byte in-flight write limit")
-        );
+        drop(_full);
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&payload(BODY_LIMIT + 1)).unwrap();
+        let gzip = encoder.finish().unwrap();
+        let response = app
+            .oneshot(
+                write("too-large")
+                    .header("content-encoding", "gzip")
+                    .header("content-length", gzip.len())
+                    .body(Body::from(gzip))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
     }
 }
