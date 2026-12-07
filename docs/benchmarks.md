@@ -33656,8 +33656,8 @@ The independent review of RC2b said ship, with three follow-ups. This round made
 **Setup.** As RC2b: one on-demand `c7a.2xlarge` in us-west-2 (0.8 hours, about $0.32), the same 1M-row NQ
 checkpoint for every run (seven segments this time), server on CPUs 0–5 and clients on CPUs 6–7, Rust
 1.100.0 with `target-cpu=native`. Three binaries from one target directory: main `a486349`, RC2b
-`aff04a5`, and this round, with their modification times and hashes checked. The checkpoint's `main` is
-the same code as RC2b's baseline. Runs went in ABBA order (ABC–CBA for the write case).
+`aff04a5`, and this round, with their modification times and hashes checked.
+Runs went in ABBA order (ABC–CBA for the write case).
 
 **Results** (build seconds from the installed metric; medians of the runs listed).
 
