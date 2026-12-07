@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.151] - 2026-12-07
+
 ### Changed
 
 - Strong Euclidean-squared queries during bulk ingest use the certified `i8` screen of WAL tail rows that cosine already had, with an O(1) norm-gap prefilter, so they skip rows that provably cannot enter the top `k` and score the rest exactly (results are bit-identical). On a c7a.2xlarge with a 1M-row load, strong p50 fell from 271 to 25 ms with one client and from 1.1 s to 48 ms with four, and ingest was 1.2 to 1.3x faster.
@@ -1087,7 +1089,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.150...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.151...HEAD
+[0.1.151]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.151
 [0.1.150]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.150
 [0.1.149]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.149
 [0.1.148]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.148
