@@ -47,7 +47,7 @@ mod uncovered;
 mod wal_probe;
 pub use ids_path::{DeclineTicket, IdsAnswer, Typed};
 pub use indexer::{EngineConfig, SumSchedule};
-pub use recluster::{ReclusterOptions, ReclusterReport};
+pub use recluster::{ReclusterOptions, ReclusterReport, WriteWork, write_work};
 pub use reindex::{LayoutCounts, ReindexOptions, ReindexReport};
 pub use slab_repack::RepackReport;
 mod metadata;
@@ -1255,6 +1255,7 @@ impl Engine {
             return Err(ApiError::new(403, "server is read-only"));
         }
         let _busy = bf_alloc::busy();
+        let _foreground = write_work();
         let handle = self.handle(ns).await?;
         self.check_writable(ns, &handle).await?;
         let embedded = self.embed_for_write(ns, &mut request).await?;

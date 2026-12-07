@@ -107,8 +107,15 @@ static INDEXING: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct Indexing(());
 impl Drop for Indexing {
     fn drop(&mut self) {
-        INDEXING.fetch_sub(1, Ordering::AcqRel);
+        if INDEXING.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Recluster helpers park while an index pass runs.
+            crate::recluster::wake_elastic_workers();
+        }
     }
+}
+/// Whether an index pass is running now.
+pub(crate) fn indexing_now() -> bool {
+    INDEXING.load(Ordering::Acquire) > 0
 }
 pub(crate) fn indexing() -> Indexing {
     INDEXING.fetch_add(1, Ordering::AcqRel);

@@ -674,6 +674,8 @@ async fn charge_write_body(
     parts.extensions.insert(received);
     parts.extensions.insert(reservation);
     let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    // Parsing and committing the body is foreground work: recluster helpers leave it the cores.
+    let _foreground = bf_engine::write_work();
     next.run(req).await
 }
 async fn write(

@@ -2,9 +2,6 @@
 //! controls parallelism, and matrixmultiply's optional thread pool is disabled.
 use super::elastic;
 
-/// Training and coarse assignment batches use the same row budget as the other recluster phases.
-const TRAIN_BLOCK: usize = super::ROW_BATCH;
-
 /// Centers packed once for repeated batches of rows.
 pub(super) struct Centers {
     data: Vec<f32>,
@@ -132,13 +129,9 @@ pub(super) fn kmeans(data: &[&[f32]], k: usize, iterations: usize, seed: u64) ->
     let mut centers: Vec<_> = ids[..k].iter().map(|i| data[*i].to_vec()).collect();
     for _ in 0..iterations {
         let packed = Centers::new(centers.iter().map(Vec::as_slice));
-        let assignments = elastic::map_chunks(
-            data,
-            TRAIN_BLOCK,
-            || (),
-            |(), _, rows| Some(packed.nearest(rows)),
-        )
-        .expect("training assignments cannot be cancelled");
+        let assignments = elastic::Phase::new(data.len(), super::ROW_BATCH, super::ROW_LARGE)
+            .map_chunks(data, || (), |(), _, rows| Some(packed.nearest(rows)))
+            .expect("training assignments cannot be cancelled");
         let mut sums = vec![vec![0f64; dims]; k];
         let mut counts = vec![0usize; k];
         for (v, c) in data.iter().zip(assignments.into_iter().flatten()) {
