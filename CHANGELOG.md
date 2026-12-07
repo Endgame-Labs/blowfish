@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.153] - 2026-12-07
+
 ### Changed
 
 - A hybrid query forks its ANN leg onto its own thread whenever the server has spare cores (at most half the CPUs busy with queries, itself included), warm as well as cold and on any store, so the two legs overlap instead of running one after the other. The same decision, made once per request, divides the cores between the legs. Under load the legs still run inline. On an m7gd.2xlarge with the NQ hybrid store (2.68M rows, eventual consistency, ABBA against main), 1-client p50 fell from 6.8 to 5.7 ms (1.20 times), 4-client p50 1.04 times and 16-client throughput 1.01 times better, vector-only and BM25-only queries unchanged, and every answer (IDs and scores) bit for bit the same. No setting.
@@ -1102,7 +1104,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.152...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.153...HEAD
+[0.1.153]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.153
 [0.1.152]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.152
 [0.1.151]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.151
 [0.1.150]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.150
