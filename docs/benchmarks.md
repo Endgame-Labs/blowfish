@@ -33061,6 +33061,67 @@ paired completion time was 1.601× main (1.517–1.639). Waiting bodies contribu
 RSS outside the reserve. The median paired idle p50 ratio was 1.013×
 (0.976–1.504).
 
+## Round IG2 — Does a larger bulk-load flush pay now that tail scans are cheap?
+
+**Verdict: no. Measured, nothing coded.** Flushing later does not cut the bytes written, and the one way to flush much
+later (a larger unindexed budget) makes the load finish 1.26× sooner but makes strong queries during the load about 20×
+slower and nearly doubles peak RSS. Both bars fail.
+
+**How the flush point is chosen today** (`crates/bf-engine/src/indexer.rs`, `bulk_wait`). A tail that keeps arriving at
+2,000 rows/s or faster keeps accumulating until the first of: `bulk_flush_rows` distinct rows (the smaller of
+`max_segment_rows` and 100,000), `bulk_flush_age` (60 s), `bulk_flush_bytes` (three quarters of `max_unindexed_bytes`),
+or a 1 s gap in writes. `max_unindexed_bytes` is an eighth of the memory limit, within 128 MiB to 2 GB (1.86 GB on a
+16 GiB host), and writes are rejected at it. A flush cuts segments of at most `max_segment_rows` (memory limit / 80,000
+rows, up to 200,000), so a flush larger than that makes several segments, not larger ones. The WAL stays the source of
+truth, and compaction is already deferred during a load (`defer_compaction_segments` 1,024), so no mid-load
+compaction ran in these loads.
+
+**Setup.** c7a.2xlarge (8 vCPU, 16 GiB), us-west-2, local `file://` store on gp3, release build of main v0.1.152
+(`1a140b7`). The load is the first 1,000,000 NQ rows with text (`bench/nq/load.py`, `[1024]f16` cosine, BM25 on `text`).
+While it ran, query clients rotated through 4-second windows of strong 1 client, eventual 1 client, strong 4 clients,
+and eventual 4 clients (`top_k` 10, ids only). Time to indexed is when segment builds stop growing, after the load
+ends. Store bytes are the store's size at that point (the WAL included; segments dominate the difference between arms).
+The arms use the existing environment overrides on the same binary, so these are bounds on what a derived threshold
+could do, not a patch. Two ABBA-style pairs.
+
+| Arm | Load wall (s) | To indexed (s) | Store bytes | Objects | Server CPU (s) | Peak RSS (GB) |
+|---|---|---|---|---|---|---|
+| Main (4 runs) | 56.0, 56.8, 56.4, 57.9 | 67.4 to 68.5 | 4.981 to 4.984 GB | 504 to 512 | 357 to 392 | 4.6 to 4.9 |
+| A: flush at 400,000 rows (2 runs) | 58.7, 56.3 | 69.2, 67.8 | 4.982 GB | 507 | 382, 377 | 5.0, 5.1 |
+| B: 400,000 rows and 6 GB unindexed budget (2 runs) | 24.1, 24.4 | 53.8, 54.1 | 4.954, 4.956 GB | 455, 463 | 287, 282 | 8.9, 9.0 |
+
+| Queries during the load (p50 / p90 ms) | Main (4 runs) | B |
+|---|---|---|
+| Strong, 1 client | 19.7 to 20.8 / 45 to 67 | 9.3 / 31.7 and 8.8 / 32.0 |
+| Strong, 4 clients | 43.0 to 47.1 / 74 to 104 | **981 / 1,393 and 1,056 / 1,907** |
+| Eventual, 1 client | 3.3 to 3.6 / 8 to 28 | 3.5 / 15.3 and 3.5 / 12.7 |
+| Eventual, 4 clients | 4.9 to 17.6 / 10 to 48 | 8.7 / 27.4 and 8.9 / 26.3 |
+
+- **Arm A changes nothing.** Raising the row cap to 400,000 left load time, bytes, and segment count at main's values
+  (6 indexer passes instead of 7). The row cap is not what ends flushes on this box: the byte bound and writes backing
+  up behind a running flush do (inferred from the pass counts, not traced).
+- **Bytes written do not fall.** Even with a 6 GB budget, bytes fell 0.6 percent. Per-row index bytes (IVF cells, RaBitQ
+  codes, text postings, the WAL itself) do not depend on how rows are grouped, and k-means cost per row grows with
+  segment size, so larger segments are not cheaper to build. The 1.5× bytes bar is out of reach for this lever.
+- **Arm B's gain is backpressure, not segment size.** The load ended in 24 s (41,000 rows/s) because the 6 GB budget
+  let writes run ahead of the indexer; time to indexed fell 1.26× and CPU 25 percent, from fewer passes. That meets the
+  1.2× bar on time to indexed, but it needs a tail of up to 4.5 GB.
+- **Strong queries break.** With a tail that large, 4 concurrent strong clients got 19 to 30 completions in all (versus
+  about 1,100), at about 1 s p50. The screens make one scan cheap, but four concurrent scans over hundreds of
+  thousands of rows exceed the screen cache and contend. Strong 1-client rows look better only because the load ended
+  early and its windows ran after it.
+- **Peak RSS** rose from 4.9 to 8.9 GB (the tail's decoded documents), a 1.8× increase on a 16 GiB host, against a
+  budget that derives `max_unindexed_bytes` from memory / 8.
+- **Not measured**, because the bars failed first: the 2.68M load, BM25 p50 after the load, warm queries after the load,
+  and crash recovery with a full tail. Recovery would replay up to `max_unindexed_bytes` of WAL, so a 4× budget means a
+  4× replay.
+
+**Cost.** One c7a.2xlarge for about 20 minutes; terminated, key pair and security group deleted.
+
+**Options.** (1) Leave the flush as it is (recommended). (2) A larger `max_unindexed_bytes` only buys faster loads by
+letting writes outrun the indexer, and the memory-derived value is the right ceiling. (3) The remaining cost is
+per-segment IVF (IG1), which a flush size does not change.
+
 ## Round IG1 — How much of a bulk load is per-segment index work that recluster throws away?
 
 **Verdict: measured, nothing coded.** Per-segment IVF accounts for 21 to 24 percent of ingest wall time and 34 percent of
