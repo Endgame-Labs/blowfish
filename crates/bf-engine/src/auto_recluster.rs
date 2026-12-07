@@ -78,7 +78,7 @@ const RETRY_DEFERRED: Duration = Duration::from_secs(60);
 const RETRY_FAILED: Duration = Duration::from_secs(600);
 /// Builder memory per row of a slab (1,024 dimensions in f16: the packed rows, the blob being
 /// built, and the previous slab's blob still uploading), and the slab size bounds.
-const SLAB_ROW_BYTES: u64 = 12_000;
+pub(crate) const SLAB_ROW_BYTES: u64 = 12_000;
 const MIN_SLAB_ROWS: usize = 50_000;
 const MAX_SLAB_ROWS: usize = 700_000;
 /// What a segment build or compaction needs per row while it runs (see `default_max_segment_rows`).

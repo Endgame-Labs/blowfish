@@ -154,7 +154,7 @@ impl IndexBuilder {
         };
         crate::format::build_blob(
             self,
-            &packed,
+            packed,
             centers,
             parents,
             parent_ids,
@@ -173,6 +173,19 @@ impl IndexBuilder {
         centers: Vec<Vec<f32>>,
         assignment: Vec<usize>,
     ) -> Result<Vec<u8>> {
+        self.encode_packed_assigned(ids, data, centers, assignment)?
+            .finish()
+    }
+    /// The first half of [`IndexBuilder::build_packed_assigned`]: encode every row, and leave
+    /// laying out the blob to [`crate::EncodedIndex::finish`], so a caller can lay one slab out
+    /// while the next one encodes.
+    pub fn encode_packed_assigned(
+        &self,
+        ids: Vec<u32>,
+        data: Vec<u8>,
+        centers: Vec<Vec<f32>>,
+        assignment: Vec<usize>,
+    ) -> Result<crate::EncodedIndex> {
         if ids.len() > u32::MAX as usize
             || data.len() != ids.len() * self.row_bytes()
             || assignment.len() != ids.len()
@@ -210,9 +223,9 @@ impl IndexBuilder {
             return Err(Error::InvalidInput("duplicate row ID".into()));
         }
         let k = centers.len();
-        crate::format::build_blob(
+        crate::format::encode_rows(
             self,
-            &packed,
+            packed,
             centers,
             vec![],
             vec![u32::MAX; k],

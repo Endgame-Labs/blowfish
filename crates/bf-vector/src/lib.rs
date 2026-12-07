@@ -31,7 +31,7 @@ pub use directory::{
     DirEntry, DirSegment, Directory, Fragment, Membership, Page, PagedDirectory, PartialIndex,
     Repacked,
 };
-pub use format::{ANN_FORMAT_VERSION, FORMAT_VERSION, metadata_len};
+pub use format::{ANN_FORMAT_VERSION, EncodedIndex, FORMAT_VERSION, metadata_len};
 pub use index::{
     Candidate, DecodedCluster, Index, RotatedQuery, ScanScratch, SearchParams, read_gap,
     read_merged, read_merged_exact,

@@ -158,12 +158,42 @@ impl RaBitQ {
     }
 
     fn transform_in_place(&self, result: &mut [f64]) {
+        let scale = 1. / (self.padded as f64).sqrt();
         for signs in self.signs.iter() {
-            for (x, sign) in result.iter_mut().zip(signs) {
-                *x *= sign;
-            }
             let mut stride = 1;
-            while stride < self.padded {
+            if self.padded >= 8 {
+                // The signs and the first three butterfly passes, eight coordinates at a time.
+                let (blocks, _) = result.as_chunks_mut::<8>();
+                let (signs, _) = signs.as_chunks::<8>();
+                for (block, signs) in blocks.iter_mut().zip(signs) {
+                    walsh_hadamard_8(block, signs);
+                }
+                stride = 8;
+            } else {
+                for (x, sign) in result.iter_mut().zip(signs) {
+                    *x *= sign;
+                }
+            }
+            // Two passes at a time (each coordinate gets the same additions and subtractions in
+            // the same order as one pass after the other, so the result is bit for bit the same),
+            // which halves the trips through the vector.
+            while stride * 2 < self.padded {
+                for chunk in result.chunks_exact_mut(4 * stride) {
+                    let (ab, cd) = chunk.split_at_mut(2 * stride);
+                    let (a, b) = ab.split_at_mut(stride);
+                    let (c, d) = cd.split_at_mut(stride);
+                    for (((a, b), c), d) in a.iter_mut().zip(b).zip(c).zip(d) {
+                        let (y0, y1) = (*a + *b, *a - *b);
+                        let (y2, y3) = (*c + *d, *c - *d);
+                        *a = y0 + y2;
+                        *c = y0 - y2;
+                        *b = y1 + y3;
+                        *d = y1 - y3;
+                    }
+                }
+                stride *= 4;
+            }
+            if stride < self.padded {
                 for chunk in result.chunks_exact_mut(2 * stride) {
                     let (a, b) = chunk.split_at_mut(stride);
                     for (a, b) in a.iter_mut().zip(b) {
@@ -172,9 +202,7 @@ impl RaBitQ {
                         *a = sum;
                     }
                 }
-                stride *= 2;
             }
-            let scale = 1. / (self.padded as f64).sqrt();
             for x in result.iter_mut() {
                 *x *= scale;
             }
@@ -205,6 +233,25 @@ impl RaBitQ {
             error_bound: 2. * code.norm * angular_error * query_norm + margin,
         }
     }
+}
+
+/// Multiply eight coordinates by their signs, then run the butterfly passes of strides 1, 2, and 4.
+#[inline(always)]
+fn walsh_hadamard_8(x: &mut [f64; 8], signs: &[f64; 8]) {
+    let mut v = [0.; 8];
+    for i in 0..8 {
+        v[i] = x[i] * signs[i];
+    }
+    for stride in [1, 2, 4] {
+        for i in 0..8 {
+            if i & stride == 0 {
+                let (a, b) = (v[i], v[i + stride]);
+                v[i] = a + b;
+                v[i + stride] = a - b;
+            }
+        }
+    }
+    *x = v;
 }
 
 // SplitMix64: a fixed algorithm keeps builds reproducible across dependency versions.
@@ -809,6 +856,84 @@ impl PreparedQuery {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// The transform as it was written one pass at a time, as the reference for the fused one.
+    fn one_pass_at_a_time(rq: &RaBitQ, mut result: Vec<f64>) -> Vec<f64> {
+        for signs in rq.signs.iter() {
+            for (x, sign) in result.iter_mut().zip(signs) {
+                *x *= sign;
+            }
+            let mut stride = 1;
+            while stride < rq.padded {
+                for chunk in result.chunks_exact_mut(2 * stride) {
+                    let (a, b) = chunk.split_at_mut(stride);
+                    for (a, b) in a.iter_mut().zip(b) {
+                        let sum = *a + *b;
+                        *b = *a - *b;
+                        *a = sum;
+                    }
+                }
+                stride *= 2;
+            }
+            let scale = 1. / (rq.padded as f64).sqrt();
+            for x in result.iter_mut() {
+                *x *= scale;
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn the_fused_transform_is_bit_for_bit_the_one_pass_at_a_time_transform() {
+        let mut rng = Rng(7);
+        for dims in [
+            1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 64, 100, 128, 129, 255, 500, 768, 1024,
+            1025, 1536, 3000,
+        ] {
+            let rq = RaBitQ::new(dims, 11).unwrap();
+            let v: Vec<f64> = (0..rq.padded)
+                .map(|i| {
+                    if i < dims {
+                        (rng.next() >> 11) as f64 / (1u64 << 53) as f64 * 20. - 10.
+                    } else {
+                        0.
+                    }
+                })
+                .collect();
+            let want = one_pass_at_a_time(&rq, v.clone());
+            let mut got = v;
+            rq.transform_in_place(&mut got);
+            assert!(
+                want.iter()
+                    .zip(&got)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "dims {dims}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn transform_timing() {
+        let rq = RaBitQ::new(1024, 11).unwrap();
+        let mut v: Vec<f64> = (0..1024).map(|i| (i as f64).sin()).collect();
+        let t = std::time::Instant::now();
+        for _ in 0..20_000 {
+            rq.transform_in_place(&mut v);
+            v[0] += 1.;
+        }
+        eprintln!("fused: {:.2} us", t.elapsed().as_secs_f64() / 20_000. * 1e6);
+        let t = std::time::Instant::now();
+        for _ in 0..20_000 {
+            v = one_pass_at_a_time(&rq, v);
+            v[0] += 1.;
+        }
+        eprintln!(
+            "one pass at a time: {:.2} us",
+            t.elapsed().as_secs_f64() / 20_000. * 1e6
+        );
+    }
+
     proptest! {
         #[test]
         fn bound_contains_truth(values in prop::collection::vec((-10f32..10.,-10f32..10.,-10f32..10.), 1..257)) {
