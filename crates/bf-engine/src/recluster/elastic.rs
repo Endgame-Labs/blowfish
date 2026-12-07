@@ -153,23 +153,7 @@ impl Phase {
         init: impl Fn() -> S + Sync,
         map: impl Fn(&mut S, usize, &[T]) -> Option<R> + Sync,
     ) -> Option<Vec<R>> {
-        self.map_chunks_of(self.rows, rows, init, map)
-    }
-
-    /// Rows per batch for work whose rows cost differently from the ones this phase was planned
-    /// for: `small` if helpers run, `large` if not.
-    pub(super) fn batch(&self, small: usize, large: usize) -> usize {
-        if self.helpers > 0 { small } else { large }
-    }
-
-    /// [`Phase::map_chunks`] in batches of `batch` rows.
-    pub(super) fn map_chunks_of<T: Sync, S, R: Send + Sync>(
-        &self,
-        batch: usize,
-        rows: &[T],
-        init: impl Fn() -> S + Sync,
-        map: impl Fn(&mut S, usize, &[T]) -> Option<R> + Sync,
-    ) -> Option<Vec<R>> {
+        let batch = self.rows;
         self.map_batches(rows.len().div_ceil(batch), init, |state, index| {
             let start = index * batch;
             let end = start.saturating_add(batch).min(rows.len());
