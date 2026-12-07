@@ -64,6 +64,38 @@ One process-wide construction slot prevents competing graph builders. A dedicate
 a third of the cores (at least two, at most six) as workers, using Linux idle scheduling with nice 19 (nice 19 alone when idle scheduling is denied), or macOS utility QoS. CPU passes check cancellation at source-row, graph-point, and bounded-phase boundaries, and periodically check process memory headroom. Automatic recluster construction takes priority;
 it also subtracts existing graph reservations when sizing its own work.
 
+The two Vamana passes and each pass's closing prune hand their points to a `Crew` (a trait in `bf-vector`, which
+depends on no other `bf-*` crate), in batches of consecutive points. The engine's crew is the recluster's elastic
+mechanism (`recluster::Phase`, reused, not copied): the pool's workers always run, and while no query, write, or
+index pass is in flight, helper threads on the spare cores (all but one core, minus the pool) claim batches from the
+same atomic cursor and park between batches whenever foreground work arrives. Helpers run at the pool's background
+priority. They add no memory-bandwidth pressure while queries run, which is what capped the pool at six workers.
+A helper's batch holds it for at most the recluster's latency budget (one eighth of the warm query p50): points per
+batch is `budget / ns_per_point`, between one and 128, where a point costs a core about
+`INSERT_BASE_NS + INSERT_BEAM_NS * beam` (measured at two workers on a c7a.2xlarge; see Round GB2 in
+`docs/benchmarks.md`). With no spare core, or while the recluster holds the helpers, batches are 16 points, as on
+the default crew. Insertion order stays the shuffled order, since the cursor hands batches out in order. A build is
+not deterministic across thread counts, and was not before: concurrent inserts race on reverse edges, so which
+neighbors a full list keeps depends on interleaving. Calibration measures the finished graph, so serving quality is
+checked either way (recall at the default effort matched main's in Round GB2).
+
+Known trade-off: at a fixed `ef`, five to seven concurrent builders lose 0.004 to 0.007 recall@10 against main's
+two-thread build (the same graph at `ef` 75 recalls about what main's reaches at `ef` 60). Calibration absorbs it
+by choosing a larger `ef`, so the price is serving CPU: up to one effort step, about a quarter more navigation per
+query, in the worst case. End to end on a six-core server it measured as p90 at 4 q/s 1.03 times main's and
+16-client throughput 0.993 times main's (Round GB2). The cause is not established. Whether pass 2's in-order batch
+claiming explains it was not tested (it needs a 1M-row build per arm).
+
+Memory: every thread that builds, helpers included, owns a visitation bitset of 8 bytes per 32 rows (`Work`). The
+reservation charges one per thread that may run (the larger of the pool and all spare cores), apart from the
+per-row peak and its 1/16 margin, so a many-core host is not left to the margin.
+
+Priority: the helpers' lease is shared with automatic recluster, and recluster wins. A graph build's phase is
+`yielding`: when a recluster phase plans helpers while a graph phase holds the spare cores, the recluster phase
+takes the lease at once and the graph's helpers (parked or running) leave at their next batch, within the
+latency budget. The pool's guaranteed workers carry on, and the graph's next pass can borrow the cores again if
+they are free. A recluster phase never gives way to another phase.
+
 Source decoding, local I/O, and construction all run on that pool. The blocking job retains the
 memory charge, construction slot, spill owner, and shutdown tracking if its async waiter is cancelled.
 A running build checks the current manifest every 30 seconds, and checks its source again before

@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- The warm graph build borrows spare cores the way automatic recluster does: its guaranteed workers always run, and helper threads on the other cores (all but one) claim latency-bounded batches of points while no query, write, or index pass is in flight, and park between batches when one arrives. On a c7a.2xlarge server (six cores, 1M NQ rows) the graph becomes servable 2.1 to 2.2 times sooner (53 s instead of 114 s, whole build 73 s instead of 160 s), time until usable 1.8 times sooner, with p90 at 4 q/s 1.03 times main's and 16-client throughput 0.993 times main's. With two cores the build is unchanged. At a fixed `ef`, five to seven concurrent builders lose 0.004 to 0.007 recall@10, which calibration absorbs. The build is not deterministic across thread counts, and was not before.
+- A graph build now counts the CPU of its helper threads in the build cost that sizes promotion and rebuild decisions (it counted only the pool's threads, so graphs looked cheaper than they were). Automatic recluster takes the spare cores from a graph build's helpers at once instead of running without helpers until the graph pass ends. The graph reservation charges one visitation bitset per building thread, and the batch bookkeeping no longer allocates a slot per batch. The per-point cost used to size helper batches is refit without the closing prune.
+
 ## [0.1.152] - 2026-12-07
 
 ### Changed

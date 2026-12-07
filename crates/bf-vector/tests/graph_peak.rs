@@ -69,8 +69,8 @@ fn reservation_slope_matches_the_measured_construction_peak() {
     let measured = PEAK.load(Ordering::Relaxed) - base;
     // The slope of the reservation, with its 1/16 margin removed, is the modeled bytes per row.
     let (r1, r2) = (
-        HotGraph::reservation(n, dims, 1).unwrap(),
-        HotGraph::reservation(2 * n, dims, 1).unwrap(),
+        HotGraph::reservation(n, dims, 1, 2).unwrap(),
+        HotGraph::reservation(2 * n, dims, 1, 2).unwrap(),
     );
     let modeled_per_row = (r2 - r1) as f64 / n as f64 * 16. / 17.;
     let measured_per_row = measured as f64 / n as f64;
@@ -83,7 +83,7 @@ fn reservation_slope_matches_the_measured_construction_peak() {
         measured_per_row >= modeled_per_row * 0.97,
         "model overcounts the peak"
     );
-    assert!(measured < HotGraph::reservation(n, dims, 2).unwrap() as usize);
+    assert!(measured < HotGraph::reservation(n, dims, 2, 2).unwrap() as usize);
     // The retained graph is what the shrunken reservation must still cover.
     assert!((graph.resident_bytes() as usize) < measured);
 }

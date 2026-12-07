@@ -3,13 +3,43 @@
 //! a query makes, and in-process queries a second on the same graph.
 //! Usage: g41_build DATA_DIR  (corpus.f16, queries.npy, truth.npy)
 //! Env: ROWS (all), BUILD_THREADS (3), SERVE_THREADS (8), SECONDS (4), EFS ("64,80,100,125,157,197,247"),
-//! PLAN ("1.0:64,1.2:64"; each pass `alpha:beam[:from:to]`).
+//! PLAN ("1.0:64,1.2:64"; each pass `alpha:beam[:from:to]`), CREW_THREADS (0: the rayon pool; N: N plain
+//! threads claiming latency-sized batches, as Round GB2's helpers do, without parking).
 #[allow(dead_code)]
 #[path = "g3/data.rs"]
 mod data;
-use bf_vector::warm_graph::{self, HotGraphBuilder, Pass, Plan};
+use bf_vector::warm_graph::{self, Crew, HotGraphBuilder, Pass, Plan};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{path::Path, time::Instant};
 
+/// Round GB2: `threads` plain threads, each claiming batches sized to the engine's 262 us budget.
+struct ClaimCrew(usize);
+#[allow(clippy::needless_lifetimes)]
+impl Crew for ClaimCrew {
+    fn run<'a>(
+        &self,
+        items: usize,
+        ns_per_item: u64,
+        make: &'a (dyn Fn() -> Box<dyn FnMut(std::ops::Range<usize>) + 'a> + Sync),
+    ) {
+        let batch = (262_500 / ns_per_item.max(1)).clamp(1, 128) as usize;
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..self.0 {
+                scope.spawn(|| {
+                    let mut work = make();
+                    loop {
+                        let start = next.fetch_add(1, Ordering::Relaxed) * batch;
+                        if start >= items {
+                            break;
+                        }
+                        work(start..(start + batch).min(items));
+                    }
+                });
+            }
+        });
+    }
+}
 fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
     std::env::var(k)
         .ok()
@@ -76,6 +106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("encoded {rows} rows in {:.1}s", t.elapsed().as_secs_f64());
     let t = Instant::now();
     let cpu0 = cpu_seconds();
+    let crew: usize = env("CREW_THREADS", 0);
+    if crew > 0 {
+        builder = builder.with_crew(std::sync::Arc::new(ClaimCrew(crew)));
+    }
     let (graph, profile) = pool.install(|| builder.finish_with(&plan, &|| false))?;
     let wall = t.elapsed().as_secs_f64();
     println!(
