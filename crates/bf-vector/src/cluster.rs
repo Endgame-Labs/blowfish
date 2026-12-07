@@ -160,7 +160,6 @@ impl IndexBuilder {
             parent_ids,
             assignments,
             flat,
-            &crate::format::Rayon,
         )
     }
     /// Build from packed rows (as [`IndexBuilder::build_packed`]) that the caller has already
@@ -174,30 +173,18 @@ impl IndexBuilder {
         centers: Vec<Vec<f32>>,
         assignment: Vec<usize>,
     ) -> Result<Vec<u8>> {
-        self.build_packed_assigned_with(ids, data, centers, assignment, &crate::format::Rayon)
-    }
-    /// [`IndexBuilder::build_packed_assigned`], with the per-row encoding spread by `spread`.
-    /// The blob is the same whichever [`Spread`](crate::Spread) runs it.
-    pub fn build_packed_assigned_with(
-        &self,
-        ids: Vec<u32>,
-        data: Vec<u8>,
-        centers: Vec<Vec<f32>>,
-        assignment: Vec<usize>,
-        spread: &impl crate::Spread,
-    ) -> Result<Vec<u8>> {
-        self.encode_packed_assigned(ids, data, centers, assignment, spread)?
+        self.encode_packed_assigned(ids, data, centers, assignment)?
             .finish()
     }
-    /// The first half of [`IndexBuilder::build_packed_assigned_with`]: encode every row (spread
-    /// by `spread`), and leave laying out the blob to [`crate::EncodedIndex::finish`].
+    /// The first half of [`IndexBuilder::build_packed_assigned`]: encode every row, and leave
+    /// laying out the blob to [`crate::EncodedIndex::finish`], so a caller can lay one slab out
+    /// while the next one encodes.
     pub fn encode_packed_assigned(
         &self,
         ids: Vec<u32>,
         data: Vec<u8>,
         centers: Vec<Vec<f32>>,
         assignment: Vec<usize>,
-        spread: &impl crate::Spread,
     ) -> Result<crate::EncodedIndex> {
         if ids.len() > u32::MAX as usize
             || data.len() != ids.len() * self.row_bytes()
@@ -244,7 +231,6 @@ impl IndexBuilder {
             vec![u32::MAX; k],
             assignment,
             false,
-            spread,
         )
     }
     /// Build from already-half-precision vectors, preserving their values.

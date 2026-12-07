@@ -539,11 +539,6 @@ impl Engine {
         let prestage = crate::local_ann::Prestage::begin(dims);
         let mut rows_left = present.len() as u64;
         let uploads = Arc::new(tokio::sync::Mutex::new(Vec::<Segment>::new()));
-        // Every slab's rows are encoded by the same phase, which holds the spare cores until
-        // the loop ends (the phase has to be planned inside the build pool, to count its workers).
-        let total_rows = present.len();
-        let phase =
-            Arc::new(on_pool(move || elastic::Phase::new(total_rows, ROW_BATCH, ROW_LARGE)).await?);
         // Uploads run beside the next slab's encoding, as many as the slab memory budget holds.
         let budget = max as u64 * SLAB_ROW_BYTES;
         let blob_row = (width + dims.next_power_of_two() / 8 + CODE_ROW_OVERHEAD) as u64;
@@ -579,12 +574,11 @@ impl Engine {
                     in_flight -= done.map_err(segment::index_error)??;
                 }
                 drop(waiting);
-                let (phase2, stop) = (phase.clone(), self.0.stop.clone());
                 let encoded = on_pool(move || -> Result<bf_vector::EncodedIndex, ApiError> {
                     let reading = Stage::new("spill_read");
                     // Rows stay packed at the stored precision (about 2 KB each at 1,024 dims in f16).
                     let mut data = vec![0u8; rows.len() * width];
-                    read_slab(&phase2, &spill, &spill_offsets, &rows, width, &mut data)?;
+                    read_slab(&spill, &spill_offsets, &rows, width, &mut data)?;
                     drop(reading);
                     let _encoding = Stage::new("encoding");
                     let params = bf_vector::BuildParams {
@@ -595,19 +589,9 @@ impl Engine {
                         .map_err(segment::index_error)?
                         .params(params)
                         .vector_type(dtype);
-                    let spread = Encoder {
-                        phase: &phase2,
-                        stop: &stop,
-                    };
                     builder
-                        .encode_packed_assigned(rows, data, centers, assignment, &spread)
-                        .map_err(|e| {
-                            if stop.stopping() {
-                                shutting_down()
-                            } else {
-                                segment::index_error(e)
-                            }
-                        })
+                        .encode_packed_assigned(rows, data, centers, assignment)
+                        .map_err(segment::index_error)
                 })
                 .await??;
                 rows_left -= u64::from(rows_n);
@@ -709,7 +693,6 @@ impl Engine {
             pending.shutdown().await;
         }
         emitted?;
-        drop(phase);
         slabs.extend(uploads.lock().await.drain(..));
         slabs.sort_by(|a, b| a.id.cmp(&b.id));
         Stage::record(
@@ -891,50 +874,15 @@ const BF16_BATCH: usize = elastic::rows_within_budget(BF16_NS);
 /// as large as before helpers existed, since small ones only cost the BF16 center-block reuse.
 const ROW_LARGE: usize = 128;
 const BF16_LARGE: usize = 2048;
-/// What encoding one row of a slab costs (1,024 dimensions): 14.4 µs of thread time measured on
-/// a c7a.2xlarge (RaBitQ 11.6, decoding the row 1.3, laying out its code 1.1, and checksums 0.4),
-/// rounded up. Its batch is 17 rows by the latency budget, 16 in whole scoring blocks.
-const ENCODE_NS: u64 = 15_000;
-const ENCODE_BATCH: usize = elastic::rows_within_budget(ENCODE_NS);
-
-/// A slab build's row encoder: its batches go to the phase's workers, and to its helpers when
-/// no foreground work needs the cores.
-struct Encoder<'a> {
-    phase: &'a elastic::Phase,
-    stop: &'a crate::stop::Stop,
-}
-
-impl bf_vector::Spread for Encoder<'_> {
-    fn map_batches<R: Send + Sync>(
-        &self,
-        len: usize,
-        f: &(dyn Fn(std::ops::Range<usize>) -> Option<R> + Sync),
-    ) -> Option<Vec<R>> {
-        // Only the number of rows matters to the phase, so it maps over unit placeholders.
-        let rows = vec![(); len];
-        self.phase.map_chunks_of(
-            self.phase.batch(ENCODE_BATCH, ROW_LARGE),
-            &rows,
-            || (),
-            |(), start, batch| {
-                if self.stop.stopping() {
-                    return None;
-                }
-                f(start..start + batch.len())
-            },
-        )
-    }
-}
-
 /// Read disjoint batches directly into their final slots in the slab's packed vector buffer.
 fn read_slab(
-    phase: &elastic::Phase,
     spill: &std::fs::File,
     offsets: &[u32],
     rows: &[u32],
     width: usize,
     data: &mut [u8],
 ) -> Result<(), ApiError> {
+    let phase = elastic::Phase::new(rows.len(), ROW_BATCH, ROW_LARGE);
     let batch = phase.rows();
     let batches: Vec<_> = rows
         .chunks(batch)
@@ -2162,62 +2110,6 @@ mod helper_tests {
         compare(|| digest(&assignment(&vectors, 2, 4)));
     }
 
-    /// One slab built as the recluster builds it: `n` rows in `k` clusters, encoded by the
-    /// phase's workers.
-    fn slab(vectors: &[Vec<f32>], k: usize, stop: &crate::stop::Stop) -> Option<Vec<u8>> {
-        let dims = vectors[0].len();
-        let mut data = Vec::new();
-        for v in vectors {
-            bf_vector::VectorType::F16.pack(v, dims, &mut data).unwrap();
-        }
-        let phase = elastic::Phase::new(vectors.len(), ROW_BATCH, ROW_LARGE);
-        bf_vector::IndexBuilder::new(dims, bf_vector::Metric::EuclideanSquared)
-            .unwrap()
-            .vector_type(bf_vector::VectorType::F16)
-            .build_packed_assigned_with(
-                (0..vectors.len() as u32).collect(),
-                data,
-                (0..k).map(|c| vectors[c * 3].clone()).collect(),
-                (0..vectors.len()).map(|i| i % k).collect(),
-                &Encoder {
-                    phase: &phase,
-                    stop,
-                },
-            )
-            .ok()
-    }
-
-    #[test]
-    fn slab_encoding_is_identical_with_helpers() {
-        let vectors = rows(2_000, 64);
-        let stop = crate::stop::Stop::default();
-        compare(|| slab(&vectors, 20, &stop).expect("the slab builds"));
-    }
-
-    #[test]
-    fn a_stopped_slab_build_fails_and_returns_the_cores() {
-        let _serial = SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let vectors = rows(2_000, 64);
-        let stop = crate::stop::Stop::default();
-        let spare = std::thread::available_parallelism().map_or(2, |n| n.get());
-        CORES.store(spare + 8, Relaxed);
-        assert!(pool().install(|| slab(&vectors, 20, &stop)).is_some());
-        stop.begin();
-        assert!(pool().install(|| slab(&vectors, 20, &stop)).is_none());
-        CORES.store(0, Relaxed);
-        let mut free = false;
-        for _ in 0..500 {
-            free = !elastic::leased();
-            if free {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(free);
-    }
-
     #[test]
     fn reassign_nearby_is_identical_with_helpers() {
         let vectors = rows(3_000, 8);
@@ -2253,31 +2145,20 @@ mod helper_tests {
         let spare = std::thread::available_parallelism().map_or(2, |n| n.get());
         CORES.store(spare + 8, Relaxed);
         for stop_after in [0usize, 1, 7, 100] {
-            // A phase that did not get the spare cores (another test holds them, as a whole
-            // slab loop does) has large batches, and finishes before a late stop is asked
-            // for: try again until it plans helpers.
-            let mut stopped = false;
-            for _ in 0..200 {
-                let calls = std::sync::atomic::AtomicUsize::new(0);
-                let stopping = || calls.fetch_add(1, Relaxed) >= stop_after;
-                let mut leaf_of: Vec<u32> = (0..vectors.len()).map(|i| (i % 60) as u32).collect();
-                let moved = pool().install(|| {
-                    reassign_nearby(
-                        &present,
-                        &read,
-                        &leaves,
-                        &neighbors,
-                        &mut leaf_of,
-                        &stopping,
-                    )
-                });
-                if moved.is_none() {
-                    stopped = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            assert!(stopped, "stop after {stop_after} calls");
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let stopping = || calls.fetch_add(1, Relaxed) >= stop_after;
+            let mut leaf_of: Vec<u32> = (0..vectors.len()).map(|i| (i % 60) as u32).collect();
+            let moved = pool().install(|| {
+                reassign_nearby(
+                    &present,
+                    &read,
+                    &leaves,
+                    &neighbors,
+                    &mut leaf_of,
+                    &stopping,
+                )
+            });
+            assert!(moved.is_none(), "stop after {stop_after} calls");
         }
         CORES.store(0, Relaxed);
         // The cores are free for the next phase (another test may borrow them for a moment).

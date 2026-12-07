@@ -225,40 +225,8 @@ struct Block {
     codes: Vec<u8>,
 }
 
-/// How a build spreads its independent per-row work over threads.
-///
-/// The row encoder, which dominates a build, is a pure function of one row, so it can run in any
-/// batches on any threads (the engine's recluster gives them to cores no foreground work needs).
-/// Results come back in input order, so the blob does not depend on who ran which batch.
-pub trait Spread: Sync {
-    /// Call `f` on consecutive ranges that together cover `0..len` (each exactly once, on any
-    /// thread, in any order) and return the results in range order, or `None` if `f` returned
-    /// `None` for some range (the build is stopped).
-    fn map_batches<R: Send + Sync>(
-        &self,
-        len: usize,
-        f: &(dyn Fn(Range<usize>) -> Option<R> + Sync),
-    ) -> Option<Vec<R>>;
-}
-
-/// The default [`Spread`]: rayon's current pool, in fixed batches.
-pub struct Rayon;
-
-/// Rows per batch of [`Rayon`].
-const RAYON_BATCH: usize = 128;
-
-impl Spread for Rayon {
-    fn map_batches<R: Send + Sync>(
-        &self,
-        len: usize,
-        f: &(dyn Fn(Range<usize>) -> Option<R> + Sync),
-    ) -> Option<Vec<R>> {
-        (0..len.div_ceil(RAYON_BATCH))
-            .into_par_iter()
-            .map(|i| f(i * RAYON_BATCH..((i + 1) * RAYON_BATCH).min(len)))
-            .collect()
-    }
-}
+/// Rows per rayon batch of the row encoder.
+const ENCODE_BATCH: usize = 128;
 
 /// One batch of encoded rows, in the build's row order.
 struct RowBatch {
@@ -267,8 +235,8 @@ struct RowBatch {
 }
 
 /// A slab whose rows are encoded, waiting for its blob to be laid out ([`EncodedIndex::finish`]).
-/// The rows are encoded (the expensive part, spread by a [`Spread`]) before this exists, so the
-/// layout can run later, beside the next slab's encoding.
+/// The rows are encoded (the expensive part) before this exists, so the layout can run later,
+/// beside the next slab's encoding.
 pub struct EncodedIndex {
     dims: usize,
     metric: Metric,
@@ -296,19 +264,8 @@ pub(crate) fn build_blob(
     parent_ids: Vec<u32>,
     assignments: Vec<usize>,
     flat: bool,
-    spread: &impl Spread,
 ) -> Result<Vec<u8>> {
-    encode_rows(
-        b,
-        rows,
-        centers,
-        parents,
-        parent_ids,
-        assignments,
-        flat,
-        spread,
-    )?
-    .finish()
+    encode_rows(b, rows, centers, parents, parent_ids, assignments, flat)?.finish()
 }
 
 /// Encode every row against its cluster's center.
@@ -321,7 +278,6 @@ pub(crate) fn encode_rows(
     parent_ids: Vec<u32>,
     assignments: Vec<usize>,
     flat: bool,
-    spread: &impl Spread,
 ) -> Result<EncodedIndex> {
     let rq = RaBitQ::new(b.dims, b.params.seed)?;
     let mut groups: Vec<Vec<u32>> = vec![Vec::new(); centers.len()];
@@ -354,7 +310,7 @@ pub(crate) fn encode_rows(
     }
     // Only the quantized codes are materialized per cluster. The full-precision bytes are the
     // packed input rows verbatim, so they are checksummed here and copied once into the blob.
-    let encode = |range: Range<usize>| -> Option<RowBatch> {
+    let encode = |range: Range<usize>| -> RowBatch {
         let mut crcs = Vec::with_capacity(range.len());
         let mut codes = Vec::with_capacity(range.len());
         for &(i, c) in &order[range] {
@@ -395,11 +351,12 @@ pub(crate) fn encode_rows(
                 zero,
             });
         }
-        Some(RowBatch { crcs, codes })
+        RowBatch { crcs, codes }
     };
-    let batches = spread
-        .map_batches(order.len(), &encode)
-        .ok_or_else(|| Error::InvalidInput("the build was stopped".into()))?;
+    let batches: Vec<RowBatch> = (0..order.len().div_ceil(ENCODE_BATCH))
+        .into_par_iter()
+        .map(|i| encode(i * ENCODE_BATCH..((i + 1) * ENCODE_BATCH).min(order.len())))
+        .collect();
     let mut crcs = Vec::with_capacity(order.len());
     let mut row_codes = Vec::with_capacity(order.len());
     for batch in batches {

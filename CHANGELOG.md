@@ -6,7 +6,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
-- Automatic recluster encodes each slab's rows on the same elastic phase as its other steps, lays out and packs a slab beside the next slab's encoding, and uploads as many slabs at once as the slab memory budget holds (one before). A quiet 1M-row build is 1.26 times faster on local disk and 1.49 times faster on S3 on a c7a.2xlarge, with identical slab objects. Local prestage copies are still written one at a time.
+- Automatic recluster lays out and packs each slab beside the next slab's encoding, and uploads as many slabs at once as the slab memory budget holds (one before). On a c7a.2xlarge, a quiet 1M-row build is 1.31 times faster on S3 (median of three pairs) and 1.13 times faster on a 500 MB/s local disk, with identical slab objects and unchanged query latency at 4 queries a second. Local prestage copies are still written one at a time.
+- The RaBitQ rotation runs its butterfly passes fused (eight coordinates, then two strides at a time) instead of one pass at a time: the same additions in the same order, so every code and score is bit for bit the same, and the transform takes 3.2 microseconds instead of 5.9 (1,024 dimensions, AVX-512). It is used by every row encode and every query.
 
 ## [0.1.152] - 2026-12-07
 

@@ -33767,6 +33767,8 @@ volume, key pair, and security group were deleted.
 
 ## Round RC3 — The recluster slab-emission loop (EC2)
 
+*Round RC3b (below) kept this round's overlapping uploads and the layout beside the encoding, and removed its helper-driven encoding: the p90 and the speed-up both came from the helpers.*
+
 RC2 left the slab-emission loop (`recluster.rs`: read a slab's rows, encode them, lay out the blob, pack the ANN
 container, upload) on the fixed half-cores pool with one upload in flight. This round profiled it, moved the row
 encoding onto RC2's elastic phase, and let uploads overlap by bytes. No setting, environment variable, or format
@@ -33898,6 +33900,122 @@ manifest, no object written after the build returned, the retry installs),
 `a_cancelled_build_leaves_no_upload_running` (the build dropped at four points), and
 `overlapping_uploads_keep_slab_objects_and_order_stable` (two builds have equal slab objects). The instance,
 volume, key pair, security group, and the bucket's scratch prefix were deleted.
+
+## Round RC3b — Making RC3 shippable: uploads without helpers, and a faster transform (EC2)
+
+RC3 left three problems: a 4 q/s p90 of 1.25× on local disk, about 200 ms p99 outliers that main did not show, and
+a quiet local build below 1.3×. This round split the effects and kept the part that has no latency cost. No
+setting, environment variable, or format changed.
+
+**Setup.** One on-demand `c7a.2xlarge` in us-west-2 (about 1.65 hours, roughly $0.60), Ubuntu 24.04, Rust 1.100
+with `target-cpu=native`. Server on CPUs 0–5 and clients on CPUs 6–7 (0–1 for the two-CPU runs), `file://` store on
+a 500 MB/s gp3 volume (`v500`) or on a default 125 MB/s gp3 volume (`v125`), or S3. Every run started from the same
+checkpoint (the first 1,000,000 NQ vectors, `[1024]f16` cosine, `bench/nq/load.py --vectors-only`, stopped before the
+recluster began: nine segments), copied with `cp -a` (`aws s3 sync` for S3, under a scratch prefix that was deleted).
+Main is `3afdf12`; the candidate binary was built separately from the same toolchain and its modification time
+checked. The 4 q/s client is one eventual top-10 ANN loop that logs every query with its start time; the saturated
+runs use 16 closed-loop clients. A window is the installed build's `seconds`, ending at the install line. Arms ran
+interleaved (ABBA or BAAB) on one host.
+
+### What the 200 ms outliers are
+
+I could not tie them to a thread, a lock, or the runtime, but I can say what they are not, and where they come
+from.
+
+- **Not the helpers' CPU.** The full RC3 build (helpers in the loop) on a clean host (five runs, 500 MB/s volume)
+  had a worst query of 51 ms, and none at 100 ms. No query waited in a way that scaled with the helpers.
+- **Not specific to RC3: main has them.** On a host that was busy writing (kept 4 GB copies, an earlier copy still
+  flushing, or the 125 MB/s volume), main showed 66, 114, and 129 ms (500 MB/s volume, three runs), 314–779 ms (125 MB/s
+  volume), and 132 ms (two CPUs), clustered in the last seconds of the loop and the drain after it. The same runs of
+  the candidate showed the same sizes (146 and 121 ms, 1,138 and 1,175 ms, 156 ms). The saturated runs on that busy
+  host stalled all 16 clients for about 0.7 s once, a second before the loop ended (385 and 611 ms), and not on main
+  there; the same runs on a clean host had no such stall (worst 45 and 49 ms in two runs of the candidate, 54 ms on main).
+- **They follow the host's disk writes.** They get worse as the volume gets slower (125 versus 500 MB/s) and vanish
+  when the page cache holds no dirty bytes from an earlier copy: two clean-host 125 MB/s pairs, and four clean 500
+  MB/s pairs, have a worst query of 6–9 ms (125 MB/s) and 8–15 ms (500 MB/s), for both arms. Queries read mapped
+  segment files, so a burst of writeback (`cp`, slab puts, the `fsync` of the prestage copy) can stall a fault. I
+  inferred that from the pattern and the slower volume; I did not capture a trace of the stall itself, so treat it as
+  the likely mechanism and not a proven one.
+
+The shipped shape does not add a mechanism of its own: with no helpers in the loop, queries land on idle cores as
+on main.
+
+### Split of the effects (500 MB/s volume, 4 q/s)
+
+| Arm | Build (s) | p90 inside the loop (ms) |
+|---|---:|---:|
+| Main (4 runs) | 22.1, 22.1, 22.4, 22.4 | 2.8, 3.2, 4.2 (the first run on a cold host: 17.8) |
+| RC3, helpers in the loop (5 runs) | 17.1, 17.1, 17.3, 18.1, 18.1 | 3.5, 4.4, 6.1, 6.3, 8.1 |
+| Uploads only: no helpers in the loop (3 runs) | 21.4, 21.4, 21.6 | 3.0, 3.0, 3.2 |
+
+(My first uploads-only build also switched the helpers off in the build's other phases, which made it 28 s; that
+was an experiment error, fixed before these runs.) The uploads-only arm kept almost none of the local speed-up (1.04×) and the helpers carried all of it, and with it the extra
+loop p90. On S3 it kept most of the win (1.28× against RC3's 1.41× on the same host; the loop is bound by the
+upload there).
+
+**Decision.** Ship the uploads-only shape: overlapping byte-bounded uploads, with the layout and container pack
+beside the next slab's encoding, on the build pool's guaranteed workers, and no helpers in the slab loop. The helper
+path (`Spread`, `Encoder`, `ENCODE_NS`) is deleted. To close the gap that left, I cut the loop's CPU.
+
+### The RaBitQ transform
+
+The row encoder's rotation is three layers of a sign flip, ten butterfly passes over 1,024 `f64`, and a scale. The
+passes ran one stride at a time, so the small strides (1, 2, and 4) never vectorized and each pass crossed the vector
+again. The new code does the signs and strides 1, 2, and 4 in registers for eight coordinates at a time, and then two
+strides per pass. Each coordinate gets the same additions and subtractions in the same order, so the result is bit
+for bit the same, and a test compares it with the old code on 24 dimension counts (1 to 3,000). It takes 3.22 µs
+instead of 5.91 µs a call on this host (7.1 against 16.8 µs without `target-cpu=native`, on this machine). The
+slab bytes did not change (below). Not done: building the final container straight from the encoded rows, which
+would also save the blob copy (the container pack is 1.8–3.3 thread-seconds a build).
+
+### Results
+
+| Scenario | Main | RC3b | Ratio | Bar |
+|---|---:|---:|---:|---|
+| Quiet build, S3 (s) | 33.4, 35.2, 34.7 (**34.7**) | 26.5, 26.4, 27.5 (**26.5**) | **1.31×** (mean 1.29×; runs 1.26–1.33) | ≥ 1.3×: met by the median |
+| Quiet build, local 500 MB/s (s) | 22.1, 22.6, 22.1, 22.6 (**22.4**) | 19.9, 19.9, 19.6, 19.4 (**19.8**) | **1.13×** | no slower: met |
+| Quiet build, local 125 MB/s (s) | 29.2, 29.1 (**29.2**) | 29.4, 29.7 (**29.5**) | 0.99× | no slower: equal within 1.3% (disk-bound) |
+| Two CPUs, build (s) | 73.1, 72.9 | 69.9, 69.4 | 1.05× | met |
+| 4 q/s p90, local 500 MB/s (ms) | 4.9, 4.3, 3.5, 4.0 (**4.1**) | 3.4, 3.4, 4.2, 3.6 (**3.5**) | 0.85× | ≤ 1.2×: met |
+| 4 q/s p99, local 500 MB/s (ms) | 13.1, 9.0, 8.4, 9.2 (**9.1**) | 6.4, 8.1, 7.4, 7.5 (**7.5**) | 0.82× | ≤ 1.3×: met |
+| 4 q/s p90, local 125 MB/s (ms) | 3.4, 3.2 | 3.7, 3.7 | 1.11× | met |
+| 4 q/s p99, local 125 MB/s (ms) | 6.7, 5.9 | 6.7, 5.2 | 0.95× | met |
+| 4 q/s p90, S3, whole build (ms) | 138, 142, 212 (**142**) | 192, 150, 271 (**192**) | **1.35×** | ≤ 1.2×: **not met** |
+| 4 q/s p90, S3, slab loop only (ms) | 115, 110, 151 (**115**) | 133, 130, 185 (**133**) | 1.16× | |
+| 4 q/s p99, S3 (ms) | 360, 403, 344 (**360**) | 381, 377, 425 (**381**) | 1.06× | ≤ 1.3×: met |
+| Saturated q/s, clean host | 1,460 | 1,456, 1,456 | **0.997×** | ≥ 0.97×: met |
+| Saturated q/s, busy host | 1,419, 1,450 | 1,379, 1,397 | 0.968× | see below |
+| Outputs (six cores, two cores) | | | identical | met |
+
+- **S3.** The build fell from 34.7 to 26.5 s. The S3 query p50 is 87–119 ms (read latency), and it rises with
+  concurrent uploads: the whole-build p90 is 1.35× because the shorter build holds a larger share of its queries
+  inside the loop (the loop-only p90 is 1.16×). The S3 p90 bar is not met on the whole-build measure, and the
+  upload overlap is what buys the S3 speed-up. During the loop `mpstat` shows about three to four and a half of
+  the eight CPUs busy, so what is left is the three guaranteed workers (encode, layout, and container pack) and
+  the puts.
+- **Local 125 MB/s.** The checkpoint copy and the slab and prestage writes bind the build at about 29 s for every arm.
+- **Saturated.** On a clean host the candidate's q/s equals main's (1,456 and 1,456 against 1,460). On the busy
+  host (page cache holding kept copies) the candidate's two runs showed the one ~0.7 s all-client stall described above;
+  that run gave 0.968×. A shorter build lowers q/s over its own window when the lost work is the same.
+- **Identity.** Main and the candidate reclustered separate copies of the checkpoint on six cores and on two. All
+  65 slab-tier objects (32 slabs and their row maps, plus the coarse centers) matched in size and SHA-256 after
+  zeroing bytes 8–23 (the random write ID) and ignoring the build's job ID in the path. S3 was not byte-compared.
+- **Earlier numbers.** The 22 and 24 s builds in other rounds and the 1.26× of RC3 were measured against a different
+  baseline host state; read ratios within this table.
+
+**Not met.** The S3 whole-build p90 (1.35× against 1.2×) and the 125 MB/s local build (0.99×, within 1.3%). The S3
+quiet build clears 1.3× by its median only (runs 1.26 to 1.33).
+
+**Derived constants.** None added. The overlap bound is RC3's: a slab waits while the slabs in flight (each
+charged two blob-sized buffers) plus its own working set would pass `max_slab_rows × SLAB_ROW_BYTES`, the slab
+memory budget the automatic recluster already sizes slabs from. The prestage turn (one local copy at a time) is
+unchanged. The encoder's batch is the 128 rows `bf-vector` already used for rayon.
+
+**Tests.** Removed with the helper path: `slab_encoding_is_identical_with_helpers` and
+`a_stopped_slab_build_fails_and_returns_the_cores`; the cancel-mid-phase test is main's again. Added:
+`the_fused_transform_is_bit_for_bit_the_one_pass_at_a_time_transform`. The pipeline tests from RC3 stay (failed
+upload, cancelled build, overlapping uploads keep objects and order stable). The instance, its volumes, the key pair,
+the security group, and the bucket's scratch prefix were deleted.
 
 ## Round TQ2 — Reuse certified cosine screens over the strong WAL tail
 
