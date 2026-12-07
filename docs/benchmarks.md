@@ -33577,7 +33577,7 @@ Single runs from the sweep (overall p90 at 4 q/s, main was 2.65–2.69 ms):
 | Elastic variant | Overall p90 (ms) | Slow queries (>3.5 ms) |
 |---|---:|---:|
 | RC2 (BF16 batch 2,048, no reserved core) | 9.6 | 35 |
-| BF16 batch 32, no reserved core | 4.4–8.4 | 30–49 |
+| BF16 batch 16–64, no reserved core | 4.0–5.2 (one run hit 69) | not recorded |
 | BF16 batch 2,048, one core reserved | 3.7–3.8 | 19–23 |
 | BF16 batch 32, one core reserved | 3.3–3.5 | 11–12 |
 | All batches 32 rows, one core reserved | 2.8–2.9 | 5–7 |
