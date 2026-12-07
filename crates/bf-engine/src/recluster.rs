@@ -21,7 +21,9 @@
 //! indexer flushes or compacts.
 use crate::{
     Engine, ann_dir,
+    auto_recluster::SLAB_ROW_BYTES,
     auto_recluster::{Job, Kind, Target},
+    local_ann::CODE_ROW_OVERHEAD,
     log_error, segment,
 };
 use bf_types::ApiError;
@@ -533,125 +535,181 @@ impl Engine {
         );
         let mut slabs: Vec<Segment> = Vec::new();
         let mut clusters = 0usize;
-        let mut pending: Option<tokio::task::JoinHandle<Result<(), ApiError>>> = None;
         // Slab bytes that this node's stage will want are written locally while they upload.
         let prestage = crate::local_ann::Prestage::begin(dims);
         let mut rows_left = present.len() as u64;
         let uploads = Arc::new(tokio::sync::Mutex::new(Vec::<Segment>::new()));
-        for (
-            n,
-            SlabJob {
-                rows,
-                centers,
-                assignment,
-            },
-        ) in jobs.into_iter().enumerate()
-        {
-            let k = centers.len();
-            clusters += k;
-            let spill = spill.clone();
-            let spill_offsets = spill_offsets.clone();
-            let rows_n = rows.len() as u32;
-            // Between slabs, let a queued flush or compaction run first.
-            job.pause().await;
-            let staging = prestage.is_some();
-            let blob = on_pool(move || -> Result<BuiltSlab, ApiError> {
-                let reading = Stage::new("spill_read");
-                // Rows stay packed at the stored precision (about 2 KB each at 1,024 dims in f16).
-                let mut data = vec![0u8; rows.len() * width];
-                read_slab(&spill, &spill_offsets, &rows, width, &mut data)?;
-                drop(reading);
-                let encoding = Stage::new("encoding");
-                let params = bf_vector::BuildParams {
-                    clusters: Some(k),
-                    ..Default::default()
-                };
-                let builder = bf_vector::IndexBuilder::new(dims, metric)
-                    .map_err(segment::index_error)?
-                    .params(params)
-                    .vector_type(dtype);
-                let blob = builder
-                    .build_packed_assigned(rows, data, centers, assignment)
-                    .map_err(segment::index_error)?;
-                drop(encoding);
-                let _packing = Stage::new("packing_container");
-                let (blob, meta) =
-                    bf_vector::Fragment::build_ann(&blob).map_err(segment::index_error)?;
-                let lens = if staging {
-                    stage_lengths(&blob, meta)
-                } else {
-                    (0, 0)
-                };
-                Ok((blob, meta, lens))
-            })
-            .await??;
-            let (blob, meta, lens) = blob;
-            rows_left -= u64::from(rows_n);
-            // Under the job's prefix, which its build record protects from GC until published.
-            let id = format!("{}{n:05}", job.slab_prefix());
-            let (store2, ns2, attr2, id2, uploads2, prestage2) = (
-                store.clone(),
-                ns.clone(),
-                attr.to_string(),
-                id.clone(),
-                uploads.clone(),
-                prestage.as_ref().map(|p| p.writer()),
-            );
-            // Upload while the next slab builds; at most one upload is outstanding.
-            if let Some(p) = pending.take() {
-                p.await.map_err(segment::index_error)??;
-            }
-            pending = Some(tokio::spawn(async move {
-                let _upload = Stage::new("upload");
-                let prefix = format!("ns/{ns2}/slabs/{id2}");
-                let key = format!("{prefix}/ann.{}.bfa", uuid::Uuid::new_v4());
-                let blob = bytes::Bytes::from(blob);
-                let member = bf_vector::Index::open_with_metadata_len(blob.clone(), meta)
-                    .await
-                    .map_err(segment::index_error)?
-                    .membership()
-                    .map_err(segment::index_error)?;
-                let put = segment::put_bytes(&store2, key.clone(), blob.clone(), meta);
-                let ann = match (&prestage2, lens) {
-                    (Some(pre), lens) if lens.0 > 0 => {
-                        // Beside the upload, a local copy of what a stage of this node holds.
-                        pre.upload(&store2, &key, blob, lens, rows_left, put)
-                            .await?
+        // Every slab's rows are encoded by the same phase, which holds the spare cores until
+        // the loop ends (the phase has to be planned inside the build pool, to count its workers).
+        let total_rows = present.len();
+        let phase =
+            Arc::new(on_pool(move || elastic::Phase::new(total_rows, ROW_BATCH, ROW_LARGE)).await?);
+        // Uploads run beside the next slab's encoding, as many as the slab memory budget holds.
+        let budget = max as u64 * SLAB_ROW_BYTES;
+        let blob_row = (width + dims.next_power_of_two() / 8 + CODE_ROW_OVERHEAD) as u64;
+        let mut in_flight = 0u64;
+        let mut pending = tokio::task::JoinSet::<Result<u64, ApiError>>::new();
+        let emitted: Result<(), ApiError> = async {
+            for (
+                n,
+                SlabJob {
+                    rows,
+                    centers,
+                    assignment,
+                },
+            ) in jobs.into_iter().enumerate()
+            {
+                let k = centers.len();
+                clusters += k;
+                let spill = spill.clone();
+                let spill_offsets = spill_offsets.clone();
+                let rows_n = rows.len() as u32;
+                // Between slabs, let a queued flush or compaction run first.
+                job.pause().await;
+                let staging = prestage.is_some();
+                // The per-row budget counts a slab's rows, its blob, and the previous slab's blob.
+                // A slab in flight holds two blob-sized buffers at most (its rows and the blob
+                // laid out from them, then the blob and its container), so hold this slab back
+                // until those of the slabs still in flight, with its own, fit the budget.
+                let build_bytes = u64::from(rows_n) * SLAB_ROW_BYTES.saturating_sub(blob_row);
+                let waiting = Stage::new("upload_wait");
+                while in_flight + build_bytes > budget
+                    && let Some(done) = pending.join_next().await
+                {
+                    in_flight -= done.map_err(segment::index_error)??;
+                }
+                drop(waiting);
+                let (phase2, stop) = (phase.clone(), self.0.stop.clone());
+                let encoded = on_pool(move || -> Result<bf_vector::EncodedIndex, ApiError> {
+                    let reading = Stage::new("spill_read");
+                    // Rows stay packed at the stored precision (about 2 KB each at 1,024 dims in f16).
+                    let mut data = vec![0u8; rows.len() * width];
+                    read_slab(&phase2, &spill, &spill_offsets, &rows, width, &mut data)?;
+                    drop(reading);
+                    let _encoding = Stage::new("encoding");
+                    let params = bf_vector::BuildParams {
+                        clusters: Some(k),
+                        ..Default::default()
+                    };
+                    let builder = bf_vector::IndexBuilder::new(dims, metric)
+                        .map_err(segment::index_error)?
+                        .params(params)
+                        .vector_type(dtype);
+                    let spread = Encoder {
+                        phase: &phase2,
+                        stop: &stop,
+                    };
+                    builder
+                        .encode_packed_assigned(rows, data, centers, assignment, &spread)
+                        .map_err(|e| {
+                            if stop.stopping() {
+                                shutting_down()
+                            } else {
+                                segment::index_error(e)
+                            }
+                        })
+                })
+                .await??;
+                rows_left -= u64::from(rows_n);
+                // Under the job's prefix, which its build record protects from GC until published.
+                let id = format!("{}{n:05}", job.slab_prefix());
+                let (store2, ns2, attr2, id2, uploads2, prestage2) = (
+                    store.clone(),
+                    ns.clone(),
+                    attr.to_string(),
+                    id.clone(),
+                    uploads.clone(),
+                    prestage.as_ref().map(|p| p.writer()),
+                );
+                let charge = u64::from(rows_n) * 2 * blob_row;
+                in_flight += charge;
+                pending.spawn(async move {
+                    // The layout and the container run on the build pool, beside the next slab's
+                    // encoding.
+                    let (blob, meta, lens) = on_pool(move || {
+                        let encoding = Stage::new("encoding");
+                        let blob = encoded.finish().map_err(segment::index_error)?;
+                        drop(encoding);
+                        let _packing = Stage::new("packing_container");
+                        let (blob, meta) =
+                            bf_vector::Fragment::build_ann(&blob).map_err(segment::index_error)?;
+                        let lens = if staging {
+                            stage_lengths(&blob, meta)
+                        } else {
+                            (0, 0)
+                        };
+                        Ok::<_, ApiError>((blob, meta, lens))
+                    })
+                    .await??;
+                    #[cfg(test)]
+                    if FAIL_UPLOAD
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .is_some_and(|(failing, at)| *failing == ns2 && *at == n)
+                    {
+                        return Err(ApiError::new(503, "injected upload failure"));
                     }
-                    _ => put.await?,
-                };
-                let mut files = std::collections::BTreeMap::new();
-                let rows = crate::slab_rows::write(&store2, &ns2, &ann, &member).await?;
-                files.insert(crate::slab_rows::role(&attr2), rows);
-                files.insert(format!("annv2:{attr2}"), ann);
-                uploads2.lock().await.push(Segment {
-                    id: id2,
-                    wal_start: 0,
-                    wal_end: 0,
-                    row_count: rows_n,
-                    schema: Default::default(),
-                    files,
-                    live: bf_wal::SegmentFile {
-                        key: String::new(),
-                        size: 0,
-                        metadata_len: 0,
-                        stats_index: None,
-                        text_header: None,
-                    },
-                    live_generation: 0,
-                    consecutive_ids_from: None,
+                    let _upload = Stage::new("upload");
+                    let prefix = format!("ns/{ns2}/slabs/{id2}");
+                    let key = format!("{prefix}/ann.{}.bfa", uuid::Uuid::new_v4());
+                    let blob = bytes::Bytes::from(blob);
+                    let member = bf_vector::Index::open_with_metadata_len(blob.clone(), meta)
+                        .await
+                        .map_err(segment::index_error)?
+                        .membership()
+                        .map_err(segment::index_error)?;
+                    let put = segment::put_bytes(&store2, key.clone(), blob.clone(), meta);
+                    let ann = match (&prestage2, lens) {
+                        (Some(pre), lens) if lens.0 > 0 => {
+                            // Beside the upload, a local copy of what a stage of this node holds.
+                            pre.upload(&store2, &key, blob, lens, rows_left, put)
+                                .await?
+                        }
+                        _ => put.await?,
+                    };
+                    let mut files = std::collections::BTreeMap::new();
+                    let rows = crate::slab_rows::write(&store2, &ns2, &ann, &member).await?;
+                    files.insert(crate::slab_rows::role(&attr2), rows);
+                    files.insert(format!("annv2:{attr2}"), ann);
+                    uploads2.lock().await.push(Segment {
+                        id: id2,
+                        wal_start: 0,
+                        wal_end: 0,
+                        row_count: rows_n,
+                        schema: Default::default(),
+                        files,
+                        live: bf_wal::SegmentFile {
+                            key: String::new(),
+                            size: 0,
+                            metadata_len: 0,
+                            stats_index: None,
+                            text_header: None,
+                        },
+                        live_generation: 0,
+                        consecutive_ids_from: None,
+                    });
+                    Ok(charge)
                 });
-                Ok(())
-            }));
-            tracing::info!(
-                "recluster {ns}: slab {} built at {:.0}s",
-                n + 1,
-                t0.elapsed().as_secs_f64()
-            );
+                tracing::info!(
+                    "recluster {ns}: slab {} built at {:.0}s",
+                    n + 1,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            let _waiting = Stage::new("upload_wait");
+            while let Some(done) = pending.join_next().await {
+                done.map_err(segment::index_error)??;
+            }
+            Ok(())
         }
-        if let Some(p) = pending.take() {
-            p.await.map_err(segment::index_error)??;
+        .await;
+        if emitted.is_err() {
+            // No upload may outlive the build: its job prefix is swept when the build ends.
+            pending.shutdown().await;
         }
+        emitted?;
+        drop(phase);
         slabs.extend(uploads.lock().await.drain(..));
         slabs.sort_by(|a, b| a.id.cmp(&b.id));
         Stage::record(
@@ -748,9 +806,6 @@ async fn read_coarse(
         .collect())
 }
 
-/// A slab's object bytes, its metadata length, and the lengths a stage holds of it.
-type BuiltSlab = (Vec<u8>, u64, (u64, u64));
-
 /// How many bytes of a slab object a stage holds: through its codes, and through its exact
 /// vectors. Zero for both when the layout is unfamiliar (the slab then simply is not staged).
 pub(crate) fn stage_lengths(blob: &[u8], metadata_len: u64) -> (u64, u64) {
@@ -836,16 +891,50 @@ const BF16_BATCH: usize = elastic::rows_within_budget(BF16_NS);
 /// as large as before helpers existed, since small ones only cost the BF16 center-block reuse.
 const ROW_LARGE: usize = 128;
 const BF16_LARGE: usize = 2048;
+/// What encoding one row of a slab costs (1,024 dimensions): 14.4 µs of thread time measured on
+/// a c7a.2xlarge (RaBitQ 11.6, decoding the row 1.3, laying out its code 1.1, and checksums 0.4),
+/// rounded up. Its batch is 17 rows by the latency budget, 16 in whole scoring blocks.
+const ENCODE_NS: u64 = 15_000;
+const ENCODE_BATCH: usize = elastic::rows_within_budget(ENCODE_NS);
+
+/// A slab build's row encoder: its batches go to the phase's workers, and to its helpers when
+/// no foreground work needs the cores.
+struct Encoder<'a> {
+    phase: &'a elastic::Phase,
+    stop: &'a crate::stop::Stop,
+}
+
+impl bf_vector::Spread for Encoder<'_> {
+    fn map_batches<R: Send + Sync>(
+        &self,
+        len: usize,
+        f: &(dyn Fn(std::ops::Range<usize>) -> Option<R> + Sync),
+    ) -> Option<Vec<R>> {
+        // Only the number of rows matters to the phase, so it maps over unit placeholders.
+        let rows = vec![(); len];
+        self.phase.map_chunks_of(
+            self.phase.batch(ENCODE_BATCH, ROW_LARGE),
+            &rows,
+            || (),
+            |(), start, batch| {
+                if self.stop.stopping() {
+                    return None;
+                }
+                f(start..start + batch.len())
+            },
+        )
+    }
+}
 
 /// Read disjoint batches directly into their final slots in the slab's packed vector buffer.
 fn read_slab(
+    phase: &elastic::Phase,
     spill: &std::fs::File,
     offsets: &[u32],
     rows: &[u32],
     width: usize,
     data: &mut [u8],
 ) -> Result<(), ApiError> {
-    let phase = elastic::Phase::new(rows.len(), ROW_BATCH, ROW_LARGE);
     let batch = phase.rows();
     let batches: Vec<_> = rows
         .chunks(batch)
@@ -1666,6 +1755,10 @@ fn assign_leaves(
     Some(jobs)
 }
 
+/// A test makes the upload of one slab (by position) of one namespace's build fail.
+#[cfg(test)]
+static FAIL_UPLOAD: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+
 // A test observes only its own foreground build. Other reclusters can finish between
 // copying this spill and publishing its tier, so a process-global counter races them.
 #[cfg(test)]
@@ -2069,6 +2162,62 @@ mod helper_tests {
         compare(|| digest(&assignment(&vectors, 2, 4)));
     }
 
+    /// One slab built as the recluster builds it: `n` rows in `k` clusters, encoded by the
+    /// phase's workers.
+    fn slab(vectors: &[Vec<f32>], k: usize, stop: &crate::stop::Stop) -> Option<Vec<u8>> {
+        let dims = vectors[0].len();
+        let mut data = Vec::new();
+        for v in vectors {
+            bf_vector::VectorType::F16.pack(v, dims, &mut data).unwrap();
+        }
+        let phase = elastic::Phase::new(vectors.len(), ROW_BATCH, ROW_LARGE);
+        bf_vector::IndexBuilder::new(dims, bf_vector::Metric::EuclideanSquared)
+            .unwrap()
+            .vector_type(bf_vector::VectorType::F16)
+            .build_packed_assigned_with(
+                (0..vectors.len() as u32).collect(),
+                data,
+                (0..k).map(|c| vectors[c * 3].clone()).collect(),
+                (0..vectors.len()).map(|i| i % k).collect(),
+                &Encoder {
+                    phase: &phase,
+                    stop,
+                },
+            )
+            .ok()
+    }
+
+    #[test]
+    fn slab_encoding_is_identical_with_helpers() {
+        let vectors = rows(2_000, 64);
+        let stop = crate::stop::Stop::default();
+        compare(|| slab(&vectors, 20, &stop).expect("the slab builds"));
+    }
+
+    #[test]
+    fn a_stopped_slab_build_fails_and_returns_the_cores() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vectors = rows(2_000, 64);
+        let stop = crate::stop::Stop::default();
+        let spare = std::thread::available_parallelism().map_or(2, |n| n.get());
+        CORES.store(spare + 8, Relaxed);
+        assert!(pool().install(|| slab(&vectors, 20, &stop)).is_some());
+        stop.begin();
+        assert!(pool().install(|| slab(&vectors, 20, &stop)).is_none());
+        CORES.store(0, Relaxed);
+        let mut free = false;
+        for _ in 0..500 {
+            free = !elastic::leased();
+            if free {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(free);
+    }
+
     #[test]
     fn reassign_nearby_is_identical_with_helpers() {
         let vectors = rows(3_000, 8);
@@ -2130,5 +2279,124 @@ mod helper_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(free);
+    }
+}
+
+/// The slab pipeline: uploads overlap the next slab's encoding, bounded by the slab memory budget.
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    use bf_storage::{Storage, StorageConfig};
+    use bf_types::WriteRequest;
+    use serde_json::json;
+
+    fn vector(id: usize) -> Vec<f32> {
+        (0..64)
+            .map(|d| ((id * 7919 + d * 104729) as f64).sin() as f32)
+            .collect()
+    }
+
+    /// An engine over a fresh store, holding 6,000 indexed rows in `ns`.
+    async fn setup(ns: &str) -> (Engine, Storage) {
+        let store = Storage::open(&StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let e = Engine::with_config(
+            store.clone(),
+            crate::EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                ..Default::default()
+            },
+        );
+        for batch in 0..2 {
+            let docs: Vec<_> = (batch * 3000..(batch + 1) * 3000)
+                .map(|id| json!({"id": id, "vector": vector(id)}))
+                .collect();
+            let body = json!({"distance_metric": "euclidean_squared",
+                "schema": {"vector": {"type": "[64]f16", "ann": true}}, "upsert_rows": docs});
+            e.write(ns, serde_json::from_value::<WriteRequest>(body).unwrap())
+                .await
+                .unwrap();
+            e.index_namespace(ns, true).await.unwrap();
+        }
+        (e, store)
+    }
+
+    async fn recluster(
+        e: &Engine,
+        ns: &str,
+        max_slab_rows: usize,
+    ) -> Result<ReclusterReport, ApiError> {
+        let scratch = tempfile::tempdir().unwrap();
+        e.recluster(
+            ns,
+            &ReclusterOptions {
+                attribute: "vector".into(),
+                cells: 4,
+                cluster_rows: 60,
+                max_slab_rows,
+                scratch: scratch.path().to_owned(),
+            },
+        )
+        .await
+    }
+
+    async fn keys(store: &Storage) -> Vec<String> {
+        let mut keys: Vec<String> = store
+            .list("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// The slab objects' contents in key order.
+    async fn digest(store: &Storage) -> String {
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        for key in keys(store).await.iter().filter(|k| k.contains("/slabs/")) {
+            std::hash::Hash::hash(&store.get(key).await.unwrap().to_vec(), &mut digest);
+        }
+        format!("{:x}", std::hash::Hasher::finish(&digest))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_upload_publishes_nothing_and_a_retry_succeeds() {
+        let ns = "pipeline_fail";
+        let (e, store) = setup(ns).await;
+        let manifests = |keys: &[String]| keys.iter().filter(|k| k.contains("/manifest/")).count();
+        let before = manifests(&keys(&store).await);
+        // The third slab's upload fails while earlier ones are uploading or done.
+        *FAIL_UPLOAD.lock().unwrap() = Some((ns.to_string(), 2));
+        let failed = recluster(&e, ns, 3000).await;
+        *FAIL_UPLOAD.lock().unwrap() = None;
+        assert!(failed.is_err(), "the build must fail with its upload");
+        let after = keys(&store).await;
+        assert_eq!(manifests(&after), before, "no manifest may be published");
+        // No upload outlives the failed build: the objects it left do not change.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(keys(&store).await, after);
+        // The next build starts over and installs.
+        let report = recluster(&e, ns, 3000).await.expect("the retry installs");
+        assert!(report.slabs >= 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_uploads_keep_slab_objects_and_order_stable() {
+        // Slabs upload while later ones encode, and finish in any order. The objects are the
+        // same in every run, and the directory lists the slabs by id.
+        let (first, first_store) = setup("pipeline_order").await;
+        let (second, second_store) = setup("pipeline_order").await;
+        let a = recluster(&first, "pipeline_order", 3000).await.unwrap();
+        let b = recluster(&second, "pipeline_order", 3000).await.unwrap();
+        assert!(a.slabs > 1);
+        assert_eq!((a.slabs, a.clusters), (b.slabs, b.clusters));
+        assert_eq!(digest(&first_store).await, digest(&second_store).await);
     }
 }

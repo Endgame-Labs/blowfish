@@ -225,19 +225,104 @@ struct Block {
     codes: Vec<u8>,
 }
 
+/// How a build spreads its independent per-row work over threads.
+///
+/// The row encoder, which dominates a build, is a pure function of one row, so it can run in any
+/// batches on any threads (the engine's recluster gives them to cores no foreground work needs).
+/// Results come back in input order, so the blob does not depend on who ran which batch.
+pub trait Spread: Sync {
+    /// Call `f` on consecutive ranges that together cover `0..len` (each exactly once, on any
+    /// thread, in any order) and return the results in range order, or `None` if `f` returned
+    /// `None` for some range (the build is stopped).
+    fn map_batches<R: Send + Sync>(
+        &self,
+        len: usize,
+        f: &(dyn Fn(Range<usize>) -> Option<R> + Sync),
+    ) -> Option<Vec<R>>;
+}
+
+/// The default [`Spread`]: rayon's current pool, in fixed batches.
+pub struct Rayon;
+
+/// Rows per batch of [`Rayon`].
+const RAYON_BATCH: usize = 128;
+
+impl Spread for Rayon {
+    fn map_batches<R: Send + Sync>(
+        &self,
+        len: usize,
+        f: &(dyn Fn(Range<usize>) -> Option<R> + Sync),
+    ) -> Option<Vec<R>> {
+        (0..len.div_ceil(RAYON_BATCH))
+            .into_par_iter()
+            .map(|i| f(i * RAYON_BATCH..((i + 1) * RAYON_BATCH).min(len)))
+            .collect()
+    }
+}
+
+/// One batch of encoded rows, in the build's row order.
+struct RowBatch {
+    crcs: Vec<u32>,
+    codes: Vec<crate::fastscan::RowCode>,
+}
+
+/// A slab whose rows are encoded, waiting for its blob to be laid out ([`EncodedIndex::finish`]).
+/// The rows are encoded (the expensive part, spread by a [`Spread`]) before this exists, so the
+/// layout can run later, beside the next slab's encoding.
+pub struct EncodedIndex {
+    dims: usize,
+    metric: Metric,
+    dtype: VectorType,
+    seed: u64,
+    flat: bool,
+    fastscan: bool,
+    rq: RaBitQ,
+    rows: Packed,
+    rotated: Vec<Vec<f32>>,
+    parents: Vec<Vec<f32>>,
+    parent_ids: Vec<u32>,
+    groups: Vec<Vec<u32>>,
+    starts: Vec<usize>,
+    crcs: Vec<u32>,
+    row_codes: Vec<crate::fastscan::RowCode>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_blob(
     b: &IndexBuilder,
-    rows: &Packed,
+    rows: Packed,
     centers: Vec<Vec<f32>>,
     parents: Vec<Vec<f32>>,
     parent_ids: Vec<u32>,
     assignments: Vec<usize>,
     flat: bool,
+    spread: &impl Spread,
 ) -> Result<Vec<u8>> {
-    let profile = std::env::var_os("BF_TRACE_STAGES").is_some();
-    let started = std::time::Instant::now();
-    let times: [std::sync::atomic::AtomicU64; 4] = std::array::from_fn(|_| 0.into());
+    encode_rows(
+        b,
+        rows,
+        centers,
+        parents,
+        parent_ids,
+        assignments,
+        flat,
+        spread,
+    )?
+    .finish()
+}
+
+/// Encode every row against its cluster's center.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_rows(
+    b: &IndexBuilder,
+    rows: Packed,
+    centers: Vec<Vec<f32>>,
+    parents: Vec<Vec<f32>>,
+    parent_ids: Vec<u32>,
+    assignments: Vec<usize>,
+    flat: bool,
+    spread: &impl Spread,
+) -> Result<EncodedIndex> {
     let rq = RaBitQ::new(b.dims, b.params.seed)?;
     let mut groups: Vec<Vec<u32>> = vec![Vec::new(); centers.len()];
     for (i, c) in assignments.into_iter().enumerate() {
@@ -256,89 +341,177 @@ pub(crate) fn build_blob(
         rq.padded,
     );
     let root = (rq.padded as f64).sqrt();
+    // The rows in cluster order, and where each cluster's rows start in it.
+    let order: Vec<(u32, u32)> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(c, g)| g.iter().map(move |i| (*i, c as u32)))
+        .collect();
+    let mut starts = Vec::with_capacity(groups.len() + 1);
+    starts.push(0usize);
+    for g in &groups {
+        starts.push(starts.last().copied().unwrap_or(0) + g.len());
+    }
     // Only the quantized codes are materialized per cluster. The full-precision bytes are the
     // packed input rows verbatim, so they are checksummed here and copied once into the blob.
+    let encode = |range: Range<usize>| -> Option<RowBatch> {
+        let mut crcs = Vec::with_capacity(range.len());
+        let mut codes = Vec::with_capacity(range.len());
+        for &(i, c) in &order[range] {
+            let (i, c) = (i as usize, c as usize);
+            crcs.push(crc32fast::hash(rows.raw(i)));
+            if flat {
+                continue;
+            }
+            let training = rows.prepared(i);
+            let code = rq.encode_unchecked(&training, &centers[c]);
+            let zero = training.iter().all(|x| *x == 0.);
+            let alpha = (code.alpha as f32).clamp(1e-6, 1.);
+            // `<b, c - g> / sqrt(D)`: the part of the residual inner product that does not
+            // depend on the query (see `fastscan`).
+            let cb = if fastscan {
+                rotated[c]
+                    .iter()
+                    .zip(&reference)
+                    .enumerate()
+                    .map(|(i, (c, g))| {
+                        let x = *c as f64 - *g as f64;
+                        if code.bits[i / 8] & (1 << (i % 8)) != 0 {
+                            x
+                        } else {
+                            -x
+                        }
+                    })
+                    .sum::<f64>()
+                    / root
+            } else {
+                0.
+            };
+            codes.push(crate::fastscan::RowCode {
+                bits: code.bits,
+                norm: code.norm as f32,
+                alpha,
+                cb: cb as f32,
+                zero,
+            });
+        }
+        Some(RowBatch { crcs, codes })
+    };
+    let batches = spread
+        .map_batches(order.len(), &encode)
+        .ok_or_else(|| Error::InvalidInput("the build was stopped".into()))?;
+    let mut crcs = Vec::with_capacity(order.len());
+    let mut row_codes = Vec::with_capacity(order.len());
+    for batch in batches {
+        crcs.extend(batch.crcs);
+        row_codes.extend(batch.codes);
+    }
+    Ok(EncodedIndex {
+        dims: b.dims,
+        metric: b.metric,
+        dtype: b.dtype,
+        seed: b.params.seed,
+        flat,
+        fastscan,
+        rq,
+        rows,
+        rotated,
+        parents,
+        parent_ids,
+        groups,
+        starts,
+        crcs,
+        row_codes,
+    })
+}
+
+impl EncodedIndex {
+    /// Lay out the blob: the clusters' codes and checksums, the metadata, and the rows' bytes.
+    pub fn finish(self) -> Result<Vec<u8>> {
+        let Self {
+            dims,
+            metric,
+            dtype,
+            seed,
+            flat,
+            fastscan,
+            rq,
+            rows,
+            rotated,
+            parents,
+            parent_ids,
+            groups,
+            starts,
+            crcs,
+            row_codes,
+        } = self;
+        lay_out(
+            dims,
+            metric,
+            dtype,
+            seed,
+            flat,
+            fastscan,
+            &rq,
+            &rows,
+            &rotated,
+            &parents,
+            &parent_ids,
+            &groups,
+            &starts,
+            &crcs,
+            &row_codes,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lay_out(
+    dims: usize,
+    metric: Metric,
+    dtype: VectorType,
+    seed: u64,
+    flat: bool,
+    fastscan: bool,
+    rq: &RaBitQ,
+    rows: &Packed,
+    rotated: &[Vec<f32>],
+    parents: &[Vec<f32>],
+    parent_ids: &[u32],
+    groups: &[Vec<u32>],
+    starts: &[usize],
+    crcs: &[u32],
+    row_codes: &[crate::fastscan::RowCode],
+) -> Result<Vec<u8>> {
     let blocks: Vec<Block> = groups
         .par_iter()
         .enumerate()
         .map(|(c, group)| {
-            let local: [std::cell::Cell<u64>; 4] = std::array::from_fn(|_| std::cell::Cell::new(0));
-            let record = |stage: usize, start: Option<std::time::Instant>| {
-                if let Some(start) = start {
-                    local[stage].set(local[stage].get() + start.elapsed().as_nanos() as u64);
-                }
-            };
-            let mut codes = Vec::new();
-            let mut row_crcs = Vec::with_capacity(group.len());
+            let span = starts[c]..starts[c + 1];
+            let row_crcs = crcs[span.clone()].to_vec();
+            let mut ids = RoaringBitmap::new();
             let mut vectors_crc = crc32fast::Hasher::new();
             let mut vectors_len = 0u64;
-            let mut ids = RoaringBitmap::new();
-            let mut fast_rows = Vec::new();
-            for &i in group {
-                let i = i as usize;
-                ids.insert(rows.row_id(i));
-                let raw = rows.raw(i);
-                let start = profile.then(std::time::Instant::now);
-                row_crcs.push(crc32fast::hash(raw));
-                vectors_crc.update(raw);
-                record(3, start);
-                vectors_len += raw.len() as u64;
-                if !flat {
-                    let start = profile.then(std::time::Instant::now);
-                    let training = rows.prepared(i);
-                    record(0, start);
-                    let start = profile.then(std::time::Instant::now);
-                    let code = rq.encode_unchecked(&training, &centers[c]);
-                    record(1, start);
-                    let start = profile.then(std::time::Instant::now);
-                    let zero = training.iter().all(|x| *x == 0.);
-                    let alpha = (code.alpha as f32).clamp(1e-6, 1.);
-                    let signed = if zero { -alpha } else { alpha };
-                    if fastscan {
-                        // `<b, c - g> / sqrt(D)`: the part of the residual inner product that
-                        // does not depend on the query (see `fastscan`).
-                        let cb = rotated[c]
-                            .iter()
-                            .zip(&reference)
-                            .enumerate()
-                            .map(|(i, (c, g))| {
-                                let x = *c as f64 - *g as f64;
-                                if code.bits[i / 8] & (1 << (i % 8)) != 0 {
-                                    x
-                                } else {
-                                    -x
-                                }
-                            })
-                            .sum::<f64>()
-                            / root;
-                        fast_rows.push(crate::fastscan::RowCode {
-                            bits: code.bits,
-                            norm: code.norm as f32,
-                            alpha,
-                            cb: cb as f32,
-                            zero,
-                        });
-                    } else {
-                        codes.extend((code.norm as f32).to_le_bytes());
-                        codes.extend(signed.to_le_bytes());
-                        codes.extend(code.bits);
-                    }
-                    record(2, start);
+            for (&i, crc) in group.iter().zip(&row_crcs) {
+                ids.insert(rows.row_id(i as usize));
+                let len = rows.raw(i as usize).len() as u64;
+                // The checksum of the vectors' concatenation, from each row's own.
+                vectors_crc.combine(&crc32fast::Hasher::new_with_initial_len(*crc, len));
+                vectors_len += len;
+            }
+            let codes = if fastscan {
+                crate::fastscan::encode(&row_codes[span], rq.padded)
+            } else {
+                let mut codes = Vec::new();
+                for code in row_codes.get(span).unwrap_or_default() {
+                    let signed = if code.zero { -code.alpha } else { code.alpha };
+                    codes.extend(code.norm.to_le_bytes());
+                    codes.extend(signed.to_le_bytes());
+                    codes.extend(&code.bits);
                 }
-            }
-            let start = profile.then(std::time::Instant::now);
-            if fastscan {
-                codes = crate::fastscan::encode(&fast_rows, rq.padded);
-            }
-            record(2, start);
-            let start = profile.then(std::time::Instant::now);
+                codes
+            };
             let codes_crc = crc32fast::hash(&codes);
-            record(3, start);
-            if profile {
-                for (total, local) in times.iter().zip(local) {
-                    total.fetch_add(local.get(), std::sync::atomic::Ordering::Relaxed);
-                }
-            }
             Block {
                 cluster: Cluster {
                     data: Some(Arc::new(ClusterData {
@@ -360,14 +533,14 @@ pub(crate) fn build_blob(
     let (clusters, all_codes): (Vec<_>, Vec<_>) =
         blocks.into_iter().map(|b| (b.cluster, b.codes)).unzip();
     let mut metadata = Metadata {
-        dims: b.dims,
+        dims,
         count: rows.len() as u32,
-        metric: b.metric,
-        dtype: b.dtype,
-        seed: b.params.seed,
+        metric,
+        dtype,
+        seed,
         flat,
         flags: FLAG_ROTATED | FLAG_COMPACT | if fastscan { FLAG_FASTSCAN } else { 0 },
-        parents: parents.iter().map(|p| rotated_center(&rq, p)).collect(),
+        parents: parents.iter().map(|p| rotated_center(rq, p)).collect(),
         clusters: clusters.into(),
     };
     let meta_len = encode_metadata(&metadata)?.len() as u64;
@@ -389,7 +562,7 @@ pub(crate) fn build_blob(
     for codes in all_codes {
         blob.extend(codes);
     }
-    for group in &groups {
+    for group in groups {
         for &i in group {
             blob.extend_from_slice(rows.raw(i as usize));
         }
@@ -403,17 +576,6 @@ pub(crate) fn build_blob(
     let checksum = crc32fast::hash(&footer[..60]);
     footer[60..].copy_from_slice(&checksum.to_le_bytes());
     blob.extend(footer);
-    if profile {
-        eprintln!(
-            "RR7 vector rows={} wall={:.6} prepare={:.6} rabitq={:.6} packing={:.6} crc={:.6}",
-            rows.len(),
-            started.elapsed().as_secs_f64(),
-            times[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-            times[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-            times[2].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-            times[3].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
-        );
-    }
     Ok(blob)
 }
 

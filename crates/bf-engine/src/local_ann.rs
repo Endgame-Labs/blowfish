@@ -2976,6 +2976,9 @@ impl PrestageWriter {
         Ok(file)
     }
 }
+/// Bytes of one row's code beyond its sign bits: its norm, alpha, correction, and membership.
+pub(crate) const CODE_ROW_OVERHEAD: usize = 48;
+
 /// A recluster's handle on the slab bytes it stages locally for the node that serves queries.
 /// The bytes are inert until [`Prestage::activate`] follows the manifest commit, and are
 /// discarded if the handle is dropped first (a failed commit, an error, or a shutdown).
@@ -3018,7 +3021,7 @@ impl Prestage {
             lease: Mutex::new(Some(lease)),
             active: AtomicBool::new(false),
             taken: AtomicBool::new(false),
-            code_row_bytes: (dims.next_power_of_two() / 8 + 48) as u64,
+            code_row_bytes: (dims.next_power_of_two() / 8 + CODE_ROW_OVERHEAD) as u64,
         })))
     }
     /// Register the finished tier. Its bytes stay inert until [`Prestage::activate`].
