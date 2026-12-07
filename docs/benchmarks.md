@@ -33577,3 +33577,104 @@ advances, and verify that queries still score the uncached suffix of an oversize
 strong-query test checks that an acknowledged write is visible to the next query whether the
 write was committed by the querying engine or by a peer sharing its store. The existing
 differential tests cover exact ranking, filters, ties, and concurrent checkpoint publication.
+
+## Rounds TQ2b and TQ2c — Concurrent strong queries, Euclidean, and overwrite loads
+
+Candidate `f59e070` against main `a486349` (v0.1.149). TQ2b made the change: queries on the same
+snapshot wait for one screen build instead of scoring the tail exactly, other metrics keep a
+prepared exact block, `reserve` stops evicting other namespaces when that frees nothing, mostly
+dead slabs are replaced, the wait branch keeps its prefetch, and the screen bound compares
+negative distances correctly. TQ2c measured it, because TQ2b's worker ran out of credits first.
+The tests added cover a second query getting the screen, a replaced document with an unchanged
+identity (the check fails the test when removed), a negative shared bound, scans of more than
+two chunks, overwrite coverage, and a budget that cannot be released.
+
+Setup: one on-demand c7a.2xlarge in us-west-2 (0.79 instance-hours), six cores for the server and
+two for the clients, 1M NQ vectors (1,024-d f16, ID and vector only), 5,000 rows per write, and
+four writes in flight. Both binaries were built with `cargo build --release -p blowfish`, and
+their modification times were checked. Cases ran ABBA, each arm on a fresh store, and recall
+sampling was off. Queries were top-k 10 on a fixed set of NQ vectors.
+
+### Cosine during the load
+
+| Case | Arm | Queries | p50 / p90 (ms) | Rows/s | Large tail (100k+ rows) p50 / p90 (ms) | Small tail p50 / p90 (ms) |
+|---|---|---:|---:|---:|---|---|
+| Strong, 1 client | main | 117, 111 | 274.0 / 532.0, 280.1 / 561.4 | 24,135, 25,109 | | |
+| Strong, 1 client | TQ2c | 110, 113 | 64.8 / 240.7, 58.2 / 216.0 | 32,524, 31,837 | | |
+| Eventual, 1 client | main | 105, 105 | 5.2 / 430.7, 6.7 / 326.6 | 32,818, 33,355 | | |
+| Eventual, 1 client | TQ2c | 113, 116 | 4.8 / 125.6, 3.9 / 114.3 | 32,991, 31,909 | | |
+| Strong, 4 clients | main | 1,827, 1,829 | 0.87 / 9.0, 0.90 / 22.5 | 25,831, 26,297 | 1,229 / 1,893, 1,192 / 1,883 | 0.85 / 2.2, 0.88 / 3.3 |
+| Strong, 4 clients | TQ2c | 5,872, 5,846 | 3.6 / 59.7, 3.4 / 59.6 | 28,708, 28,862 | 32.0 / 107.0, 31.9 / 115.0 | 0.76 / 6.6, 0.70 / 6.6 |
+| Strong, 16 clients | main | 5,933, 5,665 | 1.36 / 6.0, 1.34 / 7.1 | 20,879, 20,208 | 3,661 / 5,907, 3,567 / 5,549 | 1.34 / 4.0, 1.32 / 4.0 |
+| Strong, 16 clients | TQ2c | 11,402, 11,530 | 11.0 / 179.2, 6.4 / 176.0 | 21,851, 22,465 | 135.8 / 222.0, 136.5 / 224.0 | 1.79 / 19.5, 1.49 / 18.0 |
+
+- **One client:** strong p50 improved 4.2–4.8×, p90 fell 55–62%, and ingest rose 1.3×. Eventual p90
+  fell by 3×.
+- **Four and 16 clients:** the overall p50 rises for TQ2c, but only because main answers a few
+  large-tail queries slowly while the others finish in under a millisecond. In the same window TQ2c
+  answered 3.2× (four clients) and 1.9× (16 clients) as many queries, and a query that saw a large
+  tail took 32 ms instead of 1.2 s (four clients) and 136 ms instead of 3.6 s (16 clients).
+  Ingest was 11% (four clients) and 8% (16 clients) faster. Because main finishes fewer heavy
+  queries, the idle-pool queries that run alongside them are fewer: small-tail p50 is equal or
+  better (0.70–0.76 against 0.85–0.88 ms at four clients), and 1.5–1.8 against 1.3 ms at 16
+  clients, but small-tail p90 is higher (6.6 against 2.2–3.3 ms, and 18–20 against 4 ms), since
+  TQ2c's workers are busier with the large-tail work that main skipped by being slow.
+  This tradeoff is not iso-load, and it is the one place the "no shape slower" bar is not met on a
+  raw percentile.
+
+### Euclidean during the load
+
+| Case | Arm | p50 / p90 (ms) | Rows/s | Large tail p50 / p90 (ms) |
+|---|---|---:|---:|---|
+| Strong, 1 client | main | 273.1 / 511.9, 275.8 / 529.2 | 26,481, 24,794 | |
+| Strong, 1 client | TQ2c | 266.4 / 526.3, 272.5 / 489.3 | 25,634, 25,867 | |
+| Eventual, 1 client | main | 9.9 / 324.4, 9.0 / 282.7 | 33,773, 33,202 | |
+| Eventual, 1 client | TQ2c | 6.4 / 153.4, 6.3 / 195.3 | 32,209, 32,017 | |
+| Strong, 4 clients | main | 1.65 / 354.4, 1.57 / 150.8 | 25,881, 26,707 | 1,175 / 2,181, 1,215 / 2,128 |
+| Strong, 4 clients | TQ2c | 1.24 / 29.2, 1.19 / 26.5 | 25,775, 26,432 | 1,208 / 1,867, 1,204 / 1,971 |
+
+Euclidean strong is at parity, as intended: only cosine has a screen. Euclidean eventual and
+four-client strong are faster.
+
+### Overwrite load
+
+The load wrote 1M rows over 100,000 IDs (each ID about ten times) with indexing off, so the
+tail held 100,000 live rows.
+
+| Arm | Strong p50 / p90 (ms) | Rows/s | Screen coverage (min) | Peak screen memory (MiB) |
+|---|---:|---:|---:|---:|
+| main | 81.9 / 105.4, 118.6 / 143.1 | 22,524, 52,082 | | |
+| TQ2c | 47.1 / 65.4, 47.0 / 60.4 | 55,777, 57,017 | 1.0, 1.0 | 114.1, 113.6 |
+
+Every screen covered every live row, and its charged memory stayed under 115 MiB. TQ2b's final
+matrix stopped on "load failed" for the main arm of this case. Its log was lost with the instance,
+and the same harness ran cleanly here and locally at 300,000 rows, so the failure was not a
+bug in main or in the harness commands that I could reproduce.
+
+### Warm
+
+Read-only 40,000-row checkpoint with zero WAL rows, a 32,000-row reclustered segment, and an
+8,000-row indexed segment. 512 warm-up queries and 1,024 timed queries per arm.
+
+| Case | Main p50 / p90 (ms) | TQ2c p50 / p90 (ms) |
+|---|---:|---:|
+| Cosine strong | 1.50 / 1.99 (1.78 / 4.78 first) | 1.46 / 1.97, 1.49 / 1.98 |
+| Cosine eventual | 1.50 / 1.98, 1.48 / 1.97 | 1.46 / 1.96, 1.47 / 1.96 |
+| Euclidean strong | 1.34 / 4.19 (first), 1.11 / 1.61 | 1.14 / 1.68, 1.13 / 1.67 |
+| Euclidean eventual | 1.08 / 1.58, 1.07 / 1.58 | 1.14 / 1.67, 1.12 / 1.67 |
+
+Cosine warm is at parity or slightly faster, which covers the small uncovered segment path: it
+screens with each row's measured bound, as main does. Euclidean warm is consistently slower by
+0.04 ms (3.5% p50, 5% p90), in every order: an extra eight-arm run alternating patch and
+main gave 1.12–1.13 ms against 1.08–1.09 ms. No TQ2 code runs on this path (an empty tail returns
+before scoring, and uncovered segments are cosine only). A `perf` profile of both
+binaries shows the same functions, with the time moving between unchanged `bf-vector` generic
+instantiations (`rerank_with_norms` 3.1% against 5.2% of samples, and `scan_avx512` 3.6% against
+1.9%), so I attribute it to code generation in the engine crate and not to logic. It is left as is.
+All 4,096 paired warm responses per case matched on ordered IDs and distance bits.
+
+### Correctness
+
+Both binaries ran all 3,452 NQ queries in each mode against the same frozen 300,000-row WAL
+(strong scans 300,000 rows, eventual 20,000). Ordered IDs and distance bits matched
+in all 6,904 comparisons.
