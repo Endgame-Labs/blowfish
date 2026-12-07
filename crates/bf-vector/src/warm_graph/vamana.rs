@@ -330,9 +330,9 @@ const INSERT_BEAM_NS: u64 = 1_600;
 fn insert_ns(beam: usize) -> u64 {
     INSERT_BASE_NS + INSERT_BEAM_NS * beam as u64
 }
-/// What one list's closing prune costs a core (Round GB2 measured it on the same host; see
-/// `docs/benchmarks.md`).
-const CLEANUP_NS: u64 = 20_000;
+/// What one list's closing prune costs a core, rounded up from the slower of the two passes: Round GB2
+/// measured 2.3 us a row after pass 1 and 6.9 us after pass 2 (1M NQ rows, c7a.2xlarge, `g41_build`).
+const CLEANUP_NS: u64 = 7_000;
 fn ns(since: Instant) -> u64 {
     since.elapsed().as_nanos() as u64
 }

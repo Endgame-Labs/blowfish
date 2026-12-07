@@ -34089,3 +34089,112 @@ Both binaries loaded the same frozen 300,000-row WAL (indexing off) and answered
 four at a time. Ordered IDs and `$dist` values matched in all 3,600 comparisons: 1,000 Euclidean strong
 (unit norm), 1,000 Euclidean strong (non-unit), 600 cosine strong, and 1,000 Euclidean eventual (which scans
 20,000 rows).
+
+## Round GB2 — The warm graph build borrows idle cores like recluster (EC2)
+
+The warm graph (HotGraph) build ran on a fixed pool of a third of the cores, two to six, at idle priority. Round GB1
+capped it there because more than six workers raised foreground p99 by half under 16 clients. The recluster's elastic
+helpers (RC2) park whenever a query, write, or index pass is in flight, so they add no bandwidth pressure while queries
+run. This round gives the graph build the same helpers.
+
+**The change.** `vamana::build` hands its points to a `Crew` (a trait in `bf-vector`, which depends on no other `bf-*`
+crate) in batches of consecutive points; the default crew is the current rayon pool. The engine's crew is
+`recluster::Phase` itself, reused rather than copied: the pool's workers always run, and helpers on the spare cores
+(all but one, minus the pool) claim batches through the same atomic cursor and park between batches while foreground
+work exists. Two passes and each pass's closing prune use it. A helper's batch is `262,500 ns / ns_per_point`
+points, between one and 128 (the recluster's budget, one eighth of the warm query p50). Per-point cost is
+`50,000 + 1,600 * beam` ns: pass 1 (beam 96) took 101.5 s of wall on two workers, 203 us a point, and pass 2
+(beam 24, closing prune included) took 45.0 s, 90 us a point; the constants are their line, rounded. So pass 1
+batches are one point, pass 2 batches are two, and the closing prune (measured 2.3 us a row after pass 1 and
+6.9 us after pass 2, rounded up to 7 us) batches 37 rows. With no helpers (one or two spare cores, or the recluster
+holds them) batches are 16 points. Helper threads run at the pool's background priority. No settings and no
+environment variables.
+
+**Determinism.** The build was never deterministic across thread counts (concurrent inserts race on reverse
+edges), and it still is not. The cursor hands batches out in the shuffled insertion order, so the order is
+unchanged. At a fixed `ef`, more builders mean slightly lower recall (see below); calibration measures the finished
+graph either way.
+
+**Setup.** One on-demand `c7a.2xlarge` in us-west-2 (1.96 instance-hours, about $0.80; terminated, key pair and
+security group deleted), Ubuntu 24.04, Rust 1.100.1 with `target-cpu=native`, local `file://` store on gp3. Server on
+CPUs 0-5 (so six cores: two pool workers plus three helpers), 16 closed-loop Python clients (or one paced client) on
+CPUs 6-7. Main is `3afdf12` (v0.1.152); GB2 is the same plus this change. Both blowfish binaries were built
+separately from the examples and their mtimes checked (main 17:07, GB2 17:37 on the host's clock, after the last edit
+to the build constants). Store: the first 1,000,000 NQ rows (1,024-d f16, cosine), loaded and reclustered by main
+into 32 slabs, then served read-only by each run on a fresh process. Every run: 16 clients heat the namespace until
+the build starts (60 s), then the scenario load runs. Times are from the build's start.
+
+Quiet: no queries after the build starts. 4 q/s: one open-loop strong ANN client. Saturated: the 16
+clients keep going, measured over the 150 s after the build starts (main's build does not finish under saturation:
+idle-priority workers starve, as in GB1 and RC2). "Usable" is the status endpoint's `calibration.usable`
+(first-pass graph built and calibrated by the replay of 3,452 stored queries, which takes about 17-20 s in both arms).
+Each scenario ran main, GB2, GB2, main where the table has two runs per arm (4 q/s: GB2, GB2, main after main's first
+run; saturated: GB2, GB2, main, main). The quiet GB2 runs used a build whose pass 2 batch was five points (a
+placeholder per-point cost) instead of the shipped two, and every GB2 run used a closing-prune estimate of 20 us (13
+rows a batch) instead of the shipped 7 us (37 rows), which I measured afterwards from `g41_build`. Both are batch
+sizes only; the helper latency bound they set is looser for pass 2 in the quiet runs and tighter for the prune.
+
+| Scenario | Main (runs) | GB2 (runs) | Ratio |
+|---|---|---|---:|
+| Quiet: first-pass graph built (s) | 118.1, 114.5 | 52.8, 53.1 | **2.20×** |
+| Quiet: whole build (s) | 163.4, 159.6 | 72.5, 72.8 | **2.22×** |
+| Quiet: time until usable (s) | 134.8, 127.8 | 73.2, 73.2 | **1.79×** |
+| 4 q/s: first-pass graph built (s) | 113.5, 114.2 | 54.2, 53.5 | **2.11×** |
+| 4 q/s: whole build (s) | 157.8, 158.9 | 73.7, 73.5 | **2.15×** |
+| 4 q/s: time until usable (s) | 125.1, 126.8 | 69.0, 74.3 | **1.76×** |
+| 4 q/s: p90 before the first graph (ms) | 2.80, 2.85 | 2.85, 2.99 | 1.03× |
+| 4 q/s: p99 before the first graph (ms) | 3.44, 3.17 | 3.23, 3.29 | 0.99× |
+| 4 q/s: p90 over the whole build (ms) | 2.78, 2.78 | 2.83, 3.06 | 1.06× |
+| 16 clients, 150 s window: q/s | 3,180, 3,144 | 3,151, 3,126 | 0.993× |
+| 16 clients, 150 s window: p99 (ms) | 7.87, 7.88 | 8.18, 8.28 | 1.045× |
+| 2 CPUs: first-pass graph built (s) | 115.5, 115.9 | 114.4, 114.7 | 0.99× |
+| 2 CPUs: whole build (s) | 164.5, 164.9 | 168.5, 166.1 | 1.02× |
+
+The bar (time until usable at least 1.4× faster, quiet and at 4 q/s) is met: 1.79× and 1.76×. Usable lags the
+graph by the 17-20 s calibration replay, which this round did not touch (the build itself is 2.1-2.2× faster).
+The first-pass graph, which is what serves while the second pass runs, arrives in 53 s instead of 114 s.
+
+- **p90 at 4 q/s: 1.03× main** before the first graph (bar 1.2×), 1.06× over the whole build. Helpers park within a
+  batch of at most one pass-1 point (about 200 us) and leave one core clear.
+- **Saturated: q/s 0.993×** (bar 0.97×). p99 is 4.5% higher in two runs each, 8.18 and 8.28 ms against 7.87 and
+  7.88. That is not the helpers: a GB2 binary built with helpers turned off (same crew code and batches, no spare
+  cores) measured 8.47 and 7.93 ms, the same spread. A 16-client closed loop leaves the server idle moments, and
+  p99 moves by about 0.5 ms between identical runs. The pass 1 and pass 2 constants were not tuned on it.
+- **2 CPUs (no helpers possible): no slower within noise on the first pass** (0.99×); the second pass runs 3-5 s
+  longer (51.2 and 54.0 s against 48.8 and 48.8 s), so the whole build is 1.6% slower. I did not find the cause:
+  the path is the same pool with batches of 16 points instead of one rayon task per point. The usable times at
+  2 CPUs (139 and 140 s main, 151 and 168 s GB2) depend on whether the calibration replay finished before the final
+  swap, and are not a build difference.
+- **Recall.** Server recall@10 over 500 queries (default calibration) matched when the same graph served:
+  0.9628 and 0.9638 (main) against 0.9628 and 0.9632 (GB2) in the quiet runs at calibrated `ef` 75, and 0.9662 and
+  0.9664 against 0.9650 at `ef` 60 in the 4 q/s runs. One GB2 4 q/s run swapped in the finished second-pass graph
+  in time (0.9798 at `ef` 75; its log says "swapped for the finished graph"), while main's quiet run logged that the
+  finished graph did not earn its effort and the first-pass graph kept serving. That is which graph serves, not
+  graph quality.
+- **At a fixed `ef`, concurrency costs a little recall.** `g41_build` with the same plan on the same 1M rows and 500
+  exact-truth queries, built in process (rayon with two threads; then plain threads claiming the same latency-sized
+  batches without parking), recall@10 at `ef` 48 / 60 / 75 / 100:
+
+  | Builders | `ef` 48 | `ef` 60 | `ef` 75 | `ef` 100 | Build wall |
+  |---|---:|---:|---:|---:|---:|
+  | Rayon, 2 threads (main's path), two builds | 0.9804, 0.9780 | 0.9854, 0.9838 | 0.9882, 0.9868 | 0.9896, 0.9894 | 161.3, 159.7 s |
+  | Claim crew, 2 threads | 0.9798 | 0.9836 | 0.9848 | 0.9868 | 159.5 s |
+  | Claim crew, 5 threads, two builds | 0.9732, 0.9688 | 0.9788, 0.9774 | 0.9838, 0.9820 | 0.9878, 0.9836 | 67.2, 67.2 s |
+  | Claim crew, 7 threads, two builds | 0.9694, 0.9748 | 0.9756, 0.9814 | 0.9814, 0.9834 | 0.9832, 0.9864 | 50.5, 50.4 s |
+
+  The loss at five to seven builders is 0.004 to 0.007 at `ef` 75 and below, about twice the spread between two
+  builds of the same arm. The server's calibration picks the effort that reaches the target, so what changes is
+  at most a few more scores per query at the same recall. The cause is not established (the two-thread claim crew
+  is already 0.003 under rayon, which concurrency alone would not explain; in-order claiming is another difference
+  from rayon's split ranges). Queries per second in that table are not comparable (the serve threads were
+  different from the build's).
+
+**Where the time went.** The CPU per point is about the same on every crew (pass 1 218 us a point on two rayon
+threads, 226 on seven; pass 2 87 us, 91 on seven, the closing prune apart). On the server, five threads against two built
+2.2× faster (2.5× the threads). With seven builders on eight cores pass 1 took
+32.7 s against 110.4 s on two (3.4× from 3.5× the threads).
+
+**Known gaps.** The 150 s window is the only saturated measurement (no completed build under saturation, for
+either arm). One server size (six cores); on a 16-core host the cap is not "six workers" any more, it is every core
+but one while queries are absent, and the fixed-`ef` recall loss was measured only up to seven builders. Raw
+outputs were deleted with the host; the numbers above are copied from them.
