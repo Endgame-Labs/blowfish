@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-07
+
+- **v0.1.149: compact write parsing and a bounded write reserve (SF7).** v2 write rows and columns now deserialize straight into compact typed values, so a write's parse peak fell from about 16.5 to about 3.2 times its decoded size, with stored rows, inferred schemas, WAL bytes, and error responses unchanged. Fully received write bodies then wait in FIFO order for a shared parse and commit reserve sized by `max_unindexed_bytes`, and keep their charge through durable commit; a write larger than the reserve takes it whole at the head of the queue. Receiving is uncharged, bounded by the 512 MiB limit, and 60 seconds of upload silence returns 408. Namespace writes never get a 429 from this reserve. Paired on one c7a.2xlarge: 1 MB batches 0.99x and 10 MB batches 1.05x main's throughput; sixteen concurrent 50 MB writes used 44 percent less peak memory (1,493 vs 2,661 MiB) and took 1.6 times as long, all accepted first time. Round RC1 (notes only) found an all-core recluster pool 1.3 times faster when quiet but 14 to 27 percent slower under saturating load.
+
 ## 2026-12-06
 
 - **v0.1.148: eventual queries during bulk ingest no longer reset the writer (TQ1).** An eventual query over a tail larger than its scan cap used to replace the writer's resident state with a capped replay under the state lock, which blocked commits and made every later commit replay from storage. Now it reads a capped view: either derived from the resident tail when the later WAL entries only add new rows, or replayed and cached in the decoded cache, charged only for what it owns. Strong reads are unchanged. Round IG1 found queries during a 1M-row NQ load at about 770 ms p50, bound by this replay; with the change, eventual p50 runs 9 to 13 times faster, p90 45 percent lower, and ingest 2.5 to 2.8 times faster. A seeded differential test compares resident-derived views with bounded replay. Round BM7 (notes only) found batched small-term scoring cut instructions but not Graviton q/s.
