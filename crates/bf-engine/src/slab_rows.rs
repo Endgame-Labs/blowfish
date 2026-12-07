@@ -130,14 +130,18 @@ async fn rebuild(
     ))
 }
 
+/// The sparse resident bytes of `member` (CPU work: callers off the runtime's workers).
+pub(crate) fn encode(member: &Membership) -> Result<Vec<u8>, ApiError> {
+    member.encode_sparse().map_err(segment::index_error)
+}
+
 /// Concurrent builders in one namespace write identical bytes for one immutable ANN object.
 pub(crate) async fn write(
     store: &Storage,
     ns: &str,
     ann: &SegmentFile,
-    member: &Membership,
+    bytes: Vec<u8>,
 ) -> Result<SegmentFile, ApiError> {
-    let bytes = member.encode_sparse().map_err(segment::index_error)?;
     let len = bytes.len() as u64;
     let file = SegmentFile {
         key: key(ns, ann)?,
@@ -219,7 +223,7 @@ pub(crate) async fn ensure(
                 continue;
             }
             let member = rebuild(store, slab, attr, "backfill").await?;
-            let file = write(store, ns, ann, &member).await?;
+            let file = write(store, ns, ann, encode(&member)?).await?;
             if let Some(old) = slab.files.insert(role(attr), file)
                 && old.key != slab.files[&role(attr)].key
             {

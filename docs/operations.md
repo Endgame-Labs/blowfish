@@ -529,6 +529,12 @@ deletion. Do not manually delete fences, renumber WAL objects, or apply lifecycl
 objects. Keep all deployment objects together when moving between buckets or prefixes. A backend
 with working conditional writes uses the same logical format as a single-writer backend.
 
+Large objects upload as multipart uploads, and blowfish aborts one when its upload fails or is cut
+off (a shutdown, for example). A crash can still leave an incomplete upload that garbage collection
+cannot see, and S3 bills for its parts. As a backstop, add a bucket lifecycle rule with
+`AbortIncompleteMultipartUpload` (`DaysAfterInitiation` of 2 or more), which never touches a live
+object.
+
 ## Health, status, and metrics
 
 `GET /` returns `200 OK` with a JSON `{"status": ...}` body. It is a process-level healthcheck, not a live bucket probe, and

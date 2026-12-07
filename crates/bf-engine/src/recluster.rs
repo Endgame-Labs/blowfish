@@ -540,8 +540,8 @@ impl Engine {
         let mut rows_left = present.len() as u64;
         let uploads = Arc::new(tokio::sync::Mutex::new(Vec::<Segment>::new()));
         // Uploads run beside the next slab's encoding, as many as the slab memory budget holds.
-        let budget = max as u64 * SLAB_ROW_BYTES;
         let blob_row = (width + dims.next_power_of_two() / 8 + CODE_ROW_OVERHEAD) as u64;
+        let budget = SlabBudget::new(max as u64, blob_row);
         let mut in_flight = 0u64;
         let mut pending = tokio::task::JoinSet::<Result<u64, ApiError>>::new();
         let emitted: Result<(), ApiError> = async {
@@ -562,13 +562,17 @@ impl Engine {
                 // Between slabs, let a queued flush or compaction run first.
                 job.pause().await;
                 let staging = prestage.is_some();
-                // The per-row budget counts a slab's rows, its blob, and the previous slab's blob.
-                // A slab in flight holds two blob-sized buffers at most (its rows and the blob
-                // laid out from them, then the blob and its container), so hold this slab back
-                // until those of the slabs still in flight, with its own, fit the budget.
-                let build_bytes = u64::from(rows_n) * SLAB_ROW_BYTES.saturating_sub(blob_row);
+                // Uploads that already finished free their share, and one that failed stops the
+                // build now, before the rest of the slabs are encoded.
+                while let Some(done) = pending.try_join_next() {
+                    in_flight -= done.map_err(segment::index_error)??;
+                }
+                // A slab in flight holds its rows and the blob laid out from them, then the
+                // blob and its container (see `SlabBudget`): hold this slab back until the
+                // uploads in flight leave room for it, except that one upload never holds it.
+                let build_bytes = budget.build(rows_n);
                 let waiting = Stage::new("upload_wait");
-                while in_flight + build_bytes > budget
+                while budget.must_wait(in_flight, pending.len(), build_bytes)
                     && let Some(done) = pending.join_next().await
                 {
                     in_flight -= done.map_err(segment::index_error)??;
@@ -605,7 +609,7 @@ impl Engine {
                     uploads.clone(),
                     prestage.as_ref().map(|p| p.writer()),
                 );
-                let charge = u64::from(rows_n) * 2 * blob_row;
+                let charge = budget.upload(rows_n);
                 in_flight += charge;
                 pending.spawn(async move {
                     // The layout and the container run on the build pool, beside the next slab's
@@ -626,6 +630,25 @@ impl Engine {
                     })
                     .await??;
                     #[cfg(test)]
+                    {
+                        let gate = HOLD_UPLOADS
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some((held, permits, arrived)) = gate
+                            && held == ns2
+                        {
+                            arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ = permits.acquire().await;
+                        }
+                        let panicking = PANIC_UPLOAD
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                            .is_some_and(|(p, at)| *p == ns2 && *at == n);
+                        assert!(!panicking, "injected upload panic");
+                    }
+                    #[cfg(test)]
                     if FAIL_UPLOAD
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -638,11 +661,14 @@ impl Engine {
                     let prefix = format!("ns/{ns2}/slabs/{id2}");
                     let key = format!("{prefix}/ann.{}.bfa", uuid::Uuid::new_v4());
                     let blob = bytes::Bytes::from(blob);
-                    let member = bf_vector::Index::open_with_metadata_len(blob.clone(), meta)
+                    let index = bf_vector::Index::open_with_metadata_len(blob.clone(), meta)
                         .await
-                        .map_err(segment::index_error)?
-                        .membership()
                         .map_err(segment::index_error)?;
+                    // The row map is CPU work: it runs on the build pool, not a runtime worker.
+                    let rows_bytes = on_pool(move || {
+                        crate::slab_rows::encode(&index.membership().map_err(segment::index_error)?)
+                    })
+                    .await??;
                     let put = segment::put_bytes(&store2, key.clone(), blob.clone(), meta);
                     let ann = match (&prestage2, lens) {
                         (Some(pre), lens) if lens.0 > 0 => {
@@ -653,7 +679,7 @@ impl Engine {
                         _ => put.await?,
                     };
                     let mut files = std::collections::BTreeMap::new();
-                    let rows = crate::slab_rows::write(&store2, &ns2, &ann, &member).await?;
+                    let rows = crate::slab_rows::write(&store2, &ns2, &ann, rows_bytes).await?;
                     files.insert(crate::slab_rows::role(&attr2), rows);
                     files.insert(format!("annv2:{attr2}"), ann);
                     uploads2.lock().await.push(Segment {
@@ -1703,9 +1729,63 @@ fn assign_leaves(
     Some(jobs)
 }
 
+/// How much slab memory a build lets its encodings and uploads hold at once.
+///
+/// Per row, a slab being encoded holds its packed rows, the encoded blob, and the blob laid out
+/// from it: the reference [`SLAB_ROW_BYTES`] (1,024 dimensions in f16, a 2,224-byte blob row)
+/// scaled by this build's own blob row, so wider rows count for more and narrower for less, and
+/// never saturate. An upload in flight holds the blob and its container: two blob rows. The
+/// budget is `max_slab_rows` of the (scaled) reference rows. Whatever the budget, one upload
+/// in flight never holds back the next slab's encoding: that is the overlap main always had,
+/// and a floor at full-size slabs, where an upload's two blobs and an encoding together
+/// exceed the budget.
+struct SlabBudget {
+    max: u64,
+    blob_row: u64,
+    row_bytes: u64,
+}
+impl SlabBudget {
+    /// The blob row of the reference width of [`SLAB_ROW_BYTES`].
+    const REFERENCE_BLOB_ROW: u64 = 2_224;
+    fn new(max_slab_rows: u64, blob_row: u64) -> Self {
+        let row_bytes = (SLAB_ROW_BYTES * blob_row).div_ceil(Self::REFERENCE_BLOB_ROW);
+        Self {
+            max: max_slab_rows,
+            blob_row,
+            row_bytes,
+        }
+    }
+    /// Bytes a slab of `rows` rows holds while it is encoded (before its upload is charged).
+    fn build(&self, rows: u32) -> u64 {
+        u64::from(rows) * self.row_bytes.saturating_sub(self.blob_row)
+    }
+    /// Bytes its upload holds once it is spawned.
+    fn upload(&self, rows: u32) -> u64 {
+        u64::from(rows) * 2 * self.blob_row
+    }
+    /// Whether the next slab (needing `build_bytes`) waits for an upload to finish, with
+    /// `in_flight` bytes held by `uploads` unfinished uploads.
+    fn must_wait(&self, in_flight: u64, uploads: usize, build_bytes: u64) -> bool {
+        uploads > 1 && in_flight + build_bytes > self.max * self.row_bytes
+    }
+}
+
 /// A test makes the upload of one slab (by position) of one namespace's build fail.
 #[cfg(test)]
 static FAIL_UPLOAD: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+/// A test makes the upload task of one slab of one namespace's build panic.
+#[cfg(test)]
+static PANIC_UPLOAD: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+/// A test holds every upload task of one namespace's build before its first request, counting
+/// those that arrived. The `Arc` is cloned into each held task, so its count shows which live.
+#[cfg(test)]
+type UploadGate = (
+    String,
+    Arc<tokio::sync::Semaphore>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+#[cfg(test)]
+static HOLD_UPLOADS: std::sync::Mutex<Option<UploadGate>> = std::sync::Mutex::new(None);
 
 // A test observes only its own foreground build. Other reclusters can finish between
 // copying this spill and publishing its tier, so a process-global counter races them.
@@ -2182,6 +2262,9 @@ mod pipeline_tests {
     use bf_types::WriteRequest;
     use serde_json::json;
 
+    /// The upload hooks are process-global: the tests that set them take turns.
+    static HOOKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn vector(id: usize) -> Vec<f32> {
         (0..64)
             .map(|d| ((id * 7919 + d * 104729) as f64).sin() as f32)
@@ -2260,6 +2343,7 @@ mod pipeline_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_upload_publishes_nothing_and_a_retry_succeeds() {
+        let _hooks = HOOKS.lock().await;
         let ns = "pipeline_fail";
         let (e, store) = setup(ns).await;
         let manifests = |keys: &[String]| keys.iter().filter(|k| k.contains("/manifest/")).count();
@@ -2293,6 +2377,144 @@ mod pipeline_tests {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             assert_eq!(keys(&store).await, settled, "after {wait} ms");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicking_upload_fails_the_build_and_publishes_nothing() {
+        let _hooks = HOOKS.lock().await;
+        let ns = "pipeline_panic";
+        let (e, store) = setup(ns).await;
+        let manifests = |keys: &[String]| keys.iter().filter(|k| k.contains("/manifest/")).count();
+        let before = manifests(&keys(&store).await);
+        *PANIC_UPLOAD.lock().unwrap() = Some((ns.to_string(), 1));
+        let failed = recluster(&e, ns, 3000).await;
+        *PANIC_UPLOAD.lock().unwrap() = None;
+        assert!(failed.is_err(), "the build must fail with its upload");
+        let after = keys(&store).await;
+        assert_eq!(manifests(&after), before);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(keys(&store).await, after, "no upload outlives the build");
+        recluster(&e, ns, 3000).await.expect("the retry installs");
+    }
+
+    /// Hold the uploads of `ns` at their gate, run the build, and return once `want` uploads
+    /// have arrived (or the wait times out): the gate, and the build's task.
+    async fn held_build(
+        e: Engine,
+        ns: &str,
+        want: usize,
+    ) -> (UploadGate, tokio::task::JoinHandle<()>, usize) {
+        let gate: UploadGate = (
+            ns.to_string(),
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        *HOLD_UPLOADS.lock().unwrap() = Some(gate.clone());
+        let name = ns.to_string();
+        let build = tokio::spawn(async move {
+            let _ = recluster(&e, &name, 3000).await;
+        });
+        for _ in 0..600 {
+            if gate.2.load(std::sync::atomic::Ordering::SeqCst) >= want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let arrived = gate.2.load(std::sync::atomic::Ordering::SeqCst);
+        *HOLD_UPLOADS.lock().unwrap() = None;
+        (gate, build, arrived)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_slab_encodes_while_the_previous_upload_is_held() {
+        let _hooks = HOOKS.lock().await;
+        // Slabs fill `max_slab_rows`, where one upload and the next encoding together exceed
+        // the memory budget: the next slab still encodes and reaches its upload.
+        let ns = "pipeline_overlap";
+        let (e, _store) = setup(ns).await;
+        let (gate, build, arrived) = held_build(e, ns, 2).await;
+        assert!(arrived >= 2, "only {arrived} slab(s) reached an upload");
+        gate.1.add_permits(1 << 20);
+        build.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_cuts_off_the_uploads_in_flight() {
+        let _hooks = HOOKS.lock().await;
+        let ns = "pipeline_cut";
+        let (e, store) = setup(ns).await;
+        let (gate, build, arrived) = held_build(e, ns, 1).await;
+        assert!(arrived >= 1, "no upload was in flight");
+        let before = keys(&store).await;
+        // Dropping the build (a shutdown) drops its upload tasks, each holding the gate.
+        build.abort();
+        let _ = build.await;
+        for _ in 0..200 {
+            if Arc::strong_count(&gate.2) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&gate.2),
+            1,
+            "an upload task is still alive"
+        );
+        gate.1.add_permits(1 << 20);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(keys(&store).await, before, "a cut-off upload still wrote");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_failure_stops_the_build_before_every_slab_is_encoded() {
+        let _hooks = HOOKS.lock().await;
+        // The first upload fails at once while the held build would otherwise encode them all:
+        // the loop must notice and stop, so fewer uploads arrive than the build has slabs.
+        let ns = "pipeline_early";
+        let (e, _store) = setup(ns).await;
+        let probe = recluster(&e, "pipeline_early", 600).await.unwrap();
+        assert!(probe.slabs >= 4, "{} slabs", probe.slabs);
+        let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        *HOLD_UPLOADS.lock().unwrap() = Some((
+            ns.to_string(),
+            Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+            arrived.clone(),
+        ));
+        *FAIL_UPLOAD.lock().unwrap() = Some((ns.to_string(), 0));
+        let failed = recluster(&e, ns, 600).await;
+        *FAIL_UPLOAD.lock().unwrap() = None;
+        *HOLD_UPLOADS.lock().unwrap() = None;
+        assert!(failed.is_err());
+        let arrived = arrived.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(arrived < probe.slabs, "{arrived} of {} slabs", probe.slabs);
+    }
+
+    #[test]
+    fn one_upload_never_holds_back_the_next_encoding_at_any_width() {
+        // 700,000-row slabs at 1,024 dimensions in f16, and at 4,096 and 8,192 in f32 (the
+        // reference row's build charge saturated to zero past about 3,000 f32 dimensions).
+        for (dims, bytes) in [(1_024u64, 2u64), (4_096, 4), (8_192, 4)] {
+            let width = dims * bytes;
+            let blob_row = width + dims.next_power_of_two() / 8 + CODE_ROW_OVERHEAD as u64;
+            let max = 700_000u32;
+            let budget = SlabBudget::new(u64::from(max), blob_row);
+            let build = budget.build(max);
+            assert!(build > 0, "{dims} dims: encoding memory goes uncounted");
+            assert!(
+                build >= u64::from(max) * width,
+                "{dims} dims: rows not counted"
+            );
+            let upload = budget.upload(max);
+            assert!(!budget.must_wait(upload, 1, build), "{dims} dims");
+            // A second upload in flight, on top of the first, does hold it back.
+            assert!(budget.must_wait(2 * upload, 2, build), "{dims} dims");
+            // And with no uploads at all there is nothing to wait for.
+            assert!(!budget.must_wait(0, 0, build));
+        }
+        // At the reference width the numbers are the ones the budget always used.
+        let budget = SlabBudget::new(1, 2_224);
+        assert_eq!(budget.build(1), 9_776);
+        assert_eq!(budget.upload(1), 4_448);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

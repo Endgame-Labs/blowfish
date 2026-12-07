@@ -230,7 +230,7 @@ async fn rewrite(
         .map_err(segment::index_error)?;
     let key = format!("ns/{ns}/slabs/{id}/ann.{}.bfa", uuid::Uuid::new_v4());
     let new_ann = segment::put_bytes(store, key, blob, repacked.metadata_len).await?;
-    let rows = slab_rows::write(store, ns, &new_ann, &member).await?;
+    let rows = slab_rows::write(store, ns, &new_ann, slab_rows::encode(&member)?).await?;
     let mut out = slab;
     out.row_count = repacked.rows;
     out.files.insert(slab_rows::role(attr), rows);

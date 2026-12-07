@@ -178,6 +178,31 @@ struct Heartbeat {
     writer: String,
     updated_at: DateTime<Utc>,
 }
+/// A multipart upload that aborts itself when dropped unfinished (an error, or a cancelled
+/// caller), so no incomplete upload is left behind where garbage collection cannot see it.
+struct AbortOnDrop(Option<object_store::WriteMultipart>);
+impl AbortOnDrop {
+    fn writer(&mut self) -> &mut object_store::WriteMultipart {
+        self.0.as_mut().expect("writer is present until finished")
+    }
+    async fn abort(&mut self) {
+        if let Some(writer) = self.0.take() {
+            let _ = writer.abort().await;
+        }
+    }
+}
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = writer.abort().await;
+            });
+        }
+    }
+}
+
 impl Storage {
     /// The block cache's memory budget in bytes, and the directory of its disk tier when it has
     /// one (background jobs size themselves around the first and put scratch files in the second).
@@ -806,31 +831,39 @@ impl Storage {
         let path = self.path(key);
         self.prepare_local(&path).await?;
         let upload = self.0.backend.put_multipart(&path).await?;
-        let mut writer = object_store::WriteMultipart::new_with_chunk_size(upload, part);
+        let mut guard = AbortOnDrop(Some(object_store::WriteMultipart::new_with_chunk_size(
+            upload, part,
+        )));
         let mut header = Vec::with_capacity(HEADER);
         header.extend_from_slice(MAGIC);
         header.extend_from_slice(Uuid::new_v4().as_bytes());
-        writer.put(header.into());
+        guard.writer().put(header.into());
         let mut offset = 0;
-        let result = async {
-            while offset < value.len() {
-                writer.wait_for_capacity(8).await?;
-                let end = (offset + part).min(value.len());
-                writer.put(value.slice(offset..end));
-                offset = end;
+        while offset < value.len() {
+            if let Err(e) = guard.writer().wait_for_capacity(8).await {
+                guard.abort().await;
+                return Err(e.into());
             }
-            Ok::<_, object_store::Error>(())
+            let end = (offset + part).min(value.len());
+            guard.writer().put(value.slice(offset..end));
+            offset = end;
         }
-        .await;
-        match result {
-            Ok(()) => {
-                writer.finish().await?;
+        if let Err(e) = guard.writer().wait_for_capacity(0).await {
+            guard.abort().await;
+            return Err(e.into());
+        }
+        // The completing request runs detached, so a caller cancelled in this last step leaves
+        // a finished object (under a key nobody else uses) rather than an open multipart upload.
+        let writer = guard.0.take().expect("writer is present until finished");
+        match tokio::spawn(writer.finish()).await {
+            Ok(result) => {
+                result?;
                 Ok(CreateResult::Created)
             }
-            Err(e) => {
-                let _ = writer.abort().await;
-                Err(e.into())
-            }
+            Err(e) => Err(Error::from(object_store::Error::Generic {
+                store: "blowfish",
+                source: Box::new(e),
+            })),
         }
     }
     /// Create with a caller-retained identity. A retry of an already committed put succeeds.
@@ -1366,5 +1399,150 @@ mod warm_start_tests {
             "all warming HEADs were issued during the 300 ms format check"
         );
         drop(store);
+    }
+}
+
+#[cfg(test)]
+mod multipart_abort_tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, MultipartUpload, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult, Result as StoreResult, UploadPart,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    /// An in-memory store whose multipart parts never finish (or fail), counting aborts.
+    #[derive(Debug)]
+    struct Parts {
+        inner: object_store::memory::InMemory,
+        fail: bool,
+        aborts: Arc<AtomicUsize>,
+    }
+    impl std::fmt::Display for Parts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("parts store")
+        }
+    }
+    #[derive(Debug)]
+    struct Upload {
+        fail: bool,
+        aborts: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl MultipartUpload for Upload {
+        fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+            let fail = self.fail;
+            Box::pin(async move {
+                if fail {
+                    Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "injected part failure".into(),
+                    })
+                } else {
+                    std::future::pending().await
+                }
+            })
+        }
+        async fn complete(&mut self) -> StoreResult<PutResult> {
+            unreachable!("no part completes")
+        }
+        async fn abort(&mut self) -> StoreResult<()> {
+            self.aborts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for Parts {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
+            self.inner.put_opts(path, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            _path: &Path,
+            _opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            Ok(Box::new(Upload {
+                fail: self.fail,
+                aborts: self.aborts.clone(),
+            }))
+        }
+        async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+            self.inner.get_opts(path, opts).await
+        }
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, StoreResult<Path>>,
+        ) -> BoxStream<'static, StoreResult<Path>> {
+            self.inner.delete_stream(paths)
+        }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+    use object_store::{ListResult, ObjectMeta};
+
+    async fn store(fail: bool) -> (Storage, Arc<AtomicUsize>) {
+        let aborts = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(Parts {
+            inner: object_store::memory::InMemory::new(),
+            fail,
+            aborts: aborts.clone(),
+        });
+        let store = Storage::from_backend(backend, Path::from("p"), false, false)
+            .await
+            .unwrap();
+        (store, aborts)
+    }
+    async fn wait_for(aborts: &AtomicUsize) {
+        for _ in 0..200 {
+            if aborts.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    /// 12 parts of 5 MiB: more than the eight in flight the writer allows.
+    const VALUE: usize = 60 << 20;
+
+    #[tokio::test]
+    async fn a_failed_part_aborts_the_multipart_upload() {
+        let (store, aborts) = store(true).await;
+        assert!(
+            store
+                .create_unique_sized("ns/a/seg", vec![1u8; VALUE], 1, 5 << 20)
+                .await
+                .is_err()
+        );
+        wait_for(&aborts).await;
+        assert_eq!(aborts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_upload_aborts_the_multipart_upload() {
+        let (store, aborts) = store(false).await;
+        let task = tokio::spawn(async move {
+            store
+                .create_unique_sized("ns/a/seg", vec![1u8; VALUE], 1, 5 << 20)
+                .await
+        });
+        // The parts never finish, so the upload is stuck in flight; cancel it there.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(aborts.load(Ordering::SeqCst), 0);
+        task.abort();
+        let _ = task.await;
+        wait_for(&aborts).await;
+        assert_eq!(aborts.load(Ordering::SeqCst), 1);
     }
 }

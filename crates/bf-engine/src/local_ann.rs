@@ -2792,10 +2792,21 @@ struct PreInner {
     taken: AtomicBool,
     /// Bytes per row a stage's codes will need, to keep room for the slabs still to come.
     code_row_bytes: u64,
-    /// One slab's local copy is written at a time: it compresses and syncs on a blocking thread,
-    /// outside the build's pool and its elastic phases, so slabs that upload together must not
-    /// also take a thread each from the queries.
-    turn: Arc<tokio::sync::Semaphore>,
+    /// One slab's local copy is written at a time, in source order: it compresses and syncs on a
+    /// blocking thread, outside the build's pool and its elastic phases, so slabs that upload
+    /// together must not also take a thread each from the queries, and the cap's room for
+    /// `rows_after` (which counts the slabs after this one) assumes the slabs go in order.
+    turns: tokio::sync::watch::Sender<Turns>,
+    /// The next ticket [`Prestage::writer`] hands out.
+    tickets: AtomicU64,
+}
+/// Whose turn it is to write a local copy.
+#[derive(Default)]
+struct Turns {
+    /// Every ticket below this one is finished.
+    next: u64,
+    /// Finished tickets above `next`.
+    done: std::collections::BTreeSet<u64>,
 }
 impl Drop for PreInner {
     fn drop(&mut self) {
@@ -2913,9 +2924,14 @@ impl PrestageWriter {
     ) -> Result<bf_wal::SegmentFile, E> {
         let pre = self.0.clone();
         let (path, name) = (pre.dir.clone(), source_name(key));
-        let local = async {
+        let local_write = async {
             let pre = pre.clone();
-            let _turn = pre.turn.clone().acquire_owned().await.ok()?;
+            // In source order: wait until every earlier slab's upload is done with its turn.
+            pre.turns
+                .subscribe()
+                .wait_for(|t| t.next >= self.1)
+                .await
+                .ok()?;
             tokio::task::spawn_blocking(move || {
                 let code_len = code_len.min(bytes.len() as u64);
                 let vector_len = vector_len.min(bytes.len() as u64);
@@ -2961,6 +2977,12 @@ impl PrestageWriter {
             .map_err(|error| tracing::debug!(%error, "prestage write failed"))
             .ok()?
         };
+        let local = async {
+            let written = local_write.await;
+            // The next slab's copy may be written now, while this upload carries on.
+            self.finish_turn();
+            written
+        };
         let (uploaded, local) = futures::future::join(upload, local).await;
         let file = uploaded?;
         if let Some((handle, crc, encoded, len)) = local
@@ -2988,13 +3010,37 @@ pub(crate) const CODE_ROW_OVERHEAD: usize = 48;
 /// The bytes are inert until [`Prestage::activate`] follows the manifest commit, and are
 /// discarded if the handle is dropped first (a failed commit, an error, or a shutdown).
 pub(crate) struct Prestage(Arc<PreInner>);
-/// The part of a [`Prestage`] a slab upload task holds.
-#[derive(Clone)]
-pub(crate) struct PrestageWriter(Arc<PreInner>);
+/// The part of a [`Prestage`] a slab upload task holds: one slab's place in line, which it gives
+/// up when dropped, whether or not it ever wrote.
+pub(crate) struct PrestageWriter(Arc<PreInner>, u64);
+impl PrestageWriter {
+    /// Hand the turn on (again and again is harmless).
+    fn finish_turn(&self) {
+        let ticket = self.1;
+        self.0.turns.send_if_modified(|t| {
+            if ticket < t.next || !t.done.insert(ticket) {
+                return false;
+            }
+            while t.done.remove(&t.next) {
+                t.next += 1;
+            }
+            true
+        });
+    }
+}
+impl Drop for PrestageWriter {
+    fn drop(&mut self) {
+        self.finish_turn();
+    }
+}
 impl Prestage {
-    /// A cloneable writer for upload tasks.
+    /// A writer for the next slab's upload task. Call it in source order: writers take their
+    /// turns in the order they were made.
     pub(crate) fn writer(&self) -> PrestageWriter {
-        PrestageWriter(self.0.clone())
+        PrestageWriter(
+            self.0.clone(),
+            self.0.tickets.fetch_add(1, Ordering::Relaxed),
+        )
     }
     /// Start staging for a build over vectors of `dims` dimensions, or `None` when this
     /// node has no staging area, or `BF_PRESTAGE=0` switches the feature off.
@@ -3027,7 +3073,8 @@ impl Prestage {
             active: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             code_row_bytes: (dims.next_power_of_two() / 8 + CODE_ROW_OVERHEAD) as u64,
-            turn: Arc::new(tokio::sync::Semaphore::new(1)),
+            turns: tokio::sync::watch::Sender::new(Turns::default()),
+            tickets: AtomicU64::new(0),
         })))
     }
     /// Register the finished tier. Its bytes stay inert until [`Prestage::activate`].
