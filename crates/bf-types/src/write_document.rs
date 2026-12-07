@@ -29,7 +29,10 @@ pub struct WriteDocument(InputDocument);
 #[derive(Debug, Clone)]
 enum InputDocument {
     Json(Document),
-    Packed(Vec<u8>),
+    Packed {
+        bytes: Vec<u8>,
+        estimated_bytes: usize,
+    },
 }
 
 impl From<Document> for WriteDocument {
@@ -40,20 +43,82 @@ impl From<Document> for WriteDocument {
 
 impl<'de> Deserialize<'de> for WriteDocument {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut bytes = Vec::with_capacity(64);
-        deserializer.deserialize_map(Pack(&mut bytes))?;
-        Ok(Self(InputDocument::Packed(bytes)))
+        let mut bytes = Vec::with_capacity(32);
+        let mut estimated_bytes = 0;
+        deserializer.deserialize_map(Pack {
+            bytes: &mut bytes,
+            estimated_bytes: &mut estimated_bytes,
+        })?;
+        Ok(Self(InputDocument::Packed {
+            bytes,
+            estimated_bytes: usize::try_from(estimated_bytes).unwrap_or(usize::MAX),
+        }))
     }
 }
 
-struct Pack<'a>(&'a mut Vec<u8>);
+struct Pack<'a> {
+    bytes: &'a mut Vec<u8>,
+    estimated_bytes: &'a mut u64,
+}
+
+/// The JSON map counts only the last value at each key. Keep offsets inline for
+/// the usual small row, and switch to a map when a document has many attributes.
+#[derive(Default)]
+struct FieldWeights {
+    inline: [(usize, u64); 4],
+    len: usize,
+    map: Option<BTreeMap<Vec<u8>, u64>>,
+}
+
+impl FieldWeights {
+    fn previous(&mut self, bytes: &[u8], offset: usize, weight: u64) -> u64 {
+        let name_at = |offset| {
+            let mut rest = &bytes[offset..];
+            let len = read_u32(&mut rest);
+            take(&mut rest, len)
+        };
+        let name = name_at(offset);
+        if let Some(map) = &mut self.map {
+            return map.insert(name.to_vec(), weight).unwrap_or_default();
+        }
+        for (old_offset, old_weight) in &mut self.inline[..self.len] {
+            if name_at(*old_offset) == name {
+                return std::mem::replace(old_weight, weight);
+            }
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = (offset, weight);
+            self.len += 1;
+        } else {
+            let mut map = self
+                .inline
+                .iter()
+                .map(|&(offset, weight)| (name_at(offset).to_vec(), weight))
+                .collect::<BTreeMap<_, _>>();
+            map.insert(name.to_vec(), weight);
+            self.map = Some(map);
+        }
+        0
+    }
+}
+
+fn write_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), std::num::TryFromIntError> {
+    bytes.extend_from_slice(&u32::try_from(value.len())?.to_le_bytes());
+    bytes.extend_from_slice(value.as_bytes());
+    Ok(())
+}
 
 impl Pack<'_> {
-    fn string(&mut self, value: &str) -> Result<(), std::num::TryFromIntError> {
-        self.0
-            .extend_from_slice(&u32::try_from(value.len())?.to_le_bytes());
-        self.0.extend_from_slice(value.as_bytes());
-        Ok(())
+    fn scalar(&mut self, tag: u8) {
+        *self.estimated_bytes = self.estimated_bytes.saturating_add(24);
+        self.bytes.push(tag);
+    }
+
+    fn reborrow(&mut self) -> Pack<'_> {
+        Pack {
+            bytes: self.bytes,
+            estimated_bytes: self.estimated_bytes,
+        }
     }
 
     fn container<E: serde::de::Error>(
@@ -61,13 +126,14 @@ impl Pack<'_> {
         tag: u8,
         elements: impl FnOnce(&mut Self) -> Result<u32, E>,
     ) -> Result<(), E> {
-        self.0.push(tag);
-        let header = self.0.len();
-        self.0.extend_from_slice(&[0; 8]);
+        *self.estimated_bytes = self.estimated_bytes.saturating_add(8);
+        self.bytes.push(tag);
+        let header = self.bytes.len();
+        self.bytes.extend_from_slice(&[0; 8]);
         let count = elements(&mut self)?;
-        let bytes = u32::try_from(self.0.len() - header - 8).map_err(E::custom)?;
-        self.0[header..header + 4].copy_from_slice(&bytes.to_le_bytes());
-        self.0[header + 4..header + 8].copy_from_slice(&count.to_le_bytes());
+        let bytes = u32::try_from(self.bytes.len() - header - 8).map_err(E::custom)?;
+        self.bytes[header..header + 4].copy_from_slice(&bytes.to_le_bytes());
+        self.bytes[header + 4..header + 8].copy_from_slice(&count.to_le_bytes());
         Ok(())
     }
 }
@@ -82,7 +148,7 @@ impl<'de> DeserializeSeed<'de> for Pack<'_> {
 
 /// Serde can borrow an ordinary key from the upload, or decode an escaped key into its
 /// scratch space. In either case copy it straight into the packed document.
-struct Key<'a>(&'a mut Vec<u8>);
+struct Key<'a>(Pack<'a>);
 
 impl<'de> DeserializeSeed<'de> for Key<'_> {
     type Value = ();
@@ -100,7 +166,8 @@ impl Visitor<'_> for Key<'_> {
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
-        Pack(self.0).string(value).map_err(E::custom)
+        *self.0.estimated_bytes = self.0.estimated_bytes.saturating_add(value.len() as u64);
+        write_string(self.0.bytes, value).map_err(E::custom)
     }
 }
 
@@ -111,50 +178,51 @@ impl<'de> Visitor<'de> for Pack<'_> {
         formatter.write_str("a map")
     }
 
-    fn visit_unit<E>(self) -> Result<(), E> {
-        self.0.push(NULL);
+    fn visit_unit<E>(mut self) -> Result<(), E> {
+        self.scalar(NULL);
         Ok(())
     }
 
-    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
-        self.0.push(if value { TRUE } else { FALSE });
+    fn visit_bool<E>(mut self, value: bool) -> Result<(), E> {
+        self.scalar(if value { TRUE } else { FALSE });
         Ok(())
     }
 
-    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
+    fn visit_u64<E>(mut self, value: u64) -> Result<(), E> {
         if value < u64::from(SMALL_UINT) {
-            self.0.push(SMALL_UINT + value as u8);
+            self.scalar(SMALL_UINT + value as u8);
         } else {
-            self.0.push(UINT);
-            self.0.extend_from_slice(&value.to_le_bytes());
+            self.scalar(UINT);
+            self.bytes.extend_from_slice(&value.to_le_bytes());
         }
         Ok(())
     }
 
-    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<(), E> {
+    fn visit_i64<E: serde::de::Error>(mut self, value: i64) -> Result<(), E> {
         if let Ok(unsigned) = u64::try_from(value) {
             return self.visit_u64(unsigned);
         }
-        self.0.push(INT);
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.scalar(INT);
+        self.bytes.extend_from_slice(&value.to_le_bytes());
         Ok(())
     }
 
-    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
-        self.0.push(FLOAT);
-        self.0.extend_from_slice(&value.to_le_bytes());
+    fn visit_f64<E>(mut self, value: f64) -> Result<(), E> {
+        self.scalar(FLOAT);
+        self.bytes.extend_from_slice(&value.to_le_bytes());
         Ok(())
     }
 
-    fn visit_str<E: serde::de::Error>(mut self, value: &str) -> Result<(), E> {
-        self.0.push(STRING);
-        self.string(value).map_err(E::custom)
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
+        *self.estimated_bytes = self.estimated_bytes.saturating_add(8 + value.len() as u64);
+        self.bytes.push(STRING);
+        write_string(self.bytes, value).map_err(E::custom)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         self.container(ARRAY, |out| {
             let mut count = 0;
-            while seq.next_element_seed(Pack(out.0))?.is_some() {
+            while seq.next_element_seed(out.reborrow())?.is_some() {
                 count += 1;
             }
             Ok(count)
@@ -164,8 +232,16 @@ impl<'de> Visitor<'de> for Pack<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         self.container(OBJECT, |out| {
             let mut count = 0;
-            while map.next_key_seed(Key(out.0))?.is_some() {
-                map.next_value_seed(Pack(out.0))?;
+            let mut fields = FieldWeights::default();
+            loop {
+                let offset = out.bytes.len();
+                let before = *out.estimated_bytes;
+                if map.next_key_seed(Key(out.reborrow()))?.is_none() {
+                    break;
+                }
+                map.next_value_seed(out.reborrow())?;
+                let weight = *out.estimated_bytes - before;
+                *out.estimated_bytes -= fields.previous(out.bytes, offset, weight);
                 count += 1;
             }
             Ok(count)
@@ -220,7 +296,7 @@ impl WriteDocument {
     pub fn get(&self, name: &str) -> Option<WriteValue<'_>> {
         match &self.0 {
             InputDocument::Json(doc) => doc.get(name).map(|v| WriteValue(InputValue::Json(v))),
-            InputDocument::Packed(bytes) => packed_fields(bytes)
+            InputDocument::Packed { bytes, .. } => packed_fields(bytes)
                 .filter_map(|(key, value)| (key == name).then_some(value))
                 .last(),
         }
@@ -233,7 +309,7 @@ impl WriteDocument {
                 .iter()
                 .map(|(key, value)| (key.as_str(), WriteValue(InputValue::Json(value))))
                 .collect(),
-            InputDocument::Packed(bytes) => packed_fields(bytes).collect(),
+            InputDocument::Packed { bytes, .. } => packed_fields(bytes).collect(),
         }
     }
 
@@ -243,7 +319,7 @@ impl WriteDocument {
     pub fn row(&self, schema: Option<&Schema>) -> Document {
         match &self.0 {
             InputDocument::Json(doc) => doc.clone(),
-            InputDocument::Packed(bytes) => {
+            InputDocument::Packed { bytes, .. } => {
                 let mut row = Document::new();
                 for (name, value) in packed_fields(bytes) {
                     row.insert(name.to_owned(), value.row_value(name, schema));
@@ -253,7 +329,9 @@ impl WriteDocument {
         }
     }
 
-    /// Estimate the bytes retained for batching.
+    /// Estimate document bytes in the same units as a materialized JSON request.
+    /// This preserves the engine's grouping, pacing, and prenormalization budgets.
+    /// Repeated keys contribute their final value, as in a JSON map.
     pub fn estimated_bytes(&self) -> usize {
         fn value_bytes(value: &Value) -> usize {
             match value {
@@ -273,7 +351,9 @@ impl WriteDocument {
         }
         match &self.0 {
             InputDocument::Json(doc) => document_bytes(doc),
-            InputDocument::Packed(bytes) => bytes.len(),
+            InputDocument::Packed {
+                estimated_bytes, ..
+            } => *estimated_bytes,
         }
     }
 }
@@ -451,6 +531,10 @@ mod tests {
         let packed: WriteDocument = serde_json::from_slice(data).unwrap();
         let custom_schema = serde_json::from_str(r#"{"vector":{"type":"[]int"}}"#).unwrap();
         assert_eq!(packed.row(None), plain);
+        assert_eq!(
+            packed.estimated_bytes(),
+            WriteDocument::from(plain.clone()).estimated_bytes(),
+        );
         assert_eq!(packed.row(Some(&custom_schema)), plain);
         assert_eq!(packed.get("id").unwrap().id(), Some(Id::Uint(u64::MAX)));
         let compact = packed.row(Some(&Schema::new()));
