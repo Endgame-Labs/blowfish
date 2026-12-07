@@ -822,18 +822,16 @@ pub(crate) fn score_tail(
         admit && cache.fits(state.docs.len(), vector.len(), attribute.len())
     });
     let scorer = crate::tail::Scorer::new(state.metric, vector);
-    // One prepared block per snapshot (built by the first query that needs it), so each row
-    // below costs a pointer comparison and a dot product instead of a cache lookup.
+    let parallel = !all
+        && filters.is_none()
+        && state.docs.len() >= crate::tail::PARALLEL_MIN_ROWS
+        && vector.len() >= 64
+        && crate::fan_out()
+        && rayon::current_num_threads() > 1;
+    let screen = scorer.screen().filter(|_| !all);
     let block = tail
-        .filter(|_| admit && !state.docs.is_empty())
-        .and_then(|(cache, _)| {
-            cache.block(
-                std::sync::Arc::as_ptr(&state.stats) as usize,
-                state.seq,
-                &attribute_key,
-                state.docs.values(),
-            )
-        });
+        .filter(|(_, admit)| *admit && screen.is_some())
+        .and_then(|(cache, _)| cache.block(state, &attribute_key, vector.len(), parallel));
     // `worst` is the distance the top `k` must beat. A row the eight-bit screen proves is
     // farther than that is not scored exactly and is not offered, as it could not enter.
     let score = |index: usize,
@@ -841,8 +839,10 @@ pub(crate) fn score_tail(
                  key: &std::sync::Arc<str>,
                  worst: Option<f64>|
      -> Result<Option<f64>, ApiError> {
-        if let Some(row) = block.as_ref().and_then(|block| block.row(index, doc)) {
-            return Ok(row.and_then(|vector| scorer.resident_below(vector, worst)));
+        if let (Some(block), Some(screen), Some(worst)) = (&block, screen, worst)
+            && block.excludes(index, doc, screen, worst)
+        {
+            return Ok(None);
         }
         doc.get(attribute)
             .map(|v| {
@@ -854,42 +854,61 @@ pub(crate) fn score_tail(
             })
             .transpose()
     };
-    if !all
-        && filters.is_none()
-        && state.docs.len() >= 2048
-        && vector.len() >= 64
-        && crate::fan_out()
-        && rayon::current_num_threads() > 1
-    {
+    if parallel {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
         let rows: Vec<_> = state.docs.iter().collect();
         let bound = heap.peek().filter(|_| heap.len() == k);
+        let shared = block
+            .as_ref()
+            .map(|_| AtomicU64::new(bound.map_or(f64::INFINITY, |worst| worst.score).to_bits()));
+        let chunk_rows = if shared.is_some() { 2048 } else { 512 };
         // Each chunk retains its best k rows with the evaluator's identical total order.
         // A discarded row has k better rows in its own chunk, so it cannot win globally.
-        // The initial indexed bound can only improve as tail candidates are merged.
-        let chunks: Result<Vec<_>, ApiError> = rows
-            .par_chunks(512)
-            .enumerate()
-            .map(|(chunk, rows)| {
-                // Separate key allocations avoid a contended Arc counter on cache lookups.
-                let key = std::sync::Arc::<str>::from(attribute);
-                let mut local: BinaryHeap<HitKey> = BinaryHeap::new();
-                for (offset, (id, doc)) in rows.iter().enumerate() {
-                    let local_worst = local.peek().filter(|_| local.len() == k);
-                    let worst = match (bound, local_worst) {
-                        (Some(a), Some(b)) => Some(a.score.min(b.score)),
-                        (Some(a), None) => Some(a.score),
-                        (None, Some(b)) => Some(b.score),
-                        (None, None) => None,
-                    };
-                    if let Some(distance) = score(chunk * 512 + offset, doc, &key, worst)?
-                        && bound.is_none_or(|worst| improves(id, distance, false, worst))
-                    {
-                        offer(&mut local, id, distance, false, k);
+        // For a screened cosine scan, any completed chunk with k hits can lower the bound
+        // other chunks use to rule out candidates. Distances are nonnegative, and the
+        // screen still keeps every tie at the shared bound.
+        let scan = || {
+            rows.par_chunks(chunk_rows)
+                .enumerate()
+                .map(|(chunk, rows)| {
+                    // Separate key allocations avoid a contended Arc counter on cache lookups.
+                    let key = std::sync::Arc::<str>::from(attribute);
+                    let mut local: BinaryHeap<HitKey> = BinaryHeap::new();
+                    let before = shared
+                        .as_ref()
+                        .map(|limit| f64::from_bits(limit.load(Ordering::Relaxed)))
+                        .filter(|limit| limit.is_finite())
+                        .or_else(|| bound.map(|hit| hit.score));
+                    for (offset, (id, doc)) in rows.iter().enumerate() {
+                        let local_worst = local.peek().filter(|_| local.len() == k);
+                        let worst = match (before, local_worst) {
+                            (Some(a), Some(b)) => Some(a.min(b.score)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b.score),
+                            (None, None) => None,
+                        };
+                        if let Some(distance) =
+                            score(chunk * chunk_rows + offset, doc, &key, worst)?
+                            && bound.is_none_or(|worst| improves(id, distance, false, worst))
+                        {
+                            offer(&mut local, id, distance, false, k);
+                        }
                     }
-                }
-                Ok(local)
-            })
-            .collect();
+                    if let Some(shared) = &shared
+                        && let Some(worst) = local.peek().filter(|_| local.len() == k)
+                    {
+                        shared.fetch_min(worst.score.to_bits(), Ordering::Relaxed);
+                    }
+                    Ok(local)
+                })
+                .collect::<Result<Vec<_>, ApiError>>()
+        };
+        let chunks = if block.is_some() {
+            crate::query_worker::workers().install(scan)
+        } else {
+            scan()
+        };
         for chunk in chunks? {
             for hit in chunk {
                 offer(heap, &hit.id, hit.score, false, k);

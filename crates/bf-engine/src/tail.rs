@@ -1,10 +1,10 @@
-//! Exact scoring of resident WAL documents, with byte-bounded decoded vector reuse and a
-//! prepared block of each snapshot's rows.
+//! Exact scoring of resident WAL documents, with reusable quantized screens and decoded vectors.
 use bf_types::{ApiError, DistanceMetric, Document, decode_vector};
 use bf_vector::{CosineNorm, CosineQuery};
-use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use rayon::prelude::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 type Key = (usize, Arc<str>);
 
@@ -21,12 +21,11 @@ pub(crate) struct Vector {
     zero: bool,
     norm: Option<CosineNorm>,
     attribute_bytes: usize,
-    /// Eight-bit codes with the error bounds that let a scan skip the exact distance of a row
-    /// that cannot reach the top `k`.
-    screen: Option<Screen>,
 }
 /// The most coordinates a screened vector may have: `bf_vector::warm_graph::dot_i8` sums `i32`.
 pub(crate) const SCREEN_MAX_DIMS: usize = 4096;
+/// The tail size at which a single vector scan may occupy several query workers.
+pub(crate) const PARALLEL_MIN_ROWS: usize = 2048;
 /// A float vector as `scale * codes`, with its real norm and the norm of the quantization error.
 /// Both are bounds, rounded up, so the lower bound on a distance below is never too high.
 pub(crate) struct Screen {
@@ -34,6 +33,44 @@ pub(crate) struct Screen {
     pub(crate) scale: f64,
     pub(crate) norm: f64,
     pub(crate) error: f64,
+}
+#[derive(Default)]
+struct ScreenBounds {
+    scale: f64,
+    norm: f64,
+    error: f64,
+}
+impl ScreenBounds {
+    fn encode(values: &[f32], codes: &mut [i8]) -> Option<Self> {
+        let mut largest = 0f32;
+        for x in values {
+            if !x.is_finite() {
+                return None;
+            }
+            largest = largest.max(x.abs());
+        }
+        // In this range, the exact kernel's f32 norm and dot cannot overflow, and
+        // subnormal products contribute less than the screen's distance slack.
+        if !(1e-17..=1e17).contains(&largest) {
+            return None;
+        }
+        let scale = f64::from(largest) / 127.;
+        let inverse = 1. / scale;
+        let mut norm = 0f64;
+        for (&x, code) in values.iter().zip(codes) {
+            let x = f64::from(x);
+            // The offset puts [-127, 127] in the positive range before truncation.
+            *code = ((x * inverse + 128.5) as i32 - 128) as i8;
+            norm += x * x;
+        }
+        // Rounding costs at most half a step in each coordinate. Round the Euclidean
+        // error bound up to cover the reciprocal, multiplication, and addition in f64.
+        Some(Self {
+            scale,
+            norm: norm.sqrt() * (1. + 1e-9),
+            error: scale * 0.501 * (values.len() as f64).sqrt(),
+        })
+    }
 }
 impl Screen {
     /// A value no greater than the cosine distance between this vector and another with the
@@ -62,41 +99,18 @@ impl Screen {
         }
         out
     }
-    /// `None` unless every coordinate is finite and some coordinate is nonzero.
+    /// `None` when the vector cannot be screened within the bound of the exact kernel.
     pub(crate) fn new(values: &[f32]) -> Option<Self> {
         if values.is_empty() || values.len() > SCREEN_MAX_DIMS {
             return None;
         }
-        let mut largest = 0f64;
-        for x in values {
-            if !x.is_finite() {
-                return None;
-            }
-            largest = largest.max(f64::from(x.abs()));
-        }
-        // A scale that is zero or subnormal would make the codes meaningless.
-        if largest < 1e-30 {
-            return None;
-        }
-        let scale = largest / 127.;
-        let codes: Vec<i8> = values
-            .iter()
-            .map(|x| (f64::from(*x) / scale).round().clamp(-127., 127.) as i8)
-            .collect();
-        let mut norm = 0f64;
-        let mut error = 0f64;
-        for (x, c) in values.iter().zip(&codes) {
-            let x = f64::from(*x);
-            norm += x * x;
-            let r = x - scale * f64::from(*c);
-            error += r * r;
-        }
-        // Summation in f64 is accurate to far better than this margin.
+        let mut codes = vec![0; values.len()];
+        let ScreenBounds { scale, norm, error } = ScreenBounds::encode(values, &mut codes)?;
         Some(Self {
             codes,
             scale,
-            norm: norm.sqrt() * (1. + 1e-9),
-            error: error.sqrt() * (1. + 1e-9) + 1e-300,
+            norm,
+            error,
         })
     }
 }
@@ -108,7 +122,6 @@ impl Vector {
             _source: Arc::downgrade(doc),
             zero: values.iter().all(|x| *x == 0.0),
             norm: valid.then(|| CosineNorm::new(&values).ok()).flatten(),
-            screen: valid.then(|| Screen::new(&values)).flatten(),
             valid,
             values,
             attribute_bytes: attribute.len(),
@@ -189,32 +202,11 @@ impl<'a> Scorer<'a> {
             Values::Transient(values) => crate::query::distance(values, self.query, self.metric),
         }
     }
-    /// A value no greater than `resident(p)`, from the eight-bit codes, or `None` when this scorer
-    /// or vector has no screen. With `q'` and `p'` the decoded codes and `|.|` the real norms,
+    /// The query's screen for the top-k scan. With `q'` and `p'` the decoded codes and `|.|` the real norms,
     /// `q.p - q'.p' = (q - q').p + q'.(p - p')` is at most `|q - q'||p| + |q'||p - p'|` (Cauchy-
     /// Schwarz), so `1 - (q'.p' + bound) / (|q||p|)` is a lower bound on the cosine distance.
-    #[cfg(test)]
-    fn lower_bound(&self, p: &Vector) -> Option<f64> {
-        let (q, v) = (self.screen.as_ref()?, p.screen.as_ref()?);
-        if p.values.len() != self.query.len() || !p.valid || p.zero {
-            return None;
-        }
-        Some(q.lower_bound(&v.codes, v.scale, v.norm, v.error))
-    }
-    /// `resident(p)`, or `None` when the screen proves it is greater than `worst`, so a row at
-    /// that distance could not enter a top `k` whose current worst distance is `worst`. Rows at
-    /// exactly `worst` are always scored, so ties are untouched.
-    pub(crate) fn resident_below(&self, p: &Vector, worst: Option<f64>) -> Option<f64> {
-        if let Some(worst) = worst
-            && let (Some(q), Some(v)) = (self.screen.as_ref(), p.screen.as_ref())
-            && p.values.len() == self.query.len()
-            && p.valid
-            && !p.zero
-            && q.excludes(&v.codes, v.scale, v.norm, v.error, worst)
-        {
-            return None;
-        }
-        Some(self.resident(p))
+    pub(crate) fn screen(&self) -> Option<&Screen> {
+        self.screen.as_ref()
     }
     pub(crate) fn resident(&self, p: &Vector) -> f64 {
         let comparable = p.valid && p.values.len() == self.query.len();
@@ -231,88 +223,236 @@ impl<'a> Scorer<'a> {
     }
 }
 
-/// The prepared vectors of one snapshot's tail, in the snapshot's document order. A query
-/// scores contiguous rows with no lock, hash lookup, or reference count per row. Each row
-/// records its document's identity, and a query uses a row only when the document at that
-/// position is the same allocation, so a block for another snapshot can only cost speed.
-pub(crate) struct Block {
-    rows: Vec<(usize, Option<Arc<Vector>>)>,
+/// Immutable eight-bit codes laid out consecutively. A weak pointer keeps each source identity
+/// unambiguous, including when copy-on-write replaces a document or reuses an ID.
+struct Slab {
+    sources: Box<[Weak<Document>]>,
+    bounds: Box<[ScreenBounds]>,
+    codes: Box<[i8]>,
+    _lease: Lease,
 }
-impl Block {
-    /// The prepared vector for the `index`th document, when this block was built from it.
-    /// `Some(None)` is a document without the attribute.
-    pub(crate) fn row(&self, index: usize, doc: &Arc<Document>) -> Option<Option<&Vector>> {
-        let (identity, vector) = self.rows.get(index)?;
-        (*identity == Arc::as_ptr(doc) as usize).then_some(vector.as_deref())
+const SLAB_ROWS: usize = 4096;
+impl Slab {
+    fn build(
+        docs: &[(usize, &Arc<Document>)],
+        attribute: &str,
+        dims: usize,
+        lease: Lease,
+        parallel: bool,
+    ) -> Self {
+        let mut codes = vec![0; docs.len() * dims].into_boxed_slice();
+        let mut bounds: Box<[ScreenBounds]> = std::iter::repeat_with(ScreenBounds::default)
+            .take(docs.len())
+            .collect();
+        let encode = |((_, doc), (bound, codes)): (&(_, &Arc<Document>), (&mut _, &mut [i8]))| {
+            if let Some(values) = doc.get(attribute).and_then(|v| decode_vector(v).ok())
+                && values.len() == dims
+                && let Some(screen) = ScreenBounds::encode(&values, codes)
+            {
+                *bound = screen;
+            }
+        };
+        if parallel && docs.len() >= 512 {
+            docs.par_iter()
+                .zip(bounds.par_iter_mut().zip(codes.par_chunks_exact_mut(dims)))
+                .with_min_len(256)
+                .for_each(encode);
+        } else {
+            docs.iter()
+                .zip(bounds.iter_mut().zip(codes.chunks_exact_mut(dims)))
+                .for_each(encode);
+        }
+        Self {
+            sources: docs.iter().map(|(_, doc)| Arc::downgrade(doc)).collect(),
+            bounds,
+            codes,
+            _lease: lease,
+        }
     }
 }
 
-/// One snapshot's block, built once by whichever query arrives first (single flight).
-struct Slot {
-    seq: u64,
-    rows: usize,
-    /// The bytes this slot's block holds against the block budget; zero until it is built and
-    /// admitted, and again once it is released.
-    charged: std::sync::atomic::AtomicU64,
-    block: OnceLock<Option<Arc<Block>>>,
+#[derive(Clone, Copy)]
+struct Position {
+    slab: usize,
+    row: usize,
 }
 
-/// Part of the engine's existing decoded-cache budget. Writes allocate nothing here;
-/// queries decode each immutable document/attribute once while it remains cached.
+/// Positions in one snapshot's document order. New snapshots reuse the slabs of still-live
+/// documents, including after a checkpoint removes a prefix or an append interleaves IDs.
+pub(crate) struct Block {
+    version: (u64, u64),
+    positions: Box<[Option<Position>]>,
+    slabs: Vec<Arc<Slab>>,
+    _lease: Lease,
+}
+impl Block {
+    /// The query may skip this exact distance only when the document's identity matches and
+    /// the bound is strictly greater than the current kth distance.
+    pub(crate) fn excludes(
+        &self,
+        index: usize,
+        doc: &Arc<Document>,
+        query: &Screen,
+        worst: f64,
+    ) -> bool {
+        let Some(Some(at)) = self.positions.get(index) else {
+            return false;
+        };
+        let slab = &self.slabs[at.slab];
+        let bounds = &slab.bounds[at.row];
+        let dims = query.codes.len();
+        bounds.scale != 0.
+            && slab.sources[at.row].as_ptr() == Arc::as_ptr(doc)
+            && query.excludes(
+                &slab.codes[at.row * dims..(at.row + 1) * dims],
+                bounds.scale,
+                bounds.norm,
+                bounds.error,
+                worst,
+            )
+    }
+
+    fn reuse<'a>(
+        &self,
+        docs: impl Iterator<Item = &'a Arc<Document>>,
+        positions: &mut [Option<Position>],
+        slabs: &mut Vec<Arc<Slab>>,
+    ) -> Vec<(usize, &'a Arc<Document>)> {
+        let mut prior = self.positions.iter().copied();
+        let mut remap = vec![None; self.slabs.len()];
+        let mut sources = None;
+        let mut missing = Vec::new();
+        for (index, (doc, position)) in docs.zip(positions).enumerate() {
+            let source = Arc::as_ptr(doc);
+            let at = if let Some(sources) = &sources {
+                HashMap::get(sources, &source).copied()
+            } else if let Some(next) = prior.next() {
+                if next.is_some_and(|at| self.slabs[at.slab].sources[at.row].as_ptr() == source) {
+                    next
+                } else {
+                    // Monotonically appended IDs share all earlier positions. A checkpoint,
+                    // an interleaved insertion, or a replacement needs an identity lookup.
+                    let mut by_source = HashMap::with_capacity_and_hasher(
+                        self.positions.len(),
+                        foldhash::fast::RandomState::default(),
+                    );
+                    for at in self.positions.iter().flatten() {
+                        by_source.insert(self.slabs[at.slab].sources[at.row].as_ptr(), *at);
+                    }
+                    let at = by_source.get(&source).copied();
+                    sources = Some(by_source);
+                    at
+                }
+            } else {
+                None
+            };
+            if let Some(at) = at {
+                let slab = *remap[at.slab].get_or_insert_with(|| {
+                    let index = slabs.len();
+                    slabs.push(self.slabs[at.slab].clone());
+                    index
+                });
+                *position = Some(Position { slab, row: at.row });
+            } else {
+                missing.push((index, doc));
+            }
+        }
+        missing
+    }
+}
+
+/// Charges slab bytes through the last query that holds them, even after eviction.
+struct Budget {
+    limit: u64,
+    used: AtomicU64,
+}
+impl Budget {
+    fn reserve(self: &Arc<Self>, bytes: u64) -> Option<Lease> {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&next| next <= self.limit)
+            })
+            .ok()?;
+        Some(Lease {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+struct Lease {
+    budget: Arc<Budget>,
+    bytes: u64,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct Slot {
+    identity: Arc<()>,
+    attribute: Arc<str>,
+    dims: usize,
+    latest: Mutex<Option<Arc<Block>>>,
+}
+
+/// The WAL's share of the existing decoded cache. Screens and exact vectors have
+/// separate allowances within it. Writes make no allocations for the cache.
 #[derive(Clone)]
 pub(crate) struct VectorCache {
     cache: Arc<crate::read_cache::ClockCache<Arc<Vector>, Key>>,
-    /// The whole budget: the decoded-vector cache gets half and retained blocks the other half,
-    /// so the two together never hold more than this.
-    bytes: u64,
-    /// The latest block per namespace and attribute (at most `LATEST` of them).
-    blocks: Arc<Mutex<Blocks>>,
+    decoded_bytes: u64,
+    budget: Arc<Budget>,
+    slots: Arc<Mutex<VecDeque<Arc<Slot>>>>,
+    fence: crate::read_cache::Fence,
 }
 
-/// The retained slots and the bytes their blocks are charged.
-#[derive(Default)]
-struct Blocks {
-    slots: HashMap<Key, Arc<Slot>>,
-    charged: u64,
-}
-
-/// The bytes a vector holds, as charged to the cache and to a block that references it.
 fn weigh(value: &Vector) -> u64 {
-    (value.values.len() * (size_of::<f32>() + 1) + value.attribute_bytes + 256) as u64
+    (value.values.len() * size_of::<f32>() + value.attribute_bytes + 256) as u64
 }
 
 impl VectorCache {
     const LATEST: usize = 16;
+    // A weak reference holds the Arc allocation, even after the document's fields are dropped.
+    const SOURCE_BYTES: usize =
+        size_of::<Weak<Document>>() + size_of::<Document>() + 2 * size_of::<usize>();
+    const SLAB_BYTES: usize = size_of::<Slab>() + 2 * size_of::<usize>();
+    const BLOCK_BYTES: usize = size_of::<Block>() + 2 * size_of::<usize>();
+    const ROW_BYTES: usize = size_of::<ScreenBounds>() + Self::SOURCE_BYTES;
+    // Include capacity for the slab pointers and their snapshot-order positions.
+    const POSITION_BYTES: usize = size_of::<Option<Position>>() + 2 * size_of::<Arc<Slab>>();
 
     pub(crate) fn new(bytes: u64, fence: crate::read_cache::Fence) -> Self {
+        let decoded_bytes = bytes / 4;
         Self {
             cache: Arc::new(
-                crate::read_cache::ClockCache::new(bytes - bytes / 2, |value: &Arc<Vector>| {
+                crate::read_cache::ClockCache::new(decoded_bytes, |value: &Arc<Vector>| {
                     weigh(value)
                 })
-                .fenced(fence),
+                .fenced(fence.clone()),
             ),
-            bytes,
-            blocks: Default::default(),
+            decoded_bytes,
+            budget: Arc::new(Budget {
+                limit: bytes - decoded_bytes,
+                used: AtomicU64::new(0),
+            }),
+            slots: Default::default(),
+            fence,
         }
     }
 
     pub(crate) fn clear(&self) {
         self.cache.clear();
-        let mut blocks = self.blocks.lock().expect("tail blocks");
-        blocks.slots.clear();
-        blocks.charged = 0;
+        self.slots.lock().expect("tail slots").clear();
     }
 
-    /// Oversized tails still use any cached vectors, but do not churn the cache on every
-    /// exhaustive pass. Their transient decodes allocate only the reference decoder's Vec.
+    /// Avoid admitting on scans whose exact working set would churn the cache.
     pub(crate) fn fits(&self, rows: usize, dimensions: usize, attribute_bytes: usize) -> bool {
         let per_row = (dimensions as u64)
-            .saturating_mul(size_of::<f32>() as u64 + 1)
+            .saturating_mul(size_of::<f32>() as u64)
             .saturating_add(attribute_bytes as u64)
             .saturating_add(256);
-        // The block (which holds every row's vector) must fit its half of the budget.
-        rows as u64 <= self.bytes / 2 / per_row
+        rows as u64 <= self.decoded_bytes / per_row
     }
 
     /// Document Arcs are immutable. Schema changes use copy-on-write, and replacements
@@ -336,95 +476,128 @@ impl VectorCache {
         Ok(Values::Resident(vector))
     }
 
-    /// The prepared block for this snapshot's documents, built on first use and shared by the
-    /// queries that follow on the same snapshot. `identity` names the namespace (any pointer
-    /// that is stable between its writes), and `seq` the snapshot. `None` when a document's
-    /// vector cannot be decoded: the per-row path then reports the error as before.
-    pub(crate) fn block<'a>(
-        &self,
-        identity: usize,
-        seq: u64,
-        attribute: &Arc<str>,
-        docs: impl ExactSizeIterator<Item = &'a Arc<Document>>,
-    ) -> Option<Arc<Block>> {
-        let key = (identity, attribute.clone());
-        let slot = {
-            let mut blocks = self.blocks.lock().expect("tail blocks");
-            let stale = blocks
-                .slots
-                .get(&key)
-                .is_none_or(|slot| slot.seq != seq || slot.rows != docs.len());
-            if stale {
-                if blocks.slots.len() >= Self::LATEST && !blocks.slots.contains_key(&key) {
-                    blocks.slots.clear();
-                    blocks.charged = 0;
-                }
-                let slot = Arc::new(Slot {
-                    seq,
-                    rows: docs.len(),
-                    charged: 0.into(),
-                    block: OnceLock::new(),
-                });
-                // The superseded slot leaves the map now; its charge is released with it.
-                if let Some(old) = blocks.slots.insert(key.clone(), slot) {
-                    blocks.charged -= old.charged.swap(0, Ordering::Relaxed);
-                }
-            }
-            blocks.slots[&key].clone()
-        };
-        slot.block
-            .get_or_init(|| {
-                let rows: Result<Vec<_>, ApiError> = docs
-                    .map(|doc| {
-                        let vector = if doc.contains_key(attribute.as_ref()) {
-                            match self.get(doc, attribute, true)? {
-                                Values::Resident(vector) => Some(vector),
-                                Values::Transient(_) => unreachable!("admitted reads are resident"),
-                            }
-                        } else {
-                            None
-                        };
-                        Ok((Arc::as_ptr(doc) as usize, vector))
-                    })
-                    .collect();
-                let block = Arc::new(Block { rows: rows.ok()? });
-                self.retain(&key, &slot, &block).then_some(block)
+    fn slot(&self, identity: &Arc<()>, attribute: &Arc<str>, dims: usize) -> Arc<Slot> {
+        let mut slots = self.slots.lock().expect("tail slots");
+        let slot = slots
+            .iter()
+            .position(|slot| {
+                Arc::ptr_eq(&slot.identity, identity)
+                    && slot.attribute == *attribute
+                    && slot.dims == dims
             })
-            .clone()
+            .and_then(|index| slots.remove(index))
+            .unwrap_or_else(|| {
+                Arc::new(Slot {
+                    identity: identity.clone(),
+                    attribute: attribute.clone(),
+                    dims,
+                    latest: Default::default(),
+                })
+            });
+        if slots.len() == Self::LATEST {
+            slots.pop_front();
+        }
+        slots.push_back(slot.clone());
+        slot
     }
 
-    /// Charges `block` to the block budget for `slot`, evicting other slots to make room.
-    /// `false` when it cannot be kept (the per-row path serves its snapshot). A slot that was
-    /// superseded while building is not charged: only the query that built it holds its block.
-    fn retain(&self, key: &Key, slot: &Arc<Slot>, block: &Block) -> bool {
-        let bytes = block
-            .rows
-            .iter()
-            .map(|(_, vector)| {
-                (size_of::<(usize, Option<Arc<Vector>>)>() as u64)
-                    + vector.as_deref().map_or(0, weigh)
-            })
-            .sum::<u64>();
-        let budget = self.bytes / 2;
-        let mut blocks = self.blocks.lock().expect("tail blocks");
-        if !blocks.slots.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
-            return true;
+    fn reserve(&self, slot: &Arc<Slot>, bytes: usize) -> Option<Lease> {
+        let bytes = bytes as u64;
+        if bytes > self.budget.limit {
+            return None;
         }
-        if bytes > budget {
-            blocks.slots.remove(key);
-            return false;
+        loop {
+            if let Some(lease) = self.budget.reserve(bytes) {
+                return Some(lease);
+            }
+            let evicted = {
+                let mut slots = self.slots.lock().expect("tail slots");
+                let at = slots.iter().position(|other| !Arc::ptr_eq(other, slot))?;
+                slots.remove(at)
+            };
+            drop(evicted);
         }
-        while blocks.charged + bytes > budget {
-            let Some(other) = blocks.slots.keys().find(|k| *k != key).cloned() else {
+    }
+
+    /// Prepare a bounded prefix of this snapshot's documents. An oversized tail, a concurrent
+    /// build on the same query pool, or a row without a usable screen can still be scored exactly.
+    pub(crate) fn block(
+        &self,
+        state: &crate::NamespaceState,
+        attribute: &Arc<str>,
+        dims: usize,
+        parallel: bool,
+    ) -> Option<Arc<Block>> {
+        if self.fence.stale() || state.docs.is_empty() {
+            return None;
+        }
+        let version = (state.seq, state.indexed_through);
+        let per_row =
+            dims + Self::ROW_BYTES + Self::POSITION_BYTES + Self::SLAB_BYTES.div_ceil(SLAB_ROWS);
+        // Include one partial slab as well as the per-row charge for whole slabs.
+        let row_bytes =
+            (self.budget.limit as usize).saturating_sub(Self::BLOCK_BYTES + Self::SLAB_BYTES);
+        let rows = state.docs.len().min(row_bytes / per_row);
+        if rows == 0 {
+            return None;
+        }
+        let slot = self.slot(&state.tail_identity, attribute, dims);
+        // A Rayon worker may help run another query during preparation. Keep the competing
+        // query off this lock so it can make progress even when every worker has work.
+        let mut latest = slot.latest.try_lock().ok()?;
+        if let Some(old) = latest.as_ref()
+            && old.version == version
+            && old.positions.len() == rows
+        {
+            return Some(old.clone());
+        }
+        let mut positions = vec![None; rows].into_boxed_slice();
+        let mut slabs = Vec::new();
+        let docs = state.docs.values().take(rows);
+        let missing = match latest.as_ref() {
+            Some(old) => old.reuse(docs, &mut positions, &mut slabs),
+            None => docs.enumerate().collect(),
+        };
+        let keep = latest.as_ref().is_none_or(|old| version >= old.version);
+        if keep {
+            *latest = None;
+        }
+        let lease = self.reserve(&slot, Self::BLOCK_BYTES + rows * Self::POSITION_BYTES)?;
+        let mut jobs = Vec::with_capacity(missing.len().div_ceil(SLAB_ROWS));
+        for chunk in missing.chunks(SLAB_ROWS) {
+            let Some(reserved) = self.reserve(
+                &slot,
+                Self::SLAB_BYTES + chunk.len() * (dims + Self::ROW_BYTES),
+            ) else {
                 break;
             };
-            if let Some(old) = blocks.slots.remove(&other) {
-                blocks.charged -= old.charged.swap(0, Ordering::Relaxed);
+            let slab = slabs.len() + jobs.len();
+            for (row, &(index, _)) in chunk.iter().enumerate() {
+                positions[index] = Some(Position { slab, row });
             }
+            jobs.push((chunk, reserved));
         }
-        blocks.charged += bytes;
-        slot.charged.store(bytes, Ordering::Relaxed);
-        true
+        let build =
+            |(docs, reserved)| Arc::new(Slab::build(docs, attribute, dims, reserved, parallel));
+        if parallel && !jobs.is_empty() {
+            // After storage I/O the caller may be on a blocking thread. A segment
+            // build on global Rayon should not hold up preparation of the query's screens.
+            let built: Vec<_> = crate::query_worker::workers()
+                .install(|| jobs.into_par_iter().map(build).collect());
+            slabs.extend(built);
+        } else {
+            slabs.extend(jobs.into_iter().map(build));
+        }
+        let block = Arc::new(Block {
+            version,
+            positions,
+            slabs,
+            _lease: lease,
+        });
+        if keep {
+            *latest = Some(block.clone());
+        }
+        Some(block)
     }
 }
 
@@ -585,7 +758,9 @@ mod tests {
                             unreachable!()
                         };
                         let exact = scorer.resident(&p);
-                        if let Some(bound) = scorer.lower_bound(&p) {
+                        if let (Some(query), Some(row)) = (scorer.screen(), Screen::new(&v)) {
+                            let bound =
+                                query.lower_bound(&row.codes, row.scale, row.norm, row.error);
                             assert!(
                                 bound <= exact,
                                 "d={dims} kind={kind}: bound {bound} above exact {exact}"
@@ -689,7 +864,7 @@ mod tests {
     fn byte_budget_zero_budget_and_nonadmitting_reads() {
         let attribute: Arc<str> = "vector".into();
         let cache = VectorCache::new(64 * 1024, crate::read_cache::Fence::default());
-        assert!(cache.fits(6, 1024, 6));
+        assert!(cache.fits(3, 1024, 6));
         assert!(!cache.fits(100, 1024, 6));
         let docs: Vec<Arc<Document>> = (0..1000)
             .map(|id| {
@@ -711,52 +886,91 @@ mod tests {
 
     #[test]
     fn blocks_and_cached_vectors_stay_within_one_budget() {
+        use bf_types::Id;
         let attribute: Arc<str> = "vector".into();
         let budget = 256 * 1024u64;
         let cache = VectorCache::new(budget, crate::read_cache::Fence::default());
-        let make = |n: usize, salt: usize| -> Vec<Arc<Document>> {
-            (0..n)
-                .map(|id| {
-                    Arc::new(
-                        serde_json::from_value(json!({"id":id+salt,"vector":vec![1.0f32;64]}))
-                            .unwrap(),
-                    )
-                })
-                .collect()
+        let doc = |id| {
+            Arc::new(serde_json::from_value(json!({"id":id,"vector":vec![1.0f32;64]})).unwrap())
         };
-        let check = |cache: &VectorCache| {
-            let charged = cache.blocks.lock().unwrap().charged;
+        let check = || {
+            let charged = cache.budget.used.load(Ordering::Relaxed);
             assert!(charged + cache.cache.resident_bytes() <= budget);
         };
-        let mut keep = Vec::new();
-        // Many namespaces, each a few snapshots, none of them dropping its documents.
-        for identity in 0..40usize {
-            for seq in 0..3u64 {
-                let docs = make(60 + seq as usize, identity * 1000);
-                assert!(cache.fits(docs.len(), 64, attribute.len()));
-                cache.block(identity, seq, &attribute, docs.iter());
-                check(&cache);
-                keep.push(docs);
-            }
+        let mut state = crate::NamespaceState::default();
+        for id in (0..800).step_by(2) {
+            let row = doc(id);
+            cache.get(&row, &attribute, true).unwrap();
+            state.docs.insert(Id::Uint(id), row);
         }
-        // A superseded slot's charge is released: one key, many snapshots, one block charged.
-        let one = {
-            let blocks = cache.blocks.lock().unwrap();
-            blocks
-                .slots
-                .values()
-                .map(|s| s.charged.load(Ordering::Relaxed))
-                .sum::<u64>()
-        };
-        assert_eq!(one, cache.blocks.lock().unwrap().charged);
-        // A tail too big for the block budget is refused and leaves no charge for it.
-        let big = make(600, 9_000_000);
-        let before = cache.blocks.lock().unwrap().charged;
-        assert!(cache.block(999, 0, &attribute, big.iter()).is_none());
-        assert!(cache.blocks.lock().unwrap().charged <= before);
-        check(&cache);
+        let before = cache.block(&state, &attribute, 64, false).unwrap();
+        assert!(Arc::ptr_eq(
+            &before,
+            &cache.block(&state, &attribute, 64, false).unwrap()
+        ));
+        // A checkpoint drops an ID, and the following write inserts between existing IDs
+        // and replaces a document. Only the new allocations need new codes.
+        state.indexed_through += 1;
+        state.seq += 2;
+        state.docs.remove(&Id::Uint(0));
+        state.docs.insert(Id::Uint(3), doc(3));
+        state.docs.insert(Id::Uint(4), doc(4));
+        let after = cache.block(&state, &attribute, 64, false).unwrap();
+        assert!(Arc::ptr_eq(&before.slabs[0], &after.slabs[0]));
+        assert_eq!(after.slabs[1].sources.len(), 2);
+        check();
+        // Other namespaces put the first slot under pressure while both queries still hold it.
+        for salt in 0..40 {
+            let mut other = crate::NamespaceState::default();
+            for id in 0..1000 {
+                other.docs.insert(Id::Uint(id), doc(id + salt * 1000));
+            }
+            cache.block(&other, &attribute, 64, false);
+            check();
+        }
         cache.clear();
-        assert_eq!(cache.blocks.lock().unwrap().charged, 0);
+        assert!(cache.budget.used.load(Ordering::Relaxed) > 0);
+        drop(before);
+        drop(after);
+        assert_eq!(cache.budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_tail_larger_than_the_screen_budget_scores_its_uncached_suffix() {
+        use bf_types::Id;
+        let attribute: Arc<str> = "vector".into();
+        let cache = VectorCache::new(4 << 10, crate::read_cache::Fence::default());
+        let mut state = crate::NamespaceState {
+            metric: DistanceMetric::CosineDistance,
+            ..Default::default()
+        };
+        let query = vec![1.0f32; 64];
+        for id in 0..32 {
+            let value = if id == 31 { 1.0f32 } else { -1.0 };
+            state.docs.insert(
+                Id::Uint(id),
+                Arc::new(serde_json::from_value(json!({"id":id,"vector":vec![value;64]})).unwrap()),
+            );
+        }
+        let block = cache.block(&state, &attribute, query.len(), false).unwrap();
+        assert!(block.positions.len() < state.docs.len());
+        assert!(block.positions.iter().any(Option::is_some));
+        let mut heap = Default::default();
+        crate::indexed::score_tail(
+            &state,
+            None,
+            &attribute,
+            &query,
+            false,
+            1,
+            Some((&cache, true)),
+            &mut heap,
+            &mut Default::default(),
+        )
+        .unwrap();
+        let hit = heap.pop().unwrap();
+        assert_eq!(hit.id, Id::Uint(31));
+        assert_eq!(hit.score.to_bits(), 0);
     }
 
     #[tokio::test]
@@ -827,7 +1041,64 @@ mod tests {
         }
     }
 
-    /// A prepared block is shared by queries on one snapshot and rebuilt for the next. After
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn strong_queries_see_acknowledged_local_and_remote_tail_writes() {
+        use crate::*;
+        let store = Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            ..Default::default()
+        };
+        let reader = Engine::with_config(store.clone(), config.clone());
+        let peer = Engine::with_config(store, config);
+        let target = vec![1.0; 64];
+        let other = vec![-1.0; 64];
+        reader
+            .write(
+                "tail",
+                serde_json::from_value(json!({
+                    "schema":{"vector":{"type":"[64]f16"},"version":{"type":"uint"}},
+                    "distance_metric":"cosine_distance",
+                    "upsert_rows":(0..2050).map(|id| json!({"id":id,"vector":other})).collect::<Vec<_>>()
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let query: QueryRequest = serde_json::from_value(json!({
+            "rank_by":["vector","ANN",target],
+            "top_k":1,
+            "include_attributes":["version"],
+            "consistency":{"level":"strong"}
+        }))
+        .unwrap();
+        reader.query("tail", query.clone()).await.unwrap();
+        for (version, writer) in [&reader, &peer, &reader, &peer].into_iter().enumerate() {
+            writer
+                .write(
+                    "tail",
+                    serde_json::from_value(json!({
+                        "upsert_rows":[{"id":2049,"version":version,"vector":target}]
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let response = reader.query("tail", query.clone()).await.unwrap();
+            let rows = response.result.rows.unwrap();
+            assert_eq!(rows[0]["id"], 2049);
+            assert_eq!(rows[0]["version"], version);
+            assert_eq!(rows[0]["$dist"].as_f64().unwrap().to_bits(), 0);
+        }
+    }
+
+    /// A prepared block is shared by queries on one snapshot, and its slabs survive changes. After
     /// every kind of tail change (overwrite, delete, patch, schema-less new row), vector,
     /// filtered, `top_k` 10, and `top_k` 100 queries return the reference's ordered IDs and
     /// exact distance values, for both metrics and both storage types.
