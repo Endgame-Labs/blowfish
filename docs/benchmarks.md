@@ -34925,3 +34925,70 @@ The profile build's last dump held 11.8 GiB (a warm run, so the range cache is s
 Observability only, no behavior change and no setting. `/metrics` now publishes `blowfish_decoded_cache_bytes{pool}` (general, views, clusters, columns, predicates, tail_vectors, text_terms) and `blowfish_graph_memory_bytes{kind}` (reserved, foreground), published at each scrape beside `blowfish_alloc_bytes`. The unauthenticated metrics listener (`metrics_router`) now takes the engine so it publishes the same gauges. The gauge build's throughput matches main's within the noise above (hybrid 9.0 against 9.1 ms, 329 against 337 q/s). Digest comparisons were not needed: nothing in the query path changed.
 
 **Reproduce:** `bench/players/pl3_hybrid.sh load` builds the store; the sampler and per-shape driver were scratch scripts (a loop over `measure.py --shapes <shape>` on one server, `smaps_rollup` and `/metrics` read after each shape). `BF_MEM_LOG_SECS=5` prints jemalloc's statistics beside RSS, and the `heap-profile` feature with `_RJEM_MALLOC_CONF=prof:true,lg_prof_sample:19` and `BF_HEAP_DUMP_DIR` gives the allocation sites above (read with `jeprof --collapsed`).
+
+## Round HP1: start a cold hybrid's vector leaf scan early (killed by its own gate)
+
+**Hypothesis (an advisor's).** `OpenHint::from_request` set `hint.scan` (the speculative leaf scan that
+`ann_dir::prefetch_scan` starts when the slab directory arrives) only for a lone ANN query, so a cold hybrid
+(`queries: [ANN, BM25]`) started its vector leg's leaf reads after the snapshot opened. Extending the hint to a
+hybrid's one unfiltered approximate vector leg should pull that leg ahead. The bars were late-cold or fresh-cold
+hybrid p50 at least 1.15× better, no regression elsewhere, and no more GETs.
+
+**The change (not shipped; commit `8cf217a` and its revert).** The hint loop already visits every leg, so it
+collected the approximate vector legs, and `hint.scan` was set when there was exactly one, with no filter and no
+per-group limit, using that leg's own `limit + offset` as `k`. A request with several vector legs, a filtered leg,
+or a per-group limit got no scan hint, which is what `prefetch_scan` already assumes (one `(attribute, vector, k)`
+slot). One way: the single-query and hybrid cases shared the same code. A gate test covered lone, hybrid, reversed,
+two-vector, filtered, per-group, and offset shapes. The `request.queries.is_none()` test in `speculates_search`
+(`snapshot.rs`, near line 315) is a different gate: it keeps the whole-query `SearchSpec` speculation (a full
+search on the checkpoint during a cold open) to a single query, and it was left alone.
+
+**Setup.** One on-demand `m7gd.2xlarge` in us-west-2 (Ubuntu 24.04, NVMe disk cache) and same-region S3. NQ was
+rebuilt through `bench/hybrid/load.py` into a temporary prefix: 2,681,468 rows, 1,024-d f16 cosine, BM25 on `title`
+and `text`, one recluster installed (248 s to load). Control was main `21de100` (v0.1.156), candidate was `8cf217a`,
+both release builds with `target-cpu=neoverse-v1`, LTO off, and the binaries' mtimes checked. Each start was a fresh
+`cb1_cold` process (strong, IDs only, read-only) pinned to six CPUs, with an empty disk cache, a 1 GiB range-memory
+budget, and a 16 GiB disk budget. It ran NQ queries 1 to 100 cold and then the same 100 warm. Hybrid fused a 50-row
+BM25 leg and a 50-row ANN leg with RRF into 10; ANN asked for 10 rows. ABBA order, 10 starts per arm for hybrid and
+8 for ANN. Each cell is the median over starts of that start's statistic. Late cold is queries 41 to 100.
+Scripts: `bench/players/hp1_{load.sh,abba.py,analyze.py}`.
+
+| Shape | Arm | First query ms | First 10 total ms | Late p50 / p90 ms | Cold p50 / p90 ms | Warm p50 ms | First-query GETs | All-100 GETs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Hybrid | Control | 562.8 | 2,569 | 86.1 / 156.6 | 94.8 / 192.0 | 10.6 | 588 | 17,002 |
+| Hybrid | Candidate | 587.9 | 2,550 | 85.7 / 154.7 | 95.0 / 200.9 | 11.3 | 482 | 16,802 |
+| ANN 10 | Control | 215.6 | 1,651 | 58.8 / 96.9 | 60.7 / 119.2 | 10.2 | 44 | 4,366 |
+| ANN 10 | Candidate | 187.7 | 1,430 | 57.6 / 93.2 | 57.8 / 110.1 | 9.6 | 40 | 4,418 |
+
+Control over candidate for hybrid: late p50 **1.005×** (bar 1.15×), late p90 1.012×, first query 0.957×, cold p90
+0.956×, warm p50 0.936×. All 20 hybrid starts and all 16 ANN starts returned the same answer digest in both arms
+(`b8828a6093beec8d` for hybrid, `824700bb865f3efe` for ANN). GETs were not higher (first query 588 to 482, a
+hybrid's 100 queries 17,002 to 16,802).
+
+The ANN row is a noise floor: the single-query hint is the same code on both arms, and its ratios still read 1.02×
+to 1.15× from run to run, so the first-query movement of ANN and the hybrid's warm and p90 cells are not
+signals.
+
+**Why it does not pay.**
+
+- **Late cold queries never use the hint.** After the first query the namespace's checkpoint is resident, so the
+  open is warm (`cached` is set in `Engine::query`), and `for_request` is called with `prefetch_scan` false. The
+  scan prefetch exists only for the one cold open, so queries 41 to 100 cannot gain from it. Their 1.005× is
+  exactly that.
+- **The first hybrid query is bound by BM25, not ANN.** A traced first query (`BF_TRACE_STAGES`, one start per
+  arm) shows the hint working: the speculative leaf reads started 8 ms after the manifest (the control starts them
+  after the snapshot), and the vector leg's scan, rerank, and hydrate finished at 252, 333, and 334 ms against
+  225, 391, and 392 ms in the control. That is 58 ms sooner for the vector leg. But the query ended at 650 ms in both
+  (653 ms control), because the two-field BM25 leg's `Sum` rounds ran to 467 to 558 ms in both arms (the text
+  index warm-up reports 91 to 167 ms per segment first). The leg that finishes last did not change.
+
+**Not done: the optional 12-07 idea** (lift the zero-deletions gate in `prefetch_scan`). It is not small or exact:
+a speculative scan over segments with live generations needs the live masks the scan waits on. The NQ store has no
+deletions, so this round could not measure it. It stays in `briefs/pending/cold-first-answer.md`.
+
+**What it leaves.** A cold hybrid's first answer needs its BM25 leg's first-touch text index warm-up cut, because
+the vector leg is no longer the long pole. A later round should trace that leg (the per-segment `WARM text_index`
+times and the `Sum` rounds from 340 to 550 ms) rather than the vector leg.
+
+**Cleanup.** The host ran about 0.65 instance-hours (about $0.30 with the root disk and S3 requests). The instance,
+key pair, security group, volume, and `tmp/hp1/` prefix were deleted and verified.
