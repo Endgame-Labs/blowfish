@@ -1374,12 +1374,17 @@ fn block_sparse_mixed_case(
     let docs: Vec<_> = (0..rows)
         .map(|row| {
             let mut words = vec!["common"];
-            // The rare term stays in the first half, so later windows can be pruned by bound, and
-            // only on allowed rows: otherwise the mask can remove every rare row (stride 15, phase 0),
-            // the floor falls to the common terms, and nothing is prunable.
+            // The rare term stays in the first half, so later windows can be pruned by bound. It
+            // sits on every `stride`th allowed row, so some allowed rare rows always survive the
+            // mask (placing it by row number let the mask remove every one at stride 15, phase 0,
+            // and nothing was prunable). It also sits on disallowed rows, which a mask leak would
+            // return: a leaked row outranks the allowed ones and breaks the comparison.
             if row < rows / 2
-                && allowed.contains(row as u32)
-                && (allowed.rank(row as u32) as usize - 1).is_multiple_of(stride)
+                && if allowed.contains(row as u32) {
+                    (allowed.rank(row as u32) as usize - 1).is_multiple_of(stride)
+                } else {
+                    row.is_multiple_of(stride)
+                }
             {
                 words.extend(["rare", "rare"]);
             }

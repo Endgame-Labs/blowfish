@@ -61,7 +61,7 @@ process's active build alone. It uses the disk-cache directory when available, a
 temporary directory otherwise. Measurement processes place temporary files in their owned run.
 
 One process-wide construction slot prevents competing graph builders. A dedicated Rayon pool has
-a third of the cores (at least two, at most six) as workers, using Linux idle scheduling with nice 19 (nice 19 alone when idle scheduling is denied), or macOS utility QoS. CPU passes check cancellation at source-row, graph-point, and bounded-phase boundaries, and periodically check process memory headroom. Automatic recluster construction takes priority;
+a third of the cores (at least two, at most six) as workers at normal priority, which rest after each batch while foreground work exists (Round SF8, `recluster::REST_FACTOR`); helper threads on spare cores use Linux idle scheduling with nice 19 (nice 19 alone when idle scheduling is denied), or macOS utility QoS. CPU passes check cancellation at source-row, graph-point, and bounded-phase boundaries, and periodically check process memory headroom. Automatic recluster construction takes priority;
 it also subtracts existing graph reservations when sizing its own work.
 
 The two Vamana passes and each pass's closing prune hand their points to a `Crew` (a trait in `bf-vector`, which
@@ -73,8 +73,8 @@ priority. They add no memory-bandwidth pressure while queries run, which is what
 A helper's batch holds it for at most the recluster's latency budget (one eighth of the warm query p50): points per
 batch is `budget / ns_per_point`, between one and 128, where a point costs a core about
 `INSERT_BASE_NS + INSERT_BEAM_NS * beam` (measured at two workers on a c7a.2xlarge; see Round GB2 in
-`docs/benchmarks.md`). With no spare core, or while the recluster holds the helpers, batches are 16 points, as on
-the default crew. Insertion order stays the shuffled order, since the cursor hands batches out in order. A build is
+`docs/benchmarks.md`). With no spare core, or while the recluster holds the helpers, batches are capped at 16
+points and still at the budget, so a batch never holds a core longer than a helper's would. Insertion order stays the shuffled order, since the cursor hands batches out in order. A build is
 not deterministic across thread counts, and was not before: concurrent inserts race on reverse edges, so which
 neighbors a full list keeps depends on interleaving. Calibration measures the finished graph, so serving quality is
 checked either way (recall at the default effort matched main's in Round GB2).

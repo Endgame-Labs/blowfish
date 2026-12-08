@@ -43,7 +43,7 @@ fn builder(first: u64, rows: usize, dims: usize) -> HotGraphBuilder {
 }
 #[cfg(target_os = "linux")]
 fn background() {
-    // The engine's build pool on Linux: nice 19 and SCHED_IDLE.
+    // The engine's build pool on Linux before Round SF8 (now normal priority): nice 19 and SCHED_IDLE.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 19);
         let p = libc::sched_param { sched_priority: 0 };

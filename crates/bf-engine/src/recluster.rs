@@ -2408,15 +2408,22 @@ mod pipeline_tests {
         *HOLD_UPLOADS.lock().unwrap() = Some(gate.clone());
         let name = ns.to_string();
         let wake = gate.3.clone();
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended_flag = ended.clone();
         let build = tokio::spawn(async move {
             let _ = recluster(&e, &name, 3000).await;
-            // A build that ends early wakes the waiter to see it will not get more uploads.
+            // A build that ends early wakes the waiter to see it will not get more uploads. The
+            // flag is set first: `JoinHandle::is_finished` only turns true after the task body
+            // returns, so a waiter woken here could still see it false and wait out the timeout.
+            ended_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             wake.notify_one();
         });
         // Wake on each upload that arrives, however slowly a loaded machine encodes the slabs.
         // The timeout only keeps a broken build from hanging the suite.
         let waited = tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            while gate.2.load(std::sync::atomic::Ordering::SeqCst) < want && !build.is_finished() {
+            while gate.2.load(std::sync::atomic::Ordering::SeqCst) < want
+                && !ended.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 gate.3.notified().await;
             }
         })

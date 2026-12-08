@@ -34945,12 +34945,14 @@ flight, so the crew saw foreground work), on this 8-vCPU VM (load average 9.5 fr
 
 **The fix.** The pool's workers run at normal priority. While foreground work exists, a guaranteed worker rests
 after each batch for `QUERY_P50_NS / BATCH_BUDGET_NS` (8) times that batch's CPU time (`thread_cpu`), ending the rest
-early when foreground work ends. A batch is at most one eighth of a warm query's p50 (the helper budget), so a worker
-takes at most one batch per query p50: at most a ninth of a core, about 11%, however busy the machine. Helpers keep
+early when foreground work ends. A worker that shares a core takes at most a ninth of it, so a query on that core
+slows by at most an eighth, the same ratio as the helper wait budget. Every batch is bounded by that budget (an eighth
+of a warm query's p50, or one point if a point costs more), with or without the spare-core lease: without it the batch
+is `min(budget / ns_per_point, 16)` points, so the per-burst bound holds in every regime. Helpers keep
 idle priority and park. Only the graph build rests (`Phase::new_yielding`); recluster's phases do not. The constant
 is derived from the existing two budgets, with no setting.
 
-**What it costs.** A saturated build is slow by design: about 0.22 core for two workers (0.67 on a 16-core host), so
+**What it costs.** A saturated build is slow by design: about 0.22 core for two workers (5/9, about 0.56, on a 16-core host, which runs five workers; six need 18 or more cores), so
 the 1M-row NQ shape (about 290 CPU-seconds on two workers) would take on the order of 20 minutes under saturation
 instead of never. Source decoding and binary codes are not chunked, so they run unthrottled at normal priority
 for their (short, seconds-long) duration, like the stitch pool (G52). Not measured on EC2 or at 1,024 dimensions.

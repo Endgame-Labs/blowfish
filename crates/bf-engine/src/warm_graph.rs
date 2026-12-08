@@ -2751,8 +2751,9 @@ fn stitch_pool() -> &'static rayon::ThreadPool {
 /// A helper claims at most as many points as fit the recluster's latency budget (`ns_per_item` each,
 /// at least one), so a query waits at most that long for its core. Helpers run at background
 /// priority; the pool's workers run at normal priority and rest after each batch while foreground
-/// work exists (`recluster::REST_FACTOR`), so a build under steady load still moves. With no spare core, or another phase holding them, the batches are
-/// [`GRAPH_BATCH`] points, as on the default crew.
+/// work exists (`recluster::REST_FACTOR`), so a build under steady load still moves. With no spare
+/// core, or another phase holding them, the batches are the same size capped at [`GRAPH_BATCH`]
+/// points, so the latency bound per batch holds in every regime.
 #[derive(Default)]
 struct BuildCrew {
     /// CPU nanoseconds the helper threads spent, added as each leaves. The build pool's own threads
@@ -2790,7 +2791,7 @@ impl BuildCrew {
         pool().broadcast(|_| thread_cpu()).into_iter().sum::<f64>() + self.helper_cpu()
     }
 }
-/// Points per batch with no helpers, and the most per batch with them.
+/// The most points per batch, with or without helpers.
 const GRAPH_BATCH: usize = 16;
 #[allow(clippy::needless_lifetimes)]
 impl bf_vector::warm_graph::Crew for BuildCrew {
@@ -2801,7 +2802,7 @@ impl bf_vector::warm_graph::Crew for BuildCrew {
         make: &'a (dyn Fn() -> Box<dyn FnMut(std::ops::Range<usize>) + 'a> + Sync),
     ) {
         let small = crate::recluster::items_within_budget(ns_per_item, 128);
-        crate::recluster::Phase::new_yielding(items, small, GRAPH_BATCH).for_chunks(
+        crate::recluster::Phase::new_yielding(items, small, small.min(GRAPH_BATCH)).for_chunks(
             items,
             || {
                 // A thread outside the pool is a helper: it runs only on spare cores, so it
