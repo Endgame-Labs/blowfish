@@ -35241,3 +35241,62 @@ The second proposal, starting the `text` reader's query-only warm-up beside stag
 - One snapshot of the hybrid and BM25 shapes only (no filter, no `limit` change, one data size); eight starts per shape for the await timings and one detailed timeline.
 - The per-call timer patch is not committed; `bench/players/ft1_trace.sh` and `ft1_agg.py` hold the harness side.
 - No candidate was built, so there is no ABBA table.
+
+## Round FQ1: don't hold a cold hybrid's BM25 leg behind the vector directory (measured and killed; nothing ships)
+
+**Hypothesis (an advisor's).** CF2's `splits_text` spawns `Part::OnlyText` behind the query but awaits `Part::WithoutText`
+(vector slab directory, `docs.bfc`, and the rest) in the snapshot, so the BM25 leg of a cold first hybrid query idles behind
+a barrier it does not need. Spawning `WithoutText` as well should let the snapshot return when the WAL tail is read. The
+bars: cold first-query hybrid p50 at least 1.2× better, nothing worse elsewhere, and GETs not higher. The advisor's kill line
+was under 1.15×.
+
+**Step 1, the trace (one fresh cold start per arm, `BF_TRACE_STAGES=1`).** BM25 needs nothing from `WithoutText`: its text
+index, statistics, and ID files are all in `OnlyText`. In the control, the snapshot returned 330 ms after the manifest
+arrived (both warm halves ended together, with the text index tasks at up to 308 ms), though the tail itself was read within
+about 40 ms. In the candidate, the snapshot returned at 37 ms, BM25's first stage began at 64 ms, and the text half ended
+at 214 ms, so the barrier was real and removable.
+
+**The change (not shipped; commit `9030069` and its revert).** Under `splits_text`, the snapshot spawned both halves as
+`Abortable` tasks, each carrying a context with its own guard list, while the request's `spec_guard` (now a list) held their
+`AbortOnDrop` handles. That made a request that drops cancel them, and no task kept its own guard alive. The snapshot then
+awaited only the tail, the ID speculation, and the search speculation. The non-split path was unchanged.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04, about 0.65 instance-hours, about $0.35 with the root disk).
+NQ was rebuilt through `bench/hybrid/load.py` (2,681,468 rows, 1,024-d f16 cosine, BM25 on `title` and `text`, one recluster
+installed; 185 s to load). Control was main `87424b4` (v0.1.157), candidate was `9030069`, both release builds with
+`target-cpu=neoverse-v1` (the `__arm_get_current_vg` SME symbol needed a stub object at link time on Ubuntu's clang 19), with
+the binaries' mtimes checked. Each start was a fresh `cb1_cold` process pinned to six CPUs: strong reads, IDs only, an empty
+disk cache, a 1 GiB range-memory budget, and 100 cold queries followed by the same 100 warm. ABBA order, 10 starts per arm.
+Scripts: `bench/players/hp1_{load.sh,abba.py,analyze.py}`.
+
+| Hybrid, 10 starts per arm | Control | Candidate | Control over candidate |
+|---|---:|---:|---:|
+| First query p50 ms | 574.0 | 522.5 | **1.098×** (bar 1.2×) |
+| First query p90 ms (the 9th of 10) | 1,205 | 634 | 1.90× (one control outlier) |
+| First query, sorted ms | 478 503 514 558 562 586 594 605 773 1,205 | 424 432 475 486 507 538 577 599 631 634 | |
+| Late cold (queries 41 to 100) p50 / p90 ms | 96.7 / 190.3 | 94.4 / 187.2 | 1.024× / 1.016× |
+| All cold p50 / p90 ms | 106.3 / 249.1 | 103.3 / 229.8 | 1.029× / 1.084× |
+| Warm p50 ms | 10.3 | 11.0 | 0.94× (noise floor) |
+| First-query GETs | 592.5 | 600.5 | not higher by a meaningful margin (+8) |
+| All-100 GETs | 16,903 | 16,923.5 | 0.999× |
+
+Every hybrid start in both arms returned the same answer digest (`b8828a6093beec8d`).
+
+**Why it does not pay.** The barrier was real, and the snapshot returned about 290 ms sooner, but the first query gained only
+about 50 ms at the median, because the query is no longer waiting on the snapshot at all. What ends it is the BM25 leg's own
+chain (title postings, then text postings gated on the pruning floor, then the row IDs, per FT1), and the vector leg's 218 MB
+of slab reads now share the fetch slots with BM25 sooner. The spare time shows up as a tighter tail (the slowest start
+fell from 1,205 to 634 ms, though one outlier makes the ten-start p90 weak evidence), not as a faster median. The median
+gain of 1.10× is below both the 1.2× bar and the advisor's own 1.15× kill line, and late-cold gained 1.02×, as it must,
+since only the first query of a cold open takes the snapshot path. The first-query GETs rose by 8 (1.3 percent), which also
+breaks "GETs not higher".
+
+**Not run.** The cold ANN-only and BM25-only parity arms were started and stopped at the gate: with the hybrid result under
+the kill line, spending more instance time could not change the decision, and the candidate was not shipped.
+
+**What it leaves.** The first hybrid query's floor is the BM25 leg's four dependent waves plus the manifest and checkpoint
+directory (0 to 210 ms). A later round would need to shorten that chain itself, or read the first postings before the
+snapshot's tail is known, which adds GETs.
+
+**Cleanup.** The instance, key pair, security group, volume, and `tmp/hp1/` prefix were deleted and verified; nothing else
+in the account was touched.
