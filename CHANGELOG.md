@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.157] - 2026-12-08
+
 ### Changed
 
 - The decoded columns cache is charged for what it holds, and holds the rows hydration returns instead of whole blocks. It charged 48 bytes a row and ignored string payloads (RS2 measured 3.45 times too little), and hydration parsed all 256 rows of a zstd block of `title` or `text` (about 140 KB for NQ text) to keep the one or two rows a query wanted. A compressed string column now caches each returned row (one value, charged at its real size, with a known-empty row cached as such), and a miss reads the block, checks its CRC, and parses only the wanted rows, skipping the rest. Numeric blocks and the ID column keep whole-block entries, now charged at their slots plus string heap. The charge is within 0.88 to 0.92 of jemalloc's live bytes. On an m7gd.2xlarge with the NQ hybrid store, hydrated hybrid rose from 278 to 344 q/s cold (291 to 346 warm) with p90 14.0 to 10.7 ms, every other cell within the noise, and peak RSS fell 5 to 6 percent. No new setting.
@@ -1130,7 +1132,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.156...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.157...HEAD
+[0.1.157]: https://github.com/endgame-labs/blowfish/compare/v0.1.156...v0.1.157
 [0.1.156]: https://github.com/endgame-labs/blowfish/compare/v0.1.155...v0.1.156
 [0.1.155]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.155
 [0.1.154]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.154
