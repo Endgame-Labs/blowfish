@@ -1292,56 +1292,34 @@ async fn catch_up_hinted_inner(
             let schema = state.schema.clone();
             let splits = hint.splits_text(&dirs, &slabs, &segments, &lineage);
             if splits {
-                // Both halves warm behind the query: the snapshot returns when the tail is read,
-                // and each leg waits only for what it reads. The reads are single-flighted with the
-                // query's own, so nothing is fetched twice. The tasks must not outlive the request,
-                // and must not keep its guard alive: they carry a context with a guard of their own,
-                // while the request's guard aborts them.
-                let guards = hint.context.spec_guard.clone();
-                for part in [Part::OnlyText, Part::WithoutText] {
-                    let mut hint = hint.clone();
-                    hint.context = hint.context.speculative_guard();
-                    let (store, segments, text, dirs, slabs, schema, lineage, prefetched) = (
-                        store.clone(),
-                        segments.clone(),
-                        text.clone(),
-                        dirs.clone(),
-                        slabs.clone(),
-                        schema.clone(),
-                        lineage.clone(),
-                        prefetched.clone(),
-                    );
-                    let (task, registration) = futures::future::AbortHandle::new_pair();
-                    let none = BTreeMap::new();
-                    tokio::spawn(futures::future::Abortable::new(
-                        async move {
-                            // Text reads need no lineage or prefetched directory hints.
-                            let (lineage, prefetched) = if part == Part::OnlyText {
-                                (&[][..], &none)
-                            } else {
-                                (&lineage[..], &prefetched)
-                            };
-                            hint.warm(
-                                part,
-                                &store,
-                                &segments,
-                                text.as_deref(),
-                                &dirs,
-                                &slabs,
-                                lineage,
-                                prefetched,
-                                &schema,
-                            )
-                            .await
-                        },
-                        registration,
-                    ));
-                    guards
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(crate::read_cache::AbortOnDrop(task));
-                }
+                // The text half keeps warming behind the query: its reads are single-flighted
+                // with the query's own, so nothing is fetched twice.
+                let (hint, store, segments, text, dirs, slabs, schema) = (
+                    hint.clone(),
+                    store.clone(),
+                    segments.clone(),
+                    text.clone(),
+                    dirs.clone(),
+                    slabs.clone(),
+                    schema.clone(),
+                );
+                let none = BTreeMap::new();
+                tokio::spawn(async move {
+                    hint.warm(
+                        Part::OnlyText,
+                        &store,
+                        &segments,
+                        text.as_deref(),
+                        &dirs,
+                        &slabs,
+                        &[],
+                        &none,
+                        &schema,
+                    )
+                    .await
+                });
             }
+            let part = if splits { Part::WithoutText } else { Part::All };
             // The ID speculation stops as soon as the confirmed tail shadows every requested ID.
             let spec = async {
                 let Some(q) = hint.id_lookup.as_deref() else {
@@ -1394,11 +1372,12 @@ async fn catch_up_hinted_inner(
                 // request (a speculation that finished earlier just drops its handle).
                 let (handle, registration) = futures::future::AbortHandle::new_pair();
                 tokio::spawn(futures::future::Abortable::new(run, registration));
-                hint.context
+                *hint
+                    .context
                     .spec_guard
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(crate::read_cache::AbortOnDrop(handle));
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(crate::read_cache::AbortOnDrop(handle));
             };
             let tail = async {
                 let result = tail.await;
@@ -1409,22 +1388,22 @@ async fn catch_up_hinted_inner(
                 }
                 result
             };
-            tokio::join!(tail, spec, search, async {
-                if !splits {
-                    hint.warm(
-                        Part::All,
-                        store,
-                        &segments,
-                        text.as_deref(),
-                        &dirs,
-                        &slabs,
-                        &lineage,
-                        &prefetched,
-                        &schema,
-                    )
-                    .await
-                }
-            })
+            tokio::join!(
+                tail,
+                spec,
+                search,
+                hint.warm(
+                    part,
+                    store,
+                    &segments,
+                    text.as_deref(),
+                    &dirs,
+                    &slabs,
+                    &lineage,
+                    &prefetched,
+                    &schema
+                )
+            )
             .0
         } else {
             tail.await
