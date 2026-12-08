@@ -2290,7 +2290,7 @@ mod predicate_tests {
         assert!(charged >= held, "{charged} < {held}");
         assert!(charged * 10 <= held * 13, "{charged} against {held}");
         let row = Cached::Row(Arc::new(Some(serde_json::Value::String(text))));
-        let charged = PredicateColumns::charge("docs#text\0300", &row);
+        let charged = PredicateColumns::charge("docs#text\x00300", &row);
         assert!((530 + 32..=(530 + 32) * 13 / 10 + 128).contains(&(charged as usize)));
     }
 
