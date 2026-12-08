@@ -35358,3 +35358,69 @@ snapshot's tail is known, which adds GETs.
 
 **Cleanup.** The instance, key pair, security group, volume, and `tmp/hp1/` prefix were deleted and verified; nothing else
 in the account was touched.
+
+## Round CD1: a cold first BM25 query's own waves (`earn_dense` self-trigger and stage-1 chaining; measured and killed, nothing ships)
+
+**Hypothesis (an advisor's).** Two changes with no format change would shorten a cold first BM25 or hybrid query: (1) `DENSE_USES = 2`
+counts `search_unreported` calls, not queries, and a staged `Sum` searches the expensive clause's reader twice (stage 2's
+`masked_scores`, then stage 3), so query 1 earns dense arrays and awaits `build_dense` serially; and (2) stage 1's `title`
+posting reads could start when each segment's `title` term records arrive in the snapshot's `prefetch_plan`. Bars: cold
+first-query BM25 or hybrid p50 at least 1.2× better, GETs not higher, warm and late-cold at parity.
+
+**Step 1: the traces (claim 1 holds).** A control build that logs each use and each build (`BF_TRACE_STAGES=1`), one fresh cold
+`cb1_cold` start per shape, with log lines attributed to queries by timestamp. Query 1 of a BM25 start logged 234 uses and **78
+`build_dense` calls**, query 2 logged 47 builds, and query 3 26. A hybrid start's query 1 logged 75 builds. So the first query does
+earn arrays on its own second call. Build time was median 1.1 ms and maximum 228 ms (BM25) and 102 ms (hybrid) per call, which
+matches FT1's 70 to 319 ms maximum per query. Claim 2 is a statement about which blocks stage 1 reads: a search reads every block
+of a *small* term (at most `SMALL_BLOCKS` = 32 blocks, not a prefix, no array) whatever the floor, so a chained prefetch of those
+same blocks adds no GET in principle. Only the measurement below tested it.
+
+**The changes (not shipped; reverted).**
+- *Part 1 (`p1`).* A `SearchMode::Masked` for `masked_scores` (stages 2 and 4), which does not count as a use: one query can no
+  longer earn an array by itself, and query 2's stage 3 earns it. Same scores.
+- *Part 2 (`p12`).* `SegmentReader::prefetch_small_postings`, called after `prefetch_plan` in the snapshot's text-index warm task:
+  one batched read of the small exact terms' blocks into the posting memo.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04, about 0.75 instance-hours, a few tenths of a dollar), main
+`63e482f` (v0.1.157) as `ctl`, release builds with `target-cpu=neoverse-v1` and the `__arm_get_current_vg` link stub. NQ was
+rebuilt through `bench/hybrid/load.py` (2,681,468 rows, 213 s) under a temporary prefix. Each start was a fresh `cb1_cold` process
+pinned to six CPUs (strong reads, IDs only, an empty disk cache, 100 cold then 100 warm queries). Three arms in rotated, alternating
+order (`bench/players/cd1_abba.py`, `cd1_analyze.py`), 10 starts per arm per shape. A first build of `p1` reused the control's
+`bf-text` artifacts, because the copied sources had older mtimes than the control's build: it failed to compile, I touched every
+source file, and rebuilt (the sizes and GET counts below differ between arms, so each arm is its own code).
+
+| 10 starts per arm | ctl | p1 | p12 |
+|---|---:|---:|---:|
+| BM25 first query p50 / p90 ms | **384.6** / 554.4 | 579.1 / 755.6 | 462.8 / 691.3 |
+| BM25 first-query GETs | **206.5** | 232.5 | 223.5 |
+| BM25 late cold (41 to 100) p50 / p90 ms | 11.8 / 50.4 | 10.5 / 49.1 | 10.7 / 46.6 |
+| BM25 warm p50 ms | 10.5 | 10.3 | 10.0 |
+| Hybrid first query p50 / p90 ms | **526.4** / 1,024 | 519.9 / 798.9 | 595.8 / 735.6 |
+| Hybrid first-query GETs | **585.0** | 586.0 | 585.0 |
+| Hybrid late cold p50 / p90 ms | 80.5 / 129.1 | 80.9 / 138.3 | 79.6 / 137.1 |
+| Hybrid warm p50 ms | 10.5 | 10.8 | 10.0 |
+
+Sorted BM25 first-query ms: ctl 301 320 340 367 378 391 450 493 498 554; p1 359 398 440 528 575 583 666 674 703 756; p12 315 340
+342 451 453 473 512 513 680 691. Every start of every arm returned the same digest (BM25 `6952f6222f6f4ea0`, hybrid
+`b8828a6093beec8d`). The 10-start p90 is the 9th of 10, a weak estimate.
+
+**Why it does not pay.**
+- *Part 1 makes the cold first BM25 query slower* (p50 0.66× of control) and issues 26 more GETs. The array build is not
+  the waste the trace suggested: one batched read of a dense term's whole list is a single wave, while the posting path
+  (window bounds, then the surviving frames, per `SharedRound` stage) takes more round trips and more, smaller GETs to the same
+  ends. Skipping the build moves that cost into stage 3 and loses. Hybrid first-query p50 is level (1.01×), since the vector leg's
+  218 MB of slab reads end that query, as FQ1 found.
+- *Part 2 helps relative to Part 1 on BM25 alone* (463 against 579 ms, 9 fewer GETs), but not enough to pay back Part 1: it is
+  0.83× of control, and on hybrid it is slower than both (596 ms, 0.88× of control). With 10 starts per arm and first-query ranges
+  of 300 to 700 ms, I cannot separate Part 2's effect from noise, and no combination beats the control on the bar's p50.
+- Late-cold and warm are at parity in every arm, as they should be: only the first query of a cold open reaches the changed
+  code, and warm arrays still form on the second use.
+
+**What it leaves.** A cold first BM25 query's `earn_dense` waves are cheaper than their per-call maximum suggests (median 1.1 ms,
+rare 100 to 228 ms builds), and what they save in later waves is worth more than they cost. A later round could try Part 2
+alone against the control (this round measured it only on top of Part 1), or start the build of earned arrays, rather than skip it,
+when the term records arrive. Neither is a lead I would expect to reach 1.2× while the first query is also held by the manifest,
+the checkpoint, and the vector leg. The consecutive-ID `text-keys` elision changes the manifest format, and the brief ruled it out.
+
+**Cleanup.** The instance, key pair, security group, volume, and `tmp/cd1/` prefix were deleted and checked. The one other running
+instance in the account (`rs4`) belongs to another round and was not touched.
