@@ -34724,3 +34724,111 @@ under 12%, and its cycles did not move. The q/s bars (1.2x and 1.1x at 16 client
 **Why it probably does not pay (not tested).** The instruction count falls but the cycles do not, which fits a stage that is bound by cache misses and not by arithmetic: `compact_maxima` itself reads `lengths[row]` for the same
 postings the scoring pass reads, so the random reads stay and only the score arithmetic is saved. I did not look at how many windows the prefilter dropped at stage 1, nor at the first-wave seeding question (the 1-client first wave starts without a
 floor), because a flat cycle count at 16 clients, where the floor is hot in most segments, already rules out the gain.
+
+## Round RS1: where the memory goes across the four PL3 shapes (the RSS follows the cache budgets; nothing leaks, and nothing ships but gauges)
+
+**Question.** PL3 served the 2.68M-row NQ hybrid store (about 5.5 GiB of raw f16 vectors) at 5 to 6.5 GiB RSS with one shape alone, and at 13 to 19 GiB once bm25, vector, hybrid, and boost had run on one server. HY1 fixed the hybrid latency doubling but not the RSS growth. An advisor named two causes: allocator fragmentation (`narenas:4`, 30 s decay), and caches that fill with no shared budget. Neither was verified.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, 8 vCPU, 32 GiB, local NVMe on ext4; about 1.7 instance-hours, everything deleted afterward). Main `4e5b6d8` (v0.1.155), release builds with `target-cpu=neoverse-v1`. The NB2 hybrid store was rebuilt from the BEIR NQ download (2,681,468 rows, loaded over HTTP in 238 s at 11,278 rows/s, then idle). The server ran on CPUs 0 to 5 in a 24 GiB cgroup scope, the clients (`bench/hybrid/measure.py`, the PL3 harness) on CPUs 6 and 7, default settings, eventual consistency. One server process ran the four shapes in sequence (bm25, vector, hybrid, boost, each with its quality pass, 1,000-query one-client pass, and 16-client pass, id-only and hydrated). A sampler wrote `/proc/<pid>/smaps_rollup`, jemalloc statistics, and the cache gauges every 10 s, and each shape ended with 20 s of idle, then a read of `/metrics`.
+
+**What was measured and how.** `Rss`, `Anonymous`, and `RssFile` come from `smaps_rollup` and `/proc/<pid>/status`. Allocator numbers are jemalloc's `allocated` (live heap), `active`, `resident`, and `retained`. Cache numbers are each cache's own byte count: `blowfish_cache_bytes{tier="memory"}` (the range cache), `blowfish_warm_exact_bytes`, and two new gauge families this round adds (see "What ships"): `blowfish_decoded_cache_bytes{pool}` and `blowfish_graph_memory_bytes{kind}`. A second build with jemalloc's heap profiler (`heap-profile` feature, `lg_prof_sample:19`) attributed the live heap by allocation stack. All three builds are of the same source; the gauge build differs from main only by the gauges.
+
+### The reproduction
+
+The first full run on main reproduces PL3: **18.98 GiB peak RSS, 100 percent anonymous.**
+
+| After shape | RSS GiB | Anonymous GiB | File-backed GiB | jemalloc allocated | resident | retained | Range cache (memory tier) | Warm exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bm25 (+20 s idle) | 5.56 | 5.58 | 0.03 | 5.19 | 5.67 | 0.84 | 1.78 | 0.15 |
+| vector | 12.46 | 12.43 | 0.03 | 11.04 | 12.50 | 2.23 | 5.40 | 0.38 |
+| hybrid | 18.83 | 18.81 | 0.03 | 18.27 | 19.82 | 5.21 | 5.50 | 1.15 |
+| boost | 18.92 | 18.90 | 0.03 | 18.28 | 19.92 | 6.49 | 5.52 | 1.15 |
+
+(GiB throughout; `retained` is address space jemalloc keeps mapped, not resident memory.)
+
+### Hypothesis 1, allocator fragmentation: not the cause
+
+`resident − allocated`, the most that fragmentation, size-class slack, and dirty pages can hold, was 0.16 GiB after bm25 and 1.5 to 1.6 GiB after the other three shapes, **8 to 9 percent of the live heap**. Even an allocator with no overhead would lower RSS by 8 percent, a quarter of the 30 percent bar. The 18.3 GiB was live: `allocated` itself was 18.3. (HY1 had already found that 1 s against 30 s decay changed nothing. I did not rerun `narenas`, since the bound above does not depend on it.)
+
+### Hypothesis 2, caches without a shared budget: partly right, and the budget is the limit
+
+The gauge build, same cold start, same 24 GiB cgroup (`gaugecold`; its RSS peaked at 19.20 GiB). All numbers in GiB:
+
+| After shape | RSS | Anon | Allocated | Resident | Range cache | Warm exact | Decoded: general | views | clusters | columns | Graph reserved | **Caches' sum** | Live heap not in a cache |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bm25 | 3.34 | 3.31 | 2.89 | 3.38 | 0.67 | 0 | 1.41 | 0 | 0 | 0.22 | 0 | 2.30 | 0.59 |
+| vector | 12.32 | 12.30 | 10.89 | 12.35 | 5.47 | 0.38 | 1.47 | 0.87 | 0.08 | 0.28 | 0.02 | 8.57 | 2.32 |
+| hybrid | 18.61 | 18.58 | 17.92 | 19.51 | 5.57 | 1.15 | 1.47 | 1.64 | 0.08 | 0.33 | 5.36 | 15.61 | 2.30 |
+| boost | 18.56 | 18.54 | 17.82 | 19.46 | 5.59 | 1.15 | 1.49 | 1.64 | 0.08 | 0.33 | 5.36 | 15.65 | 2.17 |
+
+**Attributing the 18.56 GiB RSS after boost:**
+
+| Part | GiB | Share of RSS |
+| --- | ---: | ---: |
+| Range cache, memory tier (nominal cap 6) | 5.59 | 30% |
+| Graph build reservation (building, zero answers at the end) | 5.36 | 29% |
+| Decoded cache (general 1.49, views 1.64, columns 0.33, clusters 0.08; nominal cap 4 plus the view pool) | 3.54 | 19% |
+| Warm exact-vector cache | 1.15 | 6% |
+| Live heap that no cache accounts for (query transients: posting decodes, rerank buffers, scratch) | 2.17 | 12% |
+| Allocator overhead net of pages never touched (RSS − allocated) | 0.74 | 4% |
+| File-backed pages in this process | 0.03 | 0% |
+| **RSS** | **18.56** | |
+
+- **File pages: none to speak of.** `RssFile` is 0.03 GiB. The blowfish disk cache is read with `pread` (the MEM2 mappings apply to `file://` stores only), so its pages sit in the OS page cache, outside the process's RSS. They count against a cgroup (PL3 saw about 5.4 GiB of them), but they are cache, not a leak.
+- **The caches' sum is 84 percent of the live heap**, and the unaccounted 2.2 GiB (12 percent) is query working memory, which no budget covers.
+- **There is a shared budget, and the process sits at it.** The graph build is admitted against four fifths of the memory limit, less `FOREGROUND`, the foreground caches' nominal budgets (range cache 6 GiB and decoded cache 4 GiB at a 24 GiB limit, which the gauge reads as 10.00 before any traffic, then 11.64 with views resident). 0.8 × 24 = 19.2 GiB; reserved 5.36 plus foreground 11.64 is 17.0; and RSS is 18.6 to 19.2. So the 13 to 19 GiB that PL3 saw is the design ceiling at that limit, reached by the sum of the budgets, and not growth beyond them. It is about 3 percent over the 0.8 line because query transients are outside the budget.
+- **The graph's 5.36 GiB is the single largest avoidable block, and it is not serving.** The heap profile ties it to `construct_hot_graph`: `HotGraphBuilder::new` copies the source vectors (3.0 GiB at the time of the dump), the Vamana build adds 1.0 GiB of neighbor lists, and `finish_inner` another 0.5 GiB. `/_blowfish/v1/status` showed `building: true`, `answered: 0`, and `process_reserved_bytes` 5,754,662,948 from the hybrid shape through the end of boost (about 10 minutes), and PL3 and HY1 saw the same. The RSS therefore carries a 5.4 GiB build for the whole benchmark and no query uses it.
+
+### The same limit, different history: RSS moves 7 GiB at identical throughput
+
+I repeated the suite on the gauge build with the disk cache kept from the previous run (`gaugewarm`), with a 1 GiB range memory tier (`gaugemem1`, `BLOWFISH_CACHE_MEMORY_BYTES`, an existing setting, cold start), and under an 8 GiB cgroup (`cap8`). The sixth run, with the heap profiler, doubles as a second warm-disk measurement.
+
+| Arm | Cgroup | Disk cache at start | Peak RSS GiB | RSS after boost | Range cache after boost |
+| --- | ---: | --- | ---: | ---: | ---: |
+| main, first run | 24 GiB | as loaded | 18.98 | 18.92 | 5.52 |
+| gauge build, cold | 24 GiB | emptied | 19.20 | 18.57 | 5.59 |
+| gauge build, warm | 24 GiB | kept | **11.24** | 11.22 | 0.89 |
+| heap-profile build, warm | 24 GiB | kept | 11.78 | 11.03 | 0.89 |
+| gauge build, 1 GiB memory tier, cold | 24 GiB | emptied | **12.73** | 12.62 | 1.00 |
+| main, 8 GiB cap | 8 GiB | kept | 4.95 | 4.60 | 0.89 |
+
+Throughput and one-client latency (id-only requests; p50 ms and 16-client q/s):
+
+| Arm | bm25 | vector | hybrid | boost |
+| --- | --- | --- | --- | --- |
+| main, first run | 2.5 / 851 | 4.1 / 1,304 | 9.1 / 337 | 6.7 / 627 |
+| gauge build, cold | 2.6 / 839 | 4.3 / 1,276 | 9.0 / 329 | 6.9 / 611 |
+| gauge build, warm | 2.6 / 838 | 4.0 / 1,371 | 9.0 / 338 | 6.6 / 639 |
+| gauge build, 1 GiB memory tier | 2.6 / 877 | 4.3 / 1,206 | 9.3 / 331 | 6.9 / 624 |
+| main, 8 GiB cap | 15.8 / 293 | 4.1 / 1,298 | 25.3 / 98.5 | 3.9 / 347 |
+
+- **RSS depends on the history of the disk cache, not on the workload: 19.2 GiB on a cold start and 11.2 GiB on a warm one, at the same throughput** (the four id-only rows differ by 1 to 5 percent, the noise of one run each). The difference is the range cache's memory tier (5.6 against 0.9 GiB) and part of the 2.2 GiB of working memory. I did not find why the warm server's memory tier stays small when `RangeCache` admits disk hits and S3 fetches by the same code; that is the next thing to read, and it is why I am not calling a cause. What the table does show is that those 4.7 GiB bought no throughput on these four shapes.
+- **Capping the memory tier at 1 GiB cut the peak 34 percent (19.20 to 12.73 GiB) with every id-only row within 6 percent of cold main, but it is not at parity.** The hydrated rows moved: hybrid hydrated p90 14.1 to 31.9 ms and p99 25.0 to 46.7 ms, boost hydrated 612 to 510 q/s (a single run each, so I cannot say how much is noise, but the tail got worse). The tier is also the only cache a deployment without a disk cache has. I did not ship this.
+- **At an 8 GiB cap the server stayed at 4.95 GiB peak RSS (62 percent of the cap), with no OOM kill**, so the cap holds, and 24 GiB of budget is what let the same shapes reach 19 GiB. The price of the smaller budgets is large on two shapes: BM25 id-only 2.9 times lower in q/s, and hybrid 3.4 times lower (25.3 ms p50 against 9.1). That run predates the new gauges, so I did not record the graph or foreground numbers for it.
+
+### Heap profile (live heap by allocation site, hybrid and boost warm, at the end)
+
+The profile build's last dump held 11.8 GiB (a warm run, so the range cache is small), by innermost allocation site in bf crates: the hot-graph builder (`HotGraphBuilder::new`) 3.0 GiB, then `String` from decoded JSON `Value`s in document columns 1.24 GiB (hydration), `ValidatedVector::new` 1.09 GiB (the exact-vector cache), the Vamana neighbor lists 1.01 GiB, BM25 `decode_postings` 0.99 GiB, range-cache blocks 0.56 GiB, `calloc` 0.51 GiB, and the compiled tier's scan and admit 0.5 and 0.4 GiB. The categories match the gauges.
+
+### Conclusion
+
+| Candidate | Verdict |
+| --- | --- |
+| Allocator fragmentation | Not the cause: 8 to 9 percent of the live heap at most, and `allocated` is 18.3 GiB |
+| File pages | Not in the process RSS (0.03 GiB); the 5.4 GiB of page cache PL3 saw is outside it |
+| Caches fill with no shared budget | They do share one: graph admission is `0.8 × limit − foreground`, and RSS lands on that line. The unbudgeted part is query working memory (2.2 GiB, 12 percent) |
+| The growth PL3 saw | The range cache's memory tier filling to its cap on a cold disk cache (5.6 GiB), plus a 5.4 GiB graph build that is still building 10 minutes later, plus the decoded cache and the warm exact cache at their budgets |
+
+**The bar (30 percent lower anonymous RSS at throughput and latency parity) is not met by anything I could contain and verify in the round.** The nearest candidate, a 1 GiB memory tier, gets 34 percent on a cold start but loses on the hydrated tail, and is a cache-sizing policy for every deployment, so it needs paired measurement before a change: ABBA, median of three, on a cold and a warm disk cache, with and without a disk tier.
+
+**Proposals (not coded):**
+
+1. **Find why a warm server's range memory tier holds 0.9 GiB and a cold one 5.6 GiB.** If cold fills admit blocks that nothing re-reads, an admission rule that needs a second touch (the disk tier already has one: `SeenBlocks`) would bring a cold start to the warm number, with no new setting. This is the largest possible saving (4.7 GiB, 25 percent) and has the most evidence behind it.
+2. **Hold the graph build's source copy off the heap.** `HotGraphBuilder::new` reads all 5.5 GiB of f16 vectors into memory (3.0 GiB at the dump) for a graph that took more than 10 minutes to become usable in PL3, and answered nothing in RS1's whole 10 minutes. Building from the already-staged vector file through the existing mapping would remove most of the 5.4 GiB reservation. This is architectural (the build's reservation and `FOREGROUND` planning both change), so I only name it.
+3. **Count query working memory in the budget.** The unaccounted 2.2 GiB is why RSS lands about 3 percent over the 0.8 line. A fixed derived reserve (for example one query worker's peak times the query concurrency) subtracted before the graph is admitted would make the ceiling true, at the cost of a smaller graph at small limits.
+
+### What ships
+
+Observability only, no behavior change and no setting. `/metrics` now publishes `blowfish_decoded_cache_bytes{pool}` (general, views, clusters, columns, predicates, tail_vectors, text_terms) and `blowfish_graph_memory_bytes{kind}` (reserved, foreground), published at each scrape beside `blowfish_alloc_bytes`. The unauthenticated metrics listener (`metrics_router`) now takes the engine so it publishes the same gauges. The gauge build's throughput matches main's within the noise above (hybrid 9.0 against 9.1 ms, 329 against 337 q/s). Digest comparisons were not needed: nothing in the query path changed.
+
+**Reproduce:** `bench/players/pl3_hybrid.sh load` builds the store; the sampler and per-shape driver were scratch scripts (a loop over `measure.py --shapes <shape>` on one server, `smaps_rollup` and `/metrics` read after each shape). `BF_MEM_LOG_SECS=5` prints jemalloc's statistics beside RSS, and the `heap-profile` feature with `_RJEM_MALLOC_CONF=prof:true,lg_prof_sample:19` and `BF_HEAP_DUMP_DIR` gives the allocation sites above (read with `jeprof --collapsed`).

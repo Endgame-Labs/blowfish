@@ -124,11 +124,20 @@ pub fn start_alloc_monitor() {
     bf_alloc::start_monitor();
 }
 /// Unauthenticated metrics listener; bind it only to a trusted monitoring network.
-pub fn metrics_router() -> Router {
-    Router::new().route("/metrics", get(metrics_endpoint))
+pub fn metrics_router(engine: Engine) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics_listener_endpoint))
+        .with_state(engine)
 }
-async fn metrics_endpoint() -> impl IntoResponse {
+async fn metrics_listener_endpoint(State(engine): State<Engine>) -> impl IntoResponse {
+    metrics_response(&engine)
+}
+async fn metrics_endpoint(State(s): State<AppState>) -> impl IntoResponse {
+    metrics_response(&s.engine)
+}
+fn metrics_response(engine: &Engine) -> impl IntoResponse + use<> {
     bf_alloc::publish_gauges();
+    engine.publish_memory_gauges();
     (
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
         prometheus_handle().render(),

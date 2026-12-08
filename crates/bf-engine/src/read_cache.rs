@@ -346,7 +346,6 @@ impl<V: Clone, K: Clone + std::hash::Hash + Eq> ClockCache<V, K> {
             shard.bytes = 0;
         }
     }
-    #[cfg(test)]
     pub fn resident_bytes(&self) -> u64 {
         self.shards
             .iter()
@@ -704,6 +703,26 @@ impl DecodedCache {
     #[cfg(test)]
     pub(crate) fn general_budget(&self) -> u64 {
         self.budget
+    }
+    /// Publish each pool's resident bytes as `blowfish_decoded_cache_bytes{pool}`, so memory
+    /// accounting can be compared with the process's resident set.
+    pub(crate) fn publish_gauges(&self) {
+        let general = self.entries.lock().expect("decoded general lock").bytes;
+        let (columns, predicates) = {
+            let entries = self.columns.entries.lock().expect("decoded columns lock");
+            (entries.columns.bytes, entries.predicates.bytes)
+        };
+        for (pool, bytes) in [
+            ("general", general),
+            ("views", self.view_bytes()),
+            ("clusters", self.clusters.resident_bytes()),
+            ("columns", columns),
+            ("predicates", predicates),
+            ("tail_vectors", self.tail_vectors.resident_bytes()),
+            ("text_terms", self.text_terms.resident_bytes()),
+        ] {
+            metrics::gauge!("blowfish_decoded_cache_bytes", "pool" => pool).set(bytes as f64);
+        }
     }
     /// Bytes charged to the view pool across every scope: views being built, resident, and
     /// dropped but still held by a query.

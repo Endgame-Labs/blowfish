@@ -500,8 +500,9 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let metrics_task = if let Some(address) = metrics_listen.or(config.metrics_listen) {
         let listener = tokio::net::TcpListener::bind(&address).await?;
         tracing::info!(listen = address, "unauthenticated metrics listener enabled");
+        let metrics_engine = engine.clone();
         Some(tokio::spawn(async move {
-            axum::serve(listener, metrics_router()).await
+            axum::serve(listener, metrics_router(metrics_engine)).await
         }))
     } else {
         None

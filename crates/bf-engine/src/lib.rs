@@ -804,6 +804,12 @@ impl Engine {
         indexer::start(&engine);
         engine
     }
+    /// Publish the decoded cache's pools and the graph builds' reservations as gauges, for the
+    /// metrics endpoint.
+    pub fn publish_memory_gauges(&self) {
+        self.0.read_cache.publish_gauges();
+        warm_graph::publish_gauges();
+    }
     /// Drop query caches and resident namespace state, retaining provisioned immutable ANN
     /// files. The next query has cold query caches on a provisioned node. For benchmarks only.
     pub async fn drop_caches(&self) {
