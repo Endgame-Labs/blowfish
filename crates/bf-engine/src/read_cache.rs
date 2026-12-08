@@ -1098,9 +1098,10 @@ pub(crate) struct ReadContext {
     /// A cost or recall reference run (see [`ReadContext::ivf_reference`]): it reads through
     /// existing caches but is not a real touch of a namespace.
     pub(crate) reference: bool,
-    /// Holds a speculative run that outlives the snapshot wave: dropped (and so aborted) when the
+    /// Holds the runs that outlive the snapshot wave (a speculative search and the cold open's
+    /// warm-up halves): dropped (and so aborted) when the
     /// request's last context clone goes.
-    pub(crate) spec_guard: Arc<Mutex<Option<AbortOnDrop>>>,
+    pub(crate) spec_guard: Arc<Mutex<Vec<AbortOnDrop>>>,
     /// Released when the last clone of this context drops (see [`ReadContext::holding`]).
     pub(crate) hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The cache generation this request began under (see [`Fence`]).
@@ -1151,6 +1152,14 @@ impl ReadContext {
             speculative: true,
             spec_guard: Arc::default(),
             hold: None,
+            ..self.clone()
+        }
+    }
+    /// The same request with a guard list of its own: a task that carries this context does not
+    /// keep the request's abort guards alive (and so cannot outlive the request it serves).
+    pub(crate) fn speculative_guard(&self) -> Self {
+        Self {
+            spec_guard: Arc::default(),
             ..self.clone()
         }
     }
