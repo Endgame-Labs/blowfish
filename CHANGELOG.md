@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- With `recall_sample_rate` set to 0, the warm graph is no longer built. Replay returns at once at that rate, so a graph could never be calibrated to serve, yet it was still built and held its memory reservation (RS1 saw 5.4 GiB). No setting.
+
 ## [0.1.158] - 2026-12-08
 
 ### Changed
