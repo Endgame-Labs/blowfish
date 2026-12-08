@@ -34925,3 +34925,32 @@ The profile build's last dump held 11.8 GiB (a warm run, so the range cache is s
 Observability only, no behavior change and no setting. `/metrics` now publishes `blowfish_decoded_cache_bytes{pool}` (general, views, clusters, columns, predicates, tail_vectors, text_terms) and `blowfish_graph_memory_bytes{kind}` (reserved, foreground), published at each scrape beside `blowfish_alloc_bytes`. The unauthenticated metrics listener (`metrics_router`) now takes the engine so it publishes the same gauges. The gauge build's throughput matches main's within the noise above (hybrid 9.0 against 9.1 ms, 329 against 337 q/s). Digest comparisons were not needed: nothing in the query path changed.
 
 **Reproduce:** `bench/players/pl3_hybrid.sh load` builds the store; the sampler and per-shape driver were scratch scripts (a loop over `measure.py --shapes <shape>` on one server, `smaps_rollup` and `/metrics` read after each shape). `BF_MEM_LOG_SECS=5` prints jemalloc's statistics beside RSS, and the `heap-profile` feature with `_RJEM_MALLOC_CONF=prof:true,lg_prof_sample:19` and `BF_HEAP_DUMP_DIR` gives the allocation sites above (read with `jeprof --collapsed`).
+
+## Round SF8 — A warm graph build under steady load (local, in process)
+
+RS1 saw a graph build on an m7gd.2xlarge hold 5.36 GiB for 10 minutes and answer nothing while queries ran. The
+suspect was GB2's elastic helpers. They are not the cause: helpers park under foreground work and always did, and the
+guaranteed workers (two to six) were at idle priority (`SCHED_IDLE`, nice 19) before GB2 as well. GB2's own table
+notes that main's build never finishes under saturation. The build was starved, not stuck: `SCHED_IDLE` threads get
+a weight of 3 against 1,024, so with every core busy the two workers got about a tenth of a percent of a core each.
+
+**Repro.** A temporary test (removed; no tracked probe) built a 30,000-row, 128-dimension graph through the engine's
+`BuildCrew` on a two-thread pool while 16 threads walked a 20,000-row graph in a loop (each walk counted as a query in
+flight, so the crew saw foreground work), on this 8-vCPU VM (load average 9.5 from other workers). Release build.
+
+| Arm | Quiet | 16 saturating threads | Foreground p50 / p90 / p99 |
+|---|---:|---:|---|
+| Idle-priority workers, no rest (v0.1.155) | 1.3 s | not finished at 100 s, and not at 401 s | 0.13 / 0.15 / 4.16 ms |
+| Normal-priority workers, rest after each batch | 1.2 s | 62.9 s | 0.13 / 0.15 / 4.17 ms |
+
+**The fix.** The pool's workers run at normal priority. While foreground work exists, a guaranteed worker rests
+after each batch for `QUERY_P50_NS / BATCH_BUDGET_NS` (8) times that batch's CPU time (`thread_cpu`), ending the rest
+early when foreground work ends. A batch is at most one eighth of a warm query's p50 (the helper budget), so a worker
+takes at most one batch per query p50: at most a ninth of a core, about 11%, however busy the machine. Helpers keep
+idle priority and park. Only the graph build rests (`Phase::new_yielding`); recluster's phases do not. The constant
+is derived from the existing two budgets, with no setting.
+
+**What it costs.** A saturated build is slow by design: about 0.22 core for two workers (0.67 on a 16-core host), so
+the 1M-row NQ shape (about 290 CPU-seconds on two workers) would take on the order of 20 minutes under saturation
+instead of never. Source decoding and binary codes are not chunked, so they run unthrottled at normal priority
+for their (short, seconds-long) duration, like the stitch pool (G52). Not measured on EC2 or at 1,024 dimensions.

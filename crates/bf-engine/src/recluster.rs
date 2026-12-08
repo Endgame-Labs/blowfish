@@ -635,10 +635,11 @@ impl Engine {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        if let Some((held, permits, arrived)) = gate
+                        if let Some((held, permits, arrived, wake)) = gate
                             && held == ns2
                         {
                             arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            wake.notify_one();
                             let _ = permits.acquire().await;
                         }
                         let panicking = PANIC_UPLOAD
@@ -1777,12 +1778,14 @@ static FAIL_UPLOAD: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex
 #[cfg(test)]
 static PANIC_UPLOAD: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
 /// A test holds every upload task of one namespace's build before its first request, counting
-/// those that arrived. The `Arc` is cloned into each held task, so its count shows which live.
+/// those that arrived, and wakes the test's `Notify` as each one does. The counter's `Arc` is
+/// cloned into each held task, so its count shows which live.
 #[cfg(test)]
 type UploadGate = (
     String,
     Arc<tokio::sync::Semaphore>,
     Arc<std::sync::atomic::AtomicUsize>,
+    Arc<tokio::sync::Notify>,
 );
 #[cfg(test)]
 static HOLD_UPLOADS: std::sync::Mutex<Option<UploadGate>> = std::sync::Mutex::new(None);
@@ -2213,9 +2216,6 @@ mod helper_tests {
 
     #[test]
     fn cancelling_mid_phase_stops_every_phase_and_returns_the_cores() {
-        let _serial = SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let vectors = rows(3_000, 16);
         let present: Vec<u32> = (0..vectors.len() as u32).collect();
         let read = |g: u32, _: &mut Vec<u8>| vectors[g as usize].clone();
@@ -2223,34 +2223,29 @@ mod helper_tests {
         let ranges = std::iter::once(0..60).collect::<Vec<_>>();
         let neighbors = leaf_neighbors(&leaves, &[vec![0f32; 16]], &ranges, 5);
         let spare = std::thread::available_parallelism().map_or(2, |n| n.get());
-        CORES.store(spare + 8, Relaxed);
         for stop_after in [0usize, 1, 7, 100] {
             let calls = std::sync::atomic::AtomicUsize::new(0);
             let stopping = || calls.fetch_add(1, Relaxed) >= stop_after;
             let mut leaf_of: Vec<u32> = (0..vectors.len()).map(|i| (i % 60) as u32).collect();
-            let moved = pool().install(|| {
-                reassign_nearby(
+            // The phase is planned on the pool thread that runs this closure, so that thread
+            // takes the lease from a slot of its own: no other test's phase can hold it, and
+            // every run plans helpers with the same small batches.
+            let (slot, moved) = pool().install(|| {
+                let (slot, _isolated) = elastic::tests::isolate(spare + 8);
+                let moved = reassign_nearby(
                     &present,
                     &read,
                     &leaves,
                     &neighbors,
                     &mut leaf_of,
                     &stopping,
-                )
+                );
+                (slot, moved)
             });
             assert!(moved.is_none(), "stop after {stop_after} calls");
+            // A cancelled phase has dropped its lease by the time it returns.
+            assert_eq!(slot.load(std::sync::atomic::Ordering::Acquire), 0);
         }
-        CORES.store(0, Relaxed);
-        // The cores are free for the next phase (another test may borrow them for a moment).
-        let mut free = false;
-        for _ in 0..500 {
-            free = !elastic::leased();
-            if free {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(free);
     }
 }
 
@@ -2408,18 +2403,25 @@ mod pipeline_tests {
             ns.to_string(),
             Arc::new(tokio::sync::Semaphore::new(0)),
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
         );
         *HOLD_UPLOADS.lock().unwrap() = Some(gate.clone());
         let name = ns.to_string();
+        let wake = gate.3.clone();
         let build = tokio::spawn(async move {
             let _ = recluster(&e, &name, 3000).await;
+            // A build that ends early wakes the waiter to see it will not get more uploads.
+            wake.notify_one();
         });
-        for _ in 0..600 {
-            if gate.2.load(std::sync::atomic::Ordering::SeqCst) >= want {
-                break;
+        // Wake on each upload that arrives, however slowly a loaded machine encodes the slabs.
+        // The timeout only keeps a broken build from hanging the suite.
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while gate.2.load(std::sync::atomic::Ordering::SeqCst) < want && !build.is_finished() {
+                gate.3.notified().await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        })
+        .await;
+        assert!(waited.is_ok(), "the build never reached {want} upload(s)");
         let arrived = gate.2.load(std::sync::atomic::Ordering::SeqCst);
         *HOLD_UPLOADS.lock().unwrap() = None;
         (gate, build, arrived)
@@ -2479,6 +2481,7 @@ mod pipeline_tests {
             ns.to_string(),
             Arc::new(tokio::sync::Semaphore::new(1 << 20)),
             arrived.clone(),
+            Arc::new(tokio::sync::Notify::new()),
         ));
         *FAIL_UPLOAD.lock().unwrap() = Some((ns.to_string(), 0));
         let failed = recluster(&e, ns, 600).await;

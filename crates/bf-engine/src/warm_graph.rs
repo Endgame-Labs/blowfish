@@ -2749,8 +2749,9 @@ fn stitch_pool() -> &'static rayon::ThreadPool {
 /// claim batches through one cursor and park between batches whenever foreground work exists, so
 /// they add no memory-bandwidth pressure while queries run, which is what capped Round GB1's pool.
 /// A helper claims at most as many points as fit the recluster's latency budget (`ns_per_item` each,
-/// at least one), so a query waits at most that long for its core. Helpers run at the pool's
-/// background priority. With no spare core, or another phase holding them, the batches are
+/// at least one), so a query waits at most that long for its core. Helpers run at background
+/// priority; the pool's workers run at normal priority and rest after each batch while foreground
+/// work exists (`recluster::REST_FACTOR`), so a build under steady load still moves. With no spare core, or another phase holding them, the batches are
 /// [`GRAPH_BATCH`] points, as on the default crew.
 #[derive(Default)]
 struct BuildCrew {
@@ -2803,12 +2804,16 @@ impl bf_vector::warm_graph::Crew for BuildCrew {
         crate::recluster::Phase::new_yielding(items, small, GRAPH_BATCH).for_chunks(
             items,
             || {
-                #[cfg(not(all(test, target_os = "linux")))]
-                background_priority();
-                // A thread outside the pool is a helper: count its CPU when it leaves.
-                let guard = rayon::current_thread_index()
-                    .is_none()
-                    .then(|| CpuGuard::new(&self.helper_cpu_ns));
+                // A thread outside the pool is a helper: it runs only on spare cores, so it
+                // yields to everything else, and its CPU is counted when it leaves. The pool's
+                // workers keep normal priority: at idle priority they got almost no CPU while
+                // queries saturated the cores, and the build never finished. The phase makes
+                // them rest instead (see `REST_FACTOR`), which bounds their share.
+                let guard = rayon::current_thread_index().is_none().then(|| {
+                    #[cfg(not(all(test, target_os = "linux")))]
+                    background_priority();
+                    CpuGuard::new(&self.helper_cpu_ns)
+                });
                 (make(), guard)
             },
             |(work, _), batch| work(batch),
@@ -2821,10 +2826,6 @@ fn pool() -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(build_threads())
             .thread_name(|n| format!("warm-graph-{n}"))
-            .start_handler(|_| {
-                #[cfg(not(all(test, target_os = "linux")))]
-                background_priority();
-            })
             .build()
             .expect("warm graph CPU pool")
     })
@@ -2927,7 +2928,7 @@ impl Engine {
         let source_attribute = attribute.to_owned();
         let runtime = tokio::runtime::Handle::current();
         // Source decoding and graph construction run on the same two-worker
-        // low-priority pool. The worker owns its charge even if its waiter is aborted.
+        // pool, at normal priority (its crew batches rest while queries run). The worker owns its charge even if its waiter is aborted.
         let worker_running = self.0.stop.track();
         let mut built = tokio::task::spawn_blocking(move || {
             pool().install(|| {

@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- A warm graph build no longer starves while queries keep every core busy. Its two to six workers ran at idle priority, which under steady load gets about a thousandth of a core, so a build could hold its memory reservation for ten minutes or more and serve nothing. The workers now run at normal priority and rest after each batch while a query, write, or index pass is in flight, for eight times the batch's CPU time (a query's p50 over the batch budget), so each takes at most a ninth of a core and the foreground load is not slowed. Helper threads on spare cores still run at idle priority and park. In process, 30,000 rows of 128 dimensions against 16 saturating query threads: the old build had not finished after 400 s and the new one took 63 s, with foreground p50, p90, and p99 unchanged. No setting.
+
 ### Added
 
 - `/metrics` reports where the decoded cache's memory is (`blowfish_decoded_cache_bytes{pool}`: general, views, clusters, columns, predicates, tail_vectors, and text_terms) and what graph builds have reserved (`blowfish_graph_memory_bytes{kind}`: reserved, and the foreground charge builds plan against), beside the existing `blowfish_alloc_bytes` and `blowfish_cache_bytes`, so resident memory can be set against what each cache says it holds. The separate unauthenticated metrics listener now takes the engine, so it publishes the same gauges.
