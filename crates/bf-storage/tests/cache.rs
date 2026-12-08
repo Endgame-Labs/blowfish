@@ -971,3 +971,33 @@ fn walk(dir: &std::path::Path) -> Vec<(String, u64)> {
     }
     out
 }
+
+#[tokio::test]
+async fn forgetting_frees_only_memory_blocks_wholly_inside_the_given_ranges() {
+    let (store, backend, _) = setup(CacheConfig {
+        memory_bytes: 1 << 20,
+        block_size: 256,
+        ..config()
+    })
+    .await;
+    let reader = store.range_reader("object").await.unwrap();
+    // Blocks 0 to 3 (bytes 0..1024) are cached.
+    reader.read(0..1024).await.unwrap();
+    assert!(reader.is_memory_resident(0..1024));
+    // A span that covers blocks 1 and 2 whole and only part of block 3 frees blocks 1 and 2.
+    let freed = store.forget_cached(&[("object".to_owned(), 256..800)]);
+    assert_eq!(freed, 512);
+    assert!(reader.is_memory_resident(0..256));
+    assert!(!reader.is_memory_resident(256..512));
+    assert!(!reader.is_memory_resident(512..768));
+    assert!(reader.is_memory_resident(768..1024));
+    // Another object is untouched.
+    assert_eq!(store.forget_cached(&[("other".to_owned(), 0..4096)]), 0);
+    assert!(reader.is_memory_resident(768..1024));
+    // The whole object goes, and a later read fetches again.
+    store.forget_cached(&[("object".to_owned(), 0..u64::MAX)]);
+    assert!(!reader.is_memory_resident(0..256));
+    backend.ranges.lock().unwrap().clear();
+    reader.read(0..64).await.unwrap();
+    assert!(!ranges(&backend).is_empty());
+}

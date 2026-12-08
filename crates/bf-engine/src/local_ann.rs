@@ -249,6 +249,22 @@ struct Stage {
     /// holds no lease, is never evicted for capacity, and never deletes the directory.
     shared: bool,
 }
+/// Free the range cache's memory-tier copies of bytes a published stage now serves from local
+/// disk. While a tier stages, foreground queries read its slabs through the cache and admit those
+/// blocks; once the stage answers, nothing reads them again, but they would stay pinned until
+/// evicted. Only blocks wholly inside a staged range go, so a range the stage does not hold keeps
+/// its cached blocks. Blocks stay on the disk tier.
+fn release_cached(store: &Storage, stage: &Stage) {
+    let spans: Vec<_> = stage
+        .files
+        .iter()
+        .map(|(key, file)| (key.clone(), file.base..file.base.saturating_add(file.len)))
+        .collect();
+    let freed = store.forget_cached(&spans);
+    if freed > 0 {
+        metrics::counter!("blowfish_ann_staging_released_bytes_total").increment(freed);
+    }
+}
 impl Drop for Stage {
     fn drop(&mut self) {
         if !self.shared && (!self.durable || self.bad.load(Ordering::Relaxed)) {
@@ -1405,6 +1421,7 @@ impl Manager {
                 .stop
                 .run(manager.build(&store, &scope, &set, lease, extras, pre, &mut live))
                 .await;
+            let mut installed = None;
             let job = {
                 let mut state = manager.state.lock().expect("ANN staging lock");
                 let cancelled = state.cancelled.contains(&key);
@@ -1421,7 +1438,7 @@ impl Manager {
                         None
                     }
                     Some(Ok((stage, job))) => {
-                        Self::install(&mut state, key.clone(), &scope, stage);
+                        installed = Some(Self::install(&mut state, key.clone(), &scope, stage));
                         if live.is_none() {
                             metrics::counter!("blowfish_ann_staging_total", "outcome" => "ready")
                                 .increment(1);
@@ -1448,6 +1465,9 @@ impl Manager {
                 drop(doomed);
                 job
             };
+            if let Some(stage) = installed {
+                release_cached(&store, &stage);
+            }
             let Some(job) = job else { return };
             manager.finish_tier(&store, &scope, &set, key, job).await;
         });
@@ -1499,6 +1519,7 @@ impl Manager {
             }
             None => Some(Ok(None)),
         };
+        let mut installed = None;
         {
             let mut state = self.state.lock().expect("ANN staging lock");
             let cancelled = state.cancelled.contains(&key);
@@ -1510,7 +1531,7 @@ impl Manager {
                 }
                 Some(Ok(stage)) if !cancelled => {
                     if let Some(stage) = stage {
-                        Self::install(&mut state, ckey.clone(), scope, stage);
+                        installed = Some(Self::install(&mut state, ckey.clone(), scope, stage));
                     }
                     metrics::counter!("blowfish_ann_staging_total", "outcome" => "companions")
                         .increment(1);
@@ -1525,6 +1546,9 @@ impl Manager {
                 }
                 _ => ok = false,
             }
+        }
+        if let Some(stage) = installed {
+            release_cached(store, &stage);
         }
         // Release the code marker now: the tails are slow and paced, and every other tier's
         // code stage must be free to start. The exact copy has a marker of its own, and only
@@ -1550,11 +1574,12 @@ impl Manager {
             .stop
             .run(self.build_exact(store, scope, set, &key))
             .await;
-        self.conclude_exact(scope, key, ekey, ckey, exact);
+        self.conclude_exact(store, scope, key, ekey, ckey, exact);
     }
     /// Install (or drop) the result of a tail copy, and release the tier's exact slot.
     fn conclude_exact(
         &self,
+        store: &Storage,
         scope: &str,
         key: String,
         ekey: String,
@@ -1577,8 +1602,9 @@ impl Manager {
                 drop(stage);
             }
             Some(Ok(stage)) if !cancelled => {
+                let mut installed = None;
                 if let Some(stage) = stage {
-                    Self::install(&mut state, ekey, scope, stage);
+                    installed = Some(Self::install(&mut state, ekey, scope, stage));
                     metrics::counter!("blowfish_ann_staging_total", "outcome" => "exact")
                         .increment(1);
                 }
@@ -1586,6 +1612,10 @@ impl Manager {
                     state.settled.clear();
                 }
                 state.settled.insert(key);
+                drop(state);
+                if let Some(stage) = installed {
+                    release_cached(store, &stage);
+                }
             }
             Some(Ok(Some(stage))) => {
                 stage.bad.store(true, Ordering::Relaxed);
@@ -2033,6 +2063,9 @@ impl Manager {
             // for it: a crash before it ends leaves no completion record, and the next start
             // downloads again.
             *live = self.publish_live(scope, set, &stage, &fetched);
+            if let Some(live) = live.as_deref() {
+                release_cached(store, live);
+            }
             #[cfg(test)]
             {
                 let hold = self.persist_hold.lock().expect("hold").clone();
@@ -3490,8 +3523,17 @@ mod tests {
         salt: u32,
         dtype: bf_vector::VectorType,
     ) -> (Storage, SlabSet, Vec<u8>, u64) {
+        fixture_cache(salt, dtype, Default::default()).await
+    }
+
+    async fn fixture_cache(
+        salt: u32,
+        dtype: bf_vector::VectorType,
+        cache: bf_storage::CacheConfig,
+    ) -> (Storage, SlabSet, Vec<u8>, u64) {
         let store = Storage::open(&StorageConfig {
             url: "memory://".into(),
+            cache,
             ..Default::default()
         })
         .await
@@ -3628,6 +3670,38 @@ mod tests {
         drop(manager);
         assert!(path.join("complete").exists() && exact.join("complete").exists());
         (path, exact, bytes)
+    }
+
+    #[tokio::test]
+    async fn publishing_a_stage_frees_the_range_cache_blocks_it_now_serves() {
+        let work = scratch();
+        let cache = bf_storage::CacheConfig {
+            block_size: 16 << 10,
+            ..Default::default()
+        };
+        let (store, mut set, _, _) = fixture_cache(23, bf_vector::VectorType::F32, cache).await;
+        let key = set.slabs[0].live.key.clone();
+        let key = &key;
+        // A query read the object through the cache while the stage was being built.
+        let reader = store.range_reader(key).await.unwrap();
+        let end = reader.len();
+        // The fixture records the payload's size, but the stored object also carries a footer.
+        set.slabs[0].live.size = end;
+        set.slabs[0].files.get_mut("annv2:vector").unwrap().size = end;
+        publish(&store, &set, false, 1).await;
+        reader.read(0..end).await.unwrap();
+        assert!(reader.is_memory_resident(0..end));
+        let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+        manager.observe(&store, "", &set, 32, 16, &Vec::new);
+        let stage = ready(&manager, "", &set).await;
+        assert!(stage.files.contains_key(key));
+        // The code prefix and the exact tails together serve the object up to its footer. The
+        // blocks wholly inside them left the memory tier, and the block that holds the footer
+        // (only partly served locally) and the one holding the prefix's end stay.
+        let block = 16 << 10;
+        assert!(end > 4 * block);
+        assert!(!reader.is_memory_resident(block..end - block));
+        assert!(reader.is_memory_resident(end - 64..end));
     }
 
     #[tokio::test]
@@ -4081,7 +4155,7 @@ mod tests {
             evicted
         };
         drop(evicted);
-        manager.conclude_exact("", code, ekey.clone(), ckey, Some(Ok(Some(tails))));
+        manager.conclude_exact(&store, "", code, ekey.clone(), ckey, Some(Ok(Some(tails))));
         let state = manager.state.lock().unwrap();
         assert!(!state.ready.contains_key(&ekey));
         assert!(state.exact_pending.is_empty());

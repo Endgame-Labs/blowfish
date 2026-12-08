@@ -579,6 +579,38 @@ impl RangeCache {
             disk.lock().expect("disk cache lock").clear();
         }
     }
+    /// Drop the memory-tier blocks and exact ranges that lie wholly inside one of `spans`
+    /// (object path, logical byte range). Returns the bytes freed. Disk-tier copies stay.
+    pub(crate) fn forget(&self, spans: &HashMap<String, Vec<Range<u64>>>) -> u64 {
+        let mut doomed = Vec::new();
+        for (key, _) in self.memory.iter() {
+            let Some(ranges) = spans.get(&*key.path) else {
+                continue;
+            };
+            let (start, end) = if key.span > 0 {
+                (key.index, key.index.saturating_add(key.span))
+            } else {
+                let size = if key.small > 0 {
+                    key.small as u64
+                } else {
+                    self.config.block_size as u64
+                };
+                let start = key.index.saturating_mul(size);
+                (start, start.saturating_add(size).min(key.len))
+            };
+            if ranges.iter().any(|r| r.start <= start && end <= r.end) {
+                doomed.push(key);
+            }
+        }
+        let mut freed = 0;
+        for key in doomed {
+            if let Some(bytes) = self.memory.remove(&*key) {
+                freed += bytes.len() as u64;
+            }
+        }
+        self.memory.run_pending_tasks();
+        freed
+    }
     pub(crate) async fn open(config: CacheConfig) -> Result<Self, Error> {
         if config.block_size == 0
             || config.block_size > u32::MAX as usize
