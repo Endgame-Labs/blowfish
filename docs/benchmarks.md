@@ -34586,3 +34586,108 @@ dominates and p99 is 34 to 35 ms); at 16 clients strong is 1.09x p50 and 1.07x q
 **Why it falls short of `max(legs)`.** Hybrid's 50-candidate BM25 leg is longer than the limit-10 BM25 row above (an earlier trace put it near 4.8 ms against 3.5 ms for the ANN leg), so the BM25 leg is the long pole, and
 it does not speed up with more cores (the split variants), so forking the ANN leg can hide only the 4 ms it overlaps, not the extra ~1 ms of join, fusion, and hydration. The remaining gain needs a faster BM25 leg, not more overlap.
 Whether to ship a 1.20x 1-client gain that misses the 1.3x bar is the coordinator's call: no bar regresses.
+
+## Round BM8: the BM25 k=50 leg of the hybrid (profile, and a stage work queue)
+
+**Question.** After HY2 the hybrid's long pole is its 50-row BM25 leg (about 4.8 ms, and it did not speed up with 3, 5, or 6 cores). An advisor's hypothesis had two parts: (1) score only the top `2k` (100)
+title rows in stage 2 of a staged round, because rows 101 to 1,024 "only tighten `L`"; and (2) replace `parallel_round`'s static striding with an atomic work queue and a hot floor, because "all cores race
+against a cold floor", which would explain a 2.13x CPU inflation (3.0 ms x 6 cores = 18 CPU-ms against 8.5 CPU-ms at 16 clients). I profiled first, then built the work queue. **Neither part reaches its bars, so nothing ships from this
+round** (details below); the queue is on the branch as a separate, exact, measured option.
+
+**Box.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, the PL3 and HY2 setup: server on CPUs 0 to 5 in a 24 GiB scope, clients on CPUs 6 and 7, NVMe disk cache, S3 in the region), run twice (the first instance's
+store was deleted before I decided to build the queue), about 1.5 instance-hours in all (about 0.6 for the profile, 0.8 for the paired runs). The hybrid store (NB2: 2,681,468 rows, `title` and `text` BM25, 1,024-d f16 vector) was loaded from the NQ data with `bench/hybrid/load.py` (184 to
+208 s each time). The text index has **17 segments** per query, not 32 (32 is the vector slab count). Both binaries are release builds with `target-cpu=neoverse-v1`, built one after the other from the same checkout (mtimes in
+`results/bm8-bins.txt` on the box). Everything was deleted afterwards, including the S3 prefix.
+
+### 1. Where the time goes (profile on main `58e9675`, eventual, warm, 1 client)
+
+A throwaway stderr probe (30 lines, not kept) stamped every segment's four stages and three barriers, and each round's wall time and CPU (`context.cpu_nanos`). Medians over about 900 warm queries:
+
+| Shape | Client p50 | Round wall | Round CPU | Critical path, stages 1 / 2 / 3 / 4 | CPU summed over segments, stages 1 / 2 / 3 / 4 | Stage 2 share of CPU |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| BM25 k=50, 6 threads | 3.6 ms | 2.42 ms | 8.65 CPU-ms | 0.69 / 0.41 / 0.97 / 0.14 ms | 3.08 / 1.45 / 3.51 / 0.28 ms | 17% |
+| BM25 k=10, 6 threads | 2.5 ms | 1.68 ms | 6.0 CPU-ms | 0.66 / 0.38 / 0.42 / 0.10 ms | 2.97 / 1.34 / 1.41 / 0.04 ms | 22% |
+| Hybrid's BM25 leg (k=50, 3 threads, ANN leg running) | 6.2 ms | 6.4 ms | 11.9 CPU-ms | 1.25 / 1.09 / 2.80 / 0.36 ms | 2.7 / 2.1 / 4.5 / 0.3 ms | 17% |
+
+- **The hybrid's wall time is its BM25 round** (6.4 ms round, 6.2 ms query): the ANN leg finishes inside it.
+- **There is no 2.13x CPU inflation.** The advisor compared wall time times cores (3.0 ms x 6) with CPU. The round's CPU at 1, 2, 3, and 6 threads (BM25 k=50) is 6.7, 7.2, 7.5, and 8.0 ms (1.19x at 6 threads), while its wall time is
+  6.54, 3.99, 3.21, and 2.37 ms (client p50 8.0, 5.2, 4.3, 3.4 ms). That fits `1.4 ms + 5.1 ms / threads`: **about 1.4 ms of the round does not shrink with threads** (the ideal at 6 threads would be 8.0 / 6 = 1.3 ms against 2.37 measured).
+  The round's CPU is mostly the two clause searches themselves (stages 1 and 3: 6.6 of 8.3 CPU-ms at k=50).
+- **The floor is not cold in stage 3.** `dear_floor` raises the expensive clause's floor to `L - cut_a` (the largest floor whose bound stays under `L`) at the barrier before stage 3, so every thread starts at that floor.
+- **The imbalance is real but modest.** A thread owns segments `t, t+6, t+12`; stage 1 per segment runs 20 to 480 us, so each stage ends at its slowest thread (critical path 2.2 ms against 1.4 ms if the CPU sums split evenly).
+
+### 2. Hypothesis 1, decoupling stage 2, cannot be exact (and would not save much)
+
+Stage 2 scores the expensive clause for every row in the cheap list (about 1,090 rows over 17 segments, 1.45 CPU-ms at k=50, 17% of the round). The claim was that scoring only the best 100 by title leaves `L` valid, and "any missed row above
+`L` is recovered in stage 3 or 4". It is not: `L` is a valid lower bound either way, but exactness needs the *total* of every row above the cheap cut. The expensive floor is chosen as `c = L - cut_a` (the cut makes `bound(cut_a, c) < L` just
+true), so a row outside the expensive list scores below `c`, and a title-listed row with title score `a >= cut_a` can still total `a + (just under c) >= L` unless it was scored. Rows 101 to 1,024 therefore have to be scored (or they have to
+be dropped with a bound that equals the proof's own threshold, which fails the acceptance test). Skipping them would loosen the bound to the 100th title score, which is the same as a shorter cheap list, and `first_shared_list` measured 1,024
+rows as cheapest at k=50 (13.7 CPU-ms against 15.6 at 4,096; shorter lists were not cheaper at k=10 beyond noise). I did not build it.
+
+### 3. Hypothesis 2, a work queue instead of static stripes
+
+**Change.** A staged round's four stages are now units of work claimed from one queue per stage (`SharedRound::work`). Each thread claims the next segment of the current stage, runs it, and, when none is left, waits for the stage's
+barrier (the count of segments that finished it). A segment's results wait in a slot between stages, so any thread can run its next stage. A thread keeps at most `segments.div_ceil(threads)` segments in flight (the stripe a thread used to own,
+so no new constant): this only matters when a stage waits on I/O, where a cold stage must still overlap its segments' reads; a warm stage finishes on its first poll, so threads claim one segment at a time and a late-starting thread still finds
+work. The sequential staged path is the same worker with a window of every segment. The unstaged ladder keeps its stripes. No setting, no variable, no format change.
+
+**Local tests.** `cargo test -p bf-engine --test sum_floor --test stage4_cap --test h2b_share_panic --test h1_text_property` (the staged-round property, floor, cap, and panic-hook tests) pass.
+
+**Paired runs.** ABBA (main, candidate, candidate, main), a fresh server per arm (OS cache dropped, disk cache kept), IDs only, limit 10 (BM25 k=50 is `limit` 50; hybrid asks 50 per leg), a digest pass, then at 1, 4, and 16 clients a discarded
+warm-up and a timed pass (1,000, 2,000, and 3,000 requests). The boosted row is `Sum(BM25(title), BM25(text), 0.05 x popularity)` at limit 10. Each cell is the mean of the arm's two runs. Harness: `bench/players/bm8_run.sh`, `bm8_drive.py`,
+`bm8_report.py`.
+
+| Consistency | Shape | Clients | p50 ms (main -> BM8) | p90 ms | p99 ms | q/s | p50 ratio | q/s ratio |
+| --- | --- | ---: | --- | --- | --- | --- | ---: | ---: |
+| eventual | bm25:10 | 1 | 2.8 -> 2.7 | 4.2 -> 3.9 | 8.8 -> 8.0 | 318.4 -> 334.0 | 1.04x | 1.05x |
+| eventual | bm25:10 | 4 | 6.2 -> 6.0 | 11.0 -> 10.8 | 25.2 -> 23.0 | 538.2 -> 554.4 | 1.03x | 1.03x |
+| eventual | bm25:10 | 16 | 18.8 -> 18.1 | 31.3 -> 25.0 | 48.6 -> 38.0 | 753.0 -> 822.9 | 1.04x | 1.09x |
+| eventual | bm25:50 | 1 | 3.7 -> 3.6 | 6.7 -> 6.2 | 14.1 -> 12.9 | 220.5 -> 232.5 | 1.04x | 1.05x |
+| eventual | bm25:50 | 4 | 8.7 -> 8.3 | 18.7 -> 18.1 | 40.6 -> 41.3 | 356.2 -> 371.3 | 1.05x | 1.04x |
+| eventual | bm25:50 | 16 | 28.2 -> 26.9 | 48.4 -> 38.9 | 84.4 -> 63.0 | 492.2 -> 539.7 | 1.05x | 1.10x |
+| eventual | boost:10 | 1 | 3.5 -> 3.5 | 5.6 -> 5.2 | 10.9 -> 9.5 | 250.4 -> 257.6 | 1.01x | 1.03x |
+| eventual | boost:10 | 4 | 8.0 -> 7.5 | 14.6 -> 14.0 | 30.0 -> 29.4 | 417.9 -> 439.4 | 1.06x | 1.05x |
+| eventual | boost:10 | 16 | 24.1 -> 23.0 | 38.5 -> 31.0 | 62.0 -> 48.8 | 593.7 -> 645.7 | 1.05x | 1.09x |
+| eventual | hybrid | 1 | 6.3 -> 6.3 | 10.9 -> 10.1 | 26.3 -> 23.8 | 129.8 -> 134.0 | 1.00x | 1.03x |
+| eventual | hybrid | 4 | 14.7 -> 14.4 | 27.0 -> 25.7 | 50.4 -> 54.1 | 229.5 -> 235.7 | 1.02x | 1.03x |
+| eventual | hybrid | 16 | 44.8 -> 44.0 | 68.5 -> 57.4 | 110.8 -> 85.7 | 322.9 -> 340.0 | 1.02x | 1.05x |
+| strong | bm25:50 | 1 | 11.1 -> 10.8 | 21.5 -> 21.1 | 38.0 -> 34.6 | 75.2 -> 77.6 | 1.03x | 1.03x |
+| strong | bm25:50 | 4 | 12.2 -> 11.8 | 22.1 -> 20.7 | 42.2 -> 48.7 | 265.9 -> 267.4 | 1.03x | 1.01x |
+| strong | bm25:50 | 16 | 30.6 -> 29.1 | 51.3 -> 43.1 | 94.7 -> 76.8 | 440.5 -> 481.8 | 1.05x | 1.09x |
+| strong | hybrid | 1 | 11.4 -> 10.7 | 20.0 -> 16.9 | 41.4 -> 32.8 | 73.8 -> 81.7 | 1.07x | 1.11x |
+| strong | hybrid | 4 | 14.5 -> 14.3 | 26.7 -> 25.9 | 58.2 -> 54.2 | 220.6 -> 227.0 | 1.02x | 1.03x |
+| strong | hybrid | 16 | 45.1 -> 44.8 | 69.4 -> 59.8 | 107.2 -> 91.1 | 320.2 -> 333.1 | 1.01x | 1.04x |
+
+**Digests.** The SHA-256 of every ordered ID and the bits of every `$dist` is identical in all four runs of both binaries, in both consistency modes: hybrid over all 3,452 queries (`3d1049cf14fb5032...`), BM25 k=10 (`fa76177247f45fd0...`), BM25 k=50 (`e7138ba2a00adbd8...`), and boosted BM25 over the first 1,000 (`5590538b3fba70da...`).
+
+**Against the bars.**
+
+| Bar | Result |
+| --- | --- |
+| BM25 k=50 1-client p50 at least 1.3x main | **missed: 1.04x** (3.7 -> 3.6 ms eventual; 1.03x strong) |
+| Hybrid 1-client p50 at least 1.15x main | **missed: 1.00x eventual** (6.3 -> 6.3 ms), 1.07x strong (11.4 -> 10.7 ms) |
+| 16-client q/s at least 0.98x main | met: 1.04x to 1.10x on every shape |
+| Digests identical | met |
+
+The queue is a consistent small win where it was meant to remove skew: 16-client q/s is 1.04x to 1.10x on every shape (BM25 k=50 1.10x, boosted 1.09x) and the 16-client p90 and p99 fall 10% to 25%, which is the straggler at the barriers. The 1-client
+latency gain is 0 to 7%. Per the round's rule (a miss on the latency bars means do not ship), I added no changelog entry; the code is its own commit on the branch if the coordinator wants the throughput.
+
+### 4. What the other levers did (not kept)
+
+- **More threads, with the OS doing the balancing** (BM25 k=50 and hybrid, eventual, 1 client p50, one run each): 6 threads 3.51 and 6.07 ms; 12 threads 3.67 and 5.65 ms; 17 threads (one per segment) 3.81 and 6.04 ms. No gain, so the
+  fixed 1.4 ms is not the static stripe's imbalance alone.
+- **Spinning at a barrier before parking** (queue plus a spin of up to the worker's own stage time, only when `fan_out()`): BM25 k=50 1-client p50 3.61 ms against 3.41 without it, hybrid 6.26 against 6.24. The wakeup is not the
+  cost either, so I removed it.
+
+### 5. Where the remaining time is
+
+At 1 client, BM25 k=50's 3.6 ms is a 2.4 ms round plus about 1.2 ms outside it (HTTP, planning, the final winners and hydration), and the round is 1.4 ms of non-scaling time plus 5.1 ms of CPU split over the threads. Stages 1 and 3 are
+79% of the round's CPU (the two clause searches). A real gain at this shape needs less stage 1 and stage 3 work (BM7 already took the window bounds and the small-term pass as far as it could), or fewer barriers: stage 4 must wait
+for the final expensive floor, and stage 2 must wait for the final cheap cut, so three barriers are what the proof needs.
+
+### 6. The coordinator's "zero-clause-hit dual floor" idea
+
+Not built, because the code already does it. Stage 3's expensive-clause search is gated per window: stage 1 returns each window's bound for the cheap clause (`bounds_a`, a 128-row window with no title hit has bound 0), stage 3 caps it at
+`min(window bound, cut_a)`, and `WindowGate`/`BoostWindowGate` skip a window when `total(cap, the window's expensive bound) < L`. A window with no title hit therefore already prunes against the full `L`, not `L - cut_a`; only windows that
+hold a title hit use the smaller floor. I read this from the code and did not count the fraction of gated windows, so the idea may still have a leaner variant (for example, a tighter per-window cap), but the 2x to 3x it assumes from raising a
+single global floor is not what the code does today.
