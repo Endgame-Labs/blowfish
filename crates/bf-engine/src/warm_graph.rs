@@ -2750,8 +2750,9 @@ fn stitch_pool() -> &'static rayon::ThreadPool {
 /// they add no memory-bandwidth pressure while queries run, which is what capped Round GB1's pool.
 /// A helper claims at most as many points as fit the recluster's latency budget (`ns_per_item` each,
 /// at least one), so a query waits at most that long for its core. Helpers run at background
-/// priority; the pool's workers run at normal priority and rest after each batch while foreground
-/// work exists (`recluster::REST_FACTOR`), so a build under steady load still moves. With no spare
+/// priority; the pool's workers run at normal priority and rest after each batch while the foreground
+/// and the workers need more cores than exist (`recluster::REST_FACTOR`), so a build under steady
+/// load still moves and a lightly loaded one runs at full speed. With no spare
 /// core, or another phase holding them, the batches are the same size capped at [`GRAPH_BATCH`]
 /// points, so the latency bound per batch holds in every regime.
 #[derive(Default)]
