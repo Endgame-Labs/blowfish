@@ -4,6 +4,8 @@ Newest first. Each entry says what works now and how it was checked.
 
 ## 2026-12-08
 
+- **v0.1.157: cold peak memory 35% lower, and a warm graph build finishes under steady load (RS2, SF8).** A published ANN stage frees the range cache blocks it now serves from local disk: on the 2.68M-row NQ store the PL3 four-shape cold peak RSS fell from 17.7 to 11.5 GiB, answers identical, q/s and p90 within noise. The warm graph build's workers run at normal priority and rest only while the foreground needs their cores: a 1-client build takes 1.07x main's time with p99 at parity, and under 16 saturating clients construction finishes where it used to starve. Checked with the full workspace tests, clippy, and the macOS build.
+
 - **v0.1.156: `/metrics` shows where the decoded cache's and the graph builds' memory goes (RS1).** New gauges `blowfish_decoded_cache_bytes{pool}` and `blowfish_graph_memory_bytes{kind}`. RS1 used them to attribute the PL3 four-shape run's 19 GiB peak: range cache memory tier 5.6, graph build reservation 5.4, decoded cache 3.5, warm exact 1.2, and query working memory 2.2 GiB; fragmentation is under 1 GiB. Checked with the full workspace tests, clippy, and the macOS build. Notes from BM10 and HY3 (both killed at their first measurement) are in docs/benchmarks.md.
 
 ## 2026-12-07
