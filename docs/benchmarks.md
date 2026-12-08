@@ -35300,6 +35300,97 @@ The second proposal, starting the `text` reader's query-only warm-up beside stag
 - The per-call timer patch is not committed; `bench/players/ft1_trace.sh` and `ft1_agg.py` hold the harness side.
 - No candidate was built, so there is no ABBA table.
 
+## Round RS3: the columns cache is charged honestly and holds the rows hydration returns (hydrated hybrid 278 to 344 q/s, RSS 5 to 6 percent lower)
+
+**Question.** RS2 found `PredicateColumns::insert_column` charging 48 bytes a row against 3.45 times that in real heap, and that charging honestly cost hydrated q/s (39 percent for hybrid) unless the pool also grew. An advisor proposed caching the CRC-verified zstd bytes of a block and extracting the wanted rows per hit with `decode_selected_column`. Goal: an honest charge, more coverage per byte, hydrated q/s and p90 at parity, id-only unchanged, RSS not higher.
+
+### Step 1, measure first
+
+A microbench on real NQ blocks (the 10,000-row `small` fixture, `text` column, 39 full blocks, release build, one core; the column is zstd-3 in 256-row blocks):
+
+| Per block | Bytes or µs |
+| --- | ---: |
+| zstd frame (what the cache would hold) | 52,933 B |
+| uncompressed JSON | 135,341 B |
+| parsed `Vec<Option<Value>>` with string heap (what the cache holds today, honestly counted) | 142,438 B (2.69 times the frame) |
+| parse the whole block (today's miss) | 364 µs |
+| zstd decompress alone, `bulk::decompress` | 169 µs |
+| zstd decompress alone, reused `Decompressor` (the advisor's context reuse) | 172 µs (no gain) |
+| decompress and extract 1 row with `decode_selected_column` | about 210 to 270 µs |
+| today's hit (clone one string) | about 1 µs |
+
+Rows per hit: for the vector shape's exact top 10 over the first 1,000 queries (`truth.npy`; ids are row numbers), a query touches 5.64 distinct 256-row blocks, so **1.77 rows per block**; 1,000 queries touch 3,784 distinct blocks of 10,475.
+
+Reading the table: the compressed form holds **2.69 times** more blocks per byte than an honest parsed block (not 3.5 to 4; the 3.45 was the undercharge). But every hit would cost one block's decompress and skip-scan, 210 to 270 µs, against about 1 µs today, so about 5.6 blocks × 2 columns × 0.25 ms = 2 to 3 ms of CPU added to every hydrated query, whose total is about 18 ms of server CPU (6 cores at 330 q/s, hybrid). That crosses the bar by itself. And the compressed block is already in the range cache's memory tier (RS2 saw 0.4 to 0.5 GiB of `.bfc` blocks there), so a second copy in the columns pool buys nothing a miss does not already get. The brief said to stop if extraction cost more than the parsed cache saves. It does for a block cache, so I did not build one. The measurement did show where the saving is: a hydrated query keeps about 1.8 rows of a 256-row block, so the block is the wrong unit.
+
+### What ships
+
+**The cache holds rows, not blocks, for compressed JSON columns.** `cached_rows` (segment.rs) serves hydration (`projected_rows_with`) and the typed hit path (`row_columns`) for every compressed non-vector column:
+
+0. Sparse blocks only (RS3b, below): a block with many wanted rows skips steps 1 and 3 and is decoded for the read alone.
+1. Look up each wanted row (key `docs#column\0row`) in the columns pool, under one lock. A hit is a clone of one value, as before.
+2. For the missing rows, group by block, read the blocks as before (sparse reads through the range cache, CRC check), and run `decode_selected_column` with that block's wanted rows: the rest of the block is skipped, not allocated.
+3. Cache each wanted row, including a row with no value (so a null is not decoded again), charged at 2 key copies plus 64 plus 16 (the `Arc`) plus the 32-byte slot plus the heap under the value.
+
+Whole-block entries remain for the uncompressed numeric columns (`popularity`) and for the `id` column whatever its type (string IDs too, RS3b): `segment_id_filter.rs` binary-searches it at arbitrary positions in a block, so one form serves both readers. Their charge is now their slots (32 bytes a row, not 48) plus string, array, and map heap. One way per thing: a column's form follows `compressed`. The maintenance scan (`bypass`) is unchanged.
+
+**The pool split is unchanged, and derived.** The pool is still a twelfth of the decoded budget with predicates protected at a quarter of it. The pool's size mattered because a parsed block was 142 KB; a row is about 0.6 KB, so the working set that needed 0.9 to 1.2 GiB (3,784 blocks of text and title) is now about 10,000 rows, a few MB, and no larger share is needed. Nothing was tuned: I ran no other split.
+
+**The charge against jemalloc** (`charge_against_jemalloc_allocated_bytes`, an ignored test that reads `bf_alloc::stats().allocated` around the inserts; strings of 150 to 2,050 bytes): 200 blocks of 256 rows charged 57.9 MB against 62.8 MB allocated (0.92), and 50,000 rows charged 62.0 MB against 70.3 MB (0.88). The charge counts string capacity and jemalloc rounds each allocation to a size class, so the real heap is 1.08 to 1.13 times the charge, inside the 1.3 bar (the rounding waste of a size class is at most a quarter). RS2's counter measured main at 0.29 (3.45 times short).
+
+### Measurement
+
+One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, about 2.2 instance-hours, everything deleted afterward). Both arms are release builds with `target-cpu=neoverse-v1`: main is `90d4026` and the candidate is main plus the RS3 commits. The NB2 hybrid store (BEIR NQ, 2,681,468 rows) was loaded once (257 s), and every run served that prefix in a 24 GiB cgroup on CPUs 0 to 5, `bench/players/rs2_arm.sh`, the clients on CPUs 6 and 7. Order: main cold, candidate cold, main warm, candidate warm. p50 / p90 ms are the one-client pass and q/s is the 16-client pass.
+
+| | Cold, id-only | Cold, hydrated | Warm, id-only | Warm, hydrated |
+| --- | --- | --- | --- | --- |
+| bm25 | 2.4 / 3.6 / 880 → 2.6 / 3.8 / 844 | 2.8 / 4.0 / 838 → 2.8 / 4.0 / 830 | 2.4 / 3.5 / 895 → 2.4 / 3.5 / 895 | 2.5 / 3.6 / 880 → 2.6 / 3.7 / 839 |
+| vector | 4.6 / 11.2 / 1341 → 4.4 / 4.9 / 1278 | 4.4 / 4.8 / 1297 → 4.2 / 4.6 / 1330 | 4.1 / 5.7 / 1337 → 4.1 / 4.6 / 1335 | 4.1 / 4.5 / 1361 → 4.2 / 4.5 / 1342 |
+| hybrid | 6.7 / 10.1 / 336 → 6.4 / 9.7 / 355 | **9.8 / 14.0 / 278 → 7.1 / 10.7 / 344** | 6.3 / 9.7 / 357 → 6.2 / 9.3 / 357 | **9.2 / 13.2 / 291 → 7.2 / 10.6 / 346** |
+| boost | 7.0 / 9.0 / 595 → 6.9 / 9.0 / 635 | 7.0 / 9.0 / 642 → 6.8 / 9.0 / 653 | 6.7 / 9.0 / 651 → 6.7 / 9.0 / 658 | 6.5 / 9.0 / 656 → 6.6 / 9.0 / 654 |
+
+- **Hydrated hybrid improves 24 percent cold (278 to 344 q/s) and 19 percent warm (291 to 346), and its p50 and p90 fall 20 to 28 percent.** It is the one shape whose hydration is a large share of the query and whose repeated queries missed the pool on main; a miss now parses 1.8 rows, not 256, and a hit is as cheap as before. The other hydrated cells are within about 5 percent (bm25 -1 percent cold and -5 percent warm, vector +2.5 and -1.4, boost +1.7 and -0.3), with no pattern; the bm25 warm cell is the one to watch and the other bm25 cells are at parity.
+- **Id-only is unchanged** (q/s -4 to +7 percent, no direction; the vector cold p90 11.2 to 4.9 ms is main's run having a tail outlier).
+- **Answers are identical:** every shape's nDCG@10, recall@10 and @100, and the vector shape's recall against exact match to every digit in all four runs.
+- **RSS is not higher.** Peak RSS, main then candidate: cold 17.79 to 16.86 GiB (-5.2 percent), warm 17.66 to 16.61 (-5.9 percent). The columns pool is at its 0.33 GiB charged cap at the end in both arms, but is now honest, so it holds about 0.33 GiB of real heap rather than main's roughly 1.1 GiB.
+
+### Caveats
+
+- **The RS2 cold-to-warm drop did not reproduce.** All four runs peaked at 16.6 to 17.8 GiB, where RS2b saw a warm start at 11 GiB. The staging-release counter read 0.18 GiB in both cold runs (RS2b: 3.76 GiB), and the "warm" runs found no staged slabs to adopt. The pairing is on the same store, instance, and order of runs, so the comparison above holds, but this is not a repeat of RS2b's memory result and I did not find why. The first main cold run was also stopped by the loader's own `stop` (it was still waiting for idle), and the store's one-time base recluster ran during it, so I discarded it and the first candidate and warm runs and re-ran all four.
+- One run per cell. I read the noise as about 5 to 10 percent per cell, as in RS2.
+- The hybrid hydrated gain is for this harness, which repeats 1,000 queries (a hot set of 3,784 blocks that main's honest pool would not hold). A workload with no repeats would see the lower miss cost only.
+- `decode_selected_column` still decompresses the whole block; a row read costs about 210 to 270 µs of CPU. A miss on a cold block is what it was, and a format with row offsets would remove the scan.
+
+### Reproduce
+
+`bench/players/pl3_hybrid.sh load`, wait for its server to stop (35 s), then `rs2_arm.sh NAME cold|warm` for each binary. The jemalloc check: `cargo test -p bf-engine --release --lib charge_against_jemalloc -- --ignored --test-threads=1 --nocapture`.
+
+### RS3b: bulk reads, hit units, and the ID column (review fixes)
+
+A review found three problems in the row cache as shipped above; none changed an answer.
+
+1. **Bulk reads paid per row.** `cached_rows` also serves the full scorer (`indexed.rs`, every column of whole segments) and `ordinal_scan` (32,768-row chunks), where every row cost a key `String`, a lookup, and an insert under the one columns-pool mutex: about 200,000 operations for a 100,000-row segment, against about 800 block operations on main. A block is now read by rows only when it is **sparse**, and otherwise takes the pre-RS3 whole-block path (`decoded_blocks`, one lookup and one insert per block). Sparse means both:
+   - **Fewer than half the block's rows are wanted.** A wanted row costs about what parsing a row does (key, lookup, insert, `Arc`), and the row path saves that parse only for the unwanted rows, so it breaks even at half of the 256-row block. Measured below.
+   - **The wanted rows' overhead is under the block's compressed length** (`row_entry_overhead`, the same terms the charge adds: two key copies, 64 bookkeeping, 16 for the `Arc`, and the 32-byte slot). The compressed length lower-bounds the block's decoded charge, so past this point the rows cost more to keep than the block. It matters for small columns (a couple of KB a block admits about 8 rows).
+
+   Local release build, one segment of 100,000 rows (about 540 B of text a row, or a short `tags` array), memory store, every `n`th row wanted, `projected_rows` against the pre-RS3 path (`decoded_blocks` and the same copy into documents), a fresh cache per pair. Milliseconds, cold then warm (second read), main then RS3b; one run each of two, shown as the second run. Noise is about 10 to 20 percent on this shared VM:
+
+   | Rows wanted | main cold / warm | RS3b cold / warm | Path |
+   | --- | ---: | ---: | --- |
+   | text, all rows | 333 / 202 | 270 / 222 | blocks |
+   | text, every 2nd (128 of 256) | 257 / 152 | 268 / 122 | blocks |
+   | text, every 4th (64 of 256) | 272 / 107 | 209 / 86 | rows |
+   | text, every 8th | 192 / 93 | 220 / 15 | rows |
+   | text, every 32nd | 190 / 94 | 201 / 2 | rows |
+   | tags, all rows | 75 / 56 | 54 / 59 | blocks |
+   | tags, every 4th | 28 / 17 | 35 / 10 | rows |
+
+   Before the rule the all-rows text read ran 442 / 303 ms (cold / warm): the cliff, about 1.5 times main warm. The full scorer and a grouped ordinal scan both read through this one function, so the harness shape stands for both. The m7gd cluster run was not repeated: RS3's hydrated hybrid gain comes from sparse reads (1.8 rows a block), which take the same row path as before.
+2. **`cache_hit_ratio` units.** A row hit recorded `text.len()` bytes (or 8) per row, while a miss recorded the block's compressed bytes, so a hit ratio and `blowfish_cache_hits_total` mixed units. A block now records one memory hit, at its compressed length, when all its wanted rows were served from the cache, which is what a whole-block lookup recorded.
+3. **The `id` column has one form whatever its type.** String IDs went the row path in hydration while `segment_id_filter::fetch` cached the same column as whole blocks. `id` now always takes the whole-block path (`decoded_blocks`), so one cached form serves both readers.
+
+Also: a row at or past the segment's row count is `corrupt()` again (the row path had dropped it silently), and the fence test in `segment_prefetch_tests.rs` now asserts on the row keys of `title`, not on block keys that are never written.
+
 ## Round FQ1: don't hold a cold hybrid's BM25 leg behind the vector directory (measured and killed; nothing ships)
 
 **Hypothesis (an advisor's).** CF2's `splits_text` spawns `Part::OnlyText` behind the query but awaits `Part::WithoutText`

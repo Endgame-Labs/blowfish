@@ -354,6 +354,44 @@ impl<V: Clone, K: Clone + std::hash::Hash + Eq> ClockCache<V, K> {
     }
 }
 type Column = Arc<Vec<Option<serde_json::Value>>>;
+/// One cached value of a document column: a whole decoded block (the small numeric columns, and
+/// the ID column's binary searches), or one row of a compressed JSON column (the strings
+/// hydration returns, one or two rows of a 256-row block, so decoding and keeping the whole
+/// block would hold about 140 KB to serve a 500-byte value). `None` records a row with no value.
+#[derive(Clone)]
+enum Cached {
+    Block(Column),
+    Row(Arc<Option<serde_json::Value>>),
+}
+/// Heap bytes a JSON value owns beyond its own 32-byte slot: string capacity, and the slots,
+/// keys, and map nodes of arrays and objects.
+/// What a cached row costs beyond the heap under its value: the key twice, the entry's
+/// bookkeeping, the `Arc` header, and the value's slot (the same terms `charge` adds up).
+pub(crate) fn row_entry_overhead(key_len: usize) -> u64 {
+    let slot = std::mem::size_of::<Option<serde_json::Value>>() as u64;
+    (key_len as u64)
+        .saturating_mul(2)
+        .saturating_add(64 + 16 + slot)
+}
+
+fn value_heap_bytes(value: &serde_json::Value) -> u64 {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => text.capacity() as u64,
+        Value::Array(items) => {
+            (items.capacity() * std::mem::size_of::<Value>()) as u64
+                + items.iter().map(value_heap_bytes).sum::<u64>()
+        }
+        // A map node holds its key (24 bytes), the value slot, and about 24 bytes of links.
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, v)| {
+                (key.capacity() + std::mem::size_of::<Value>() + 48) as u64 + value_heap_bytes(v)
+            })
+            .sum(),
+        _ => 0,
+    }
+}
 type Predicate = Arc<bf_vector::RoaringBitmap>;
 
 /// One bounded pool, with protected predicate admission and columns borrowing every unused byte.
@@ -365,7 +403,7 @@ struct PredicateColumns {
     entries: Mutex<PredicateColumnEntries>,
 }
 struct PredicateColumnEntries {
-    columns: ClockShard<Column, String>,
+    columns: ClockShard<Cached, String>,
     predicates: ClockShard<Predicate, String>,
 }
 impl<V: Clone> ClockShard<V, String> {
@@ -434,24 +472,65 @@ impl PredicateColumns {
         }
     }
     fn column(&self, key: &str) -> Option<Column> {
-        self.entries
+        match self
+            .entries
             .lock()
             .expect("column cache lock")
             .columns
-            .lookup(key)
+            .lookup(key)?
+        {
+            Cached::Block(block) => Some(block),
+            Cached::Row(_) => None,
+        }
     }
-    fn insert_column(&self, key: String, value: Column) {
-        // The hash map and clock ring each own a key string.
-        let bytes = (key.len() as u64)
+    /// The cached rows for `keys`, in order, under one lock.
+    fn rows(&self, keys: &[String]) -> Vec<Option<Arc<Option<serde_json::Value>>>> {
+        let mut entries = self.entries.lock().expect("column cache lock");
+        keys.iter()
+            .map(|key| match entries.columns.lookup(key) {
+                Some(Cached::Row(row)) => Some(row),
+                _ => None,
+            })
+            .collect()
+    }
+    /// The key is charged twice (the hash map and the clock ring each own a copy), and the value
+    /// at what it really holds: its slots plus the heap under them, plus the entry's bookkeeping.
+    fn charge(key: &str, value: &Cached) -> u64 {
+        let slot = std::mem::size_of::<Option<serde_json::Value>>() as u64;
+        let held = match value {
+            Cached::Block(block) => block
+                .iter()
+                .map(|v| slot + v.as_ref().map_or(0, value_heap_bytes))
+                .sum::<u64>(),
+            // The `Arc` header is two counters.
+            Cached::Row(row) => 16 + slot + row.as_ref().as_ref().map_or(0, value_heap_bytes),
+        };
+        (key.len() as u64)
             .saturating_mul(2)
             .saturating_add(64)
-            .saturating_add((value.len() as u64).saturating_mul(48));
+            .saturating_add(held)
+    }
+    fn insert_column(&self, key: String, value: Column) {
+        self.insert_cached(vec![(key, Cached::Block(value))]);
+    }
+    fn insert_rows(&self, rows: Vec<(String, Arc<Option<serde_json::Value>>)>) {
+        self.insert_cached(
+            rows.into_iter()
+                .map(|(key, row)| (key, Cached::Row(row)))
+                .collect(),
+        );
+    }
+    fn insert_cached(&self, values: Vec<(String, Cached)>) {
         let mut entries = self.entries.lock().expect("column cache lock");
         if self.fence.stale() {
             return;
         }
-        // Predicate insertion/eviction updates this ceiling while holding the same lock.
-        let retired = entries.columns.put(key, value, bytes);
+        let mut retired = Vec::new();
+        for (key, value) in values {
+            let bytes = Self::charge(&key, &value);
+            // Predicate insertion/eviction updates this ceiling while holding the same lock.
+            retired.extend(entries.columns.put(key, value, bytes));
+        }
         drop(entries);
         drop(retired);
     }
@@ -541,6 +620,20 @@ impl DecodedCache {
     /// A decoded column block (`key` is relative to this view, like every other key).
     pub fn column(&self, key: &str) -> Option<Arc<Vec<Option<serde_json::Value>>>> {
         self.columns.column(&self.key(key))
+    }
+    /// The cached rows of a compressed column, in the order of `keys` (each scoped like every
+    /// other key); the inner `None` is a row known to have no value.
+    pub(crate) fn rows(&self, keys: &[String]) -> Vec<Option<Arc<Option<serde_json::Value>>>> {
+        let keys: Vec<String> = keys.iter().map(|key| self.key(key)).collect();
+        self.columns.rows(&keys)
+    }
+    /// Keep rows of a compressed column, each charged at what it holds.
+    pub(crate) fn insert_rows(&self, rows: Vec<(String, Arc<Option<serde_json::Value>>)>) {
+        self.columns.insert_rows(
+            rows.into_iter()
+                .map(|(key, row)| (self.key(&key), row))
+                .collect(),
+        );
     }
     /// Keep a decoded column block.
     pub fn insert_column(&self, key: &str, value: Arc<Vec<Option<serde_json::Value>>>) {
@@ -2157,7 +2250,7 @@ mod predicate_tests {
     #[test]
     fn columns_borrow_unused_predicate_bytes_and_return_them_under_pressure() {
         let pool = PredicateColumns::new(16_384, 4096, Fence::default());
-        let column = Arc::new(vec![None; 100]);
+        let column = Arc::new(vec![None; 150]);
         for i in 0..3 {
             pool.insert_column(format!("column-{i}"), column.clone());
         }
@@ -2188,12 +2281,94 @@ mod predicate_tests {
     }
 
     #[test]
+    fn columns_are_charged_for_their_string_heap_within_a_third_of_what_they_hold() {
+        let text = "x".repeat(530);
+        let block: Column = Arc::new(
+            (0..256)
+                .map(|i| (i % 7 != 0).then(|| serde_json::Value::String(text.clone())))
+                .collect(),
+        );
+        let held: u64 = block
+            .iter()
+            .map(|v| match v {
+                Some(serde_json::Value::String(s)) => s.capacity() as u64 + 32,
+                _ => 32,
+            })
+            .sum();
+        let charged = PredicateColumns::charge("docs#text#3", &Cached::Block(block));
+        assert!(charged >= held, "{charged} < {held}");
+        assert!(charged * 10 <= held * 13, "{charged} against {held}");
+        let row = Cached::Row(Arc::new(Some(serde_json::Value::String(text))));
+        let charged = PredicateColumns::charge("docs#text\x00300", &row);
+        assert!((530 + 32..=(530 + 32) * 13 / 10 + 128).contains(&(charged as usize)));
+    }
+
+    /// The charge against jemalloc's own count of live bytes, for NQ-like text (a few hundred to a
+    /// couple of thousand bytes per row); the two agree within 1.3 times either way (the charge counts
+    /// string capacity, and jemalloc rounds up to a size class). Run alone, because every thread's allocations count:
+    /// `cargo test -p bf-engine --release --lib charge_against_jemalloc -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn charge_against_jemalloc_allocated_bytes() {
+        let live = || bf_alloc::stats().expect("jemalloc stats").allocated;
+        let text = |i: usize| {
+            let n = 150 + (i * 7919) % 1900;
+            serde_json::Value::String("y".repeat(n))
+        };
+        let pool = PredicateColumns::new(1 << 40, 1024, Fence::default());
+        let before = live();
+        for b in 0..200usize {
+            let block: Vec<_> = (0..256).map(|r| Some(text(b * 256 + r))).collect();
+            pool.insert_column(format!("docs#text#{b}"), Arc::new(block));
+        }
+        let blocks = live() - before;
+        let charged = pool.entries.lock().unwrap().columns.bytes;
+        eprintln!(
+            "blocks: charged {charged} against allocated {blocks} ({:.2}x)",
+            charged as f64 / blocks as f64
+        );
+        assert!(charged * 13 >= blocks * 10 && blocks * 13 >= charged * 10);
+        let pool = PredicateColumns::new(1 << 40, 1024, Fence::default());
+        let before = live();
+        let rows: Vec<_> = (0..50_000usize)
+            .map(|r| (format!("docs#text\0{r}"), Arc::new(Some(text(r)))))
+            .collect();
+        pool.insert_rows(rows);
+        let rows = live() - before;
+        let charged = pool.entries.lock().unwrap().columns.bytes;
+        eprintln!(
+            "rows: charged {charged} against allocated {rows} ({:.2}x)",
+            charged as f64 / rows as f64
+        );
+        assert!(charged * 13 >= rows * 10 && rows * 13 >= charged * 10);
+    }
+
+    #[test]
+    fn rows_cache_values_and_known_nulls_and_never_answer_a_block_lookup() {
+        let pool = PredicateColumns::new(1 << 20, 1024, Fence::default());
+        let keys = [
+            "a\0 1".to_string(),
+            "a\0 2".to_string(),
+            "a\0 3".to_string(),
+        ];
+        pool.insert_rows(vec![
+            (keys[0].clone(), Arc::new(Some(serde_json::json!("hello")))),
+            (keys[1].clone(), Arc::new(None)),
+        ]);
+        let got = pool.rows(&keys);
+        assert_eq!(got[0].as_deref(), Some(&Some(serde_json::json!("hello"))));
+        assert_eq!(got[1].as_deref(), Some(&None));
+        assert!(got[2].is_none());
+        assert!(pool.column(&keys[0]).is_none());
+    }
+
+    #[test]
     fn both_clock_and_hash_map_key_copies_are_charged_before_admission() {
         let pool = PredicateColumns::new(4096, 1024, Fence::default());
         let key = "key".repeat(200);
         pool.insert_predicate(key.clone(), Arc::new((0..1).collect()));
         assert!(pool.predicate(&key).is_none());
-        pool.insert_column(key.clone(), Arc::new(vec![None; 64]));
+        pool.insert_column(key.clone(), Arc::new(vec![None; 96]));
         assert!(pool.column(&key).is_none());
     }
 

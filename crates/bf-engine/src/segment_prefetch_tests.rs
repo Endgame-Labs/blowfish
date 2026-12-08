@@ -832,16 +832,14 @@ async fn the_speculation_slot_waits_for_its_advisory_tasks() {
     straggler.release();
     speculation_slot_free(&engine).await;
     let docs = manifest.segments[0].files["docs"].key.as_str();
-    for block in 0..16 {
-        assert!(
-            engine
-                .0
-                .read_cache
-                .column(&format!("{docs}#title#{block}"))
-                .is_none(),
-            "a task that began before drop_caches refilled the decoded cache"
-        );
-    }
+    // `title` is a compressed JSON column, cached row by row (see `segment::cached_rows`).
+    let keys: Vec<String> = (0..manifest.segments[0].row_count)
+        .map(|row| crate::segment::row_key(docs, "title", row))
+        .collect();
+    assert!(
+        engine.0.read_cache.rows(&keys).iter().all(Option::is_none),
+        "a task that began before drop_caches refilled the row cache"
+    );
     assert!(engine.shutdown(Duration::from_secs(5)).await);
 }
 
