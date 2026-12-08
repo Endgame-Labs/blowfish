@@ -35022,3 +35022,53 @@ Every cell is within the noise. Warm, nothing moves by more than 6 percent in q/
 
 - One run per cell; the pairs agree on direction but the noise is as large as any small gap.
 - The unit tests cover the eviction (`forgetting_frees_only_memory_blocks_wholly_inside_the_given_ranges`), the live and durable stage with its counter (`publishing_a_stage_frees_the_range_cache_blocks_it_now_serves`), and the companion pack (`publishing_the_companion_pack_frees_the_blocks_of_its_source_tails`); the 3.8 GiB figure is from the EC2 run.
+
+## Round FT1: overlap a cold BM25 query's serial S3 waves (traced and killed; nothing ships)
+
+**Hypothesis (an advisor's).** A cold NQ hybrid's first query is ended by its BM25 leg, which an advisor read as 8 to 10 dependent S3 round trips in series: `SharedRound::stage_one` finishes the `title` reader's cold waves before stage two touches `text`, and `SegmentReader::search_unreported` awaits `ensure_lengths` before `lookup`, `load`, and `earn_dense`. The proposal was to join `ensure_lengths` with `lookup`, and to start the `text` reader's query-only warm-up beside stage one. The gate was a trace first, with a kill if the cold preparation and the serial `ensure_lengths` measured under 150 ms on the critical path.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04, about 0.5 instance-hours, everything deleted afterward). Main `90d4026` (v0.1.156), release build with `target-cpu=neoverse-v1`. NQ was rebuilt through `bench/hybrid/load.py` into a temporary prefix (2,681,468 rows, 1,024-d f16 cosine, BM25 on `title` and `text`, 32 segments each). Each start was a fresh `cb1_cold` process (strong consistency, IDs only, read-only, empty disk cache, 1 GiB range-memory budget, six CPUs) with the existing `BF_TRACE_READS=1` and `BF_TRACE_STAGES=1` timelines. The shapes are the `cold_latency.py` bodies: `Sum(BM25 title, BM25 text)` alone and the 50-row BM25 leg plus 50-row ANN leg with RRF. For the second experiment, a scratch build (not committed) timed each of the four awaits in `search_unreported` and printed the duration and end time per call.
+
+### Step 1: the timeline of a cold first query (hybrid, one start)
+
+Times are milliseconds from the query's start; reads are `TRACE_READ` lines grouped by object.
+
+| Phase | Window | What runs |
+| --- | --- | --- |
+| Manifest and checkpoint | 0 to 210 | `manifest-latest`, the 617 KB manifest (122 ms), the slab directory (200 ms) |
+| Snapshot warm-up | 210 to 486 | `prefetch_plan` for every segment of both fields at once (`WARM text_index` tasks end at 104 to 242 ms: 226 reads of the `text` objects and 48 of `title`, each segment's lengths, dictionary chunks, and term records), `docs.bfc`, the corpus statistics, and the vector slab directory (453 ms) |
+| Title postings | 450 to 584 | 16 reads (`fts.3`) |
+| Text postings | 550 to 710 | 52 reads (`fts.2`) |
+| A last text wave | 750 to 850 | 14 reads |
+| Row ids | 930 to 966 | 16 `text-keys` reads |
+
+The vector leg's 353 slab reads (218 MB) run from 519 to 921 ms and its rerank ends at 849 ms; the BM25 round ends at 930 ms and the query at 967 ms. So the cold lengths, dictionary lookup, and term metadata of **both** fields are already one concurrent wave, inside the snapshot warm-up and before execution starts. After the snapshot the BM25 leg runs four waves (title postings, text dense build and postings, a last text wave, and the ids), and those depend on each other through the pruning floor, not through cold metadata.
+
+### Step 2: what the four awaits cost at search time (8 starts per shape, first query)
+
+Maximum over the first query's 74 to 98 `search_unreported` calls (the segments run in parallel, so the longest call bounds what any overlap could hide), in ms:
+
+| Shape | Query ms (snapshot + exec) | `ensure_lengths` | `lookup` | `load` | Sum of the three | `earn_dense` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Hybrid, 8 starts | 493 to 1,246 | 0 to 82 (median 3.5) | 0 to 298 (median 23) | 0.1 | median **34**, 8 starts: 0, 0, 24, 34, 48, 93, 93, 301 | 50 to 87 (median 66) |
+| BM25, 8 starts | 299 to 779 | 6 to 75 (median 29) | 13 to 121 (median 22) | 0.4 | median **52** | 70 to 319 (median 110) |
+
+The sum is the ceiling of what overlapping `ensure_lengths`, `lookup`, and `load` inside one call could save, and joining the first two saves only the smaller of them, so the real ceiling is the minimum of the pair (a median of about 4 ms hybrid and 20 ms BM25). Even the ceiling is below the brief's 150 ms kill line in 7 of 8 starts for each shape, and the one hybrid start above it (301 ms) was a single slow dictionary GET, the same cost with or without the join.
+
+The second proposal, starting the `text` reader's query-only warm-up beside stage one, has nothing left to hide: `text`'s lengths, lookup, and metadata were read in the snapshot warm-up, as the table above shows (`load` is 0.1 ms in every start). Starting them earlier than the snapshot's warm-up would not shorten the query either, since the snapshot's own critical path is the manifest, the checkpoint directory, and the vector slab directory (to 453 ms in the traced start).
+
+### Why it does not pay
+
+- The cold waves the advisor counted are not in series at search time; they are one concurrent wave before it, in the snapshot.
+- What is left on the BM25 critical path (title postings, then text postings gated on the floor the title round sets, then the ids) is the staged algorithm's own dependency chain. Prefetching the text postings before the floor is known would add GETs, which the bar forbids.
+- The kill rule, "a critical path that is already one or two waves and a 650 ms that is bandwidth or CPU", is not quite met either: the vector leg's 218 MB of slab reads and the BM25 waves share the same fetch slots in the hybrid shape. But the piece this round could change is measured at a median of 34 to 52 ms of a 500 to 700 ms first query, which cannot reach the 1.2× bar, so I did not build the code and ran no ABBA.
+
+### A lead for a later round (not tried)
+
+`earn_dense` is the one cold wave left at search time, and it is larger than the three awaits the advisor named: the maximum is 50 to 87 ms in a hybrid first query (median 66) and 70 to 319 ms in a BM25 first query (median 110), in 8 to 11 calls per query. It builds a whole-term frequency array by reading every block of a term's list, and it runs on the *second* use of a term (`DENSE_USES` is 2), which the first query already reaches (a round searches a reader more than once). In the traced hybrid start, the build ran after the title round, as one wave of about 70 ms before the text postings (23 percent of that query's 302 ms of execution). Overlapping it with an earlier wave needs care, since it counts uses and its reads would otherwise not happen on a query that never reaches a second use, so it has to keep the GETs not higher: I would trace which call is the second use before touching it.
+
+### Gaps
+
+- One snapshot of the hybrid and BM25 shapes only (no filter, no `limit` change, one data size); eight starts per shape for the await timings and one detailed timeline.
+- The per-call timer patch is not committed; `bench/players/ft1_trace.sh` and `ft1_agg.py` hold the harness side.
+- No candidate was built, so there is no ABBA table.
