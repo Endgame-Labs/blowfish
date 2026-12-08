@@ -256,6 +256,24 @@ impl Storage {
     pub fn has_mapped_reads(&self) -> bool {
         self.0.cache.mapped.get().is_some()
     }
+    /// Release the memory-tier cache blocks that lie wholly inside the given logical byte
+    /// ranges of objects (`(key, range)` pairs), for objects whose bytes are now served from a
+    /// local copy and will not be read through the cache again. Returns the bytes freed.
+    /// A store with no memory tier frees nothing, and the disk tier is untouched.
+    pub fn forget_cached(&self, spans: &[(String, std::ops::Range<u64>)]) -> u64 {
+        if spans.is_empty() || self.0.cache.config.memory_bytes == 0 {
+            return 0;
+        }
+        let mut by_path: std::collections::HashMap<String, Vec<std::ops::Range<u64>>> =
+            std::collections::HashMap::new();
+        for (key, range) in spans {
+            by_path
+                .entry(self.path(key).to_string())
+                .or_default()
+                .push(range.clone());
+        }
+        self.0.cache.forget(&by_path)
+    }
     /// Empty this store's block caches. For benchmarks that need a cache-cold, process-warm
     /// state; no public route calls it.
     pub fn drop_caches(&self) {

@@ -34925,3 +34925,100 @@ The profile build's last dump held 11.8 GiB (a warm run, so the range cache is s
 Observability only, no behavior change and no setting. `/metrics` now publishes `blowfish_decoded_cache_bytes{pool}` (general, views, clusters, columns, predicates, tail_vectors, text_terms) and `blowfish_graph_memory_bytes{kind}` (reserved, foreground), published at each scrape beside `blowfish_alloc_bytes`. The unauthenticated metrics listener (`metrics_router`) now takes the engine so it publishes the same gauges. The gauge build's throughput matches main's within the noise above (hybrid 9.0 against 9.1 ms, 329 against 337 q/s). Digest comparisons were not needed: nothing in the query path changed.
 
 **Reproduce:** `bench/players/pl3_hybrid.sh load` builds the store; the sampler and per-shape driver were scratch scripts (a loop over `measure.py --shapes <shape>` on one server, `smaps_rollup` and `/metrics` read after each shape). `BF_MEM_LOG_SECS=5` prints jemalloc's statistics beside RSS, and the `heap-profile` feature with `_RJEM_MALLOC_CONF=prof:true,lg_prof_sample:19` and `BF_HEAP_DUMP_DIR` gives the allocation sites above (read with `jeprof --collapsed`).
+
+## Round RS2: reclaim the dead staged-slab blocks (cold peak RSS 17.7 to 11.5 GiB, q/s and p90 within noise)
+
+**Question.** RS1 found the PL3 four-shape run peaking at 19.2 GiB from a cold disk cache against 11.2 GiB from a warm one, at the same q/s, and could not say why. An advisor proposed two causes: (1) while `local_ann` stages the vector slabs to NVMe, foreground vector queries read slab blocks through `RangeCache` with admission, and those blocks stay pinned after the stage publishes; (2) `PredicateColumns::insert_column` charged a flat 48 bytes a row and ignored the `String` payloads, so the columns budget meant a quarter of what it said.
+
+**Outcome.** RS2 first built two fixes (A: free the staged blocks, B: charge columns for their string heap and grow the columns pool). A and B together cost hydrated q/s, so **only A ships**; RS2b measured A alone, paired against main (the first set of tables below, labeled A+B, is the original RS2 measurement, kept as the finding for B's later round). The A-only results are in "RS2b" at the end.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, 8 vCPU, 32 GiB, local NVMe; about 2.5 instance-hours, everything deleted afterward). Main `6f4ebd4` plus the v0.1.156 release commit, release builds with `target-cpu=neoverse-v1`. The NB2 hybrid store (BEIR NQ, 2,681,468 rows) was loaded once (184 s over HTTP) and every arm served that one S3 prefix. Each run was a fresh server in a 24 GiB cgroup on CPUs 0 to 5 with default settings, the clients on CPUs 6 and 7, running `bench/hybrid/measure.py` one shape at a time in the order bm25, vector, hybrid, boost (1,000 queries for the quality pass, `--no-leg100`, then the 1,000-query one-client pass and the 16-client pass, id-only and hydrated), with 20 s of idle and a read of `smaps_rollup` and `/metrics` after each shape; `smaps_rollup` is also sampled every 5 s for the peak. A cold run empties that binary's disk cache first. A warm run reuses the disk cache its own cold run left. Each binary has its own cache directory, and the driver is `bench/players/rs2_arm.sh`. Order: main cold, candidate cold, candidate warm, main warm.
+
+### Step 1, confirm cheaply (a temporary build with counters, not committed)
+
+A copy of main with a gauge of range-cache memory-tier bytes by object kind, and counters of charged against actual bytes in `insert_column`, ran the cold suite (`inst`; its RSS and q/s match main's within the noise below).
+
+| After shape | Memory tier GiB | Vector slab objects GiB | Column blocks (`.bfc`) | Text (`.bft`) | Everything else |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bm25 | 0.67 | 0 | 0.28 | 0.37 | 0.02 |
+| vector | 4.50 | **3.71** | 0.40 | 0.37 | 0.01 |
+| hybrid | 4.60 | **3.71** | 0.51 | 0.37 | 0.01 |
+| boost | 4.62 | **3.71** | 0.51 | 0.37 | 0.03 |
+
+**(1) is confirmed**: 3.71 GiB of the cold memory tier (83 percent after the vector shape) is slab blocks, far over the 2.5 GiB kill line. It is a little under the advisor's 4.70 GiB because the last block of each object straddles the staged range and stays (below).
+
+**(2) is confirmed**: over the whole run `insert_column` charged 0.71 GiB for columns that really held 2.46 GiB (3.45 times; RS1's heap profile had 1.24 GiB of strings against 0.33 GiB charged, and long text columns are 12 to 16 times undercharged). **This does not ship in RS2b**: charging honestly costs hydrated q/s unless the columns pool grows with it (below), so it comes back paired with a compressed columns cache in a later round.
+
+### What ships (RS2b: this part only)
+
+1. **A published ANN stage frees the range cache's blocks it now serves.** `Storage::forget_cached` drops the memory-tier blocks and exact ranges that lie wholly inside the given logical byte ranges of an object (the disk tier is untouched). `local_ann` calls it with each stage's staged ranges when the stage becomes servable: the live stage, the durable stage, the companion pack, and the exact-vector tails (`release_cached`). The release frees every block wholly inside a staged file range; a tail whose identity does not match is simply fetched again. The counter `blowfish_ann_staging_released_bytes_total` reports the bytes freed (3.79 GiB per cold run). **Why this one, and not "stop admitting while staging":** the freeing is one call at four places that already install a stage, and it needs no registry of in-flight objects that every read would have to consult. A non-admitting rule would also have to guess which reads are the staged object's. The scan walks every cache entry, so it runs on the blocking pool, and a tier served by a live stage does not release again when its durable stage replaces it (it would free almost nothing). The price is that the 3.8 GiB is held until the stage publishes, not never. The peak of the whole run is after the graph reservation, well after the staging, so the peak does not see it. Deployments with no staging area never call it, and a store with no memory tier frees nothing, so they behave exactly as before. The blocks that straddle a staged range's edge (at most one per object end) stay.
+
+No new setting, no environment variable, and no bench-only knob ships. The instrumentation above was not committed.
+
+### Step 3, paired results for A+B together (not shipped; 24 GiB cgroup, all four shapes, one run per cell)
+
+**Memory.** GiB, from `smaps_rollup`. File-backed pages are 0.00 in every run (the disk cache is read with `pread`).
+
+| Run | Peak RSS | Peak anonymous | After boost | Range cache after boost | Range freed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| main, cold | **17.60** | 17.57 | 16.95 | 4.67 | 0 |
+| A+B, cold | **11.50** (-34.7%) | 11.48 | 11.48 | 0.91 | 3.80 |
+| main, warm | 11.07 | 11.05 | 11.06 | 0.88 | 0 |
+| A+B, warm | 10.81 (-2.3%) | 10.79 | 10.79 | 0.88 | 0 |
+
+The cold peak falls 34.7 percent and is now within 4 percent of a warm start (11.50 against 11.07), where main's cold start was 59 percent over it. A cold run is no longer a larger process than a warm one. What is left (11.5 GiB) is the 5.36 GiB graph reservation, the decoded pools, and the warm exact cache: RS1's proposals 2 and 3 still stand.
+
+**Speed.** p50 / p90 ms, and q/s at 16 clients, main then candidate, id-only then hydrated. The three runs of main's code (main cold, main warm, and the instrumented build) differ from each other by 1 to 3 percent in the hydrated hybrid column and up to 13 percent in single cells (bm25 id-only warm 735 q/s against 833 cold), so I read anything under about 10 percent as noise.
+
+| | Cold, id-only | Cold, hydrated | Warm, id-only | Warm, hydrated |
+| --- | --- | --- | --- | --- |
+| bm25 | 9.4 / 12.9 / 833 → 10.0 / 11.9 / 833 | 10.1 / 12.7 / 797 → 9.8 / 11.8 / 818 | 9.7 / 12.3 / 735 → 9.6 / 12.7 / 822 | 10.8 / 16.2 / 793 → 10.4 / 13.4 / 690 |
+| vector | 10.0 / 19.1 / 1138 → 10.5 / 14.6 / 1070 | 9.7 / 12.7 / 1154 → 9.7 / 12.9 / 1079 | 10.8 / 16.5 / 1111 → 10.0 / 16.5 / 1146 | 9.9 / 14.7 / 1146 → 9.9 / 18.4 / 1058 |
+| hybrid | 10.4 / 18.9 / 341 → 10.3 / 14.6 / 336 | 11.0 / 22.6 / 319 → 11.4 / 22.2 / 288 | 10.3 / 19.8 / 336 → 10.5 / 20.3 / 347 | 11.3 / 23.2 / 307 → 11.4 / 22.7 / 294 |
+| boost | 12.0 / 17.9 / 622 → 12.1 / 21.0 / 589 | 12.9 / 22.1 / 571 → 12.5 / 20.0 / 594 | 12.9 / 21.0 / 605 → 13.0 / 22.8 / 583 | 12.7 / 23.0 / 575 → 13.0 / 21.1 / 586 |
+
+- **Answers are identical.** The quality block of every shape (nDCG@10, recall@10 and @100 against the qrels, and the vector shape's recall against exact) is the same to every digit in every run, main, candidate, and the intermediate builds below.
+- **Id-only is at parity.** Every id-only cell is within the run-to-run noise (q/s -6 to +12 percent, with no pattern; p90 moves with the tail of a 1,000-sample pass).
+- **Hydrated is slightly slower, not at the 5 percent bar.** The hydrated hybrid shape is 10 percent lower in q/s cold (288 against 319) and 4 percent lower warm (294 against 307), and the hydrated vector shape 7 to 8 percent lower. Their p90s are within 5 percent except the warm hydrated vector one (18.4 against 14.7 ms; the cold one is 12.9 against 12.7), so the 15 percent p90 line was crossed in one noisy cell only. I did not reach the 5 percent bar on q/s for hydrated hybrid and vector, and I cannot tell how much of the last 7 to 10 percent is real with one run per cell.
+
+### Finding for the later round: the honest charge alone, and how the columns share was chosen
+
+| Build (cold, then warm) | Peak RSS GiB | Hydrated hybrid q/s | Hydrated vector q/s | Hydrated bm25 q/s | Boost id-only q/s |
+| --- | --- | --- | --- | --- | --- |
+| main | 17.60, 11.07 | 319, 307 | 1154, 1146 | 797, 793 | 622, 605 |
+| fixes 1 and 2 only (columns still a twelfth) | 10.37, 9.92 | **194, 191** | 895, 936 | 721, 716 | 508, 527 |
+| columns 7/24 (the twelfth plus five twenty-fourths) | 11.26, 10.51 | 271, 277 | 1126, 1108 | 768, 764 | 600, 591 |
+| **A+B: columns a third (measured, not shipped)** | **11.50, 10.81** | 288, 294 | 1079, 1058 | 818, 690 | 589, 583 |
+
+The honest charge by itself costs the hydrated hybrid shape 39 percent of its q/s (p50 11.0 to 16.6 ms, p90 within 7 percent), the hydrated vector shape 19 percent, and even the id-only boost shape 18 percent, because boost scores read the `popularity` column from the same pool. So the answer to the brief's question is: yes, charging strings honestly costs a lot (the 15 percent line is crossed on throughput, though not on p90) **unless the pool is also sized to hold what it held**, and sizing it so costs 0.5 to 0.8 GiB of peak. A share above a third (not run) would be the next step if the last 7 to 10 percent matters, and a second run of each arm would bound the noise.
+
+A fourth intermediate build that also left the companion pack's blocks in the cache (to test whether re-reading those small objects from the staged pack costs the hydrated hybrid shape) came out at 289 q/s cold, the same as the shipped build, so I kept the simpler "every stage" rule.
+
+### RS2b: A alone, paired against main
+
+A (`Storage::forget_cached` at the four stage installs, with the release on the blocking pool, and no second release for a durable stage that replaces a live one) with B removed (`read_cache.rs` is main's). One on-demand `m7gd.2xlarge` (us-west-2, about 1 instance-hour, everything deleted afterward), the same recipe as above: main `21de100` against the candidate, release builds with `target-cpu=neoverse-v1`, a freshly loaded NB2 hybrid store, 24 GiB cgroup, CPUs 0 to 5, `bench/players/rs2_arm.sh`, order main cold, candidate cold, candidate warm, main warm.
+
+| Run | Peak RSS GiB | After boost GiB | Range cache after boost GiB | Released GiB |
+| --- | ---: | ---: | ---: | ---: |
+| main, cold | 17.73 | 17.07 | 4.63 | 0 |
+| A, cold | **11.49** (-35.2%) | 11.44 | 0.91 | 3.76 |
+| main, warm | 10.96 | 10.91 | 0.88 | 0 |
+| A, warm | 10.93 (-0.3%) | 10.84 | 0.88 | 0 |
+
+Cold peak RSS falls 35 percent, to within 5 percent of a warm start (11.49 against 10.96), and the released-bytes counter (`blowfish_ann_staging_released_bytes_total`) reads 3.76 GiB. A warm start releases nothing (its stages are adopted from disk) and matches main. Answers are identical: every shape's nDCG@10, recall@10 and @100, and the vector shape's recall against exact match to every digit in both modes.
+
+p50 / p90 ms / q/s at 16 clients, main then A (the run-to-run noise is about 10 percent per cell, as above):
+
+| | Cold, id-only | Cold, hydrated | Warm, id-only | Warm, hydrated |
+| --- | --- | --- | --- | --- |
+| bm25 | 9.9 / 12.5 / 813 → 10.7 / 13.5 / 815 | 10.8 / 13.0 / 796 → 9.5 / 12.2 / 767 | 10.3 / 14.2 / 745 → 10.3 / 12.6 / 764 | 10.7 / 14.4 / 748 → 11.2 / 14.2 / 754 |
+| vector | 10.0 / 15.5 / 693 → 10.9 / 18.0 / 961 | 10.6 / 17.3 / 1086 → 10.7 / 19.8 / 1099 | 10.8 / 16.7 / 1043 → 10.8 / 17.1 / 1150 | 10.3 / 19.7 / 986 → 11.0 / 22.1 / 991 |
+| hybrid | 10.8 / 16.3 / 332 → 10.8 / 17.9 / 321 | 11.3 / 22.4 / 314 → 11.8 / 22.6 / 296 | 10.5 / 19.8 / 310 → 11.1 / 19.6 / 330 | 12.1 / 22.5 / 300 → 11.6 / 23.0 / 300 |
+| boost | 13.1 / 20.0 / 591 → 13.0 / 22.0 / 576 | 13.0 / 21.3 / 589 → 13.0 / 22.8 / 558 | 13.0 / 22.3 / 538 → 13.1 / 22.7 / 559 | 13.3 / 23.0 / 535 → 13.1 / 22.8 / 565 |
+
+Every cell is within the noise. Warm, nothing moves by more than 6 percent in q/s with no direction. Cold, q/s is -6 to +1 percent except the vector id-only cell, where main's own run was the low one (693 q/s; main's warm run and RS2's three runs of main's code read 1,043 to 1,138); the cold hydrated hybrid (-5.8 percent) and boost (-5.2 percent) cells lean slightly low and are the ones to watch, but the warm pair of the same shapes is at parity, and the A+B build's hydrated hybrid gap was 10 percent. p90 moves with the tail of a 1,000-sample pass (-11 to +16 percent, no pattern).
+
+### Gaps
+
+- One run per cell; the pairs agree on direction but the noise is as large as any small gap.
+- The unit tests cover the eviction (`forgetting_frees_only_memory_blocks_wholly_inside_the_given_ranges`), the live and durable stage with its counter (`publishing_a_stage_frees_the_range_cache_blocks_it_now_serves`), and the companion pack (`publishing_the_companion_pack_frees_the_blocks_of_its_source_tails`); the 3.8 GiB figure is from the EC2 run.
