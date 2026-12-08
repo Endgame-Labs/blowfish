@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-08
+
+- **v0.1.156: `/metrics` shows where the decoded cache's and the graph builds' memory goes (RS1).** New gauges `blowfish_decoded_cache_bytes{pool}` and `blowfish_graph_memory_bytes{kind}`. RS1 used them to attribute the PL3 four-shape run's 19 GiB peak: range cache memory tier 5.6, graph build reservation 5.4, decoded cache 3.5, warm exact 1.2, and query working memory 2.2 GiB; fragmentation is under 1 GiB. Checked with the full workspace tests, clippy, and the macOS build. Notes from BM10 and HY3 (both killed at their first measurement) are in docs/benchmarks.md.
+
 ## 2026-12-07
 
 - **v0.1.155: staged BM25 rounds share their work through one queue (BM8), 16-client q/s up 4 to 10 percent.** Each stage of each segment in a staged BM25 round is claimed from a queue, so a thread that finishes early takes the next segment instead of waiting at the stage barrier with its fixed stripe. On an m7gd.2xlarge with NQ, 16-client throughput rose 4 to 10 percent across BM25, boosted BM25, and hybrid, p99 fell 10 to 25 percent, 1-client latency was unchanged, and digests matched. A round whose segments all finished no longer fails when a late thread never started. BM8's profile also showed the BM25 k=50 leg is 1.4 ms of fixed work plus 5.1 ms divided by threads.
