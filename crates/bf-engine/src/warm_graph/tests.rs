@@ -1683,6 +1683,25 @@ async fn typed_fixture_writer(
     models: bool,
     single_writer: bool,
 ) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
+    Box::pin(typed_fixture_rate(
+        uuids,
+        strings,
+        staged,
+        models,
+        single_writer,
+        0.,
+    ))
+    .await
+}
+/// [`typed_fixture_writer`] with the engine's `recall_sample_rate` (a graph is built only when it is positive).
+async fn typed_fixture_rate(
+    uuids: bool,
+    strings: bool,
+    staged: bool,
+    models: bool,
+    single_writer: bool,
+    recall_sample_rate: f64,
+) -> (Engine, Vec<Vec<f32>>, Arc<Entry>, Cleanup) {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.scratch")
         .join(format!("g18-ids-{}", uuid::Uuid::new_v4()));
@@ -1704,7 +1723,7 @@ async fn typed_fixture_writer(
         store,
         EngineConfig {
             indexing: false,
-            recall_sample_rate: 0.,
+            recall_sample_rate,
             decoded_cache_bytes: 64 << 20,
             models: models.then(|| {
                 bf_models::Models::new(
@@ -3002,13 +3021,61 @@ async fn filter_masks_are_one_cached_entry_that_follows_the_segments() {
     assert!(!segment(0).contains(3) && !segment(0).contains(13) && !segment(1).contains(3));
 }
 
+/// Round SF9: with `recall_sample_rate` 0 replay returns at once and a graph could never be
+/// calibrated, so a hot tier does not start a build (and holds no memory reservation), while
+/// the same demand with sampling on does start one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_graph_build_starts_when_the_recall_sample_rate_is_zero() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    for (rate, builds) in [(0., false), (1e-12, true)] {
+        let (e, vectors, _held, _cleanup) =
+            typed_fixture_rate(false, false, false, false, false, rate).await;
+        let (state, _) = e
+            .snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+        let set = &state.ann_tiers["vector"][0];
+        let key = Key::new("hot", &state, "vector", set);
+        let slot = BuildSlot::take().expect("the slot is free under the admission gate");
+        let request: QueryRequest =
+            serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[3]],"top_k":10}))
+                .unwrap();
+        let now = Instant::now();
+        {
+            let mut entries = e.0.hot_graph.entries.lock().unwrap();
+            let mut heat = Heat::new(now - DWELL * 2);
+            heat.rate = 800.;
+            heat.ivf_seconds = 0.01;
+            heat.last = now;
+            entries.insert(key.clone(), heat);
+        }
+        Cache::observe(&e, "hot", &state, &request, 0.01, &[]);
+        // A launch finds the held slot busy and gives its marker back with a retry stamp.
+        let mut launched = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let entries = e.0.hot_graph.entries.lock().unwrap();
+            let h = &entries[&key];
+            assert!(builds || h.building.is_none(), "a build started at rate 0");
+            if h.retry > Instant::now() {
+                launched = true;
+                break;
+            }
+        }
+        assert_eq!(launched, builds, "rate {rate}");
+        drop(slot);
+        e.0.hot_graph.entries.lock().unwrap().remove(&key);
+    }
+}
+
 /// Round G31: a tier that finds the one build slot busy is not a failed build. It asks again in
 /// seconds, where a failed build waits the 30 minutes (`RETRY`), so a base and a delta that pass the
 /// dwell together both end up with graphs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_busy_build_slot_asks_again_soon_instead_of_in_thirty_minutes() {
     let _exclusive = ADMISSION_GATE.write().await;
-    let (e, vectors, _held, _cleanup) = typed_fixture().await;
+    let (e, vectors, _held, _cleanup) =
+        typed_fixture_rate(false, false, false, false, false, 1e-12).await;
     let (state, _) = e
         .snapshot("hot", &bf_types::Consistency::Strong)
         .await

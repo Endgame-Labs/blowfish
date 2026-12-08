@@ -1684,6 +1684,7 @@ impl Cache {
         // One lock for the whole query: prune, then record the heat of each tier. The keys are
         // borrowed, so nothing allocates under the lock unless a tier is new.
         let mut launches = Vec::new();
+        let sampling = engine.0.config.recall_sample_rate > 0.0;
         let gone;
         let mut banking = false;
         let mut stitch_plan = None;
@@ -1763,7 +1764,9 @@ impl Cache {
                     .and_then(segment::dense_type)
                     .map_or(0, |(d, _)| d);
                 let estimate = cache.build_estimate(ns, attribute, dims, set.rows());
-                if h.should_build(now, estimate) {
+                // With no recall sampling, replay returns at once and the graph could never be
+                // calibrated to serve, so it is not built and holds no memory reservation (SF9).
+                if sampling && h.should_build(now, estimate) {
                     let c = HotCancellation::default();
                     h.building = Some(c.clone());
                     h.rebuild = false;
