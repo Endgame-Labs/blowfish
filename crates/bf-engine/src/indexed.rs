@@ -164,7 +164,7 @@ async fn execute_body(
     .shared();
     let outer = Outer::of(request);
     let mut candidates = result_state(state);
-    let fork_ann = outer.contends(store) && crate::fan_out();
+    let fork_ann = outer.contends();
     // Subqueries (for example the ANN and BM25 halves of a hybrid query) read independent
     // files, so they run concurrently. Results merge in request order.
     let parts = futures::future::try_join_all(
@@ -1118,16 +1118,15 @@ pub(crate) struct Outer {
     cpu_shares: usize,
 }
 impl Outer {
-    /// The one predicate for ANN and BM25 contending for cores: a hybrid request's first search
-    /// of a namespace (the read context's `cold` flag) on a store that reads through the object
-    /// store. Both the ANN leg's fork onto its own blocking thread and the division of cores
-    /// between the legs use it. A warm query decodes from caches and has little I/O to overlap,
-    /// so the extra thread hop and a halved BM25 thread count would only cost it; a mapped
-    /// (local) store has no remote reads to overlap at all.
-    fn contends(self, store: &Storage) -> bool {
+    /// The one predicate for the legs of a hybrid request running on separate cores: more than
+    /// one leg, and cores to spare (`crate::fan_out`: at most half the process's CPUs are busy
+    /// with queries, counting this one, so each query can have two cores). Both the ANN leg's
+    /// fork onto its own blocking thread and the division of cores between the legs use it.
+    /// It is decided once, when the request starts, so the fork and the split agree. Under
+    /// saturation the legs run one after the other on the query's own thread, which keeps
+    /// throughput; a lone query, warm or cold, gets `max(legs)` and not their sum.
+    fn contends(self) -> bool {
         self.cpu_shares > 1
-            && !store.has_mapped_reads()
-            && crate::read_cache::context().is_some_and(|c| c.cold)
     }
     pub(crate) fn of(request: &QueryRequest) -> Self {
         let multi = request.queries.is_some();
@@ -1141,6 +1140,7 @@ impl Outer {
                     legs.iter()
                         .any(|leg| matches!(leg.rank_by, Some(RankBy::Vector { exact: false, .. })))
                 })
+                .filter(|_| crate::fan_out())
                 .map_or(1, Vec::len),
         }
     }
@@ -1753,7 +1753,7 @@ async fn sum_finish(
     // remote data. Give the text round one share of the query's compute capacity.
     let threads = if parallel {
         let cpus = std::thread::available_parallelism().map_or(2, usize::from);
-        let shares = if outer.contends(store) {
+        let shares = if outer.contends() {
             outer.cpu_shares
         } else {
             1
@@ -2273,18 +2273,11 @@ mod ties_tests {
 mod rank_key_tests {
     use super::*;
 
-    /// Only a cold hybrid request on a remote store forks its ANN leg and divides cores: a warm
-    /// one (the context's `cold` flag unset) and a single-leg request do neither.
-    #[tokio::test]
-    async fn only_cold_hybrid_requests_on_a_remote_store_contend() {
-        let store = Storage::from_backend(
-            std::sync::Arc::new(object_store::memory::InMemory::new()),
-            object_store::path::Path::default(),
-            true,
-            false,
-        )
-        .await
-        .unwrap();
+    /// A multi-leg request with an ANN leg forks and divides cores while cores are spare, warm or
+    /// cold and on any store; under saturation, and for a single-leg request, it does neither.
+    #[test]
+    fn hybrid_requests_contend_only_while_cores_are_spare() {
+        use std::sync::atomic::Ordering::Relaxed;
         let leg = |rank: serde_json::Value| serde_json::json!({"rank_by": rank});
         let hybrid: QueryRequest = serde_json::from_value(serde_json::json!({
             "queries": [leg(serde_json::json!(["text", "BM25", "a"])),
@@ -2294,23 +2287,20 @@ mod rank_key_tests {
         .unwrap();
         let single: QueryRequest =
             serde_json::from_value(leg(serde_json::json!(["vector", "ANN", [0.0, 1.0]]))).unwrap();
-        let context = |cold| {
-            let mut context = crate::read_cache::ReadContext::new(std::sync::Arc::new(
-                crate::read_cache::DecodedCache::new(1 << 20, 1),
-            ));
-            context.cold = cold;
-            context
-        };
-        for (cold, request, expected) in [
-            (true, &hybrid, true),
-            (false, &hybrid, false),
-            (true, &single, false),
-        ] {
-            let outer = Outer::of(request);
-            let got =
-                crate::read_cache::scope(context(cold), async { outer.contends(&store) }).await;
-            assert_eq!(got, expected, "cold = {cold}");
+        // Queries in flight are process-wide: add enough to saturate, then take them back.
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let before = crate::QUERIES_IN_FLIGHT.load(Relaxed);
+        let spare = Outer::of(&hybrid).contends();
+        let single_leg = Outer::of(&single).contends();
+        crate::QUERIES_IN_FLIGHT.fetch_add(cpus + 1, Relaxed);
+        let saturated = Outer::of(&hybrid).contends();
+        crate::QUERIES_IN_FLIGHT.fetch_sub(cpus + 1, Relaxed);
+        // Concurrent tests may hold permits of their own, so `spare` is only checked when none do.
+        if before == 0 {
+            assert!(spare, "a lone hybrid request forks");
         }
+        assert!(!single_leg, "a single-leg request has nothing to fork");
+        assert!(!saturated, "a saturated server runs the legs inline");
     }
 
     #[test]
