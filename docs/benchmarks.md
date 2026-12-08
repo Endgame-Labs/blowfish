@@ -35014,8 +35014,8 @@ branch, branch, main.
 | SF8c | 2.00 / 2.00 / 3.00 and 1.62 / 2.00 / 2.99 | 1.66 / 1.88 / 2.30 and 1.66 / 1.87 / 2.29 | 160.1, 160.1 |
 
 - **1-client build: 1.07x of main's** (160 s against 150 s; bar 1.2x, SF8b was 2.5x). With one or four clients the
-  workers never rest here (1 + 2 and 4 + 2 are at most 6), so the 10 s difference is the helpers' idle-priority handicap
-  and noise, not a rest. 1-client p99 is 3.00 and 2.99 ms against 3.00 and 3.01 (no worse; bar 1.10x). 4-client p99 is
+  workers never rest here (1 + 2 and 4 + 2 are at most 6), so the 10 s difference is not a rest (its cause is not traced; both
+  runs of each arm agree to 0.1 s). 1-client p99 is 3.00 and 2.99 ms against 3.00 and 3.01 (no worse; bar 1.10x). 4-client p99 is
   2.30 and 2.29 against 2.51 and 2.56 (0.90x). p50 is within the run-to-run spread of main's own two runs (1.67 and 2.00).
 - **16 clients (saturation).** Main's build had not finished at 512 s (no calibration yet). The branch's graph
   construction finished at 1,096 s of wall time and 408 CPU-seconds (calibration appears in `/_blowfish/v1/status`
