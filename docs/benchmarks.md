@@ -34684,3 +34684,10 @@ latency gain is 0 to 7%. Per the round's rule (a miss on the latency bars means 
 At 1 client, BM25 k=50's 3.6 ms is a 2.4 ms round plus about 1.2 ms outside it (HTTP, planning, the final winners and hydration), and the round is 1.4 ms of non-scaling time plus 5.1 ms of CPU split over the threads. Stages 1 and 3 are
 79% of the round's CPU (the two clause searches). A real gain at this shape needs less stage 1 and stage 3 work (BM7 already took the window bounds and the small-term pass as far as it could), or fewer barriers: stage 4 must wait
 for the final expensive floor, and stage 2 must wait for the final cheap cut, so three barriers are what the proof needs.
+
+### 6. The coordinator's "zero-clause-hit dual floor" idea
+
+Not built, because the code already does it. Stage 3's expensive-clause search is gated per window: stage 1 returns each window's bound for the cheap clause (`bounds_a`, a 128-row window with no title hit has bound 0), stage 3 caps it at
+`min(window bound, cut_a)`, and `WindowGate`/`BoostWindowGate` skip a window when `total(cap, the window's expensive bound) < L`. A window with no title hit therefore already prunes against the full `L`, not `L - cut_a`; only windows that
+hold a title hit use the smaller floor. I read this from the code and did not count the fraction of gated windows, so the idea may still have a leaner variant (for example, a tighter per-window cap), but the 2x to 3x it assumes from raising a
+single global floor is not what the code does today.
