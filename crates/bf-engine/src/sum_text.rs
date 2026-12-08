@@ -1134,8 +1134,8 @@ pub(crate) struct SharedRound {
 /// round that has waited this long is shed (503) rather than held.
 const START_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A hook for tests: while set, the first segment of every staged round to pass its first barrier
-/// panics (the engine retries a failed search once, so a single panic would not fail a query).
+/// A hook for tests: while set, segment 0 of every staged round panics when it starts its second
+/// stage (the engine retries a failed search once, so a single panic would not fail a query).
 #[cfg(feature = "test-hooks")]
 pub static PANIC_IN_STAGED_ROUND: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A staged BM25 round hands out each stage of each segment from one queue, so a thread that finishes early takes the next segment instead of waiting at the stage barrier with a fixed stripe. Results are bit-identical. On an m7gd.2xlarge with NQ, 16-client throughput rose 4 to 10 percent across BM25, boosted BM25, and hybrid, and p99 fell 10 to 25 percent; 1-client latency is unchanged. A round whose segments all finished no longer fails because a late thread never started.
+
 ## [0.1.154] - 2026-12-07
 
 ### Changed

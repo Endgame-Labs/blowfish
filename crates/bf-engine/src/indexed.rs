@@ -2019,9 +2019,9 @@ async fn parallel_round(
         }
     }
     if let Some(round) = &round {
-        if let Some(e) = round.failed() {
-            return Err(e);
-        }
+        // A round whose every segment finished stands, even if a late share's start watch
+        // failed it afterwards: the queue no longer needs that share. Otherwise `results`
+        // reports the round's failure.
         return Ok(round.results()?.into_iter().map(Some).collect());
     }
     slots
