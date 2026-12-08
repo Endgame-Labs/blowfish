@@ -35516,6 +35516,56 @@ the checkpoint, and the vector leg. The consecutive-ID `text-keys` elision chang
 **Cleanup.** The instance, key pair, security group, volume, and `tmp/cd1/` prefix were deleted and checked. The one other running
 instance in the account (`rs4`) belongs to another round and was not touched.
 
+## Round RS4: does RS2b's memory win reproduce, and when does the release apply? (it does on a fresh store; nothing to fix, two counters added)
+
+**Question.** RS2b measured the PL3 four-shape cold peak RSS at 17.73 → 11.49 GiB with the staged-block release (`Storage::forget_cached`, `blowfish_ann_staging_released_bytes_total`, 3.76 GiB). RS3 ran the same harness on another m7gd.2xlarge and saw both arms at 16.6 to 17.8 GiB, the counter at 0.18 GiB, and no warm adoption. Which is the normal case, and what decides it?
+
+**Outcome.** On a freshly loaded and reclustered NQ store the win reproduces: the cold peak is **17.29 GiB on v0.1.156 and 11.73 GiB on v0.1.157 (-32%)**, the counter reads 3.73 GiB, and a warm start adopts all three stages and peaks at 11.07 GiB. I could not reproduce RS3's picture under any condition I tried, so I found no bug and changed no behavior. Two conditions do change the numbers (below), and neither looks like RS3's. I added two counters so the next case explains itself.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, 441 GiB instance-store NVMe at `/mnt/nvme`, about 1.8 instance-hours, everything deleted afterward). Main `ae77b1c` (v0.1.157 plus notes) and v0.1.156 (`21de100`) as release builds with `target-cpu=neoverse-v1`; the binary mtimes were checked after each build. The NB2 hybrid store (BEIR NQ, 2,681,468 rows) was loaded by `pl3_hybrid.sh load` (196 s over HTTP), which waits for the base recluster to finish and the server to go idle. Every run was `bench/players/rs2_arm.sh` (a fresh server in a 24 GiB cgroup on CPUs 0 to 5, clients on CPUs 6 and 7, `smaps_rollup` and `/metrics` read after each shape), all four shapes unless noted, with a sampler writing the staging counters every 10 s. Peak is `VmHWM` at the end of the run.
+
+### The normal cases (fresh store, base recluster finished before the run)
+
+| Run | Peak RSS GiB | Released GiB | Range cache after boost GiB | Staging |
+| --- | ---: | ---: | ---: | --- |
+| v0.1.156, cold | **17.29** | 0 | 4.71 | none of it exists |
+| v0.1.157, cold | **11.73** (-32%) | 3.73 | 0.92 | code stage and pack published when the vector shape began (160 s in); the exact tails 81 s later |
+| v0.1.157, warm (same cache dir) | 11.07 | 0 | 0.89 | three stages adopted, nothing to release |
+| v0.1.157, cold again, vector and hybrid only, after a first run on the same store | 11.69 | 3.65 | 0.87 | as the first cold run |
+
+RS2b measured 17.73 → 11.49 cold and 10.96 → 10.93 warm, so the numbers agree within about 2 percent. The released counter has two steps, which explains a small reading: it is about 0.17 to 0.2 GiB (the code stage and the pack) from the moment the first vector query publishes them, and it reaches 3.7 to 4.0 GiB only when the exact tails publish, which took 81 s here. A snapshot taken before the tails land reads RS3's 0.18 GiB, so that number alone does not say the tails failed; a reading that stays there for the whole run does.
+
+### What changes the counter, and RSS
+
+- **The base recluster runs during the run.** I loaded a second store and stopped the loader's server right after the load (its recluster not yet started), then ran v0.1.157 cold on it. The recluster ran during the bm25 shape (132 s) and installed its tier before the first vector query. The tier's slabs were *prestaged* to the cache disk as the recluster built them and adopted at its commit, so no vector query read them through the range cache: the counter read 0.06 GiB, the exact copy never ran (nothing to copy), and the peak was **11.80 GiB**. A low counter here is the optimum, not a failure. A second cold run on the same store then behaved as the normal case (3.65 GiB released, 11.69 GiB).
+- **The cache disk's free space.** The staging capacity is `min(20 GiB, free disk / 4)` (the staging area's own formula in `local_ann.rs`), and a tier or a tail that does not fit is skipped without a log line. I ran the cold suite on loop-mounted XFS filesystems of different sizes, as the cache directory:
+
+  | Free space on the cache disk | Peak RSS GiB | Released GiB | Range cache after boost GiB |
+  | ---: | ---: | ---: | ---: |
+  | 441 GiB (the box) | 11.73 | 3.73 | 0.92 |
+  | 29 GiB | 11.92 | 3.74 | 0.91 |
+  | 17 GiB | **13.14** | 2.80 | 1.77 |
+
+  Runs at 21 and 19 GiB free, which I stopped after the vector shape, had released 3.76 and 3.50 GiB with every stage published (the full staged set is 4.4 to 4.9 GB), so the cliff is near 19 GiB and the loss is gradual below it (tails are admitted smallest object first, whole objects only). The cost is bounded: at 17 GiB free the cold peak is 1.4 GiB over the normal one, still 4 GiB under v0.1.156's. RS3's reading of 0.18 GiB with RSS at 17 GiB would need the cache disk to admit the code stage and nothing more, so a free space below the 17 GiB row. I did not run that point, and RS3's box is gone, so I cannot say it was the cause. Nothing about the NVMe instance store gets near that; a cache directory on a small root volume would.
+- **Not a cause:** the order of runs. Running v0.1.157 cold, a second binary cold on its own cache dir, then v0.1.157 warm (RS3's order) adopted all three stages in the warm run (2.65 GiB peak for the one shape I ran). A second server on the same store did not disturb the first one's staging area, which is per cache directory.
+
+### What I looked at and did not find
+
+A regression between RS2b's base and 90d4026 (six commits, none touching staging), a recluster that made a tier stale (`retain_namespace` cancels the old tier's pending copies; the new tier stages normally), the staging path or state (it lives in the cache directory under `ann-staging-v3`, wiped by a cold run and reused by a warm one, as designed), and the exact copy failing (it ran in every case with room, and its errors are retried every 60 s). The one thing missing was visibility: a failed or declined stage logged at `debug` at most and moved no counter, so RS3's runs could not be told apart after the fact.
+
+### What ships
+
+`blowfish_ann_staging_total{outcome="declined"}` counts a tier that got no stage because the staging capacity could not reserve it, and a tier whose exact tails were only partly admitted; `outcome="error"` now also counts a failed exact copy (it only counted failed code stages). No setting, no environment variable, no behavior change. Tests: a capacity admitting one of two tails counts one declined, and a capacity below the code stage counts one and stages nothing.
+
+### Does v0.1.157's "35% lower" hold?
+
+For a cold start on a fresh store, yes: 32 percent here (17.29 → 11.73 GiB), against 35 in RS2b, one run per arm. It does not apply, in the sense of a large counter, when the tier was prestaged by a recluster in the same run (the peak is already low), or fully when the cache disk has less than about 19 GiB free (partial). I did not repeat the q/s comparison: one pair here read hybrid id-only at 351 q/s on v0.1.156 and 292 on v0.1.157, a larger gap than RS2b's, with the other id-only cells the other way (bm25 704 against 780, +11 percent) or within 4 percent (vector 1,114 against 1,076). RS2b's pairs and its warm runs of the same code did not show it, and this round did not run the paired repeat that would settle it.
+
+### Gaps
+
+- One run per cell. RS3's unusual box could not be inspected, so its cause is open; the new counters would show it directly (`declined` or `error` rising, or `adopted` missing at a warm start).
+- The 21 and 19 GiB free cases were stopped after the vector shape, so only their counters are listed.
+
 ## Round QW1: per-thread query scratch is small, and bounding it would not pay (measured and killed; nothing ships)
 
 **Question.** RS1 left 2.17 GiB of PL3's live heap in no cache and under no budget, and an advisor pointed at per-thread `thread_local!` scratch (`bf-text/src/scratch.rs`, `warm_ann.rs`, `ids_path.rs`, `tail.rs`) kept by every blocking-pool and rayon thread. The kill bar was a per-thread scratch total under 0.5 GiB.
