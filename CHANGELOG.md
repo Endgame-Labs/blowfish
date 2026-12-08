@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.155] - 2026-12-07
+
 ### Changed
 
 - A staged BM25 round hands out each stage of each segment from one queue, so a thread that finishes early takes the next segment instead of waiting at the stage barrier with a fixed stripe. Results are bit-identical. On an m7gd.2xlarge with NQ, 16-client throughput rose 4 to 10 percent across BM25, boosted BM25, and hybrid, and p99 fell 10 to 25 percent; 1-client latency is unchanged. A round whose segments all finished no longer fails because a late thread never started.
@@ -1113,7 +1115,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.154...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.155...HEAD
+[0.1.155]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.155
 [0.1.154]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.154
 [0.1.153]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.153
 [0.1.152]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.152
