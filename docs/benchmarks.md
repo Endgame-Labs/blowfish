@@ -34740,7 +34740,7 @@ their windows would prune) an exact gate on that path.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | bm25:10 | 160,000 | 25,761 | **16.1%** | 4,212,410 | 87.7% | 82.5% | 219 (0.14%) |
 | bm25:50 | 160,000 | 25,800 | **16.1%** | 4,229,530 | 87.7% | 82.5% | 240 (0.15%) |
-| boost:10 | 160,000 | 25,800 | **16.1%** | 4,062,199 | 87.6% | 82.4% | 240 (0.15%) |
+| boost:10 | 160,000 | 25,800 | **16.1%** | 4,062,199 | 87.3% | 82.1% | 240 (0.15%) |
 
 (bm25:50 and boost:10 are differences of the cumulative counters. No all-small segment pruned whole: `seg_pruned` is 0 at stage 1, so a segment-ceiling check would have found nothing the window test does not.)
 
