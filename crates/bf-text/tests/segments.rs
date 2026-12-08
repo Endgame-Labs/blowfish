@@ -1344,6 +1344,126 @@ proptest! {
     }
 }
 
+fn block_sparse_mixed_case(
+    windows: usize,
+    tail: usize,
+    k1: f32,
+    b: f32,
+    phase: usize,
+    stride: usize,
+) -> Result<(), TestCaseError> {
+    let params = FtsParams {
+        k1,
+        b,
+        ..FtsParams::default()
+    };
+    let rows = windows * bf_text::WINDOW + tail;
+    let allowed: RoaringBitmap = (0..rows)
+        .filter(|&row| {
+            let window = row / bf_text::WINDOW;
+            if window == windows {
+                row % bf_text::WINDOW < tail / 2
+            } else {
+                !(window + phase).is_multiple_of(3) && !(row + phase).is_multiple_of(5)
+            }
+        })
+        .map(|row| row as u32)
+        .collect();
+    // With more than 32 full windows, the ubiquitous term has more than 32 posting
+    // blocks. The rarer terms have short lists and share some windows and rows.
+    let docs: Vec<_> = (0..rows)
+        .map(|row| {
+            let mut words = vec!["common"];
+            // The rare term stays in the first half, so later windows can be pruned by bound. It
+            // sits on every `stride`th allowed row, so some allowed rare rows always survive the
+            // mask (placing it by row number let the mask remove every one at stride 15, phase 0,
+            // and nothing was prunable). It also sits on disallowed rows, which a mask leak would
+            // return: a leaked row outranks the allowed ones and breaks the comparison.
+            if row < rows / 2
+                && if allowed.contains(row as u32) {
+                    (allowed.rank(row as u32) as usize - 1).is_multiple_of(stride)
+                } else {
+                    row.is_multiple_of(stride)
+                }
+            {
+                words.extend(["rare", "rare"]);
+            }
+            if (row + phase) % 23 <= 2 {
+                words.push("other");
+            }
+            words.extend(std::iter::repeat_n("filler", row % 21));
+            words
+                .into_iter()
+                .enumerate()
+                .map(|(i, word)| Token::new(word, i as u32))
+                .collect()
+        })
+        .collect();
+    let reader = open(build(&docs, false, params.tokenizer));
+    let stats = CorpusStats::from_documents(&docs);
+    let query = Query::new(tokenize("common rare other common", &params), false);
+    let mut prefiltered = 0;
+    for k in [10, 50] {
+        let actual =
+            block_on(reader.search_prefetched(&query, &stats, &params, k, Some(&allowed))).unwrap();
+        let reference = expected(&docs, &query, &stats, &params, k, Some(&allowed));
+        let floor = reference.last().unwrap().score;
+        let threshold = bf_text::SearchThreshold::new(k);
+        threshold.raise(floor);
+        let gate = bf_text::WindowGate {
+            caps: &[],
+            keeps: &|_, bound| bound >= f64::from(floor),
+        };
+        let (gated, metrics) = block_on(reader.search_prefetched_shared_with_metrics(
+            &query,
+            &stats,
+            &params,
+            Some(&allowed),
+            &threshold,
+            Some(&gate),
+        ))
+        .unwrap();
+        prefiltered += metrics.windows_prefiltered;
+        for hits in [actual, gated] {
+            prop_assert_eq!(hits.len(), reference.len());
+            for (actual, reference) in hits.iter().zip(&reference) {
+                prop_assert_eq!(
+                    (actual.row, actual.score.to_bits()),
+                    (reference.row, reference.score.to_bits()),
+                );
+            }
+        }
+    }
+    // The second search has admitted the ubiquitous term's dense array. The gated search
+    // admitted compact maxima for the short terms, and they pruned windows.
+    prop_assert!(reader.dense_arrays().0 > 0);
+    prop_assert!(
+        reader.compact_entries() > 0,
+        "no compact maxima were admitted"
+    );
+    prop_assert!(prefiltered > 0, "the compact maxima pruned nothing");
+    let bounds = block_on(reader.window_bounds(&query, &stats, &params)).unwrap();
+    for (row, doc) in docs.iter().enumerate() {
+        prop_assert!(
+            bounds[row / bf_text::WINDOW]
+                >= f64::from(score_document(doc, &query, &stats, &params))
+        );
+    }
+    Ok(())
+}
+
+/// Strides that divide the mask's period of 5 once left no allowed row holding the rare term, so
+/// the compact maxima could prune nothing. Every stride and phase must prune, at every `k1`.
+#[test]
+fn block_sparse_masks_prune_for_every_stride_and_phase() {
+    for (stride, phase) in (3..19).flat_map(|stride| (0..6).map(move |phase| (stride, phase))) {
+        for (k1, b) in [(0.01, 0.0), (1.2, 0.75)] {
+            block_sparse_mixed_case(33, 9, k1, b, phase, stride)
+                .unwrap_or_else(|e| panic!("stride {stride} phase {phase} k1 {k1}: {e}"));
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
     #[test]
@@ -1355,63 +1475,7 @@ proptest! {
         phase in 0usize..6,
         stride in 3usize..19,
     ) {
-        let params = FtsParams { k1, b, ..FtsParams::default() };
-        // With more than 32 full windows, the ubiquitous term has more than 32 posting
-        // blocks. The rarer terms have short lists and share some windows and rows.
-        let rows = windows * bf_text::WINDOW + tail;
-        let docs: Vec<_> = (0..rows).map(|row| {
-            let mut words = vec!["common"];
-            // The rare term stays in the first half, so later windows can be pruned by bound.
-            if row.is_multiple_of(stride) && row < rows / 2 { words.extend(["rare", "rare"]); }
-            if (row + phase) % 23 <= 2 { words.push("other"); }
-            words.extend(std::iter::repeat_n("filler", row % 21));
-            words.into_iter().enumerate().map(|(i, word)| Token::new(word, i as u32)).collect()
-        }).collect();
-        let reader = open(build(&docs, false, params.tokenizer));
-        let stats = CorpusStats::from_documents(&docs);
-        let query = Query::new(tokenize("common rare other common", &params), false);
-        let allowed: RoaringBitmap = (0..rows).filter(|&row| {
-            let window = row / bf_text::WINDOW;
-            if window == windows {
-                row % bf_text::WINDOW < tail / 2
-            } else {
-                !(window + phase).is_multiple_of(3) && !(row + phase).is_multiple_of(5)
-            }
-        }).map(|row| row as u32).collect();
-        let mut prefiltered = 0;
-        for k in [10, 50] {
-            let actual = block_on(reader.search_prefetched(&query, &stats, &params, k, Some(&allowed))).unwrap();
-            let reference = expected(&docs, &query, &stats, &params, k, Some(&allowed));
-            let floor = reference.last().unwrap().score;
-            let threshold = bf_text::SearchThreshold::new(k);
-            threshold.raise(floor);
-            let gate = bf_text::WindowGate {
-                caps: &[],
-                keeps: &|_, bound| bound >= f64::from(floor),
-            };
-            let (gated, metrics) = block_on(reader.search_prefetched_shared_with_metrics(
-                &query, &stats, &params, Some(&allowed), &threshold, Some(&gate),
-            )).unwrap();
-            prefiltered += metrics.windows_prefiltered;
-            for hits in [actual, gated] {
-                prop_assert_eq!(hits.len(), reference.len());
-                for (actual, reference) in hits.iter().zip(&reference) {
-                    prop_assert_eq!(
-                        (actual.row, actual.score.to_bits()),
-                        (reference.row, reference.score.to_bits()),
-                    );
-                }
-            }
-        }
-        // The second search has admitted the ubiquitous term's dense array. The gated search
-        // admitted compact maxima for the short terms, and they pruned windows.
-        prop_assert!(reader.dense_arrays().0 > 0);
-        prop_assert!(reader.compact_entries() > 0, "no compact maxima were admitted");
-        prop_assert!(prefiltered > 0, "the compact maxima pruned nothing");
-        let bounds = block_on(reader.window_bounds(&query, &stats, &params)).unwrap();
-        for (row, doc) in docs.iter().enumerate() {
-            prop_assert!(bounds[row / bf_text::WINDOW] >= f64::from(score_document(doc, &query, &stats, &params)));
-        }
+        block_sparse_mixed_case(windows, tail, k1, b, phase, stride)?;
     }
 }
 
