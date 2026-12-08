@@ -35191,6 +35191,64 @@ branch, branch, main.
   bars and not paired by window length; a first branch window of 480 s read 5.05 / 6.21 / 7.95.
 - **Not measured.** A 16-client run to the end of verification, 5 to 8 clients (where contention starts), Graviton, the
   full-NQ shape.
+- **Correction (Round GV1).** The "0 samples" above was the harness, not the engine: `bench/sf8b/measure.py` set
+  `recall_sample_rate = 0.0`, and a rate of 0 switches the calibration replay off (`replay` returns at once), so no
+  graph could be calibrated or start serving under SF8b or SF8c. See Round GV1.
+
+## Round GV1 — Does a built warm graph start serving under saturation? (EC2; yes, the SF8c result was the harness)
+
+**Question.** SF8c saw `building` stay true and the calibration record 0 samples for 430 s after a 16-client build's
+construction ended, and read that as verification being starved. The brief asked why, and for a fix.
+
+**Finding: nothing to fix in the engine.** `bench/sf8b/measure.py` wrote `recall_sample_rate = 0.0` into the server
+config, and `replay` (`warm_graph.rs`) returns 0 at once when that rate is not positive, so with SF8b's and SF8c's harness
+no replay ran at all and no graph could become usable, at any load. With the default rate (0.01) the replay does not
+starve: it queues for the same fair query semaphore as the queries, and under 16 saturating clients it waited under a
+millisecond in total (0.49 ms over 1,266 samples). Advisor idea (captured IVF answers, no permit): not built, since the
+cost it removes (a sample of three searches) is not the thing that was waiting; the measured wait is 0.4 ms per
+1,266 samples.
+
+**Setup.** One on-demand `c7a.2xlarge` (us-west-2, Ubuntu 24.04; 1.07 instance-hours, about $0.5; terminated, key pair
+and security group deleted). Store: the first 1,000,000 NQ rows (1,024-d f16 cosine, vectors only), loaded (24,000
+rows/s) and reclustered by the engine itself into 32 slabs, then copied per run and served read-only on CPUs 0-5 with the
+OS cache dropped. Binaries: `target-cpu=znver4`, main `c607bff` and the same code with log lines only. Harness:
+`bench/sf8b/measure.py`, now with the default recall rate, `first_pass_s` and `serving_s` (first status with a usable
+graph), and `--sat N` running its clients `--tail` seconds past serving.
+
+**16 saturating clients, from 30 s after the build starts (one run).**
+
+| Event | Seconds after build start |
+|---|---:|
+| First pass built (construction the graph can serve from) | 1,257 |
+| Replay of it: 1,266 samples in 41.8 s, permit wait 0.49 ms | 1,257 to 1,299 |
+| Graph usable and answering | 1,307 (1.04x of 1,257; bar 1.5x) |
+| Second pass done (`pass2_wall` 135 s) | 1,392 |
+| Verification of the finished graph: 528 samples in 7.0 s, permit wait 0.52 ms; swapped; recalibrated in 12.2 s | 1,392 to 1,411 |
+
+| Window | Requests | p50 / p90 / p99 (ms) |
+|---|---:|---|
+| Before serving (IVF, 30 to 1,307 s) | 4,217,765 | 4.97 / 6.14 / 8.06 |
+| After serving (1,307 s on, 91 s) | 1,184,565 | 1.06 / 1.44 / 4.17 |
+
+**1 client, from heat to the end of the build (one run each, same box and store).**
+
+| Arm | Graph serving (s) | Build ended (s) | 1 client p50 / p99 (ms) | 4 clients p50 / p99 (ms) | Warm after build p50 / p99 (ms) |
+|---|---:|---:|---|---|---|
+| Main | 150.1 | 160.2 | 1.62 / 2.26 | 1.69 / 3.39 | 0.41 / 1.06 |
+| Log-only branch | 150.1 | 160.2 | 1.68 / 3.01 | 1.40 / 3.20 | 0.41 / 0.59 |
+
+Time to serving is 1.00x of main (bar 1.1x), as expected from a change that only adds logging. A first attempt at this
+measurement (run with the SF8c config) was stopped when the log showed the replay never started.
+
+**What changed.** The harness (default recall rate, serving time, a post-serving window) and one log line (`why`, `permit_wait_s`
+at the end of every replay). `verification_progresses_under_saturating_foreground_queries` runs a candidate's replay
+under twice-the-cores foreground clients and asserts it finishes at least 32 samples. No constants, settings, or
+environment variables.
+
+**Not measured.** More than one run per arm (the saturated run is single), the full-NQ shape, Graviton, a second pass that
+ends while a replay is waiting for the same permits (the semaphore is fair, so it queues behind at most the queries
+already waiting). Whether `recall_sample_rate = 0` should switch calibration off entirely is a question for Kyle (SPEC.md is
+not changed): with it, a graph is built and held in memory but never serves.
 
 ## Round FT1: overlap a cold BM25 query's serial S3 waves (traced and killed; nothing ships)
 
@@ -35332,3 +35390,62 @@ A review found three problems in the row cache as shipped above; none changed an
 3. **The `id` column has one form whatever its type.** String IDs went the row path in hydration while `segment_id_filter::fetch` cached the same column as whole blocks. `id` now always takes the whole-block path (`decoded_blocks`), so one cached form serves both readers.
 
 Also: a row at or past the segment's row count is `corrupt()` again (the row path had dropped it silently), and the fence test in `segment_prefetch_tests.rs` now asserts on the row keys of `title`, not on block keys that are never written.
+
+## Round FQ1: don't hold a cold hybrid's BM25 leg behind the vector directory (measured and killed; nothing ships)
+
+**Hypothesis (an advisor's).** CF2's `splits_text` spawns `Part::OnlyText` behind the query but awaits `Part::WithoutText`
+(vector slab directory, `docs.bfc`, and the rest) in the snapshot, so the BM25 leg of a cold first hybrid query idles behind
+a barrier it does not need. Spawning `WithoutText` as well should let the snapshot return when the WAL tail is read. The
+bars: cold first-query hybrid p50 at least 1.2× better, nothing worse elsewhere, and GETs not higher. The advisor's kill line
+was under 1.15×.
+
+**Step 1, the trace (one fresh cold start per arm, `BF_TRACE_STAGES=1`).** BM25 needs nothing from `WithoutText`: its text
+index, statistics, and ID files are all in `OnlyText`. In the control, the snapshot returned 330 ms after the manifest
+arrived (both warm halves ended together, with the text index tasks at up to 308 ms), though the tail itself was read within
+about 40 ms. In the candidate, the snapshot returned at 37 ms, BM25's first stage began at 64 ms, and the text half ended
+at 214 ms, so the barrier was real and removable.
+
+**The change (not shipped; commit `9030069` and its revert).** Under `splits_text`, the snapshot spawned both halves as
+`Abortable` tasks, each carrying a context with its own guard list, while the request's `spec_guard` (now a list) held their
+`AbortOnDrop` handles. That made a request that drops cancel them, and no task kept its own guard alive. The snapshot then
+awaited only the tail, the ID speculation, and the search speculation. The non-split path was unchanged.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04, about 0.65 instance-hours, about $0.35 with the root disk).
+NQ was rebuilt through `bench/hybrid/load.py` (2,681,468 rows, 1,024-d f16 cosine, BM25 on `title` and `text`, one recluster
+installed; 185 s to load). Control was main `87424b4` (v0.1.157), candidate was `9030069`, both release builds with
+`target-cpu=neoverse-v1` (the `__arm_get_current_vg` SME symbol needed a stub object at link time on Ubuntu's clang 19), with
+the binaries' mtimes checked. Each start was a fresh `cb1_cold` process pinned to six CPUs: strong reads, IDs only, an empty
+disk cache, a 1 GiB range-memory budget, and 100 cold queries followed by the same 100 warm. ABBA order, 10 starts per arm.
+Scripts: `bench/players/hp1_{load.sh,abba.py,analyze.py}`.
+
+| Hybrid, 10 starts per arm | Control | Candidate | Control over candidate |
+|---|---:|---:|---:|
+| First query p50 ms | 574.0 | 522.5 | **1.098×** (bar 1.2×) |
+| First query p90 ms (the 9th of 10) | 1,205 | 634 | 1.90× (one control outlier) |
+| First query, sorted ms | 478 503 514 558 562 586 594 605 773 1,205 | 424 432 475 486 507 538 577 599 631 634 | |
+| Late cold (queries 41 to 100) p50 / p90 ms | 96.7 / 190.3 | 94.4 / 187.2 | 1.024× / 1.016× |
+| All cold p50 / p90 ms | 106.3 / 249.1 | 103.3 / 229.8 | 1.029× / 1.084× |
+| Warm p50 ms | 10.3 | 11.0 | 0.94× (noise floor) |
+| First-query GETs | 592.5 | 600.5 | not higher by a meaningful margin (+8) |
+| All-100 GETs | 16,903 | 16,923.5 | 0.999× |
+
+Every hybrid start in both arms returned the same answer digest (`b8828a6093beec8d`).
+
+**Why it does not pay.** The barrier was real, and the snapshot returned about 290 ms sooner, but the first query gained only
+about 50 ms at the median, because the query is no longer waiting on the snapshot at all. What ends it is the BM25 leg's own
+chain (title postings, then text postings gated on the pruning floor, then the row IDs, per FT1), and the vector leg's 218 MB
+of slab reads now share the fetch slots with BM25 sooner. The spare time shows up as a tighter tail (the slowest start
+fell from 1,205 to 634 ms, though one outlier makes the ten-start p90 weak evidence), not as a faster median. The median
+gain of 1.10× is below both the 1.2× bar and the advisor's own 1.15× kill line, and late-cold gained 1.02×, as it must,
+since only the first query of a cold open takes the snapshot path. The first-query GETs rose by 8 (1.3 percent), which also
+breaks "GETs not higher".
+
+**Not run.** The cold ANN-only and BM25-only parity arms were started and stopped at the gate: with the hybrid result under
+the kill line, spending more instance time could not change the decision, and the candidate was not shipped.
+
+**What it leaves.** The first hybrid query's floor is the BM25 leg's four dependent waves plus the manifest and checkpoint
+directory (0 to 210 ms). A later round would need to shorten that chain itself, or read the first postings before the
+snapshot's tail is known, which adds GETs.
+
+**Cleanup.** The instance, key pair, security group, volume, and `tmp/hp1/` prefix were deleted and verified; nothing else
+in the account was touched.

@@ -7155,3 +7155,136 @@ mod heat_replay {
         const { assert!(752. / (2_681_468. * 1024.) > BUILD_COST_FLOOR / BUILD_COST_DIMS) };
     }
 }
+
+/// Round GV1: a candidate's verification makes bounded progress while saturating foreground clients
+/// (twice the cores) hold every query permit in turn: the replay queues for the same fair semaphore
+/// as the queries, so it finishes its samples in seconds instead of waiting behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verification_progresses_under_saturating_foreground_queries() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.scratch")
+        .join(format!("gv1-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let config = StorageConfig {
+        url: "memory://".into(),
+        cache: CacheConfig {
+            disk_dir: Some(root.join("cache")),
+            memory_bytes: 32 << 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = Storage::open(&config).await.unwrap();
+    let config = EngineConfig {
+        indexing: false,
+        recall_sample_rate: 1e-12,
+        decoded_cache_bytes: 64 << 20,
+        ..Default::default()
+    };
+    let e = Engine::with_config(store, config);
+    let mut seed = 11u64;
+    let dims = 32;
+    let vectors = (0..4000)
+        .map(|_| {
+            (0..dims)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 40) as f32 / 16777216. * 2. - 1.
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let rows = vectors
+        .iter()
+        .enumerate()
+        .map(|(id, v)| json!({"id":id,"vector":v}))
+        .collect::<Vec<_>>();
+    e.write("hot",serde_json::from_value::<WriteRequest>(json!({"distance_metric":"cosine_distance","schema":{"vector":{"type":format!("[{dims}]f16"),"ann":true}},"upsert_rows":rows})).unwrap()).await.unwrap();
+    e.index_namespace("hot", true).await.unwrap();
+    let opts = ReclusterOptions {
+        attribute: "vector".into(),
+        cells: 4,
+        cluster_rows: 32,
+        max_slab_rows: 50000,
+        scratch: root.clone(),
+    };
+    e.run_recluster_job("hot", &opts).await.unwrap();
+    let (state, _) = e
+        .snapshot("hot", &bf_types::Consistency::Strong)
+        .await
+        .unwrap();
+    let set = &state.ann_tiers["vector"][0];
+    let key = Key::new("hot", &state, "vector", set);
+    let entry = Arc::new(admitted_entry(&e, set).await);
+    let mut heat = Heat::new(Instant::now());
+    heat.rate = 100.;
+    heat.ivf_seconds = 1.;
+    heat.ready = Some(entry.clone());
+    e.0.hot_graph
+        .entries
+        .lock()
+        .unwrap()
+        .insert(key.clone(), heat);
+    for v in vectors.iter().take(1000) {
+        let q: QueryRequest = serde_json::from_value(
+            json!({"rank_by":["vector","ANN",v],"top_k":10,"include_attributes":false}),
+        )
+        .unwrap();
+        e.0.hot_graph
+            .offer("hot", "vector", state.created_at, &q, Instant::now());
+    }
+    let finished = Arc::new(admitted_entry(&e, set).await);
+    finished.calibration.lock().unwrap().quality.start_at(100);
+    let clients = 2 * std::thread::available_parallelism().map_or(8, |n| n.get());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = tokio::runtime::Handle::current();
+    let threads: Vec<_> = (0..clients)
+        .map(|c| {
+            let (e, stop, served, handle) = (e.clone(), stop.clone(), served.clone(), handle.clone());
+            let vectors = vectors.clone();
+            std::thread::spawn(move || {
+                let mut i = c * 97;
+                while !stop.load(Ordering::Relaxed) {
+                    let q: QueryRequest = serde_json::from_value(json!({"rank_by":["vector","ANN",vectors[i % vectors.len()]],"top_k":10,"include_attributes":false})).unwrap();
+                    handle.block_on(e.query("hot", q)).unwrap();
+                    served.fetch_add(1, Ordering::Relaxed);
+                    i += 1;
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = served.load(Ordering::Relaxed);
+    let t = Instant::now();
+    let verifying = tokio::time::timeout(
+        Duration::from_secs(120),
+        replay(
+            &e,
+            "hot",
+            &key,
+            &finished,
+            &state,
+            Replay::Verify {
+                serving: entry.clone(),
+            },
+        ),
+    )
+    .await;
+    let meanwhile = served.load(Ordering::Relaxed) - before;
+    stop.store(true, Ordering::Relaxed);
+    for t in threads {
+        t.join().unwrap();
+    }
+    let samples = verifying.expect("verification timed out under saturating clients");
+    assert!(
+        samples >= 32,
+        "{samples} verification samples in {:.1} s while {clients} clients served {meanwhile} queries",
+        t.elapsed().as_secs_f64()
+    );
+    assert!(meanwhile > 0, "the foreground clients never ran");
+}
