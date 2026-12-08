@@ -34990,3 +34990,40 @@ by IVF (the graph is not usable before 150 s on either arm).
   Main's build is also never starved at one client on six cores, only under saturation (SF8: it did not finish at
   401 s). With no foreground work the crew is unchanged.
 - **Not measured.** Saturation on EC2 (SF8's local probe covers it), the 1,024-d full-NQ shape, and Graviton.
+
+## Round SF8c — The build rests only when the cores are contended (EC2)
+
+SF8b's workers rested after every batch whenever any query was in flight, so with one closed-loop client (which
+always has a query in flight) the build took 2.5x as long as main's while five of six cores sat idle. A worker now rests
+only while the foreground work and the pool's workers need more cores than the process has (`contended` in
+`recluster/elastic.rs`): queries, writes, and index passes in flight each count as one core (the least they need,
+the same unit as `FOREGROUND_CORES` and `spare_cores`), and the workers count as the pool's thread count. No new
+constant: the rest factor (8) is unchanged, and the core count is the one `Phase` already plans with. On the 6 CPUs
+of this harness (2 workers) that is more than 4 queries in flight; on 8 cores (2 workers), more than 6.
+
+**Setup.** As SF8b: one on-demand `c7a.2xlarge` (us-west-2, Ubuntu 24.04), 1,000,000 NQ rows (1,024-d f16 cosine,
+vectors only) loaded and reclustered by main, copied once per run and served read-only on CPUs 0-5 with the OS cache
+dropped; `target-cpu=znver4` binaries built on the coordinator VM (main `21de100`; the branch is main plus SF8, SF8b,
+and SF8c). Harness: `bench/sf8b/measure.py` (new `--sat N --cap S` mode: N closed-loop clients from 30 s after the
+build starts until it ends or S seconds pass). 1.18 instance-hours, about $0.50; everything deleted. Order: main,
+branch, branch, main.
+
+| Arm | 1 client p50 / p90 / p99 (ms) | 4 clients p50 / p90 / p99 (ms) | Build ended (s after start) |
+|---|---|---|---:|
+| Main | 1.67 / 2.00 / 3.00 and 2.00 / 2.00 / 3.01 | 1.64 / 1.91 / 2.51 and 1.68 / 1.97 / 2.56 | 150.1, 150.1 |
+| SF8c | 2.00 / 2.00 / 3.00 and 1.62 / 2.00 / 2.99 | 1.66 / 1.88 / 2.30 and 1.66 / 1.87 / 2.29 | 160.1, 160.1 |
+
+- **1-client build: 1.07x of main's** (160 s against 150 s; bar 1.2x, SF8b was 2.5x). With one or four clients the
+  workers never rest here (1 + 2 and 4 + 2 are at most 6), so the 10 s difference is the helpers' idle-priority handicap
+  and noise, not a rest. 1-client p99 is 3.00 and 2.99 ms against 3.00 and 3.01 (no worse; bar 1.10x). 4-client p99 is
+  2.30 and 2.29 against 2.51 and 2.56 (0.90x). p50 is within the run-to-run spread of main's own two runs (1.67 and 2.00).
+- **16 clients (saturation).** Main's build had not finished at 512 s (no calibration yet). The branch's graph
+  construction finished at 1,096 s of wall time and 408 CPU-seconds (calibration appears in `/_blowfish/v1/status`
+  at that point), with two workers at about 0.37 core on average. **`building` stayed true to the end of the 1,530 s
+  window**, because the verification against IVF recorded no samples in the 430 s after construction: I did not run
+  longer (the 1.5 instance-hour budget), so I cannot say when, or whether, the graph begins serving under 16 saturating
+  clients. The figures: 16-client p50 / p90 / p99 4.99 / 5.66 / 7.12 ms on main (512 s window) and 5.04 / 6.19 / 7.94 ms
+  on the branch (1,530 s window), so the branch's p99 is 1.12x main's in this saturated case, which is outside the
+  bars and not paired by window length; a first branch window of 480 s read 5.05 / 6.21 / 7.95.
+- **Not measured.** A 16-client run to the end of verification, 5 to 8 clients (where contention starts), Graviton, the
+  full-NQ shape.
