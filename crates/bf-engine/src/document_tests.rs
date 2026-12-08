@@ -481,3 +481,96 @@ async fn document_upgrade_rejects_corrupt_source_blocks() {
     segment.files.insert("docs".into(), file);
     assert!(upgrade::rewrite(&store, "t", &segment).await.is_err());
 }
+
+/// A block with few wanted rows is cached row by row; a block with many is decoded for the read
+/// is read as a whole cached block (so a full scan does not take a lookup and an insert per row).
+#[tokio::test]
+async fn dense_blocks_skip_the_row_cache_and_sparse_ones_fill_it() {
+    let store = Storage::open(&StorageConfig {
+        url: "memory://".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let n = 700;
+    // Distinct text per row, so the compressed block is large enough to admit single rows.
+    let docs: BTreeMap<Id, Document> = (0..n)
+        .map(|id: u64| {
+            let text: String = (0..10)
+                .map(|k| {
+                    format!(
+                        "{:x}",
+                        (id * 2654435761 + k * 40503).wrapping_mul(0x9E3779B97F4A7C15)
+                    )
+                })
+                .collect();
+            (
+                Id::Uint(id),
+                serde_json::from_value::<Document>(json!({"id": id, "text": text})).unwrap(),
+            )
+        })
+        .collect();
+    let (schema, _) = input(1);
+    let segment = build_with(
+        &store,
+        "t",
+        &schema,
+        DistanceMetric::CosineDistance,
+        &docs,
+        BTreeMap::new(),
+        0,
+        1,
+    )
+    .await
+    .unwrap();
+    let key = segment.files["docs"].key.clone();
+    let dir = directory(&ObjectReader::new(&store, &segment.files["docs"]))
+        .await
+        .unwrap();
+    let block = &dir.columns["text"].blocks[0];
+    let overhead = read_cache::row_entry_overhead(crate::segment::row_key(&key, "text", 0).len());
+    assert!(overhead < block.length, "the test data must admit one row");
+    let cache = Arc::new(read_cache::DecodedCache::new(64 << 20, 1));
+    let context = read_cache::ReadContext::new(cache.clone());
+    let columns = BTreeSet::from(["text".to_string()]);
+    let cached = |rows: std::ops::Range<u32>| {
+        let keys: Vec<String> = rows
+            .map(|r| crate::segment::row_key(&key, "text", r))
+            .collect();
+        cache.rows(&keys).iter().flatten().count()
+    };
+    // One row: sparse, admitted.
+    let one: RoaringBitmap = [3].into_iter().collect();
+    let got = read_cache::scope(
+        context.clone(),
+        projected_rows(&store, &segment, &one, Some(&columns)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(cached(0..256), 1);
+    // Every row of the segment: dense, same values as an uncached read, and no row entries added.
+    let all: RoaringBitmap = (0..n as u32).collect();
+    let dense = read_cache::scope(
+        context,
+        projected_rows(&store, &segment, &all, Some(&columns)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached(0..n as u32), 1);
+    let plain = projected_rows(&store, &segment, &all, Some(&columns))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&dense).unwrap(),
+        serde_json::to_vec(&plain).unwrap()
+    );
+    assert_eq!(dense.len(), n as usize);
+    // A row past the segment's end is corruption, not silently dropped.
+    let beyond: RoaringBitmap = [n as u32 + 5].into_iter().collect();
+    assert!(
+        projected_rows(&store, &segment, &beyond, Some(&columns))
+            .await
+            .is_err()
+    );
+}

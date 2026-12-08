@@ -365,6 +365,15 @@ enum Cached {
 }
 /// Heap bytes a JSON value owns beyond its own 32-byte slot: string capacity, and the slots,
 /// keys, and map nodes of arrays and objects.
+/// What a cached row costs beyond the heap under its value: the key twice, the entry's
+/// bookkeeping, the `Arc` header, and the value's slot (the same terms `charge` adds up).
+pub(crate) fn row_entry_overhead(key_len: usize) -> u64 {
+    let slot = std::mem::size_of::<Option<serde_json::Value>>() as u64;
+    (key_len as u64)
+        .saturating_mul(2)
+        .saturating_add(64 + 16 + slot)
+}
+
 fn value_heap_bytes(value: &serde_json::Value) -> u64 {
     use serde_json::Value;
     match value {

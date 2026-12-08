@@ -35269,11 +35269,12 @@ Reading the table: the compressed form holds **2.69 times** more blocks per byte
 
 **The cache holds rows, not blocks, for compressed JSON columns.** `cached_rows` (segment.rs) serves hydration (`projected_rows_with`) and the typed hit path (`row_columns`) for every compressed non-vector column:
 
+0. Sparse blocks only (RS3b, below): a block with many wanted rows skips steps 1 and 3 and is decoded for the read alone.
 1. Look up each wanted row (key `docs#column\0row`) in the columns pool, under one lock. A hit is a clone of one value, as before.
 2. For the missing rows, group by block, read the blocks as before (sparse reads through the range cache, CRC check), and run `decode_selected_column` with that block's wanted rows: the rest of the block is skipped, not allocated.
 3. Cache each wanted row, including a row with no value (so a null is not decoded again), charged at 2 key copies plus 64 plus 16 (the `Arc`) plus the 32-byte slot plus the heap under the value.
 
-Whole-block entries remain for the uncompressed numeric columns (`id`, `popularity`) and for the ID column's binary searches (`segment_id_filter.rs`, which needs arbitrary positions in a block). Their charge is now their slots (32 bytes a row, not 48) plus string, array, and map heap. One way per thing: a column's form follows `compressed`. The maintenance scan (`bypass`) is unchanged.
+Whole-block entries remain for the uncompressed numeric columns (`popularity`) and for the `id` column whatever its type (string IDs too, RS3b): `segment_id_filter.rs` binary-searches it at arbitrary positions in a block, so one form serves both readers. Their charge is now their slots (32 bytes a row, not 48) plus string, array, and map heap. One way per thing: a column's form follows `compressed`. The maintenance scan (`bypass`) is unchanged.
 
 **The pool split is unchanged, and derived.** The pool is still a twelfth of the decoded budget with predicates protected at a quarter of it. The pool's size mattered because a parsed block was 142 KB; a row is about 0.6 KB, so the working set that needed 0.9 to 1.2 GiB (3,784 blocks of text and title) is now about 10,000 rows, a few MB, and no larger share is needed. Nothing was tuned: I ran no other split.
 
@@ -35305,3 +35306,29 @@ One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, about 2.2 instance-
 ### Reproduce
 
 `bench/players/pl3_hybrid.sh load`, wait for its server to stop (35 s), then `rs2_arm.sh NAME cold|warm` for each binary. The jemalloc check: `cargo test -p bf-engine --release --lib charge_against_jemalloc -- --ignored --test-threads=1 --nocapture`.
+
+### RS3b: bulk reads, hit units, and the ID column (review fixes)
+
+A review found three problems in the row cache as shipped above; none changed an answer.
+
+1. **Bulk reads paid per row.** `cached_rows` also serves the full scorer (`indexed.rs`, every column of whole segments) and `ordinal_scan` (32,768-row chunks), where every row cost a key `String`, a lookup, and an insert under the one columns-pool mutex: about 200,000 operations for a 100,000-row segment, against about 800 block operations on main. A block is now read by rows only when it is **sparse**, and otherwise takes the pre-RS3 whole-block path (`decoded_blocks`, one lookup and one insert per block). Sparse means both:
+   - **Fewer than half the block's rows are wanted.** A wanted row costs about what parsing a row does (key, lookup, insert, `Arc`), and the row path saves that parse only for the unwanted rows, so it breaks even at half of the 256-row block. Measured below.
+   - **The wanted rows' overhead is under the block's compressed length** (`row_entry_overhead`, the same terms the charge adds: two key copies, 64 bookkeeping, 16 for the `Arc`, and the 32-byte slot). The compressed length lower-bounds the block's decoded charge, so past this point the rows cost more to keep than the block. It matters for small columns (a couple of KB a block admits about 8 rows).
+
+   Local release build, one segment of 100,000 rows (about 540 B of text a row, or a short `tags` array), memory store, every `n`th row wanted, `projected_rows` against the pre-RS3 path (`decoded_blocks` and the same copy into documents), a fresh cache per pair. Milliseconds, cold then warm (second read), main then RS3b; one run each of two, shown as the second run. Noise is about 10 to 20 percent on this shared VM:
+
+   | Rows wanted | main cold / warm | RS3b cold / warm | Path |
+   | --- | ---: | ---: | --- |
+   | text, all rows | 333 / 202 | 270 / 222 | blocks |
+   | text, every 2nd (128 of 256) | 257 / 152 | 268 / 122 | blocks |
+   | text, every 4th (64 of 256) | 272 / 107 | 209 / 86 | rows |
+   | text, every 8th | 192 / 93 | 220 / 15 | rows |
+   | text, every 32nd | 190 / 94 | 201 / 2 | rows |
+   | tags, all rows | 75 / 56 | 54 / 59 | blocks |
+   | tags, every 4th | 28 / 17 | 35 / 10 | rows |
+
+   Before the rule the all-rows text read ran 442 / 303 ms (cold / warm): the cliff, about 1.5 times main warm. The full scorer and a grouped ordinal scan both read through this one function, so the harness shape stands for both. The m7gd cluster run was not repeated: RS3's hydrated hybrid gain comes from sparse reads (1.8 rows a block), which take the same row path as before.
+2. **`cache_hit_ratio` units.** A row hit recorded `text.len()` bytes (or 8) per row, while a miss recorded the block's compressed bytes, so a hit ratio and `blowfish_cache_hits_total` mixed units. A block now records one memory hit, at its compressed length, when all its wanted rows were served from the cache, which is what a whole-block lookup recorded.
+3. **The `id` column has one form whatever its type.** String IDs went the row path in hydration while `segment_id_filter::fetch` cached the same column as whole blocks. `id` now always takes the whole-block path (`decoded_blocks`), so one cached form serves both readers.
+
+Also: a row at or past the segment's row count is `corrupt()` again (the row path had dropped it silently), and the fence test in `segment_prefetch_tests.rs` now asserts on the row keys of `title`, not on block keys that are never written.
