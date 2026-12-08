@@ -34691,3 +34691,36 @@ Not built, because the code already does it. Stage 3's expensive-clause search i
 `min(window bound, cut_a)`, and `WindowGate`/`BoostWindowGate` skip a window when `total(cap, the window's expensive bound) < L`. A window with no title hit therefore already prunes against the full `L`, not `L - cut_a`; only windows that
 hold a title hit use the smaller floor. I read this from the code and did not count the fraction of gated windows, so the idea may still have a leaner variant (for example, a tighter per-window cap), but the 2x to 3x it assumes from raising a
 single global floor is not what the code does today.
+
+## Round BM9: BM4's compact-maxima prefilter in stage 1 of a staged round (killed at the cycles gate, nothing ships)
+
+**Hypothesis.** `SegmentReader::search_internal` turns BM4's 1-byte `compact_maxima` window prefilter off whenever `want_bounds` is set, and stage 1 (`title`) of a `SharedRound` always sets it, so stage 1 (about 50% of round CPU at BM25 k=10
+and 36% at k=50, from BM8) scores every small-term posting even after `round.floors[a]` is hot. Allow the prefilter when `want_bounds && start_floor.is_some()`, and report the coarse bound for each window it drops.
+
+**Exactness (written out, and checked in the code).** The change was bit-identical by construction:
+
+- The only reader of stage 1's `window_bounds` is stage 3, `caps = bounds_a.map(|b| b.min(cut_a))`, which caps what a row outside the cheap list can score in a window. `dear_floor` reads `doc_uppers` and the totals (not the windows), and `doc_uppers`
+  does not read them at all. Nothing else consumes `bounds_a` (stage 2 only passes it along).
+- A window the prefilter drops has `coarse < start_floor`, and `coarse` is an upper bound of the exact bound (the 1-byte maxima round up, which is BM4's premise). `cut_a` is the floor at stage 2, which is at least `start_floor` because floors only
+  rise, so the cap is `coarse` instead of `exact`: looser, never lower.
+- A looser cap can only admit an extra stage-3 window (work). It cannot drop a row, so results do not change.
+- One trap found while reading: when the prefilter drops every window, the function returns early with an empty `window_bounds`, and stage 3 would then read zero caps. The prototype filled `window_bounds` with the coarse values before that return.
+
+**Measurement.** One on-demand `m7gd.2xlarge` (us-west-2, about 1.1 instance-hours, everything deleted), the BM8 setup: the NB2 hybrid store (2,681,468 rows, 17 text segments), server on CPUs 0 to 5, `bm8_drive.py` on CPUs 6 and 7, eventual
+consistency, release builds with `target-cpu=neoverse-v1` of main `488d4bd` and of the same tree plus the change. There is no NQ corpus on the dev VM, so the gate ran here rather than locally. ABBA (base, candidate, candidate, base), a fresh server per
+arm with the disk cache kept, a warm-up run, then `perf stat -e cycles,instructions -p <server>` over one whole `bm8_drive.py` run per shape (1,000 digest queries, then 1, 4, and 16 clients, 7,000 requests), so the two arms do identical work.
+
+| Shape | Cycles, main (G) | Cycles, candidate (G) | Change | Instructions, main (G) | Instructions, candidate (G) | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| bm25:10 | 192.8 | 191.5 | -0.7% | 269.1 | 252.5 | -6.2% |
+| bm25:50 | 289.2 | 288.2 | -0.4% | 410.3 | 393.7 | -4.0% |
+| boost:10 | 228.7 | 227.6 | -0.5% | 325.4 | 308.7 | -5.1% |
+
+(Each cell is the mean of the arm's two runs; the two runs of an arm differ by under 1%.)
+
+**Result.** The bar was a 30% fall in stage 1 cycles. The whole-server cycles fell 0.4% to 0.7%, and instructions fell 4% to 6%. Stage 1 is at most half of the work, so even if every saved instruction were stage 1's, stage 1 instructions fell
+under 12%, and its cycles did not move. The q/s bars (1.2x and 1.1x at 16 clients) cannot be met from a flat cycle count, so I stopped, did not run the digest or the client sweeps, and did not ship. The code change is reverted; no CHANGELOG entry.
+
+**Why it probably does not pay (not tested).** The instruction count falls but the cycles do not, which fits a stage that is bound by cache misses and not by arithmetic: `compact_maxima` itself reads `lengths[row]` for the same
+postings the scoring pass reads, so the random reads stay and only the score arithmetic is saved. I did not look at how many windows the prefilter dropped at stage 1, nor at the first-wave seeding question (the 1-client first wave starts without a
+floor), because a flat cycle count at 16 clients, where the floor is hot in most segments, already rules out the gain.
