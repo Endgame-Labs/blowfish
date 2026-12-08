@@ -252,15 +252,19 @@ struct Stage {
 /// Free the range cache's memory-tier copies of bytes a published stage now serves from local
 /// disk. While a tier stages, foreground queries read its slabs through the cache and admit those
 /// blocks; once the stage answers, nothing reads them again, but they would stay pinned until
-/// evicted. Only blocks wholly inside a staged range go, so a range the stage does not hold keeps
-/// its cached blocks. Blocks stay on the disk tier.
-fn release_cached(store: &Storage, stage: &Stage) {
+/// evicted. Every block wholly inside a staged file range goes (a tail whose identity does not
+/// match is simply fetched again), and a block that straddles a range's edge stays. Blocks stay
+/// on the disk tier. The scan walks every cache entry, so it runs on the blocking pool.
+async fn release_cached(store: &Storage, stage: &Stage) {
     let spans: Vec<_> = stage
         .files
         .iter()
         .map(|(key, file)| (key.clone(), file.base..file.base.saturating_add(file.len)))
         .collect();
-    let freed = store.forget_cached(&spans);
+    let store = store.clone();
+    let freed = tokio::task::spawn_blocking(move || store.forget_cached(&spans))
+        .await
+        .unwrap_or(0);
     if freed > 0 {
         metrics::counter!("blowfish_ann_staging_released_bytes_total").increment(freed);
     }
@@ -1465,8 +1469,10 @@ impl Manager {
                 drop(doomed);
                 job
             };
-            if let Some(stage) = installed {
-                release_cached(&store, &stage);
+            // A tier served by a live stage released these same spans when it published, and the
+            // durable stage frees almost nothing more.
+            if let (Some(stage), true) = (installed, live.is_none()) {
+                release_cached(&store, &stage).await;
             }
             let Some(job) = job else { return };
             manager.finish_tier(&store, &scope, &set, key, job).await;
@@ -1548,7 +1554,7 @@ impl Manager {
             }
         }
         if let Some(stage) = installed {
-            release_cached(store, &stage);
+            release_cached(store, &stage).await;
         }
         // Release the code marker now: the tails are slow and paced, and every other tier's
         // code stage must be free to start. The exact copy has a marker of its own, and only
@@ -1574,10 +1580,12 @@ impl Manager {
             .stop
             .run(self.build_exact(store, scope, set, &key))
             .await;
-        self.conclude_exact(store, scope, key, ekey, ckey, exact);
+        self.conclude_exact(store, scope, key, ekey, ckey, exact)
+            .await;
     }
-    /// Install (or drop) the result of a tail copy, and release the tier's exact slot.
-    fn conclude_exact(
+    /// Install (or drop) the result of a tail copy, release the tier's exact slot, and free the
+    /// range cache blocks an installed tail now serves.
+    async fn conclude_exact(
         &self,
         store: &Storage,
         scope: &str,
@@ -1586,8 +1594,26 @@ impl Manager {
         ckey: String,
         exact: Option<io::Result<Option<Stage>>>,
     ) {
+        if let Some(stage) = self.install_exact(scope, key, ekey.clone(), ckey, exact) {
+            release_cached(store, &stage).await;
+        }
+        // The slot stays taken until the release is done, so a tier is idle only when its
+        // background work (and the references it holds) is over.
+        self.state
+            .lock()
+            .expect("ANN staging lock")
+            .exact_pending
+            .remove(&ekey);
+    }
+    fn install_exact(
+        &self,
+        scope: &str,
+        key: String,
+        ekey: String,
+        ckey: String,
+        exact: Option<io::Result<Option<Stage>>>,
+    ) -> Option<Arc<Stage>> {
         let mut state = self.state.lock().expect("ANN staging lock");
-        state.exact_pending.remove(&ekey);
         let cancelled = state.cancelled.remove(&ekey);
         // The tails were copied from the code stage, which capacity pressure can evict while the
         // slow copy runs. A tail without its code stage serves nothing and holds capacity: drop it.
@@ -1612,10 +1638,7 @@ impl Manager {
                     state.settled.clear();
                 }
                 state.settled.insert(key);
-                drop(state);
-                if let Some(stage) = installed {
-                    release_cached(store, &stage);
-                }
+                return installed;
             }
             Some(Ok(Some(stage))) => {
                 stage.bad.store(true, Ordering::Relaxed);
@@ -1631,6 +1654,7 @@ impl Manager {
             }
             _ => {}
         }
+        None
     }
     /// Copy the exact-vector bytes that follow each object's staged code prefix into a stage of
     /// their own, paced behind queries. Returns `None` when there is nothing to add (every
@@ -2064,7 +2088,7 @@ impl Manager {
             // downloads again.
             *live = self.publish_live(scope, set, &stage, &fetched);
             if let Some(live) = live.as_deref() {
-                release_cached(store, live);
+                release_cached(store, live).await;
             }
             #[cfg(test)]
             {
@@ -3672,8 +3696,67 @@ mod tests {
         (path, exact, bytes)
     }
 
+    /// Counts `blowfish_ann_staging_released_bytes_total` on the current thread.
+    #[derive(Default)]
+    struct ReleasedBytes(Arc<std::sync::atomic::AtomicU64>);
+    impl metrics::Recorder for ReleasedBytes {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            if key.name() == "blowfish_ann_staging_released_bytes_total" {
+                return metrics::Counter::from_arc(self.0.clone());
+            }
+            metrics::Counter::noop()
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+    /// Wait (the release runs on the blocking pool) until `done` holds.
+    async fn eventually(done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("condition");
+    }
+
     #[tokio::test]
     async fn publishing_a_stage_frees_the_range_cache_blocks_it_now_serves() {
+        let released = ReleasedBytes::default();
+        let _guard = metrics::set_default_local_recorder(&released);
         let work = scratch();
         let cache = bf_storage::CacheConfig {
             block_size: 16 << 10,
@@ -3700,8 +3783,43 @@ mod tests {
         // (only partly served locally) and the one holding the prefix's end stay.
         let block = 16 << 10;
         assert!(end > 4 * block);
-        assert!(!reader.is_memory_resident(block..end - block));
+        eventually(|| !reader.is_memory_resident(block..end - block)).await;
         assert!(reader.is_memory_resident(end - 64..end));
+        eventually(|| released.0.load(Ordering::Relaxed) > 0).await;
+    }
+
+    #[tokio::test]
+    async fn publishing_the_companion_pack_frees_the_blocks_of_its_source_tails() {
+        let released = ReleasedBytes::default();
+        let _guard = metrics::set_default_local_recorder(&released);
+        let work = scratch();
+        let cache = bf_storage::CacheConfig {
+            block_size: 4 << 10,
+            ..Default::default()
+        };
+        let (store, set, _, _) = fixture_cache(24, bf_vector::VectorType::F32, cache).await;
+        // A column directory that queries read through the cache.
+        let body: Vec<u8> = (0..64 << 10).map(|n| (n % 251) as u8).collect();
+        store
+            .create_unique("ns/test/columns/dir.bfc", Bytes::from(body.clone()))
+            .await
+            .unwrap();
+        let reader = store.range_reader("ns/test/columns/dir.bfc").await.unwrap();
+        let size = reader.len();
+        reader.read(0..size).await.unwrap();
+        assert!(reader.is_memory_resident(0..size));
+        let manager = Manager::open(work.path(), Some(1 << 20), Arc::default()).unwrap();
+        let extras = vec![Extra {
+            file: file("ns/test/columns/dir.bfc", size, 0),
+            kind: ExtraKind::Tail(8 << 10),
+        }];
+        manager.observe(&store, "", &set, 32, 16, &|| extras.clone());
+        let pack = companion_stage(&manager, &set).await;
+        assert!(pack.files.contains_key("ns/test/columns/dir.bfc"));
+        // The pack holds the object from 8 KiB on: those blocks go, the head's stay.
+        eventually(|| !reader.is_memory_resident(8 << 10..size)).await;
+        assert!(reader.is_memory_resident(0..8 << 10));
+        eventually(|| released.0.load(Ordering::Relaxed) >= size - (8 << 10)).await;
     }
 
     #[tokio::test]
@@ -4155,7 +4273,9 @@ mod tests {
             evicted
         };
         drop(evicted);
-        manager.conclude_exact(&store, "", code, ekey.clone(), ckey, Some(Ok(Some(tails))));
+        manager
+            .conclude_exact(&store, "", code, ekey.clone(), ckey, Some(Ok(Some(tails))))
+            .await;
         let state = manager.state.lock().unwrap();
         assert!(!state.ready.contains_key(&ekey));
         assert!(state.exact_pending.is_empty());

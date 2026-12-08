@@ -421,33 +421,6 @@ impl<V: Clone> ClockShard<V, String> {
         retired
     }
 }
-/// The bytes a decoded column holds: 48 per row (the 32-byte slot of an optional JSON value, and
-/// the allocator and bookkeeping slack that charge has always carried), plus the heap behind
-/// each value (string capacity, array and object storage, recursively). The flat charge alone
-/// undercounted long text 12 to 16 times, so the columns budget did not bound what the columns
-/// held.
-fn column_heap_bytes(column: &Column) -> u64 {
-    fn heap(value: &serde_json::Value) -> u64 {
-        use serde_json::Value;
-        match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-            Value::String(s) => s.capacity() as u64,
-            Value::Array(items) => {
-                (items.capacity() * std::mem::size_of::<Value>()) as u64
-                    + items.iter().map(heap).sum::<u64>()
-            }
-            Value::Object(map) => map
-                .iter()
-                .map(|(k, v)| {
-                    (k.capacity() + std::mem::size_of::<String>() + std::mem::size_of::<Value>())
-                        as u64
-                        + heap(v)
-                })
-                .sum(),
-        }
-    }
-    (column.len() as u64).saturating_mul(48) + column.iter().flatten().map(heap).sum::<u64>()
-}
 impl PredicateColumns {
     fn new(budget: u64, protected: u64, fence: Fence) -> Self {
         Self {
@@ -472,7 +445,7 @@ impl PredicateColumns {
         let bytes = (key.len() as u64)
             .saturating_mul(2)
             .saturating_add(64)
-            .saturating_add(column_heap_bytes(&value));
+            .saturating_add((value.len() as u64).saturating_mul(48));
         let mut entries = self.entries.lock().expect("column cache lock");
         if self.fence.stale() {
             return;
@@ -523,25 +496,16 @@ impl PredicateColumns {
 /// a hybrid query) would otherwise evict it and be evicted by it on every query, losing both.
 const RECENT_ACCESSES: u64 = 1024;
 impl DecodedCache {
-    /// `budget` bytes in all: three eighths for the general LRU, a third shared by columns and
-    /// predicates, a sixth for clusters, and a sixteenth each for resident WAL vectors and text
-    /// counts. Predicates protect up to a quarter of a twelfth; columns borrow the rest.
-    ///
-    /// The columns' third is four times what their old twelfth was, because that twelfth held
-    /// four times what it said. Columns used to be charged a flat 48 bytes a row, so 0.33 GiB of
-    /// a 4 GiB budget held about 1.2 GiB of decoded strings (RS1's heap profile: 1.24 GiB of
-    /// strings against 0.33 charged; RS2's counters: 3.45 times charged over a whole PL3 run, and
-    /// 12 to 16 times for long text). The charge now counts the strings, so the pool needs four
-    /// twelfths to hold what it held. The extra comes from the three pools that sit nearly empty
-    /// without a WAL tail or a cold ANN query (clusters, resident WAL vectors, and text counts),
-    /// so the total, and with it the graph's admission, is unchanged.
+    /// `budget` bytes in all: three eighths for the general LRU, a quarter for clusters,
+    /// a sixth for resident WAL vectors, an eighth for text counts, and a twelfth shared by columns and predicates.
+    /// Predicates protect up to a quarter of that pool; columns borrow unused bytes.
     ///
     /// Complete resident views get their own pool of the whole `budget`, because a resident
     /// view answers a query without decoding clusters or keeping general entries, and one for a
     /// 2.7 million row namespace needs about 0.9 GB: more than the general LRU's three eighths in
     /// a cgroup under 12 GiB. The pool fills only while a view exists.
     pub fn new(budget: u64, workers: usize) -> Self {
-        let (clusters, columns, vectors, text) = (budget / 6, budget / 3, budget / 16, budget / 16);
+        let (clusters, columns, vectors, text) = (budget / 4, budget / 12, budget / 6, budget / 8);
         let fence = Fence::default();
         Self {
             fence: fence.clone(),
@@ -2221,26 +2185,6 @@ mod predicate_tests {
         let entries = pool.entries.lock().unwrap();
         assert_eq!(entries.columns.cap, pool.budget);
         assert_eq!(entries.columns.bytes + entries.predicates.bytes, 0);
-    }
-
-    #[test]
-    fn a_columns_charge_counts_the_heap_behind_its_strings() {
-        let scalars: Column = Arc::new((0..100).map(|i| Some(serde_json::json!(i))).collect());
-        assert_eq!(column_heap_bytes(&scalars), 100 * 48);
-        let text: Column = Arc::new(
-            (0..100)
-                .map(|_| Some(serde_json::Value::String("x".repeat(500))))
-                .collect(),
-        );
-        assert!(column_heap_bytes(&text) >= 100 * (48 + 500));
-        let nested: Column = Arc::new(vec![Some(
-            serde_json::json!(["abc".repeat(100), {"k": "v"}]),
-        )]);
-        assert!(column_heap_bytes(&nested) > 48 + 300);
-        // A column of long text no longer fits a budget that the old flat charge let it fill.
-        let pool = PredicateColumns::new(20_000, 4096, Fence::default());
-        pool.insert_column("text".into(), text);
-        assert!(pool.column("text").is_none());
     }
 
     #[test]
