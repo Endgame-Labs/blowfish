@@ -549,6 +549,10 @@ fn weigh(value: &Vector) -> u64 {
 
 impl VectorCache {
     const LATEST: usize = 16;
+    /// Bytes of decoded vectors resident in the cache.
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        self.cache.resident_bytes()
+    }
     // A weak reference holds the Arc allocation, even after the document's fields are dropped.
     const SOURCE_BYTES: usize =
         size_of::<Weak<Document>>() + size_of::<Document>() + 2 * size_of::<usize>();

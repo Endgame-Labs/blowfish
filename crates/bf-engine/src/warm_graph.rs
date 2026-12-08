@@ -113,6 +113,16 @@ pub(crate) fn charge_foreground(delta: i64) {
         FOREGROUND.fetch_sub(delta.unsigned_abs(), Ordering::AcqRel);
     }
 }
+/// Publish the memory the graph builds have reserved and the foreground charge they plan against
+/// as `blowfish_graph_memory_bytes{kind}`.
+pub(crate) fn publish_gauges() {
+    for (kind, bytes) in [
+        ("reserved", RESERVED.load(Ordering::Acquire)),
+        ("foreground", FOREGROUND.load(Ordering::Acquire)),
+    ] {
+        metrics::gauge!("blowfish_graph_memory_bytes", "kind" => kind).set(bytes as f64);
+    }
+}
 struct Foreground(u64);
 impl Foreground {
     fn new(bytes: u64) -> Self {

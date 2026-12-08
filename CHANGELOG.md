@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Added
+
+- `/metrics` reports where the decoded cache's memory is (`blowfish_decoded_cache_bytes{pool}`: general, views, clusters, columns, predicates, tail_vectors, and text_terms) and what graph builds have reserved (`blowfish_graph_memory_bytes{kind}`: reserved, and the foreground charge builds plan against), beside the existing `blowfish_alloc_bytes` and `blowfish_cache_bytes`, so resident memory can be set against what each cache says it holds. The separate unauthenticated metrics listener now takes the engine, so it publishes the same gauges.
+
 ## [0.1.155] - 2026-12-07
 
 ### Changed

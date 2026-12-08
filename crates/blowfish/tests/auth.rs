@@ -413,6 +413,8 @@ async fn copy_requires_source_scope_and_metrics_expose_facade() {
         "blowfish_wal_commit_duration_seconds",
         "blowfish_wal_batch_requests",
         "blowfish_wal_bytes_written_total",
+        "blowfish_decoded_cache_bytes",
+        "blowfish_graph_memory_bytes",
     ] {
         assert!(metrics.contains(name), "missing {name}");
     }
@@ -421,9 +423,22 @@ async fn copy_requires_source_scope_and_metrics_expose_facade() {
     assert!(metrics.contains("kind=\"ann\""));
     assert!(!metrics.contains(SUPER));
     assert_eq!(
-        raw(&metrics_router(), None, "GET", "/metrics", Value::Null)
-            .await
-            .0,
+        raw(
+            &metrics_router(Engine::new(
+                Storage::open(&StorageConfig {
+                    url: "memory://".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+            )),
+            None,
+            "GET",
+            "/metrics",
+            Value::Null
+        )
+        .await
+        .0,
         200
     );
 }
