@@ -1709,6 +1709,16 @@ pub(crate) async fn projected_rows_with(
             })
             .map(|(name, col)| async move {
                 let mut found: Vec<(u32, Value)> = Vec::new();
+                if !bypass && col.compressed && col.vector.is_none() && *name != "id" {
+                    for (row, cell) in
+                        cached_rows(reader, docs_key, name, col, rows, segment).await?
+                    {
+                        if let Some(value) = cell.into_value() {
+                            found.push((row, value));
+                        }
+                    }
+                    return Ok::<_, ApiError>((name, found));
+                }
                 if !bypass {
                     let decoded =
                         decoded_blocks(reader, docs_key, name, col, indices, segment).await?;
@@ -1900,6 +1910,193 @@ async fn decoded_blocks(
         .collect()
 }
 
+/// The cache key of one row of a compressed column.
+pub(crate) fn row_key(docs_key: &str, name: &str, row: u32) -> String {
+    format!("{docs_key}#{name}\0{row}")
+}
+
+/// One row's value of a compressed JSON column: shared with the row cache, or owned when the
+/// block was too dense to be worth caching row by row (its whole block is cached instead).
+pub(crate) enum Cell {
+    /// A cached row (`None` inside when the row has no value).
+    Shared(Arc<Option<Value>>),
+    /// A value cloned out of a cached whole block.
+    Owned(Value),
+}
+impl Cell {
+    /// The value, moved out of an owned cell and cloned out of a shared one.
+    pub(crate) fn into_value(self) -> Option<Value> {
+        match self {
+            Cell::Shared(v) => v.as_ref().clone(),
+            Cell::Owned(v) => Some(v),
+        }
+    }
+    pub(crate) fn get(&self) -> Option<&Value> {
+        match self {
+            Cell::Shared(v) => v.as_ref().as_ref(),
+            Cell::Owned(v) => Some(v),
+        }
+    }
+}
+
+/// The values at `rows` of a compressed JSON column, in row order (a row with no value may be
+/// absent from the result or present as `None`). Hydration wants one or two rows of a 256-row
+/// block, and decoding the whole block (a zstd frame of about 135 KB of JSON for NQ text) to keep
+/// 500 bytes of it would cache about 140 KB for them. So for a block with few wanted rows the
+/// cache holds the rows themselves, each charged at its real size, and a miss reads the block
+/// (the range cache already keeps the compressed bytes), checks its CRC, and parses only the
+/// wanted rows, skipping the others.
+///
+/// A block with many wanted rows (a full scorer, an ordinal scan chunk) takes the whole-block
+/// path instead (`decoded_blocks`, as before the row cache): one lookup and one insert for the
+/// block, not a key, a lookup, and an insert for each of its rows under the one cache lock. A
+/// block is *sparse* (read by rows) only when both hold:
+/// - fewer than half its rows are wanted. A wanted row costs about what parsing a row does (a key,
+///   a lookup, an insert, and an `Arc`), and the row path saves that parse only for the unwanted
+///   rows, so it breaks even at half the block (measured: level at 128 of 256 rows, 1.3 times
+///   faster cold and 4 to 30 times faster warm at 64 and fewer);
+/// - the wanted rows' entry overhead (two copies of the key plus the entry's bookkeeping,
+///   `read_cache::row_entry_overhead`) is below the block's compressed length, which lower-bounds
+///   the decoded charge the block takes whole. For a small column (a couple of KB per block) that
+///   is about 8 rows, and past it the rows cost more to keep than the block.
+async fn cached_rows(
+    reader: &ObjectReader,
+    docs_key: &str,
+    name: &str,
+    col: &Column,
+    rows: &RoaringBitmap,
+    segment: &Segment,
+) -> Result<Vec<(u32, Cell)>, ApiError> {
+    let (Some(lowest), Some(highest)) = (rows.min(), rows.max()) else {
+        return Ok(Vec::new());
+    };
+    if highest >= segment.row_count {
+        return Err(corrupt());
+    }
+    let context = read_cache::context();
+    // Each wanted block: its number and whether it is read by rows.
+    struct Wanted {
+        block: usize,
+        sparse: bool,
+    }
+    let mut wanted: Vec<Wanted> = Vec::new();
+    for block in lowest as usize / BLOCK_ROWS..=highest as usize / BLOCK_ROWS {
+        let first = (block * BLOCK_ROWS) as u32;
+        let last = first.saturating_add(BLOCK_ROWS as u32);
+        let count = rows.range_cardinality(first..last);
+        if count == 0 {
+            continue;
+        }
+        let b = col.blocks.get(block).ok_or_else(corrupt)?;
+        let key_len = row_key(docs_key, name, first).len();
+        let sparse = count * 2 < BLOCK_ROWS as u64
+            && count.saturating_mul(read_cache::row_entry_overhead(key_len)) < b.length;
+        wanted.push(Wanted { block, sparse });
+    }
+    let mut out: Vec<(u32, Cell)> = Vec::new();
+    // Rows still to read, per block.
+    let mut missing: std::collections::BTreeMap<usize, RoaringBitmap> = Default::default();
+    let mut keyed: Vec<(usize, u32, String)> = Vec::new();
+    for w in wanted.iter().filter(|w| w.sparse) {
+        let first = (w.block * BLOCK_ROWS) as u32;
+        let last = first.saturating_add(BLOCK_ROWS as u32);
+        keyed.extend(
+            rows.range(first..last)
+                .map(|row| (w.block, row, row_key(docs_key, name, row))),
+        );
+    }
+    if !keyed.is_empty() {
+        let keys: Vec<String> = keyed.iter().map(|(_, _, key)| key.clone()).collect();
+        let hits = context
+            .as_ref()
+            .map(|c| c.cache.rows(&keys))
+            .unwrap_or_else(|| vec![None; keys.len()]);
+        for ((block, row, _), hit) in keyed.iter().zip(hits) {
+            match hit {
+                Some(value) => out.push((*row, Cell::Shared(value))),
+                None => {
+                    missing.entry(*block).or_default().insert(*row);
+                }
+            }
+        }
+        // A block served wholly from the cache is one hit, at the block's length, as a
+        // whole-block lookup would have recorded: hits and misses stay in the same units.
+        if let Some(c) = &context {
+            for w in wanted.iter().filter(|w| w.sparse) {
+                if !missing.contains_key(&w.block) {
+                    c.stats.record_memory_hit(col.blocks[w.block].length);
+                }
+            }
+        }
+    }
+    let dense: Vec<usize> = wanted
+        .iter()
+        .filter(|w| !w.sparse)
+        .map(|w| w.block)
+        .collect();
+    if !dense.is_empty() {
+        let decoded = decoded_blocks(reader, docs_key, name, col, &dense, segment).await?;
+        for (&i, values) in dense.iter().zip(&decoded) {
+            let first = (i * BLOCK_ROWS) as u32;
+            let last = first.saturating_add(BLOCK_ROWS as u32);
+            for row in rows.range(first..last) {
+                if let Some(value) = values.get((row - first) as usize).ok_or_else(corrupt)? {
+                    out.push((row, Cell::Owned(value.clone())));
+                }
+            }
+        }
+    }
+    let blocks: Vec<usize> = missing.keys().copied().collect();
+    let mut admitted = Vec::new();
+    for batch in blocks.chunks(64) {
+        let descriptors = batch
+            .iter()
+            .map(|&i| col.blocks.get(i).ok_or_else(corrupt))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ranges = descriptors
+            .iter()
+            .map(|b| b.offset..b.offset + b.length)
+            .collect();
+        // Returned attributes are sparse in the document object, and must not fetch the
+        // megabytes around their blocks (see `decoded_blocks`). The `id` column never comes
+        // here: it is cached as whole blocks (`segment_id_filter` reads it that way too).
+        let data = reader
+            .read_batch_sparse(ranges)
+            .await
+            .map_err(index_error)?;
+        for ((&i, b), data) in batch.iter().zip(descriptors).zip(data) {
+            if crc32fast::hash(&data) != b.crc {
+                return Err(corrupt());
+            }
+            let first = (i * BLOCK_ROWS) as u32;
+            let last = first
+                .saturating_add(BLOCK_ROWS as u32)
+                .min(segment.row_count);
+            let asked = &missing[&i];
+            let mut found =
+                decode_selected_column(&data, col, b, first, (last - first) as usize, asked)?
+                    .into_iter()
+                    .peekable();
+            for row in asked.iter() {
+                let value = match found.peek() {
+                    Some((r, _)) if *r == row => found.next().map(|(_, v)| v),
+                    _ => None,
+                };
+                let value = Arc::new(value);
+                admitted.push((row_key(docs_key, name, row), value.clone()));
+                out.push((row, Cell::Shared(value)));
+            }
+        }
+    }
+    if let Some(c) = &context
+        && !admitted.is_empty()
+    {
+        c.cache.insert_rows(admitted);
+    }
+    out.sort_unstable_by_key(|(row, _)| *row);
+    Ok(out)
+}
+
 /// A decoded block of one column: a value per row, `None` where the row has none.
 type DecodedBlock = Arc<Vec<Option<Value>>>;
 
@@ -1908,20 +2105,34 @@ type DecodedBlock = Arc<Vec<Option<Value>>>;
 pub(crate) struct RowColumns {
     /// Per requested column: the decoded blocks by block number (empty when the segment has no
     /// such column: every row is then missing it).
-    columns: Vec<Vec<(usize, DecodedBlock)>>,
+    columns: Vec<ColumnValues>,
+}
+/// What one requested column holds: decoded blocks, or (for a compressed column) just the
+/// requested rows.
+enum ColumnValues {
+    Blocks(Vec<(usize, DecodedBlock)>),
+    Rows(Vec<(u32, Cell)>),
 }
 impl RowColumns {
     /// The value of column `column` (by position in the request) at segment row `row`, or `None`
     /// when the row has no value there.
     pub(crate) fn value(&self, column: usize, row: u32) -> Option<&Value> {
-        let block = row as usize / BLOCK_ROWS;
-        let blocks = &self.columns[column];
-        let at = blocks.binary_search_by_key(&block, |(i, _)| *i).ok()?;
-        blocks[at].1.get(row as usize % BLOCK_ROWS)?.as_ref()
+        match &self.columns[column] {
+            ColumnValues::Blocks(blocks) => {
+                let block = row as usize / BLOCK_ROWS;
+                let at = blocks.binary_search_by_key(&block, |(i, _)| *i).ok()?;
+                blocks[at].1.get(row as usize % BLOCK_ROWS)?.as_ref()
+            }
+            ColumnValues::Rows(rows) => {
+                let at = rows.binary_search_by_key(&row, |(r, _)| *r).ok()?;
+                rows[at].1.get()
+            }
+        }
     }
 }
 
-/// The decoded blocks of the named (non-vector) columns holding `rows` of a segment.
+/// The values of the named (non-vector) columns at `rows` of a segment: whole decoded blocks for
+/// uncompressed or vector columns, and just the wanted rows for compressed JSON columns.
 pub(crate) async fn row_columns(
     store: &Storage,
     segment: &Segment,
@@ -1940,10 +2151,16 @@ pub(crate) async fn row_columns(
     let (reader, indices, dir) = (&reader, &indices, &dir);
     let columns = futures::future::try_join_all(names.iter().map(|name| async move {
         let Some(col) = dir.columns.get(*name) else {
-            return Ok(Vec::new());
+            return Ok(ColumnValues::Blocks(Vec::new()));
         };
+        if col.compressed && col.vector.is_none() && *name != "id" {
+            let values = cached_rows(reader, &docs_file.key, name, col, rows, segment).await?;
+            return Ok(ColumnValues::Rows(values));
+        }
         let blocks = decoded_blocks(reader, &docs_file.key, name, col, indices, segment).await?;
-        Ok::<_, ApiError>(indices.iter().copied().zip(blocks).collect())
+        Ok::<_, ApiError>(ColumnValues::Blocks(
+            indices.iter().copied().zip(blocks).collect(),
+        ))
     }))
     .await?;
     Ok(RowColumns { columns })
