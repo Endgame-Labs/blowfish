@@ -2294,6 +2294,46 @@ mod predicate_tests {
         assert!((530 + 32..=(530 + 32) * 13 / 10 + 128).contains(&(charged as usize)));
     }
 
+    /// The charge against jemalloc's own count of live bytes, for NQ-like text (a few hundred to a
+    /// couple of thousand bytes per row); the two agree within 1.3 times either way (the charge counts
+    /// string capacity, and jemalloc rounds up to a size class). Run alone, because every thread's allocations count:
+    /// `cargo test -p bf-engine --release --lib charge_against_jemalloc -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn charge_against_jemalloc_allocated_bytes() {
+        let live = || bf_alloc::stats().expect("jemalloc stats").allocated;
+        let text = |i: usize| {
+            let n = 150 + (i * 7919) % 1900;
+            serde_json::Value::String("y".repeat(n))
+        };
+        let pool = PredicateColumns::new(1 << 40, 1024, Fence::default());
+        let before = live();
+        for b in 0..200usize {
+            let block: Vec<_> = (0..256).map(|r| Some(text(b * 256 + r))).collect();
+            pool.insert_column(format!("docs#text#{b}"), Arc::new(block));
+        }
+        let blocks = live() - before;
+        let charged = pool.entries.lock().unwrap().columns.bytes;
+        eprintln!(
+            "blocks: charged {charged} against allocated {blocks} ({:.2}x)",
+            charged as f64 / blocks as f64
+        );
+        assert!(charged * 13 >= blocks * 10 && blocks * 13 >= charged * 10);
+        let pool = PredicateColumns::new(1 << 40, 1024, Fence::default());
+        let before = live();
+        let rows: Vec<_> = (0..50_000usize)
+            .map(|r| (format!("docs#text\0{r}"), Arc::new(Some(text(r)))))
+            .collect();
+        pool.insert_rows(rows);
+        let rows = live() - before;
+        let charged = pool.entries.lock().unwrap().columns.bytes;
+        eprintln!(
+            "rows: charged {charged} against allocated {rows} ({:.2}x)",
+            charged as f64 / rows as f64
+        );
+        assert!(charged * 13 >= rows * 10 && rows * 13 >= charged * 10);
+    }
+
     #[test]
     fn rows_cache_values_and_known_nulls_and_never_answer_a_block_lookup() {
         let pool = PredicateColumns::new(1 << 20, 1024, Fence::default());
