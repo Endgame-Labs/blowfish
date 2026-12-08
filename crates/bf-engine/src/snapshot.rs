@@ -404,7 +404,6 @@ impl OpenHint {
             filters: Vec::new(),
         };
         let outer = crate::indexed::Outer::of(request);
-        let mut vector_legs = Vec::new();
         for q in request
             .queries
             .as_deref()
@@ -414,10 +413,8 @@ impl OpenHint {
                 Some(RankBy::Vector {
                     attribute,
                     exact: false,
-                    vector,
                     ..
                 }) => {
-                    vector_legs.push((q, attribute, vector));
                     hint.ann.insert(attribute.clone());
                     hint.filters.extend(q.filters.clone());
                 }
@@ -451,18 +448,22 @@ impl OpenHint {
                     || q.compute_attributes.is_some()
                     || q.filters.is_some());
         }
-        // Exactly one approximate vector leg, with no filter and no per-group limit, gets its scan
-        // started early: it is the query's lone scan, whether the request is that query or a
-        // hybrid's one ANN leg (its own limit and offset, as the leg runs with). Several vector
-        // legs share one hint slot, so they read in the query as before.
-        if prefetch_scan && let [(q, attribute, vector)] = vector_legs.as_slice() {
-            if q.filters.is_none() && q.limit.as_ref().and_then(Limit::per).is_none() {
-                hint.scan = Some((
-                    (*attribute).clone(),
-                    (*vector).as_slice().into(),
-                    q.total().unwrap_or(10) + q.offset,
-                ));
-            }
+        if prefetch_scan
+            && request.queries.is_none()
+            && let Some(RankBy::Vector {
+                attribute,
+                exact: false,
+                vector,
+                ..
+            }) = &request.rank_by
+            && request.filters.is_none()
+            && request.limit.as_ref().and_then(Limit::per).is_none()
+        {
+            hint.scan = Some((
+                attribute.clone(),
+                vector.as_slice().into(),
+                request.total().unwrap_or(10) + request.offset,
+            ));
         }
         hint
     }
@@ -2044,63 +2045,5 @@ mod id_lookup_gate_tests {
         let hint = |cold| OpenHint::for_request(&request, context.clone(), &config, cold);
         assert!(hint(true).id_lookup.is_some());
         assert!(hint(false).id_lookup.is_none());
-    }
-}
-#[cfg(test)]
-mod scan_hint_tests {
-    use super::*;
-
-    fn scan_of(request: serde_json::Value, cold: bool) -> Option<(String, usize)> {
-        let request: QueryRequest = serde_json::from_value(request).unwrap();
-        let context = crate::read_cache::ReadContext::new(std::sync::Arc::new(
-            crate::read_cache::DecodedCache::new(1 << 20, 1),
-        ));
-        let config = crate::EngineConfig::default();
-        OpenHint::for_request(&request, context, &config, cold)
-            .scan
-            .map(|(attribute, _, k)| (attribute, k))
-    }
-    fn ann(limit: usize) -> serde_json::Value {
-        serde_json::json!({"rank_by":["vector","ANN",[0.5,0.5]],"limit":{"total":limit}})
-    }
-    fn bm25() -> serde_json::Value {
-        serde_json::json!({"rank_by":["text","BM25","cat"],"limit":{"total":50}})
-    }
-
-    /// A hybrid's one unfiltered ANN leg starts its scan early with its own limit, as a lone
-    /// query does; several vector legs, a filter, or a per-group limit leave the scan to the
-    /// query, and a warm open never prefetches.
-    #[test]
-    fn a_hybrid_prefetches_its_one_unfiltered_vector_leg() {
-        let hybrid = |legs: Vec<serde_json::Value>| serde_json::json!({ "queries": legs });
-        assert_eq!(
-            scan_of(ann(10), true),
-            Some(("vector".to_string(), 10)),
-            "lone query"
-        );
-        assert_eq!(
-            scan_of(hybrid(vec![ann(50), bm25()]), true),
-            Some(("vector".to_string(), 50))
-        );
-        assert_eq!(
-            scan_of(hybrid(vec![bm25(), ann(50)]), true),
-            Some(("vector".to_string(), 50))
-        );
-        assert_eq!(scan_of(hybrid(vec![ann(50), bm25()]), false), None);
-        assert_eq!(scan_of(hybrid(vec![ann(50), ann(20), bm25()]), true), None);
-        let mut filtered = ann(50);
-        filtered["filters"] = serde_json::json!(["category", "Eq", 1]);
-        assert_eq!(scan_of(hybrid(vec![filtered.clone(), bm25()]), true), None);
-        assert_eq!(scan_of(filtered, true), None);
-        let mut grouped = ann(50);
-        grouped["limit"] =
-            serde_json::json!({"total":50,"per":{"attributes":["category"],"limit":2}});
-        assert_eq!(scan_of(hybrid(vec![grouped, bm25()]), true), None);
-        let mut offset = ann(50);
-        offset["offset"] = serde_json::json!(5);
-        assert_eq!(
-            scan_of(hybrid(vec![offset, bm25()]), true),
-            Some(("vector".to_string(), 55))
-        );
     }
 }
