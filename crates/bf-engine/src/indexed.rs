@@ -1789,11 +1789,9 @@ async fn sum_finish(
             sum_text::SEQUENTIAL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tail_totals: Vec<f64> = tail.iter().map(|(_, t)| *t).collect();
             let round = sum_text::SharedRound::new(&plan, segments.len(), 1, list, k, tail_totals);
-            futures::future::try_join_all(segments.iter().map(|s| {
-                let (plan, round) = (&plan, &round);
-                async move { s.shared_round(state, plan, round).await.map(Some) }
-            }))
-            .await?
+            // One worker drives every segment at once, so their I/O overlaps.
+            round.work(&segments, state, &plan, segments.len()).await?;
+            round.results()?.into_iter().map(Some).collect()
         } else {
             sum_text::SEQUENTIAL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The segments' I/O overlaps on this thread: a cold store costs one round trip per
@@ -1972,18 +1970,28 @@ async fn parallel_round(
                     text_clauses(rank, &mut clauses);
                 }
                 let plan = sum_clauses(&skeleton, &q, &clauses);
+                // A staged round's shares claim segments from the round's queue; the others take a
+                // fixed stripe.
+                if let Some(round) = &round {
+                    // The most segments a thread's stage keeps waiting on I/O at once is the
+                    // stripe a thread used to own.
+                    let window = segments.len().div_ceil(threads);
+                    let work = round.work(&segments, &skeleton, &plan, window);
+                    let done = crate::warm_graph::measure_cpu(
+                        context.cpu_nanos.clone(),
+                        crate::read_cache::scope(context.clone(), work),
+                    )
+                    .await;
+                    if let Err(e) = done {
+                        round.fail(e);
+                    }
+                    return vec![];
+                }
                 let mine: Vec<usize> = (t..segments.len()).step_by(threads).collect();
                 let work = futures::future::join_all(mine.iter().map(|&i| {
-                    let (plan, skeleton, round) = (&plan, &skeleton, &round);
+                    let (plan, skeleton) = (&plan, &skeleton);
                     let segment = &segments[i];
-                    async move {
-                        match round {
-                            Some(round) => {
-                                segment.shared_round(skeleton, plan, round).await.map(Some)
-                            }
-                            None => segment.candidates(skeleton, plan, list, k, streams).await,
-                        }
-                    }
+                    async move { segment.candidates(skeleton, plan, list, k, streams).await }
                 }));
                 let done = crate::warm_graph::measure_cpu(
                     context.cpu_nanos.clone(),
@@ -2009,6 +2017,12 @@ async fn parallel_round(
         for (i, result) in share {
             slots[i] = Some(result);
         }
+    }
+    if let Some(round) = &round {
+        if let Some(e) = round.failed() {
+            return Err(e);
+        }
+        return Ok(round.results()?.into_iter().map(Some).collect());
     }
     slots
         .into_iter()
