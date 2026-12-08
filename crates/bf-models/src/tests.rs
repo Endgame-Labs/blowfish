@@ -49,10 +49,34 @@ async fn rerank(Json(b): Json<Value>) -> Json<Value> {
     Json(json!({"results": results}))
 }
 
+async fn systemone(State(f): State<Fake>, Json(b): Json<Value>) -> Json<Value> {
+    f.calls.fetch_add(1, Ordering::SeqCst);
+    let q = b["state"]["query"].as_str().unwrap();
+    let docs = b["state"]["documents"].as_object().unwrap();
+    let mut keys: Vec<_> = b["questions"].as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), docs.len());
+    keys.reverse();
+    let answers: serde_json::Map<String, Value> = keys
+        .into_iter()
+        .map(|k| {
+            let hit = docs[k].as_str().unwrap().contains(q);
+            (
+                k.clone(),
+                json!({"type":"noul","noul": if hit {0.9} else {0.1}}),
+            )
+        })
+        .collect();
+    f.inputs.lock().unwrap().push(vec![docs.len().to_string()]);
+    Json(
+        json!({"model":"jev-latest","answers":answers,"usage":{"input_tokens":docs.len()*10,"output_tokens":1}}),
+    )
+}
+
 async fn serve(f: Fake) -> String {
     let app = Router::new()
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
+        .route("/v1/systemone", post(systemone))
         .with_state(f);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -67,6 +91,8 @@ fn models(url: &str, extra: Value) -> Arc<Models> {
         .extend(extra.as_object().unwrap().clone());
     let config: ModelsConfig = serde_json::from_value(json!({
         "emb": e,
+        "jev": {"provider":"jev","base_url":url,"model":"jev-latest","max_input_tokens":60},
+        "jev3": {"provider":"jev","base_url":url,"batch_size":3},
         "rr": {"provider":"rerank","base_url":url,"query_prefix":"","batch_size":2},
     }))
     .unwrap();
@@ -244,4 +270,40 @@ fn configuration_validation_and_env_merge() {
     assert!(apply_env(&mut base, "[").is_err());
     let missing: ModelsConfig = serde_json::from_value(json!({"m":{"provider":"rerank","base_url":"http://x","api_key_env":"BF_MODELS_TEST_UNSET_KEY"}})).unwrap();
     assert!(Models::new(missing).unwrap_err().contains("not set"));
+}
+
+#[tokio::test]
+async fn jev_scores_candidates_with_packed_batches() {
+    let f = Fake::default();
+    let m = models(&serve(f.clone()).await, json!({}));
+    let docs: Vec<String> = ["no", "has fox", "none", "fox", "x"]
+        .map(String::from)
+        .to_vec();
+    let r = m.rerank("jev3", "fox", &docs).await.unwrap();
+    assert_eq!(r.scores, vec![0.1, 0.9, 0.1, 0.9, 0.1]);
+    // batch_size 3 caps candidates per request: 3 plus 2, ten tokens each from the usage field.
+    assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(r.tokens, 50);
+}
+
+#[tokio::test]
+async fn jev_derives_batch_size_from_the_context_limit() {
+    let f = Fake::default();
+    let m = models(&serve(f.clone()).await, json!({}));
+    // max_input_tokens 60: each candidate costs (len + 40-character question) / 3 + 16 tokens.
+    let docs: Vec<String> = (0..6).map(|i| format!("doc {i} fox")).collect();
+    let r = m.rerank("jev", "fox", &docs).await.unwrap();
+    assert_eq!(r.scores, vec![0.9; 6]);
+    let sizes: Vec<usize> = f
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v[0].parse().unwrap())
+        .collect();
+    assert_eq!(sizes.iter().sum::<usize>(), 6);
+    assert!(
+        sizes.len() > 1 && sizes.iter().all(|&n| n <= 2),
+        "{sizes:?}"
+    );
 }
