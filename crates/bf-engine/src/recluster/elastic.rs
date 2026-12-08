@@ -149,12 +149,6 @@ impl Drop for Lease {
     }
 }
 
-/// Whether any phase holds the spare cores.
-#[cfg(test)]
-pub(super) fn leased() -> bool {
-    LEASED.load(Ordering::Acquire) != 0
-}
-
 /// Cores that helpers and the guaranteed workers may use together: all but [`FOREGROUND_CORES`].
 pub(crate) fn spare_cores() -> usize {
     cores().saturating_sub(FOREGROUND_CORES)
@@ -351,6 +345,7 @@ fn rest_after(began: f64, foreground: &(impl Fn() -> bool + Sync)) {
 /// helper parks while `foreground()` and leaves for good once `keep()` is false, only ever between
 /// batches. With `rests`, a guaranteed worker rests after each batch while `foreground()` (see
 /// [`REST_FACTOR`]). Returns whether every batch ran (`work` returned `true` each time).
+#[allow(clippy::too_many_arguments)]
 fn run<S>(
     len: usize,
     init: impl Fn() -> S + Sync,
