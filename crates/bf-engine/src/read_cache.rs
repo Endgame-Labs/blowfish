@@ -523,16 +523,25 @@ impl PredicateColumns {
 /// a hybrid query) would otherwise evict it and be evicted by it on every query, losing both.
 const RECENT_ACCESSES: u64 = 1024;
 impl DecodedCache {
-    /// `budget` bytes in all: three eighths for the general LRU, a quarter for clusters,
-    /// a sixth for resident WAL vectors, an eighth for text counts, and a twelfth shared by columns and predicates.
-    /// Predicates protect up to a quarter of that pool; columns borrow unused bytes.
+    /// `budget` bytes in all: three eighths for the general LRU, a third shared by columns and
+    /// predicates, a sixth for clusters, and a sixteenth each for resident WAL vectors and text
+    /// counts. Predicates protect up to a quarter of a twelfth; columns borrow the rest.
+    ///
+    /// The columns' third is four times what their old twelfth was, because that twelfth held
+    /// four times what it said. Columns used to be charged a flat 48 bytes a row, so 0.33 GiB of
+    /// a 4 GiB budget held about 1.2 GiB of decoded strings (RS1's heap profile: 1.24 GiB of
+    /// strings against 0.33 charged; RS2's counters: 3.45 times charged over a whole PL3 run, and
+    /// 12 to 16 times for long text). The charge now counts the strings, so the pool needs four
+    /// twelfths to hold what it held. The extra comes from the three pools that sit nearly empty
+    /// without a WAL tail or a cold ANN query (clusters, resident WAL vectors, and text counts),
+    /// so the total, and with it the graph's admission, is unchanged.
     ///
     /// Complete resident views get their own pool of the whole `budget`, because a resident
     /// view answers a query without decoding clusters or keeping general entries, and one for a
     /// 2.7 million row namespace needs about 0.9 GB: more than the general LRU's three eighths in
     /// a cgroup under 12 GiB. The pool fills only while a view exists.
     pub fn new(budget: u64, workers: usize) -> Self {
-        let (clusters, columns, vectors, text) = (budget / 4, budget / 12, budget / 6, budget / 8);
+        let (clusters, columns, vectors, text) = (budget / 6, budget / 3, budget / 16, budget / 16);
         let fence = Fence::default();
         Self {
             fence: fence.clone(),

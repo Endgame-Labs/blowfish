@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A published ANN stage frees the range cache's memory-tier copies of the bytes it now serves from local disk (`blowfish_ann_staging_released_bytes_total`). While a tier stages, queries read its slabs through the cache and admit those blocks, and nothing read them again once the stage answered, so a cold start kept 3.7 GiB of dead blocks pinned. On an m7gd.2xlarge with the 2.68M-row NQ store, the four-shape peak from a cold disk cache falls from 17.6 to 11.5 GiB (-35 percent, within 4 percent of a warm start), with identical answers and id-only q/s and p90 within the run-to-run noise. Hydrated hybrid and vector q/s are 4 to 10 percent lower (RS2 in docs/benchmarks.md).
+- Decoded columns are charged for the heap behind their strings, arrays, and objects (the flat 48 bytes a row stays as the base), so the columns budget means what it says: it undercharged long text by 12 to 16 times. The columns pool is a third of the decoded budget instead of a twelfth, to keep what it held, and the extra comes from the clusters, resident WAL vector, and text count pools, so the budget's total is unchanged.
+
 ## [0.1.156] - 2026-12-08
 
 ### Added
