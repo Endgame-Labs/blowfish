@@ -35318,7 +35318,7 @@ in the account was touched.
 | v0.1.157, warm (same cache dir) | 11.07 | 0 | 0.89 | three stages adopted, nothing to release |
 | v0.1.157, cold again, vector and hybrid only, after a first run on the same store | 11.69 | 3.65 | 0.87 | as the first cold run |
 
-RS2b measured 17.73 → 11.49 cold and 10.96 → 10.93 warm, so the numbers agree within about 2 percent. The released counter has two steps, which explains a small reading: it is about 0.17 to 0.2 GiB (the code stage and the pack) from the moment the first vector query publishes them, and it reaches 3.7 to 4.0 GiB only when the exact tails publish, which took 81 s here. A snapshot, or a run, that ends before the tails land reads RS3's 0.18 GiB. All three stages were on disk and adopted by the warm run, so that is a timing difference only if the tails never published.
+RS2b measured 17.73 → 11.49 cold and 10.96 → 10.93 warm, so the numbers agree within about 2 percent. The released counter has two steps, which explains a small reading: it is about 0.17 to 0.2 GiB (the code stage and the pack) from the moment the first vector query publishes them, and it reaches 3.7 to 4.0 GiB only when the exact tails publish, which took 81 s here. A snapshot taken before the tails land reads RS3's 0.18 GiB, so that number alone does not say the tails failed; a reading that stays there for the whole run does.
 
 ### What changes the counter, and RSS
 
@@ -35331,7 +35331,7 @@ RS2b measured 17.73 → 11.49 cold and 10.96 → 10.93 warm, so the numbers agre
   | 29 GiB | 11.92 | 3.74 | 0.91 |
   | 17 GiB | **13.14** | 2.80 | 1.77 |
 
-  Runs at 21 and 19 GiB free, which I stopped after the vector shape, had released 3.76 and 3.50 GiB with every stage published (the full staged set is 4.4 to 4.9 GB), so the cliff is near 19 GiB and the loss is gradual below it (tails are admitted smallest object first, whole objects only). The cost is bounded: at 17 GiB free the cold peak is 1.4 GiB over the normal one, still 4 GiB under v0.1.156's. RS3's reading of 0.18 GiB with RSS at 17 GiB would need the cache disk to admit the code stage and nothing more, so a free space of about 17 GiB or less. I did not run that point, and RS3's box is gone, so I cannot say it was the cause. Nothing about the NVMe instance store gets near that; a cache directory on a small root volume would.
+  Runs at 21 and 19 GiB free, which I stopped after the vector shape, had released 3.76 and 3.50 GiB with every stage published (the full staged set is 4.4 to 4.9 GB), so the cliff is near 19 GiB and the loss is gradual below it (tails are admitted smallest object first, whole objects only). The cost is bounded: at 17 GiB free the cold peak is 1.4 GiB over the normal one, still 4 GiB under v0.1.156's. RS3's reading of 0.18 GiB with RSS at 17 GiB would need the cache disk to admit the code stage and nothing more, so a free space below the 17 GiB row. I did not run that point, and RS3's box is gone, so I cannot say it was the cause. Nothing about the NVMe instance store gets near that; a cache directory on a small root volume would.
 - **Not a cause:** the order of runs. Running v0.1.157 cold, a second binary cold on its own cache dir, then v0.1.157 warm (RS3's order) adopted all three stages in the warm run (2.65 GiB peak for the one shape I ran). A second server on the same store did not disturb the first one's staging area, which is per cache directory.
 
 ### What I looked at and did not find
@@ -35344,7 +35344,7 @@ A regression between RS2b's base and 90d4026 (six commits, none touching staging
 
 ### Does v0.1.157's "35% lower" hold?
 
-For a cold start on a fresh store, yes: 32 percent here (17.29 → 11.73 GiB), against 35 in RS2b, one run per arm. It does not apply, in the sense of a large counter, when the tier was prestaged by a recluster in the same run (the peak is already low), or fully when the cache disk has less than about 19 GiB free (partial). I did not repeat the q/s comparison: one pair here read hybrid id-only at 351 q/s on v0.1.156 and 292 on v0.1.157, a larger gap than RS2b's, with the other cells (bm25 id-only 704 against 780, vector id-only 1,114 against 1,076) the other way or within about 7 percent. RS2b's pairs and its warm runs of the same code did not show it, and this round did not run the paired repeat that would settle it.
+For a cold start on a fresh store, yes: 32 percent here (17.29 → 11.73 GiB), against 35 in RS2b, one run per arm. It does not apply, in the sense of a large counter, when the tier was prestaged by a recluster in the same run (the peak is already low), or fully when the cache disk has less than about 19 GiB free (partial). I did not repeat the q/s comparison: one pair here read hybrid id-only at 351 q/s on v0.1.156 and 292 on v0.1.157, a larger gap than RS2b's, with the other id-only cells the other way (bm25 704 against 780, +11 percent) or within 4 percent (vector 1,114 against 1,076). RS2b's pairs and its warm runs of the same code did not show it, and this round did not run the paired repeat that would settle it.
 
 ### Gaps
 

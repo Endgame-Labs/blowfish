@@ -6,7 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Added
 
-- `blowfish_ann_staging_total` counts two more outcomes: `declined`, when the staging capacity (a quarter of the cache disk's free space, at most 20 GiB) leaves a tier without a stage or without some of its exact-vector tails, and `error`, now also when an exact-vector copy fails. Before, both were silent (a debug log line at most), so a server whose stage never published looked the same as one whose stage was still copying. On the NQ store, 17 GB of free disk keeps a cold start's peak RSS at 13.1 GiB instead of 11.7, because the tails that do not fit stay in the range cache (RS4 in docs/benchmarks.md).
+- `blowfish_ann_staging_total` counts two more outcomes: `declined`, when the staging capacity (a quarter of the cache disk's free space, at most 20 GiB) leaves a tier without a stage or without some of its exact-vector tails, and `error`, now also when an exact-vector copy fails. Before, both were silent (a debug log line at most), so a server whose stage never published looked the same as one whose stage was still copying. On the NQ store, with 17 GiB of free cache disk, a cold start peaks at 13.1 GiB instead of 11.7, because the tails that do not fit stay in the range cache (RS4 in docs/benchmarks.md).
 
 ## [0.1.157] - 2026-12-08
 
