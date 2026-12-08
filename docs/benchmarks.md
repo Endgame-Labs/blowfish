@@ -34754,3 +34754,66 @@ The digest of the 1,000 BM25 k=10 queries on this binary (`fa76177247f45fd0...`)
 
 **A test that fails only in isolation.** `cargo test -p bf-text --test segments` alone fails `block_sparse_masks_preserve_mixed_term_scores` at `tests/segments.rs:1410` ("the compact maxima pruned nothing") on main `4e5b6d8`, with or without this round's changes, but it passes in
 `cargo test --workspace` (1,186 passed, 0 failed), where feature unification builds `bf-text` differently. I did not chase it.
+
+## Round HY3: a typed fast path for hybrid queries (profiled and killed; nothing ships)
+
+**Hypothesis (an advisor's).** About 5 CPU-ms of the 17.7 CPU-ms a warm 16-client hybrid query costs (28%) is spent outside the two searches, because each leg builds `Document`s and `BTreeMap`s, runs `query::execute`, and `multi_query` merges
+document maps although RRF needs only `(id, rank)`. A typed path (each leg returns `(Id, score)`, RRF over flat arrays, hydrate only the winners, as `ids_path` does for single vector queries) would cut 4 to 4.5 CPU-ms and give 1.3x at 16 clients.
+The brief's bars were 1.2x 16-client q/s, 1-client no worse, and identical digests. The advisor's own kill rule: stop if the outside overhead is under 2.5 CPU-ms at 16 clients and under 1.0 ms at 1 client.
+
+**Box.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, the PL3 and HY2 setup: server on CPUs 0 to 5, clients on CPUs 6 and 7, S3 in the region, NVMe disk cache), about 0.6 instance-hours (33 minutes). The NB2 store
+(2,681,468 rows, `title` and `text` BM25, 1,024-d f16 vector) was loaded from the NQ data with `bench/hybrid/load.py` (191 s). Server: main `4e5b6d8` (v0.1.155), release, `target-cpu=neoverse-v1`. Eventual consistency, warm, IDs only,
+16 clients, 3,000 timed requests per cell after 1,500 warm-up requests; server CPU is the delta of the process's `utime + stime` over the timed pass, divided by the requests (`.scratch` driver, not kept). The instance, key pair, security group, and S3 prefix were deleted.
+
+### 1. Where the "outside the legs" CPU goes: nowhere, it was never there
+
+The advisor compared a hybrid run with a **warm graph that was not built** against a vector leg measured with a **built graph** (about 1.1 CPU-ms through `ids_path`). The HY2 and BM8 hybrid runs had zero graph answers (HY2 notes it), so their vector
+leg ran the IVF path (about 5.8 CPU-ms) and not the graph. Measured on one server, 16 clients, CPU-ms per query (two passes each):
+
+| Server state | Vector, `top_k` 50 (`ids_path`) | Vector, `limit` 50 (general path, as a hybrid leg) | BM25 `limit` 50 | Sum of the two legs, as hybrid runs them | Hybrid (limit 10, 50 per leg) | Outside the legs |
+|---|---:|---:|---:|---:|---:|---:|
+| Graph still building (HY2 and BM8's state) | 5.83 / 5.79 | 5.75 / 5.89 | 11.87 / 12.01 | 17.6 / 17.9 | 17.46 / 17.24 | **about 0** |
+| Graph usable, answering | 1.10 | 2.48 / 2.48 | 11.63 / 11.64 | 14.1 | 14.01 / 13.96 | **about 0** (-0.1) |
+
+At 1 client, graph usable: BM25 alone 3.95 ms p50, vector (`top_k`) 1.12 ms, vector (`limit`) 2.29 ms, hybrid 5.12 ms; the hybrid's BM25 leg runs on a share of the cores beside the ANN leg, so the gap to the BM25-alone figure is that
+split, not a serial post-leg stage. Hybrid throughput: 342 to 346 q/s with the graph building, 424 to 426 q/s with it answering.
+
+The two legs run as standalone requests already include their own request parsing, `Document` building, evaluator, and response serialization, and the hybrid pays those once for the whole query: the sum of the legs is an upper bound
+on the hybrid, and the hybrid comes in at or under it. There is no 5 CPU-ms block outside the two searches. (It is true that 36% of the hybrid's CPU is outside `bf_text`, `sum_text`, and the vector search symbols, but that is
+kernel reads, allocation, decoding, and scoring-adjacent work inside the legs, not the document and fusion stage.)
+
+### 2. What a typed path could remove (perf, graph usable, 16 clients)
+
+A flat profile (`perf record -F 2000`, 61,000 samples): `bf_text` and `sum_text` 60.1% of the cycles, the vector search 3.8%, `mem`/allocation 5.0%, JSON and wire types 2.0%, HTTP and tokio 1.1%, and nothing else above 1.3%.
+A call-graph profile (`--call-graph dwarf`, 11,000 samples; inclusive share of the server's cycles):
+
+| Work a typed hybrid path would skip | Inclusive share | CPU-ms at 14.0 per query |
+|---|---:|---:|
+| `query::run` (`single` for each leg, `project`, and `rrf`; `rrf` alone 0.39%) | 1.40% | 0.20 |
+| `hydrate_segments` (the BM25 winners' `Document`s) | 1.35% | 0.19 |
+| `result_state` | 0.58% | 0.08 |
+| `serde_json` `Value` to text for the response | 0.42% | 0.06 |
+| Candidate document merge (`imbl` map entries) | 0.35% | 0.05 |
+| **Evaluator, hydration, merge, and serialization** | **about 4.1%** | **about 0.6** |
+| Vector leg through the general path against `ids_path` (2.48 against 1.10), only with a usable graph | | 1.4 |
+
+The BM25 search is 74% inclusive (`sum_finish`) and the graph vector leg 12%.
+
+**Ceiling.** With the graph usable, removing all of the above would take the hybrid from 14.0 to about 12.0 CPU-ms (the two lines overlap a little, so this is generous): **at most 1.17x at 16 clients**, against a bar of 1.2x, with a perfect
+implementation. In the HY2 and BM8 harness state (graph not answering) `ids_path` cannot serve the vector leg, and the ceiling is the 0.6 CPU-ms line alone: **about 1.04x**. At 1 client the hybrid's long pole is the BM25 round
+(about 4.8 ms of the 5.1 ms p50, from the HY2 and BM8 traces), which a typed path leaves as it is, so the gain there is the 0.3 ms or so of fusion and hydration at best.
+
+### 3. Decision
+
+Killed at the profile, per the brief ("if it doesn't pay, report and don't ship") and the advisor's own rule (outside overhead measured at about 0 CPU-ms at 16 clients against a 2.5 CPU-ms line, and under 1.0 ms at 1 client). I wrote no engine code, ran no
+ABBA, and have no digests to report: with a ceiling of 1.17x on a path that would need every decline rule of `ids_path` plus a new strong-consistency probe for two legs, the bar cannot be met.
+
+| Bar | Result |
+|---|---|
+| 16-client hybrid q/s at least 1.2x main | **not reachable**: ceiling 1.17x with a usable graph, 1.04x without |
+| 1-client no worse | not applicable (nothing built) |
+| Digests identical | not applicable (nothing built) |
+
+**What would move warm hybrid.** The BM25 leg is 11.6 of the hybrid's 14.0 CPU-ms (83%), and the stage-one and stage-three clause searches are 79% of its round (BM8). The vector leg through `limit` instead of `top_k` costs 1.4 CPU-ms more than
+the `ids_path` shape; if hybrid legs are to use the graph's typed answer, the cheaper change is to let `ids_path`'s `plain_shape` read `limit` as `top_k` when a request has no other limit field, which would also help single vector queries
+that use `limit` (every SDK `limit` query). That is a separate round and not part of this one; it would be worth about 1.4 CPU-ms (10%) of the hybrid with a usable graph and nothing without one.
