@@ -6,6 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
+- The warm graph's calibration replay ends with a log line that says why it stopped (`why`) and how long it waited for query permits (`permit_wait_s`). Under 16 saturating clients that wait was under a millisecond over 1,266 samples, so replay and verification are not starved.
 - A published ANN stage frees the range cache's memory-tier copies of the bytes it now serves from local disk (`blowfish_ann_staging_released_bytes_total`). While a tier stages, queries read its slabs through the cache and admit those blocks, and nothing read them again once the stage answered, so a cold start kept 3.8 GiB of dead blocks pinned. On an m7gd.2xlarge with the 2.68M-row NQ store, the four-shape peak from a cold disk cache falls from 17.7 to 11.5 GiB (-35 percent, within 5 percent of a warm start), with identical answers and q/s and p90 within the run-to-run noise on all four shapes, id-only and hydrated, cold and warm (RS2 in docs/benchmarks.md).
 
 ### Fixed

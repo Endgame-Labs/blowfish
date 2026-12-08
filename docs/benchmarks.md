@@ -35191,6 +35191,64 @@ branch, branch, main.
   bars and not paired by window length; a first branch window of 480 s read 5.05 / 6.21 / 7.95.
 - **Not measured.** A 16-client run to the end of verification, 5 to 8 clients (where contention starts), Graviton, the
   full-NQ shape.
+- **Correction (Round GV1).** The "0 samples" above was the harness, not the engine: `bench/sf8b/measure.py` set
+  `recall_sample_rate = 0.0`, and a rate of 0 switches the calibration replay off (`replay` returns at once), so no
+  graph could be calibrated or start serving under SF8b or SF8c. See Round GV1.
+
+## Round GV1 — Does a built warm graph start serving under saturation? (EC2; yes, the SF8c result was the harness)
+
+**Question.** SF8c saw `building` stay true and the calibration record 0 samples for 430 s after a 16-client build's
+construction ended, and read that as verification being starved. The brief asked why, and for a fix.
+
+**Finding: nothing to fix in the engine.** `bench/sf8b/measure.py` wrote `recall_sample_rate = 0.0` into the server
+config, and `replay` (`warm_graph.rs`) returns 0 at once when that rate is not positive, so with SF8b's and SF8c's harness
+no replay ran at all and no graph could become usable, at any load. With the default rate (0.01) the replay does not
+starve: it queues for the same fair query semaphore as the queries, and under 16 saturating clients it waited under a
+millisecond in total (0.49 ms over 1,266 samples). Advisor idea (captured IVF answers, no permit): not built, since the
+cost it removes (a sample of three searches) is not the thing that was waiting; the measured wait is 0.4 ms per
+1,266 samples.
+
+**Setup.** One on-demand `c7a.2xlarge` (us-west-2, Ubuntu 24.04; 1.07 instance-hours, about $0.5; terminated, key pair
+and security group deleted). Store: the first 1,000,000 NQ rows (1,024-d f16 cosine, vectors only), loaded (24,000
+rows/s) and reclustered by the engine itself into 32 slabs, then copied per run and served read-only on CPUs 0-5 with the
+OS cache dropped. Binaries: `target-cpu=znver4`, main `c607bff` and the same code with log lines only. Harness:
+`bench/sf8b/measure.py`, now with the default recall rate, `first_pass_s` and `serving_s` (first status with a usable
+graph), and `--sat N` running its clients `--tail` seconds past serving.
+
+**16 saturating clients, from 30 s after the build starts (one run).**
+
+| Event | Seconds after build start |
+|---|---:|
+| First pass built (construction the graph can serve from) | 1,257 |
+| Replay of it: 1,266 samples in 41.8 s, permit wait 0.49 ms | 1,257 to 1,299 |
+| Graph usable and answering | 1,307 (1.04x of 1,257; bar 1.5x) |
+| Second pass done (`pass2_wall` 135 s) | 1,392 |
+| Verification of the finished graph: 528 samples in 7.0 s, permit wait 0.52 ms; swapped; recalibrated in 12.2 s | 1,392 to 1,411 |
+
+| Window | Requests | p50 / p90 / p99 (ms) |
+|---|---:|---|
+| Before serving (IVF, 30 to 1,307 s) | 4,217,765 | 4.97 / 6.14 / 8.06 |
+| After serving (1,307 s on, 91 s) | 1,184,565 | 1.06 / 1.44 / 4.17 |
+
+**1 client, from heat to the end of the build (one run each, same box and store).**
+
+| Arm | Graph serving (s) | Build ended (s) | 1 client p50 / p99 (ms) | 4 clients p50 / p99 (ms) | Warm after build p50 / p99 (ms) |
+|---|---:|---:|---|---|---|
+| Main | 150.1 | 160.2 | 1.62 / 2.26 | 1.69 / 3.39 | 0.41 / 1.06 |
+| Log-only branch | 150.1 | 160.2 | 1.68 / 3.01 | 1.40 / 3.20 | 0.41 / 0.59 |
+
+Time to serving is 1.00x of main (bar 1.1x), as expected from a change that only adds logging. A first attempt at this
+measurement (run with the SF8c config) was stopped when the log showed the replay never started.
+
+**What changed.** The harness (default recall rate, serving time, a post-serving window) and one log line (`why`, `permit_wait_s`
+at the end of every replay). `verification_progresses_under_saturating_foreground_queries` runs a candidate's replay
+under twice-the-cores foreground clients and asserts it finishes at least 32 samples. No constants, settings, or
+environment variables.
+
+**Not measured.** More than one run per arm (the saturated run is single), the full-NQ shape, Graviton, a second pass that
+ends while a replay is waiting for the same permits (the semaphore is fair, so it queues behind at most the queries
+already waiting). Whether `recall_sample_rate = 0` should switch calibration off entirely is a question for Kyle (SPEC.md is
+not changed): with it, a graph is built and held in memory but never serves.
 
 ## Round FT1: overlap a cold BM25 query's serial S3 waves (traced and killed; nothing ships)
 
