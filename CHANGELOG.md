@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.157] - 2026-12-08
+
 ### Changed
 
 - The warm graph's calibration replay ends with a log line that says why it stopped (`why`) and how long it waited for query permits (`permit_wait_s`). Under 16 saturating clients that wait was under a millisecond over 1,266 samples, so replay and verification are not starved.
@@ -1130,7 +1132,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.156...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.157...HEAD
+[0.1.157]: https://github.com/endgame-labs/blowfish/compare/v0.1.156...v0.1.157
 [0.1.156]: https://github.com/endgame-labs/blowfish/compare/v0.1.155...v0.1.156
 [0.1.155]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.155
 [0.1.154]: https://github.com/endgame-labs/blowfish/releases/tag/v0.1.154
