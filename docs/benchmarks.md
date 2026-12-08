@@ -35050,10 +35050,10 @@ Maximum over the first query's 74 to 98 `search_unreported` calls (the segments 
 
 | Shape | Query ms (snapshot + exec) | `ensure_lengths` | `lookup` | `load` | Sum of the three | `earn_dense` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Hybrid, 8 starts | 493 to 1,246 | 0 to 82 (median 3.5) | 0 to 298 (median 23) | 0.1 | median **34**, 8 starts: 0, 0, 24, 34, 48, 93, 93, 301 | 50 to 87 (median 66) |
-| BM25, 8 starts | 299 to 779 | 6 to 75 (median 29) | 13 to 121 (median 22) | 0.4 | median **52** | 70 to 319 (median 110) |
+| Hybrid, 8 starts | 493 to 1,246 | 0 to 82 (median 3.5) | 0 to 298 (median 22) | 0.1 | median **41**; the 8 starts: 0, 0, 24, 34, 48, 93, 93, 301 | 50 to 87 (median 66) |
+| BM25, 8 starts | 299 to 779 | 6 to 75 (median 32) | 13 to 121 (median 21) | 0.4 | median **70**; the 8 starts: 19, 48, 50, 54, 86, 101, 103, 141 | 70 to 319 (median 116) |
 
-The sum is the ceiling of what overlapping `ensure_lengths`, `lookup`, and `load` inside one call could save, and joining the first two saves only the smaller of them, so the real ceiling is the minimum of the pair (a median of about 4 ms hybrid and 20 ms BM25). Even the ceiling is below the brief's 150 ms kill line in 7 of 8 starts for each shape, and the one hybrid start above it (301 ms) was a single slow dictionary GET, the same cost with or without the join.
+The sum is the ceiling of what overlapping `ensure_lengths`, `lookup`, and `load` inside one call could save, and joining the first two saves only the smaller of them, so the real ceiling is the minimum of the pair (a median of about 4 ms hybrid and 20 ms BM25). Even the ceiling is below the brief's 150 ms kill line in 8 of 8 BM25 starts and 7 of 8 hybrid starts, and the one hybrid start above it (301 ms) was a single slow dictionary GET, the same cost with or without the join.
 
 The second proposal, starting the `text` reader's query-only warm-up beside stage one, has nothing left to hide: `text`'s lengths, lookup, and metadata were read in the snapshot warm-up, as the table above shows (`load` is 0.1 ms in every start). Starting them earlier than the snapshot's warm-up would not shorten the query either, since the snapshot's own critical path is the manifest, the checkpoint directory, and the vector slab directory (to 453 ms in the traced start).
 
@@ -35061,11 +35061,11 @@ The second proposal, starting the `text` reader's query-only warm-up beside stag
 
 - The cold waves the advisor counted are not in series at search time; they are one concurrent wave before it, in the snapshot.
 - What is left on the BM25 critical path (title postings, then text postings gated on the floor the title round sets, then the ids) is the staged algorithm's own dependency chain. Prefetching the text postings before the floor is known would add GETs, which the bar forbids.
-- The kill rule, "a critical path that is already one or two waves and a 650 ms that is bandwidth or CPU", is not quite met either: the vector leg's 218 MB of slab reads and the BM25 waves share the same fetch slots in the hybrid shape. But the piece this round could change is measured at a median of 34 to 52 ms of a 500 to 700 ms first query, which cannot reach the 1.2× bar, so I did not build the code and ran no ABBA.
+- The brief's other kill rule (a critical path of one or two waves) is not what applies: there are four waves after the snapshot, and the vector leg's 218 MB of slab reads share the fetch slots with them in the hybrid shape. But the piece this round could change is measured at a median of 41 to 70 ms (ceiling) of a 500 to 700 ms first query, which cannot reach the 1.2× bar, so I did not build the code and ran no ABBA.
 
 ### A lead for a later round (not tried)
 
-`earn_dense` is the one cold wave left at search time, and it is larger than the three awaits the advisor named: the maximum is 50 to 87 ms in a hybrid first query (median 66) and 70 to 319 ms in a BM25 first query (median 110), in 8 to 11 calls per query. It builds a whole-term frequency array by reading every block of a term's list, and it runs on the *second* use of a term (`DENSE_USES` is 2), which the first query already reaches (a round searches a reader more than once). In the traced hybrid start, the build ran after the title round, as one wave of about 70 ms before the text postings (23 percent of that query's 302 ms of execution). Overlapping it with an earlier wave needs care, since it counts uses and its reads would otherwise not happen on a query that never reaches a second use, so it has to keep the GETs not higher: I would trace which call is the second use before touching it.
+`earn_dense` is the one cold wave left at search time, and it is larger than the three awaits the advisor named: the maximum is 50 to 87 ms in a hybrid first query (median 66) and 70 to 319 ms in a BM25 first query (median 116), in 8 to 11 calls per query. It builds a whole-term frequency array by reading every block of a term's list, and it runs on the *second* use of a term (`DENSE_USES` is 2), which the first query already reaches (a round searches a reader more than once). In the traced hybrid start, the build ran after the title round, as one wave of about 70 ms before the text postings (23 percent of that query's 302 ms of execution). Overlapping it with an earlier wave needs care, since it counts uses and its reads would otherwise not happen on a query that never reaches a second use, so it has to keep the GETs not higher: I would trace which call is the second use before touching it.
 
 ### Gaps
 
