@@ -35593,7 +35593,7 @@ One on-demand m7gd.2xlarge (us-west-2, Ubuntu 24.04 arm64, 1.45 instance-hours, 
 
 One-client id-only p50 and p90 (ms): main 6.6/10.0, 6.2/9.3, 6.1/9.3; v0.1.156 6.8/10.2, 6.8/10.1, 6.6/9.7. Hydrated p50 (ms): main 7.7, 6.9, 6.9; v0.1.156 10.0, 9.5, 9.2. Peak RSS (`VmHWM`): main 6.4 to 6.6 GiB, v0.1.156 13.2 to 13.9 GiB.
 
-- **RS4's 351 against 292 q/s did not reproduce.** The signs agree in all three pairs, but the gap is 3 to 9 percent (median 5.6) for id-only. The main runs alone spread 10 percent (186.7 to 206.0), so a single pair cannot tell 5 percent from noise, and three pairs only suggest main is slightly lower at 16 clients.
+- **RS4's 351 (v0.1.156) against 292 (main) q/s is real in direction and not in size.** Main is lower in all three pairs, but by 3 to 9 percent (median 5.6), not 17, for id-only. The main runs alone spread 10 percent (186.7 to 206.0), so a single pair cannot tell 5 percent from noise, and three pairs only suggest main is slightly lower at 16 clients.
 - **Main is 15 to 20 percent lower in hydrated q/s at 16 clients** while one-client hydrated p50 is 25 percent lower (6.9 against 9.5 ms). I did not look for why; the hydrated cache work in RS3 was measured on a four-shape run, not a hybrid-only fresh server, so the two may differ by where the graph build sits.
 - **The price is on one side of the RSS:** main peaks at half the memory (6.5 against 13.7 GiB). I did not separate how much of the q/s gap that costs.
 
