@@ -105,7 +105,7 @@ log entry in the same commit.
   ruled them out for a cold, object-storage-first engine: their random hops each cost an object-store round trip. A graph
   over leaf centers, held with the paged directory, is allowed (decision 26; `docs/design/graph-index.md`).
 - **Automatic warm graphs** (round G4, decision 29): for hot, immutable cosine-f16 tiers, the engine builds an SQ8 Vamana
-  graph over rows in RAM, at idle priority, when measured heat pays for it, and serves unfiltered ANN from it only after
+  graph over rows in RAM, on background workers that rest whenever the foreground needs their cores (round SF8), when measured heat pays for it, and serves unfiltered ANN from it only after
   paired recall checks against IVF pick a serving effort. It is never written to the bucket and never causes an object
   read during traversal; restart, eviction, or refusal falls back to IVF. There is no setting
   (`docs/design/hot-tier-graph.md`).
@@ -290,3 +290,6 @@ S3 until the run is cleaned up.
     builds a segment ANN index (Round CS1). Segment row caps stay as they are: fewer, larger segments were measured
     1.31 times slower on cold ID filters, because the cost is the depth of each segment's ID seek, not the number
     of segments.
+32. 2026-12-08: The warm graph build's workers run at normal priority and rest only while queries, writes, and index
+    passes need more cores than exist (rounds SF8 to SF8c). Idle priority starved the build indefinitely under steady
+    load; resting keeps foreground latency at parity and finishes the build.

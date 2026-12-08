@@ -8,6 +8,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - A published ANN stage frees the range cache's memory-tier copies of the bytes it now serves from local disk (`blowfish_ann_staging_released_bytes_total`). While a tier stages, queries read its slabs through the cache and admit those blocks, and nothing read them again once the stage answered, so a cold start kept 3.8 GiB of dead blocks pinned. On an m7gd.2xlarge with the 2.68M-row NQ store, the four-shape peak from a cold disk cache falls from 17.7 to 11.5 GiB (-35 percent, within 5 percent of a warm start), with identical answers and q/s and p90 within the run-to-run noise on all four shapes, id-only and hydrated, cold and warm (RS2 in docs/benchmarks.md).
 
+### Fixed
+
+- A warm graph build no longer starves while queries keep every core busy. Its two to six workers ran at idle priority, which under steady load gets about a thousandth of a core, so a build could hold its memory reservation for ten minutes or more and serve nothing. The workers now run at normal priority and rest after each batch, for eight times the batch's CPU time (a query's p50 over the batch budget), but only while the queries, writes, and index passes in flight plus the workers need more cores than the machine has. With cores to spare nobody rests, so a light load costs the build no time. Under contention each worker takes at most a ninth of a core, and no batch holds a core for longer than an eighth of a query's p50. Helper threads on spare cores still run at idle priority and park. In process, 30,000 rows of 128 dimensions against 16 saturating query threads: the old build had not finished after 400 s and the new one took 63 s, with foreground p50, p90, and p99 unchanged. No setting.
+
 ## [0.1.156] - 2026-12-08
 
 ### Added

@@ -18,6 +18,17 @@ const QUERY_P50_NS: u64 = 2_100_000;
 /// runtime at most (262,500 ns).
 const BATCH_BUDGET_NS: u64 = QUERY_P50_NS / 8;
 
+/// How long a guaranteed worker of a yielding phase (the graph build) rests after a batch while
+/// the cores are contended (see [`contended`]), in multiples of that batch's CPU time: the ratio of a query's p50 to
+/// the batch budget (8). A worker that shares a core with a query therefore takes at most a ninth
+/// of it (about 11%), so that query slows by at most an eighth, the same ratio as the helper wait
+/// budget. Every batch is also bounded by the budget (an eighth of a query's p50, or one item if
+/// an item costs more), with or without helpers, so a burst never holds a core for longer than a
+/// helper's would. The floor keeps a build moving when the cores never go quiet, since a build
+/// that only ran in the gaps would wait forever under steady load. With cores to spare nobody
+/// rests, so a light foreground load costs the build nothing.
+const REST_FACTOR: u32 = (QUERY_P50_NS / BATCH_BUDGET_NS) as u32;
+
 /// Cores kept clear of recluster helpers so a query's own thread and its fan-out tasks find an
 /// idle core. A core is the least a lone query needs. The guaranteed workers never use it either,
 /// since they are at most half the cores.
@@ -73,6 +84,28 @@ fn foreground() -> bool {
         || crate::auto_recluster::indexing_now()
 }
 
+/// Whether the foreground work and a phase's `workers` guaranteed workers together need more cores
+/// than the process has: the one predicate for when those workers rest. Each query, write, or index
+/// pass in flight is counted as one core (the least it needs, as in [`FOREGROUND_CORES`] and
+/// [`spare_cores`]), so while it is false every one of them has a core to itself next to the
+/// workers, and resting would only idle cores. Helpers are not counted: they park whenever any
+/// foreground work exists (see [`foreground`]).
+fn contended(workers: usize) -> bool {
+    needs_more_than(foreground_units(), workers, cores())
+}
+
+/// Whether `units` foreground cores and `workers` workers do not fit in `cores`.
+const fn needs_more_than(units: usize, workers: usize, cores: usize) -> bool {
+    units + workers > cores
+}
+
+/// Queries, writes, and index passes running now, each as one unit.
+fn foreground_units() -> usize {
+    crate::QUERIES_IN_FLIGHT.load(Relaxed)
+        + WRITES_IN_FLIGHT.load(Relaxed)
+        + usize::from(crate::auto_recluster::indexing_now())
+}
+
 static QUIET: Condvar = Condvar::new();
 static WAIT: Mutex<()> = Mutex::new(());
 
@@ -92,6 +125,9 @@ pub(crate) struct Phase {
     rows: usize,
     helpers: usize,
     lease: Option<Lease>,
+    /// Whether the guaranteed workers rest after each batch while the cores are contended (a
+    /// yielding phase): see [`REST_FACTOR`] and [`contended`].
+    rests: bool,
 }
 
 /// Who holds the spare cores: zero if nobody, else a phase's token shifted left once, with the low
@@ -138,19 +174,27 @@ impl Drop for Lease {
     }
 }
 
-/// Whether any phase holds the spare cores.
-#[cfg(test)]
-pub(super) fn leased() -> bool {
-    LEASED.load(Ordering::Acquire) != 0
-}
-
 /// Cores that helpers and the guaranteed workers may use together: all but [`FOREGROUND_CORES`].
 pub(crate) fn spare_cores() -> usize {
     cores().saturating_sub(FOREGROUND_CORES)
 }
 
+/// The slot a phase takes its lease from: the process-wide one, or in a test the slot (and core
+/// count) the calling thread isolated itself with, so it never contends with other tests' phases.
+fn lease_slot() -> &'static AtomicU64 {
+    #[cfg(test)]
+    if let Some((slot, _)) = tests::ISOLATED.with(std::cell::Cell::get) {
+        return slot;
+    }
+    &LEASED
+}
+
 /// Cores the process may use. Tests can fix it to exercise the helper path on any machine.
 fn cores() -> usize {
+    #[cfg(test)]
+    if let Some((_, n)) = tests::ISOLATED.with(std::cell::Cell::get) {
+        return n;
+    }
     #[cfg(test)]
     if let n @ 1.. = tests::CORES.load(Relaxed) {
         return n;
@@ -161,13 +205,13 @@ fn cores() -> usize {
 impl Phase {
     /// Plan a phase over `len` rows. `small` rows per batch if helpers run, `large` if not.
     pub(crate) fn new(len: usize, small: usize, large: usize) -> Self {
-        Self::plan(len, small, large, cores(), &LEASED, false)
+        Self::plan(len, small, large, cores(), lease_slot(), false)
     }
 
     /// Like [`Phase::new`], for work that gives the cores to a recluster phase that wants them
     /// (the graph build): its helpers leave within one batch of that phase starting.
     pub(crate) fn new_yielding(len: usize, small: usize, large: usize) -> Self {
-        Self::plan(len, small, large, cores(), &LEASED, true)
+        Self::plan(len, small, large, cores(), lease_slot(), true)
     }
 
     fn plan(
@@ -186,18 +230,24 @@ impl Phase {
         if helpers > 0
             && let Some(lease) = Lease::acquire(leased, yields)
         {
+            // Only phases that borrow the process-wide cores count: a test that isolated itself
+            // (or planned against its own slot) must not look like a helper run to `compare`.
             #[cfg(test)]
-            tests::PLANNED.fetch_add(helpers, Relaxed);
+            if std::ptr::eq(leased, &LEASED) {
+                tests::PLANNED.fetch_add(helpers, Relaxed);
+            }
             return Self {
                 rows: small,
                 helpers,
                 lease: Some(lease),
+                rests: yields,
             };
         }
         Self {
             rows: large,
             helpers: 0,
             lease: None,
+            rests: yields,
         }
     }
 
@@ -275,6 +325,9 @@ impl Phase {
         work: impl Fn(&mut S, usize) -> bool + Sync,
     ) -> bool {
         let keep = || self.lease.as_ref().is_none_or(Lease::held);
+        let workers = rayon::current_num_threads();
+        let contended = || contended(workers);
+        let rests: Option<&RestWhile<'_>> = self.rests.then_some(&contended);
         if self.helpers > 0 {
             return run(
                 len,
@@ -284,23 +337,62 @@ impl Phase {
                 self.helpers.min(len),
                 foreground,
                 keep,
+                rests,
             );
         }
-        let ok = AtomicBool::new(true);
-        (0..len)
-            .into_par_iter()
-            .for_each_init(&init, |state, index| {
-                if !work(state, index) {
-                    ok.store(false, Relaxed);
-                }
-            });
-        ok.load(Relaxed)
+        run_on_pool(len, init, work, rests)
     }
+}
+
+/// The condition a resting worker rests while: the cores are contended.
+type RestWhile<'a> = dyn Fn() -> bool + Sync + 'a;
+
+/// Run `work` over `0..len` on the pool's workers alone. With `rests`, each rests after a batch
+/// while it holds (see [`REST_FACTOR`]). Returns whether every batch ran.
+fn run_on_pool<S>(
+    len: usize,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize) -> bool + Sync,
+    rests: Option<&RestWhile<'_>>,
+) -> bool {
+    let ok = AtomicBool::new(true);
+    (0..len)
+        .into_par_iter()
+        .for_each_init(&init, |state, index| {
+            let began = rests.map(|_| crate::warm_graph::thread_cpu());
+            if !work(state, index) {
+                ok.store(false, Relaxed);
+            } else if let Some((began, rests)) = began.zip(rests) {
+                rest_after(began, rests);
+            }
+        });
+    ok.load(Relaxed)
+}
+
+/// Rest after a batch that began at thread CPU time `began` (seconds), for [`REST_FACTOR`] times its
+/// CPU time, ending early when the last foreground work ends (or at the timeout, which is at most
+/// that long, once contention eases). No rest unless `contended()` holds.
+fn rest_after(began: f64, contended: &RestWhile<'_>) {
+    if !contended() {
+        return;
+    }
+    let spent = (crate::warm_graph::thread_cpu() - began).max(0.);
+    drop(
+        QUIET
+            .wait_timeout_while(
+                WAIT.lock().unwrap_or_else(PoisonError::into_inner),
+                std::time::Duration::from_secs_f64(spent * f64::from(REST_FACTOR)),
+                |()| contended(),
+            )
+            .unwrap_or_else(PoisonError::into_inner),
+    );
 }
 
 /// Run `work` over `0..len` on `guaranteed` pool workers and up to `helpers` extra threads. A
 /// helper parks while `foreground()` and leaves for good once `keep()` is false, only ever between
-/// batches. Returns whether every batch ran (`work` returned `true` each time).
+/// batches. With `rests`, a guaranteed worker rests after each batch while it holds (see
+/// [`REST_FACTOR`]). Returns whether every batch ran (`work` returned `true` each time).
+#[allow(clippy::too_many_arguments)]
 fn run<S>(
     len: usize,
     init: impl Fn() -> S + Sync,
@@ -309,6 +401,7 @@ fn run<S>(
     helpers: usize,
     foreground: impl Fn() -> bool + Sync,
     keep: impl Fn() -> bool + Sync,
+    rests: Option<&RestWhile<'_>>,
 ) -> bool {
     let next = AtomicUsize::new(0);
     let complete = AtomicBool::new(true);
@@ -335,10 +428,16 @@ fn run<S>(
             if index >= len {
                 break;
             }
+            let began = rests
+                .filter(|_| !elastic)
+                .map(|rests| (rests, crate::warm_graph::thread_cpu()));
             if !work(state, index) {
                 complete.store(false, Relaxed);
                 next.store(len, Relaxed);
                 break;
+            }
+            if let Some((rests, began)) = began {
+                rest_after(began, rests);
             }
         }
     };
@@ -381,7 +480,29 @@ pub(super) mod tests {
 
     /// A core count for `Phase::new` (zero: the machine's), so any machine plans helpers.
     pub(crate) static CORES: AtomicUsize = AtomicUsize::new(0);
-    /// Helpers planned across every phase.
+    thread_local! {
+        /// A private lease slot and core count for phases planned on this thread.
+        pub(crate) static ISOLATED: std::cell::Cell<Option<(&'static AtomicU64, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Plan this thread's phases against a private lease slot and `cores` cores until the guard
+    /// drops. Returns the slot, which reads zero once every phase has given its lease back.
+    pub(crate) fn isolate(cores: usize) -> (&'static AtomicU64, Isolation) {
+        let slot: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        ISOLATED.with(|cell| cell.set(Some((slot, cores))));
+        (slot, Isolation(()))
+    }
+
+    /// Ends the thread's isolation on drop.
+    pub(crate) struct Isolation(());
+    impl Drop for Isolation {
+        fn drop(&mut self) {
+            ISOLATED.with(|cell| cell.set(None));
+        }
+    }
+
+    /// Helpers planned by phases on the process-wide lease slot (not an isolated or private one).
     pub(crate) static PLANNED: AtomicUsize = AtomicUsize::new(0);
 
     /// [`run`] with one output slot per batch, as `map_batches` keeps them.
@@ -402,6 +523,7 @@ pub(super) mod tests {
             helpers,
             foreground,
             || true,
+            None,
         );
         complete.then(|| output.into_iter().map(OnceLock::into_inner).collect())?
     }
@@ -444,6 +566,81 @@ pub(super) mod tests {
         assert_eq!(OWN.load(Ordering::Acquire), 0);
     }
 
+    /// The rest condition of a phase that `rests` or not, with `contended` as its answer.
+    fn rest_if(rests: bool, contended: bool) -> Option<&'static RestWhile<'static>> {
+        match (rests, contended) {
+            (true, true) => Some(&|| true),
+            (true, false) => Some(&|| false),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_cores_are_contended_only_when_foreground_and_workers_do_not_fit() {
+        // 8 cores, 2 workers: six foreground units fit beside them, a seventh does not.
+        assert!(!needs_more_than(1, 2, 8) && !needs_more_than(6, 2, 8));
+        assert!(needs_more_than(7, 2, 8) && needs_more_than(16, 2, 8));
+        assert!(!needs_more_than(0, 2, 2) && needs_more_than(1, 2, 2));
+    }
+
+    /// A batch that burns `ms` milliseconds of its thread's CPU.
+    fn burn(ms: u64) -> impl Fn(&mut (), usize) -> bool + Sync {
+        move |_, _| {
+            let began = crate::warm_graph::thread_cpu();
+            while crate::warm_graph::thread_cpu() - began < ms as f64 / 1e3 {
+                std::hint::spin_loop();
+            }
+            true
+        }
+    }
+
+    /// How long `f` takes.
+    fn timed(f: impl FnOnce() -> bool) -> Duration {
+        let started = std::time::Instant::now();
+        assert!(f());
+        started.elapsed()
+    }
+
+    #[test]
+    fn guaranteed_workers_rest_between_batches_while_foreground_work_exists() {
+        // One guaranteed worker, 4 batches of 10 ms CPU. Under foreground work it rests
+        // REST_FACTOR times that CPU after each, however loaded the machine is, so the run cannot
+        // finish sooner than that (a lower bound: load only makes it longer).
+        let floor = Duration::from_millis(4 * 10 * u64::from(REST_FACTOR));
+        let rested = timed(|| run(4, || (), burn(10), 1, 0, || true, || true, Some(&|| true)));
+        assert!(rested >= floor, "rested only {rested:?}");
+        // With no foreground work nobody rests: the run takes about 40 ms, so a rest would show
+        // as the floor (the bound is eight times the work, for a loaded machine).
+        let quiet = timed(|| run(4, || (), burn(10), 1, 0, || true, || true, Some(&|| false)));
+        assert!(quiet < floor / 2, "a quiet run took {quiet:?}");
+        // A phase that does not rest does not, whatever the foreground.
+        let plain = timed(|| run(4, || (), burn(10), 1, 0, || true, || true, None));
+        assert!(plain < floor / 2, "a non-resting run took {plain:?}");
+    }
+
+    #[test]
+    fn the_no_lease_path_rests_when_yielding_and_a_plain_phase_does_not() {
+        static OWN: AtomicU64 = AtomicU64::new(0);
+        // One core: no helpers, so no lease, and the pool's workers take every batch.
+        let yielding = Phase::plan(8, 1, 1, 1, &OWN, true);
+        let plain = Phase::plan(8, 1, 1, 1, &OWN, false);
+        assert!(yielding.lease.is_none() && plain.lease.is_none());
+        assert!(yielding.rests && !plain.rests);
+        // Twice as many batches as pool threads, so some thread runs two of them, and rests after
+        // each: the pigeonhole lower bound on the run.
+        let len = 2 * rayon::current_num_threads();
+        let floor = Duration::from_millis(2 * 10 * u64::from(REST_FACTOR));
+        let rested = timed(|| run_on_pool(len, || (), burn(10), rest_if(yielding.rests, true)));
+        assert!(
+            rested >= floor,
+            "no-lease yielding phase rested only {rested:?}"
+        );
+        let plain_took = timed(|| run_on_pool(len, || (), burn(10), rest_if(plain.rests, true)));
+        assert!(plain_took < floor, "a plain phase took {plain_took:?}");
+        let quiet = timed(|| run_on_pool(len, || (), burn(10), rest_if(yielding.rests, false)));
+        assert!(quiet < floor, "a quiet yielding phase took {quiet:?}");
+    }
+
     #[test]
     fn a_parked_helper_leaves_when_the_cores_are_taken() {
         let keep = AtomicBool::new(true);
@@ -467,6 +664,7 @@ pub(super) mod tests {
                     1,
                     || true,
                     || keep.load(Relaxed),
+                    None,
                 )
             });
             thread::sleep(Duration::from_millis(100));
