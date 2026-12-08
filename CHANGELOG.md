@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- The warm graph's calibration replay ends with a log line that says why it stopped (`why`) and how long it waited for query permits (`permit_wait_s`). Under 16 saturating clients that wait was under a millisecond over 1,266 samples, so replay and verification are not starved.
+
 ## [0.1.157] - 2026-12-08
 
 ### Changed

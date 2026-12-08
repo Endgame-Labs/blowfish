@@ -2252,6 +2252,10 @@ async fn replay(
         .or_default()
         .start(&stamp, 0);
     let mut pass = Pass::default();
+    let mut permit_wait = Duration::ZERO;
+    // Why the loop ended, and how long it queued for query permits: a replay that queues for long
+    // is starved by foreground traffic, and the end-of-replay line says so.
+    let mut why = "budget";
     for i in 0..Pass::budget(bank.len()) {
         if engine.0.stop.stopping() {
             break;
@@ -2267,6 +2271,7 @@ async fn replay(
             _ => entry,
         };
         if !current.is_some_and(|c| Arc::ptr_eq(&c, holder)) {
+            why = "holder changed";
             break;
         }
         {
@@ -2280,6 +2285,7 @@ async fn replay(
                 Replay::Verify { .. } => c.quality.serving.is_some(),
             };
             if done || pass.spent(c.quality.trial, i, bank.len()) {
+                why = if done { "done" } else { "pass spent" };
                 break;
             }
         }
@@ -2287,9 +2293,11 @@ async fn replay(
         let request = banked.request(&key.attribute);
         let query = &request;
         let sample_started = Instant::now();
+        let waited = Instant::now();
         let Ok(permit) = engine.0.queries.clone().acquire_owned().await else {
             break;
         };
+        permit_wait += waited.elapsed();
         let scope = match &mode {
             Replay::Verify { .. } => Scope::new(cache.clone(), ns)
                 .trial()
@@ -2311,6 +2319,7 @@ async fn replay(
         if !scope.used_graph() {
             // Another tier of the plan is not ready yet (its own install replays), or the plan
             // declined: nothing here calibrates this graph.
+            why = "graph not used";
             break;
         }
         let identity = banked.identity();
@@ -2382,6 +2391,8 @@ async fn replay(
     }
     tracing::info!(
         replayed,
+        why,
+        permit_wait_s = permit_wait.as_secs_f64(),
         bank = bank.len(),
         seconds = started.elapsed().as_secs_f64(),
         "warm graph calibration replayed"
