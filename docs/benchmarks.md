@@ -34752,5 +34752,5 @@ The digest of the 1,000 BM25 k=10 queries on this binary (`fa76177247f45fd0...`)
 
 **Not looked at (for whoever picks this up).** The 84% of stage-1 calls with a non-small term: BM9 allowed the prefilter there and saw no cycle change, so the work that is left is probably the dense or large-term scoring itself, not the small-term path.
 
-**A test that fails on main.** `cargo test -p bf-text --test segments` fails `block_sparse_masks_preserve_mixed_term_scores` at `tests/segments.rs:1410` ("the compact maxima pruned nothing") at main `4e5b6d8`, with or without this round's changes (reproduced with the tracked tree).
-It is probably a casualty of BM9's revert, since the test expects the gated search to prune with compact maxima; I did not fix it (outside this round's scope).
+**A test that fails only in isolation.** `cargo test -p bf-text --test segments` alone fails `block_sparse_masks_preserve_mixed_term_scores` at `tests/segments.rs:1410` ("the compact maxima pruned nothing") on main `4e5b6d8`, with or without this round's changes, but it passes in
+`cargo test --workspace` (1,186 passed, 0 failed), where feature unification builds `bf-text` differently. I did not chase it.
