@@ -34956,3 +34956,37 @@ is derived from the existing two budgets, with no setting.
 the 1M-row NQ shape (about 290 CPU-seconds on two workers) would take on the order of 20 minutes under saturation
 instead of never. Source decoding and binary codes are not chunked, so they run unthrottled at normal priority
 for their (short, seconds-long) duration, like the stitch pool (G52). Not measured on EC2 or at 1,024 dimensions.
+
+## Round SF8b — Warm ANN latency while a warm graph builds (EC2)
+
+The review of SF8 asked for the case SF8 did not measure: 1-client and 4-client warm ANN latency during a build, branch
+against main, on the same store at the same moment of the build. This round also made a no-lease graph batch obey the
+latency budget too (`min(budget / ns_per_point, 16)` points instead of a flat 16), so the per-burst bound holds in
+every regime.
+
+**Setup.** One on-demand `c7a.2xlarge` (us-west-2, Ubuntu 24.04; 0.55 instance-hours, about $0.25; terminated, key
+pair and security group deleted). Both binaries were built on the coordinator VM with `target-cpu=znver4` (main
+`21de100`, v0.1.156; the branch is main plus SF8 and SF8b). Store: the first 1,000,000 NQ rows (1,024-d f16, cosine,
+vectors only), loaded and reclustered into 32 slabs by main, then copied once per run and served read-only by a fresh
+process on CPUs 0-5, OS cache dropped. Clients (Python, `http.client`, closed loop, top 10, IDs excluded) run on all
+CPUs next to it, which is a small noise source and the same for both arms. Harness: `bench/sf8b/measure.py`. Each run:
+16 clients heat the namespace until the build starts (68 to 69 s), stop, 30 s quiet, then 1 client for 60 s, 4 clients
+for 60 s, and 1 client until the build ends. Order: main, branch, branch, main. Every query in the windows is answered
+by IVF (the graph is not usable before 150 s on either arm).
+
+| Arm (two runs each) | 1 client p50 / p90 / p99 (ms) | 4 clients p50 / p90 / p99 (ms) | Build ended (s after start) | Build wall (s) |
+|---|---|---|---:|---:|
+| Main | 2.00 / 2.01 / 3.01 and 1.76 / 2.00 / 3.01 | 1.72 / 2.01 / 2.64 and 1.78 / 2.12 / 2.76 | 150.1, 150.1 | 89.0, 95.7 |
+| SF8b | 1.57 / 1.74 / 2.14 and 1.58 / 1.76 / 2.18 | 1.63 / 1.83 / 2.21 and 1.63 / 1.83 / 2.22 | 370.4, 370.5 | 259.2, 260.7 |
+
+- **Bars met.** 1-client p99 is 2.14 and 2.18 ms against 3.01 and 3.01 (0.71x and 0.72x, bar at most 1.10x), and
+  p50 is not higher (1.57 and 1.58 against 2.00 and 1.76). 4-client p99 is 0.84x to 0.80x of main's. The build finishes
+  under load on both arms.
+- **Why the branch is faster is not established.** Main's graph workers run at idle priority and its helpers park,
+  and the branch's workers rest after every batch, so a worker never holds a core that a query wants; main's quantized
+  2.0 and 3.0 ms values suggest timer-driven scheduling delays on the cores the build shares. I did not trace it.
+- **The cost is time.** With a closed-loop client always in flight, the branch's two workers run about a ninth of the
+  time each, so the build takes 2.5x as long as main's (260 s of wall against 89 to 96 s; ended 370 s against 150 s).
+  Main's build is also never starved at one client on six cores, only under saturation (SF8: it did not finish at
+  401 s). With no foreground work the crew is unchanged.
+- **Not measured.** Saturation on EC2 (SF8's local probe covers it), the 1,024-d full-NQ shape, and Graviton.
