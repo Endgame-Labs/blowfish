@@ -1413,6 +1413,8 @@ impl Manager {
                 .expect("ANN staging lock")
                 .pending
                 .remove(&key);
+            // The tier gets no stage, so its queries keep reading object storage through the cache.
+            metrics::counter!("blowfish_ann_staging_total", "outcome" => "declined").increment(1);
             return;
         };
         let extras = extras();
@@ -1650,6 +1652,7 @@ impl Manager {
                     state.failed.clear();
                 }
                 state.failed.insert(ckey, Instant::now());
+                metrics::counter!("blowfish_ann_staging_total", "outcome" => "error").increment(1);
                 tracing::debug!(%error, "ANN exact vectors unavailable; using object storage");
             }
             _ => {}
@@ -1720,6 +1723,7 @@ impl Manager {
         }
         // Smallest first, so a tight capacity still gets whole objects. Nothing is evicted.
         tails.sort_unstable();
+        let wanted = tails.len();
         let mut lease = self.empty_lease();
         let mut sources = Vec::new();
         for (cost, object, have, end) in tails {
@@ -1732,6 +1736,11 @@ impl Manager {
             if self.extend_files(&mut lease, 1) && self.extend(&mut lease, cost) {
                 sources.push(((*source).clone(), have, end - have));
             }
+        }
+        if sources.len() < wanted {
+            // The staging capacity or the free disk admitted fewer tails than the tier has: the
+            // rest keep being served through the range cache.
+            metrics::counter!("blowfish_ann_staging_total", "outcome" => "declined").increment(1);
         }
         if sources.is_empty() {
             return Ok(None);
@@ -3696,10 +3705,31 @@ mod tests {
         (path, exact, bytes)
     }
 
-    /// Counts `blowfish_ann_staging_released_bytes_total` on the current thread.
-    #[derive(Default)]
-    struct ReleasedBytes(Arc<std::sync::atomic::AtomicU64>);
-    impl metrics::Recorder for ReleasedBytes {
+    /// Counts one staging counter on the current thread: the released bytes, or the stages declined.
+    struct Count {
+        hit: fn(&metrics::Key) -> bool,
+        n: Arc<std::sync::atomic::AtomicU64>,
+    }
+    impl Count {
+        fn released() -> Self {
+            Self {
+                hit: |key| key.name() == "blowfish_ann_staging_released_bytes_total",
+                n: Arc::default(),
+            }
+        }
+        fn declined() -> Self {
+            Self {
+                hit: |key| {
+                    key.name() == "blowfish_ann_staging_total"
+                        && key
+                            .labels()
+                            .any(|l| l.key() == "outcome" && l.value() == "declined")
+                },
+                n: Arc::default(),
+            }
+        }
+    }
+    impl metrics::Recorder for Count {
         fn describe_counter(
             &self,
             _: metrics::KeyName,
@@ -3726,8 +3756,8 @@ mod tests {
             key: &metrics::Key,
             _: &metrics::Metadata<'_>,
         ) -> metrics::Counter {
-            if key.name() == "blowfish_ann_staging_released_bytes_total" {
-                return metrics::Counter::from_arc(self.0.clone());
+            if (self.hit)(key) {
+                return metrics::Counter::from_arc(self.n.clone());
             }
             metrics::Counter::noop()
         }
@@ -3755,7 +3785,7 @@ mod tests {
 
     #[tokio::test]
     async fn publishing_a_stage_frees_the_range_cache_blocks_it_now_serves() {
-        let released = ReleasedBytes::default();
+        let released = Count::released();
         let _guard = metrics::set_default_local_recorder(&released);
         let work = scratch();
         let cache = bf_storage::CacheConfig {
@@ -3785,12 +3815,12 @@ mod tests {
         assert!(end > 4 * block);
         eventually(|| !reader.is_memory_resident(block..end - block)).await;
         assert!(reader.is_memory_resident(end - 64..end));
-        eventually(|| released.0.load(Ordering::Relaxed) > 0).await;
+        eventually(|| released.n.load(Ordering::Relaxed) > 0).await;
     }
 
     #[tokio::test]
     async fn publishing_the_companion_pack_frees_the_blocks_of_its_source_tails() {
-        let released = ReleasedBytes::default();
+        let released = Count::released();
         let _guard = metrics::set_default_local_recorder(&released);
         let work = scratch();
         let cache = bf_storage::CacheConfig {
@@ -3819,7 +3849,7 @@ mod tests {
         // The pack holds the object from 8 KiB on: those blocks go, the head's stay.
         eventually(|| !reader.is_memory_resident(8 << 10..size)).await;
         assert!(reader.is_memory_resident(0..8 << 10));
-        eventually(|| released.0.load(Ordering::Relaxed) >= size - (8 << 10)).await;
+        eventually(|| released.n.load(Ordering::Relaxed) >= size - (8 << 10)).await;
     }
 
     #[tokio::test]
@@ -5053,6 +5083,8 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_keeps_all_codes_and_adopts_only_fitting_exact_objects() {
+        let declined = Count::declined();
+        let _guard = metrics::set_default_local_recorder(&declined);
         let work = scratch();
         let (store, mut set, ann, codes_end) = fixture(23).await;
         let first = set.slabs[0].files["annv2:vector"].clone();
@@ -5131,7 +5163,24 @@ mod tests {
             assert!(manager.state.lock().unwrap().used <= capacity);
             drop(stage);
             drop(manager);
+            if !restarting {
+                // The capacity admitted one of the two tails, and the counter says so.
+                assert_eq!(declined.n.load(Ordering::Relaxed), 1);
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_capacity_below_the_code_stage_declines_the_tier_and_counts_it() {
+        let declined = Count::declined();
+        let _guard = metrics::set_default_local_recorder(&declined);
+        let work = scratch();
+        let manager = Manager::open(work.path(), Some(1 << 10), Arc::default()).unwrap();
+        let (store, set, _, _) = fixture(26).await;
+        manager.observe(&store, "", &set, 32, 16, &Vec::new);
+        assert_eq!(declined.n.load(Ordering::Relaxed), 1);
+        assert!(idle(&manager));
+        assert!(manager.state.lock().unwrap().ready.is_empty());
     }
 
     #[tokio::test]
