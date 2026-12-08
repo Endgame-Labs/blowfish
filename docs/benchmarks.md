@@ -34724,3 +34724,33 @@ under 12%, and its cycles did not move. The q/s bars (1.2x and 1.1x at 16 client
 **Why it probably does not pay (not tested).** The instruction count falls but the cycles do not, which fits a stage that is bound by cache misses and not by arithmetic: `compact_maxima` itself reads `lengths[row]` for the same
 postings the scoring pass reads, so the random reads stay and only the score arithmetic is saved. I did not look at how many windows the prefilter dropped at stage 1, nor at the first-wave seeding question (the 1-client first wave starts without a
 floor), because a flat cycle count at 16 clients, where the floor is hot in most segments, already rules out the gain.
+
+## Round BM10: did an all-small early return defeat BM9? (killed at the counters; nothing ships)
+
+**Question.** An advisor read `SegmentReader::search_unreported` and claimed that BM9's change never ran, because a search whose terms are all `small` returns early (`if !bounds_only && terms.iter().all(|term| term.small)`) before the prefilter, and short `title`
+queries "are almost always all-small". If so, stage 1 would score every posting of every segment even when the floor is hot. The plan was a kill test with counters only, then (if at least 40% of stage-1 calls took the early return and at least 40% of
+their windows would prune) an exact gate on that path.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, about 0.4 instance-hours, everything deleted, including the S3 prefix, key pair, and security group). The NB2 hybrid store as in BM8 (2,681,468 NQ rows, 17 text segments, loaded in 220 s), a release build of main
+`4e5b6d8` with `target-cpu=neoverse-v1` plus a throwaway feature-gated counter block (not kept), server on CPUs 0 to 5, `bm8_drive.py` on CPUs 6 and 7, eventual consistency. Per shape: 1,000 digest queries, then the 1-, 4-, and 16-client warm-up and timed passes
+(160,000 segment searches per stage). A search counts as "stage 1" when it asks for window bounds, and "stage 3" when it carries a window gate. For each all-small search with a floor or gate, the counter built the same compact-maxima bound the main path's prefilter uses
+(`coarse * margin`) and counted windows and postings whose bound falls below the floor (or fails the gate).
+
+| Shape | Stage-1 calls | All-small | Share | Windows holding postings | Windows that prune | Postings in pruned windows | Stage-3 calls all-small |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bm25:10 | 160,000 | 25,761 | **16.1%** | 4,212,410 | 87.7% | 82.5% | 219 (0.14%) |
+| bm25:50 | 160,000 | 25,800 | **16.1%** | 4,229,530 | 87.7% | 82.5% | 240 (0.15%) |
+| boost:10 | 160,000 | 25,800 | **16.1%** | 4,062,199 | 87.3% | 82.1% | 240 (0.15%) |
+
+(bm25:50 and boost:10 are differences of the cumulative counters. No all-small segment pruned whole: `seg_pruned` is 0 at stage 1, so a segment-ceiling check would have found nothing the window test does not.)
+
+**Result: killed.** The pruning half of the claim is right: when a search is all-small and has a floor, 88% of its occupied windows and 82% of its postings are below the floor. The premise is wrong: **only 16% of stage-1 calls (and 0.15% of stage-3 calls) take the all-small
+early return**, against the 40% bar. The other 84% have at least one term that is not small (more than `SMALL_BLOCKS` = 32 posting blocks and not a decoded sparse list), which is what NQ question titles look like ("who", "the", "of"), and those searches already ran BM9's
+prefilter path when BM9 enabled it. Even if every all-small posting pruned perfectly, the gate could touch at most those 16% of calls, and those are the cheap ones (short terms), so it cannot approach the 1.25x cycle bar. I did not write the gate, and did not run the ABBA.
+
+The digest of the 1,000 BM25 k=10 queries on this binary (`fa76177247f45fd0...`) matches BM8's, so the counters did not change results. Nothing ships; no CHANGELOG entry.
+
+**Not looked at (for whoever picks this up).** The 84% of stage-1 calls with a non-small term: BM9 allowed the prefilter there and saw no cycle change, so the work that is left is probably the dense or large-term scoring itself, not the small-term path.
+
+**A test that fails only in isolation.** `cargo test -p bf-text --test segments` alone fails `block_sparse_masks_preserve_mixed_term_scores` at `tests/segments.rs:1410` ("the compact maxima pruned nothing") on main `4e5b6d8`, with or without this round's changes, but it passes in
+`cargo test --workspace` (1,186 passed, 0 failed), where feature unification builds `bf-text` differently. I did not chase it.
