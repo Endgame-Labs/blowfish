@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A tier's compiled view (its codes and validated exact vectors, 1.64 GiB charged at 2.68M rows of 1,024 dimensions) is released as soon as a usable graph serves the tier, and none is admitted while it does: once a graph serves, no query reads the view. If the graph stops serving, queries take the plain IVF path and two new queries build the view again, as for a first admission. On the NQ hybrid store (m7gd.2xlarge, two interleaved pairs per start) steady RSS fell from 8.68 to 6.98 GiB cold and from 7.63 to 6.30 GiB warm, with q/s, p90, and recall at parity. The peak (the graph build, which holds the view for its queries) does not change. No setting.
+
 ## [0.1.163] - 2026-12-09
 
 ### Fixed
@@ -14,7 +18,6 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
-- A tier's compiled view (its codes and validated exact vectors, 1.64 GiB charged at 2.68M rows of 1,024 dimensions) is released as soon as a usable graph serves the tier, and none is admitted while it does: once a graph serves, no query reads the view. If the graph stops serving, queries take the plain IVF path and two new queries build the view again, as for a first admission. On the NQ hybrid store (m7gd.2xlarge, two interleaved pairs per start) steady RSS fell from 8.68 to 6.98 GiB cold and from 7.63 to 6.30 GiB warm, with q/s, p90, and recall at parity. The peak (the graph build, which holds the view for its queries) does not change. No setting.
 - A rerank's full-precision vector rows are cached in blocks the size of a row (the stored width rounded up to a power of two: 2 KiB at 1,024 dimensions of f16) instead of 16 KiB sparse blocks, through a new `RangeRead::read_batch_rows`, and a GET of such small blocks covers the bytes it covered before, so a merged range of rows makes the same requests. A server whose exact-vector tails are not staged yet (a cold start under sustained load, where the paced copy does not finish) reads those rows through the range cache, and held 3.9 GiB of 16 KiB blocks around them. On the NQ hybrid store (2.68M rows, 1,024-dimension f16, m7gd.2xlarge) a cold start's peak RSS fell from 15.16 to 13.46 GiB and its steady RSS from 14.08 to 12.34 GiB (medians of three interleaved pairs), with q/s, p90, and recall at parity (instructions per query +1.9 percent on id-only hybrid, +13 percent on dense). A server with its tails staged is unchanged. No setting.
 - The cache now charges its blocks honestly. A disk block costs the filesystem blocks its file occupies (read from the filesystem) plus the index's RAM for its entry, about 225 bytes, where it cost the file's length: a 2 KiB row block takes a 4 KiB filesystem block, so the disk tier could use twice its budget once it held row blocks. A memory block is weighed with its key and node overhead (about 7 percent at 2 KiB), not its payload alone. `disk_bytes` therefore holds fewer small blocks than before. `BF_SPARSE_BLOCK_BYTES` no longer affects vector reads, which use row-sized blocks (documented).
 - The `jev` provider now blends each candidate's yes/no probability with its first-stage position, half and half (`$dist` is `0.5 * jev + 0.5 * (1 - i / (n - 1))` for the candidate at position `i` of `n`). Jev alone throws away what the first stage knew, and the two signals are different, so the average beats either (tie-breaking Jev's two-decimal answers by first-stage rank gained only 0.004). On four dev sets this lifted mean nDCG@10 from 0.642 to 0.680, against 0.645 for the first stage alone. No setting: equal weights scored best on dev, and 0.3 or 0.4 on Jev came within 0.004. See `docs/models.md`.
