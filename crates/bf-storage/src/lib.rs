@@ -12,7 +12,7 @@ pub use diagnostics::{BackendMeasurement, BackendStats};
 pub use format::BUCKET_FORMAT_VERSION;
 mod observed;
 use bytes::Bytes;
-pub use cache::{CacheConfig, CacheStats, CacheStatsSnapshot, RangeReader};
+pub use cache::{CacheConfig, CacheStats, CacheStatsSnapshot, RangeReader, SPARSE_BLOCK_BYTES};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{

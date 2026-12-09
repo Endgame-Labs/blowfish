@@ -144,22 +144,41 @@ impl ObjectReader {
             .await
             .map_err(io::Error::other)
     }
-    /// Read small ranges scattered over the object (rerank vectors) through small cache
+    /// Read small ranges scattered over the object (document column blocks) through small cache
     /// blocks, so a miss fetches `BF_SPARSE_BLOCK_BYTES` (default 16 KiB) instead of a full
-    /// block, and the cache holds those vectors without the megabyte around each one.
+    /// block, and the cache holds those blocks without the megabyte around each one.
     pub async fn read_batch_sparse(&self, ranges: Vec<Range<u64>>) -> io::Result<Vec<Bytes>> {
-        if !self.bypass
-            && let Some(bytes) = crate::local_ann::read(&self.file.key, &ranges)
-        {
-            return Ok(bytes);
-        }
         static BLOCK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let block = *BLOCK.get_or_init(|| {
             std::env::var("BF_SPARSE_BLOCK_BYTES")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(16 << 10)
+                .unwrap_or(bf_storage::SPARSE_BLOCK_BYTES)
         });
+        self.read_batch_blocks(ranges, block).await
+    }
+    /// Read rows of `unit` bytes each (a rerank's full-precision vectors), scattered over the
+    /// object, in cache blocks of `unit` rounded up to a power of two. A row then spans at most two
+    /// blocks, and a cached row costs under twice its size. The 16 KiB sparse blocks held eight
+    /// 2 KiB rows' worth of bytes for each one that a rerank read (RSS, round QM1).
+    pub async fn read_batch_rows(
+        &self,
+        ranges: Vec<Range<u64>>,
+        unit: usize,
+    ) -> io::Result<Vec<Bytes>> {
+        self.read_batch_blocks(ranges, unit.next_power_of_two())
+            .await
+    }
+    async fn read_batch_blocks(
+        &self,
+        ranges: Vec<Range<u64>>,
+        block: usize,
+    ) -> io::Result<Vec<Bytes>> {
+        if !self.bypass
+            && let Some(bytes) = crate::local_ann::read(&self.file.key, &ranges)
+        {
+            return Ok(bytes);
+        }
         self.range_reader()?
             .sparse(block)
             .read_batch_with_stats(&ranges, &read_cache::stats())
@@ -2901,6 +2920,13 @@ impl bf_vector::RangeRead for ObjectReader {
     }
     async fn read_batch_sparse(&self, ranges: Vec<Range<u64>>) -> io::Result<Vec<Bytes>> {
         ObjectReader::read_batch_sparse(self, ranges).await
+    }
+    async fn read_batch_rows(
+        &self,
+        ranges: Vec<Range<u64>>,
+        unit: usize,
+    ) -> io::Result<Vec<Bytes>> {
+        ObjectReader::read_batch_rows(self, ranges, unit).await
     }
     async fn read_batch_exact(
         &self,

@@ -1001,3 +1001,46 @@ async fn forgetting_frees_only_memory_blocks_wholly_inside_the_given_ranges() {
     reader.read(0..64).await.unwrap();
     assert!(!ranges(&backend).is_empty());
 }
+
+#[tokio::test]
+async fn small_blocks_coalesce_into_gets_as_large_as_sparse_blocks_do() {
+    let backend = Arc::new(Counting::default());
+    let data = Bytes::from(
+        (0..256u32 << 10)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    backend
+        .put(&Path::from("object"), data.clone().into())
+        .await
+        .unwrap();
+    let store = Storage::from_backend_with_cache(
+        backend.clone(),
+        Path::default(),
+        true,
+        false,
+        CacheConfig {
+            memory_bytes: 1 << 20,
+            block_size: 64 << 10,
+            max_coalesce_blocks: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let reader = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    // Two blocks to a GET is 128 KiB of the default blocks, and 32 KiB of 16 KiB sparse blocks.
+    // Row-sized blocks of 1 KiB cover those same 32 KiB, not 2 KiB, so a merged range of rows is
+    // not split into sixteen requests.
+    let rows = reader.sparse(1 << 10);
+    let got = rows.read(0..32 << 10).await.unwrap();
+    assert_eq!(got, data.slice(0..32 << 10));
+    assert_eq!(ranges(&backend), vec![0..32 << 10]);
+    backend.ranges.lock().unwrap().clear();
+    rows.read(64 << 10..128 << 10).await.unwrap();
+    let mut fetched = ranges(&backend);
+    fetched.sort_by_key(|r| r.start);
+    assert_eq!(fetched, vec![64 << 10..96 << 10, 96 << 10..128 << 10]);
+}

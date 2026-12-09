@@ -169,6 +169,9 @@ struct BlockKey {
     /// Length of an exact range cached whole (its start is `index`), or 0 for a block.
     span: u64,
 }
+/// The block size of a sparse reader that has no better one: scattered reads of document column
+/// blocks, and the span a coalesced GET covers however small its blocks are.
+pub const SPARSE_BLOCK_BYTES: usize = 16 << 10;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Layout {
     len: u64,
@@ -897,6 +900,13 @@ impl RangeReader {
             self.storage.0.cache.config.block_size as u64
         }
     }
+    /// Blocks one GET may cover. Blocks smaller than [`SPARSE_BLOCK_BYTES`] cover the bytes that
+    /// many sparse blocks do, so a read in row-sized blocks makes as many requests as the same
+    /// read did in sparse blocks.
+    fn max_coalesce_blocks(&self) -> u64 {
+        let blocks = self.storage.0.cache.config.max_coalesce_blocks as u64;
+        blocks * (SPARSE_BLOCK_BYTES as u64 / self.block_size()).max(1)
+    }
     /// Logical object length, excluding the retry header.
     pub fn len(&self) -> u64 {
         self.layout.len
@@ -1407,7 +1417,7 @@ impl RangeReader {
                 let mut end = start + 1;
                 let gap = cache.config.coalesce_gap_blocks as u64;
                 while end < missing.len()
-                    && (missing[end] - missing[start]) < cache.config.max_coalesce_blocks as u64
+                    && (missing[end] - missing[start]) < self.max_coalesce_blocks()
                     && missing[end] <= missing[end - 1] + 1 + gap
                 {
                     end += 1;

@@ -189,7 +189,7 @@ impl<R: RangeRead> Index<R> {
             return Err(bad("invalid metadata range"));
         }
         let ranges = vec![len - FOOTER_SIZE..len, 0..meta_len];
-        let bytes = read_batch(&reader, ranges, false).await?;
+        let bytes = read_batch(&reader, ranges, Access::Blocks).await?;
         let (actual, crc) = format::decode_footer(&bytes[0], len)?;
         if actual != meta_len {
             return Err(bad("manifest metadata length disagrees with footer"));
@@ -212,7 +212,7 @@ impl<R: RangeRead> Index<R> {
             let data = read_batch(
                 &index.reader,
                 blobs.iter().map(|(_, r)| r.clone()).collect(),
-                false,
+                Access::Blocks,
             )
             .await?;
             for ((cid, _), data) in blobs.into_iter().zip(data) {
@@ -1059,14 +1059,15 @@ impl<R: RangeRead> Index<R> {
     async fn read_merged(&self, ranges: Vec<Range<u64>>, gap: u64, max: u64) -> Result<Vec<Bytes>> {
         read_merged(&self.reader, ranges, gap, max).await
     }
-    /// Full-precision vectors for a rerank: few rows scattered over the vector section.
+    /// Full-precision vectors for a rerank: few rows scattered over the vector section. A caching
+    /// reader holds them in blocks sized to one stored row (see [`RangeRead::read_batch_rows`]).
     async fn read_vectors(&self, ranges: Vec<Range<u64>>) -> Result<Vec<Bytes>> {
         merged(
             &self.reader,
             ranges,
             read_gap(VECTOR_GAP),
             VECTOR_MERGE_MAX,
-            true,
+            Access::Rows(self.dims() * self.vector_type().width()),
         )
         .await
     }
@@ -1486,15 +1487,22 @@ async fn read_one<R: RangeRead>(reader: &R, range: Range<u64>) -> Result<Bytes> 
     }
     Ok(bytes)
 }
+/// How a batch of ranges is read.
+#[derive(Clone, Copy)]
+enum Access {
+    /// In cache blocks of the reader's usual size.
+    Blocks,
+    /// Full-precision vector rows of this many bytes each (see [`RangeRead::read_batch_rows`]).
+    Rows(usize),
+}
 async fn read_batch<R: RangeRead>(
     reader: &R,
     ranges: Vec<Range<u64>>,
-    sparse: bool,
+    access: Access,
 ) -> Result<Vec<Bytes>> {
-    let bytes = if sparse {
-        reader.read_batch_sparse(ranges.clone()).await?
-    } else {
-        reader.read_batch(ranges.clone()).await?
+    let bytes = match access {
+        Access::Blocks => reader.read_batch(ranges.clone()).await?,
+        Access::Rows(unit) => reader.read_batch_rows(ranges.clone(), unit).await?,
     };
     if bytes.len() != ranges.len()
         || bytes
@@ -1515,7 +1523,7 @@ pub async fn read_merged<R: RangeRead>(
     gap: u64,
     max: u64,
 ) -> Result<Vec<Bytes>> {
-    merged(reader, ranges, gap, max, false).await
+    merged(reader, ranges, gap, max, Access::Blocks).await
 }
 
 /// [`read_merged`] for a leaf scan: a block-caching reader reads and caches exactly these
@@ -1528,7 +1536,7 @@ pub async fn read_merged_exact<R: RangeRead>(
     max: u64,
 ) -> Result<Vec<Bytes>> {
     if !reader.caches_blocks() {
-        return merged(reader, ranges, gap, max, false).await;
+        return merged(reader, ranges, gap, max, Access::Blocks).await;
     }
     let bytes = reader.read_batch_exact(ranges.clone(), gap, max).await?;
     if bytes.len() != ranges.len()
@@ -1547,10 +1555,10 @@ async fn merged<R: RangeRead>(
     ranges: Vec<Range<u64>>,
     gap: u64,
     max: u64,
-    sparse: bool,
+    access: Access,
 ) -> Result<Vec<Bytes>> {
-    if !sparse && reader.caches_blocks() {
-        return read_batch(reader, ranges, false).await;
+    if matches!(access, Access::Blocks) && reader.caches_blocks() {
+        return read_batch(reader, ranges, Access::Blocks).await;
     }
     let mut order: Vec<usize> = (0..ranges.len()).collect();
     order.sort_unstable_by_key(|i| ranges[*i].start);
@@ -1570,7 +1578,7 @@ async fn merged<R: RangeRead>(
         }
     }
     let starts: Vec<u64> = merged.iter().map(|r| r.start).collect();
-    let bytes = read_batch(reader, merged, sparse).await?;
+    let bytes = read_batch(reader, merged, access).await?;
     let mut out = vec![Bytes::new(); ranges.len()];
     for ((bytes, start), group) in bytes.into_iter().zip(starts).zip(members) {
         for i in group {

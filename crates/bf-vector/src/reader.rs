@@ -55,6 +55,18 @@ pub trait RangeRead: Send + Sync {
     ) -> impl Future<Output = io::Result<Vec<Bytes>>> + Send {
         self.read_batch(ranges)
     }
+    /// Fetch ranges of stored vector rows, `unit` bytes per row (a rerank's candidates), in input
+    /// order. A caching reader can cache them in blocks sized to a row instead of the larger sparse
+    /// blocks: a rerank wants a few dozen rows scattered over a gigabyte, so the cache would
+    /// otherwise hold the kilobytes around each one.
+    fn read_batch_rows(
+        &self,
+        ranges: Vec<Range<u64>>,
+        unit: usize,
+    ) -> impl Future<Output = io::Result<Vec<Bytes>>> + Send {
+        let _ = unit;
+        self.read_batch_sparse(ranges)
+    }
 }
 
 impl RangeRead for Bytes {
@@ -94,6 +106,13 @@ impl<R: RangeRead + ?Sized> RangeRead for std::sync::Arc<R> {
         ranges: Vec<Range<u64>>,
     ) -> impl Future<Output = io::Result<Vec<Bytes>>> + Send {
         (**self).read_batch_sparse(ranges)
+    }
+    fn read_batch_rows(
+        &self,
+        ranges: Vec<Range<u64>>,
+        unit: usize,
+    ) -> impl Future<Output = io::Result<Vec<Bytes>>> + Send {
+        (**self).read_batch_rows(ranges, unit)
     }
     fn caches_blocks(&self) -> bool {
         (**self).caches_blocks()
