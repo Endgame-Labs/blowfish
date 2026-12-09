@@ -7,7 +7,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 ### Changed
 
 - `performance` now reports `reranking_tokens` for a model `rerank_by`, the tokens the reranking provider counted for the query, as turbopuffer's response does. The field that reported the model call's time, `rerank_ms`, is renamed `reranking_ms`, the name turbopuffer uses, so a client written for turbopuffer reads both. For the `jev` provider, `reranking_tokens` equals the sum of the provider's `usage.input_tokens` (checked against a logging proxy on 6 queries, 118,783 tokens each way).
-- Startup now rejects `instructions` on any provider but `jev`, a `jev` model with `max_input_tokens` under 1,204, and `jev` `instructions` longer than a quarter of the context budget.
+- The `jev` request-size estimate now counts the ` (document dN)` question suffix it appends to every candidate: 24 tokens of keys per candidate (was 15, measured without the suffix) and 291 of framing (was 286), so a request's estimate no longer runs about 9 tokens per candidate under Jev's count. The context floor rises from 1,204 to 1,260.
+- Startup now rejects `instructions` on any provider but `jev`, a `jev` model with `max_input_tokens` under 1,260, and `jev` `instructions` longer than a quarter of the context budget.
 
 ## [0.1.160] - 2026-12-08
 

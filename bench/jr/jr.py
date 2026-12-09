@@ -253,6 +253,8 @@ def finish(name, ds, which, mode, qids, res, config, extra):
     d = C.WORK / "runs" / ds / which
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{name}.json").write_text(json.dumps(out))
+    # JR3: keep the scores too, so fusion with the first stage can be applied offline to any reranker's output.
+    (d / f"{name}.scores.json").write_text(json.dumps({q: [[x, s] for x, s in r[0]] for q, r in res.items()}))
     summ = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in out.items() if k != "per_query"}
     log(json.dumps(summ))
     C.log_config(name, {"dataset": ds, "split": which, "first_stage": mode, **config, "result": summ})

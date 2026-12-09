@@ -294,7 +294,12 @@ async fn jev_scores_candidates_with_packed_batches() {
         .map(String::from)
         .to_vec();
     let r = m.rerank("jev3", "fox", &docs).await.unwrap();
-    assert_eq!(r.scores, vec![0.1, 0.9, 0.1, 0.9, 0.1]);
+    // Jev answers 0.1 or 0.9; each is averaged with the first-stage position score 1, 0.75, 0.5, 0.25, 0.
+    let want = [0.1f32, 0.9, 0.1, 0.9, 0.1];
+    for (i, (got, jev)) in r.scores.iter().zip(want).enumerate() {
+        let blend = 0.5 * jev + 0.5 * (1.0 - i as f32 / 4.0);
+        assert!((got - blend).abs() < 1e-6, "{i}: {got} vs {blend}");
+    }
     // batch_size 3 caps candidates per request: 3 plus 2, ten tokens each from the usage field.
     assert_eq!(f.calls.load(Ordering::SeqCst), 2);
     assert_eq!(r.tokens, 50);
@@ -304,14 +309,15 @@ async fn jev_scores_candidates_with_packed_batches() {
 async fn jev_derives_batch_size_from_the_context_limit() {
     let f = Fake::default();
     let m = models(&serve(f.clone()).await, json!({}));
-    // max_input_tokens 1300: 287 tokens of framing and query, then about 229 per candidate
-    // (600 characters of text at three per token, its question, and 15 of keys), so four fit (287 + 4 * 229 = 1203),
+    // max_input_tokens 1300: 292 tokens of framing and query, then about 229 per candidate
+    // (600 characters of text at three per token, its question, and 24 of keys), so four fit (292 + 4 * 229 = 1208),
     // and a fifth would reach 1432.
     let docs: Vec<String> = (0..6)
         .map(|i| format!("doc {i} fox {}", "x".repeat(600)))
         .collect();
     let r = m.rerank("jev", "fox", &docs).await.unwrap();
-    assert_eq!(r.scores, vec![0.9; 6]);
+    assert_eq!(r.scores.len(), 6);
+    assert!(r.scores[0] > r.scores[5]);
     let sizes: Vec<usize> = f
         .inputs
         .lock()
@@ -340,8 +346,8 @@ async fn jev_request_never_passes_the_context_limit() {
     let docs = vec!["d".repeat(100_000)];
     m.rerank("j", &"w".repeat(100_000), &docs).await.unwrap();
     let chars: usize = f.inputs.lock().unwrap()[0][1].parse().unwrap();
-    // Fixed framing is 286 tokens; the rest is three characters per token.
-    assert!(chars.div_ceil(3) + 286 + 15 <= 1300, "{chars}");
+    // Fixed framing is 291 tokens and a candidate's keys 24; the rest is three characters per token.
+    assert!(chars.div_ceil(3) + 291 + 24 <= 1300, "{chars}");
 }
 
 #[test]
