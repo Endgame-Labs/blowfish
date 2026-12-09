@@ -57,5 +57,12 @@ def make(log_path: str):
     return H
 
 
+class Server(ThreadingHTTPServer):
+    # The default listen backlog is 5. A rerank sends up to 8 requests at once, so the overflow SYNs
+    # were dropped and retried a second later: that was JR1's p90 of about 1.1 s, not Jev.
+    request_queue_size = 256
+    daemon_threads = True
+
+
 if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), make(sys.argv[2])).serve_forever()
+    Server(("127.0.0.1", int(sys.argv[1])), make(sys.argv[2])).serve_forever()

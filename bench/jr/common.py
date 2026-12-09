@@ -13,7 +13,7 @@ import httpx
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-WORK = Path(os.environ.get("JR_WORK", REPO / ".scratch" / "jr1"))
+WORK = Path(os.environ.get("JR_WORK", REPO / ".scratch" / "jr2"))
 
 # Public vendor hosts by default. Keys come from the environment only.
 EMBED_URL = os.environ.get("JR_EMBED_URL", "https://api.fireworks.ai/inference/v1")
@@ -33,6 +33,13 @@ BF_URL = os.environ.get("JR_BF_URL", "http://127.0.0.1:18080")
 SPLITS = {
     "scifact": {"dev": "train", "test": "test"},
     "nfcorpus": {"dev": "dev", "test": "test"},
+    "fiqa": {"dev": "dev", "test": "test"},
+    # No dev split: tune nothing here; the opponent and first-stage mode come from the datasets that have one.
+    "arguana": {"dev": None, "test": "test"},
+    "scidocs": {"dev": None, "test": "test"},
+    "trec-covid": {"dev": None, "test": "test"},
+    "webis-touche2020": {"dev": None, "test": "test"},
+    "quora": {"dev": "dev", "test": "test"},
 }
 BEIR_URL = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{}.zip"
 # BEIR drops a query's own id from results on these (it is a document in the corpus).
@@ -75,10 +82,12 @@ def load_qrels(ds: str, split: str) -> dict[str, dict[str, int]]:
 
 def split_queries(ds: str, which: str, limit: int | None = None, seed: int = 1) -> list[str]:
     """Query ids with at least one relevant doc in the split; dev is subsampled with a fixed seed."""
+    if SPLITS[ds][which] is None:
+        raise SystemExit(f"{ds} has no {which} split: nothing to tune on, and the test split is not for tuning")
     qrels = load_qrels(ds, SPLITS[ds][which])
     queries = load_queries(ds)
     ids = sorted(q for q, r in qrels.items() if any(s > 0 for s in r.values()) and q in queries)
-    if limit and limit < len(ids):
+    if which == "dev" and limit and limit < len(ids):
         ids = sorted(random.Random(seed).sample(ids, limit))
     return ids
 

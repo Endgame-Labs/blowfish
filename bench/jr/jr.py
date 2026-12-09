@@ -22,6 +22,12 @@ VARIANTS = {
     "v2": "Does this document contain information that answers the query?",
     "v3": "Would a careful reader judge this document a helpful, on-topic result for the query, one that directly addresses what the query asks?",
     "v4": "Does this passage address the specific topic, entities, and information need of the query?",
+    # JR2 shorter prompts (tried on dev only).
+    "s1": "Does this passage address the query?",
+    "s2": "Relevant to the query?",
+    "s3": "Is this passage a good answer to the query?",
+    "s4": "Does this passage help answer the query?",
+    "s5": "Does this passage answer the query, or contain information that is directly useful for answering it?",
 }
 BF_PORT = 18080
 PROXY_PORT = 18081
@@ -122,6 +128,8 @@ def bf_models_config(dev_variants=VARIANTS) -> dict:
         }
         for cap in (5, 10, 20):
             cfg[f"jev/{name}-b{cap}"] = {**cfg[f"jev/{name}"], "batch_size": cap}
+        for k in (16, 32):  # larger context: more candidates per request
+            cfg[f"jev/{name}-c{k}"] = {**cfg[f"jev/{name}"], "max_input_tokens": k * 1024}
     return cfg
 
 
@@ -255,7 +263,7 @@ def rank_request(ids, model, query):
     return {
         "rank_by": ["id", "asc"],
         "filters": ["id", "In", ids],
-        "top_k": 100,
+        "top_k": len(ids),
         "include_attributes": ["text"],
         "rerank_by": {"model": model, "attribute": "text", "query": query},
     }
@@ -264,7 +272,7 @@ def rank_request(ids, model, query):
 def cmd_rerank_bf(a):
     ds, ns = a.dataset, f"jr-{a.dataset}"
     queries = C.load_queries(ds)
-    cands = load_cands(ds, a.split, a.first_stage)
+    cands = {q: ids[: a.depth] for q, ids in load_cands(ds, a.split, a.first_stage).items()}
     qids = [q for q in C.split_queries(ds, a.split, a.limit, seed=1) if q in cands]
     model = f"jev/{a.variant}"
     off = (C.WORK / "server" / "proxy.log").stat().st_size
@@ -278,9 +286,9 @@ def cmd_rerank_bf(a):
     n = max(len(res), 1)
     tot["cost_usd_per_query"] = tot["input_tokens"] / 1e6 * C.JEV_USD_PER_MTOK / n
     tot["tokens_per_query"] = tot["input_tokens"] / n
-    tot["tokens_per_pair"] = tot["input_tokens"] / max(n * 100, 1)
-    finish(f"bf-{a.variant}-{a.first_stage}", ds, a.split, a.first_stage, qids, res,
-           {"model": model, "instructions": VARIANTS[a.variant.split("-")[0]], "concurrency": a.concurrency, "jev_usd_per_mtok_assumed": C.JEV_USD_PER_MTOK, "limit": a.limit}, tot)
+    tot["tokens_per_pair"] = tot["input_tokens"] / max(n * a.depth, 1)
+    finish(f"bf-{a.variant}-{a.first_stage}-d{a.depth}", ds, a.split, a.first_stage, qids, res,
+           {"model": model, "instructions": VARIANTS[a.variant.split("-")[0]], "concurrency": a.concurrency, "jev_usd_per_mtok_assumed": C.JEV_USD_PER_MTOK, "limit": a.limit, "depth": a.depth}, tot)
 
 
 # turbopuffer list prices, US dollars per million input tokens (https://turbopuffer.com/docs/reranking)
@@ -291,7 +299,7 @@ def cmd_rerank_tpuf(a):
     ds, ns = a.dataset, f"blowfish-oracle-jr-{a.dataset}"
     queries = C.load_queries(ds)
     corpus = C.load_corpus(ds)
-    cands = load_cands(ds, a.split, a.first_stage)
+    cands = {q: ids[: a.depth] for q, ids in load_cands(ds, a.split, a.first_stage).items()}
     qids = [q for q in C.split_queries(ds, a.split, a.limit, seed=1) if q in cands]
     union = sorted({d for q in qids for d in cands[q]})
     h = {**C.auth(C.TPUF_KEY), "content-type": "application/json"}
@@ -326,8 +334,8 @@ def cmd_rerank_tpuf(a):
             toks = sum(len(queries[q].encode()) + len(corpus[d].encode()) for q in res for d in cands[q]) / 4
             n = max(len(res), 1)
             extra = {"est_tokens_per_query": toks / n, "est_cost_usd_per_query": toks / n / 1e6 * TPUF_USD_PER_MTOK.get(model, 0), "billing_sample": billing[:2], "billing_total": {k: sum(b.get(k, 0) or 0 for b in billing) for k in {k for b in billing for k in b if isinstance(b[k], (int, float))}}}
-            finish(f"tpuf-{model.replace('/', '_')}-{a.first_stage}", ds, a.split, a.first_stage, qids, res,
-                   {"model": model, "concurrency": a.concurrency, "limit": a.limit}, extra)
+            finish(f"tpuf-{model.replace('/', '_')}-{a.first_stage}-d{a.depth}", ds, a.split, a.first_stage, qids, res,
+                   {"model": model, "concurrency": a.concurrency, "limit": a.limit, "depth": a.depth}, extra)
     finally:
         d = http.delete(base)
         if d.status_code >= 400 and d.status_code != 404:
@@ -353,8 +361,8 @@ def main():
         ("embed", cmd_embed, [("datasets", {"nargs": "+"})]),
         ("serve", cmd_serve, []),
         ("firststage", cmd_firststage, [("dataset", {}), ("--splits", {"nargs": "+", "default": ["dev"]}), ("--limit", {"type": int, "default": 100})]),
-        ("rerank-bf", cmd_rerank_bf, [("dataset", {}), ("--split", {"default": "dev"}), ("--first-stage", {"default": "hybrid"}), ("--variant", {"default": "v1"}), ("--limit", {"type": int, "default": 100}), ("--concurrency", {"type": int, "default": 4})]),
-        ("rerank-tpuf", cmd_rerank_tpuf, [("dataset", {}), ("--split", {"default": "dev"}), ("--first-stage", {"default": "hybrid"}), ("--models", {"nargs": "+"}), ("--limit", {"type": int, "default": 100}), ("--concurrency", {"type": int, "default": 4})]),
+        ("rerank-bf", cmd_rerank_bf, [("dataset", {}), ("--split", {"default": "dev"}), ("--first-stage", {"default": "hybrid"}), ("--variant", {"default": "v1"}), ("--limit", {"type": int, "default": 100}), ("--concurrency", {"type": int, "default": 4}), ("--depth", {"type": int, "default": 100})]),
+        ("rerank-tpuf", cmd_rerank_tpuf, [("dataset", {}), ("--split", {"default": "dev"}), ("--first-stage", {"default": "hybrid"}), ("--models", {"nargs": "+"}), ("--limit", {"type": int, "default": 100}), ("--concurrency", {"type": int, "default": 4}), ("--depth", {"type": int, "default": 100})]),
         ("score-first", cmd_score_first, [("dataset", {}), ("--split", {"default": "test"}), ("--first-stage", {"default": "hybrid"})]),
     ]:
         s = sp.add_parser(name)
