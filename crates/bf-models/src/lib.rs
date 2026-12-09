@@ -613,6 +613,7 @@ impl Models {
             out.scores.extend(r.scores);
             out.tokens += r.tokens;
         }
+        fuse_with_first_stage(&mut out.scores);
         Ok(out)
     }
 
@@ -762,12 +763,38 @@ const CHARS_PER_TOKEN: usize = 3;
 /// The question Jev answers about each candidate when `instructions` is not set.
 const JEV_DEFAULT_QUESTION: &str = "Is this document relevant to the query?";
 /// Tokens Jev counts for a request with one candidate whose query, text, and question are empty
-/// (measured against the API on 2026-12-09: 289 tokens with one-character strings, less 3 of text).
-const JEV_REQUEST_TOKENS: usize = 286;
+/// (measured against the API on 2026-12-09: 294 tokens with one-character strings and the
+/// ` (document d0)` question suffix this provider appends, less 3 of text).
+const JEV_REQUEST_TOKENS: usize = 291;
 /// Tokens Jev counts per candidate beyond its text and question text: its document key, its
-/// question key, and the question type (measured: each added candidate with one-character strings
-/// cost 17 tokens, less 2 of text).
-const JEV_KEY_TOKENS: usize = 15;
+/// question key, the question type, and the ` (document dN)` suffix. Measured with the suffix: 50
+/// candidates of one-character strings cost 1,452 tokens against 294 for one, which is 23.6 for
+/// each added candidate (two-digit keys included), rounded up. The first version of this constant
+/// (15) was measured without the suffix and undercounted by about 9 tokens a candidate.
+const JEV_KEY_TOKENS: usize = 24;
+
+/// Blend Jev's probabilities with the candidates' first-stage order, half and half.
+///
+/// Jev alone throws away what the first stage knew, and the two are different signals, so an
+/// average beats either (it is an ensemble, not a tie-break: Jev's two-decimal answers are tied for
+/// only about 2 of the top 10 candidates, and breaking those ties by first-stage rank gained 0.004
+/// of nDCG@10 where the blend gained 0.04). The candidates arrive in first-stage order (for a `multi_query` the engine orders them by RRF
+/// over the subquery ranks with `rank_constant` 60, so position means first-stage rank for single
+/// and multi queries alike), so a
+/// candidate at position `i` of `n` gets `1 - i / (n - 1)` as a second score, and the result is
+/// the plain average of the two. Equal
+/// weights are not a tuned knob: on four dev sets (SciFact, NFCorpus, FiQA, and Quora, 100 queries
+/// each) they scored best, a weight of 0.3 or 0.4 on Jev came within 0.004, and 0.6 scored 0.007
+/// lower (see `bench/jr/LOG.md`). One candidate has no order to blend, so its score is Jev's own.
+fn fuse_with_first_stage(scores: &mut [f32]) {
+    let n = scores.len();
+    if n < 2 {
+        return;
+    }
+    for (i, s) in scores.iter_mut().enumerate() {
+        *s = 0.5 * *s + 0.5 * (1.0 - i as f32 / (n - 1) as f32);
+    }
+}
 
 fn allowed_list(native: usize, allowed: &[usize]) -> String {
     let mut all: Vec<usize> = std::iter::once(native)

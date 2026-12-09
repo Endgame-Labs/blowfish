@@ -8,13 +8,19 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - A rerank's full-precision vector rows are cached in blocks the size of a row (the stored width rounded up to a power of two: 2 KiB at 1,024 dimensions of f16) instead of 16 KiB sparse blocks, through a new `RangeRead::read_batch_rows`, and a GET of such small blocks covers the bytes it covered before, so a merged range of rows makes the same requests. A server whose exact-vector tails are not staged yet (a cold start under sustained load, where the paced copy does not finish) reads those rows through the range cache, and held 3.9 GiB of 16 KiB blocks around them. On the NQ hybrid store (2.68M rows, 1,024-dimension f16, m7gd.2xlarge) a cold start's peak RSS fell from 15.16 to 13.46 GiB and its steady RSS from 14.08 to 12.34 GiB (medians of three interleaved pairs), with q/s, p90, and recall at parity (instructions per query +1.9 percent on id-only hybrid, +13 percent on dense). A server with its tails staged is unchanged. No setting.
 - The cache now charges its blocks honestly. A disk block costs the filesystem blocks its file occupies (read from the filesystem) plus the index's RAM for its entry, about 225 bytes, where it cost the file's length: a 2 KiB row block takes a 4 KiB filesystem block, so the disk tier could use twice its budget once it held row blocks. A memory block is weighed with its key and node overhead (about 7 percent at 2 KiB), not its payload alone. `disk_bytes` therefore holds fewer small blocks than before. `BF_SPARSE_BLOCK_BYTES` no longer affects vector reads, which use row-sized blocks (documented).
+- The `jev` provider now blends each candidate's yes/no probability with its first-stage position, half and half (`$dist` is `0.5 * jev + 0.5 * (1 - i / (n - 1))` for the candidate at position `i` of `n`). Jev alone throws away what the first stage knew, and the two signals are different, so the average beats either (tie-breaking Jev's two-decimal answers by first-stage rank gained only 0.004). On four dev sets this lifted mean nDCG@10 from 0.642 to 0.680, against 0.645 for the first stage alone. No setting: equal weights scored best on dev, and 0.3 or 0.4 on Jev came within 0.004. See `docs/models.md`.
+- The `jev` request-size estimate now counts the ` (document dN)` question suffix it appends to every candidate: 24 tokens of keys per candidate (was 15, measured without the suffix) and 291 of framing (was 286), so a request's estimate no longer runs about 9 tokens per candidate under Jev's count. The context floor rises from 1,204 to 1,260.
+
+### Fixed
+
+- A `multi_query` with a model `rerank_by` now hands the provider its candidates in RRF order over the subquery ranks (`rank_constant` 60, the same code as the `RRF` `rerank_by`), instead of subquery results concatenated. The `jev` blend's position signal therefore means first-stage rank for multi queries too; before, a hybrid query's second retriever had its best hits penalized. Providers that score each candidate alone (`rerank`, `local`) are unaffected.
 
 ## [0.1.161] - 2026-12-08
 
 ### Changed
 
 - `performance` now reports `reranking_tokens` for a model `rerank_by`, the tokens the reranking provider counted for the query, as turbopuffer's response does. The field that reported the model call's time, `rerank_ms`, is renamed `reranking_ms`, the name turbopuffer uses, so a client written for turbopuffer reads both. For the `jev` provider, `reranking_tokens` equals the sum of the provider's `usage.input_tokens` (checked against a logging proxy on 6 queries, 118,783 tokens each way).
-- Startup now rejects `instructions` on any provider but `jev`, a `jev` model with `max_input_tokens` under 1,204, and `jev` `instructions` longer than a quarter of the context budget.
+- Startup now rejects `instructions` on any provider but `jev`, a `jev` model with `max_input_tokens` under 1,260, and `jev` `instructions` longer than a quarter of the context budget.
 
 ## [0.1.160] - 2026-12-08
 

@@ -399,10 +399,12 @@ Ranges are half-open and absolute within the attribute value, in the `include_of
     "exhaustive_search_count": 0,     // unindexed docs scanned
     "approx_namespace_size": 720,
     "last_included_write_at": "...",  // in the docs, not the spec
-    "embedding_tokens": 0, "embedding_ms": 0              // optional
+    "embedding_tokens": 0, "embedding_ms": 0,             // optional
+    "reranking_tokens": 6, "reranking_ms": 68             // optional: only with a model rerank_by
   }
 }
 ```
+`reranking_tokens` and `reranking_ms` were observed in real turbopuffer responses (2026-12-09, `voyage/rerank-3` and `zeroentropy/zerank-2`): for a two-document query `reranking_tokens` was 6 and `reranking_ms` 68. `reranking_tokens` counts the query once per candidate plus the candidate text (about 18,000 per query for 50 SciFact candidates; see the JR2 section of `docs/benchmarks.md`). Not in the OpenAPI spec.
 Multi-query response (`MultiQueryResult`):
 ```json
 {"results": [{"rows": [...]}, {"aggregations": {...}}], "performance": {...}, "billing": {...}}

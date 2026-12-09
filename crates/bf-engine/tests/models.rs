@@ -498,6 +498,43 @@ async fn multi_query_rerank_dedupes_and_applies_limit_and_offset() {
 }
 
 #[tokio::test]
+async fn multi_query_candidates_reach_the_provider_in_rrf_order() {
+    let (e, fake) = engine(false).await;
+    seed(&e).await;
+    let bm25 = json!({"rank_by":["text","BM25","fox"],"limit":10,"include_attributes":["text"]});
+    let ann = json!({"rank_by":["text","ANN",["Embed","lazy dog sleeps"]],"limit":10,"include_attributes":["text"]});
+    let top = |q: Value| {
+        let e = &e;
+        async move {
+            query(e, q).await.unwrap()["rows"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let (bm25_top, ann_top) = (top(bm25.clone()).await, top(ann.clone()).await);
+    assert_ne!(
+        bm25_top, ann_top,
+        "the two retrievers disagree on the best hit"
+    );
+    query(
+        &e,
+        json!({"queries":[bm25, ann],
+        "rerank_by":{"model":"fake-rerank","attribute":"text","query":"fox"},"limit":10}),
+    )
+    .await
+    .unwrap();
+    let sent = fake.reranked.lock().unwrap().last().unwrap().clone();
+    // RRF puts a document found by both retrievers first, then each retriever's rank-1 hit (1/61),
+    // ahead of every rank-2-only hit, so both top hits sit in the first three candidates.
+    let front = &sent[..3];
+    assert!(
+        front.contains(&bm25_top) && front.contains(&ann_top),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test]
 async fn rerank_errors_and_restrictions() {
     let (e, _) = engine(false).await;
     seed(&e).await;

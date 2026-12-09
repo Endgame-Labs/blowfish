@@ -165,13 +165,29 @@ max_input_tokens = 8192                       # context limit; derives the batch
 
 `rerank_by: {model, attribute, query}` sends `{model, state: {query, documents: {d0, d1, ...}}, questions:
 {d0: {type: "noul", instructions}, ...}}` and uses each answer's `noul` (the probability of yes, 0 to 1) as the
-score. Batching amortizes the fixed prompt: one pair costs about 300 input tokens, and three candidates in one request
+score, then blends that score with the candidate's first-stage position (next paragraph). Batching amortizes the fixed prompt: one pair costs about 300 input tokens, and three candidates in one request
 about 380.
 
-**Batch size is derived, not set.** A request costs about 286 tokens of fixed framing (measured against the API),
-plus the query, plus for each candidate its text, its question, and 15 tokens of keys. The query is cut to a quarter
+**The score is blended with the first-stage order, half and half.** Jev alone throws away what the first stage knew, and
+the two are different signals. `rerank_by` hands the model the candidates in first-stage order (for a `multi_query`, the merged candidates are ordered by RRF over their subquery ranks with `rank_constant` 60, the `RRF` default, so each retriever's best hits lead the list and the position means first-stage rank for single and multi queries alike), so a candidate at position
+`i` of `n` gets a second score of `1 - i / (n - 1)`, and the `$dist` returned is the plain average of that and Jev's
+probability. This is an ensemble, not a tie-break: Jev's answers (rounded to two decimals) are tied for only about 2 of a
+query's top 10 candidates, and breaking those ties by first-stage rank gained 0.004 nDCG@10 on dev where the blend gained 0.04.
+There is no weight to set: on four dev sets (SciFact, NFCorpus, FiQA, and Quora, 100 queries each) equal weights scored best
+(0.680), a weight of 0.3 or 0.4 on Jev scored within 0.004 of that, and 0.6 scored 0.007 lower. The blend is the same for
+`n` of 20, 30, or 50. One candidate keeps Jev's own score. On those dev sets it lifted mean nDCG@10 from 0.642 (Jev alone)
+to 0.680 (the first stage alone: 0.645); see `bench/jr/LOG.md` (JR3). The blend cannot repair a poor first stage.
+
+**A task description in `rerank_by.query` is the caller's choice.** The query is sent to Jev as written, so a caller may put
+a task instruction in it, such as the published E5 BEIR instructions (ArguAna: "Given a claim, find documents that refute
+the claim"). JR3 measured that helping on ArguAna. It is not a setting, and blowfish never adds one.
+
+**Batch size is derived, not set.** A request costs about 291 tokens of fixed framing (measured against the API),
+plus the query, plus for each candidate its text, its question, and 24 tokens of keys (the keys and the
+` (document dN)` suffix, measured with the suffix; text is estimated at three bytes per token, which
+is a conservative estimate for English, so the real count runs lower). The query is cut to a quarter
 of the context budget (`max_input_tokens` at three characters per token) and each candidate to what remains, so even a
-one-candidate request never passes `max_input_tokens`. Startup rejects a `max_input_tokens` under 1,204 and
+one-candidate request never passes `max_input_tokens`. Startup rejects a `max_input_tokens` under 1,260 and
 `instructions` longer than a quarter of the budget, and rejects `instructions` on any provider but `jev`.
 Candidates are packed in order into a request until its estimated tokens would pass `max_input_tokens`. `batch_size` only caps that. Batches go out in parallel through the model's
 `concurrency` pool. Token usage in `performance` comes from the response's `usage.input_tokens`.
