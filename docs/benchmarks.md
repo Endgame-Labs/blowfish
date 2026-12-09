@@ -35729,7 +35729,7 @@ Load the store with `bench/players/pl3_hybrid.sh load` (set `BF_BIN`), then `ben
 
 | Site | Live GiB | What it is |
 | --- | ---: | --- |
-| `HotGraphBuilder::new` | 3.02 | the graph's SQ8 codes: 2,681,468 rows × 1,024 bytes is 2.56 GiB touched, and jemalloc's profile counts the 3.0 GiB size class the allocation rounds up to |
+| `HotGraphBuilder::new` | 3.02 | the graph's SQ8 codes: 2,681,468 rows × 1,024 bytes is 2.56 GiB, and the profile reads 3.02, which fits the 3 GiB size class jemalloc rounds that allocation up to (RSS counts only the pages written) |
 | BM25 `Postings::from` | 0.72 | decoded posting blocks (the general decoded pool) |
 | `ValidatedVector::new` | 0.71 | the compiled tier's exact-vector cache |
 | range-cache blocks (`read_batch_inner` and the GET bodies) | 0.89 | the memory tier |
