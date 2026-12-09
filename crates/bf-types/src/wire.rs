@@ -268,9 +268,12 @@ pub struct QueryPerformance {
     /// Time spent in embedding calls (native embedding only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_ms: Option<u64>,
-    /// Time spent in the model reranking call (blowfish extension).
+    /// Time spent in the model reranking call (`rerank_by` with a model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rerank_ms: Option<u64>,
+    pub reranking_ms: Option<u64>,
+    /// Tokens the reranking provider counted for this query (`rerank_by` with a model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranking_tokens: Option<u64>,
 }
 /// Result payload shared by single and multi-query responses.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

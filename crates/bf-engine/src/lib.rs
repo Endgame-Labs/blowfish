@@ -1636,7 +1636,8 @@ impl Engine {
             ),
             embedding_tokens: None,
             embedding_ms: None,
-            rerank_ms: None,
+            reranking_ms: None,
+            reranking_tokens: None,
         };
         if crate::ann::trace_stages() {
             eprintln!(

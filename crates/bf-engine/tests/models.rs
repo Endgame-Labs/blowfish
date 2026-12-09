@@ -440,7 +440,8 @@ async fn single_query_rerank_orders_by_score() {
     assert!((dist[0] - 1.0).abs() < 1e-6);
     // The attribute was not requested, so it is not returned.
     assert!(r["rows"][0].get("text").is_none());
-    assert!(r["performance"]["rerank_ms"].is_u64());
+    assert!(r["performance"]["reranking_ms"].is_u64());
+    assert!(r["performance"]["reranking_tokens"].is_u64());
     assert_eq!(fake.reranked.lock().unwrap().last().unwrap().len(), 3);
     // Requested attributes are returned; rows without the attribute score zero and are not sent.
     let r = query(
@@ -548,7 +549,7 @@ async fn plain_vector_queries_are_unchanged_by_configured_models() {
         query(&without, plain).await.unwrap(),
     );
     assert!(a["performance"].get("embedding_ms").is_none());
-    assert!(a["performance"].get("rerank_ms").is_none());
+    assert!(a["performance"].get("reranking_ms").is_none());
     for v in [&mut a, &mut b] {
         v["performance"] = json!(null);
     }
@@ -571,7 +572,8 @@ async fn plain_vector_queries_are_unchanged_by_configured_models() {
     )
     .await
     .unwrap();
-    assert!(r["performance"]["rerank_ms"].is_u64());
+    assert!(r["performance"]["reranking_ms"].is_u64());
+    assert!(r["performance"]["reranking_tokens"].is_u64());
 }
 async fn seed_n(e: &Engine) {
     write(e, json!({"schema":{"text":{"type":"string","embed":"fake-embed"}},"upsert_rows":[

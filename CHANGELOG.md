@@ -4,11 +4,16 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- `performance` now reports `reranking_tokens` for a model `rerank_by`, the tokens the reranking provider counted for the query, as turbopuffer's response does. The field that reported the model call's time, `rerank_ms`, is renamed `reranking_ms`, the name turbopuffer uses, so a client written for turbopuffer reads both. For the `jev` provider, `reranking_tokens` equals the sum of the provider's `usage.input_tokens` (checked against a logging proxy on 6 queries, 118,783 tokens each way).
+- Startup now rejects `instructions` on any provider but `jev`, a `jev` model with `max_input_tokens` under 1,204, and `jev` `instructions` longer than a quarter of the context budget.
+
 ## [0.1.160] - 2026-12-08
 
 ### Added
 
-- A `jev` model provider for `rerank_by`: TypeSafe's System One API (`POST {base_url}/v1/systemone`) asked one yes/no question per candidate, scored by the probability of yes. Candidates are packed into requests from the model's `max_input_tokens` (each cut to a quarter of the budget, packed until the estimated tokens reach the limit), so the fixed prompt is paid once per batch and `batch_size` only caps it. One optional field, `instructions`, sets the question. See [models](docs/models.md).
+- A `jev` model provider for `rerank_by`: TypeSafe's System One API (`POST {base_url}/v1/systemone`) asked one yes/no question per candidate, scored by the probability of yes. Candidates are packed into requests from the model's `max_input_tokens`, so the fixed prompt is paid once per batch and `batch_size` only caps it. The request framing is measured against the API (286 tokens per request and 15 per candidate), the query is cut to a quarter of the budget, and each candidate to what remains, so even a one-candidate request never passes `max_input_tokens`. One optional field, `instructions`, sets the question. See [models](docs/models.md).
 
 ## [0.1.159] - 2026-12-08
 
