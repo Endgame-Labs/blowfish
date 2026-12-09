@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.161] - 2026-12-08
+
 ### Changed
 
 - The `jev` provider now blends each candidate's yes/no probability with its first-stage position, half and half (`$dist` is `0.5 * jev + 0.5 * (1 - i / (n - 1))` for the candidate at position `i` of `n`). Jev alone throws away what the first stage knew, and the two signals are different, so the average beats either (tie-breaking Jev's two-decimal answers by first-stage rank gained only 0.004). On four dev sets this lifted mean nDCG@10 from 0.642 to 0.680, against 0.645 for the first stage alone. No setting: equal weights scored best on dev, and 0.3 or 0.4 on Jev came within 0.004. See `docs/models.md`.
@@ -1161,7 +1163,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.161...HEAD
+[0.1.161]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...v0.1.161
 [0.1.160]: https://github.com/endgame-labs/blowfish/compare/v0.1.159...v0.1.160
 [0.1.159]: https://github.com/endgame-labs/blowfish/compare/v0.1.158...v0.1.159
 [0.1.158]: https://github.com/endgame-labs/blowfish/compare/v0.1.157...v0.1.158
