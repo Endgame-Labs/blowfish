@@ -320,12 +320,15 @@ def cmd_rerank_tpuf(a):
     cands = {q: ids[: a.depth] for q, ids in load_cands(ds, a.split, a.first_stage).items()}
     qids = [q for q in C.split_queries(ds, a.split, a.limit, seed=1) if q in cands]
     union = sorted({d for q in qids for d in cands[q]})
+    # Ids are short ordinals on turbopuffer (it limits ids to 64 bytes; some BEIR ids pass that); results map back.
+    short = {d: f"d{i}" for i, d in enumerate(union)}
+    back = {v: k for k, v in short.items()}
     h = {**C.auth(C.TPUF_KEY), "content-type": "application/json"}
     base = f"{C.TPUF_URL}/v2/namespaces/{ns}"
     http = httpx.Client(timeout=300, headers=h)
     try:
         for i in range(0, len(union), 500):
-            rows = [{"id": d, "text": corpus[d]} for d in union[i : i + 500]]
+            rows = [{"id": short[d], "text": corpus[d]} for d in union[i : i + 500]]
             body: dict = {"upsert_rows": rows}
             if i == 0:
                 body["schema"] = {"text": {"type": "string", "filterable": False}}
@@ -337,10 +340,10 @@ def cmd_rerank_tpuf(a):
 
             def fn(q, model=model):
                 keep, empty = split_empty(corpus, cands[q])
-                for attempt in range(10):
-                    r = http.post(f"{base}/query", json=rank_request(keep, model, queries[q]))
+                for attempt in range(40):
+                    r = http.post(f"{base}/query", json=rank_request([short[d] for d in keep], model, queries[q]))
                     if r.status_code in (429, 500, 502, 503, 504):
-                        time.sleep(min(2**attempt, 60))  # a rate limit from the upstream model provider can last a minute
+                        time.sleep(min(2**attempt, 30))  # a rate limit from the upstream model provider can last a minute
                         continue
                     r.raise_for_status()
                     break
@@ -351,7 +354,7 @@ def cmd_rerank_tpuf(a):
                     raise RuntimeError(f"query {q}: response without rows: {json.dumps(j)[:500]}")
                 billing.append(j.get("billing", {}))
                 real_tokens.append(j.get("performance", {}).get("reranking_tokens"))
-                return with_empty([(str(x["id"]), x["$dist"]) for x in j["rows"]], empty)
+                return with_empty([(back[str(x["id"])], x["$dist"]) for x in j["rows"]], empty)
 
             res = run_queries(fn, qids, a.concurrency)
             # turbopuffer bills each (query, candidate) pair once; it reports no token count, so use its

@@ -62,3 +62,11 @@ saves each reranker's scores (`*.scores.json`), so the same fusion is applied to
   and put the empty ones last.
 - Splits with no dev set (ArguAna, SCIDOCS, TREC-COVID, Touché) refuse to run as `--split dev`: nothing is tuned on a test split.
 - Touché has BM25 candidates only (its corpus is too large to embed within the cap): `firststage` falls back to BM25 when a dataset has no embeddings.
+
+## JR4: big corpora, BRIGHT, and CQADupStack
+
+`JR_WORK` points the harness at `.scratch/jr4`, `JR_JEV_UPSTREAM` and `JR_TPUF_URL` at a keyless credential proxy if you have one (otherwise the public hosts, with keys from the environment).
+`jr.py fetch` downloads the BEIR zips, `big.py prep-msmarco` builds the TREC-DL 2019 and 2020 sets, `bright.py` and `cqa.py` write the 12 BRIGHT subsets and 12 CQADupStack forums in BEIR layout
+(`uv run --with pyarrow python bright.py`). `big.py ingest|stage|drop` streams a corpus into the local blowfish (line numbers as ids, since BEIR ids can pass the 64-byte limit), saves BM25 top 100 per query and the
+candidates' texts (so the harness never loads a big corpus). `run_ds.sh <dataset> "<E5 task>" <has_dev>` does the dev opponent choice (`choose.py`), Jev collection, and the opponent's test run; `scoreboard4.py`
+and `scoreboard_multi.py bright|cqa` print the rows with paired bootstraps; `verify4.py` runs the shipped provider on a sample.

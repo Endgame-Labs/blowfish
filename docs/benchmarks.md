@@ -35599,7 +35599,37 @@ One-client id-only p50 and p90 (ms): main 6.6/10.0, 6.2/9.3, 6.1/9.3; v0.1.156 6
 
 **Cleanup.** The instance, key pair, security group, volume, and `tmp/qw1/` prefix were deleted and checked. The local `.scratch/qw1` and `target/` were removed.
 
-## Jev reranking against turbopuffer's rerankers (JR1 pilot, 2026-12-08, JR2, 2026-12-09, and JR3, 2026-12-09)
+## Jev reranking against turbopuffer's rerankers (JR1 pilot, 2026-12-08, JR2 and JR3, 2026-12-09, and JR4, 2026-12-09)
+
+### JR4: ten more benchmarks, frozen Config B (2026-12-09)
+
+JR4 ran JR3's Config B unchanged (the shipped blend, depth 50, prompt s1, the published E5 task in `rerank_by.query` on both sides) on ten more benchmarks, to look for more wins:
+DBPedia-entity, NQ, HotpotQA, FEVER, Climate-FEVER, TREC-DL 2019, TREC-DL 2020, MS MARCO dev, BRIGHT (the mean over its 12 subsets, one benchmark), and CQADupStack (the mean over 12 forums, one benchmark).
+The first stage is **blowfish BM25** for all of them (no embeddings; corpora of 4.6M to 8.8M docs loaded at 46K to 55K rows per second), the same saved top 50 goes to both sides, and the
+opponent is the dev-chosen turbopuffer reranker (voyage-3 where there is no dev split). MS MARCO dev, DL19, DL20, and BRIGHT use E5's MS MARCO instruction (BRIGHT has none of its own).
+`jev-1.14.0`; Jev at the assumed 0.10 US dollars per million input tokens. Details, instructions, dev numbers, and per-query costs are in `bench/jr/LOG.md`.
+
+| Benchmark | Queries | BM25 first stage | Jev alone | blowfish + Jev (fused) | Opponent | Opponent nDCG@10 | Fused minus opponent (95% CI) | Result | Opponent with the same fusion: fused minus it |
+|---|---|---|---|---|---|---|---|---|---|
+| DBPedia-entity | 400 | 0.2705 | 0.4060 | 0.3757 | voyage-3 | 0.4165 | -0.041 (-0.052 to -0.030) | **Loss** | -0.007 (-0.014 to +0.001), n.s. |
+| NQ | 3,452 | 0.2783 | 0.5372 | 0.5040 | voyage-3 | 0.5587 | -0.055 (-0.062 to -0.048) | **Loss** | +0.015 (+0.009 to +0.020), **Win** |
+| HotpotQA | 7,405 | 0.5833 | 0.7300 | 0.7161 | cohere v3.5 | 0.7323 | -0.016 (-0.019 to -0.013) | **Loss** | -0.002 (-0.004 to +0.001), n.s. |
+| FEVER | 6,666 | 0.5063 | 0.7812 | 0.7242 | voyage-3-lite | 0.7878 | -0.064 (-0.068 to -0.059) | **Loss** | -0.007 (-0.011 to -0.004), **Loss** |
+| Climate-FEVER | 1,535 | 0.1376 | 0.1993 | 0.1910 | voyage-3 | 0.2307 | -0.040 (-0.048 to -0.032) | **Loss** | -0.022 (-0.027 to -0.018), **Loss** |
+| TREC-DL 2019 | 43 | 0.4513 | 0.6940 | 0.6386 | voyage-3 | 0.7149 | -0.076 (-0.111 to -0.046) | **Loss** | +0.002 (-0.017 to +0.020), n.s. |
+| TREC-DL 2020 | 54 | 0.4789 | 0.6589 | 0.6463 | voyage-3 | 0.6735 | -0.027 (-0.053 to +0.001) | n.s. | +0.020 (+0.003 to +0.036), **Win** |
+| MS MARCO dev | 6,980 | 0.2191 | 0.3302 | 0.3189 | cohere v3.5 | 0.3582 | -0.039 (-0.045 to -0.034) | **Loss** | -0.019 (-0.023 to -0.015), **Loss** |
+| BRIGHT (mean of 12) | 1,384 | 0.1016 | 0.2096 | 0.1707 | voyage-3 | 0.2084 | -0.038 (-0.046 to -0.030) | **Loss** | -0.004 (-0.009 to +0.001), n.s. |
+| CQADupStack (mean of 12) | 13,145 | 0.3145 | 0.4331 | 0.4188 | voyage-3 | 0.4408 | -0.022 (-0.025 to -0.019) | **Loss** | +0.008 (+0.006 to +0.010), **Win** |
+
+MS MARCO dev on its official metric, MRR@10: first stage 0.1763, fused 0.2745, cohere v3.5 0.3147 (fused minus cohere -0.040, CI -0.047 to -0.034).
+
+**No new wins against the raw opponent: the total stays at 5 of 18 benchmarks.** Against the same-fusion opponent, three of the ten are wins (NQ, DL20, CQADupStack), six of 18 overall.
+Fused beats BM25 by 0.053 to 0.226 on every set, so the gain over BM25 is large; it does not beat the best hosted rerankers. Two causes: the 50/50 blend was set on dense candidates and
+costs Jev 0.008 to 0.057 on every one of these ten (Jev alone is above fused everywhere), and Jev alone, post hoc from the cached answers, is not significantly above the raw opponent on any of them
+(it ties on HotpotQA, DL19, DL20, and BRIGHT, and loses on the other six). So a better blend weight for BM25 candidates could make some ties, not wins.
+Jev through the shipped provider (100 NQ queries, BM25 top 50, 4 clients): p50 201 ms and p90 292 ms, 7,799 rerank tokens per query. Spend: Jev 40.09 US dollars, turbopuffer about 22.8, Fireworks 0.
+A blowfish bug turned up and was not fixed here: concurrent BM25 queries on the 5.4M-row FEVER namespace caused 49 "query worker panicked" errors at `bf-text/src/segment.rs:234` (a retry always succeeded).
 
 ### JR3: blending Jev with the first stage (2026-12-09)
 
