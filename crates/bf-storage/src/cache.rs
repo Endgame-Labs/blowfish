@@ -900,12 +900,15 @@ impl RangeReader {
             self.storage.0.cache.config.block_size as u64
         }
     }
-    /// Blocks one GET may cover. Blocks smaller than [`SPARSE_BLOCK_BYTES`] cover the bytes that
-    /// many sparse blocks do, so a read in row-sized blocks makes as many requests as the same
-    /// read did in sparse blocks.
+    /// Blocks one GET may cover. A sparse reader's blocks smaller than [`SPARSE_BLOCK_BYTES`]
+    /// cover the bytes that many sparse blocks do, so a read in row-sized blocks makes as many
+    /// requests as the same read did in sparse blocks. The configured block size is never scaled.
     fn max_coalesce_blocks(&self) -> u64 {
         let blocks = self.storage.0.cache.config.max_coalesce_blocks as u64;
-        blocks * (SPARSE_BLOCK_BYTES as u64 / self.block_size()).max(1)
+        match self.small {
+            0 => blocks,
+            small => blocks * (SPARSE_BLOCK_BYTES as u64 / u64::from(small)).max(1),
+        }
     }
     /// Logical object length, excluding the retry header.
     pub fn len(&self) -> u64 {
