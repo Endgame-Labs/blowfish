@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.159] - 2026-12-08
+
 ### Fixed
 
 - With `recall_sample_rate` set to 0, the warm graph is no longer built. Replay returns at once at that rate, so a graph could never be calibrated to serve, yet it was still built and held its memory reservation (RS1 saw 5.4 GiB). No setting.
@@ -1146,7 +1148,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.158...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.159...HEAD
+[0.1.159]: https://github.com/endgame-labs/blowfish/compare/v0.1.158...v0.1.159
 [0.1.158]: https://github.com/endgame-labs/blowfish/compare/v0.1.157...v0.1.158
 [0.1.157]: https://github.com/endgame-labs/blowfish/compare/v0.1.156...v0.1.157
 [0.1.156]: https://github.com/endgame-labs/blowfish/compare/v0.1.155...v0.1.156
