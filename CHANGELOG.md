@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A rerank's full-precision vector rows are cached in blocks the size of a row (the stored width rounded up to a power of two: 2 KiB at 1,024 dimensions of f16) instead of 16 KiB sparse blocks, through a new `RangeRead::read_batch_rows`, and a GET of such small blocks covers the bytes it covered before, so a merged range of rows makes the same requests. A server whose exact-vector tails are not staged yet (a cold start under sustained load, where the paced copy does not finish) reads those rows through the range cache, and held 3.9 GiB of 16 KiB blocks around them. On the NQ hybrid store (2.68M rows, 1,024-dimension f16, m7gd.2xlarge) a cold start's peak RSS fell from 15.16 to 13.46 GiB and its steady RSS from 14.08 to 12.34 GiB (medians of three interleaved pairs), with q/s, p90, and recall at parity (instructions per query +1.9 percent on id-only hybrid, +13 percent on dense). A server with its tails staged is unchanged. No setting.
+
 ## [0.1.160] - 2026-12-08
 
 ### Added

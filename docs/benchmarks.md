@@ -35688,3 +35688,83 @@ The case the rest rule is for is continuous saturation. `rg1_sat.py` drives 16 c
 ### Reproduce
 
 Load the store with `bench/players/pl3_hybrid.sh load` (set `BF_BIN`), then `bench/players/rg1_arm.sh NAME TAG` for each binary in `~/bin/blowfish-NAME` (needs 40 s between arms), `bench/players/rg1_report.py rg1.jsonl` for the tables, and `SAT_MAX=600 bench/players/rg1_sat.sh NAME TAG` for the saturation arm. On Ubuntu 24.04 the link needs `libclang-rt-19-dev`'s builtins (see PL2); the NumKong stub QW1 mentioned was not needed.
+
+## Round QM1: a cold server's range cache held a 16 KiB block around every vector a rerank read; row-sized blocks cut its peak and steady RSS by 1.7 GiB (warm unchanged)
+
+**Question.** RS1's heap profile ranked the live sites during a warm PL3 run: the hot-graph builder (`HotGraphBuilder::new`) 3.0 GiB, `String`s from decoded JSON `Value`s 1.24 GiB, `ValidatedVector::new` 1.09 GiB, the Vamana neighbor lists 1.01 GiB, BM25 `decode_postings` 0.99 GiB, range-cache blocks 0.56 GiB, and the compiled tier's scan and admit 0.5 and 0.4 GiB. Which of them is a copy or a charge for memory that is not held, and can peak and steady RSS fall by 1 GiB with q/s, p90, and recall at parity?
+
+**Outcome.** The sites RS1 named are not the avoidable memory. The builder's 3.0 GiB is the served graph's own SQ8 codes (no copy exists), the 4.1 GB reservation is what the finished graph holds, and the hydration strings were already cut to 0.26 GiB by RS3. The avoidable memory is in a case RS1 did not separate: **a server whose ANN exact-vector tails are not staged to local disk reads every rerank's vectors through the range cache in 16 KiB blocks, and on a cold start under load it holds 3.9 GiB of them, several times the bytes of the rows read**. Caching those reads in blocks the size of a row (the stored width, rounded up to a power of two: 2 KiB at 1,024 dimensions of f16) cuts the **cold peak RSS from 15.16 to 13.46 GiB (-1.70) and the steady RSS from 14.08 to 12.34 GiB (-1.74)**, with q/s, p90, and recall at parity over three interleaved pairs. A warm start (tails staged) never reads vectors through the range cache, so it is unchanged (8.6 GiB peak either way); I found no change that cuts the warm peak by 1 GiB (see "Warm"). It ships in Unreleased, with no new setting.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, 8 vCPU, 32 GiB, instance-store NVMe on XFS; about 4 instance-hours, everything deleted and checked afterward). Main `5eaff9f` (v0.1.160 plus the RG1 merge), release builds with `target-cpu=neoverse-v1`, and the candidate on the same source plus this change (binary mtimes checked). The NB2 hybrid store (BEIR NQ, 2,681,468 rows with title and text, loaded by `pl3_hybrid.sh load` in 265 s, then idle until the recluster finished). The server ran on CPUs 0 to 5 in a 24 GiB cgroup, the clients on CPUs 6 and 7, defaults, strong reads. Each run is one fresh server and `bench/players/qm1_drive.py`: the 1,000-query hybrid heat pass, then RG1's rule (wait until a graph is usable, none is building, and the `blowfish_graph_memory_bytes{kind="reserved"}` gauge has held still for 30 s), then at steady state the recall passes (all 3,452 test queries: hybrid nDCG@10 and recall@100 against the qrels, dense recall@10 against the exact truth), and for id-only hybrid, hydrated hybrid, and id-only dense the 1-client p50 and p90 (1,000 queries) and the 16-client q/s (2,000 queries, one discarded warm-up pass), with the server's instructions per query from `perf stat -p`. A sampler wrote `/proc/PID/status` and the cache and graph gauges every 5 s. **Peak** is `VmHWM` at the end of the run, the build included; **steady** is `VmRSS` after the graph finished and the recall passes ran. **Cold** starts with an empty cache disk; **warm** starts from a copy of a cache disk a previous server filled and staged, the same bytes every time. Cold order: base, candidate, candidate, base, base, candidate.
+
+### Where the live heap is on main (jemalloc heap profile of the warm run, graph built, 8.46 GiB live)
+
+| Site | Live GiB | What it is |
+| --- | ---: | --- |
+| `HotGraphBuilder::new` | 3.02 | the graph's SQ8 codes: 2,681,468 rows × 1,024 bytes is 2.56 GiB touched, and jemalloc's profile counts the 3.0 GiB size class the allocation rounds up to |
+| BM25 `Postings::from` | 0.72 | decoded posting blocks (the general decoded pool) |
+| `ValidatedVector::new` | 0.71 | the compiled tier's exact-vector cache |
+| range-cache blocks (`read_batch_inner` and the GET bodies) | 0.89 | the memory tier |
+| `finish_inner` flat links | 0.50 | the graph's neighbor lists as served |
+| `CompiledTier::admit` | 0.41 | the compiled tier's codes |
+| `Bits::with_mean` | 0.38 | the graph's one-bit codes |
+| `bf_text::scratch::Rows::take` | 0.27 | BM25 row accumulators kept per thread |
+| hydration `String`s (`segment::decode`) | 0.26 | RS3's per-row cache; it was 1.24 GiB in RS1 |
+
+- **The builder's 3.0 GiB is not a copy.** `HotGraphBuilder` encodes each appended f16 row straight into the SQ8 codes (the f16 rows are never retained, and the doc comment said so), so the "copies f16 vectors the exact cache already holds" hypothesis has nothing to remove. The same codes are what queries search.
+- **The finished graph's reservation is what it holds.** The construction log line reads `resident_bytes=3,780,544,536 reserved_bytes=4,097,699,405`: the reservation is the resident size plus the 1/16 margin and the per-worker bitsets, and `reserved` falls from 5.35 GiB (the build's peak estimate) to 3.82 GiB when the build ends. There is no charge for memory the graph no longer holds, so there is nothing to shrink.
+- **Hydration strings.** 0.26 GiB, and the column cache is charged for what it holds (RS3). I did not look for a double holding of 0.26 GiB.
+- **The build's transient is 1.3 GiB over the served graph** (warm peak 8.59 GiB at the swap against 7.31 steady): the build adjacency (`RwLock<Neighbors>` is 400 bytes a row, 1.0 GiB) and two flat link tables of 0.5 GiB each (the first-pass graph, which G41 serves while pass two runs, and the final one). Converting the adjacency to links in place would save 0.5 GiB of it; I did not build it because 0.5 GiB is under the bar.
+
+### The cold case: 3.9 GiB of 16 KiB blocks around vectors
+
+On a settled store a cold server starts with no staged tails, and `finish_tier` copies them paced behind queries (a background read yields while a foreground read is in flight). Under the saturating load of this harness the copy does not finish: whenever I read `blowfish_ann_staging_total` (3.5 to 8 minutes into a run) it showed `ready` once and never `companions` or `exact`, and the released-bytes counter stood at 0.08 to 0.14 GiB, so `release_cached` (RS2) never had the tails to release for. Every IVF-era rerank (and the graph's reranks later) then read its candidates' vectors through `ObjectReader::read_batch_sparse`, which caches 16 KiB blocks, and IVF reranks often read whole clusters (when a third of a cluster's rows are candidates, `rerank_with_norms` reads the cluster's whole vector range). A trace of the memory tier (a temporary thread grouping the cache's entries by object and block size, not kept) found **all of it in `ann.*.bfa` slab objects at `small=16384`** (the twelve largest groups it printed, each one slab file, held 0.12 to 0.24 GiB; the gauge read 3.9 GiB in all, flat from 60 s on). The memory tier is 3.9 GiB on a cold server and 0.4 GiB on a warm one, where `local_ann::read` serves the same reads from staged files.
+
+| Cold, base, run 1 | RSS GiB | Range cache memory tier GiB |
+| --- | ---: | ---: |
+| 60 s in (the heat pass is over, no graph yet) | 9.31 | 3.88 |
+| 180 s (the graph is building) | 13.26 | 3.88 |
+| 481 s (the graph is done; 14.43 was the peak at the swap) | 13.13 | 3.95 |
+| 722 s (after the hydrated pass; the run's peak) | 15.16 | 4.75 |
+
+### What ships
+
+`RangeRead::read_batch_rows(ranges, unit)` (default: `read_batch_sparse`), which `Index::read_vectors` calls with the stored row width (`dims × vector width`). `ObjectReader::read_batch_rows` caches blocks of `unit` rounded up to a power of two (a row spans at most two of them, and `sparse()` keeps its 512-byte floor). Blocks smaller than `SPARSE_BLOCK_BYTES` (16 KiB, the sparse reader's block) make a GET cover as many blocks as it covers sparse blocks, so a merged range of rows (the 64 KiB read gap) makes the requests it made before; a first version without that made 16 and 45 requests in the segment-count test where main makes 12 and 35. The constant is the existing 16 KiB default (and `BF_SPARSE_BLOCK_BYTES` still sets it for document columns); the row block is derived from the stored width, and nothing is configurable. Tests: a rerank reads rows of the stored width (`bf-vector/tests/rerank_rows.rs`), a row read caches at most two 2 KiB blocks and a sparse read 16 KiB (`bf-engine`, `segment_prefetch_tests.rs`), and small blocks coalesce to the same GET span (`bf-storage/tests/cache.rs`).
+
+### Cold, three interleaved pairs (base, candidate, candidate, base, base, candidate)
+
+| Run | Peak GiB | Steady GiB | Hybrid id q/s | p90 ms | Hydrated q/s | p90 ms | Dense q/s | p90 ms | Minstr/query (id, hydrated, dense) | nDCG@10 | Recall@100 | Dense recall@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| base 1 | 15.16 | 14.16 | 391.8 | 9.8 | 236.3 | 10.1 | 3,150.5 | 1.6 | 47.5, 126.4, 3.9 | 0.5160 | 0.9405 | 0.9841 |
+| candidate 1 | 13.42 | 12.34 | 384.6 | 9.4 | 242.6 | 10.0 | 3,147.0 | 1.6 | 48.3, 127.0, 4.2 | 0.5163 | 0.9410 | 0.9837 |
+| candidate 2 | 13.46 | 12.38 | 369.1 | 10.6 | 232.8 | 10.0 | 2,782.1 | 1.8 | 48.6, 127.2, 4.1 | 0.5166 | 0.9411 | 0.9840 |
+| base 2 | 15.17 | 14.08 | 391.8 | 10.1 | 233.0 | 10.1 | 3,256.6 | 1.6 | 47.5, 126.4, 3.7 | 0.5168 | 0.9423 | 0.9831 |
+| base 3 | 15.09 | 14.05 | 401.4 | 9.4 | 234.8 | 10.0 | 3,136.0 | 1.5 | 47.3, 126.3, 3.7 | 0.5145 | 0.9404 | 0.9827 |
+| candidate 3 | 13.50 | 12.34 | 407.6 | 9.1 | 244.0 | 9.6 | 3,050.7 | 1.6 | 48.4, 127.4, 4.3 | 0.5161 | 0.9409 | 0.9833 |
+| **median, base** | **15.16** | **14.08** | 391.8 | 9.8 | 234.8 | 10.1 | 3,150.5 | 1.6 | 47.5, 126.4, 3.7 | 0.5160 | 0.9405 | 0.9831 |
+| **median, candidate** | **13.46** | **12.34** | 384.6 | 9.4 | 242.6 | 10.0 | 3,050.7 | 1.6 | 48.4, 127.2, 4.2 | 0.5163 | 0.9410 | 0.9837 |
+
+- **Memory: -1.70 GiB peak (-11 percent), -1.74 GiB steady (-12 percent)**, with every candidate run below every base run (13.42 to 13.50 against 15.09 to 15.17). The peak is the end of the hydrated pass in both arms (base 14.43 GiB at the graph's swap, then 15.16; candidate 12.86, then 13.42), so the saving is in the steady part, not the build.
+- **Speed is at parity.** Id-only hybrid is 384.6 against 391.8 q/s (-1.8 percent; base runs spread 391.8 to 401.4, candidate 369.1 to 407.6), hydrated +3.3 percent (233.0 to 236.3 base, 232.8 to 244.0 candidate), dense -3.2 percent (base 3,136 to 3,257, candidate 2,782 to 3,147). p90 is 9.4 against 9.8, 10.0 against 10.1, and 1.6 against 1.6 ms. **Recall is unchanged** (nDCG@10 0.516, recall@100 0.941, dense recall@10 0.983 to 0.984 in both arms).
+- **The CPU cost is small and visible only in instructions.** Per query the candidate runs 1.9 percent more instructions on id-only hybrid (47.5 to 48.4 M), 0.6 percent more hydrated, and 13.5 percent more on dense (3.7 to 4.2 M, of about 2.2 ms of CPU a query): a row spans two 2 KiB blocks, so a rerank does about twice the block lookups. The dense q/s median is 3 percent lower, inside the base spread (7 percent).
+
+### Warm: no change, and no 1 GiB to take
+
+With the tails staged, `local_ann::read` serves a rerank's vectors from the local files, so the candidate never reaches the row path: the warm control reads 8.59 GiB peak, 7.31 steady on main and 8.64 and 7.37 on the first candidate build (one run each; id-only 369.4 and 390.6 q/s, p90 8.8 and 9.4 ms, dense 2,806 and 2,752 q/s, recall identical). The warm peak is the build's swap (8.59 GiB), 1.3 GiB over the steady graph, and it ends within 0.2 GiB of that after the hydrated pass. I found no change that lowers the warm peak by 1 GiB: the largest warm structures are the graph itself (3.6 GiB), the caches at their budgets (decoded postings 0.72, exact vectors 0.71, range blocks 0.89, compiled codes 0.41, scratch 0.27), and the build transient above.
+
+### Leads, measured but not coded
+
+- **The compiled tier is dead weight once a graph serves.** In the cold runs `blowfish_ann_compiled_queries_total` stopped at 7,825 and `blowfish_warm_exact_lookups_total{result="hit"}` at 3,094,977 from the moment the graph became usable, across about 20,000 queries after it (the 16-client hybrid and dense passes). The compiled tier's heap is `ValidatedVector` 0.71 plus `CompiledTier::admit` 0.41 plus about 0.10 GiB, **about 1.2 GiB steady** on both cold and warm. It could be released when a tier's graph becomes usable (the decoded cache has `remove_if`, and `WarmTier::for_tier` would have to stay off while that graph serves); it does not lower the peak, which is the build's swap. A fallback query (a declined graph) would then take the plain IVF path until the graph returns, so this needs its own paired round.
+- **The cold-start tails never publish under saturation**, so the memory tier carries the staged-tail workload. Letting the exact copy make progress against a busy foreground (one background GET always allowed is already the rule; it did not finish in 13 minutes) would give a cold server the warm server's 0.4 GiB tier. RS4 saw the tails publish 81 s after the first vector query on its idle-between-shapes PL3 harness, so this is a saturation case.
+- **The harness gap:** `rg1_drive.wait_graph` takes a `burst` argument and never uses it, so the graph builds in RG1's and this round's runs while the server is idle after the heat pass. That is why the first-pass graph was never calibrated before the second pass ended here.
+
+### Caveats
+
+- One box, one store, three cold pairs, one warm pair (and the warm candidate was the build before the GET-span change, which the warm path does not reach). Dense q/s moves 7 percent between identical base runs.
+- Cold means an empty cache disk at an already settled store. The first cold start after a load differs: its three compactions and the stage publish at 65 s released the tier (peak 10.1 GiB in a profile-build run); I measured that case once and did not pair it.
+- The memory-tier trace and the heap profiles were one run each, on a heap-profile build whose own q/s I did not use.
+- The saving applies when the tails are not staged: on a server that has staged them (or a store whose cache disk has less than about 19 GiB free, where RS4 saw them partly declined), it is what the blocks hold until the stage publishes.
+
+### Reproduce
+
+Load the store with `bench/players/pl3_hybrid.sh load` and copy a warmed cache disk to `/mnt/nvme/cache-warm-seed`, then `bench/players/qm1_arm.sh NAME TAG cold|warm` for each binary in `~/bin/blowfish-NAME` (40 s between arms; `HEAP=1` for jemalloc dumps from a `heap-profile` build), and `python3 bench/players/qm1_report.py qm1.jsonl` for the table. `bench/players/qm1_drive.py` is the per-run driver.
