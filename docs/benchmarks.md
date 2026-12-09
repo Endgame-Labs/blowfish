@@ -35598,3 +35598,19 @@ One-client id-only p50 and p90 (ms): main 6.6/10.0, 6.2/9.3, 6.1/9.3; v0.1.156 6
 - **The price is on one side of the RSS:** main peaks at half the memory (6.5 against 13.7 GiB). I did not separate how much of the q/s gap that costs.
 
 **Cleanup.** The instance, key pair, security group, volume, and `tmp/qw1/` prefix were deleted and checked. The local `.scratch/qw1` and `target/` were removed.
+
+## Jev reranking against turbopuffer's rerankers (JR1 pilot, 2026-12-08)
+
+Same 100 dense first-stage candidates per query, reranked on blowfish with the `jev` provider and on turbopuffer with its
+best off-the-shelf reranker (`zeroentropy/zerank-2`, picked on dev). Official BEIR test splits, nDCG@10, one run each of a
+config frozen on dev.
+
+| Benchmark | First stage | blowfish + Jev | turbopuffer zerank-2 |
+|---|---|---|---|
+| SciFact (300 queries) | 0.7887 | **0.8238** | 0.8027 |
+| NFCorpus (323 queries) | 0.4094 | **0.4407** | 0.4370 (difference not significant) |
+
+Rerank latency p50 is about 200 ms for Jev (p90 about 1.2 s) and about 520 ms for zerank-2 (p90 about 0.6 s). Cost per
+query is about $0.004 for Jev at an assumed $0.10 per M tokens (its price is not published) and about $0.001 for zerank-2.
+Method, every config, and the dev tuning are in [bench/jr/LOG.md](../bench/jr/LOG.md), and the harness is in
+[bench/jr](../bench/jr/README.md).

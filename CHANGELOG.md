@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Added
+
+- A `jev` model provider for `rerank_by`: TypeSafe's System One API (`POST {base_url}/v1/systemone`) asked one yes/no question per candidate, scored by the probability of yes. Candidates are packed into requests from the model's `max_input_tokens` (each cut to a quarter of the budget, packed until the estimated tokens reach the limit), so the fixed prompt is paid once per batch and `batch_size` only caps it. One optional field, `instructions`, sets the question. See [models](docs/models.md).
+
 ## [0.1.159] - 2026-12-08
 
 ### Fixed

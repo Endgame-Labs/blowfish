@@ -1,0 +1,9 @@
+[project]
+name = "jr"
+version = "0.1.0"
+description = "Jev reranking on blowfish versus turbopuffer's hosted rerankers, on BEIR"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2", "httpx>=0.28", "pytrec-eval-terrier>=0.5.7"]
+
+[tool.uv]
+package = false

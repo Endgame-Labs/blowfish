@@ -9,6 +9,9 @@
 //!   `results[{index, relevance_score}]`, spoken by llama.cpp's `--reranking`, vLLM, TEI, Jina,
 //!   Cohere, and Voyage.
 //!
+//! - `jev`: TypeSafe System One, `POST {base_url}/v1/systemone`; one yes/no question per candidate,
+//!   scored by the probability of yes, with candidates packed per request from the context limit.
+//!
 //! Calls share a bounded per-model concurrency pool and retry on 429 and 5xx. Nothing is cached
 //! across writes; query embeddings use a small in-memory LRU.
 #[cfg(feature = "local-models")]
@@ -32,6 +35,9 @@ pub enum Provider {
     OpenaiEmbeddings,
     /// Cohere/Jina-style `/v1/rerank`.
     Rerank,
+    /// TypeSafe System One (`POST {base_url}/v1/systemone`): Jev answers one yes/no question per
+    /// candidate, and the probability of yes is the score.
+    Jev,
     /// A GGUF model run in-process through llama.cpp (cargo feature `local-models`). Set `task`.
     Local,
 }
@@ -116,12 +122,16 @@ pub struct ModelConfig {
     /// HTTP providers: endpoint path override, for example `/rerank` or `/embed`.
     #[serde(default)]
     pub endpoint_path: Option<String>,
+    /// `jev` only: the yes/no question asked about each candidate. The query is sent as
+    /// `state.query` and the candidate as `state.documents.<key>`.
+    #[serde(default)]
+    pub instructions: Option<String>,
 }
 impl ModelConfig {
     fn kind(&self) -> Option<Task> {
         match self.provider {
             Provider::OpenaiEmbeddings => Some(Task::Embedding),
-            Provider::Rerank => Some(Task::Rerank),
+            Provider::Rerank | Provider::Jev => Some(Task::Rerank),
             Provider::Local => self.task,
         }
     }
@@ -482,11 +492,94 @@ impl Models {
             .iter()
             .map(|d| format!("{}{}", e.config.document_prefix, truncate(d, doc_budget)))
             .collect();
+        if e.config.provider == Provider::Jev {
+            return self.rerank_jev(e, model, &q, &docs, budget).await;
+        }
         let batch = e.config.batch_size.unwrap_or(64);
         let starts: Vec<usize> = (0..docs.len()).step_by(batch).collect();
         let calls = starts.iter().map(|&s| {
             let slice = &docs[s..(s + batch).min(docs.len())];
             self.rerank_batch(e, model, &q, slice)
+        });
+        let mut out = Reranked::default();
+        for r in futures::future::join_all(calls).await {
+            let r = r?;
+            out.scores.extend(r.scores);
+            out.tokens += r.tokens;
+        }
+        Ok(out)
+    }
+
+    /// Jev: one request per packed batch of candidates, one `noul` question per candidate.
+    ///
+    /// Batch size is derived from the context limit (`max_input_tokens`): each candidate is cut to
+    /// a quarter of the budget, then candidates are packed in order until the estimated tokens of
+    /// the query, the candidates, and one question per candidate would pass the limit.
+    /// `batch_size`, when set, caps candidates per request.
+    async fn rerank_jev(
+        &self,
+        e: &Entry,
+        model: &str,
+        query: &str,
+        docs: &[String],
+        budget_chars: usize,
+    ) -> Result<Reranked, ApiError> {
+        let question = e
+            .config
+            .instructions
+            .as_deref()
+            .unwrap_or(JEV_DEFAULT_QUESTION);
+        let per_doc_cap = budget_chars / 4;
+        let docs: Vec<&str> = docs.iter().map(|d| truncate(d, per_doc_cap)).collect();
+        let cost = |d: &str| (d.len() + question.len()).div_ceil(CHARS_PER_TOKEN) + JEV_KEY_TOKENS;
+        let limit = e.config.max_input_tokens;
+        let cap = e.config.batch_size.unwrap_or(usize::MAX);
+        let mut batches: Vec<std::ops::Range<usize>> = vec![];
+        let (mut start, mut used) = (0, query.len().div_ceil(CHARS_PER_TOKEN));
+        for (i, d) in docs.iter().enumerate() {
+            let c = cost(d);
+            if i > start && (used + c > limit || i - start >= cap) {
+                batches.push(start..i);
+                (start, used) = (i, query.len().div_ceil(CHARS_PER_TOKEN));
+            }
+            used += c;
+        }
+        batches.push(start..docs.len());
+        let calls = batches.into_iter().map(|r| {
+            let slice = &docs[r];
+            async move {
+                let documents: serde_json::Map<String, Value> = slice
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (format!("d{i}"), json!(d)))
+                    .collect();
+                let questions: serde_json::Map<String, Value> = (0..slice.len())
+                    .map(|i| {
+                        (
+                            format!("d{i}"),
+                            json!({"type": "noul", "instructions": format!("{question} (document d{i})")}),
+                        )
+                    })
+                    .collect();
+                let body = json!({
+                    "model": e.config.model.as_deref().unwrap_or(model),
+                    "state": {"query": query, "documents": documents},
+                    "questions": questions,
+                });
+                let reply = self.post(e, model, "/v1/systemone", &body).await?;
+                let mut scores = Vec::with_capacity(slice.len());
+                for i in 0..slice.len() {
+                    match reply["answers"][format!("d{i}")]["noul"].as_f64() {
+                        Some(s) if s.is_finite() => scores.push(s as f32),
+                        _ => return Err(provider_error(model, "response omitted some documents")),
+                    }
+                }
+                let tokens = reply["usage"]["input_tokens"].as_u64().unwrap_or_else(|| {
+                    estimate_tokens(&[query.to_string()])
+                        + slice.iter().map(|d| cost(d) as u64).sum::<u64>()
+                });
+                Ok(Reranked { scores, tokens })
+            }
         });
         let mut out = Reranked::default();
         for r in futures::future::join_all(calls).await {
@@ -640,6 +733,10 @@ impl Models {
 }
 
 const CHARS_PER_TOKEN: usize = 3;
+/// The question Jev answers about each candidate when `instructions` is not set.
+const JEV_DEFAULT_QUESTION: &str = "Is this document relevant to the query?";
+/// Estimated tokens of JSON framing per candidate (its document key and its question key).
+const JEV_KEY_TOKENS: usize = 16;
 
 fn allowed_list(native: usize, allowed: &[usize]) -> String {
     let mut all: Vec<usize> = std::iter::once(native)
