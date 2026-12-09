@@ -35838,3 +35838,63 @@ With the tails staged, `local_ann::read` serves a rerank's vectors from the loca
 ### Reproduce
 
 Load the store with `bench/players/pl3_hybrid.sh load` and copy a warmed cache disk to `/mnt/nvme/cache-warm-seed`, then `bench/players/qm1_arm.sh NAME TAG cold|warm` for each binary in `~/bin/blowfish-NAME` (40 s between arms; `HEAP=1` for jemalloc dumps from a `heap-profile` build), and `python3 bench/players/qm1_report.py qm1.jsonl` for the table. `bench/players/qm1_drive.py` is the per-run driver. The runs behind these tables are in `bench/players/results/qm1/qm1.jsonl`; the `c1` rows are the first build of the change, without the GET-span scaling (cold 13.40 GiB peak, 12.28 steady, 375.7 / 238.6 / 2,693.8 q/s; warm 8.64 and 7.37).
+
+## Round QM2: a graph that serves makes its compiled tier dead weight; releasing it cut steady RSS by 1.7 GiB cold and 1.3 GiB warm (peak is the build, and does not move)
+
+**Question.** QM1 measured that once a tier's graph is usable the compiled tier (`WarmTier`: the codes and the validated exact-vector cache, 1.64 GiB charged to the view pool on this store) is never used again, and that the warm peak (8.6 GiB) is the build's swap. Can the tier's memory be released while a graph serves, and the swap's transient shrunk, with q/s, p90, and recall at parity?
+
+**Outcome.** The release ships (no setting). Over two interleaved pairs per start, **steady RSS fell from 8.68 to 6.98 GiB cold (-1.70) and from 7.63 to 6.30 GiB warm (-1.33)**, with every candidate run below every base run, and q/s, p90, and recall at parity. **The peak does not move**: warm 9.01 to 8.77 GiB (-0.24, inside the base spread of 8.77 to 9.26), cold two pairs that disagree (-3.13 and +0.17 GiB). The build's peak happens while the tier is still held, because the graph becomes usable only when the build finishes. I did not build the swap change (below). I did **not** produce a graph decline or rebuild, so the fallback path's latency in a gap is **unmeasured**.
+
+**What ships.**
+- `DecodedCache::remove_view` and `WarmTier::release(key)` drop a tier's resident view. The view's reservation keeps its charge until the last query holding it finishes (as for any retired view), and the view's admission sightings are removed with it.
+- `warm_graph::serving(state, attribute, set)`: a graph is ready for the tier, calibrated usable, and the memory is not overcommitted (`available` without a query's `k` and vector).
+- In `ann::from_slabs`, when the graph serves the tier, the tier is released and no compiled tier is admitted for it. When the graph stops serving (declined, overcommitted, or a rebuild that leaves the tier without a ready graph), a query takes the plain IVF path, and its two fresh sightings (the existing admission rule) build the tier again. Unit tests cover the release (the charge ends with the last holder, and a released tier is built only after two new sightings).
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64; 4.46 instance-hours; the instance, key pair, security group, volumes, and `tmp/qm2` prefix deleted and checked afterward). Base is main `2c595b0`, candidate is `86a5dfd`, both release builds with `target-cpu=neoverse-v1` (binary mtimes checked). The NB2 hybrid store (BEIR NQ, 2,681,468 rows, loaded in 242 s), the QM1 server and driver (`bench/players/qm1_arm.sh`, `qm1_drive.py`): defaults, CPUs 0 to 5 in a 24 GiB cgroup, clients on 6 and 7, RG1's rule for "graph built" (usable, none building, the reserved gauge unchanged for 30 s), recall passes over all 3,452 test queries, then id-only hybrid, hydrated hybrid, and dense. Cold starts with an empty cache disk, warm from a copy of a disk a previous server filled and staged. Order per start: base, candidate, candidate, base. **Two pairs per start, not three**: with the harness fix below a run takes 20 to 24 minutes (the graph builds under load), and six pairs would not fit the 5-instance-hour cap.
+
+**The harness change.** `rg1_drive.wait_graph` now drives the burst it is given (3 s of the 16-client hybrid load per poll) instead of sleeping, so the graph builds under the traffic the timed passes see. Before, the server sat idle during the build (QM1's runs). It changes the comparison in three ways: a run's graph wait is about 1,000 s; **the compiled tier serves queries during the build** (`blowfish_ann_compiled_queries_total` reached 134,752 to 153,000 by the end, where QM1 saw it stop at 7,825), so releasing it costs nothing it was giving; and both arms' steady RSS are lower than QM1's cold 14.1 GiB (8.68 GiB here on main, which includes QM1's row blocks). I did not isolate why the cold base is lower than QM1's; it is the same binary lineage and store, with the build now overlapping load.
+
+### Two pairs per start
+
+| Run | Peak GiB | Steady GiB | Hybrid id q/s | p90 ms | Hydrated q/s | p90 ms | Dense q/s | p90 ms | Minstr/query (id, hydrated, dense) | nDCG@10 | Recall@100 | Dense recall@10 | Graph wait s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| cold-base-1 | 12.47 | 8.83 | 366.4 | 9.9 | 226.0 | 10.6 | 2,803.6 | 1.8 | 52.0, 131.0, 5.3 | 0.5151 | 0.9407 | 0.9846 | 1057 |
+| cold-cand-2 | 9.34 | 6.74 | 380.4 | 9.3 | 221.9 | 10.5 | 2,688.8 | 2.0 | 51.7, 130.8, 5.4 | 0.5170 | 0.9420 | 0.9850 | 1067 |
+| cold-cand-3 | 10.16 | 7.22 | 363.3 | 9.7 | 235.5 | 9.6 | 2,738.4 | 1.8 | 51.7, 131.7, 5.6 | 0.5164 | 0.9416 | 0.9843 | 1023 |
+| cold-base-4 | 9.99 | 8.53 | 405.1 | 9.8 | 239.2 | 9.4 | 2,819.6 | 1.7 | 51.8, 131.1, 5.6 | 0.5176 | 0.9407 | 0.9838 | 998 |
+| **median cold base** | 11.23 | 8.68 | 385.8 | 9.85 | 232.6 | 10.0 | 2,811.6 | 1.75 | 51.9, 131.1, 5.4 | 0.5163 | 0.9407 | 0.9842 | 1027 |
+| **median cold candidate** | 9.75 | 6.98 | 371.9 | 9.5 | 228.7 | 10.05 | 2,713.6 | 1.9 | 51.7, 131.2, 5.5 | 0.5167 | 0.9418 | 0.9847 | 1045 |
+| warm-base-5 | 8.77 | 7.45 | 388.8 | 9.5 | 236.2 | 9.6 | 2,757.4 | 2.0 | 51.7, 130.9, 5.1 | 0.5178 | 0.9417 | 0.9847 | 921 |
+| warm-cand-6 | 8.71 | 6.37 | 408.0 | 9.0 | 240.1 | 9.3 | 2,977.2 | 1.7 | 51.5, 131.1, 5.3 | 0.5164 | 0.9414 | 0.9840 | 1051 |
+| warm-cand-7 | 8.84 | 6.24 | 374.0 | 10.2 | 225.7 | 10.1 | 2,665.1 | 2.1 | 51.9, 131.5, 5.6 | 0.5175 | 0.9422 | 0.9846 | 925 |
+| warm-base-8 | 9.26 | 7.82 | 367.2 | 9.8 | 218.6 | 10.3 | 2,641.9 | 2.1 | 52.5, 131.3, 5.5 | 0.5169 | 0.9412 | 0.9842 | 979 |
+| **median warm base** | 9.01 | 7.63 | 378.0 | 9.65 | 227.4 | 9.95 | 2,699.7 | 2.05 | 52.1, 131.1, 5.3 | 0.5173 | 0.9415 | 0.9845 | 950 |
+| **median warm candidate** | 8.77 | 6.30 | 391.0 | 9.6 | 232.9 | 9.7 | 2,821.1 | 1.9 | 51.7, 131.3, 5.4 | 0.5170 | 0.9418 | 0.9843 | 988 |
+
+- **Steady RSS** (after the recall passes): cold base 8.83 and 8.53, candidate 6.74 and 7.22; warm base 7.45 and 7.82, candidate 6.37 and 6.24. The view pool read 1.64 GiB on the base through the whole run and 0 on the candidate after the graph became usable (`decoded_cache_bytes{pool="views"}`), and the exact-vector cache's `blowfish_warm_exact_bytes` read 0.83 GiB on the cold base run I checked and 3 MB on the warm candidate run. The steady saving (1.3 to 1.7 GiB) is larger than the 1.2 GiB heap QM1 attributed (I did not separate what else came back with it).
+- **Peak** is the build: RSS rose to 8.5 GiB (warm) or 9.5 GiB (cold) while the view pool held 1.64 GiB and the graph's reservation was 5.35 GiB (the build's estimate), then fell at the swap when the graph became usable (reservation 5.35 to 3.83 GiB). The tier is released at that moment, after the peak. The two cold peaks that differ most are the first base run (12.47 GiB) and the rest (9.3 to 10.2 GiB), so the cold peak comparison is noise. The tier cannot be released earlier without giving up the queries it serves during the build.
+- **Speed and recall are at parity.** Id-only hybrid cold 371.9 against 385.8 q/s (-3.6 percent; base 366.4 to 405.1, candidate 363.3 to 380.4) and warm 391.0 against 378.0 (+3.4 percent; 367.2 to 388.8 against 374.0 to 408.0), hydrated 228.7 against 232.6 cold and 232.9 against 227.4 warm, dense 2,714 against 2,812 cold (-3.5 percent) and 2,821 against 2,700 warm (+4.5 percent). p90 is 9.5 against 9.85 and 9.6 against 9.65 ms (hybrid id), and 1.9 against 1.75 and 1.9 against 2.05 ms (dense). Instructions per query are unchanged (51.7 against 51.9 and 52.1 M id-only, 131 M hydrated, 5.4 M dense), so the dense path does the same work with the tier gone. Two identical base runs differ by 4 to 10 percent in q/s, wider than any gap here. nDCG@10 is 0.516 to 0.518, recall@100 0.941 to 0.942, and dense recall@10 0.984 to 0.985 in every run.
+- **Dense queries no longer run inline on the HTTP reactor once the tier is released** (`inline_plan` requires a resident tier), and dense q/s and p90 did not change, so the inline path was not what the dense graph queries needed.
+
+### The fallback: not measured
+
+I re-upserted the first 130,000 rows (4.8 percent of the store, over the auto-recluster's 4 percent delta share) into a copy of the store (`bench/players/qm2_fallback.py`, `qm2_fb_arm.sh`) on a server whose graph had served and whose tier had been released, with one client running dense queries throughout. Twice (the second time with the run lasting 15 minutes after the upsert), the upsert finished in about 30 s and **no graph stopped serving and no tier was rebuilt**: dense p50 and p90 stayed at 1.5 and 1.8 ms, `warm_tier_builds_total` stayed at 2,158, the compiled-query counter at 152,726, and the view pool at 0, with RSS 6.65 to 6.80 GiB. I have no run in which the graph stopped serving, so **what a query costs in the gap is unmeasured here**; the release and the re-admission are covered by unit tests only. A graph that returns reuses the same release on its next served query. The runs are in `bench/players/results/qm2/` (`qm2-fallback.jsonl` and `qm2-fallback-try1.jsonl`, whose first try ended at 90 s by its own stopping rule).
+
+### The swap (not built)
+
+The build's transient (1.3 GiB over the served graph, QM1) is the adjacency (`RwLock<Neighbors>`, 400 bytes a row, 1.0 GiB) plus two 0.5 GiB flat link tables. Converting the adjacency to links in place would save at most 0.5 GiB of the peak, below the 1 GiB bar and unmeasurable beside the 0.5 GiB run-to-run spread of the warm peak, and the peak above is a build that holds the tier for its queries, so I left it.
+
+### Leads, measured but not coded
+
+- **The compiled tier is rebuilt about 2,100 times while the graph builds under load** (`blowfish_warm_tier_builds_total` 2,125 to 2,158 by graph done, and 16,846 to 21,493 `warm_declined_total`): the view pool's reservation churns while the builder's reservation (5.35 GiB) crowds it. I did not measure what that costs the foreground during the build.
+- **The cold peak's first-run outlier** (12.47 GiB against 9.3 to 10.2 GiB on the other cold runs, base and candidate) is one run; I did not find its cause.
+
+### Caveats
+
+- Two pairs per start, one box, one store, and the order base, candidate, candidate, base. Dense q/s moves 4 to 10 percent between identical runs.
+- The harness change makes these runs incomparable with QM1's and RG1's cold and warm RSS.
+- The fallback is not measured (above).
+
+### Reproduce
+
+Load the store with `bench/players/pl3_hybrid.sh load`, fill and stage a cache disk (a server run over the dense queries until `blowfish_ann_staging_total{outcome="exact"}` appears) and copy it to `/mnt/nvme/cache-warm-seed`, then `bench/players/qm1_arm.sh NAME TAG cold|warm` per binary and `python3 bench/players/qm1_report.py qm2.jsonl`. The runs are in `bench/players/results/qm2/qm2.jsonl`.

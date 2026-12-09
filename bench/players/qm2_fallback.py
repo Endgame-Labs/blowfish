@@ -5,8 +5,7 @@ Heats the server, waits for a finished graph (driving the 16-client burst, as qm
 dense id-only queries continuously while a second process re-upserts the first 130,000 rows (about 4.8 percent of the
 store, over the auto-recluster's delta share, so a delta tier and a new graph follow). Every 5 s a window of the client's
 latencies and the server's state is written to the timeline: RSS, whether a graph is usable or building, the compiled-tier
-counters, and the compiled tier's bytes. The run ends 90 s after a graph is usable again with none building, or after 30
-minutes. Run from bench/hybrid, against a copy of the store (it writes).
+counters, and the compiled tier's bytes. The run ends 90 s after a graph serves again following a gap, or 15 minutes after the upsert started. Run from bench/hybrid, against a copy of the store (it writes).
 """
 import argparse
 import json
@@ -68,7 +67,7 @@ def main():
     for p in dense[:500]:
         client.run(p)
     start, window, lat, timeline, i = time.time(), time.time(), [], [], 0
-    writer, ready_since = None, None
+    writer, ready_since, gap = None, None, False
     while True:
         now = time.time()
         if writer is None and now - start >= 30:
@@ -89,11 +88,14 @@ def main():
             timeline.append(row)
             print(a.label, json.dumps(row), flush=True)
             lat, window = [], time.time()
-            done = writer is not None and writer.poll() is not None and g["usable"] and not g["building"]
-            ready_since = (ready_since or time.time()) if done else None
+            # A gap is any sample with a graph building or none usable. The run ends 90 s after a graph serves again
+            # following a gap, or 15 minutes after the upsert started (the gap may not come: the rows may not rebuild).
+            gap = gap or (writer is not None and (g["building"] or not g["usable"]))
+            serving = gap and g["usable"] and not g["building"]
+            ready_since = (ready_since or time.time()) if serving else None
             if ready_since and time.time() - ready_since >= 90:
                 break
-            if time.time() - start > 1800:
+            if writer is not None and time.time() - start > res["upsert_started_s"] + 900:
                 break
     res["timeline"] = timeline
     res["mem_end"] = mem(a.pid)

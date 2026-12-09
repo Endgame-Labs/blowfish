@@ -1172,6 +1172,22 @@ mod tests {
         assert_eq!(bulk.cache.policy().max_capacity(), Some(code_bytes));
         assert!(bulk.wide.get().is_none());
         assert_eq!(roomy.0.read_cache.view_bytes(), reservation + code_bytes);
+        // Releasing the tier (a graph serves its queries) frees its charge once the last query
+        // holding it is done, and restarts admission: the plain path sees two fresh queries
+        // before a tier is built again.
+        drop(isolated);
+        read_cache::scope(
+            read_cache::ReadContext::new(roomy.0.read_cache.clone()),
+            async {
+                assert!(WarmTier::release(key));
+                assert!(!WarmTier::release(key), "nothing is left to release");
+                assert!(read_cache::get_view::<WarmTier>(key).is_none());
+                assert_eq!(roomy.0.read_cache.view_bytes(), 0);
+                assert!(WarmTier::for_tier("vector", key, sized.clone()).is_none());
+                assert!(WarmTier::for_tier("vector", key, sized.clone()).is_some());
+            },
+        )
+        .await;
         // A varied small working set must stay compiled when all exact rows fit. A
         // code-sized vector cache loses these rows between queries, despite ample budget.
         // Keep zero-vector/all-tie queries in the correctness checks above: their
