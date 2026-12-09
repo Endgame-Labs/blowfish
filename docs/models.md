@@ -169,7 +169,7 @@ score, then blends that score with the candidate's first-stage position (next pa
 about 380.
 
 **The score is blended with the first-stage order, half and half.** Jev alone throws away what the first stage knew, and
-the two are different signals. `rerank_by` hands the model the candidates in first-stage order, so a candidate at position
+the two are different signals. `rerank_by` hands the model the candidates in first-stage order (for a `multi_query`, the merged candidates are ordered by RRF over their subquery ranks with `rank_constant` 60, the `RRF` default, so each retriever's best hits lead the list and the position means first-stage rank for single and multi queries alike), so a candidate at position
 `i` of `n` gets a second score of `1 - i / (n - 1)`, and the `$dist` returned is the plain average of that and Jev's
 probability. This is an ensemble, not a tie-break: Jev's answers (rounded to two decimals) are tied for only about 2 of a
 query's top 10 candidates, and breaking those ties by first-stage rank gained 0.004 nDCG@10 on dev where the blend gained 0.04.
@@ -177,6 +177,10 @@ There is no weight to set: on four dev sets (SciFact, NFCorpus, FiQA, and Quora,
 (0.680), a weight of 0.3 or 0.4 on Jev scored within 0.004 of that, and 0.6 scored 0.007 lower. The blend is the same for
 `n` of 20, 30, or 50. One candidate keeps Jev's own score. On those dev sets it lifted mean nDCG@10 from 0.642 (Jev alone)
 to 0.680 (the first stage alone: 0.645); see `bench/jr/LOG.md` (JR3). The blend cannot repair a poor first stage.
+
+**A task description in `rerank_by.query` is the caller's choice.** The query is sent to Jev as written, so a caller may put
+a task instruction in it, such as the published E5 BEIR instructions (ArguAna: "Given a claim, find documents that refute
+the claim"). JR3 measured that helping on ArguAna. It is not a setting, and blowfish never adds one.
 
 **Batch size is derived, not set.** A request costs about 291 tokens of fixed framing (measured against the API),
 plus the query, plus for each candidate its text, its question, and 24 tokens of keys (the keys and the

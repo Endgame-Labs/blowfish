@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- A `multi_query` with a model `rerank_by` now hands the provider its candidates in RRF order over the subquery ranks (`rank_constant` 60, the same code as the `RRF` `rerank_by`), instead of subquery results concatenated. The `jev` blend's position signal therefore means first-stage rank for multi queries too; before, a hybrid query's second retriever had its best hits penalized. Providers that score each candidate alone (`rerank`, `local`) are unaffected.
+
 ## [0.1.161] - 2026-12-08
 
 ### Changed

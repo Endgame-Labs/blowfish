@@ -903,6 +903,29 @@ fn aggregate(
     }
     Ok(out)
 }
+/// Fuse ranked subquery results by reciprocal rank: each row scores `weight / (constant + rank)`
+/// in every list it appears in, summed. Returns one merged row per ID, best first (ties by ID),
+/// without `$dist`. This is the one RRF: the `RRF` `rerank_by` and the candidate order handed to
+/// a model reranker for `multi_query` both use it.
+pub(crate) fn rrf_order(
+    results: Vec<SingleQueryResult>,
+    constant: f64,
+    weights: &[f64],
+) -> Vec<(Id, (f64, Document))> {
+    let mut fused: BTreeMap<Id, (f64, Document)> = BTreeMap::new();
+    for (i, result) in results.into_iter().enumerate() {
+        for (rank, mut row) in result.rows.unwrap_or_default().into_iter().enumerate() {
+            let id: Id = serde_json::from_value(row["id"].clone()).expect("valid ID");
+            row.remove("$dist");
+            let entry = fused.entry(id).or_insert((0.0, Document::new()));
+            entry.0 += weights.get(i).copied().unwrap_or(1.0) / (constant + (rank + 1) as f64);
+            entry.1.extend(row);
+        }
+    }
+    let mut rows: Vec<_> = fused.into_iter().collect();
+    rows.sort_by(|(a, (sa, _)), (b, (sb, _))| sb.total_cmp(sa).then(a.cmp(b)));
+    rows
+}
 fn rrf(
     state: &NamespaceState,
     q: &QueryRequest,
@@ -952,18 +975,7 @@ fn rrf(
         vec![1.0; results.len()]
     };
     let total = limits(q, true)?;
-    let mut fused: BTreeMap<Id, (f64, Document)> = BTreeMap::new();
-    for (i, result) in results.into_iter().enumerate() {
-        for (rank, mut row) in result.rows.expect("validated rows").into_iter().enumerate() {
-            let id: Id = serde_json::from_value(row["id"].clone()).expect("valid ID");
-            row.remove("$dist");
-            let entry = fused.entry(id).or_insert((0.0, Document::new()));
-            entry.0 += weights[i] / (constant + (rank + 1) as f64);
-            entry.1.extend(row);
-        }
-    }
-    let mut rows: Vec<_> = fused.into_iter().collect();
-    rows.sort_by(|(a, (sa, _)), (b, (sb, _))| sb.total_cmp(sa).then(a.cmp(b)));
+    let rows = rrf_order(results, constant, &weights);
     let mut counts = HashMap::new();
     let mut accepted = 0;
     let mut out = vec![];

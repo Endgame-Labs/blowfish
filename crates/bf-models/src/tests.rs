@@ -306,6 +306,31 @@ async fn jev_scores_candidates_with_packed_batches() {
 }
 
 #[tokio::test]
+async fn rerank_provider_scores_do_not_depend_on_candidate_order() {
+    let m = models(&serve(Fake::default()).await, json!({}));
+    let docs: Vec<String> = ["a fox", "dog", "fox fox", "cat", "the fox"]
+        .map(String::from)
+        .to_vec();
+    let rev: Vec<String> = docs.iter().rev().cloned().collect();
+    let a = m.rerank("rr", "fox", &docs).await.unwrap();
+    let b = m.rerank("rr", "fox", &rev).await.unwrap();
+    for (i, s) in a.scores.iter().enumerate() {
+        assert!((s - b.scores[docs.len() - 1 - i]).abs() < 1e-6, "{i}");
+    }
+}
+
+#[tokio::test]
+async fn jev_blend_reorders_by_first_stage_position() {
+    let m = models(&serve(Fake::default()).await, json!({}));
+    let docs: Vec<String> = ["no", "fox", "none"].map(String::from).to_vec();
+    let r = m.rerank("jev", "fox", &docs).await.unwrap();
+    // Jev: 0.1, 0.9, 0.1; position: 1, 0.5, 0. Blend: 0.55, 0.70, 0.05.
+    let mut order: Vec<usize> = (0..3).collect();
+    order.sort_by(|a, b| r.scores[*b].total_cmp(&r.scores[*a]));
+    assert_eq!(order, vec![1, 0, 2]);
+}
+
+#[tokio::test]
 async fn jev_derives_batch_size_from_the_context_limit() {
     let f = Fake::default();
     let m = models(&serve(f.clone()).await, json!({}));

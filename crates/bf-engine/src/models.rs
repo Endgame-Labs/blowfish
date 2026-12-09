@@ -256,16 +256,13 @@ impl Engine {
         };
         let (mut response, diag) = self.query_inner(ns, inner, None).await?;
         let candidates: Vec<Document> = if multi {
-            let mut seen = std::collections::HashSet::new();
-            let mut merged = vec![];
-            for result in response.results.take().into_iter().flatten() {
-                for row in result.rows.unwrap_or_default() {
-                    if seen.insert(row.get("id").map(Value::to_string)) {
-                        merged.push(row);
-                    }
-                }
-            }
-            merged
+            // First-stage order for the provider: RRF over the subquery ranks (rank_constant 60,
+            // the `RRF` default), so each retriever's best hits lead the list.
+            let results: Vec<SingleQueryResult> = response.results.take().unwrap_or_default();
+            crate::query::rrf_order(results, 60.0, &[])
+                .into_iter()
+                .map(|(_, (_, row))| row)
+                .collect()
         } else {
             response.result.rows.take().unwrap_or_default()
         };

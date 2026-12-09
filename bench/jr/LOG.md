@@ -417,3 +417,10 @@ JR1 chose zerank-2 from SciFact train and NFCorpus dev alone (cohere v3.5 0.7275
 0.8064, 0.8082, 0.8233; NFCorpus dev 0.4166, 0.4093, 0.4287, 0.4317). Its latency (p50 / p90 203 / 1,172 ms Jev, 511 / 660 ms
 zerank-2) and its "4 times the cost" read are corrected above. JR1's first-stage mode table (dense over BM25 and RRF hybrid) held in
 JR2. JR1's spend was $8.64 of Jev tokens at the assumed price, $2.2 of turbopuffer (estimated), and $0.31 of embeddings.
+
+## JR3b: multi_query candidate order (checked)
+
+The JR3 harness sends single queries with saved candidates in first-stage order (`rerank_by` with one `rank_by`, never `queries`), so
+the `multi_query` ordering bug (subquery results concatenated, the second retriever's best hits at position 50 or later and penalized
+by the blend) never touched a JR3 number. The JR3 scoreboards stand. The engine now orders merged `multi_query` candidates by RRF
+(`rank_constant` 60) before the provider sees them.

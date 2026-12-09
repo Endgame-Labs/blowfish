@@ -778,7 +778,9 @@ const JEV_KEY_TOKENS: usize = 24;
 /// Jev alone throws away what the first stage knew, and the two are different signals, so an
 /// average beats either (it is an ensemble, not a tie-break: Jev's two-decimal answers are tied for
 /// only about 2 of the top 10 candidates, and breaking those ties by first-stage rank gained 0.004
-/// of nDCG@10 where the blend gained 0.04). The candidates arrive in first-stage order, so a
+/// of nDCG@10 where the blend gained 0.04). The candidates arrive in first-stage order (for a `multi_query` the engine orders them by RRF
+/// over the subquery ranks with `rank_constant` 60, so position means first-stage rank for single
+/// and multi queries alike), so a
 /// candidate at position `i` of `n` gets `1 - i / (n - 1)` as a second score, and the result is
 /// the plain average of the two. Equal
 /// weights are not a tuned knob: on four dev sets (SciFact, NFCorpus, FiQA, and Quora, 100 queries
