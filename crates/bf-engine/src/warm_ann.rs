@@ -273,16 +273,12 @@ impl WarmTier {
         let sparse = vector_budget < all_vectors;
         let reservation = code_reservation.saturating_add(vector_budget);
         if vector_budget == 0 {
-            metrics::counter!("blowfish_view_diag_total", "event" => "tier_no_room").increment(1);
             return None;
         }
         // The compiled view is expensive to build: build it only if the cache would keep it
         // (hot entries that do not leave room, such as a hybrid query's text readers, win). The
         // reservation charges the build as it runs, and allows one build per namespace attribute.
-        let Some(charge) = read_cache::reserve_view(&family, key, reservation) else {
-            metrics::counter!("blowfish_view_diag_total", "event" => "tier_reserve_none").increment(1);
-            return None;
-        };
+        let charge = read_cache::reserve_view(&family, key, reservation)?;
         let codes = match CompiledTier::new(directory) {
             Ok(codes) => codes,
             Err(_) => {

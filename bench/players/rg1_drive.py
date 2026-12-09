@@ -46,6 +46,9 @@ def counters(url):
     return {k: float(v) for k, v in COUNTERS.findall(get(url, "/metrics"))}
 
 
+BURSTS = []  # (seconds since the wait began, 16-client q/s of that burst, tier builds so far): Round TC1
+
+
 def wait_graph(url, ns, burst=None, timeout=3000):
     """Wait for a finished graph. `burst` is (engine, prepared queries, clients, cpus): while the graph is not done, each
     poll drives 3 s of that load, so the graph builds under the traffic the timed passes see (Round QM2; before it the
@@ -65,7 +68,8 @@ def wait_graph(url, ns, burst=None, timeout=3000):
         last = s["reserved"] if done else None
         if burst:
             eng, prepared, clients, cpus = burst
-            throughput(eng, prepared, clients, cpus, seconds=3)
+            qps = throughput(eng, prepared, clients, cpus, seconds=3)
+            BURSTS.append((round(time.time() - t0, 1), round(qps, 1), counters(url).get("blowfish_warm_tier_builds_total", 0)))
         else:
             time.sleep(3)
     raise SystemExit("graph did not finish: " + json.dumps(graph_state(url, ns)))
@@ -137,6 +141,7 @@ def main():
         res["counters_before_wait"] = counters(a.url)
         res["graph_wait_s"], res["graph_done"] = wait_graph(a.url, a.ns, burst)
         res["counters_graph_done"] = counters(a.url)
+        res["bursts"] = BURSTS
     for hydrate in (False, True):
         key = "hydrated" if hydrate else "id"
         prepared = [eng.prepare("hybrid", i, 10, hydrate) for i in range(2000)]

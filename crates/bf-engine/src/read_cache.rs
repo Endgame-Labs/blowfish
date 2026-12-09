@@ -740,12 +740,7 @@ impl DecodedCache {
         family: &str,
         key: &str,
     ) -> u64 {
-        if self.fence.stale() {
-            metrics::counter!("blowfish_view_diag_total", "event" => "room_fence").increment(1);
-            return 0;
-        }
-        if views.pending.contains_key(family) {
-            metrics::counter!("blowfish_view_diag_total", "event" => "room_pending").increment(1);
+        if self.fence.stale() || views.pending.contains_key(family) {
             return 0;
         }
         // A reindex can replace its predecessor. Other stale views make room only if the pool
@@ -761,7 +756,6 @@ impl DecodedCache {
             .sum();
         let room = self.view_budget.saturating_sub(views.held - releasable);
         if room == 0 {
-            metrics::counter!("blowfish_view_diag_total", "event" => "room_held_full").increment(1);
             return 0;
         }
         // Keep the full general share for a family with active pressure evidence. Its sizing
@@ -852,15 +846,11 @@ impl DecodedCache {
         let held = &reservation.0;
         let entries = self.entries.lock().expect("decoded cache lock");
         let mut views = self.views.lock().expect("decoded view lock");
-        if self.fence.stale() {
-            metrics::counter!("blowfish_view_diag_total", "event" => "install_fence").increment(1);
-            return value;
-        }
-        if entries
-            .active_drop(&held.family)
-            .is_some_and(|record| record.since > held.admitted_at)
+        if self.fence.stale()
+            || entries
+                .active_drop(&held.family)
+                .is_some_and(|record| record.since > held.admitted_at)
         {
-            metrics::counter!("blowfish_view_diag_total", "event" => "install_pressure_local").increment(1);
             return value;
         }
         if views.pending.get(&held.family) == Some(&held.id) {
@@ -929,7 +919,6 @@ impl DecodedCache {
         let Some(entry) = views.values.remove(&key) else {
             return false;
         };
-        metrics::counter!("blowfish_view_diag_total", "event" => "evict_release").increment(1);
         views.bytes -= entry.bytes;
         drop(views);
         drop(entry);
@@ -990,7 +979,6 @@ impl DecodedCache {
         let entries = self.entries.lock().expect("decoded cache lock");
         let mut views = self.views.lock().expect("decoded view lock");
         if bytes > self.available_view_room(&entries, &views, &family, &key) {
-            metrics::counter!("blowfish_view_diag_total", "event" => "reserve_refused").increment(1);
             return None;
         }
 
@@ -1002,7 +990,6 @@ impl DecodedCache {
         // After the charge and inside the lock, so a slab build that began meanwhile sees it (and
         // one that begins later is seen here): one of the two always backs off.
         if crate::auto_recluster::blocks_views() {
-            metrics::counter!("blowfish_view_diag_total", "event" => "reserve_blocked_build").increment(1);
             views.pending.remove(&family);
             views.charge(-(bytes as i64));
             return None;
@@ -1016,9 +1003,6 @@ impl DecodedCache {
             .map(|(_, v)| v)
             .collect();
         views.bytes -= retired.iter().map(|v| v.bytes).sum::<u64>();
-        if !retired.is_empty() {
-            metrics::counter!("blowfish_view_diag_total", "event" => "evict_stale").increment(retired.len() as u64);
-        }
         drop(views);
         drop(entries);
         drop(retired);
@@ -1177,7 +1161,6 @@ impl DecodedCache {
                 .map(|(key, _)| key.clone())
                 .expect("resident view");
             let view = views.values.remove(&oldest).expect("resident view");
-            metrics::counter!("blowfish_view_diag_total", "event" => "evict_pressure").increment(1);
             views.bytes -= view.bytes;
             entries.drops.insert(view.family.clone(), record.clone());
             dropped.push(view);
