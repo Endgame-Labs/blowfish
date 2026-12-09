@@ -1068,8 +1068,7 @@ async fn from_slabs(
             // calibration replay and recall sampler run the plain IVF path with the graph
             // disabled, so `serving` is false there): each counted as a sighting and built a
             // tier that the next query the graph serves released (2,125 builds per replay).
-            let speculative =
-                crate::read_cache::context().is_some_and(|c| c.speculative || c.reference);
+            let speculative = !crate::read_cache::tier_sighting();
             let warm = warm_eligible
                 .then(|| {
                     crate::warm_ann::WarmTier::for_query(
