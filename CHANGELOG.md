@@ -4,6 +4,14 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.163] - 2026-12-09
+
+### Fixed
+
+- A BM25 query no longer panics ("query worker panicked", `DenseFrequencies::get`) on a term whose frequency is 255 or more in a few rows. Building a term's dense frequency array filled its overflow list from the blocks the posting memo held first and from the blocks it read after, so the list was out of row order when the memo was partly warm, and the binary search for an overflow row missed. The list is now sorted by row. Concurrent queries on a 5.4M-row corpus hit it.
+
+## [0.1.162] - 2026-12-09
+
 ### Changed
 
 - A tier's compiled view (its codes and validated exact vectors, 1.64 GiB charged at 2.68M rows of 1,024 dimensions) is released as soon as a usable graph serves the tier, and none is admitted while it does: once a graph serves, no query reads the view. If the graph stops serving, queries take the plain IVF path and two new queries build the view again, as for a first admission. On the NQ hybrid store (m7gd.2xlarge, two interleaved pairs per start) steady RSS fell from 8.68 to 6.98 GiB cold and from 7.63 to 6.30 GiB warm, with q/s, p90, and recall at parity. The peak (the graph build, which holds the view for its queries) does not change. No setting.
@@ -1173,7 +1181,9 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.161...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.163...HEAD
+[0.1.163]: https://github.com/endgame-labs/blowfish/compare/v0.1.162...v0.1.163
+[0.1.162]: https://github.com/endgame-labs/blowfish/compare/v0.1.161...v0.1.162
 [0.1.161]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...v0.1.161
 [0.1.160]: https://github.com/endgame-labs/blowfish/compare/v0.1.159...v0.1.160
 [0.1.159]: https://github.com/endgame-labs/blowfish/compare/v0.1.158...v0.1.159
