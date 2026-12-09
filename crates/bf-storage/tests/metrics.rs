@@ -89,8 +89,11 @@ async fn facade_reports_bytes_hits_evictions_errors_and_lifetimes() {
         .unwrap();
     let cfg = CacheConfig {
         block_size: 64,
-        memory_bytes: 64,
-        disk_bytes: 208,
+        // One 64-byte block fits, with its entry overhead, and two do not.
+        memory_bytes: 64 + 200,
+        disk_bytes: 2
+            * (std::os::unix::fs::MetadataExt::blksize(&std::fs::metadata(dir.path()).unwrap())
+                + 300),
         disk_dir: Some(dir.path().to_owned()),
         namespace: Some("metrics-test".into()),
         ..Default::default()
@@ -131,10 +134,9 @@ async fn facade_reports_bytes_hits_evictions_errors_and_lifetimes() {
         capture.number("blowfish_cache_bytes", &[("tier", "memory")]),
         64.0
     );
-    assert_eq!(
-        capture.number("blowfish_cache_bytes", &[("tier", "disk")]),
-        80.0
-    );
+    // One block's charge: the filesystem blocks of its file plus its entry's index RAM.
+    let unit = capture.number("blowfish_cache_bytes", &[("tier", "disk")]);
+    assert!((4096.0..8192.0).contains(&unit), "{unit}");
     reader.read(0..64).await.unwrap();
     assert_eq!(
         capture.number("blowfish_cache_hits_total", &[("tier", "memory")]),
@@ -151,7 +153,7 @@ async fn facade_reports_bytes_hits_evictions_errors_and_lifetimes() {
     assert!(capture.number("blowfish_cache_bytes", &[("tier", "memory")]) <= 64.0);
     assert_eq!(
         capture.number("blowfish_cache_bytes", &[("tier", "disk")]),
-        160.0
+        2.0 * unit
     );
     assert_eq!(requests(&capture) - requests_before, 2.0);
     assert_eq!(
@@ -191,7 +193,7 @@ async fn facade_reports_bytes_hits_evictions_errors_and_lifetimes() {
             .unwrap();
     assert_eq!(
         capture.number("blowfish_cache_bytes", &[("tier", "disk")]),
-        160.0
+        2.0 * unit
     );
     let reader = store
         .range_reader_with_length("object", 256, false)

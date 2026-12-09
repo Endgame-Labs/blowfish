@@ -346,7 +346,7 @@ async fn disk_reopens_evicts_and_isolates_backend_namespaces() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.path().to_owned()),
-        disk_bytes: 208,
+        disk_bytes: 2 * slot(dir.path()),
         memory_bytes: 0,
         namespace: Some("test-backend".into()),
         ..config()
@@ -357,7 +357,7 @@ async fn disk_reopens_evicts_and_isolates_backend_namespaces() {
         .unwrap();
     // A block spills on its second fetch (memory is off, so the second read fetches again).
     reader.read(0..192).await.unwrap();
-    reader.read(0..192).await.unwrap(); // Three 104-byte files; only two fit.
+    reader.read(0..192).await.unwrap(); // Three small files; only two fit the budget.
     store.flush_cache().await;
     assert!(
         Storage::from_backend_with_cache(
@@ -453,7 +453,7 @@ async fn corrupt_disk_blocks_fall_back_to_source() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.path().to_owned()),
-        disk_bytes: 4096,
+        disk_bytes: 1 << 20,
         memory_bytes: 0,
         namespace: Some("corruption".into()),
         ..config()
@@ -491,7 +491,7 @@ async fn a_block_spills_to_disk_on_its_second_fetch_not_its_first() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.path().to_owned()),
-        disk_bytes: 4096,
+        disk_bytes: 1 << 20,
         memory_bytes: 0,
         namespace: Some("second-fetch".into()),
         ..config()
@@ -938,7 +938,7 @@ async fn an_async_spill_larger_than_the_disk_budget_stays_within_it() {
     let dir = tempfile::tempdir_in(root).unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.path().to_owned()),
-        disk_bytes: 208,
+        disk_bytes: 2 * slot(dir.path()),
         memory_bytes: 0,
         namespace: Some("spill-budget".into()),
         ..config()
@@ -956,7 +956,12 @@ async fn an_async_spill_larger_than_the_disk_budget_stays_within_it() {
             used += entry.1;
         }
     }
-    assert!(used <= 208, "{used} bytes on disk");
+    assert!(used <= 2 * slot(dir.path()), "{used} bytes on disk");
+}
+/// A budget unit that holds exactly one small block file: the filesystem's block size (a small
+/// file occupies one) plus a margin over the index RAM each entry is charged (about 225 bytes).
+fn slot(dir: &std::path::Path) -> u64 {
+    std::os::unix::fs::MetadataExt::blksize(&std::fs::metadata(dir).unwrap()) + 300
 }
 fn walk(dir: &std::path::Path) -> Vec<(String, u64)> {
     let mut out = Vec::new();
