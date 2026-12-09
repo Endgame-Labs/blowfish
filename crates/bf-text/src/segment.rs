@@ -2455,6 +2455,9 @@ impl SegmentReader {
         for (block, raw) in missing.into_iter().zip(raws) {
             fill(&mut self.decode_posting_entries(block, &raw)?.into_iter());
         }
+        // The memo's blocks fill first, then the read ones, so rows arrive out of order and
+        // `get` binary-searches this list.
+        overflow.sort_unstable_by_key(|&(row, _)| row);
         let mut dense = DenseFrequencies {
             values: values.into(),
             overflow: overflow.into(),
@@ -5600,6 +5603,44 @@ mod posting_cache_tests {
         assert!(last >= memo.dense_bytes as u64);
         assert!(last <= memo.limit as u64 + (memo.blocks.len() * 200) as u64 + (1 << 20));
         assert_eq!(memo.reported, last);
+    }
+
+    #[test]
+    fn dense_overflow_stays_sorted_when_only_later_blocks_are_memoized() {
+        futures::executor::block_on(async {
+            let params = FtsParams::default();
+            let docs: Vec<_> = (0..4 * BLOCK)
+                .map(|_| crate::tokenize(&"common ".repeat(300), &params))
+                .collect();
+            let mut builder = SegmentBuilder::new(false);
+            for doc in &docs {
+                builder.add_document(doc).unwrap();
+            }
+            let reader =
+                SegmentReader::open(Arc::new(MemoryRangeRead::from(builder.finish().unwrap())))
+                    .await
+                    .unwrap();
+            reader.ensure_lengths().await.unwrap();
+            let id = reader.lookup(&["common"]).await.unwrap()[0].unwrap();
+            let meta = reader.load([id]).await.unwrap()[&id].clone();
+            assert!(meta.blocks.len() >= 4);
+            // Warm the memo with the last block only; earlier blocks are read.
+            let last = meta.blocks.last().unwrap();
+            let raw = reader
+                .read_ranges(vec![last.offset..last.offset + u64::from(last.size)])
+                .await
+                .unwrap();
+            let postings: Postings = reader.decode_posting_entries(last, &raw[0]).unwrap().into();
+            reader
+                .decoded
+                .lock()
+                .unwrap()
+                .insert(last.offset, postings, true);
+            let dense = reader.build_dense(&meta).await.unwrap();
+            for row in 0..docs.len() as u32 {
+                assert_eq!(dense.get(row), 300, "row {row}");
+            }
+        });
     }
 
     #[test]

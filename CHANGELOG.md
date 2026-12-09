@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- A BM25 query no longer panics ("query worker panicked", `DenseFrequencies::get`) on a term whose frequency is 255 or more in a few rows. Building a term's dense frequency array filled its overflow list from the blocks the posting memo held first and from the blocks it read after, so the list was out of row order when the memo was partly warm, and the binary search for an overflow row missed. The list is now sorted by row. Concurrent queries on a 5.4M-row corpus hit it.
+
 ## [0.1.162] - 2026-12-09
 
 ### Changed
