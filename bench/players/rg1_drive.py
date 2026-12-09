@@ -38,6 +38,17 @@ def graph_state(url, ns):
     return {"building": building, "usable": usable, "reserved": reserved, "graphs": len(gs)}
 
 
+COUNTERS = re.compile(r"^(blowfish_(?:view_diag_total|warm_tier_builds_total|warm_declined_total|ann_compiled_queries_total|graph_queries_total)\S*) (\S+)$", re.M)
+
+
+def counters(url):
+    """The tier-churn counters (Round TC1): view pool events, tier builds, declines, compiled queries."""
+    return {k: float(v) for k, v in COUNTERS.findall(get(url, "/metrics"))}
+
+
+BURSTS = []  # (seconds since the wait began, 16-client q/s of that burst, tier builds so far): Round TC1
+
+
 def wait_graph(url, ns, burst=None, timeout=3000):
     """Wait for a finished graph. `burst` is (engine, prepared queries, clients, cpus): while the graph is not done, each
     poll drives 3 s of that load, so the graph builds under the traffic the timed passes see (Round QM2; before it the
@@ -57,7 +68,8 @@ def wait_graph(url, ns, burst=None, timeout=3000):
         last = s["reserved"] if done else None
         if burst:
             eng, prepared, clients, cpus = burst
-            throughput(eng, prepared, clients, cpus, seconds=3)
+            qps = throughput(eng, prepared, clients, cpus, seconds=3)
+            BURSTS.append((round(time.time() - t0, 1), round(qps, 1), counters(url).get("blowfish_warm_tier_builds_total", 0)))
         else:
             time.sleep(3)
     raise SystemExit("graph did not finish: " + json.dumps(graph_state(url, ns)))
@@ -110,7 +122,7 @@ def main():
     pin(cpus)
     data = Data(a.data)
     eng = make("blowfish", data, url=a.url, ns=a.ns, api_key=None)
-    res = {"label": a.label, "phase": a.phase, "at": time.strftime("%H:%M:%S"), "graph_start": graph_state(a.url, a.ns)}
+    res = {"label": a.label, "phase": a.phase, "at": time.strftime("%H:%M:%S"), "graph_start": graph_state(a.url, a.ns), "counters_start": counters(a.url)}
     if a.heat:
         quality(eng, data, "hybrid", 50, 1000)
         # The build starts when the forecast gate opens (the dwell, then the payback), which v0.1.156 and main reach at
@@ -123,9 +135,13 @@ def main():
             throughput(eng, burst, a.clients, cpus, seconds=20)
         res["heat_extra_s"] = round(time.time() - t0, 1)
         res["graph_after_heat"] = graph_state(a.url, a.ns)
+        res["counters_after_heat"] = counters(a.url)
     if a.wait_graph:
         burst = (eng, [eng.prepare("hybrid", i, 10, False) for i in range(2000)], a.clients, cpus)
+        res["counters_before_wait"] = counters(a.url)
         res["graph_wait_s"], res["graph_done"] = wait_graph(a.url, a.ns, burst)
+        res["counters_graph_done"] = counters(a.url)
+        res["bursts"] = BURSTS
     for hydrate in (False, True):
         key = "hydrated" if hydrate else "id"
         prepared = [eng.prepare("hybrid", i, 10, hydrate) for i in range(2000)]
@@ -133,6 +149,7 @@ def main():
         throughput(eng, prepared, a.clients, cpus)  # warm-up pass, discarded
         res[f"q16_{key}"] = timed(eng, prepared, a.clients, cpus, a.pid, a.perf)
         res[f"graph_after_{key}"] = graph_state(a.url, a.ns)
+        res[f"counters_{key}"] = counters(a.url)
         print(a.label, a.phase, key, res[f"latency_{key}"], res[f"q16_{key}"], flush=True)
     with open(a.out, "a") as f:
         f.write(json.dumps(res) + "\n")

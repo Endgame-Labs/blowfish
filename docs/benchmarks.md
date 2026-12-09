@@ -35928,3 +35928,50 @@ The build's transient (1.3 GiB over the served graph, QM1) is the adjacency (`Rw
 ### Reproduce
 
 Load the store with `bench/players/pl3_hybrid.sh load`, fill and stage a cache disk (a server run over the dense queries until `blowfish_ann_staging_total{outcome="exact"}` appears) and copy it to `/mnt/nvme/cache-warm-seed`, then `bench/players/qm1_arm.sh NAME TAG cold|warm` per binary and `python3 bench/players/qm1_report.py qm2.jsonl`. The runs are in `bench/players/results/qm2/qm2.jsonl`.
+
+## Round TC1: the compiled tier's rebuild churn is the calibration replay, not the graph build; a reference run is no longer a tier sighting (2,100 rebuilds to 1; foreground q/s unchanged)
+
+**Question.** QM2 saw `blowfish_warm_tier_builds_total` reach about 2,100 by the time a graph was done, with 17K to 21K `warm_declined_total`, and RG1 saw queries run about 11 percent slower while a graph builds. Is that churn the build's cost, what evicts each view, and does fixing it speed up the foreground?
+
+**Outcome.** The hypothesis was wrong in where, and the churn has a single root cause, which is fixed. **The tier is not rebuilt while the graph builds** (one build in the whole 8-minute build, in a diagnostic run). The 2,125 builds happen in the **calibration replay** that follows it: the graph is already usable, every query a live client sends is served by it and releases the tier (QM2), and the replay's own plain-IVF reference runs (graph disabled, so `serving` is false) each count as a tier sighting and build the tier again. 2,125 is the replay's bank of 2,000 queries plus the 196 of an earlier pass, and the `evict_release` count equals the build count. A reference run is now never a sighting (as a speculative run never was). Builds by graph done fell from 1,714, 2,112, and 2,125 to 2, 1, and 1. **The foreground bar is not met**: q/s and p90 during the build, and q/s in the replay window, did not move beyond the run-to-run spread, because the churn was never in the build and costs little CPU beside the load.
+
+**Root cause, by measurement.** I added temporary counters at every place that removes or refuses a view (`blowfish_view_diag_total{event}`: pressure drop, stale eviction, release, install kept local, reservation refused) and ran main (v0.1.164) on the NQ hybrid store. During the build: `tier_builds` stayed at 1, and no event fired except 2 early `room_pending` and 2 `tier_no_room`. At the moment `blowfish_graph_memory_bytes{kind="reserved"}` dropped from 5.75 to 4.11 GB (the graph became usable, 16:45:43), `evict_release` and `tier_builds` rose together at about 9 a second until the replay's 2,000 queries ended (16:49:38, 235 s), and both read 2,125. So neither budget pressure, `overcommitted`, nor the two-sighting rule resetting evicts the view: QM2's release does, 2,125 times, because something outside the graph's scope keeps readmitting it. The replay (`warm_graph::replay`) and the recall sampler (`lib.rs`) both run `context.ivf_reference()`, which has `hot_graph: None`, so `serving()` returns false, `warm_eligible` is true, and `WarmTier::for_query` counts the run as a sighting (only `speculative` was exempt). Every second reference run builds a 1.64 GiB view (codes and validated vectors), which the next live query releases.
+
+**What ships (no setting).** `read_cache::tier_sighting()` is false for a speculative run and for a reference run; `ann::from_slabs` passes it to `WarmTier::for_query`, which then only uses an existing tier for those runs (a reference run reads the tier if one is resident, as before). A unit test covers the rule. Derivation: none needed, it removes a miscount rather than adding a threshold. The compiled tier's two-sighting admission, the release, and the view pool are unchanged.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64; 167 minutes, 2.8 instance-hours; the instance, key pair, security group, volume, and `tmp/tc1` prefix were deleted and checked). Base is main `41e8adc` (v0.1.164), candidate is the branch's fix commit, both release builds with `target-cpu=neoverse-v1` (binary mtimes checked). The NB2 hybrid store (BEIR NQ, 2,681,468 rows, loaded in 235 s), RG1's server and driver (`rg1_arm.sh`: defaults, CPUs 0 to 5 in a 24 GiB cgroup, clients on 6 and 7, `wait_graph` driving its burst), with `rg1_drive.py` now recording the tier-churn counters and each burst's q/s. Both arms started from copies of the same warm disk cache. Order: base, candidate; candidate, base; base, candidate (three interleaved pairs). The runs are in `bench/players/results/tc1/tc1.jsonl`, and `bench/players/tc1_report.py` prints the table.
+
+### Three interleaved pairs
+
+| Run | Tier builds at graph done | During build: id q/s | hydrated q/s | id p90 ms | Minstr/query | Replay window q/s | Steady: id q/s | hydrated q/s | id p90 ms | Minstr/query | Peak RSS GiB | Steady RSS GiB | Graph wait s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base 1 | 1,714 | 158.0 | 168.9 | 24.2 | 138.1 | 353.7 | 353.5 | 327.8 | 20.8 | 51.0 | 10.02 | 7.58 | 874 |
+| cand 2 | 2 | 155.1 | 168.9 | 22.8 | 139.5 | 361.2 | 374.8 | 347.3 | 20.8 | 51.1 | 10.54 | 7.76 | 902 |
+| cand 3 | 1 | 163.5 | 176.2 | 21.8 | 139.2 | 369.7 | 367.2 | 344.4 | 19.7 | 51.0 | 10.22 | 7.42 | 874 |
+| base 4 | 2,112 | 161.9 | 177.7 | 23.3 | 138.9 | 356.5 | 404.7 | 374.1 | 16.8 | 50.2 | 10.26 | 7.46 | 893 |
+| base 5 | 2,125 | 176.5 | 186.3 | 23.0 | 133.8 | 387.6 | 400.0 | 368.4 | 20.3 | 50.8 | 10.62 | 7.84 | 814 |
+| cand 6 | 1 | 173.5 | 181.0 | 22.4 | 136.3 | 367.6 | 370.2 | 340.6 | 21.5 | 51.0 | 10.36 | 7.56 | 863 |
+| **median base** | 2,112 | 161.9 | 177.7 | 23.3 | 138.1 | 356.5 | 400.0 | 368.4 | 20.3 | 50.8 | 10.26 | 7.58 | 874 |
+| **median cand** | 1 | 163.5 | 176.2 | 22.4 | 139.2 | 367.6 | 370.2 | 344.4 | 20.8 | 51.0 | 10.36 | 7.56 | 874 |
+
+"Replay window" is the median q/s of the 16-client bursts `wait_graph` drives in its last 60 bursts less the final 10 (the 30 s of quiet), which holds the whole replay for base. Pair order: (1, 2), (3, 4), (5, 6).
+
+- **Builds fell by 1,000 times or more** (2,112 median to 1), against the bar of 10. The cache's view pool, `evict_release` count, and the tier are otherwise as before.
+- **During the build** the candidate is at 163.5 against 161.9 q/s (id, +1 percent), 22.4 against 23.3 ms p90, and 139.2 against 138.1 Minstr/query: the same, and inside the base runs' own spread (158.0 to 176.5). This is the answer to "where does the build-time cost go": the builder's own work. A query costs 138 Minstr during the build against 51 steady, 2.7 times, with the tier churn absent from the window.
+- **In the replay window** the candidate runs 367.6 against 356.5 q/s (+3 percent; base 353.7 to 387.6, candidate 361.2 to 369.7). Not resolved from noise. I did not measure what a rebuild costs in CPU, so I cannot say whether that difference is the churn.
+- **Steady state** (graph built, no replay): id-only q/s 370.2 against 400.0, hydrated 344.4 against 368.4, with instructions per query equal (51.0 against 50.8, hydrated not shown) and p90 20.8 against 20.3. The pairs disagree in sign ((1, 2): +6 percent; (3, 4): -9 percent; (5, 6): -7 percent), the base's two high runs were both the second and third arms, and the candidate's steady path is the same code as the base's (no tier is admitted while the graph serves), so I read this as noise, not a regression. It is a miss on "no regression" in the strict sense: the medians are 7.5 percent apart, and I could not run more pairs inside the 5-instance-hour cap's sensible use.
+- **RSS** is unchanged: peak 10.36 against 10.26 GiB, steady 7.56 against 7.58 GiB (medians; peaks 10.02 to 10.62).
+- Graph wait (874 s each), the calibration lines (`replayed=1778 why="holder changed"`, then `2019 done`), and the replay's length are the same in both arms; I did not measure recall in this round (the graph path is untouched), and did not run `qm1_arm` for it.
+
+### What the bar says
+
+Bar 1 (10 times fewer builds): met, 1,000 times. Bar 2 (foreground q/s or p90 during the build beyond the run-to-run spread): **not met**, because the churn is not in the build window. Bar 3 (no regression): builds, RSS, p90, and instructions per query are at parity, and q/s at steady state is 7.5 percent lower at the median on a path the change cannot reach (spread 353 to 405 among the base runs alone). The coordinator should decide whether a miscount fix that does not move the foreground is worth a release; I would take it, because it stops about 2,100 allocations and frees of a 1.64 GiB view per graph install (and per recall sample on a server whose graph serves) and makes the view pool's counters mean what they say, but the kill rule's wording could also be read as "ship nothing".
+
+### Not done
+
+- The 11 percent build-time slowdown RG1 saw is not the tier churn: with the churn gone it is unchanged (163.5 against 161.9 q/s). It is the builder's work (2.7 times the instructions per query) on shared cores.
+- The recall sampler runs the same reference query, so the fix covers it too. I did not separate its share of the 2,125 builds from the replay's (the replay's 2,000-query bank matches the count, so it is most of it).
+
+### Reproduce
+
+Load the store with `bench/players/pl3_hybrid.sh load` (let `wait_idle.sh` finish before stopping the server), then `bench/players/rg1_arm.sh NAME TAG` per binary with each arm's own copy of one warm cache disk, and `python3 bench/players/tc1_report.py tc1.jsonl`. `rg1_drive.py` now records `counters_*` (view diagnostics when built in, tier builds, declines, compiled queries) and `bursts` (seconds, q/s, tier builds per `wait_graph` poll). The temporary `blowfish_view_diag_total` counters were not kept (they are in commit `c0a053d`, `TC1 WIP`, and removed after).

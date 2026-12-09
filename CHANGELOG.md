@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- A graph's calibration replay and the recall sampler no longer rebuild the compiled tier. Both run a plain IVF reference query with the graph disabled, and each counted as a first or second sighting of the tier, so a server whose graph had just become usable built the 1.64 GiB view (codes and validated exact vectors, at 2.68M rows of 1,024 dimensions) about 2,100 times during one replay, and each build was released by the next query the graph served. A reference run now reads a resident tier but is never a sighting, as a speculative run never was. On the NQ hybrid store (m7gd.2xlarge, three interleaved pairs) tier builds by graph done fell from 1,714 to 2,125 (three runs) to 1 or 2 (three runs), with RSS, p90, and instructions per query unchanged; q/s did not move beyond the run-to-run spread (the churn is in the replay window, not the graph build). No setting.
+
 ## [0.1.164] - 2026-12-09
 
 ### Changed

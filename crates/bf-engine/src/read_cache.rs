@@ -1371,6 +1371,14 @@ pub(crate) fn real_touch() -> bool {
         .try_with(|c| c.admit && !c.speculative && !c.reference)
         .unwrap_or(true)
 }
+/// Whether the current run is a sighting for a compiled tier's admission: a real query is, but a
+/// speculative run and a reference run (the graph's calibration replay and the recall sampler's
+/// plain IVF comparison) are not, because neither is a touch of the namespace by traffic.
+pub(crate) fn tier_sighting() -> bool {
+    CURRENT
+        .try_with(|c| !c.speculative && !c.reference)
+        .unwrap_or(true)
+}
 pub(crate) fn stats() -> Arc<CacheStats> {
     CURRENT.try_with(|c| c.stats.clone()).unwrap_or_default()
 }
@@ -1474,6 +1482,19 @@ pub(crate) fn insert_predicate(
 
 #[cfg(test)]
 mod tests {
+    /// Round TC1: only a real query is a sighting for a compiled tier. The graph's calibration
+    /// replay and the recall sampler run a reference (plain IVF) query per sample, and each one
+    /// used to count: it built a tier the next graph-served query released, 2,125 times in one
+    /// replay on the NQ store.
+    #[test]
+    fn only_a_real_query_is_a_tier_sighting() {
+        let cache = Arc::new(DecodedCache::new(1 << 20, 1));
+        let real = ReadContext::new(cache);
+        assert!(tier_sighting(), "no context: a plain call counts");
+        assert!(CURRENT.sync_scope(real.clone(), tier_sighting));
+        assert!(!CURRENT.sync_scope(real.ivf_reference(), tier_sighting));
+        assert!(!CURRENT.sync_scope(real.speculative(), tier_sighting));
+    }
     /// FL2 forced interleaving: a request that began before `clear` finishes its decode after it.
     /// Its inserts must not land, in any cache the clear emptied, and a request that began after
     /// the clear must still fill them.

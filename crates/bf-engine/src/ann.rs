@@ -1064,8 +1064,11 @@ async fn from_slabs(
             stage(t0, "slabs_predicates");
 
             // A speculative run is not a query's first sighting: it must not count toward (or
-            // trigger) a compiled tier's admission.
-            let speculative = crate::read_cache::context().is_some_and(|c| c.speculative);
+            // trigger) a compiled tier's admission. Nor is a reference run (the graph's
+            // calibration replay and recall sampler run the plain IVF path with the graph
+            // disabled, so `serving` is false there): each counted as a sighting and built a
+            // tier that the next query the graph serves released (2,125 builds per replay).
+            let speculative = !crate::read_cache::tier_sighting();
             let warm = warm_eligible
                 .then(|| {
                     crate::warm_ann::WarmTier::for_query(
