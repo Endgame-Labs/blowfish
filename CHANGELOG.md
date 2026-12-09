@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.163] - 2026-12-09
+
 ### Fixed
 
 - A BM25 query no longer panics ("query worker panicked", `DenseFrequencies::get`) on a term whose frequency is 255 or more in a few rows. Building a term's dense frequency array filled its overflow list from the blocks the posting memo held first and from the blocks it read after, so the list was out of row order when the memo was partly warm, and the binary search for an overflow row missed. The list is now sorted by row. Concurrent queries on a 5.4M-row corpus hit it.
@@ -1178,7 +1180,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.162...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.163...HEAD
+[0.1.163]: https://github.com/endgame-labs/blowfish/compare/v0.1.162...v0.1.163
 [0.1.162]: https://github.com/endgame-labs/blowfish/compare/v0.1.161...v0.1.162
 [0.1.161]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...v0.1.161
 [0.1.160]: https://github.com/endgame-labs/blowfish/compare/v0.1.159...v0.1.160

@@ -4,6 +4,7 @@ Newest first. Each entry says what works now and how it was checked.
 
 ## 2026-12-09
 
+- **v0.1.163: no BM25 panic on high term frequencies (BF1).** A term's dense frequency array sorts its overflow rows (term frequency 255 or more), so a lookup no longer misses when the posting memo was partly warm. JR4 hit it 49 times under concurrent queries on the 5.4M-row FEVER corpus. Checked by a new test that failed before the fix and the full workspace tests.
 - **v0.1.162: leaner cold reranks, honest cache charge, and a better Jev blend (QM1, JR3).** A rerank's full-precision rows are cached in row-sized blocks, so a cold NQ hybrid start peaks at 13.46 GiB instead of 15.16 GiB at parity. The cache charges disk blocks their filesystem blocks and index RAM, and memory blocks their key and node overhead. The `jev` provider blends Jev's probability 50/50 with first-stage position (dev mean nDCG@10 0.642 to 0.680) and counts its question suffix. A `multi_query` model rerank hands the provider RRF-ordered candidates. Checked by the full workspace tests and three interleaved EC2 pairs.
 
 ## 2026-12-08
