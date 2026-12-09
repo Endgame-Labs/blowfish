@@ -25,26 +25,31 @@ and every config are in [LOG.md](LOG.md).
 
 ```bash
 cd bench/jr
-export FIREWORKS_API_KEY=... TURBOPUFFER_API_KEY=... TYPESAFE_API_KEY=...   # never committed
+export FIREWORKS_API_KEY=... TURBOPUFFER_API_KEY=... TYPESAFE_API_KEY=...   # never committed; the Jev key is read by the server
 # Defaults point at the public vendor hosts; override with JR_EMBED_URL, JR_TPUF_URL, JR_JEV_UPSTREAM.
 # JR_JEV_USD_PER_MTOK sets the Jev price used for cost (0.10 until TypeSafe publishes one).
 cargo build --release -p blowfish          # at the repo root
-uv run python jr.py fetch scifact nfcorpus
-uv run python jr.py embed scifact nfcorpus
-uv run python jr.py serve                  # local blowfish on 18080 and a token-counting Jev proxy on 18081
+uv run python jr.py fetch scifact nfcorpus fiqa
+uv run python jr.py embed scifact nfcorpus fiqa
+uv run python jr.py serve                  # local blowfish on 18080 with the jev models
 uv run python jr.py firststage scifact --splits dev --limit 100
-uv run python jr.py rerank-bf scifact --split dev --first-stage dense --variant v4
-uv run python jr.py rerank-tpuf scifact --split dev --first-stage dense --models zeroentropy/zerank-2
+uv run python jr.py rerank-bf scifact --split dev --first-stage dense --variant s1 --depth 50
+uv run python jr.py rerank-tpuf scifact --split dev --first-stage dense --depth 50 --models zeroentropy/zerank-2
+uv run python scoreboard.py scifact        # test runs: paired bootstrap against the dev-chosen opponent
 ```
 
-`serve` records its PIDs in `.scratch/jr1/server/*.pid`: stop both with `kill $(cat ...)`. Data and runs live in
-`.scratch/jr1/` (override with `JR_WORK`) and are not committed. Every run appends its config, git revision, and
+`serve` records its PID in `.scratch/jr2/server/bf.pid`: stop it with `kill $(cat ...)`. Data and runs live in
+`.scratch/jr2/` (override with `JR_WORK`) and are not committed. Every run appends its config, git revision, and
 date to `configs.jsonl`.
 
 ## Notes
 
-- blowfish's response does not report rerank tokens, so the Jev provider points at `jevproxy.py`, which forwards to
-  Jev and logs `usage.input_tokens` per request.
-- turbopuffer reports no rerank tokens either (its `billing` is bytes queried and returned), so its cost is estimated
-  from the pairs sent at 4 bytes per token and its list price per model.
+- blowfish reports the rerank tokens itself (`performance.reranking_tokens`, the field turbopuffer uses), and the harness sums
+  them; JR1 needed a logging proxy before that field existed. (That proxy's one-second p90 tail was its own listen backlog.)
+- turbopuffer reports its own rerank tokens in `performance.reranking_tokens` too. Runs made before the harness read it have an
+  estimate (4 bytes per token); `jr.py tpuf-tokens` measures the real count on a sample.
 - `typesafe/jev-1.13.0` is not enabled for this turbopuffer organization, so it is not a side column.
+- A candidate with no text cannot be reranked by voyage (HTTP 502 for the request), so both sides rerank the non-empty candidates
+  and put the empty ones last.
+- Splits with no dev set (ArguAna, SCIDOCS, TREC-COVID, Touché) refuse to run as `--split dev`: nothing is tuned on a test split.
+- Touché has BM25 candidates only (its corpus is too large to embed within the cap): `firststage` falls back to BM25 when a dataset has no embeddings.

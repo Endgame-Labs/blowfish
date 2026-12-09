@@ -35599,7 +35599,35 @@ One-client id-only p50 and p90 (ms): main 6.6/10.0, 6.2/9.3, 6.1/9.3; v0.1.156 6
 
 **Cleanup.** The instance, key pair, security group, volume, and `tmp/qw1/` prefix were deleted and checked. The local `.scratch/qw1` and `target/` were removed.
 
-## Jev reranking against turbopuffer's rerankers (JR1 pilot, 2026-12-08)
+## Jev reranking against turbopuffer's rerankers (JR1 pilot, 2026-12-08, and JR2, 2026-12-09)
+
+### JR2: eight benchmarks, one frozen config (2026-12-09)
+
+Frozen on dev (SciFact train, NFCorpus dev, FiQA dev): Jev prompt "Does this passage address the query?", the dense top 50 from
+Qwen3-Embedding-8B (Touché: BM25 top 50), and derived batching. Candidate depth 50 was equal to 100 on dev, at half the tokens
+(+0.009, CI -0.007 to +0.024, over 300 dev queries). nDCG@10 on the official test splits, one run each; the opponent is the turbopuffer
+reranker that won that benchmark's dev split, or the best dev mean (voyage-3) when there is none. The CI is a paired bootstrap of
+the Jev minus opponent difference.
+
+| Benchmark | Queries | First stage | blowfish + Jev | Opponent | Opponent nDCG@10 | Difference (95% CI) | Result |
+|---|---|---|---|---|---|---|---|
+| SciFact | 300 | 0.7887 | 0.8146 | zerank-2 | 0.7997 | +0.015 (-0.006 to +0.036) | Lead (not significant) |
+| NFCorpus | 323 | 0.4094 | 0.4384 | zerank-2 | 0.4360 | +0.002 (-0.010 to +0.015) | Lead (not significant) |
+| FiQA-2018 | 648 | 0.6071 | 0.5336 | voyage-3 | 0.6393 | -0.106 (-0.124 to -0.087) | Loss |
+| ArguAna | 1,406 | 0.7348 | 0.4298 | voyage-3 | 0.6808 | -0.251 (-0.267 to -0.236) | Loss |
+| SCIDOCS | 1,000 | 0.2715 | 0.2427 | voyage-3 | 0.2415 | +0.001 (-0.007 to +0.009) | Lead (not significant) |
+| TREC-COVID | 50 | 0.9062 | 0.8856 | voyage-3 | 0.9056 | -0.020 (-0.046 to +0.006) | Behind (not significant) |
+| Touché-2020 | 49 | 0.3686 (BM25) | 0.3160 | voyage-3 | 0.3490 | -0.033 (-0.088 to +0.021) | Behind (not significant) |
+| Quora | 10,000 | 0.8721 | 0.8202 | cohere v3.5 | 0.8719 | -0.052 (-0.056 to -0.047) | **Loss** |
+
+No benchmark is a win under the scoring rule (the CI excludes 0). Jev improved on its first stage on SciFact and NFCorpus and lost to
+it on all six others. At depth 50, Jev and turbopuffer count about the same tokens a query (18.3 to 21.1 k on SciFact and
+NFCorpus), Jev's p50 is 130 to 175 ms and zerank-2's is 230 to 380 ms, and Jev's cost depends on its unpublished price (assumed
+$0.10 per M tokens, about 4 times zerank-2's list price). JR1's p90 of 1.2 s was the harness proxy's listen backlog, not Jev
+(p90 is now 165 to 250 ms). turbopuffer does report rerank tokens (`performance.reranking_tokens`), and blowfish now does too.
+Every table, dev run, and caveat is in [bench/jr/LOG.md](../bench/jr/LOG.md).
+
+### JR1 pilot (2026-12-08)
 
 Same 100 dense first-stage candidates per query, reranked on blowfish with the `jev` provider and on turbopuffer with its
 best off-the-shelf reranker (`zeroentropy/zerank-2`, picked on dev). Official BEIR test splits, nDCG@10, one run each of a

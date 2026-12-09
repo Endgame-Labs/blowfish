@@ -600,7 +600,8 @@ impl Engine {
             last_included_write_at: Some(write_stamp(state.updated_at)),
             embedding_tokens: None,
             embedding_ms: None,
-            rerank_ms: None,
+            reranking_ms: None,
+            reranking_tokens: None,
         };
         Ok(Typed::Answer(IdsAnswer { rows, performance }))
     }

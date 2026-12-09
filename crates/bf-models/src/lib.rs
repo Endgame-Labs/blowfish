@@ -268,6 +268,25 @@ impl Models {
                     "model '{name}': concurrency, max_input_tokens, and batch_size must be positive"
                 ));
             }
+            if c.provider != Provider::Jev && c.instructions.is_some() {
+                return Err(format!(
+                    "model '{name}': instructions is only valid for the jev provider"
+                ));
+            }
+            if c.provider == Provider::Jev {
+                let q = c.instructions.as_deref().unwrap_or(JEV_DEFAULT_QUESTION);
+                let floor = 4 * (JEV_REQUEST_TOKENS + JEV_KEY_TOKENS);
+                if c.max_input_tokens < floor {
+                    return Err(format!(
+                        "model '{name}': jev needs max_input_tokens of at least {floor}"
+                    ));
+                }
+                if q.len() > c.max_input_tokens.saturating_mul(CHARS_PER_TOKEN) / 4 {
+                    return Err(format!(
+                        "model '{name}': instructions must be under a quarter of max_input_tokens"
+                    ));
+                }
+            }
             let key = match &c.api_key_env {
                 Some(var) => Some(std::env::var(var).map_err(|_| {
                     format!("model '{name}': environment variable {var} is not set")
@@ -512,9 +531,10 @@ impl Models {
 
     /// Jev: one request per packed batch of candidates, one `noul` question per candidate.
     ///
-    /// Batch size is derived from the context limit (`max_input_tokens`): each candidate is cut to
-    /// a quarter of the budget, then candidates are packed in order until the estimated tokens of
-    /// the query, the candidates, and one question per candidate would pass the limit.
+    /// Batch size is derived from the context limit (`max_input_tokens`): the query is cut to a
+    /// quarter of the budget and each candidate to what remains after the request framing, the
+    /// query, and its question (so a request never passes the limit), then candidates are packed in
+    /// order until the estimated tokens of the request would pass the limit.
     /// `batch_size`, when set, caps candidates per request.
     async fn rerank_jev(
         &self,
@@ -529,18 +549,25 @@ impl Models {
             .instructions
             .as_deref()
             .unwrap_or(JEV_DEFAULT_QUESTION);
-        let per_doc_cap = budget_chars / 4;
-        let docs: Vec<&str> = docs.iter().map(|d| truncate(d, per_doc_cap)).collect();
-        let cost = |d: &str| (d.len() + question.len()).div_ceil(CHARS_PER_TOKEN) + JEV_KEY_TOKENS;
         let limit = e.config.max_input_tokens;
+        // A request is the fixed framing, the query, and per candidate: its text, the question, and
+        // the keys. Cut the query to a quarter of the context (validation keeps the question under
+        // a quarter too), and each candidate to what is left, so even a one-candidate request fits.
+        let query = truncate(query, budget_chars / 4);
+        let fixed = JEV_REQUEST_TOKENS + query.len().div_ceil(CHARS_PER_TOKEN);
+        let question_cost = question.len().div_ceil(CHARS_PER_TOKEN) + JEV_KEY_TOKENS;
+        let per_doc_cap = limit.saturating_sub(fixed + question_cost) * CHARS_PER_TOKEN;
+        let per_doc_cap = per_doc_cap.min(budget_chars / 4);
+        let docs: Vec<&str> = docs.iter().map(|d| truncate(d, per_doc_cap)).collect();
+        let cost = |d: &str| d.len().div_ceil(CHARS_PER_TOKEN) + question_cost;
         let cap = e.config.batch_size.unwrap_or(usize::MAX);
         let mut batches: Vec<std::ops::Range<usize>> = vec![];
-        let (mut start, mut used) = (0, query.len().div_ceil(CHARS_PER_TOKEN));
+        let (mut start, mut used) = (0, fixed);
         for (i, d) in docs.iter().enumerate() {
             let c = cost(d);
             if i > start && (used + c > limit || i - start >= cap) {
                 batches.push(start..i);
-                (start, used) = (i, query.len().div_ceil(CHARS_PER_TOKEN));
+                (start, used) = (i, fixed);
             }
             used += c;
         }
@@ -575,8 +602,7 @@ impl Models {
                     }
                 }
                 let tokens = reply["usage"]["input_tokens"].as_u64().unwrap_or_else(|| {
-                    estimate_tokens(&[query.to_string()])
-                        + slice.iter().map(|d| cost(d) as u64).sum::<u64>()
+                    fixed as u64 + slice.iter().map(|d| cost(d) as u64).sum::<u64>()
                 });
                 Ok(Reranked { scores, tokens })
             }
@@ -735,8 +761,13 @@ impl Models {
 const CHARS_PER_TOKEN: usize = 3;
 /// The question Jev answers about each candidate when `instructions` is not set.
 const JEV_DEFAULT_QUESTION: &str = "Is this document relevant to the query?";
-/// Estimated tokens of JSON framing per candidate (its document key and its question key).
-const JEV_KEY_TOKENS: usize = 16;
+/// Tokens Jev counts for a request with one candidate whose query, text, and question are empty
+/// (measured against the API on 2026-12-09: 289 tokens with one-character strings, less 3 of text).
+const JEV_REQUEST_TOKENS: usize = 286;
+/// Tokens Jev counts per candidate beyond its text and question text: its document key, its
+/// question key, and the question type (measured: each added candidate with one-character strings
+/// cost 17 tokens, less 2 of text).
+const JEV_KEY_TOKENS: usize = 15;
 
 fn allowed_list(native: usize, allowed: &[usize]) -> String {
     let mut all: Vec<usize> = std::iter::once(native)

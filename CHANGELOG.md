@@ -8,11 +8,18 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - A rerank's full-precision vector rows are cached in blocks the size of a row (the stored width rounded up to a power of two: 2 KiB at 1,024 dimensions of f16) instead of 16 KiB sparse blocks, through a new `RangeRead::read_batch_rows`, and a GET of such small blocks covers the bytes it covered before, so a merged range of rows makes the same requests. A server whose exact-vector tails are not staged yet (a cold start under sustained load, where the paced copy does not finish) reads those rows through the range cache, and held 3.9 GiB of 16 KiB blocks around them. On the NQ hybrid store (2.68M rows, 1,024-dimension f16, m7gd.2xlarge) a cold start's peak RSS fell from 15.16 to 13.46 GiB and its steady RSS from 14.08 to 12.34 GiB (medians of three interleaved pairs), with q/s, p90, and recall at parity (instructions per query +1.9 percent on id-only hybrid, +13 percent on dense). A server with its tails staged is unchanged. No setting.
 
+## [0.1.161] - 2026-12-08
+
+### Changed
+
+- `performance` now reports `reranking_tokens` for a model `rerank_by`, the tokens the reranking provider counted for the query, as turbopuffer's response does. The field that reported the model call's time, `rerank_ms`, is renamed `reranking_ms`, the name turbopuffer uses, so a client written for turbopuffer reads both. For the `jev` provider, `reranking_tokens` equals the sum of the provider's `usage.input_tokens` (checked against a logging proxy on 6 queries, 118,783 tokens each way).
+- Startup now rejects `instructions` on any provider but `jev`, a `jev` model with `max_input_tokens` under 1,204, and `jev` `instructions` longer than a quarter of the context budget.
+
 ## [0.1.160] - 2026-12-08
 
 ### Added
 
-- A `jev` model provider for `rerank_by`: TypeSafe's System One API (`POST {base_url}/v1/systemone`) asked one yes/no question per candidate, scored by the probability of yes. Candidates are packed into requests from the model's `max_input_tokens` (each cut to a quarter of the budget, packed until the estimated tokens reach the limit), so the fixed prompt is paid once per batch and `batch_size` only caps it. One optional field, `instructions`, sets the question. See [models](docs/models.md).
+- A `jev` model provider for `rerank_by`: TypeSafe's System One API (`POST {base_url}/v1/systemone`) asked one yes/no question per candidate, scored by the probability of yes. Candidates are packed into requests from the model's `max_input_tokens`, so the fixed prompt is paid once per batch and `batch_size` only caps it. The request framing is measured against the API (286 tokens per request and 15 per candidate), the query is cut to a quarter of the budget, and each candidate to what remains, so even a one-candidate request never passes `max_input_tokens`. One optional field, `instructions`, sets the question. See [models](docs/models.md).
 
 ## [0.1.159] - 2026-12-08
 
@@ -1158,7 +1165,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.161...HEAD
+[0.1.161]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...v0.1.161
 [0.1.160]: https://github.com/endgame-labs/blowfish/compare/v0.1.159...v0.1.160
 [0.1.159]: https://github.com/endgame-labs/blowfish/compare/v0.1.158...v0.1.159
 [0.1.158]: https://github.com/endgame-labs/blowfish/compare/v0.1.157...v0.1.158

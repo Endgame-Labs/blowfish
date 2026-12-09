@@ -2432,7 +2432,7 @@ async fn typed_ids_path_serves_plain_queries_with_models_configured() {
                         .expect("the typed path serves it with models configured");
                     let mut response = engine.query("hot", request).await.unwrap();
                     assert!(response.performance.embedding_ms.is_none());
-                    assert!(response.performance.rerank_ms.is_none());
+                    assert!(response.performance.reranking_ms.is_none());
                     response.performance.server_total_ms = 0;
                     response.performance.query_execution_ms = 0;
                     let mut performance = answer.performance().clone();

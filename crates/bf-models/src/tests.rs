@@ -66,7 +66,21 @@ async fn systemone(State(f): State<Fake>, Json(b): Json<Value>) -> Json<Value> {
             )
         })
         .collect();
-    f.inputs.lock().unwrap().push(vec![docs.len().to_string()]);
+    let chars: usize = docs
+        .values()
+        .map(|d| d.as_str().unwrap().len())
+        .sum::<usize>()
+        + b["state"]["query"].as_str().unwrap().len()
+        + b["questions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|q| q["instructions"].as_str().unwrap().len())
+            .sum::<usize>();
+    f.inputs
+        .lock()
+        .unwrap()
+        .push(vec![docs.len().to_string(), chars.to_string()]);
     Json(
         json!({"model":"jev-latest","answers":answers,"usage":{"input_tokens":docs.len()*10,"output_tokens":1}}),
     )
@@ -91,7 +105,7 @@ fn models(url: &str, extra: Value) -> Arc<Models> {
         .extend(extra.as_object().unwrap().clone());
     let config: ModelsConfig = serde_json::from_value(json!({
         "emb": e,
-        "jev": {"provider":"jev","base_url":url,"model":"jev-latest","max_input_tokens":60},
+        "jev": {"provider":"jev","base_url":url,"model":"jev-latest","max_input_tokens":1300},
         "jev3": {"provider":"jev","base_url":url,"batch_size":3},
         "rr": {"provider":"rerank","base_url":url,"query_prefix":"","batch_size":2},
     }))
@@ -290,8 +304,12 @@ async fn jev_scores_candidates_with_packed_batches() {
 async fn jev_derives_batch_size_from_the_context_limit() {
     let f = Fake::default();
     let m = models(&serve(f.clone()).await, json!({}));
-    // max_input_tokens 60: each candidate costs (len + 40-character question) / 3 + 16 tokens.
-    let docs: Vec<String> = (0..6).map(|i| format!("doc {i} fox")).collect();
+    // max_input_tokens 1300: 287 tokens of framing and query, then about 229 per candidate
+    // (600 characters of text at three per token, its question, and 15 of keys), so four fit (287 + 4 * 229 = 1203),
+    // and a fifth would reach 1432.
+    let docs: Vec<String> = (0..6)
+        .map(|i| format!("doc {i} fox {}", "x".repeat(600)))
+        .collect();
     let r = m.rerank("jev", "fox", &docs).await.unwrap();
     assert_eq!(r.scores, vec![0.9; 6]);
     let sizes: Vec<usize> = f
@@ -303,7 +321,38 @@ async fn jev_derives_batch_size_from_the_context_limit() {
         .collect();
     assert_eq!(sizes.iter().sum::<usize>(), 6);
     assert!(
-        sizes.len() > 1 && sizes.iter().all(|&n| n <= 2),
+        sizes.len() > 1 && sizes.iter().all(|&n| n <= 4),
         "{sizes:?}"
     );
+}
+
+#[tokio::test]
+async fn jev_request_never_passes_the_context_limit() {
+    let f = Fake::default();
+    let url = serve(f.clone()).await;
+    let config: ModelsConfig = serde_json::from_value(json!({
+        "j": {"provider":"jev","base_url":url,"max_input_tokens":1300,
+              "instructions":"q".repeat(900)},
+    }))
+    .unwrap();
+    let m = Models::new(config).unwrap();
+    // A huge query and a huge candidate: a one-candidate request still fits in the limit.
+    let docs = vec!["d".repeat(100_000)];
+    m.rerank("j", &"w".repeat(100_000), &docs).await.unwrap();
+    let chars: usize = f.inputs.lock().unwrap()[0][1].parse().unwrap();
+    // Fixed framing is 286 tokens; the rest is three characters per token.
+    assert!(chars.div_ceil(3) + 286 + 15 <= 1300, "{chars}");
+}
+
+#[test]
+fn jev_validation_rejects_bad_instructions_and_small_contexts() {
+    let bad = |v: Value| Models::new(serde_json::from_value(json!({"m": v})).unwrap()).unwrap_err();
+    let e = bad(json!({"provider":"rerank","base_url":"http://x","instructions":"Is it?"}));
+    assert!(e.contains("only valid for the jev provider"), "{e}");
+    let e = bad(
+        json!({"provider":"jev","base_url":"http://x","max_input_tokens":1300,"instructions":"q".repeat(1500)}),
+    );
+    assert!(e.contains("quarter"), "{e}");
+    let e = bad(json!({"provider":"jev","base_url":"http://x","max_input_tokens":500}));
+    assert!(e.contains("at least"), "{e}");
 }
