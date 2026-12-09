@@ -40,7 +40,23 @@ SPLITS = {
     "trec-covid": {"dev": None, "test": "test"},
     "webis-touche2020": {"dev": None, "test": "test"},
     "quora": {"dev": "dev", "test": "test"},
+    # JR4: corpora over 1M docs, BM25 first stage only. A dataset with no dev split takes the default opponent.
+    "dbpedia-entity": {"dev": "dev", "test": "test"},
+    "nq": {"dev": None, "test": "test"},
+    "hotpotqa": {"dev": "dev", "test": "test"},
+    "fever": {"dev": "dev", "test": "test"},
+    "climate-fever": {"dev": None, "test": "test"},
+    # MS MARCO: the official dev queries are the benchmark ("test"); a seeded sample of train is its dev. DL19 and DL20 are
+    # their own datasets over the same corpus (their directories link to msmarco's corpus), with no dev split.
+    "msmarco": {"dev": "train", "test": "dev"},
+    "msmarco-dl19": {"dev": None, "test": "test"},
+    "msmarco-dl20": {"dev": None, "test": "test"},
 }
+BRIGHT_SUBSETS = ["biology", "earth_science", "economics", "psychology", "robotics", "stackoverflow", "sustainable_living", "leetcode", "pony", "aops", "theoremqa_questions", "theoremqa_theorems"]
+SPLITS.update({f"bright-{s}": {"dev": None, "test": "test"} for s in BRIGHT_SUBSETS})
+SPLITS.update({f"cqa-{f}": {"dev": None, "test": "test"} for f in ["android", "english", "gaming", "gis", "mathematica", "physics", "programmers", "stats", "tex", "unix", "webmasters", "wordpress"]})
+# Datasets that share one blowfish namespace (and corpus file) with another.
+NS_OF = {"msmarco-dl19": "msmarco", "msmarco-dl20": "msmarco"}
 BEIR_URL = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{}.zip"
 # BEIR drops a query's own id from results on these (it is a document in the corpus).
 IGNORE_IDENTICAL = {"quora", "arguana"}
@@ -57,8 +73,10 @@ def doc_text(title: str, text: str) -> str:
 
 
 def load_corpus(ds: str) -> dict[str, str]:
+    """The corpus, or for a big corpus the saved candidate subset (`cand/<ds>/corpus.sub.jsonl`, written by big.py)."""
     out = {}
-    with open(WORK / "data" / ds / "corpus.jsonl") as f:
+    sub = WORK / "cand" / ds / "corpus.sub.jsonl"
+    with open(sub if sub.exists() else WORK / "data" / ds / "corpus.jsonl") as f:
         for line in f:
             r = json.loads(line)
             out[str(r["_id"])] = doc_text(r.get("title"), r.get("text"))

@@ -1,7 +1,100 @@
 # JR log: Jev reranking on blowfish versus turbopuffer's rerankers
 
-JR3 (2026-12-09) is first and is the current result: Jev's score blended with the first stage (shipped), and a task-aware config. JR2 follows it. The JR1 pilot (2026-12-08) is kept below for history: its config
+JR4 (2026-12-09) is first: ten more benchmarks, frozen Config B, 0 new wins. JR3 (2026-12-09) is the config that ships: Jev's score blended with the first stage (shipped), and a task-aware config. JR2 follows it. The JR1 pilot (2026-12-08) is kept below for history: its config
 (prompt v4, candidate depth 100) was replaced on dev, so none of its numbers belong in the JR2 scoreboard.
+
+# JR4 (2026-12-09)
+
+JR4 adds ten benchmarks to the Jev scoreboard, all with the **frozen JR3 Config B, unchanged**: the shipped 50/50 blend with first-stage position, depth 50,
+JR2's short yes/no prompt (s1), derived batching, and the published E5 task description in the query on both sides (`Instruct: ...\nQuery: ...`, verbatim from
+`microsoft/unilm` `e5/utils.py`). Nothing was tuned on a test split. **Result: 0 wins against the raw opponent on all ten, so the total stays at 5 of 18.** Against the
+same-fusion opponent, 3 of the ten are wins (NQ, DL20, CQADupStack). The goal of 10 wins was not reached; the reason is below, and it is not a matter of more benchmarks.
+
+## What was run
+
+- **First stage: BM25 on blowfish for every new benchmark** (all corpora are over 1M docs except BRIGHT and CQADupStack, which use it too, for one way of doing it). No embeddings were made, so Fireworks spend is **$0**.
+  The corpus was streamed into a local blowfish (46K to 55K rows per second, 4.6M to 8.8M docs), indexed, and the top 100 per query saved; both sides get the identical top 50.
+  Blowfish's own BM25 is weaker than BEIR's published Elasticsearch BM25 on the same sets (DBPedia 0.271 against 0.313, NQ 0.278 against 0.329, MS MARCO dev nDCG 0.219 against 0.228), so first-stage numbers here are blowfish's, not BEIR's.
+- **Instruction per set** (E5): DBPedia "Given a query, retrieve relevant entity descriptions from DBPedia"; NQ "Given a question, retrieve Wikipedia passages that answer the question"; HotpotQA "Given a multi-hop question, retrieve documents that can help answer the question";
+  FEVER "Given a claim, retrieve documents that support or refute the claim"; Climate-FEVER "Given a claim about climate change, retrieve documents that support or refute the claim"; CQADupStack "Given a question, retrieve detailed question descriptions from Stackexchange that are duplicates to the given question".
+  **MS MARCO dev, DL19, DL20, and BRIGHT use E5's MS MARCO instruction** ("Given a web search query, retrieve relevant passages that answer the query"); BRIGHT has no published E5 instruction, so this is the generic fallback the brief names.
+- **Opponent:** chosen on the benchmark's dev split where it has one (100 seeded queries, all four turbopuffer rerankers, with the instruction): DBPedia dev voyage-3 (0.478; zerank-2 0.470, voyage-3-lite 0.473, cohere 0.448), HotpotQA dev cohere v3.5 (0.780; voyage-3 0.778, voyage-3-lite 0.771, zerank-2 0.700),
+  FEVER dev voyage-3-lite (0.756; cohere 0.755, voyage-3 0.754, zerank-2 0.739), MS MARCO a 100-query sample of its train queries (cohere 0.311; voyage-3 0.307). Where there is no dev split (NQ, Climate-FEVER, DL19, DL20, BRIGHT, CQADupStack) it is voyage-3, JR3's rule.
+  Several dev gaps are inside the noise, but the rule is the rule.
+- **Splits:** NQ, HotpotQA, FEVER, Climate-FEVER, and DBPedia test as in BEIR (their qrels and queries). **MS MARCO dev** is the 6,980 official dev queries (BEIR's `dev` qrels). **DL19** is BEIR's `msmarco` test qrels (43 judged queries), **DL20** is NIST's 2020 passage qrels with the track's queries (54 judged),
+  both over the 8.8M passages, scored with the graded judgments. **BRIGHT** is the 12 subsets of `xlangai/BRIGHT` (1,384 queries, `gold_ids`, each query's `excluded_ids` removed from the ranking; the repo's data corrections of November 2026 were not applied), one score: the mean over subsets of each subset's mean nDCG@10.
+  **CQADupStack** is BEIR's 12 forums (13,145 queries), one score: the mean over forums. For both, the bootstrap resamples queries within each subset and recomputes the mean of means.
+- **Jev** is `jev-1.14.0` (the model name the API reported on every collection run). Answers were collected with `jr3.py collect` (the provider's packing), as in JR3.
+
+## Scoreboard (every benchmark so far; Config B; nDCG@10; "fused" is blowfish + Jev as shipped)
+
+Wins use the rule: paired bootstrap 95% CI (10,000 resamples) for fused minus opponent excludes 0 on the high side. The columns "vs same fusion" apply the identical blend to the opponent's scores. "A" is JR3's no-instruction config (run only on the first eight).
+
+| Benchmark | Queries | First stage | Jev alone | Fused (B) | Opponent | Opponent | Fused minus opponent (95% CI) | Result | Opponent + same fusion | Fused minus opponent fused (95% CI) | Result | Config A result |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| SciFact | 300 | 0.7893 | 0.8104 | 0.8213 | zerank-2 | 0.7985 | +0.023 (+0.005 to +0.041) | **Win** | 0.7996 | +0.022 (+0.007 to +0.037) | **Win** | Win |
+| NFCorpus | 323 | 0.4094 | 0.4365 | 0.4436 | zerank-2 | 0.4303 | +0.013 (+0.002 to +0.025) | **Win** | 0.4362 | +0.007 (-0.001 to +0.015) | Lead (n.s.) | Lead (n.s.) |
+| FiQA-2018 | 648 | 0.6045 | 0.5639 | 0.6359 | voyage-3 | 0.6225 | +0.013 (-0.003 to +0.030) | Lead (n.s.) | 0.6427 | -0.007 (-0.020 to +0.006) | Behind (n.s.) | Behind (n.s.) |
+| ArguAna | 1,406 | 0.7348 | 0.7570 | 0.8341 | voyage-3 | 0.7951 | +0.039 (+0.027 to +0.052) | **Win** | 0.8104 | +0.024 (+0.014 to +0.034) | **Win** | Loss |
+| SCIDOCS | 1,000 | 0.2716 | 0.2509 | 0.2889 | voyage-3 | 0.2497 | +0.039 (+0.031 to +0.047) | **Win** | 0.2715 | +0.017 (+0.012 to +0.023) | **Win** | Win |
+| TREC-COVID | 50 | 0.9040 | 0.8791 | 0.9064 | voyage-3 | 0.9028 | +0.004 (-0.011 to +0.018) | Lead (n.s.) | 0.9033 | +0.003 (-0.009 to +0.015) | Lead (n.s.) | Lead (n.s.) |
+| Touché-2020 (v2) | 49 | 0.3686 (BM25) | 0.3175 | 0.4508 | voyage-3 | 0.3872 | +0.064 (+0.020 to +0.108) | **Win** | 0.4482 | +0.003 (-0.022 to +0.027) | Lead (n.s.) | Win |
+| Quora | 10,000 | 0.8725 | 0.8514 | 0.8739 | voyage-3 | 0.8892 | -0.015 (-0.018 to -0.012) | **Loss** | 0.8933 | -0.019 (-0.022 to -0.017) | **Loss** | Loss |
+| DBPedia-entity | 400 | 0.2705 (BM25) | 0.4060 | 0.3757 | voyage-3 | 0.4165 | -0.041 (-0.052 to -0.030) | **Loss** | 0.3825 | -0.007 (-0.014 to +0.001) | Behind (n.s.) | not run |
+| NQ | 3,452 | 0.2783 (BM25) | 0.5372 | 0.5040 | voyage-3 | 0.5587 | -0.055 (-0.062 to -0.048) | **Loss** | 0.4894 | +0.015 (+0.009 to +0.020) | **Win** | not run |
+| HotpotQA | 7,405 | 0.5833 (BM25) | 0.7300 | 0.7161 | cohere v3.5 | 0.7323 | -0.016 (-0.019 to -0.013) | **Loss** | 0.7176 | -0.002 (-0.004 to +0.001) | Behind (n.s.) | not run |
+| FEVER | 6,666 | 0.5063 (BM25) | 0.7812 | 0.7242 | voyage-3-lite | 0.7878 | -0.064 (-0.068 to -0.059) | **Loss** | 0.7316 | -0.007 (-0.011 to -0.004) | **Loss** | not run |
+| Climate-FEVER | 1,535 | 0.1376 (BM25) | 0.1993 | 0.1910 | voyage-3 | 0.2307 | -0.040 (-0.048 to -0.032) | **Loss** | 0.2133 | -0.022 (-0.027 to -0.018) | **Loss** | not run |
+| TREC-DL 2019 | 43 | 0.4513 (BM25) | 0.6940 | 0.6386 | voyage-3 | 0.7149 | -0.076 (-0.111 to -0.046) | **Loss** | 0.6366 | +0.002 (-0.017 to +0.020) | Lead (n.s.) | not run |
+| TREC-DL 2020 | 54 | 0.4789 (BM25) | 0.6589 | 0.6463 | voyage-3 | 0.6735 | -0.027 (-0.053 to +0.001) | Behind (n.s.) | 0.6267 | +0.020 (+0.003 to +0.036) | **Win** | not run |
+| MS MARCO dev | 6,980 | 0.2191 (BM25) | 0.3302 | 0.3189 | cohere v3.5 | 0.3582 | -0.039 (-0.045 to -0.034) | **Loss** | 0.3378 | -0.019 (-0.023 to -0.015) | **Loss** | not run |
+| BRIGHT (mean of 12) | 1,384 | 0.1016 (BM25) | 0.2096 | 0.1707 | voyage-3 | 0.2084 | -0.038 (-0.046 to -0.030) | **Loss** | 0.1752 | -0.004 (-0.009 to +0.001) | Behind (n.s.) | not run |
+| CQADupStack (mean of 12) | 13,145 | 0.3145 (BM25) | 0.4331 | 0.4188 | voyage-3 | 0.4408 | -0.022 (-0.025 to -0.019) | **Loss** | 0.4106 | +0.008 (+0.006 to +0.010) | **Win** | not run |
+
+Config B, 18 benchmarks: **5 wins against the raw opponent** (all from JR3), **6 against the same-fusion opponent** (SciFact, ArguAna, SCIDOCS, NQ, DL20, CQADupStack), 1 clear loss in JR3's eight (Quora) and 9 clear losses among the ten new sets
+(DBPedia, NQ, HotpotQA, FEVER, Climate-FEVER, DL19, MS MARCO dev, BRIGHT, and CQADupStack lose to the raw opponent; DL20 is not significant). MS MARCO dev on the official metric, **MRR@10**: first stage 0.1763, fused 0.2745, cohere v3.5 0.3147 (fused minus cohere -0.040, CI -0.047 to -0.034), a loss as well.
+Paired against the first stage, fused is +0.053 to +0.226 on every new set (the BM25 candidates are much improved by Jev), so the product is still a large gain over BM25; it just does not beat the best hosted rerankers.
+
+**Why 0 of 10, and why more benchmarks will not fix it.** Two things differ from the dense sets of JR3:
+1. **The blend with a BM25 rank hurts Jev here.** On all ten new sets Jev alone scores above the fused score (NQ 0.537 against 0.504, FEVER 0.781 against 0.724, DL19 0.694 against 0.639, BRIGHT 0.210 against 0.171, CQADupStack 0.433 against 0.419). JR3 tuned the 50/50 weight on dense candidates, where first-stage position is a strong, independent signal; a BM25 position over a 4M to 9M passage corpus is a weak one.
+2. **Even Jev alone does not beat the raw opponent anywhere.** Post hoc, from the cached answers (not a result, since the config was frozen first): Jev alone minus opponent is DBPedia -0.011 (CI -0.019 to -0.002), NQ -0.022, HotpotQA -0.002 (-0.005 to +0.000), FEVER -0.007, Climate-FEVER -0.031, DL19 -0.021 (n.s.), DL20 -0.015 (n.s.), MS MARCO dev -0.028, BRIGHT +0.001 (n.s.), CQADupStack -0.008 (-0.011 to -0.005). No significant wins, so choosing a better blend weight for BM25 candidates would turn some losses into ties (HotpotQA, DL19, DL20, BRIGHT) but not into wins.
+The 10 wins goal therefore is not reachable on these benchmarks with this model and config. A candidate round, pending a decision: pick the blend weight per first-stage kind on dev (BM25 against dense), which can only close the gap to ties here.
+
+## Latency and cost per query
+
+Jev costs are input tokens at the assumed 0.10 US dollars per million (JR1 to JR3's assumption); the opponent's are tokens at turbopuffer's list price (voyage-3 0.05, voyage-3-lite 0.02, cohere v3.5 0.10). A `*` marks tokens estimated at 4 bytes per token
+(cohere does not report `reranking_tokens`). The opponent's latency is turbopuffer's query latency for the 50-document rerank through the integration with 8 clients; the **cohere rows' p90 (3.4 s) is the harness waiting out rate-limit retries (HTTP 429), not the model's latency**.
+Jev through the shipped provider, measured on 100 NQ test queries (BM25 top 50 with `rerank_by`, 4 clients): **p50 201 ms and p90 292 ms**, 7,799 rerank tokens per query against 7,824 in the collection run.
+Its nDCG there was 0.4245 against 0.4330 from the cached answers for the same 100 queries (the same candidates; Jev's answers are not bit-stable between calls, and JR3's SciFact check matched to 0.0001, so 0.0085 on 100 queries is within the noise a query-level standard error of about 0.03 allows).
+
+| Benchmark | Queries | Jev input tokens per query | Jev USD per query | Opponent | Opponent tokens per query | Opponent USD per query | Opponent p50 / p90 ms |
+|---|---|---|---|---|---|---|---|
+| dbpedia-entity | 400 | 5,685 | $0.00057 | voyage/rerank-3 | 4,835 | $0.00024 | 159 / 194 |
+| nq | 3,452 | 7,690 | $0.00077 | voyage/rerank-3 | 6,778 | $0.00034 | 165 / 201 |
+| hotpotqa | 7,405 | 5,767 | $0.00058 | cohere/rerank-v3.5 | 6,238* | $0.00062 | 230 / 3440 |
+| fever | 6,666 | 8,920 | $0.00089 | voyage/rerank-3-lite | 8,063 | $0.00016 | 153 / 193 |
+| climate-fever | 1,535 | 13,127 | $0.00131 | voyage/rerank-3 | 12,637 | $0.00063 | 181 / 221 |
+| msmarco-dl19 | 43 | 5,757 | $0.00058 | voyage/rerank-3 | 4,872 | $0.00024 | 161 / 270 |
+| msmarco-dl20 | 54 | 5,871 | $0.00059 | voyage/rerank-3 | 5,051 | $0.00025 | 168 / 266 |
+| msmarco | 6,980 | 5,874 | $0.00059 | cohere/rerank-v3.5 | 5,758* | $0.00058 | 229 / 3483 |
+| bright | 1,384 | 21,669 | $0.00217 | voyage/rerank-3 | 29,104 | $0.00146 | 210 / 266 |
+| cqa | 13,145 | 13,559 | $0.00136 | voyage/rerank-3 | 12,702 | $0.00064 | 185 / 236 |
+
+## Spend (assumed Jev price)
+
+- **Jev:** 400.9M input tokens on the test splits (no Jev spend on dev: dev was used only to choose the opponent), **40.09 US dollars** of the 80 cap. Collection used 16 clients and no query failed.
+- **turbopuffer:** about **22.8 US dollars** of rerank tokens (dev opponent selection on 4 sets plus the ten test runs; cohere runs priced from the 4-byte estimate), under the 40 cap. Only the union of candidate docs was uploaded (4K to 315K docs a set, ids shortened to ordinals because turbopuffer limits ids to 64 bytes, and some BEIR ids are longer).
+  Every namespace was `blowfish-oracle-jr-*` and deleted in a `finally`; the final listing of that prefix was empty. The three `blowfish-oracle-wiki*` namespaces seen on the account are not mine and were left alone.
+- **Fireworks:** 0 (BM25 only).
+- Running total with JR1 to JR3 (about 51 Jev, 22 turbopuffer, 15 Fireworks): about 91 Jev, 45 turbopuffer, 15 Fireworks.
+
+## Things found along the way
+
+- **A blowfish bug, not fixed (this is a measurement round):** under concurrent BM25 queries against the 5.4M-row FEVER namespace, the server logged 49 panics, and queries returned HTTP 500 or 503 "query worker panicked" (17 seen by the FEVER first-stage client) from `crates/bf-text/src/segment.rs:234`
+  (`DenseFrequencies::get` unwraps a `binary_search_by_key` on the overflow table, which has no entry for a row whose stored term frequency is 255). The harness retried each one and every retry succeeded, so no result is missing; but a retry should not be needed. Worth an issue for the owner of bf-text.
+- Blowfish refuses a full-text query over 8,192 bytes, and one BRIGHT query of 8,000 bytes still failed; the first stage clips BRIGHT queries to 4,000 bytes at a word boundary (both rerankers still get the whole query). BRIGHT's BM25 numbers are therefore lower than published BM25 runs on the long posts.
+- Blowfish rejects document ids over 64 bytes (DBPedia titles), so the corpus is loaded with line numbers as ids and mapped back.
+- The BRIGHT query is long, and Jev's provider truncates a query to 6,144 bytes while the hosted rerankers see all of it (a slight edge to the opponents on BRIGHT).
 
 # JR3 (2026-12-09)
 
