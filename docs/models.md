@@ -11,6 +11,7 @@ Three provider types exist:
 | --- | --- | --- |
 | `local` | A GGUF model **inside the blowfish process** (llama.cpp), on CPU | Self-contained: no external service to run or pay for (requires `--features local-models`) |
 | `openai_embeddings` | Any OpenAI-compatible `POST {base_url}/v1/embeddings` | GPU servers and hosted APIs: llama.cpp `llama-server`, vLLM, TEI, Ollama, Fireworks, OpenRouter, and OpenAI |
+| `jev` | TypeSafe System One, `POST {base_url}/v1/systemone`: one yes/no question per candidate, scored by the probability of yes | Jev, hosted |
 | `rerank` | A Cohere/Jina-style `POST {base_url}/v1/rerank` | GPU servers and hosted APIs: vLLM, TEI, Jina, Cohere, Voyage, and llama.cpp `--reranking` |
 
 With no `[models]` entries, `embed` and model `rerank_by` return a clear `400`, and everything else is
@@ -147,6 +148,31 @@ Retries back off exponentially and honor `Retry-After`. After the retries, a pro
 client as `429`, a provider `5xx` as `502`, an unreachable provider as `503`, a timeout as `504`, and a
 provider `4xx` as `502` (blowfish's configuration is wrong, not the client's request). Provider error bodies
 are logged, never returned.
+
+### Jev (TypeSafe System One)
+
+```toml
+[models."typesafe/jev"]
+provider = "jev"
+base_url = "https://api.typesafe.ai"          # POST {base_url}/v1/systemone
+model = "jev-latest"
+api_key_env = "TYPESAFE_API_KEY"
+concurrency = 8
+max_input_tokens = 8192                       # context limit; derives the batch size
+# instructions = "Is this document relevant to the query?"   # the yes/no question (this is the default)
+# batch_size = 20                             # optional cap on candidates per request
+```
+
+`rerank_by: {model, attribute, query}` sends `{model, state: {query, documents: {d0, d1, ...}}, questions:
+{d0: {type: "noul", instructions}, ...}}` and uses each answer's `noul` (the probability of yes, 0 to 1) as the
+score. Batching amortizes the fixed prompt: one pair costs about 300 input tokens, and three candidates in one request
+about 380.
+
+**Batch size is derived, not set.** Each candidate is cut to a quarter of the context budget
+(`max_input_tokens` at three characters per token), so at least four fit. Candidates are then packed in order into
+a request until the estimated tokens (the query, plus each candidate, its question, and 16 tokens of JSON framing)
+would pass `max_input_tokens`. `batch_size` only caps that. Batches go out in parallel through the model's
+`concurrency` pool. Token usage in `performance` comes from the response's `usage.input_tokens`.
 
 ## What clients write
 
