@@ -12,7 +12,7 @@ import jr
 
 OPPONENT = {
     "scifact": "zeroentropy_zerank-2", "nfcorpus": "zeroentropy_zerank-2", "fiqa": "voyage_rerank-3",
-    "quora": None,  # set from Quora dev once it has run
+    "quora": "cohere_rerank-v3.5",  # won Quora dev
 }
 DEFAULT_OPPONENT = "voyage_rerank-3"
 TEST_ORDER = ["scifact", "nfcorpus", "fiqa", "arguana", "scidocs", "trec-covid", "webis-touche2020", "quora"]
