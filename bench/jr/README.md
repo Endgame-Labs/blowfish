@@ -42,6 +42,15 @@ uv run python scoreboard.py scifact        # test runs: paired bootstrap against
 `.scratch/jr2/` (override with `JR_WORK`) and are not committed. Every run appends its config, git revision, and
 date to `configs.jsonl`.
 
+## JR3: ranking resolution and fusion
+
+`jr3.py collect` asks Jev directly (the same packing as the provider) and caches every raw answer per candidate under
+`.scratch/jr3/jev/`: `s1` is JR2's prompt, `g4` and `c4` are graded questions (TREC-style 0 to 3 as a `score` and a
+`choice`), and `m3` is three yes/no strictness levels. `fuse.py` scores any extractor and fusion form offline from that
+cache (no spend), `scoreboard3.py [plain|inst]` runs the test scoreboard with paired bootstraps, and `verify.py` runs
+the shipped provider (an ANN `rerank_by` query) and checks it against the offline numbers. `jr.py rerank-tpuf` now
+saves each reranker's scores (`*.scores.json`), so the same fusion is applied to turbopuffer's output offline.
+
 ## Notes
 
 - blowfish reports the rerank tokens itself (`performance.reranking_tokens`, the field turbopuffer uses), and the harness sums

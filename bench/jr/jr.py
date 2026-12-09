@@ -314,6 +314,8 @@ TPUF_USD_PER_MTOK = {"cohere/rerank-v3.5": 0.10, "voyage/rerank-3": 0.05, "voyag
 def cmd_rerank_tpuf(a):
     ds, ns = a.dataset, f"blowfish-oracle-jr-{a.dataset}"
     queries = C.load_queries(ds)
+    if a.task:  # JR3: the same task description Jev gets, in the same place (the query text)
+        queries = {q: f"Instruct: {a.task}\nQuery: {t}" for q, t in queries.items()}
     corpus = C.load_corpus(ds)
     cands = {q: ids[: a.depth] for q, ids in load_cands(ds, a.split, a.first_stage).items()}
     qids = [q for q in C.split_queries(ds, a.split, a.limit, seed=1) if q in cands]
@@ -358,7 +360,7 @@ def cmd_rerank_tpuf(a):
             n = max(len(res), 1)
             have = [t for t in real_tokens if t is not None]
             extra = {"tokens_per_query": sum(have) / len(have) if have else None, "est_tokens_per_query": toks / n, "est_cost_usd_per_query": (sum(have) / len(have) if have else toks / n) / 1e6 * TPUF_USD_PER_MTOK.get(model, 0), "billing_sample": billing[:2], "billing_total": {k: sum(b.get(k, 0) or 0 for b in billing) for k in {k for b in billing for k in b if isinstance(b[k], (int, float))}}}
-            finish(f"tpuf-{model.replace('/', '_')}-{a.first_stage}-d{a.depth}", ds, a.split, a.first_stage, qids, res,
+            finish(f"tpuf-{model.replace('/', '_')}-{a.first_stage}-d{a.depth}{'-inst' if a.task else ''}", ds, a.split, a.first_stage, qids, res,
                    {"model": model, "concurrency": a.concurrency, "limit": a.limit, "depth": a.depth}, extra)
     finally:
         d = http.delete(base)
@@ -419,7 +421,7 @@ def main():
         ("serve", cmd_serve, []),
         ("firststage", cmd_firststage, [("dataset", {}), ("--splits", {"nargs": "+", "default": ["dev"]}), ("--limit", {"type": int, "default": 100})]),
         ("rerank-bf", cmd_rerank_bf, [("dataset", {}), ("--split", {"default": "dev"}), ("--first-stage", {"default": "hybrid"}), ("--variant", {"default": "v1"}), ("--limit", {"type": int, "default": 100}), ("--concurrency", {"type": int, "default": 4}), ("--depth", {"type": int, "default": 100})]),
-        ("rerank-tpuf", cmd_rerank_tpuf, [("dataset", {}), ("--split", {"default": "dev"}), ("--first-stage", {"default": "hybrid"}), ("--models", {"nargs": "+"}), ("--limit", {"type": int, "default": 100}), ("--concurrency", {"type": int, "default": 4}), ("--depth", {"type": int, "default": 100})]),
+        ("rerank-tpuf", cmd_rerank_tpuf, [("dataset", {}), ("--split", {"default": "dev"}), ("--first-stage", {"default": "hybrid"}), ("--models", {"nargs": "+"}), ("--limit", {"type": int, "default": 100}), ("--concurrency", {"type": int, "default": 4}), ("--depth", {"type": int, "default": 100}), ("--task", {"default": None})]),
         ("tpuf-tokens", cmd_tpuf_tokens, [("datasets", {"nargs": "+"}), ("--models", {"nargs": "+", "default": ["voyage/rerank-3", "zeroentropy/zerank-2"]}), ("--first-stage", {"default": "dense"}), ("--n", {"type": int, "default": 30}), ("--depth", {"type": int, "default": 50})]),
         ("score-first", cmd_score_first, [("dataset", {}), ("--split", {"default": "test"}), ("--first-stage", {"default": "hybrid"})]),
     ]:

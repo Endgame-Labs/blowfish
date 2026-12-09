@@ -50,7 +50,8 @@ def order_docs(ids, s, how, param):
     s = np.asarray(s, dtype=float)
     fr = np.arange(n)  # first-stage rank, 0 best
     if how == "raw":  # ties fall to id order (the harness asks rank_by id asc)
-        idx = sorted(range(n), key=lambda i: (-s[i], ids[i]))
+        key = (lambda d: int(d)) if all(d.isdigit() for d in ids) else (lambda d: d)  # blowfish orders integer-like ids numerically
+        idx = sorted(range(n), key=lambda i: (-s[i], key(ids[i])))
     elif how == "tb":  # bucket the Jev score to param, break ties on first-stage rank
         idx = sorted(range(n), key=lambda i: (-math.floor(s[i] / param + 1e-9), fr[i]))
     elif how == "convex":  # w * jev + (1 - w) * first-stage rank score
@@ -90,7 +91,7 @@ def evaluate(ds, split, data, kind, how="raw", param=None, kinds=None):
 
 
 def first_stage(ds, split, qids):
-    cands = J.load_cands(ds, split, "dense")
+    cands = J.load_cands(ds, split, __import__("jr3").fs_mode(ds, split))
     qrels = C.load_qrels(ds, C.SPLITS[ds][split])
     return C.ndcg10(C.ranked_run({q: cands[q][:50] for q in qids}), qrels, ds, qids)["per_query"]
 
@@ -115,7 +116,7 @@ def minmax(x):
 def evaluate_tpuf(ds, split, name, how="raw", param=None, norm="minmax"):
     """Fuse a turbopuffer reranker's saved scores with first-stage rank: same forms as Jev (scores normalized per query)."""
     qrels = C.load_qrels(ds, C.SPLITS[ds][split])
-    cands = J.load_cands(ds, split, "dense")
+    cands = J.load_cands(ds, split, __import__("jr3").fs_mode(ds, split))
     sc = tpuf_scores(ds, split, name)
     run = {}
     for q, rows in sc.items():

@@ -19,7 +19,7 @@ import httpx
 import common as C
 import jr as J
 
-JEV_URL = C.os.environ.get("JR_JEV_UPSTREAM", "https://typesafe.int.exe.xyz")
+JEV_URL = C.JEV_UPSTREAM  # the public vendor host unless JR_JEV_UPSTREAM is set; the key is read from the environment only
 CTX, CPT = 8192, 3
 REQ_TOKENS, KEY_TOKENS = 291, 24
 TREC_GRADES = [
@@ -40,7 +40,17 @@ QSETS = {
         ("c", {"type": "noul", "instructions": "Does this passage fully answer the query?"}),
     ],
 }
+# Other yes/no prompts, tried under fusion (JR2's v4 and s2 to s5 are in jr.VARIANTS; s6 and s7 are new).
+for _k, _q in {**{k: v for k, v in J.VARIANTS.items() if k != "s1"},
+               "s6": "Does this passage directly answer the query?",
+               "s7": "Is this passage relevant to the query?"}.items():
+    QSETS[_k] = [("a", {"type": "noul", "instructions": _q})]
 LEDGER = C.WORK / "spend.jsonl"
+
+
+def fs_mode(ds, split) -> str:
+    """Dense candidates, or BM25 for a dataset with no embeddings (Touché)."""
+    return "dense" if (C.WORK / "cand" / ds / f"{split}-dense.jsonl").exists() else "bm25"
 
 
 def est(s: str) -> int:
@@ -68,7 +78,7 @@ def pack(query: str, docs: list[str], specs) -> list[range]:
 def post(body):
     for attempt in range(8):
         try:
-            r = httpx.post(f"{JEV_URL}/v1/systemone", json=body, timeout=180)
+            r = httpx.post(f"{JEV_URL}/v1/systemone", json=body, timeout=180, headers=C.auth(C.JEV_KEY))
             if r.status_code in (429, 500, 502, 503, 504):
                 time.sleep(min(2**attempt, 30))
                 continue
@@ -114,7 +124,7 @@ def cmd_collect(a):
     ds, split = a.dataset, a.split
     queries = C.load_queries(ds)
     corpus = C.load_corpus(ds)
-    cands = {q: ids[: a.depth] for q, ids in J.load_cands(ds, split, "dense").items()}
+    cands = {q: ids[: a.depth] for q, ids in J.load_cands(ds, split, fs_mode(ds, split)).items()}
     qids = [q for q in C.split_queries(ds, split, a.limit, seed=1) if q in cands]
     tag = a.tag or "plain"
     out = C.WORK / "jev" / ds / split / f"{a.qset}-d{a.depth}-{tag}.json"

@@ -775,13 +775,15 @@ const JEV_KEY_TOKENS: usize = 24;
 
 /// Blend Jev's probabilities with the candidates' first-stage order, half and half.
 ///
-/// A yes/no answer clusters near 0.98 and 0.01 (and is rounded to two decimals), so among the
-/// candidates Jev calls relevant its order is close to arbitrary and a strong first stage gets
-/// scrambled. The candidates arrive in first-stage order, so a candidate at position `i` of `n`
-/// gets `1 - i / (n - 1)` as a second score, and the result is the plain average of the two. Equal
-/// weights are not a tuned knob: on three dev sets (SciFact, NFCorpus, and FiQA, 100 queries each),
-/// any weight from 0.4 to 0.6 on Jev scored within 0.002 of the best (see `bench/jr/LOG.md`), and
-/// 0.5 is its middle. One candidate has no order to blend, so its score is Jev's own.
+/// Jev alone throws away what the first stage knew, and the two are different signals, so an
+/// average beats either (it is an ensemble, not a tie-break: Jev's two-decimal answers are tied for
+/// only about 2 of the top 10 candidates, and breaking those ties by first-stage rank gained 0.004
+/// of nDCG@10 where the blend gained 0.04). The candidates arrive in first-stage order, so a
+/// candidate at position `i` of `n` gets `1 - i / (n - 1)` as a second score, and the result is
+/// the plain average of the two. Equal
+/// weights are not a tuned knob: on four dev sets (SciFact, NFCorpus, FiQA, and Quora, 100 queries
+/// each) they scored best, a weight of 0.3 or 0.4 on Jev came within 0.004, and 0.6 scored 0.007
+/// lower (see `bench/jr/LOG.md`). One candidate has no order to blend, so its score is Jev's own.
 fn fuse_with_first_stage(scores: &mut [f32]) {
     let n = scores.len();
     if n < 2 {

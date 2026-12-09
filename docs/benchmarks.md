@@ -35599,7 +35599,49 @@ One-client id-only p50 and p90 (ms): main 6.6/10.0, 6.2/9.3, 6.1/9.3; v0.1.156 6
 
 **Cleanup.** The instance, key pair, security group, volume, and `tmp/qw1/` prefix were deleted and checked. The local `.scratch/qw1` and `target/` were removed.
 
-## Jev reranking against turbopuffer's rerankers (JR1 pilot, 2026-12-08, and JR2, 2026-12-09)
+## Jev reranking against turbopuffer's rerankers (JR1 pilot, 2026-12-08, JR2, 2026-12-09, and JR3, 2026-12-09)
+
+### JR3: blending Jev with the first stage (2026-12-09)
+
+JR3 tested whether Jev's scores lack ranking resolution (graded questions, several yes/no strictness levels, tie-breaks), fusion with the first stage, and
+the published task description. On four dev sets (SciFact train, NFCorpus dev, FiQA dev, Quora dev, 100 queries each) resolution did not help (a graded 0 to 3 question
+scored 0.616 against 0.642 for yes/no alone; Jev's answers are tied for only about 2 of a query's top 10), and **blending Jev's probability half and half with the
+candidate's first-stage position lifted the dev mean from 0.642 to 0.680** (first stage alone 0.645). That blend is now how the `jev` provider scores (`docs/models.md`).
+The shipped provider matched the offline numbers on SciFact test (0.8286 against 0.8287). nDCG@10 on the official test splits, dense top 50 (Touché: BM25),
+one run per config; the opponent is the dev-chosen turbopuffer reranker (zerank-2 on SciFact and NFCorpus, voyage-3 on FiQA and the four sets with no dev split, cohere v3.5 on Quora,
+voyage-3 for Quora in Config B); the "same fusion" columns blend the opponent's scores with the first stage on our side.
+
+**Config A (frozen first, no task description):**
+
+| Benchmark | Queries | First stage | Jev alone | blowfish + Jev (fused) | Opponent | Opponent nDCG@10 | Fused minus opponent (95% CI) | Result | Opponent + same fusion | Fused minus opponent fused (95% CI) | Result |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| SciFact | 300 | 0.7893 | 0.8095 | 0.8287 | zerank-2 | 0.8003 | +0.028 (+0.010 to +0.046) | **Win** | 0.8019 | +0.027 (+0.011 to +0.043) | **Win** |
+| NFCorpus | 323 | 0.4094 | 0.4354 | 0.4417 | zerank-2 | 0.4360 | +0.006 (-0.005 to +0.017) | Lead (n.s.) | 0.4383 | +0.003 (-0.003 to +0.010) | Lead (n.s.) |
+| FiQA-2018 | 648 | 0.6045 | 0.5666 | 0.6352 | voyage-3 | 0.6377 | -0.002 (-0.019 to +0.014) | Behind (n.s.) | 0.6499 | -0.015 (-0.027 to -0.002) | **Loss** |
+| ArguAna | 1,406 | 0.7348 | 0.4155 | 0.6006 | voyage-3 | 0.6797 | -0.079 (-0.091 to -0.067) | **Loss** | 0.7216 | -0.121 (-0.132 to -0.110) | **Loss** |
+| SCIDOCS | 1,000 | 0.2716 | 0.2238 | 0.2757 | voyage-3 | 0.2415 | +0.034 (+0.027 to +0.041) | **Win** | 0.2684 | +0.007 (+0.002 to +0.013) | **Win** |
+| TREC-COVID | 50 | 0.9040 | 0.8761 | 0.9109 | voyage-3 | 0.9036 | +0.007 (-0.007 to +0.021) | Lead (n.s.) | 0.8999 | +0.011 (-0.001 to +0.024) | Lead (n.s.) |
+| Touché-2020 (v2) | 49 | 0.3686 (BM25) | 0.3326 | 0.4319 | voyage-3 | 0.3489 | +0.083 (+0.042 to +0.125) | **Win** | 0.3900 | +0.042 (+0.015 to +0.069) | **Win** |
+| Quora | 10,000 | 0.8725 | 0.7771 | 0.8497 | cohere v3.5 | 0.8721 | -0.022 (-0.026 to -0.018) | **Loss** | 0.8851 | -0.035 (-0.039 to -0.032) | **Loss** |
+
+3 wins against the raw opponent and the same 3 against the fused one (SciFact, SCIDOCS, Touché); ArguAna and Quora are clear losses. Mean 0.6218, against 0.6193 for the first stage.
+
+**Config B (the published E5 task description in the query, on both sides):**
+
+| Benchmark | Queries | First stage | Jev alone | blowfish + Jev (fused) | Opponent | Opponent nDCG@10 | Fused minus opponent (95% CI) | Result | Opponent + same fusion | Fused minus opponent fused (95% CI) | Result |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| SciFact | 300 | 0.7893 | 0.8104 | 0.8213 | zerank-2 | 0.7985 | +0.023 (+0.005 to +0.041) | **Win** | 0.7996 | +0.022 (+0.007 to +0.037) | **Win** |
+| NFCorpus | 323 | 0.4094 | 0.4365 | 0.4436 | zerank-2 | 0.4303 | +0.013 (+0.002 to +0.025) | **Win** | 0.4362 | +0.007 (-0.001 to +0.015) | Lead (n.s.) |
+| FiQA-2018 | 648 | 0.6045 | 0.5639 | 0.6359 | voyage-3 | 0.6225 | +0.013 (-0.003 to +0.030) | Lead (n.s.) | 0.6427 | -0.007 (-0.020 to +0.006) | Behind (n.s.) |
+| ArguAna | 1,406 | 0.7348 | 0.7570 | 0.8341 | voyage-3 | 0.7951 | +0.039 (+0.027 to +0.052) | **Win** | 0.8104 | +0.024 (+0.014 to +0.034) | **Win** |
+| SCIDOCS | 1,000 | 0.2716 | 0.2509 | 0.2889 | voyage-3 | 0.2497 | +0.039 (+0.031 to +0.047) | **Win** | 0.2715 | +0.017 (+0.012 to +0.023) | **Win** |
+| TREC-COVID | 50 | 0.9040 | 0.8791 | 0.9064 | voyage-3 | 0.9028 | +0.004 (-0.011 to +0.018) | Lead (n.s.) | 0.9033 | +0.003 (-0.009 to +0.015) | Lead (n.s.) |
+| Touché-2020 (v2) | 49 | 0.3686 (BM25) | 0.3175 | 0.4508 | voyage-3 | 0.3872 | +0.064 (+0.020 to +0.108) | **Win** | 0.4482 | +0.003 (-0.022 to +0.027) | Lead (n.s.) |
+| Quora | 10,000 | 0.8725 | 0.8514 | 0.8739 | voyage-3 | 0.8892 | -0.015 (-0.018 to -0.012) | **Loss** | 0.8933 | -0.019 (-0.022 to -0.017) | **Loss** |
+
+5 wins against the raw opponent (SciFact, NFCorpus, ArguAna, SCIDOCS, Touché) and 3 against the fused one (SciFact, ArguAna, SCIDOCS); Quora is a loss, FiQA and TREC-COVID are not significant.
+Mean 0.6569, against 0.6193 for the first stage and 0.6344 for the opponents. The instruction is neutral to slightly positive on dev (+0.004) and is the difference on ArguAna (0.6006 to 0.8341), where the task is to find the argument that refutes the query.
+The first stage never saw the instruction. Not 10 wins. Jev spend about $24 (240 M tokens at the assumed $0.10 per M), turbopuffer about $10.6, embeddings $7.25. Every table, dev run, and caveat is in [bench/jr/LOG.md](../bench/jr/LOG.md).
 
 ### JR2: eight benchmarks, one frozen config (2026-12-09)
 
