@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-09
+
+- **v0.1.162: leaner cold reranks, honest cache charge, and a better Jev blend (QM1, JR3).** A rerank's full-precision rows are cached in row-sized blocks, so a cold NQ hybrid start peaks at 13.46 GiB instead of 15.16 GiB at parity. The cache charges disk blocks their filesystem blocks and index RAM, and memory blocks their key and node overhead. The `jev` provider blends Jev's probability 50/50 with first-stage position (dev mean nDCG@10 0.642 to 0.680) and counts its question suffix. A `multi_query` model rerank hands the provider RRF-ordered candidates. Checked by the full workspace tests and three interleaved EC2 pairs.
+
 ## 2026-12-08
 
 - **v0.1.161: rerank tokens in `performance` (JR2).** A model `rerank_by` reports `reranking_tokens` and `reranking_ms`, the names turbopuffer uses (`rerank_ms` is renamed). The jev provider derives its request framing from the measured API and never builds a request past `max_input_tokens`. The `bench/jr` scoreboard now covers eight BEIR test sets against turbopuffer's best reranker per benchmark; the yes/no Jev config wins none yet (losses on FiQA, ArguAna, and Quora), recorded in bench/jr/LOG.md. Checked with the full workspace tests, clippy, and the macOS build.
