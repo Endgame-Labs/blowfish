@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.161] - 2026-12-08
+
 ### Changed
 
 - `performance` now reports `reranking_tokens` for a model `rerank_by`, the tokens the reranking provider counted for the query, as turbopuffer's response does. The field that reported the model call's time, `rerank_ms`, is renamed `reranking_ms`, the name turbopuffer uses, so a client written for turbopuffer reads both. For the `jev` provider, `reranking_tokens` equals the sum of the provider's `usage.input_tokens` (checked against a logging proxy on 6 queries, 118,783 tokens each way).
@@ -1159,7 +1161,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.161...HEAD
+[0.1.161]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...v0.1.161
 [0.1.160]: https://github.com/endgame-labs/blowfish/compare/v0.1.159...v0.1.160
 [0.1.159]: https://github.com/endgame-labs/blowfish/compare/v0.1.158...v0.1.159
 [0.1.158]: https://github.com/endgame-labs/blowfish/compare/v0.1.157...v0.1.158
