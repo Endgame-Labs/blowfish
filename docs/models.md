@@ -228,7 +228,7 @@ in-memory LRU; document embeddings are never cached.
 - Rows with a missing or null attribute are not sent to the model and score zero.
 - Unlike turbopuffer, the attribute need not be in `include_attributes`; it is fetched and dropped from the
   response unless you asked for it.
-- Aggregations can't be reranked. `performance.rerank_ms` (a blowfish extension) reports the model call.
+- Aggregations can't be reranked. `performance.reranking_ms` and `performance.reranking_tokens` report the model call, with the same names turbopuffer uses.
 
 Qwen3-Reranker scores come from llama.cpp's classifier pooling over the model's own `rerank` prompt template,
 which answers a yes/no relevance probability between 0 and 1. Scores are comparable for the same model and

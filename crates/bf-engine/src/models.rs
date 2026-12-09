@@ -20,7 +20,8 @@ pub(crate) struct ModelStats {
     tokens: u64,
     embed_ms: u64,
     embedded: bool,
-    rerank_ms: Option<u64>,
+    /// Time and tokens of the model reranking call, as turbopuffer reports them.
+    reranking: Option<(u64, u64)>,
 }
 impl ModelStats {
     fn query(&self, p: &mut QueryPerformance) {
@@ -28,7 +29,8 @@ impl ModelStats {
             p.embedding_tokens = Some(self.tokens);
             p.embedding_ms = Some(self.embed_ms);
         }
-        p.rerank_ms = self.rerank_ms;
+        p.reranking_ms = self.reranking.map(|r| r.0);
+        p.reranking_tokens = self.reranking.map(|r| r.1);
     }
 }
 
@@ -268,8 +270,8 @@ impl Engine {
             response.result.rows.take().unwrap_or_default()
         };
         let start = Instant::now();
-        let mut rows = spec.rerank(&models, candidates).await?;
-        stats.rerank_ms = Some(start.elapsed().as_millis() as u64);
+        let (mut rows, tokens) = spec.rerank(&models, candidates).await?;
+        stats.reranking = Some((start.elapsed().as_millis() as u64, tokens));
         if multi {
             rows = rows
                 .into_iter()
@@ -336,7 +338,7 @@ impl RerankSpec {
         &self,
         models: &Models,
         mut rows: Vec<Document>,
-    ) -> Result<Vec<Document>, ApiError> {
+    ) -> Result<(Vec<Document>, u64), ApiError> {
         let mut docs = vec![];
         let mut at = vec![];
         for (i, r) in rows.iter().enumerate() {
@@ -347,8 +349,8 @@ impl RerankSpec {
         }
         let scored = models.rerank(&self.model, &self.query, &docs).await?;
         let mut scores = vec![0.0f64; rows.len()];
-        for (i, s) in at.into_iter().zip(scored.scores) {
-            scores[i] = f64::from(s);
+        for (i, s) in at.into_iter().zip(&scored.scores) {
+            scores[i] = f64::from(*s);
         }
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
@@ -358,7 +360,7 @@ impl RerankSpec {
             row.insert("$dist".into(), json!(scores[i]));
             out.push(row);
         }
-        Ok(out)
+        Ok((out, scored.tokens))
     }
 }
 
