@@ -35565,3 +35565,36 @@ For a cold start on a fresh store, yes: 32 percent here (17.29 → 11.73 GiB), a
 
 - One run per cell. RS3's unusual box could not be inspected, so its cause is open; the new counters would show it directly (`declined` or `error` rising, or `adopted` missing at a warm start).
 - The 21 and 19 GiB free cases were stopped after the vector shape, so only their counters are listed.
+
+## Round QW1: per-thread query scratch is small, and bounding it would not pay (measured and killed; nothing ships)
+
+**Question.** RS1 left 2.17 GiB of PL3's live heap in no cache and under no budget, and an advisor pointed at per-thread `thread_local!` scratch (`bf-text/src/scratch.rs`, `warm_ann.rs`, `ids_path.rs`, `tail.rs`) kept by every blocking-pool and rayon thread. The kill bar was a per-thread scratch total under 0.5 GiB.
+
+**Reading the code first.** Two of the four named sites hold no scratch. The `thread_local!` in `tail.rs` is `#[cfg(test)]` (a copy counter), and the one in `ids_path.rs` is a single cached RFC 3339 timestamp string. That leaves `bf-text` scratch (`Rows`, `Windows`, `Scores`) and `warm_ann`'s `ResidentQueryScratch`.
+
+**Bounds.** A text segment holds at most 200,000 rows (`default_max_segment_rows`), so `Rows` is at most 0.8 MiB. `Windows` is capped at 512 KiB and `Scores` at 8 MiB, so a thread keeps at most about 9.3 MiB of text scratch. Query work runs on the fixed `bf-query` rayon pool (cores minus one) and on blocking threads only for yielded plans, which are at most one per in-flight request (16 clients), so about 41 threads can ever hold scratch. The worst case is 41 × 9.3 MiB, **0.37 GiB**, under the bar even if every cap were full on every thread.
+
+**Measured.** A temporary, uncommitted counter on the `bf-text` pool (threads holding scratch, and their bytes) ran on `tmp/msmarco-1m-v021/` (eight text segments, the largest 200,000 rows), main's release build, 16 clients, 6,400 random 2 to 6 word BM25 queries. The process had 71 OS threads, **41 of them held text scratch, 45.5 MB in total (1.1 MiB each, 0.04 GiB)**. `ResidentQueryScratch` scales with the rows scanned in `nprobe` leaves (about 24 bytes a candidate), a few MiB a thread on the 8 or so threads that run the compiled tier, so tens of MiB. I did not instrument it on PL3 itself: the bound above is from the code and the text measurement is on 1M MS MARCO, not the 2.68M NQ store. Both sit an order of magnitude under 0.5 GiB, so per-thread scratch is under 0.1 GiB of the 2.17 GiB.
+
+**Where the 2.17 GiB is.** Not here. RS1's heap profile named the live sites: BM25 `decode_postings` 0.99 GiB, the compiled tier's scan and admit buffers 0.5 and 0.4 GiB, and a 0.51 GiB `calloc`. Those are decoded data and per-query buffers that are alive while queries run, not retained scratch; a shared pool capped at the permit count would not shrink them.
+
+**Verdict: killed.** The bar was not met (under 0.1 GiB against the 1 GiB lower-anonymous-RSS goal), so I wrote no pool and ran no paired cold and warm PL3 on it.
+
+### Warm hybrid id-only: main against v0.1.156, 3 pairs
+
+One on-demand m7gd.2xlarge (us-west-2, Ubuntu 24.04 arm64, 1.45 instance-hours, everything deleted), main `bf7e4df` against v0.1.156 (`21de100`), both release builds with `target-cpu=neoverse-v1`. The NQ hybrid store (2,681,468 rows) loaded over HTTP in 300 s. `bench/players/rs2_arm.sh NAME warm hybrid`: server on CPUs 0 to 5 in a 24 GiB cgroup, client on CPUs 6 and 7, 1,000-query quality pass, 1,000-query one-client pass, then 16 clients. The hybrid shape ran alone on a fresh server, so the background graph build overlapped it, and the absolute q/s is below PL3's four-shape run (338). Each arm had one discarded run first to fill its own disk cache, then pairs ran main, v0.1.156; v0.1.156, main; main, v0.1.156.
+
+| Pair | main id q/s | v0.1.156 id q/s | main / v0.1.156 | main hydrated q/s | v0.1.156 hydrated q/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 186.7 | 204.9 | 0.911 | 139.3 | 174.3 |
+| 2 | 201.6 | 208.1 | 0.969 | 152.6 | 174.5 |
+| 3 | 206.0 | 218.3 | 0.944 | 152.1 | 182.2 |
+| median | 201.6 | 208.1 | 0.944 | 152.1 | 174.5 |
+
+One-client id-only p50 and p90 (ms): main 6.6/10.0, 6.2/9.3, 6.1/9.3; v0.1.156 6.8/10.2, 6.8/10.1, 6.6/9.7. Hydrated p50 (ms): main 7.7, 6.9, 6.9; v0.1.156 10.0, 9.5, 9.2. Peak RSS (`VmHWM`): main 6.4 to 6.6 GiB, v0.1.156 13.2 to 13.9 GiB.
+
+- **RS4's 351 (v0.1.156) against 292 (main) q/s is real in direction and not in size.** Main is lower in all three pairs, but by 3 to 9 percent (median 5.6), not 17, for id-only. The main runs alone spread 10 percent (186.7 to 206.0), so a single pair cannot tell 5 percent from noise, and three pairs only suggest main is slightly lower at 16 clients.
+- **Main is 15 to 20 percent lower in hydrated q/s at 16 clients** while one-client hydrated p50 is 25 percent lower (6.9 against 9.5 ms). I did not look for why; the hydrated cache work in RS3 was measured on a four-shape run, not a hybrid-only fresh server, so the two may differ by where the graph build sits.
+- **The price is on one side of the RSS:** main peaks at half the memory (6.5 against 13.7 GiB). I did not separate how much of the q/s gap that costs.
+
+**Cleanup.** The instance, key pair, security group, volume, and `tmp/qw1/` prefix were deleted and checked. The local `.scratch/qw1` and `target/` were removed.
