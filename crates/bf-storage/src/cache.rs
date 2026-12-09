@@ -25,7 +25,8 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 pub struct CacheConfig {
     /// Resident block payload budget in bytes. Zero disables memory admission.
     pub memory_bytes: u64,
-    /// Disk budget in bytes, including each block's 40-byte checksum header.
+    /// Disk budget in bytes. Each block is charged the filesystem blocks its file occupies (header
+    /// included) plus the index's RAM for its entry, so small blocks cost more than their length.
     pub disk_bytes: u64,
     /// Parent directory for exclusively locked, store-specific disk caches.
     pub disk_dir: Option<PathBuf>,
@@ -169,6 +170,12 @@ struct BlockKey {
     /// Length of an exact range cached whole (its start is `index`), or 0 for a block.
     span: u64,
 }
+/// RAM an entry of the memory tier holds beyond its payload: the key, the `Bytes` handle, and
+/// moka's per-entry bookkeeping (about six words: the table slot, the entry's reference count,
+/// and the links of the access and write-order queues). At 2 KiB blocks this is about 7 percent.
+const MEMORY_ENTRY_OVERHEAD: u64 = (std::mem::size_of::<BlockKey>()
+    + std::mem::size_of::<Bytes>()
+    + 6 * std::mem::size_of::<usize>()) as u64;
 /// The block size of a sparse reader that has no better one: scattered reads of document column
 /// blocks, and the span a coalesced GET covers however small its blocks are.
 pub const SPARSE_BLOCK_BYTES: usize = 16 << 10;
@@ -644,7 +651,9 @@ impl RangeCache {
         };
         let memory = Cache::builder()
             .max_capacity(config.memory_bytes)
-            .weigher(|_: &BlockKey, value: &Bytes| value.len() as u32)
+            .weigher(|_: &BlockKey, value: &Bytes| {
+                (value.len() as u64 + MEMORY_ENTRY_OVERHEAD).min(u32::MAX as u64) as u32
+            })
             .eviction_listener(|_, value: Bytes, cause| {
                 metrics::gauge!("blowfish_cache_bytes", "tier" => "memory")
                     .decrement(value.len() as f64);
@@ -2120,5 +2129,19 @@ mod seen_tests {
             seen.touch(&format!("later-{i}"));
         }
         assert!(!seen.touch("first"));
+    }
+}
+
+#[cfg(test)]
+mod weigher_tests {
+    use super::*;
+
+    /// A 2 KiB row block's weight counts its key and node: the old payload-only weight undercounted
+    /// it by 8 to 10 percent.
+    #[test]
+    fn a_row_block_is_weighed_with_its_entry_overhead() {
+        let payload = 2048u64;
+        let overhead = MEMORY_ENTRY_OVERHEAD as f64 / payload as f64;
+        assert!((0.05..=0.12).contains(&overhead), "{overhead}");
     }
 }

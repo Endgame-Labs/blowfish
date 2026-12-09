@@ -239,7 +239,7 @@ from 0.906 to 0.958. Reclustering removes the cost: it gets the recall at the ba
 | Segment searches one query runs at once | 8 | `BF_SEARCH_CONCURRENCY` |
 | Queries in flight up to which one query fans its slab work out over the thread pool (more run each query on its own thread) | half the CPUs | `BF_FANOUT_QUERIES` |
 | Least time between two sampled recall comparisons (the first waits this long after startup, and a comparison that took `t` delays the next by at least `50 × t`) | 60,000 ms | `BF_RECALL_SAMPLE_INTERVAL_MS` |
-| Cache block size for scattered small reads (rerank vectors) | 16,384 | `BF_SPARSE_BLOCK_BYTES` |
+| Cache block size for scattered small reads (document columns; rerank and projected vector reads use row-sized blocks instead) | 16,384 | `BF_SPARSE_BLOCK_BYTES` |
 
 Warm queries run on a fixed pool of query CPU workers: `N - 1` workers when the process has `N >= 8` CPUs, and `N` otherwise
 (at least one), so the async runtime keeps a core free to deliver completions and responses under sustained load. A warm
@@ -311,7 +311,7 @@ I write document-v2 alongside the single ANN layout, under bucket and manifest g
 vectors live in ANN objects; string and string-array document blocks use zstd level 3. Compression
 is automatic, with no setting or alternate writer. Other attribute blocks retain their JSON encoding.
 Vector projection reads checksummed ANN ranges, and compaction streams whole leaves at stored precision.
-`BF_SPARSE_BLOCK_BYTES` controls the same small cache blocks for vector projection as for reranking.
+`BF_SPARSE_BLOCK_BYTES` does not affect vector projection: like reranking, it reads vectors through blocks of the stored row width rounded up to a power of two.
 
 The background format upgrade converts ANN objects first, then rewrites one document/ID pair per fenced
 publication. `blowfish reindex` runs the same upgrade and reports pending legacy document counts and bytes,
