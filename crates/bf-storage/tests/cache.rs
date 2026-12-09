@@ -1044,3 +1044,16 @@ async fn small_blocks_coalesce_into_gets_as_large_as_sparse_blocks_do() {
     fetched.sort_by_key(|r| r.start);
     assert_eq!(fetched, vec![64 << 10..96 << 10, 96 << 10..128 << 10]);
 }
+
+#[tokio::test]
+async fn rows_keep_the_block_of_a_cache_configured_with_small_blocks() {
+    // The test cache's 64-byte blocks are no larger than a sparse block, so a row reader uses them
+    // as `sparse` does, and the 16-byte rows do not split the cache into smaller blocks.
+    let (store, backend, data) = setup(config()).await;
+    let reader = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    let got = reader.rows(16).read(100..116).await.unwrap();
+    assert_eq!(got, data.slice(100..116));
+    assert_eq!(ranges(&backend), vec![64..128]);
+}

@@ -893,6 +893,16 @@ impl RangeReader {
         self.small = if size >= full { 0 } else { size as u32 };
         self
     }
+    /// A reader for scattered rows of `unit` bytes (a rerank's vectors): blocks of `unit` rounded
+    /// up to a power of two, so a row spans at most two of them and the cache holds a row, not the
+    /// kilobytes around it. A cache configured with blocks no larger than a sparse block keeps
+    /// them, as [`RangeReader::sparse`] does.
+    pub fn rows(self, unit: usize) -> Self {
+        if self.storage.0.cache.config.block_size <= SPARSE_BLOCK_BYTES {
+            return self.sparse(SPARSE_BLOCK_BYTES);
+        }
+        self.sparse(unit.next_power_of_two())
+    }
     fn block_size(&self) -> u64 {
         if self.small > 0 {
             self.small as u64
