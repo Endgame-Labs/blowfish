@@ -3107,6 +3107,26 @@ pub(crate) fn available(
                         .usable)
         })
 }
+/// Whether a usable graph serves this tier now, for any query: the graph is ready, calibrated
+/// usable, and the memory is not overcommitted (the same conditions as [`available`] without a
+/// query's `k` and vector). While it holds, the compiled tier's memory is dead weight.
+pub(crate) fn serving(state: &NamespaceState, attribute: &str, set: &SlabSet) -> bool {
+    if overcommitted() {
+        return false;
+    }
+    let Some(scope) = current() else {
+        return false;
+    };
+    scope
+        .cache
+        .ready(&scope.namespace, state, attribute, set)
+        .is_some_and(|e| {
+            e.calibration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .usable
+        })
+}
 pub(crate) fn mask_eligible(
     state: &NamespaceState,
     attribute: &str,

@@ -197,6 +197,13 @@ impl WarmTier {
             Self::for_tier(attribute, key, directory)
         }
     }
+    /// Release the tier's memory (codes and exact vectors) because a graph serves its queries.
+    /// The tier's admission count restarts, so if the graph stops serving, the queries that fall
+    /// back to the plain IVF path (with the same two-sighting rule as a first admission) decide
+    /// whether it is built again. A query holding the tier finishes with it.
+    pub fn release(key: &str) -> bool {
+        read_cache::remove_view::<Self, Seen>(key)
+    }
     /// A first query uses only the normal cold path. A second query can reserve a compiled
     /// view if its complete code working set and exact-vector cache fit the decoded budget.
     pub fn for_tier(attribute: &str, key: &str, directory: Arc<Directory>) -> Option<Arc<Self>> {
@@ -1165,6 +1172,22 @@ mod tests {
         assert_eq!(bulk.cache.policy().max_capacity(), Some(code_bytes));
         assert!(bulk.wide.get().is_none());
         assert_eq!(roomy.0.read_cache.view_bytes(), reservation + code_bytes);
+        // Releasing the tier (a graph serves its queries) frees its charge once the last query
+        // holding it is done, and restarts admission: the plain path sees two fresh queries
+        // before a tier is built again.
+        drop(isolated);
+        read_cache::scope(
+            read_cache::ReadContext::new(roomy.0.read_cache.clone()),
+            async {
+                assert!(WarmTier::release(key));
+                assert!(!WarmTier::release(key), "nothing is left to release");
+                assert!(read_cache::get_view::<WarmTier>(key).is_none());
+                assert_eq!(roomy.0.read_cache.view_bytes(), 0);
+                assert!(WarmTier::for_tier("vector", key, sized.clone()).is_none());
+                assert!(WarmTier::for_tier("vector", key, sized.clone()).is_some());
+            },
+        )
+        .await;
         // A varied small working set must stay compiled when all exact rows fit. A
         // code-sized vector cache loses these rows between queries, despite ample budget.
         // Keep zero-vector/all-tie queries in the correctness checks above: their
