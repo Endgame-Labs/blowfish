@@ -30,7 +30,6 @@ VARIANTS = {
     "s5": "Does this passage answer the query, or contain information that is directly useful for answering it?",
 }
 BF_PORT = 18080
-PROXY_PORT = 18081
 
 
 def log(*a):
@@ -120,11 +119,12 @@ def bf_models_config(dev_variants=VARIANTS) -> dict:
     for name, q in dev_variants.items():
         cfg[f"jev/{name}"] = {
             "provider": "jev",
-            "base_url": f"http://127.0.0.1:{PROXY_PORT}",
+            "base_url": C.JEV_UPSTREAM,
             "model": "jev-latest",
             "instructions": q,
             "concurrency": 8,
             "timeout_ms": 120000,
+            **({"api_key_env": "TYPESAFE_API_KEY"} if C.JEV_KEY else {}),
         }
         for cap in (5, 10, 20):
             cfg[f"jev/{name}-b{cap}"] = {**cfg[f"jev/{name}"], "batch_size": cap}
@@ -136,31 +136,22 @@ def bf_models_config(dev_variants=VARIANTS) -> dict:
 def cmd_serve(a):
     run = C.WORK / "server"
     run.mkdir(parents=True, exist_ok=True)
-    (run / "proxy.log").write_text("")
     binary = C.REPO / "target" / "release" / "blowfish"
     env = {"PATH": "/usr/bin:/bin", "BLOWFISH_MODELS_JSON": json.dumps(bf_models_config()), "RUST_LOG": "warn"}
+    if C.JEV_KEY:
+        env["TYPESAFE_API_KEY"] = C.JEV_KEY
     bf = subprocess.Popen(
         [str(binary), "serve", "--listen", f"127.0.0.1:{BF_PORT}", "--storage-url", f"file://{run}/store"],
         env=env, stdout=open(run / "bf.log", "w"), stderr=subprocess.STDOUT,
     )
-    px = subprocess.Popen([sys.executable, str(C.HERE / "jevproxy.py"), str(PROXY_PORT), str(run / "proxy.log")], cwd=C.HERE, env={**__import__("os").environ})
     (run / "bf.pid").write_text(str(bf.pid))
-    (run / "proxy.pid").write_text(str(px.pid))
-    log(f"blowfish pid {bf.pid}, proxy pid {px.pid}; stop with: kill $(cat {run}/bf.pid) $(cat {run}/proxy.pid)")
+    log(f"blowfish pid {bf.pid}; stop with: kill $(cat {run}/bf.pid)")
 
 
 def bf_post(path, body, timeout=300):
     r = httpx.post(f"{C.BF_URL}{path}", json=body, timeout=timeout)
     r.raise_for_status()
     return r.json()
-
-
-def proxy_totals(offset: int) -> tuple[int, dict]:
-    p = C.WORK / "server" / "proxy.log"
-    data = p.read_bytes()[offset:]
-    reqs = [json.loads(l) for l in data.decode().splitlines() if l]
-    tok = sum(r.get("input_tokens", 0) for r in reqs)
-    return offset + len(data), {"requests": len(reqs), "input_tokens": tok, "errors": sum(r["status"] != 200 for r in reqs)}
 
 
 # ---------------------------------------------------------------- first stage
@@ -295,18 +286,18 @@ def cmd_rerank_bf(a):
     cands = {q: ids[: a.depth] for q, ids in load_cands(ds, a.split, a.first_stage).items()}
     qids = [q for q in C.split_queries(ds, a.split, a.limit, seed=1) if q in cands]
     model = f"jev/{a.variant}"
-    off = (C.WORK / "server" / "proxy.log").stat().st_size
-
     corpus = C.load_corpus(ds)
+    tokens: list[int] = []
 
     def fn(q):
         keep, empty = split_empty(corpus, cands[q])
         r = bf_post(f"/v2/namespaces/{ns}/query", rank_request(keep, model, queries[q])) if keep else {"rows": []}
+        tokens.append(r.get("performance", {}).get("reranking_tokens", 0))  # blowfish reports rerank tokens itself
         return with_empty([(str(x["id"]), x["$dist"]) for x in r["rows"]], empty)
 
     res = run_queries(fn, qids, a.concurrency)
-    _, tot = proxy_totals(off)
     n = max(len(res), 1)
+    tot = {"input_tokens": sum(tokens)}
     tot["cost_usd_per_query"] = tot["input_tokens"] / 1e6 * C.JEV_USD_PER_MTOK / n
     tot["tokens_per_query"] = tot["input_tokens"] / n
     tot["tokens_per_pair"] = tot["input_tokens"] / max(n * a.depth, 1)
@@ -342,10 +333,10 @@ def cmd_rerank_tpuf(a):
 
             def fn(q, model=model):
                 keep, empty = split_empty(corpus, cands[q])
-                for attempt in range(5):
+                for attempt in range(10):
                     r = http.post(f"{base}/query", json=rank_request(keep, model, queries[q]))
                     if r.status_code in (429, 500, 502, 503, 504):
-                        time.sleep(2**attempt)
+                        time.sleep(min(2**attempt, 60))  # a rate limit from the upstream model provider can last a minute
                         continue
                     r.raise_for_status()
                     break
