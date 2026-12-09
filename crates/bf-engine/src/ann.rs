@@ -981,6 +981,13 @@ async fn from_slabs(
         None
     };
     let graph_served = accelerated.is_some();
+    // A graph that serves this tier makes its compiled tier (codes and validated vectors, about
+    // 1.2 GiB at 2.7M rows) dead weight: release it, and admit none while the graph serves. A
+    // query the graph declines then takes the plain IVF path until the graph returns.
+    let graph_serving = crate::warm_graph::serving(state, attribute, set);
+    if graph_serving {
+        crate::warm_ann::WarmTier::release(&set.dir.key);
+    }
     if graph_expected && accelerated.is_none() {
         declined.store(true, std::sync::atomic::Ordering::Relaxed);
         return Ok(None);
@@ -1020,7 +1027,7 @@ async fn from_slabs(
                     crate::upgrade::directory(store, &view.segments, attribute).await?
                 }
             };
-            let warm_eligible = mask.is_none() && seat.is_none();
+            let warm_eligible = mask.is_none() && seat.is_none() && !graph_serving;
             let members = if allowed.is_some() {
                 Some(match crate::read_cache::query_memberships(&set.dir.key) {
                     Some(members) => members,

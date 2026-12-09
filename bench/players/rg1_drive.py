@@ -39,6 +39,9 @@ def graph_state(url, ns):
 
 
 def wait_graph(url, ns, burst=None, timeout=3000):
+    """Wait for a finished graph. `burst` is (engine, prepared queries, clients, cpus): while the graph is not done, each
+    poll drives 3 s of that load, so the graph builds under the traffic the timed passes see (Round QM2; before it the
+    argument was ignored and the server sat idle)."""
     t0, quiet, last = time.time(), None, None
     while time.time() - t0 < timeout:
         s = graph_state(url, ns)
@@ -52,7 +55,11 @@ def wait_graph(url, ns, burst=None, timeout=3000):
         else:
             quiet = None
         last = s["reserved"] if done else None
-        time.sleep(3)
+        if burst:
+            eng, prepared, clients, cpus = burst
+            throughput(eng, prepared, clients, cpus, seconds=3)
+        else:
+            time.sleep(3)
     raise SystemExit("graph did not finish: " + json.dumps(graph_state(url, ns)))
 
 

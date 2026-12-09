@@ -911,6 +911,19 @@ impl DecodedCache {
             drop(retired);
         }
     }
+    /// Drop a resident view whose tier no longer needs it. Its reservation releases the charge
+    /// when the last query holding it is done. Returns whether a view was resident.
+    pub(crate) fn remove_view<T: Any + Send + Sync>(&self, key: &str) -> bool {
+        let key = (TypeId::of::<T>(), self.key(key));
+        let mut views = self.views.lock().expect("decoded view lock");
+        let Some(entry) = views.values.remove(&key) else {
+            return false;
+        };
+        views.bytes -= entry.bytes;
+        drop(views);
+        drop(entry);
+        true
+    }
     /// Change the charge of the cached value `ptr` (the address `Arc::as_ptr` gave when it was
     /// admitted) under `key` to `bytes`, evicting the least recently used other entries if the
     /// total now exceeds the budget. Does nothing if the key holds a different value or none, and
@@ -1408,6 +1421,18 @@ pub(crate) fn get_view<T: Any + Send + Sync>(key: &str) -> Option<Arc<T>> {
     context.stats.record_memory_hit(0);
     Some(value)
 }
+/// Drop the resident view `key` and, with it, the admission sightings that built it, so a later
+/// tier needs its own two queries. Returns whether a view was resident; `false` outside a query.
+pub(crate) fn remove_view<T: Any + Send + Sync, S: Any + Send + Sync>(key: &str) -> bool {
+    let Some(context) = context() else {
+        return false;
+    };
+    let removed = context.cache.remove_view::<T>(key);
+    if removed {
+        context.cache.remove_if::<S>(key, |_| true);
+    }
+    removed
+}
 /// Reserve room for a complete resident view before building it (see
 /// `DecodedCache::reserve_view`); `None` outside a query or when it would not be kept.
 pub(crate) fn reserve_view(family: &str, key: &str, bytes: u64) -> Option<ViewReservation> {
@@ -1786,6 +1811,24 @@ mod tests {
         cache.install_view(&reservation, "t1", tier);
         assert_eq!(cache.entries.lock().unwrap().bytes, before);
         assert!(has(&cache, "t1"), "no hot entry was denied by a late trim");
+    }
+    #[test]
+    fn removing_a_view_frees_its_charge_once_the_last_holder_is_done_and_admits_again() {
+        let cache = DecodedCache::new(1 << 20, 1);
+        let held = put(&cache, "t", "t1", 1000, 1).expect("admitted");
+        assert_eq!(cache.view_bytes(), 1000);
+        assert!(cache.remove_view::<Tier>("t1"));
+        assert!(!has(&cache, "t1"));
+        assert!(!cache.remove_view::<Tier>("t1"), "nothing left to remove");
+        assert_eq!(views(&cache), (0, 0));
+        // A query holding the view keeps the memory charged until it is done.
+        assert_eq!(cache.view_bytes(), 1000);
+        drop(held);
+        assert_eq!(cache.view_bytes(), 0);
+        assert!(
+            put(&cache, "t", "t1", 1000, 2).is_some(),
+            "the tier admits again"
+        );
     }
     #[test]
     fn a_slab_build_keeps_new_views_out() {

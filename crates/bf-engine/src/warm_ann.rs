@@ -197,6 +197,13 @@ impl WarmTier {
             Self::for_tier(attribute, key, directory)
         }
     }
+    /// Release the tier's memory (codes and exact vectors) because a graph serves its queries.
+    /// The tier's admission count restarts, so if the graph stops serving, the queries that fall
+    /// back to the plain IVF path (with the same two-sighting rule as a first admission) decide
+    /// whether it is built again. A query holding the tier finishes with it.
+    pub fn release(key: &str) -> bool {
+        read_cache::remove_view::<Self, Seen>(key)
+    }
     /// A first query uses only the normal cold path. A second query can reserve a compiled
     /// view if its complete code working set and exact-vector cache fit the decoded budget.
     pub fn for_tier(attribute: &str, key: &str, directory: Arc<Directory>) -> Option<Arc<Self>> {
