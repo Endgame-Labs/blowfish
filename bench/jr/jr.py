@@ -234,11 +234,12 @@ def run_queries(fn, qids, concurrency):
 
 def finish(name, ds, which, mode, qids, res, config, extra):
     qrels = C.load_qrels(ds, C.SPLITS[ds][which])
-    run = {q: {d: s for d, s in res[q][0]} for q in qids if q in res and res[q][0]}
-    m = C.ndcg10(C.ranked_run({q: [d for d, _ in res[q][0]] for q in run}), qrels, ds)
+    # Every query counts: one that returned no rows (or no result) scores 0 instead of dropping out.
+    run = {q: {d: s for d, s in res.get(q, ([], 0))[0]} for q in qids}
+    m = C.ndcg10(C.ranked_run({q: list(r) for q, r in run.items()}), qrels, ds, qids)
     ms = [res[q][1] for q in res]
     out = {
-        "name": name, "dataset": ds, "split": which, "first_stage": mode, "queries": len(run),
+        "name": name, "dataset": ds, "split": which, "first_stage": mode, "queries": len(qids), "empty_results": sum(not r for r in run.values()),
         "ndcg@10": m["ndcg@10"], "p50_ms": C.pct(ms, 50), "p90_ms": C.pct(ms, 90), **extra, "per_query": m["per_query"],
     }
     d = C.WORK / "runs" / ds / which
@@ -328,7 +329,9 @@ def cmd_rerank_tpuf(a):
             finish(f"tpuf-{model.replace('/', '_')}-{a.first_stage}", ds, a.split, a.first_stage, qids, res,
                    {"model": model, "concurrency": a.concurrency, "limit": a.limit}, extra)
     finally:
-        http.delete(base)
+        d = http.delete(base)
+        if d.status_code >= 400 and d.status_code != 404:
+            log(f"WARNING: deleting {ns} returned {d.status_code}: {d.text[:200]}")
         left = httpx.get(f"{C.TPUF_URL}/v1/namespaces", params={"prefix": "blowfish-oracle-jr-"}, headers=C.auth(C.TPUF_KEY)).json()
         log("namespaces left with prefix:", [n["id"] for n in left.get("namespaces", [])])
 

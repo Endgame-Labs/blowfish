@@ -83,10 +83,13 @@ def split_queries(ds: str, which: str, limit: int | None = None, seed: int = 1) 
     return ids
 
 
-def ndcg10(run: dict[str, dict[str, float]], qrels, ds: str) -> dict[str, float]:
+def ndcg10(run: dict[str, dict[str, float]], qrels, ds: str, qids: list[str] | None = None) -> dict[str, float]:
     """Per-query nDCG@10 and recall@100 averaged: pytrec_eval, BEIR settings (score 0 is non-relevant)."""
     import pytrec_eval
 
+    # Score every query in qids (default: the run's); one with no results counts as 0.
+    qids = list(run) if qids is None else qids
+    run = {q: run.get(q, {}) for q in qids}
     qrels = {q: r for q, r in qrels.items() if q in run}
     if ds in IGNORE_IDENTICAL:
         run = {q: {d: s for d, s in r.items() if d != q} for q, r in run.items()}

@@ -168,10 +168,12 @@ max_input_tokens = 8192                       # context limit; derives the batch
 score. Batching amortizes the fixed prompt: one pair costs about 300 input tokens, and three candidates in one request
 about 380.
 
-**Batch size is derived, not set.** Each candidate is cut to a quarter of the context budget
-(`max_input_tokens` at three characters per token), so at least four fit. Candidates are then packed in order into
-a request until the estimated tokens (the query, plus each candidate, its question, and 16 tokens of JSON framing)
-would pass `max_input_tokens`. `batch_size` only caps that. Batches go out in parallel through the model's
+**Batch size is derived, not set.** A request costs about 286 tokens of fixed framing (measured against the API),
+plus the query, plus for each candidate its text, its question, and 15 tokens of keys. The query is cut to a quarter
+of the context budget (`max_input_tokens` at three characters per token) and each candidate to what remains, so even a
+one-candidate request never passes `max_input_tokens`. Startup rejects a `max_input_tokens` under 1,204 and
+`instructions` longer than a quarter of the budget, and rejects `instructions` on any provider but `jev`.
+Candidates are packed in order into a request until its estimated tokens would pass `max_input_tokens`. `batch_size` only caps that. Batches go out in parallel through the model's
 `concurrency` pool. Token usage in `performance` comes from the response's `usage.input_tokens`.
 
 ## What clients write

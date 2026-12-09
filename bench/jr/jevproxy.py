@@ -26,8 +26,18 @@ def make(log_path: str):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("content-length", 0)))
             t = time.time()
-            r = http.post(JEV_UPSTREAM.rstrip("/") + self.path, content=body, headers={"content-type": "application/json", **auth(JEV_KEY)})
-            rec = {"t": t, "ms": (time.time() - t) * 1000, "status": r.status_code}
+            rec = {"t": t}
+            try:
+                r = http.post(JEV_UPSTREAM.rstrip("/") + self.path, content=body, headers={"content-type": "application/json", **auth(JEV_KEY)})
+            except Exception as e:  # log the failure, so request counts and errors stay complete
+                rec |= {"ms": (time.time() - t) * 1000, "status": 599, "error": repr(e)}
+                with lock, open(log_path, "a") as f:
+                    f.write(json.dumps(rec) + "\n")
+                self.send_response(502)
+                self.send_header("content-length", "0")
+                self.end_headers()
+                return
+            rec |= {"ms": (time.time() - t) * 1000, "status": r.status_code}
             try:
                 rec["questions"] = len(json.loads(body)["questions"])
                 rec["input_tokens"] = r.json()["usage"]["input_tokens"]
