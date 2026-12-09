@@ -118,6 +118,7 @@ impl Bits {
         let per = dims.div_ceil(64);
         let n = codes.scales.len();
         let mut words = vec![0u64; n * per];
+        super::quant::advise_huge(words.as_ptr(), words.len());
         words
             .par_chunks_mut(per)
             .zip(codes.values.par_chunks(dims))

@@ -128,13 +128,22 @@ impl<'a> Screen<'a> {
 pub struct Scratch {
     visited: Visited,
     beam: Vec<BeamHit>,
+    /// Candidates whose rows are requested ahead of the one being scored.
+    ahead: usize,
 }
 impl Scratch {
     pub fn new(n: usize) -> Self {
         Self {
             visited: Visited::new(n),
             beam: Vec::new(),
+            ahead: 3,
         }
+    }
+    /// Request `ahead` candidates' rows before scoring each one (default 3). A search whose rows are
+    /// small (construction scores 128-byte one-bit codes) keeps more of them in flight.
+    pub fn with_ahead(mut self, ahead: usize) -> Self {
+        self.ahead = ahead.max(1);
+        self
     }
     /// Mean Hamming distance (rounded up) of the beam's [`TAIL`] worst members.
     fn tail_hamming(&self) -> u16 {
@@ -194,11 +203,37 @@ impl Scratch {
     #[allow(clippy::too_many_arguments)]
     pub fn search_with(
         &mut self,
+        adjacent: impl FnMut(u32, &mut [u32; MAX_LINKS]) -> usize,
+        entry: u32,
+        ef: usize,
+        score: impl FnMut(u32) -> f32,
+        prefetch: impl FnMut(u32),
+        expanded: impl FnMut(Hit),
+        screen: Option<Screen>,
+    ) -> usize {
+        self.search_hinted(
+            adjacent,
+            entry,
+            ef,
+            score,
+            prefetch,
+            |_| {},
+            expanded,
+            screen,
+        )
+    }
+    /// [`Scratch::search_with`], which also calls `soon` with a node that the search will most
+    /// likely expand after the one it is about to expand, so that its caller can start reading
+    /// that node's adjacency while the current one is scored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hinted(
+        &mut self,
         mut adjacent: impl FnMut(u32, &mut [u32; MAX_LINKS]) -> usize,
         entry: u32,
         ef: usize,
         mut score: impl FnMut(u32) -> f32,
         mut prefetch: impl FnMut(u32),
+        mut soon: impl FnMut(u32),
         mut expanded: impl FnMut(Hit),
         screen: Option<Screen>,
     ) -> usize {
@@ -227,16 +262,19 @@ impl Scratch {
             self.beam[next].expanded = true;
             next += 1;
             expanded(current);
+            if let Some(later) = self.beam[next..].iter().find(|b| !b.expanded) {
+                soon(later.hit.id);
+            }
             // Every unseen neighbor is scored before selecting another expansion. Collecting
             // that same ordered batch lets future code rows arrive while scoring this one.
             let degree = adjacent(current.id, &mut pending);
             let mut count = 0;
+            // Branch-free: whether a neighbor was seen is a coin flip the predictor cannot learn, and a
+            // mispredicted branch costs more than the store it skips.
             for position in 0..degree {
                 let id = pending[position];
-                if self.visited.insert(id) {
-                    pending[count] = id;
-                    count += 1;
-                }
+                pending[count] = id;
+                count += usize::from(self.visited.insert(id));
             }
             let pending = &pending[..count];
             // The one-bit codes of the whole batch are read first, then the full code rows of
@@ -256,7 +294,7 @@ impl Scratch {
             };
             let (mut ahead, mut issued) = (0, 0);
             for position in 0..pending.len() {
-                while issued < position + 3 && ahead < pending.len() {
+                while issued < position + self.ahead && ahead < pending.len() {
                     if !rejected(self.beam.len() >= ef, tail, hamming[ahead]) {
                         prefetch(pending[ahead]);
                         issued += 1;

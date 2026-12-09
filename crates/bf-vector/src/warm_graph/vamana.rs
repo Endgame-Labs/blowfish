@@ -63,15 +63,20 @@ struct Work {
     picked: Vec<u32>,
     /// A copy of the point's new neighbors, which receive reverse edges while `picked` is reused.
     targets: Vec<u32>,
+    /// Ids and distances of a batch of rows scored against one anchor ([`measure`]).
+    ids: Vec<u32>,
+    dots: Vec<f32>,
 }
 impl Work {
     fn new(n: usize) -> Self {
         Self {
-            search: Scratch::new(n),
+            search: Scratch::new(n).with_ahead(SEARCH_AHEAD),
             expanded: Vec::with_capacity(256),
             pool: Vec::with_capacity(256),
             picked: Vec::with_capacity(DEGREE * 2),
             targets: Vec::with_capacity(DEGREE * 2),
+            ids: Vec::with_capacity(256),
+            dots: Vec::with_capacity(256),
         }
     }
     /// Robust-prune `self.pool` (distances already measured from `center`) into `self.picked`.
@@ -88,9 +93,39 @@ impl Work {
         while !self.pool.is_empty() && self.picked.len() < degree {
             let picked = self.pool[0];
             self.picked.push(picked.id);
-            self.pool
-                .retain(|p| p.id != picked.id && alpha * v.between(picked.id, p.id) > p.distance);
+            // Every other candidate is compared with the pick, four rows at a time.
+            self.ids.clear();
+            self.ids.extend(self.pool[1..].iter().map(|p| p.id));
+            self.dots.resize(self.ids.len(), 0.);
+            v.between_many(picked.id, &self.ids, &mut self.dots);
+            let mut kept = 0;
+            for i in 1..self.pool.len() {
+                if alpha * self.dots[i - 1] > self.pool[i].distance {
+                    self.pool[kept] = self.pool[i];
+                    kept += 1;
+                }
+            }
+            self.pool.truncate(kept);
         }
+    }
+}
+/// Set `hits[..].distance` to each row's true distance from `center`, requesting the rows of the
+/// next few hits (1,024 bytes, 16 cache lines each) while the current ones are scored.
+fn measure(v: &Codes, center: u32, hits: &mut [Hit], ids: &mut Vec<u32>, dots: &mut Vec<f32>) {
+    ids.clear();
+    ids.extend(hits.iter().map(|h| h.id));
+    dots.resize(ids.len(), 0.);
+    for &id in ids.iter().take(AHEAD) {
+        v.prefetch(id);
+    }
+    for (batch, (rows, out)) in ids.chunks(4).zip(dots.chunks_mut(4)).enumerate() {
+        for &id in ids.iter().skip(batch * 4 + AHEAD).take(4) {
+            v.prefetch(id);
+        }
+        v.between_many(center, rows, out);
+    }
+    for (hit, &d) in hits.iter_mut().zip(dots.iter()) {
+        hit.distance = d;
     }
 }
 /// Out-degree cap of the graph. Round G46 measured 48 against 32 on the 2.68M NQ fixture: at matched
@@ -105,6 +140,14 @@ pub(crate) const LINKS: usize = DEGREE + 2;
 pub(super) const BEAM: usize = 96;
 /// Construction beam of the second pass; see [`Plan::production`].
 const SECOND_BEAM: usize = 24;
+/// Rows whose full codes are requested ahead of the ones being scored: the 1,024 bytes of a row are 16 cache
+/// lines, so a handful of rows in flight fills a core's outstanding-miss slots.
+const AHEAD: usize = 4;
+/// Candidates whose one-bit codes the construction search requests ahead of the one it scores. A code is two
+/// cache lines, so a dozen in flight is about what a core keeps outstanding (Round GC1 measured 12 at
+/// 0.91 of the build's CPU time at 3, and 24 no better).
+const SEARCH_AHEAD: usize = 12;
+
 #[derive(Clone, Copy)]
 pub(super) struct Neighbors {
     ids: [u32; DEGREE * 2],
@@ -337,6 +380,13 @@ fn insert_ns(beam: usize) -> u64 {
 /// What one list's closing prune costs a core, rounded up from the slower of the two passes: Round GB2
 /// measured 2.3 us a row after pass 1 and 6.9 us after pass 2 (1M NQ rows, c7a.2xlarge, `g41_build`).
 const CLEANUP_NS: u64 = 7_000;
+/// Request a node's adjacency record: its lock and up to [`DEGREE`] times two ids span several cache lines.
+fn prefetch_list(list: &RwLock<Neighbors>) {
+    super::quant::prefetch_lines(
+        std::ptr::from_ref(list).cast(),
+        std::mem::size_of::<RwLock<Neighbors>>(),
+    );
+}
 fn ns(since: Instant) -> u64 {
     since.elapsed().as_nanos() as u64
 }
@@ -400,7 +450,7 @@ pub(super) fn build(
                 let Work {
                     search, expanded, ..
                 } = w;
-                let scored = search.search_with(
+                let scored = search.search_hinted(
                     |id, out| {
                         let row = links[id as usize].read();
                         let row = row.as_slice();
@@ -411,6 +461,7 @@ pub(super) fn build(
                     beam,
                     |id| bits.distance(own, id),
                     |id| bits.prefetch(id),
+                    |id| prefetch_list(&links[id as usize]),
                     |hit| expanded.push(hit),
                     None,
                 );
@@ -419,13 +470,7 @@ pub(super) fn build(
                 // Steering used Hamming distance; the prune test needs true distances. Only the
                 // expanded nodes are measured, a small fraction of everything the search scored.
                 let t = Instant::now();
-                for i in 0..w.expanded.len() {
-                    if let Some(next) = w.expanded.get(i + 4) {
-                        v.prefetch(next.id);
-                    }
-                    let id = w.expanded[i].id;
-                    w.expanded[i].distance = v.between(point, id);
-                }
+                measure(v, point, &mut w.expanded, &mut w.ids, &mut w.dots);
                 m.local.dist += ns(t);
                 let t = Instant::now();
                 let mut current = links[point as usize].write();
@@ -433,14 +478,16 @@ pub(super) fn build(
                 w.pool.clear();
                 w.pool.extend_from_slice(&w.expanded);
                 w.expanded.sort_unstable_by_key(|h| h.id);
+                let kept = w.pool.len();
                 for &id in current.as_slice() {
                     if w.expanded.binary_search_by_key(&id, |h| h.id).is_err() {
-                        w.pool.push(Hit {
-                            id,
-                            distance: v.between(point, id),
-                        });
+                        w.pool.push(Hit { id, distance: 0. });
                     }
                 }
+                let Work {
+                    pool, ids, dots, ..
+                } = w;
+                measure(v, point, &mut pool[kept..], ids, dots);
                 w.prune(v, point, degree, pass.alpha);
                 current.replace(&w.picked);
                 drop(current);
@@ -449,6 +496,11 @@ pub(super) fn build(
             let t = Instant::now();
             w.targets.clear();
             w.targets.extend_from_slice(&w.picked);
+            // The targets' lists are random reads (a lock and up to 96 ids each): request them all, so
+            // the misses overlap instead of queueing one behind each lock.
+            for &neighbor in &w.targets {
+                prefetch_list(&links[neighbor as usize]);
+            }
             for target in 0..w.targets.len() {
                 let neighbor = w.targets[target];
                 let waited = Instant::now();
@@ -463,11 +515,17 @@ pub(super) fn build(
                 } else {
                     let over = Instant::now();
                     w.pool.clear();
-                    w.pool
-                        .extend(incoming.as_slice().iter().chain([&point]).map(|&id| Hit {
-                            id,
-                            distance: v.between(neighbor, id),
-                        }));
+                    w.pool.extend(
+                        incoming
+                            .as_slice()
+                            .iter()
+                            .chain([&point])
+                            .map(|&id| Hit { id, distance: 0. }),
+                    );
+                    let Work {
+                        pool, ids, dots, ..
+                    } = w;
+                    measure(v, neighbor, pool, ids, dots);
                     w.prune(v, neighbor, degree, pass.alpha);
                     incoming.replace(&w.picked);
                     m.local.overflow += ns(over);
@@ -501,10 +559,12 @@ pub(super) fn build(
             if row.as_slice().len() > degree {
                 let t = Instant::now();
                 w.pool.clear();
-                w.pool.extend(row.as_slice().iter().map(|&id| Hit {
-                    id,
-                    distance: v.between(point as u32, id),
-                }));
+                w.pool
+                    .extend(row.as_slice().iter().map(|&id| Hit { id, distance: 0. }));
+                let Work {
+                    pool, ids, dots, ..
+                } = w;
+                measure(v, point as u32, pool, ids, dots);
                 w.prune(v, point as u32, degree, pass.alpha);
                 row.replace(&w.picked);
                 cleanup_ns.fetch_add(ns(t), Ordering::Relaxed);

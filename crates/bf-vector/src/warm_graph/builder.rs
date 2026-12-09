@@ -96,10 +96,12 @@ impl HotGraphBuilder {
         if HotGraph::reservation(count, dims, 1, 1).is_none() {
             return Err(Error::InvalidInput("unsupported graph source shape".into()));
         }
+        let values: Vec<i8> = Vec::with_capacity(count * dims.next_power_of_two());
+        quant::advise_huge(values.as_ptr(), values.capacity());
         Ok(Self {
             codes: quant::Codes {
                 dims: dims.next_power_of_two(),
-                values: Vec::with_capacity(count * dims.next_power_of_two()),
+                values,
                 scales: Vec::with_capacity(count),
                 dot: quant::dot_kernel(),
             },
