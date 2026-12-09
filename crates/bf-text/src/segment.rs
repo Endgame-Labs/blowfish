@@ -5627,7 +5627,7 @@ mod posting_cache_tests {
             // Warm the memo with the last block only; earlier blocks are read.
             let last = meta.blocks.last().unwrap();
             let raw = reader
-                .read_ranges(vec![last.offset..last.offset + u64::from(last.size)])
+                .read_ranges(Vec::from([last.offset..last.offset + u64::from(last.size)]))
                 .await
                 .unwrap();
             let postings: Postings = reader.decode_posting_entries(last, &raw[0]).unwrap().into();
