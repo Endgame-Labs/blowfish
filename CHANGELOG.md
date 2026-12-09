@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.165] - 2026-12-09
+
 ### Fixed
 
 - A graph's calibration replay and the recall sampler no longer rebuild the compiled tier. Both run a plain IVF reference query with the graph disabled, and each counted as a first or second sighting of the tier, so a server whose graph had just become usable built the 1.64 GiB view (codes and validated exact vectors, at 2.68M rows of 1,024 dimensions) about 2,100 times during one replay, and each build was released by the next query the graph served. A reference run now reads a resident tier but is never a sighting, as a speculative run never was. On the NQ hybrid store (m7gd.2xlarge, three interleaved pairs) tier builds by graph done fell from 1,714 to 2,125 (three runs) to 1 or 2 (three runs), with RSS, p90, and instructions per query unchanged; q/s did not move beyond the run-to-run spread (the churn is in the replay window, not the graph build). No setting.
@@ -1190,7 +1192,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.164...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.165...HEAD
+[0.1.165]: https://github.com/endgame-labs/blowfish/compare/v0.1.164...v0.1.165
 [0.1.164]: https://github.com/endgame-labs/blowfish/compare/v0.1.163...v0.1.164
 [0.1.163]: https://github.com/endgame-labs/blowfish/compare/v0.1.162...v0.1.163
 [0.1.162]: https://github.com/endgame-labs/blowfish/compare/v0.1.161...v0.1.162
