@@ -1185,3 +1185,60 @@ async fn speculative_leaf_reads_never_duplicate_and_tail_shadowing_keeps_results
     assert_eq!(tailed, indexed);
     assert!(engine.shutdown(Duration::from_secs(5)).await);
 }
+
+/// A rerank's vector rows are cached in blocks the size of a row, not the 16 KiB sparse blocks
+/// (Round QM1): eight 2 KiB rows' worth of bytes were held for each row read.
+#[tokio::test]
+async fn row_reads_cache_blocks_the_size_of_a_row() {
+    let backend = Arc::new(Delayed::default());
+    let store = Storage::from_backend_with_cache(
+        backend.clone(),
+        Path::default(),
+        false,
+        false,
+        bf_storage::CacheConfig {
+            memory_bytes: 8 << 20,
+            hedge_budget: 0.0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let bytes: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+    let file = put_file(&store, "rows.bfa".into(), bytes.clone(), 0)
+        .await
+        .unwrap();
+    let reader = ObjectReader::new(&store, &file);
+    let near = |reads: &[(Path, Range<u64>)]| {
+        reads
+            .iter()
+            .filter(|(_, r)| r.start >= 1 << 20)
+            .map(|(_, r)| r.end - r.start)
+            .sum::<u64>()
+    };
+    // A 2 KiB row that does not start on a block edge.
+    let row = (1 << 20) + 1000..(1 << 20) + 1000 + 2048;
+    backend.reads.lock().unwrap().clear();
+    let got = reader
+        .read_batch_rows(vec![row.clone()], 2048)
+        .await
+        .unwrap();
+    assert_eq!(&got[0][..], &bytes[row.start as usize..row.end as usize]);
+    let fetched = near(&backend.reads.lock().unwrap());
+    assert!(
+        (2048..=4096).contains(&fetched),
+        "a row spans at most two 2 KiB blocks, got {fetched} bytes"
+    );
+    // The row is a memory hit now, and its neighbor in the next block is not fetched in advance.
+    backend.reads.lock().unwrap().clear();
+    reader
+        .read_batch_rows(vec![row.clone()], 2048)
+        .await
+        .unwrap();
+    assert!(backend.reads.lock().unwrap().is_empty());
+    // The 16 KiB sparse blocks fetch more for the same row.
+    let other = (2 << 20) + 1000..(2 << 20) + 1000 + 2048;
+    backend.reads.lock().unwrap().clear();
+    reader.read_batch_sparse(vec![other]).await.unwrap();
+    assert!(near(&backend.reads.lock().unwrap()) >= 16 << 10);
+}

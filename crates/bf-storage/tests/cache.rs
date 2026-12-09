@@ -346,7 +346,7 @@ async fn disk_reopens_evicts_and_isolates_backend_namespaces() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.path().to_owned()),
-        disk_bytes: 208,
+        disk_bytes: 2 * slot(dir.path()),
         memory_bytes: 0,
         namespace: Some("test-backend".into()),
         ..config()
@@ -357,7 +357,7 @@ async fn disk_reopens_evicts_and_isolates_backend_namespaces() {
         .unwrap();
     // A block spills on its second fetch (memory is off, so the second read fetches again).
     reader.read(0..192).await.unwrap();
-    reader.read(0..192).await.unwrap(); // Three 104-byte files; only two fit.
+    reader.read(0..192).await.unwrap(); // Three small files; only two fit the budget.
     store.flush_cache().await;
     assert!(
         Storage::from_backend_with_cache(
@@ -453,7 +453,7 @@ async fn corrupt_disk_blocks_fall_back_to_source() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.path().to_owned()),
-        disk_bytes: 4096,
+        disk_bytes: 1 << 20,
         memory_bytes: 0,
         namespace: Some("corruption".into()),
         ..config()
@@ -491,7 +491,7 @@ async fn a_block_spills_to_disk_on_its_second_fetch_not_its_first() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.path().to_owned()),
-        disk_bytes: 4096,
+        disk_bytes: 1 << 20,
         memory_bytes: 0,
         namespace: Some("second-fetch".into()),
         ..config()
@@ -938,7 +938,7 @@ async fn an_async_spill_larger_than_the_disk_budget_stays_within_it() {
     let dir = tempfile::tempdir_in(root).unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.path().to_owned()),
-        disk_bytes: 208,
+        disk_bytes: 2 * slot(dir.path()),
         memory_bytes: 0,
         namespace: Some("spill-budget".into()),
         ..config()
@@ -956,7 +956,12 @@ async fn an_async_spill_larger_than_the_disk_budget_stays_within_it() {
             used += entry.1;
         }
     }
-    assert!(used <= 208, "{used} bytes on disk");
+    assert!(used <= 2 * slot(dir.path()), "{used} bytes on disk");
+}
+/// A budget unit that holds exactly one small block file: the filesystem's block size (a small
+/// file occupies one) plus a margin over the index RAM each entry is charged (about 225 bytes).
+fn slot(dir: &std::path::Path) -> u64 {
+    std::os::unix::fs::MetadataExt::blksize(&std::fs::metadata(dir).unwrap()) + 300
 }
 fn walk(dir: &std::path::Path) -> Vec<(String, u64)> {
     let mut out = Vec::new();
@@ -1000,4 +1005,60 @@ async fn forgetting_frees_only_memory_blocks_wholly_inside_the_given_ranges() {
     backend.ranges.lock().unwrap().clear();
     reader.read(0..64).await.unwrap();
     assert!(!ranges(&backend).is_empty());
+}
+
+#[tokio::test]
+async fn small_blocks_coalesce_into_gets_as_large_as_sparse_blocks_do() {
+    let backend = Arc::new(Counting::default());
+    let data = Bytes::from(
+        (0..256u32 << 10)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    backend
+        .put(&Path::from("object"), data.clone().into())
+        .await
+        .unwrap();
+    let store = Storage::from_backend_with_cache(
+        backend.clone(),
+        Path::default(),
+        true,
+        false,
+        CacheConfig {
+            memory_bytes: 1 << 20,
+            block_size: 64 << 10,
+            max_coalesce_blocks: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let reader = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    // Two blocks to a GET is 128 KiB of the default blocks, and 32 KiB of 16 KiB sparse blocks.
+    // Row-sized blocks of 1 KiB cover those same 32 KiB, not 2 KiB, so a merged range of rows is
+    // not split into sixteen requests.
+    let rows = reader.sparse(1 << 10);
+    let got = rows.read(0..32 << 10).await.unwrap();
+    assert_eq!(got, data.slice(0..32 << 10));
+    assert_eq!(ranges(&backend), vec![0..32 << 10]);
+    backend.ranges.lock().unwrap().clear();
+    rows.read(64 << 10..128 << 10).await.unwrap();
+    let mut fetched = ranges(&backend);
+    fetched.sort_by_key(|r| r.start);
+    assert_eq!(fetched, vec![64 << 10..96 << 10, 96 << 10..128 << 10]);
+}
+
+#[tokio::test]
+async fn rows_keep_the_block_of_a_cache_configured_with_small_blocks() {
+    // The test cache's 64-byte blocks are no larger than a sparse block, so a row reader uses them
+    // as `sparse` does, and the 16-byte rows do not split the cache into smaller blocks.
+    let (store, backend, data) = setup(config()).await;
+    let reader = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    let got = reader.rows(16).read(100..116).await.unwrap();
+    assert_eq!(got, data.slice(100..116));
+    assert_eq!(ranges(&backend), vec![64..128]);
 }

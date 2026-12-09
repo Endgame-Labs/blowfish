@@ -25,7 +25,8 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 pub struct CacheConfig {
     /// Resident block payload budget in bytes. Zero disables memory admission.
     pub memory_bytes: u64,
-    /// Disk budget in bytes, including each block's 40-byte checksum header.
+    /// Disk budget in bytes. Each block is charged the filesystem blocks its file occupies (header
+    /// included) plus the index's RAM for its entry, so small blocks cost more than their length.
     pub disk_bytes: u64,
     /// Parent directory for exclusively locked, store-specific disk caches.
     pub disk_dir: Option<PathBuf>,
@@ -169,6 +170,15 @@ struct BlockKey {
     /// Length of an exact range cached whole (its start is `index`), or 0 for a block.
     span: u64,
 }
+/// RAM an entry of the memory tier holds beyond its payload: the key, the `Bytes` handle, and
+/// moka's per-entry bookkeeping (about six words: the table slot, the entry's reference count,
+/// and the links of the access and write-order queues). At 2 KiB blocks this is about 7 percent.
+const MEMORY_ENTRY_OVERHEAD: u64 = (std::mem::size_of::<BlockKey>()
+    + std::mem::size_of::<Bytes>()
+    + 6 * std::mem::size_of::<usize>()) as u64;
+/// The block size of a sparse reader that has no better one: scattered reads of document column
+/// blocks, and the span a coalesced GET covers however small its blocks are.
+pub const SPARSE_BLOCK_BYTES: usize = 16 << 10;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Layout {
     len: u64,
@@ -641,7 +651,9 @@ impl RangeCache {
         };
         let memory = Cache::builder()
             .max_capacity(config.memory_bytes)
-            .weigher(|_: &BlockKey, value: &Bytes| value.len() as u32)
+            .weigher(|_: &BlockKey, value: &Bytes| {
+                (value.len() as u64 + MEMORY_ENTRY_OVERHEAD).min(u32::MAX as u64) as u32
+            })
             .eviction_listener(|_, value: Bytes, cause| {
                 metrics::gauge!("blowfish_cache_bytes", "tier" => "memory")
                     .decrement(value.len() as f64);
@@ -890,11 +902,31 @@ impl RangeReader {
         self.small = if size >= full { 0 } else { size as u32 };
         self
     }
+    /// A reader for scattered rows of `unit` bytes (a rerank's vectors): blocks of `unit` rounded
+    /// up to a power of two, so a row spans at most two of them and the cache holds a row, not the
+    /// kilobytes around it. A cache configured with blocks no larger than a sparse block keeps
+    /// them, as [`RangeReader::sparse`] does.
+    pub fn rows(self, unit: usize) -> Self {
+        if self.storage.0.cache.config.block_size <= SPARSE_BLOCK_BYTES {
+            return self.sparse(SPARSE_BLOCK_BYTES);
+        }
+        self.sparse(unit.next_power_of_two())
+    }
     fn block_size(&self) -> u64 {
         if self.small > 0 {
             self.small as u64
         } else {
             self.storage.0.cache.config.block_size as u64
+        }
+    }
+    /// Blocks one GET may cover. A sparse reader's blocks smaller than [`SPARSE_BLOCK_BYTES`]
+    /// cover the bytes that many sparse blocks do, so a read in row-sized blocks makes as many
+    /// requests as the same read did in sparse blocks. The configured block size is never scaled.
+    fn max_coalesce_blocks(&self) -> u64 {
+        let blocks = self.storage.0.cache.config.max_coalesce_blocks as u64;
+        match self.small {
+            0 => blocks,
+            small => blocks * (SPARSE_BLOCK_BYTES as u64 / u64::from(small)).max(1),
         }
     }
     /// Logical object length, excluding the retry header.
@@ -1407,7 +1439,7 @@ impl RangeReader {
                 let mut end = start + 1;
                 let gap = cache.config.coalesce_gap_blocks as u64;
                 while end < missing.len()
-                    && (missing[end] - missing[start]) < cache.config.max_coalesce_blocks as u64
+                    && (missing[end] - missing[start]) < self.max_coalesce_blocks()
                     && missing[end] <= missing[end - 1] + 1 + gap
                 {
                     end += 1;
@@ -2097,5 +2129,19 @@ mod seen_tests {
             seen.touch(&format!("later-{i}"));
         }
         assert!(!seen.touch("first"));
+    }
+}
+
+#[cfg(test)]
+mod weigher_tests {
+    use super::*;
+
+    /// A 2 KiB row block's weight counts its key and node: the old payload-only weight undercounted
+    /// it by 8 to 10 percent.
+    #[test]
+    fn a_row_block_is_weighed_with_its_entry_overhead() {
+        let payload = 2048u64;
+        let overhead = MEMORY_ENTRY_OVERHEAD as f64 / payload as f64;
+        assert!((0.05..=0.12).contains(&overhead), "{overhead}");
     }
 }

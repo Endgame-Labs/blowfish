@@ -23,6 +23,15 @@ use std::{
 const HEADER: usize = 16;
 const MAGIC: &[u8; 8] = b"BFCACHE2";
 
+/// RAM the index holds for each cached block: its 64-hex name is stored twice (once in `entries`,
+/// once in `order`), and each copy has a `String` header and a heap buffer, plus the map's value
+/// and the order set's `(clock, name)` tuple and one control byte. Derived from `size_of`, so it
+/// follows the structures; allocator rounding and tree-node slack are not counted.
+const ENTRY_RAM: u64 = (2 * (std::mem::size_of::<String>() + 64)
+    + std::mem::size_of::<(u64, u64)>()
+    + std::mem::size_of::<(u64, String)>()
+    + 1) as u64;
+
 /// Number of hex digits of a block name that pick its shard directory.
 const SHARD_DIGITS: usize = 2;
 
@@ -65,6 +74,8 @@ pub(crate) fn read_block(path: &Path, expected: usize) -> Option<Bytes> {
 pub(crate) struct Disk {
     dir: PathBuf,
     budget: u64,
+    /// The filesystem's block size: a file occupies a whole number of these.
+    fs_block: u64,
     bytes: u64,
     reported: u64,
     clock: u64,
@@ -147,9 +158,11 @@ impl Disk {
             .write(true)
             .open(dir.join("lock"))?;
         lock.try_lock().map_err(io::Error::other)?;
+        let fs_block = std::os::unix::fs::MetadataExt::blksize(&fs::metadata(&dir)?).max(1);
         let mut disk = Self {
             dir,
             budget,
+            fs_block,
             bytes: 0,
             reported: 0,
             clock: 0,
@@ -182,7 +195,8 @@ impl Disk {
             }
         }
         files.sort();
-        for (_, name, size) in files {
+        for (_, name, file_len) in files {
+            let size = disk.charge(file_len);
             disk.track(name, size);
         }
         disk.evict(0)?;
@@ -199,6 +213,14 @@ impl Disk {
         metrics::gauge!("blowfish_cache_bytes", "tier" => "disk")
             .increment(self.bytes as f64 - self.reported as f64);
         self.reported = self.bytes;
+    }
+
+    /// What a block file of `file_len` bytes (header included) costs the budget: the space it
+    /// really occupies (its length rounded up to whole filesystem blocks, read from the
+    /// filesystem) plus the index's RAM for its entry. A 2 KiB row block takes a 4 KiB block,
+    /// so charging the length alone would let the tier use twice its budget.
+    fn charge(&self, file_len: u64) -> u64 {
+        file_len.div_ceil(self.fs_block) * self.fs_block + ENTRY_RAM
     }
 
     fn track(&mut self, name: String, size: u64) {
@@ -281,7 +303,7 @@ impl Disk {
     /// already being written. Evicts under the lock (an unlink is cheap), but writes nothing.
     pub(crate) fn reserve(&mut self, name: &str, len: usize) -> Option<Reservation> {
         self.settle_abandoned();
-        let size = (HEADER + len) as u64;
+        let size = self.charge((HEADER + len) as u64);
         if size > self.budget || self.entries.contains_key(name) || self.inflight.contains(name) {
             return None;
         }
@@ -359,6 +381,45 @@ mod tests {
         Disk::open(dir, "ns", budget).unwrap()
     }
 
+    /// What this filesystem charges a block file of `file_len` bytes.
+    fn probe_charge(file_len: u64) -> u64 {
+        let dir = tmp();
+        open(dir.path(), 1 << 20).charge(file_len)
+    }
+
+    /// The charge matches what row blocks really cost: the disk they occupy (`st_blocks`) plus
+    /// the index RAM per entry, within 10 percent, where charging the length alone is off by 2x.
+    #[test]
+    fn charged_bytes_match_the_real_footprint() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tmp();
+        let mut disk = open(dir.path(), 1 << 30);
+        let row_block = Bytes::from(vec![7u8; 2048 + 40]);
+        let n = 200u64;
+        for i in 0..n {
+            disk.insert(&digest(format!("row{i}")), &row_block).unwrap();
+        }
+        let mut on_disk = 0;
+        for shard in fs::read_dir(&disk.dir).unwrap() {
+            let shard = shard.unwrap().path();
+            if shard.is_dir() {
+                for f in fs::read_dir(shard).unwrap() {
+                    on_disk += f.unwrap().metadata().unwrap().blocks() * 512;
+                }
+            }
+        }
+        // The index's real RAM per entry: two 64-byte names, their headers, and the tuples.
+        let real = on_disk + n * ENTRY_RAM;
+        let ratio = disk.bytes as f64 / real as f64;
+        assert!(
+            (0.9..=1.1).contains(&ratio),
+            "charged {} real {real}",
+            disk.bytes
+        );
+        let length_only = n * (HEADER as u64 + row_block.len() as u64);
+        assert!((length_only as f64 / real as f64) < 0.9);
+    }
+
     /// Writers fill blocks outside the lock while readers look them up and read them: a located
     /// block is always complete and correct, and every filled block is found afterwards.
     #[test]
@@ -416,7 +477,10 @@ mod tests {
                 .expect("filled block is tracked");
             assert_eq!(read_block(&path, 4000).unwrap(), block(i));
         }
-        assert_eq!(disk.bytes, total as u64 * (HEADER as u64 + 4000));
+        assert_eq!(
+            disk.bytes,
+            total as u64 * probe_charge((HEADER + 4000) as u64)
+        );
         let files = |d: &Disk| {
             fs::read_dir(&d.dir)
                 .unwrap()
@@ -458,7 +522,7 @@ mod tests {
         let mut disk = open(dir.path(), 1 << 20);
         let name = digest("b");
         let r = disk.reserve(&name, 100).unwrap();
-        assert_eq!(disk.bytes, HEADER as u64 + 100);
+        assert_eq!(disk.bytes, probe_charge((HEADER + 100) as u64));
         fs::remove_dir_all(&disk.dir).unwrap(); // the write fails: its directory is gone
         let ok = r.write(&Bytes::from(vec![1u8; 100])).is_ok();
         assert!(!ok);
@@ -470,7 +534,7 @@ mod tests {
     #[test]
     fn reservations_count_against_the_budget_and_evict_old_blocks() {
         let dir = tmp();
-        let size = HEADER as u64 + 1000;
+        let size = probe_charge((HEADER + 1000) as u64);
         let mut disk = open(dir.path(), 2 * size);
         let value = Bytes::from(vec![3u8; 1000]);
         for n in ["x", "y", "z"] {
@@ -493,7 +557,7 @@ mod tests {
     #[test]
     fn reservations_never_push_peak_use_past_the_budget() {
         let dir = tmp();
-        let size = HEADER as u64 + 1000;
+        let size = probe_charge((HEADER + 1000) as u64);
         let mut disk = open(dir.path(), 2 * size);
         let value = Bytes::from(vec![5u8; 1000]);
         let mut batch = Vec::new();
@@ -531,7 +595,7 @@ mod tests {
         let again = disk.reserve(&name, 100).expect("name is free again");
         assert_eq!(
             disk.bytes,
-            HEADER as u64 + 100,
+            probe_charge((HEADER + 100) as u64),
             "bytes returned, then re-reserved"
         );
         disk.commit(again, false);
@@ -592,14 +656,14 @@ mod tests {
             .sum();
         assert!(wins >= 1);
         let disk = disk.lock().unwrap();
-        assert_eq!(disk.bytes, HEADER as u64 + 100);
+        assert_eq!(disk.bytes, probe_charge((HEADER + 100) as u64));
         assert!(read_block(&disk.locate(&name).unwrap(), 100).is_some());
     }
 
     #[test]
     fn a_reader_of_a_file_being_evicted_fails_cleanly_and_a_refill_survives() {
         let dir = tmp();
-        let size = HEADER as u64 + 1000;
+        let size = probe_charge((HEADER + 1000) as u64);
         let mut disk = open(dir.path(), size);
         let value = Bytes::from(vec![4u8; 1000]);
         let name = digest("old");
