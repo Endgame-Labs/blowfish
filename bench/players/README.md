@@ -87,3 +87,12 @@ vectors beside the text), `pl3_caps.sh`, `pl3_nb1.sh load|measure`, and `pl3_per
 the results renamed); `pl3_qdrant.sh load|hybrid|vector`, `pl3_caps_qdrant.sh`, and `pl3_nb1_qdrant.sh` (Qdrant); `pl3_report.py DIR` (tables from
 the result files, median of the runs). `bench/nq/measure.py` takes `QDRANT_VECTOR_NAME=dense` to query the hybrid loader's collection.
 Results are in `docs/benchmarks.md`, section "Round PL3".
+
+## RG1: is warm hybrid at 16 clients slower on main than on v0.1.156?
+
+`rg1_arm.sh NAME TAG` starts a fresh server of `~/bin/blowfish-NAME` on the NB2 hybrid store (warm disk cache, `rs2_arm.sh`'s cgroup
+and pinning), then runs `rg1_drive.py` twice: **during** (heat pass, then measure while the graph builds) and **steady** (wait until
+a graph is usable, none is building, and the reserved gauge holds for 30 s, then measure). Each pass gives 1-client latency and
+16-client q/s, id-only and hydrated, with the server's CPU, cycles, and instructions per query (`perf stat -p`). Wait 40 s between
+arms. `rg1_report.py rg1.jsonl` prints the paired tables. `rg1_sat.sh NAME TAG` (`SAT_MAX` seconds) is the continuous-saturation arm:
+16 clients with no gaps from the first query. Results are in `docs/benchmarks.md`, "Round RG1".
