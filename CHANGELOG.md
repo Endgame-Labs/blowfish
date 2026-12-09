@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.160] - 2026-12-08
+
 ### Added
 
 - A `jev` model provider for `rerank_by`: TypeSafe's System One API (`POST {base_url}/v1/systemone`) asked one yes/no question per candidate, scored by the probability of yes. Candidates are packed into requests from the model's `max_input_tokens`, so the fixed prompt is paid once per batch and `batch_size` only caps it. The request framing is measured against the API (286 tokens per request and 15 per candidate), the query is cut to a quarter of the budget, and each candidate to what remains, so even a one-candidate request never passes `max_input_tokens`. One optional field, `instructions`, sets the question. See [models](docs/models.md).
@@ -1157,7 +1159,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.159...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.160...HEAD
+[0.1.160]: https://github.com/endgame-labs/blowfish/compare/v0.1.159...v0.1.160
 [0.1.159]: https://github.com/endgame-labs/blowfish/compare/v0.1.158...v0.1.159
 [0.1.158]: https://github.com/endgame-labs/blowfish/compare/v0.1.157...v0.1.158
 [0.1.157]: https://github.com/endgame-labs/blowfish/compare/v0.1.156...v0.1.157

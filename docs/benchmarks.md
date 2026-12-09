@@ -35614,3 +35614,77 @@ Rerank latency p50 is about 200 ms for Jev (p90 about 1.2 s) and about 520 ms fo
 query is about $0.004 for Jev at an assumed $0.10 per M tokens (its price is not published) and about $0.001 for zerank-2.
 Method, every config, and the dev tuning are in [bench/jr/LOG.md](../bench/jr/LOG.md), and the harness is in
 [bench/jr](../bench/jr/README.md).
+
+## Round RG1: warm hybrid at 16 clients is not slower on main once the graph is built; the gap QW1 saw is the build overlapping the run (nothing ships)
+
+**Question.** QW1 found main (`bf7e4df`) 3 to 9 percent below v0.1.156 on id-only hybrid q/s and 13 to 20 percent below on hydrated q/s at 16 clients, with a fresh server per arm, so the warm graph build overlapped the measurement. Is there a steady-state regression, and does SF8c's rest rule (v0.1.157) cost the foreground too much while the graph builds?
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, about 2.6 instance-hours, everything deleted and checked). The NB2 hybrid store (BEIR NQ, 2,681,468 rows, loaded by `pl3_hybrid.sh load`). Main is `de07865` (v0.1.158 plus SF9) and the control is v0.1.156, both release builds with `target-cpu=neoverse-v1`. Server on CPUs 0 to 5 in a 24 GiB cgroup, clients on CPUs 6 and 7, each arm with its own warm disk cache (one discarded run each first). Three interleaved pairs in the order main, 156; 156, main; main, 156, with 40 s between arms. Each run is one fresh server and two passes of `rg1_drive.py` (the hybrid shape, 50 candidates per leg, strong reads):
+
+- **during:** the 1,000-query heat pass, then the load continues until a graph is building (it was, at 66.8 s, in every run), then 1-client latency and 16-client q/s with id only and hydrated. The graph build overlaps every number.
+- **steady:** the same run waits until a graph is usable, none is building, and the `blowfish_graph_memory_bytes{kind="reserved"}` gauge has held still for 30 s (it took 295 to 373 s), then measures again. The gauge does not return to 0 as the brief expected: a finished graph keeps its reservation of 4.1 GB (identical in both versions), so "unchanged for 30 s" is the criterion. The GV1 line (`warm graph calibration replayed ... why="done"`) appears on main, with a permit wait of about 1 ms.
+
+The server's cycles and instructions per query come from `perf stat -p PID` around each timed 16-client run (the PMU is available on `m7gd`), and its CPU time from `/proc`. q/s is one 2,000-query run per cell, after a discarded warm-up.
+
+### Steady state (graph built): no regression
+
+| Pair | Shape | main q/s | v0.1.156 q/s | main / 156 | main Mcycles/query | 156 Mcycles/query | main Minstr/query | 156 Minstr/query |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | id-only | 364.0 | 375.3 | 0.970 | 38.9 | 38.5 | 50.7 | 51.6 |
+| 1 | hydrated | 348.2 | 333.2 | 1.045 | 41.5 | 43.5 | 54.1 | 56.7 |
+| 2 | id-only | 384.6 | 375.2 | 1.025 | 37.3 | 38.4 | 50.4 | 51.6 |
+| 2 | hydrated | 354.6 | 327.8 | 1.082 | 40.8 | 44.1 | 54.1 | 56.5 |
+| 3 | id-only | 370.7 | 374.1 | 0.991 | 38.2 | 38.1 | 51.2 | 51.8 |
+| 3 | hydrated | 347.0 | 349.8 | 0.992 | 41.6 | 41.3 | 54.5 | 56.6 |
+| median | id-only | 370.7 | 375.2 | 0.991 | 38.2 | 38.4 | 50.7 | 51.7 |
+| median | hydrated | 348.2 | 333.2 | 1.045 | 41.5 | 43.5 | 54.1 | 56.6 |
+
+- **Id-only is at parity** (q/s median 0.991, within the 2 to 3 percent run-to-run spread; cycles per query 1.000 and instructions 0.982 of v0.1.156). **Hydrated is better on main**: 1.045 in q/s, with 4.5 percent fewer cycles and 4.1 percent fewer instructions per query, which is RS3's row cache. One-client p50 is the same: id-only 11.5 to 12.0 ms on main against 11.1 to 11.7, hydrated 11.5 to 11.6 against 11.4 to 11.6.
+- **There is no steady-state regression to bisect**, so I did not bisect the seven merges. The tiebreaker (cycles and instructions per query) agrees with q/s in direction in every pair.
+- Peak RSS (`VmHWM` over a whole run, build included): main 10.5 to 10.7 GiB, v0.1.156 12.0 to 12.2 GiB.
+
+### During the build (bursty harness): main is lower, by about the rest rule's design bound
+
+| Pair | Shape | main q/s | v0.1.156 q/s | main / 156 | main Minstr/query | 156 Minstr/query |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | id-only | 162.4 | 182.5 | 0.890 | 134.9 | 119.4 |
+| 1 | hydrated | 178.0 | 174.9 | 1.018 | 129.9 | 132.3 |
+| 2 | id-only | 158.2 | 191.5 | 0.826 | 139.6 | 118.7 |
+| 2 | hydrated | 171.3 | 183.8 | 0.932 | 129.8 | 130.7 |
+| 3 | id-only | 163.7 | 184.4 | 0.888 | 140.7 | 120.8 |
+| 3 | hydrated | 173.4 | 183.3 | 0.946 | 132.6 | 131.6 |
+| median | id-only | 162.4 | 184.4 | 0.888 | 139.6 | 119.4 |
+| median | hydrated | 173.4 | 183.3 | 0.946 | 130.0 | 131.6 |
+
+This is QW1's gap, reproduced: id-only 11 percent lower (all three pairs, 0.83 to 0.89), hydrated 5 percent lower (0.93 to 1.02). It is the build, not the query path: every run has a second 16-client number from the same server, 140 to 200 seconds later, with the graph built, where main is at parity or ahead. In the id-only window main's server executes 15 to 17 percent more instructions per query, the build's work landing inside the window. A build is about 200 q/s on this box against 370 q/s steady, so a measurement that overlaps one is mostly measuring the build's share of the cores.
+
+### The price of SF8c's rest, and what it buys
+
+The build in the bursty harness (16-client windows of about 11 s between one-client passes) took longer on main, not shorter: first pass 209 to 219 s of wall (`pass1_wall`) against 178 to 180 s, 292 to 304 s in total against 275 to 283 s, and its two pool workers spent 592 CPU-s (p3) against 493. Between the windows the cores are idle, so v0.1.156's idle-priority workers and helpers ran the build at full speed, and the rest rule has nothing to add there.
+
+The case the rest rule is for is continuous saturation. `rg1_sat.py` drives 16 clients with no gaps, id-only hybrid, from the first query:
+
+| Window (s) | main q/s | v0.1.156 q/s |
+| --- | ---: | ---: |
+| 0 to 600 | 192.9 | 195.9 |
+| 600 to 1,200 | 191.3 | |
+| 1,200 to 1,800 | 189.1 | |
+| warm-graph pool CPU per 30 s at saturation | about 11 s (0.37 core) | about 1.7 s (0.06 core) |
+| graph usable after 30 min | no, still on the first pass | no (10 min run) |
+
+- **Foreground cost under continuous saturation is 1.5 percent** (192.9 against 195.9 q/s over the same 10 minutes, one run each), under the 5 percent bar and well inside the rule's own bound (a worker takes at most a ninth of a core, two workers).
+- **What it buys:** the pool gets 6 times the CPU (0.37 against 0.06 core). A whole build costs the pool 490 to 590 CPU-s (the p3 runs), so on main it needs roughly 30 to 40 minutes of saturation (not reached in my 30-minute run: the pool had spent 457 CPU-s and was still on the first pass), and on v0.1.156 it would take about 3 hours. Neither finished in my windows, so I measured the rate, not the finish.
+- **The 11 percent id-only loss in the bursty harness is the same rule at a different duty:** during a 16-client window the contention test holds, and the workers take their ninth of two cores for the length of the window. The loss is bounded by design (at most an eighth), and the harness's idle gaps give v0.1.156 a free build that main also gets, so the gap is the window overlap, not a slower query.
+
+**Verdict.** Steady state has no regression; main is at parity id-only and 4.5 percent ahead hydrated, with 5 to 6 percent fewer cycles. QW1's 13 to 20 percent hydrated gap (and the 3 to 9 percent id-only gap) was the graph build overlapping a fresh server's run, which hits main slightly harder because its workers have normal priority. Under that overlap main loses 11 percent id-only and 5 percent hydrated in a bursty run, but 1.5 percent under continuous saturation, which is what the rule is for. I changed nothing. If Kyle wants the bursty 11 percent lower, the knob is `REST_FACTOR` (8): doubling it would roughly halve the workers' share, and with it the loss, and lengthen a saturated build to about an hour. That should be decided with SF8b's saturation harness (build finish time against q/s), not from this round's two-minute windows.
+
+### Caveats
+
+- One run per cell, three pairs. The id-only steady ratios (0.970, 1.025, 0.991) bracket 1, so a 3 percent difference either way is not resolved. The hydrated ratios (1.045, 1.082, 0.992) lean to main.
+- The saturation arm is one run per version (main for 30 minutes, v0.1.156 for 10), not paired in order; main's 0 to 600 s window is the one compared.
+- A hybrid-only run, as QW1 did it, still hides the four-shape PL3 context (where hydrated hybrid was 346 q/s on main, matching the 348 here).
+- The build's CPU split between pool workers and helpers was sampled from `/proc` thread CPU; the helper threads are transient, so only the pool workers' totals are comparable between versions.
+
+### Reproduce
+
+Load the store with `bench/players/pl3_hybrid.sh load` (set `BF_BIN`), then `bench/players/rg1_arm.sh NAME TAG` for each binary in `~/bin/blowfish-NAME` (needs 40 s between arms), `bench/players/rg1_report.py rg1.jsonl` for the tables, and `SAT_MAX=600 bench/players/rg1_sat.sh NAME TAG` for the saturation arm. On Ubuntu 24.04 the link needs `libclang-rt-19-dev`'s builtins (see PL2); the NumKong stub QW1 mentioned was not needed.
