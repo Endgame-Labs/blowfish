@@ -7355,3 +7355,23 @@ async fn verification_progresses_under_saturating_foreground_queries() {
     );
     assert!(meanwhile > 0, "the foreground clients never ran");
 }
+
+/// Round TU1: the kept IVF answers belong to everyone who holds them (the build that computes them
+/// while the first pass builds, and each replay), and go with the last.
+#[test]
+fn kept_replay_answers_go_with_their_last_holder() {
+    let cache = Arc::new(Cache::default());
+    let key = ("ns".to_owned(), "vector".to_owned());
+    let build = ReplayAnswersGuard::new(cache.clone(), key.clone());
+    let replay = ReplayAnswersGuard::new(cache.clone(), key.clone());
+    drop(replay);
+    assert!(
+        cache.replay_ivf.lock().unwrap().contains_key(&key),
+        "a replay ending must not drop what the build still holds"
+    );
+    let later = ReplayAnswersGuard::new(cache.clone(), key.clone());
+    drop(build);
+    assert!(cache.replay_ivf.lock().unwrap().contains_key(&key));
+    drop(later);
+    assert!(cache.replay_ivf.lock().unwrap().is_empty());
+}
