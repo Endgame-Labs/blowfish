@@ -106,12 +106,12 @@ async fn fused_winners_carry_the_attributes_their_legs_name() {
     ];
     for (name, legs) in legs {
         for (first, second) in &shapes {
-            for (limit, offset) in [(5, 0), (8, 3), (60, 0)] {
+            for (leg_limit, limit, offset) in [(20, 5, 0), (20, 8, 3), (20, 60, 0), (500, 800, 0)] {
                 let queries: Vec<Value> = legs
                     .iter()
                     .enumerate()
                     .map(|(i, rank)| {
-                        json!({"rank_by": rank, "limit": 20,
+                        json!({"rank_by": rank, "limit": leg_limit,
                                "include_attributes": if i == 0 { first } else { second }})
                     })
                     .collect();

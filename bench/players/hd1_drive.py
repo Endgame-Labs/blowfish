@@ -33,6 +33,26 @@ def mem(pid):
     return out
 
 
+def cache_counts(url):
+    """The range cache's hit and miss counters (a row-cache hit counts one memory hit per block, at the block's length)."""
+    import urllib.request
+
+    out = {}
+    for line in urllib.request.urlopen(url + "/metrics").read().decode().splitlines():
+        if line.startswith(("blowfish_cache_hits_total", "blowfish_cache_misses_total")):
+            k, v = line.rsplit(" ", 1)
+            out[k.replace("blowfish_cache_", "")] = float(v)
+    return out
+
+
+def with_cache(url, f):
+    before = cache_counts(url)
+    r = f()
+    after = cache_counts(url)
+    r["cache_delta"] = {k: after[k] - before.get(k, 0) for k in after}
+    return r
+
+
 def digest(eng, prepared):
     """sha256 of the response bodies (the `performance` object removed), in order."""
     c, h = eng.client(), hashlib.sha256()
@@ -43,6 +63,25 @@ def digest(eng, prepared):
             r.pop("performance", None)
         h.update(json.dumps(d, sort_keys=True).encode())
     return h.hexdigest()
+
+
+def same_rows_unfused(eng, prepared):
+    """How many of `prepared`'s answers differ (the `performance` object removed) from the same request whose second
+    leg also names `id`: a different attribute set per leg, so it hydrates in the legs (the pre-HD1 path on any build)."""
+    c, bad = eng.client(), 0
+    for path, body in prepared:
+        q = json.loads(body)
+        legs = q["queries"]
+        legs[1]["include_attributes"] = legs[1]["include_attributes"] + ["id"]
+        answers = []
+        for b in (body, json.dumps(q).encode()):
+            d = json.loads(c.post(path, b))
+            d.pop("performance", None)
+            for r in d.get("results", []):
+                r.pop("performance", None)
+            answers.append(json.dumps(d, sort_keys=True))
+        bad += answers[0] != answers[1]
+    return bad
 
 
 def main():
@@ -76,19 +115,32 @@ def main():
         res["graph_wait_s"], res["graph_done"] = wait_graph(a.url, a.ns, (eng, burst, a.clients, cpus))
     hyd = [eng.prepare("hybrid", i, 10, True) for i in range(2000)]
     res["digest_hydrated"] = digest(eng, hyd[:300])
+    res["unfused_mismatches_of_300"] = same_rows_unfused(eng, hyd[:300])
     res["digest_id"] = digest(eng, [eng.prepare("hybrid", i, 10, False) for i in range(300)])
     for hydrate in (False, True):
         key = "hybrid_" + ("hydrated" if hydrate else "id")
         prepared = [eng.prepare("hybrid", i, 10, hydrate) for i in range(2000)]
         res[f"latency_{key}"] = latency(eng, prepared[:1000])
         throughput(eng, prepared, a.clients, cpus)  # warm-up pass, discarded
-        res[f"q16_{key}"] = timed(eng, prepared, a.clients, cpus, a.pid, True)
+        res[f"t0_{key}"] = time.time()
+        res[f"q16_{key}"] = with_cache(a.url, lambda: timed(eng, prepared, a.clients, cpus, a.pid, True))
+        res[f"t1_{key}"] = time.time()
         res[f"mem_{key}"] = mem(a.pid)
         print(a.label, key, res[f"latency_{key}"], res[f"q16_{key}"], res[f"mem_{key}"], flush=True)
+    # The same hydrated query over every test query (3,452): a working set larger than the columns pool, so repeats do
+    # not all hit (what traffic that does not repeat a query looks like).
+    key = "hybrid_hydrated_all"
+    allq = [eng.prepare("hybrid", i, 10, True) for i in range(len(data.q))]
+    throughput(eng, allq, a.clients, cpus)  # warm-up pass, discarded
+    res[f"t0_{key}"] = time.time()
+    res[f"q16_{key}"] = with_cache(a.url, lambda: timed(eng, allq, a.clients, cpus, a.pid, True))
+    res[f"t1_{key}"] = time.time()
+    res[f"mem_{key}"] = mem(a.pid)
+    print(a.label, key, res[f"q16_{key}"], res[f"mem_{key}"], flush=True)
     if a.perf_record:
         a.perf_dir.mkdir(parents=True, exist_ok=True)
         def load():
-            throughput(eng, hyd, a.clients, cpus, seconds=a.perf_record + 25)
+            throughput(eng, allq, a.clients, cpus, seconds=a.perf_record + 25)
         t = threading.Thread(target=load)
         t.start()
         time.sleep(3)
