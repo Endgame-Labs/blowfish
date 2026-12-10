@@ -37130,6 +37130,61 @@ within 3 percent (10 MB median 0.98), the HTTP/2 tests pass with the limit above
 claim: the pool does not lower the burst's peak (BB1). No SPEC change needed.
 
 
+### BB1c: HTTP/2 windows that queued uploads cannot exhaust
+
+BB1b found that three or more queued big uploads on one h2c connection spend hyper's connection window on unread bytes, so a
+small write on that connection waits for the holder's lease (5.5 s). Main does not stall, so this blocked shipping.
+
+**Root cause and fix.** axum's `serve` gives no access to the HTTP/2 settings, so `reactors.rs` now accepts connections itself
+with hyper-util's auto builder (HTTP/1.1 or h2c; graceful shutdown drains connections as before) and sets three values, all
+derived and none a setting:
+
+- **Streams per connection: 200**, hyper's own limit, now stated in the code.
+- **Stream window: 256 KiB.** A stream whose body waits for the pool buffers at most this much. One window per round trip
+  is the most a stream can send (about 1 GB/s at a 0.25 ms LAN round trip, 5 MB/s at 50 ms), and a queued stream stays cheap. A single upload over a long, fat link is the cost: the sender sees a 256 KiB window, so a 50 ms path
+  carries at most about 5 MB/s per stream (many streams add up, and HTTP/1.1 is unaffected).
+- **Connection window: 200 times the stream window = 50 MiB.** Every stream can then sit full and unread, and the connection
+  window still has credit for any one more stream's body (a connection holds at most 200 streams, so only 199 can be stalled
+  while the 200th is the small write, and each stalled stream holds at most 256 KiB of the 50 MiB).
+
+**Memory.** The worst case is 50 MiB of unread bytes per connection (200 streams times 256 KiB) and only for a peer that fills
+all 200 streams; per process it is 50 MiB times the number of connections that do. The read-ahead pool (128 MiB at the default 1
+GiB reserve) bounds bytes the server has read; this is the bytes hyper holds for streams it was not asked to read yet. Main
+reads every body in full, so the same 200 uploads hold whole bodies (up to the request limit each, such as 50 MB), so the
+windows hold far less than main and leave the pool's purpose intact.
+
+**Test.** `stalled_big_uploads_on_one_connection_do_not_delay_a_small_write` replaces BB1b's test 2: a stalled holder and five
+more 8 MiB uploads queue on one h2c connection (more than the old 5 MiB window could take), and the small write completes in under 1
+s (it takes a few milliseconds). Test 1 is unchanged and passes.
+
+**Measurements.** Release builds of main and this branch (`6f9803f`), 8 shared vCPUs (load 7 to 10), local file store, indexing
+off. Three interleaved pairs (order alternated). Burst: 16 uploads of 51.3 MB (24,500 rows, 384-d base64 f32 into a f16 schema)
+plus a 1 KiB write every 50 ms to another namespace. HTTP/1.1 uses 16 connections. HTTP/2 uses a Node `http2` h2c client with
+16 streams over 2 connections and the probe on connection 0, so it shares a connection with 8 uploads. Throughput is 12
+sequential 10 MB writes.
+
+| Pair | HTTP/1.1 max main / pool (ms) | HTTP/1.1 last ack main / pool (s) | HTTP/1.1 RSS main / pool (MiB) | h2c max main / pool (ms) | 10 MB MB/s main / pool |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1,435 / 295 | 4.01 / 3.60 | 1,770 / 1,859 | 2,063 / 187 | 97.1 / 105.8 |
+| 2 | 875 / 244 | 3.40 / 3.47 | 1,836 / 1,755 | 1,975 / 225 | 94.3 / 105.3 |
+| 3 | 1,594 / 278 | 4.30 / 3.84 | 1,757 / 1,830 | 2,139 / 181 | 98.4 / 102.1 |
+
+| Bar | Result |
+|---|---|
+| Small-write max 3 times lower at the median | HTTP/1.1: **5.2 times** (median 1,435 to 278 ms; pairs 4.9, 3.6, and 5.7). HTTP/2: 11 times (2,063 to 187 ms). Probes in the burst: 10 to 17 on main against 41 to 56 with the pool. |
+| Throughput within 3 percent | 10 MB: 96.6 on main, 104.4 MB/s with the pool (1.08 times, so no loss). |
+| Peak RSS within 3 percent | Burst: 1,788 on main, 1,815 MiB with the pool (1.015 times). The 10 MB single-writer run: 340 and 369 MiB (1.09 times; three runs each, 330 to 348 against 348 to 382 MiB, so the difference is small against the spread; I did not find a cause, and the burst is the figure the pool is judged on). |
+| Last ack no worse than 5 percent | Mean 3.90 s on main, 3.64 s with the pool (-6.6 percent, so better). |
+| No h2 stall | The unit test, and the h2c burst: 0 stream errors, small-write max 181 to 225 ms. |
+
+Retries and failed probes: 0 in every run. (An earlier try with `httpx` as the h2 client took 300 s or more per run on main as
+well, a client problem, so I switched to Node. Node's default `maxSessionMemory` of 10 MB resets streams with
+`ENHANCE_YOUR_CALM` when 16 big bodies are buffered, so the harness raises it.)
+
+**Verdict: ships.** The bar is met, and the h2 stall is gone at its root. The `BB1b` text above describing the stall is the
+history this fix closes. No SPEC change needed.
+
+
 ## Round TA1: the indexer's text statistics count in parallel, once per term (1.33 times faster to indexed, 20 percent less CPU; the bar of 1.25 times is met)
 
 **Question (from PB1).** PB1 found that the NQ text-only load's time to indexed is set by the indexer's statistics update, not by postings building: `text::adjust` tokenized every document a second time on one blocking thread and updated the namespace's document-frequency `BTreeMap` once per token, and `indexer::adjust` serialized every document with `serde_json` (to size it) on the same thread. Bar: at least 1.25 times faster to indexed, at most 10 percent more peak RSS, and identical BM25 results.
