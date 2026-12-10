@@ -130,8 +130,6 @@ pub struct Scratch {
     beam: Vec<BeamHit>,
     /// Candidates whose rows are requested ahead of the one being scored.
     ahead: usize,
-    /// Only beam positions below this are expanded (the beam still keeps `ef` nodes).
-    expand: usize,
 }
 impl Scratch {
     pub fn new(n: usize) -> Self {
@@ -139,12 +137,7 @@ impl Scratch {
             visited: Visited::new(n),
             beam: Vec::new(),
             ahead: 3,
-            expand: usize::MAX,
         }
-    }
-    /// Expand only the best `expand` beam slots; the beam keeps its full `ef`.
-    pub fn set_expand(&mut self, expand: usize) {
-        self.expand = expand.max(1);
     }
     /// Request `ahead` candidates' rows before scoring each one (default 3). A search whose rows are
     /// small (construction scores 128-byte one-bit codes) keeps more of them in flight.
@@ -262,7 +255,7 @@ impl Scratch {
             while next < self.beam.len() && self.beam[next].expanded {
                 next += 1;
             }
-            if next == self.beam.len() || next >= self.expand {
+            if next == self.beam.len() {
                 break;
             }
             let current = self.beam[next].hit;

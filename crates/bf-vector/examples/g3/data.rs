@@ -87,16 +87,13 @@ impl Matrix {
             .collect()
     }
     pub fn truth(&self) -> Vec<Vec<u32>> {
-        self.truth_k(10)
-    }
-    pub fn truth_k(&self, k: usize) -> Vec<Vec<u32>> {
         self.bytes
             .chunks_exact(self.cols * 4)
             .map(|row| {
                 row.as_chunks::<4>()
                     .0
                     .iter()
-                    .take(k)
+                    .take(10)
                     .map(|b| u32::from_le_bytes(*b))
                     .collect()
             })

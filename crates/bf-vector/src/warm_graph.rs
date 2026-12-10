@@ -78,12 +78,6 @@ pub struct HotGraph {
 }
 /// Reusable per-query exact visitation and bounded beam.
 pub struct HotScratch(navigation::Scratch);
-impl HotScratch {
-    /// Expand only the best `expand` beam slots in later walks (experiment).
-    pub fn set_expand(&mut self, expand: usize) {
-        self.0.set_expand(expand);
-    }
-}
 /// Graph nodes selected by a filter, in code-storage order for reuse between queries.
 pub struct HotScanRows {
     graph: Weak<binary::Bits>,
