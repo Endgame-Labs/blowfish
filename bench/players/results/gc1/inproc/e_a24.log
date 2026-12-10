@@ -1,0 +1,8 @@
+encoded 2681468 rows in 5.5s
+BUILD plan="1.0:96,1.2:24" rows=2681468 threads=6 finish_wall=141.7s process_cpu=826.5s
+PASS 0 wall=89.4s cpu(sum of parts)=526.5s search=366.8 dist=42.1 own(lock+prune)=108.6 reverse=9.0 (lock_wait=3.1 overflow_prune=1.5) cleanup=9.0 | points=2681468 overflows=26813 pushes=38679887 scores/pt=2240
+PASS 1 wall=46.7s cpu(sum of parts)=252.9s search=131.4 dist=12.9 own(lock+prune)=74.8 reverse=33.9 (lock_wait=18.4 overflow_prune=5.3) cleanup=26.6 | points=2681468 overflows=34798 pushes=27663383 scores/pt=839
+PHASES bits=2.6s encode=5.5s layout=0.42s resident=3500MiB
+SERVE ef=64 recall@10=0.9709 scores/q=617 qps=25828
+SERVE ef=100 recall@10=0.9810 scores/q=830 qps=19202
+SERVE ef=157 recall@10=0.9870 scores/q=1153 qps=13677

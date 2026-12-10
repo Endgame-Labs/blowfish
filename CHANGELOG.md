@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Building a warm graph costs 26.5 percent fewer CPU seconds. On the 2.68M-row NQ store on an `m7gd.2xlarge` (8 Graviton3 cores), with 16 clients querying throughout, the server's own `build_cpu_seconds` fell from a median of 1,176 s (five runs, 1,152 to 1,207) to 864 s (three runs, 862 to 865), and the build's wall time from 654 to 491 s. Recall@10 (0.9836 against 0.9829), steady q/s and p90 (inside the base runs' own spread), and peak RSS (11.07 against 11.12 GiB) are unchanged, and the foreground ran as fast during the build as before (981 against 910 q/s). Nothing about the graph changes: every true distance is the same integer dot product, scored four rows at a time against one anchor row on aarch64 with `dotprod` (`Codes::between_many`, 1.25 loads per multiply instead of 2). The construction search requests 12 one-bit rows ahead instead of 3, requests the adjacency record of the node it will expand next, and filters visited neighbors without a branch (serving shares that filter), the reverse-edge pass requests its targets' lists before locking them, and the SQ8 codes and one-bit codes ask for huge pages (`MADV_HUGEPAGE`, Linux), which also made in-process serving about 7 percent faster. No setting. Round GC1 in [docs/benchmarks.md](docs/benchmarks.md) has the profile and what did not pay (grouping the insertion order by cell, 512-bit steering).
+
 ## [0.1.165] - 2026-12-09
 
 ### Fixed

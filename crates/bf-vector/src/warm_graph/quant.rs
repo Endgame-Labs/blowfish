@@ -66,6 +66,42 @@ unsafe fn dot_neon(a: &[i8], b: &[i8]) -> i32 {
         sum
     }
 }
+/// The exact integer dot products of one row `a` with four rows `b` at once. One load of each 16 bytes
+/// of `a` feeds four `SDOT`s, so a pass over a group of rows needs 1.25 loads for each multiply instead
+/// of 2: the single-row kernel is bound by its loads, and this one by the multipliers.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot4_neon(a: &[i8], b: [&[i8]; 4]) -> [i32; 4] {
+    use std::arch::aarch64::*;
+    debug_assert!(b.iter().all(|row| row.len() == a.len()));
+    debug_assert!(a.len() <= 4096);
+    // SAFETY: each load stays inside `a` and the matching row, and the caller detected dotprod.
+    unsafe {
+        let mut even = [vdupq_n_s32(0); 4];
+        let mut odd = [vdupq_n_s32(0); 4];
+        let mut i = 0;
+        while i + 32 <= a.len() {
+            let (x, y) = (
+                vld1q_s8(a.as_ptr().add(i)),
+                vld1q_s8(a.as_ptr().add(i + 16)),
+            );
+            for (row, (e, o)) in b.iter().zip(even.iter_mut().zip(odd.iter_mut())) {
+                *e = vdotq_s32(*e, x, vld1q_s8(row.as_ptr().add(i)));
+                *o = vdotq_s32(*o, y, vld1q_s8(row.as_ptr().add(i + 16)));
+            }
+            i += 32;
+        }
+        let mut out = [0i32; 4];
+        for (r, row) in b.iter().enumerate() {
+            let mut sum = vaddvq_s32(vaddq_s32(even[r], odd[r]));
+            for (&x, &y) in a[i..].iter().zip(&row[i..]) {
+                sum += i32::from(x) * i32::from(y);
+            }
+            out[r] = sum;
+        }
+        out
+    }
+}
 pub(super) fn encode(row: &[f64]) -> (Vec<i8>, f32) {
     let scale = row.iter().map(|x| x.abs()).fold(0f64, f64::max) / 127.;
     let scale = scale.max(f64::MIN_POSITIVE);
@@ -88,6 +124,33 @@ pub(super) fn prefetch_line(address: *const u8) {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = address;
 }
+/// Ask the kernel to back the whole 2 MiB pages of a large, not yet touched allocation with
+/// huge pages (`MADV_HUGEPAGE`, which a system set to `madvise` honors only on request). Graph
+/// construction and search read rows at random across hundreds of megabytes: with 4 KiB pages
+/// nearly every row read also misses the TLB. Call it before the first write. Only a hint: a
+/// kernel without huge pages, or another OS, ignores it.
+pub(super) fn advise_huge<T>(start: *const T, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE: usize = 2 << 20;
+        let start = start as usize;
+        let end = start + len * std::mem::size_of::<T>();
+        let first = start.next_multiple_of(HUGE);
+        let last = end & !(HUGE - 1);
+        if last > first {
+            // SAFETY: the range lies inside the caller's allocation, and MADV_HUGEPAGE changes no contents.
+            unsafe {
+                libc::madvise(
+                    first as *mut libc::c_void,
+                    last - first,
+                    libc::MADV_HUGEPAGE,
+                )
+            };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (start, len);
+}
 /// Hint every cache line of the `len` bytes at `start`; Apple silicon's lines are 128 bytes.
 pub(super) fn prefetch_lines(start: *const u8, len: usize) {
     let line = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
@@ -108,6 +171,39 @@ impl Codes {
             self.values[start..start + self.dims].as_ptr().cast(),
             self.dims,
         );
+    }
+    /// `between(a, id)` for every `id` in `ids`, written to `out`: the same values as one call each,
+    /// four rows at a time where the CPU has the instructions for it.
+    pub fn between_many(&self, a: u32, ids: &[u32], out: &mut [f32]) {
+        debug_assert_eq!(ids.len(), out.len());
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut done = 0;
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            let row =
+                |id: u32| &self.values[id as usize * self.dims..(id as usize + 1) * self.dims];
+            let mine = row(a);
+            let (groups, _) = ids.as_chunks::<4>();
+            let (outs, _) = out.as_chunks_mut::<4>();
+            for (ids, out) in groups.iter().zip(outs) {
+                // SAFETY: dotprod was detected, and every row has `dims` (at most 4,096) values.
+                let dots = unsafe {
+                    dot4_neon(mine, [row(ids[0]), row(ids[1]), row(ids[2]), row(ids[3])])
+                };
+                for ((o, &id), dot) in out.iter_mut().zip(ids.iter()).zip(dots) {
+                    *o = self.distance_of(a, id, dot);
+                }
+            }
+            done = groups.len() * 4;
+        }
+        for (o, &id) in out[done..].iter_mut().zip(&ids[done..]) {
+            *o = self.between(a, id);
+        }
+    }
+    /// `between` from the integer dot product of the rows.
+    #[cfg(target_arch = "aarch64")]
+    fn distance_of(&self, a: u32, b: u32, dot: i32) -> f32 {
+        (1. - dot as f32 * self.scales[a as usize] * self.scales[b as usize]).max(0.)
     }
     pub fn between(&self, a: u32, b: u32) -> f32 {
         let a = a as usize;
@@ -151,6 +247,36 @@ mod tests {
         let (code, s) = c.prepare(&q);
         let exact = 1. - q.iter().zip(r).map(|(a, b)| a * b).sum::<f32>();
         assert!((c.score(&code, s, 0) - exact).abs() < 0.003);
+    }
+    /// `between_many` is the same arithmetic as `between` for every group size and tail, including
+    /// the extreme code values, so a graph built with it is the graph the single-row kernel builds.
+    #[test]
+    fn between_many_matches_between_bit_for_bit() {
+        for dims in [16, 40, 64, 1024] {
+            let rows = 13;
+            let mut values = Vec::new();
+            for r in 0..rows {
+                values.extend((0..dims).map(|i| match r {
+                    0 => i8::MIN,
+                    1 => 127,
+                    _ => ((i * 37 + r * 101) % 255) as i32 as i8,
+                }));
+            }
+            let codes = Codes {
+                dims,
+                values,
+                scales: (0..rows).map(|r| 0.001 + r as f32 * 0.0007).collect(),
+                dot: dot_kernel(),
+            };
+            let ids: Vec<u32> = (0..rows as u32).rev().collect();
+            for count in 0..=ids.len() {
+                let mut out = vec![0.; count];
+                codes.between_many(3, &ids[..count], &mut out);
+                for (&id, &got) in ids[..count].iter().zip(&out) {
+                    assert_eq!(got.to_bits(), codes.between(3, id).to_bits(), "dims={dims}");
+                }
+            }
+        }
     }
     #[test]
     fn graph_dot_preserves_integer_sums_for_all_tails_and_extremes() {
