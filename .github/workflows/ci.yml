@@ -80,5 +80,7 @@ jobs:
           cat /tmp/blowfish.log
           exit 1
       - run: uv run --directory compat compat check --base-url http://127.0.0.1:8000
+      - if: matrix.mode == 'normal'
+        run: BLOWFISH_BIN=target/debug/blowfish scripts/compat_models.sh
       - if: failure()
         run: cat /tmp/blowfish.log

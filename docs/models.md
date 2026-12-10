@@ -202,7 +202,7 @@ ns.write(
     upsert_rows=[{"id": 1, "text": "The Danube is a river in Central Europe"}],
 )
 ns.query(rank_by=["text", "ANN", ["Embed", "a famous river"]], top_k=10)
-ns.query(rank_by=["embed_text", "ANN", ["Embed", "a famous river", {"model": "google/embeddinggemma-2"}]], top_k=10)
+ns.query(rank_by=["$embed_text", "ANN", ["Embed", "a famous river", {"model": "google/embeddinggemma-2"}]], top_k=10)
 
 # Model reranking: single query, or multi_query with the same object at the root
 ns.query(
@@ -214,9 +214,8 @@ ns.query(
 **Schema.** `embed` is a model name or `{"model", "attribute"?, "dims"?, "dtype"?}`; `null` removes it.
 
 - The embedding goes into the vector attribute named by `attribute`. Without it, blowfish creates a vector
-  column named **`embed_<attribute>`** (`embed_text` for `text`; this is my reading of turbopuffer's
-  docs) of type `[dims]f32` (`dtype: "f16"` for half precision). With no `distance_metric`, a new
-  namespace uses cosine.
+  column named **`$embed_<attribute>`** (`$embed_text` for `text`, matching turbopuffer's SDK spec) of type
+  `[dims]f32` (`dtype: "f16"` for half precision). With no `distance_metric`, a new namespace uses cosine.
 - `embed` can be added or removed at any time, but not modified. Changing it does not re-embed existing rows.
 - At most four embedded attributes per namespace, and generated columns count toward the eight-vector limit.
 
@@ -227,13 +226,16 @@ inside `upsert_columns`.
 - Rows are embedded **before** `upsert_condition` is evaluated, so the tokens are spent even if the write is
   skipped. Supply the vector to avoid that.
 - A write to a namespace with embedded attributes is limited to **256 upsert rows**.
-- Inputs longer than `max_input_tokens` are truncated. Patches do not re-embed (vectors can't be patched).
+- Inputs longer than `max_input_tokens` are truncated. Patching an embedded source attribute (`patch_rows`,
+  `patch_columns`, or `patch_by_filter`) returns `400`, matching turbopuffer; upsert the row to re-embed.
 - The response `performance` carries `embedding_tokens` and `embedding_ms`.
 
-**Queries.** `["text", "ANN", ["Embed", "..."]]` uses the attribute's configured model; the explicit
+**Queries.** `["text", "ANN", ["Embed", "..."]]` uses the attribute's configured model (and accepts an
+optional `{"model": "..."}` override when the override model supports the column's dimensions); the explicit
 `["vector", "ANN", ["Embed", "...", {"model": "..."}]]` form is for vector attributes (the model may be
-omitted when an `embed` setting targets that vector). `kNN` works too. `performance` reports `embedding_tokens` and `embedding_ms`. Query embeddings sit in a small
-in-memory LRU; document embeddings are never cached.
+omitted when an `embed` setting targets that vector). `kNN` and `compute_attributes` (`VectorDist`, `ANN`,
+and `kNN`) work too. `performance` reports `embedding_tokens` and `embedding_ms`. Query embeddings sit in a
+small in-memory LRU; document embeddings are never cached.
 
 **Reranking.** `rerank_by: {"model", "attribute", "query"}`.
 
@@ -286,8 +288,7 @@ cd compat && COMPAT_MODELS_EMBED=google/embeddinggemma-2 COMPAT_MODELS_RERANK=qw
 ## Limits and gaps
 
 - CPU reranking is slow (see the table); there is no KV prefix reuse yet for the shared rerank prompt.
-- Patches (`patch_rows`) that change an embedded source attribute leave its vector stale.
-- Adding `embed` (without `attribute`) to a namespace that already has rows creates the `embed_<attribute>`
+- Adding `embed` (without `attribute`) to a namespace that already has rows creates the `$embed_<attribute>`
   column, but rows written before that have no vector in it.
 - Local rerank candidates are scored one at a time; embedding is packed into batches.
 - The local provider reads whole GGUFs through llama.cpp's mmap, so memory use includes page cache.

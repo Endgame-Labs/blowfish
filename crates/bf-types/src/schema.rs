@@ -301,7 +301,7 @@ impl EmbedSpec {
     pub fn target(&self, source: &str) -> String {
         self.attribute
             .clone()
-            .unwrap_or_else(|| format!("embed_{source}"))
+            .unwrap_or_else(|| format!("$embed_{source}"))
     }
 }
 impl AttributeSchema {

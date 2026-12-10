@@ -97,7 +97,7 @@ pub(crate) fn prepare(
     }
     if let Some(changes) = &request.schema {
         for (name, change) in changes {
-            validate_name(name)?;
+            validate_schema_name(name, &current.schema, changes)?;
             let mut cfg = change.expanded();
             if cfg.drop {
                 if name == "id" {
@@ -204,7 +204,7 @@ pub(crate) fn prepare(
         .filter(|_| !prenormalized)
     {
         for (name, value) in row {
-            validate_name(name)?;
+            validate_row_name(name, &state.schema)?;
             if value.is_null() || state.schema.contains_key(name) {
                 continue;
             }
@@ -275,6 +275,15 @@ pub(crate) fn prepare(
                 .is_some_and(|t| t.dimensions().is_some())
                 && row.get(name).is_none_or(Value::is_null)
             {
+                let needs_models = state.schema.iter().any(|(src, s)| {
+                    s.embed_spec().is_some_and(|spec| spec.target(src) == *name)
+                        && row.get(src).and_then(Value::as_str).is_some()
+                });
+                if needs_models {
+                    return Err(ApiError::bad(
+                        "native embedding is not configured on this server (no [models] entries)",
+                    ));
+                }
                 return Err(ApiError::bad(format!(
                     "upsert is missing vector attribute '{name}'"
                 )));
@@ -534,7 +543,7 @@ pub(crate) fn pre_normalize(
     // Every attribute must already be in the schema: inference belongs to the serial path.
     for row in upserts.iter().chain(patches.iter()) {
         for (name, value) in row {
-            validate_name(name).ok()?;
+            validate_row_name(name, &schema).ok()?;
             if !value.is_null() && !schema.contains_key(name) {
                 return None;
             }
@@ -593,6 +602,42 @@ fn validate_name(name: &str) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+/// Generated native-embedding vector columns are named `$embed_<source>` (matching turbopuffer).
+/// Allow that exact generated name in schema writes while rejecting arbitrary `$`-prefixed names.
+fn validate_schema_name(
+    name: &str,
+    current: &Schema,
+    changes: &std::collections::BTreeMap<String, SchemaInput>,
+) -> Result<(), ApiError> {
+    if validate_name(name).is_ok() {
+        return Ok(());
+    }
+    if name.len() <= 128
+        && let Some(source) = name.strip_prefix("$embed_")
+    {
+        let declared_in_changes = changes.get(source).is_some_and(|c| {
+            c.expanded()
+                .embed_spec()
+                .is_some_and(|spec| spec.target(source) == name)
+        });
+        let existing = current.contains_key(name)
+            || current
+                .get(source)
+                .and_then(AttributeSchema::embed_spec)
+                .is_some_and(|spec| spec.target(source) == name);
+        if declared_in_changes || existing {
+            return Ok(());
+        }
+    }
+    validate_name(name)
+}
+/// Allow a generated `$embed_<source>` column in row payloads once it exists in the namespace schema.
+fn validate_row_name(name: &str, schema: &Schema) -> Result<(), ApiError> {
+    if name.starts_with("$embed_") && name.len() <= 128 && schema.contains_key(name) {
+        return Ok(());
+    }
+    validate_name(name)
 }
 fn normalize_row_id(row: &mut Document, schema: &mut Schema) -> Result<Id, ApiError> {
     let value = row
@@ -948,6 +993,14 @@ fn reject_vector_patch(patch: &Document, schema: &Schema) -> Result<(), ApiError
             .is_some_and(|t| t.dimensions().is_some())
     }) {
         return Err(ApiError::bad("vector attributes cannot be patched"));
+    }
+    if patch
+        .keys()
+        .any(|name| schema.get(name).is_some_and(|s| s.embed_spec().is_some()))
+    {
+        return Err(ApiError::bad(
+            "embedded attributes cannot be patched; upsert the document instead",
+        ));
     }
     Ok(())
 }
