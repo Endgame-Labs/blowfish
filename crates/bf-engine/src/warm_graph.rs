@@ -1831,6 +1831,20 @@ impl Cache {
                     }
                     return;
                 };
+                // The IVF answers the first replay would compute while the foreground waits on the
+                // slow path are computed now, a plan at a time, while the first pass builds, and
+                // kept until this build's last replay ends (Round TU1).
+                let _answers = ReplayAnswersGuard::new(
+                    engine.0.hot_graph.clone(),
+                    (ns.clone(), attribute.clone()),
+                );
+                let warming = AbortOnDrop(tokio::spawn(warm_references(
+                    engine.clone(),
+                    ns.clone(),
+                    key.clone(),
+                    state.clone(),
+                    cancel.clone(),
+                )));
                 let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<Entry>>();
                 let build = engine.construct_hot_graph(
                     &ns,
@@ -1859,6 +1873,7 @@ impl Cache {
                         }
                     }
                 };
+                drop(warming);
                 if let Ok(Some(entry)) = &result
                     && !cancel.cancelled()
                 {
@@ -2169,6 +2184,170 @@ fn install_first_pass(
     });
     Some(entry)
 }
+/// Compute the replay's IVF answers (the IVF plan and the plan at twice the probes) for the banked
+/// queries while a graph builds (Round TU1). They depend on the snapshot and the query alone, never
+/// on a graph or an effort, so the first replay of the first pass's graph, which is the critical path
+/// to a usable graph under a burst (86 s for 858 samples, 59 s of it these two plans, against 10 ms a
+/// sample idle), finds them kept instead of computing them at the foreground's pace. The CPU is the
+/// replay's own, moved earlier: one plan at a time under one query permit, and only while queries
+/// are in flight. It ends with the bank, a replaced snapshot, or when the build task aborts it.
+async fn warm_references(
+    engine: Engine,
+    ns: String,
+    key: Key,
+    state: NamespaceState,
+    cancel: HotCancellation,
+) {
+    let config = engine.0.config.clone();
+    if config.recall_sample_rate <= 0.0 {
+        return;
+    }
+    let cache = engine.0.hot_graph.clone();
+    let bank = cache.banked(&ns, &key.attribute, key.generation);
+    if bank.len() < 32 {
+        return;
+    }
+    let state = engine
+        .snapshot(&ns, &bf_types::Consistency::Strong)
+        .await
+        .ok()
+        .map_or(state, |(state, _)| state);
+    if state.created_at != key.generation {
+        return;
+    }
+    let stamp = ReplayStamp {
+        namespace: ns.clone(),
+        generation: key.generation,
+        attribute: key.attribute.clone(),
+        seq: state.seq,
+        manifest_seq: state.manifest_seq,
+    };
+    let answers_key = (ns.clone(), key.attribute.clone());
+    cache
+        .replay_ivf
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(answers_key.clone())
+        .or_default()
+        .start(&stamp, 0);
+    let mut wide_config = config.clone();
+    wide_config.ann_nprobe = config.ann_nprobe.saturating_mul(2);
+    let store = engine.0.store.clone();
+    for (n, banked) in bank.iter().enumerate() {
+        if cancel.cancelled() || engine.0.stop.stopping() {
+            return;
+        }
+        let identity = banked.identity();
+        let (done, kept) = {
+            let answers = cache.replay_ivf.lock().unwrap_or_else(|e| e.into_inner());
+            match answers.get(&answers_key) {
+                // A replay is running (it computes the rest itself, and a second walk of the bank
+                // would only repeat its plans), or it reset the answers for a newer snapshot.
+                Some(kept) => (
+                    kept.warm_up_done(&stamp),
+                    kept.get(&stamp, identity).is_some(),
+                ),
+                None => (true, false),
+            }
+        };
+        if done {
+            return;
+        }
+        if kept {
+            continue;
+        }
+        // A write moves the snapshot, and then no replay will use these answers: look again once
+        // per `WARM_RECHECK` banked queries (the bank's own minimum, so the check costs a small
+        // part of the plans between) and stop on a newer one.
+        if n > 0
+            && n % WARM_RECHECK == 0
+            && let Ok((now, _)) = engine.snapshot(&ns, &bf_types::Consistency::Strong).await
+            && (now.created_at != stamp.generation
+                || now.seq != stamp.seq
+                || now.manifest_seq != stamp.manifest_seq)
+        {
+            return;
+        }
+        // Only while queries are in flight: the replay is slow because the foreground holds the
+        // cores, so on a server with none the replay computes these itself in a few seconds, and
+        // doing it here would only slow the build (an idle build took 13 percent longer with it).
+        while crate::QUERIES_IN_FLIGHT.load(Ordering::Relaxed) == 0 {
+            if cancel.cancelled() || engine.0.stop.stopping() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let request = banked.request(&key.attribute);
+        let Ok(_permit) = engine.0.queries.clone().acquire_owned().await else {
+            return;
+        };
+        let context = read_cache::ReadContext {
+            hot_graph: Some(Scope::new(cache.clone(), &ns).trial()),
+            ..read_cache::ReadContext::new(engine.0.read_cache.clone())
+        }
+        .ivf_reference();
+        let Ok((ivf, ivf_cpu)) =
+            trial_plan(&store, &state, &request, &config, context.clone()).await
+        else {
+            continue;
+        };
+        let Ok((wide, wide_cpu)) =
+            trial_plan(&store, &state, &request, &wide_config, context).await
+        else {
+            continue;
+        };
+        calibration_cpu("ivf", ivf_cpu);
+        calibration_cpu("wide", wide_cpu);
+        if let Some(kept) = cache
+            .replay_ivf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&answers_key)
+        {
+            kept.put(
+                &stamp,
+                identity,
+                Arc::new((Compact::of(&ivf), Compact::of(&wide))),
+            );
+        }
+    }
+}
+/// Whether a replay naps between samples: whenever the foreground is already on a graph.
+fn paces(mode: &Replay) -> bool {
+    match mode {
+        Replay::Fresh => false,
+        Replay::Walk | Replay::Verify { .. } => true,
+    }
+}
+/// Take a query permit, waiting for one, then as many more (up to `wanted`) as are free right now,
+/// without queueing for them: a waiter for several permits at once holds up every foreground query
+/// behind it in the semaphore's FIFO queue while permits sit idle. Returns the permits and their count.
+async fn take_permits(
+    queries: &Arc<tokio::sync::Semaphore>,
+    wanted: usize,
+) -> Option<(tokio::sync::OwnedSemaphorePermit, usize)> {
+    let mut permit = queries.clone().acquire_owned().await.ok()?;
+    let mut held = 1;
+    while held < wanted {
+        let Ok(more) = queries.clone().try_acquire_owned() else {
+            break;
+        };
+        permit.merge(more);
+        held += 1;
+    }
+    Some((permit, held))
+}
+/// How many banked queries the warm-up computes between looks at the namespace's snapshot: the
+/// smallest bank a replay accepts, so a look is a small part of the plans run between two.
+const WARM_RECHECK: usize = 32;
+/// Aborts a task when dropped, so a build task that panics or is dropped cannot leave its warm-up
+/// running detached.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 /// What a replay is for.
 #[derive(Clone)]
 enum Replay {
@@ -2243,10 +2422,7 @@ async fn replay(
         manifest_seq: state.manifest_seq,
     };
     let answers_key = (ns.to_owned(), key.attribute.clone());
-    let _answers_guard = ReplayAnswersGuard {
-        cache: cache.clone(),
-        key: answers_key.clone(),
-    };
+    let _answers_guard = ReplayAnswersGuard::new(cache.clone(), answers_key.clone());
     let offset = cache
         .replay_ivf
         .lock()
@@ -2256,6 +2432,14 @@ async fn replay(
         .start(&stamp, 0);
     let mut pass = Pass::default();
     let mut permit_wait = Duration::ZERO;
+    // Where a sample's wall time goes (the end-of-replay line reports the sums): the graph's plan,
+    // the IVF and wide plans, the cost block, and the pacing sleep.
+    let (mut graph_wall, mut ivf_wall, mut cost_wall, mut sleep_wall) = (
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::ZERO,
+    );
     // Why the loop ended, and how long it queued for query permits: a replay that queues for long
     // is starved by foreground traffic, and the end-of-replay line says so.
     let mut why = "budget";
@@ -2296,8 +2480,26 @@ async fn replay(
         let request = banked.request(&key.attribute);
         let query = &request;
         let sample_started = Instant::now();
+        let identity = banked.identity();
+        let cached = cache
+            .replay_ivf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&answers_key)
+            .and_then(|kept| kept.get(&stamp, identity));
+        // A sample with no kept IVF answers runs three plans that depend on nothing from one
+        // another (Round TU1): the graph's, the IVF's, and the IVF's at twice the probes. Each
+        // plan queues behind the foreground's in the one FIFO worker pool, so run one after
+        // another a sample waited three times as long under a burst (117 ms against 10 idle).
+        // They run together as far as permits allow, one permit a plan: the replay never has more
+        // plans in flight than permits it holds, and never queues for more than one.
+        let wanted = if cached.is_some() {
+            1
+        } else {
+            engine.0.config.query_concurrency.clamp(1, 3)
+        };
         let waited = Instant::now();
-        let Ok(permit) = engine.0.queries.clone().acquire_owned().await else {
+        let Some((permit, held)) = take_permits(&engine.0.queries, wanted).await else {
             break;
         };
         permit_wait += waited.elapsed();
@@ -2313,7 +2515,33 @@ async fn replay(
         };
         let store = engine.0.store.clone();
         let ivf_context = context.ivf_reference();
-        let ann = trial_plan(&store, state, query, config, context.clone()).await;
+        let stage = Instant::now();
+        let (ann, answers) = if cached.is_some() {
+            (
+                trial_plan(&store, state, query, config, context.clone()).await,
+                None,
+            )
+        } else {
+            let (graph, ivf_plan, wide_plan) = (
+                trial_plan(&store, state, query, config, context.clone()),
+                trial_plan(&store, state, query, config, ivf_context.clone()),
+                trial_plan(&store, state, query, &wide_config, ivf_context.clone()),
+            );
+            let (ann, ivf, wide) = match held {
+                1 => {
+                    let ann = graph.await;
+                    let ivf = ivf_plan.await;
+                    (ann, ivf, wide_plan.await)
+                }
+                2 => {
+                    let (ann, ivf) = tokio::join!(graph, ivf_plan);
+                    (ann, ivf, wide_plan.await)
+                }
+                _ => tokio::join!(graph, ivf_plan, wide_plan),
+            };
+            (ann, Some((ivf, wide)))
+        };
+        graph_wall += stage.elapsed();
         let Ok((ann, ann_cpu)) = ann else {
             drop(permit);
             continue;
@@ -2325,43 +2553,32 @@ async fn replay(
             why = "graph not used";
             break;
         }
-        let identity = banked.identity();
-        let cached = cache
-            .replay_ivf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&answers_key)
-            .and_then(|kept| kept.get(&stamp, identity));
+        let stage = Instant::now();
         let (ivf, wide) = if let Some(pair) = cached {
             metrics::counter!("blowfish_ann_replay_ivf_total", "result" => "hit").increment(1);
             (pair.0.expand(&ann), pair.1.expand(&ann))
         } else {
             metrics::counter!("blowfish_ann_replay_ivf_total", "result" => "miss").increment(1);
-            let Ok((ivf, ivf_cpu)) =
-                trial_plan(&store, state, query, config, ivf_context.clone()).await
-            else {
+            let Some((Ok((ivf, ivf_cpu)), Ok((wide, wide_cpu)))) = answers else {
                 continue;
             };
             calibration_cpu("ivf", ivf_cpu);
-            let Ok((wide, wide_cpu)) =
-                trial_plan(&store, state, query, &wide_config, ivf_context).await
-            else {
-                continue;
-            };
             calibration_cpu("wide", wide_cpu);
-            cache
+            if let Some(kept) = cache
                 .replay_ivf
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .entry(answers_key.clone())
-                .or_default()
-                .put(
+                .get_mut(&answers_key)
+            {
+                kept.put(
                     &stamp,
                     identity,
                     Arc::new((Compact::of(&ivf), Compact::of(&wide))),
                 );
+            }
             (ivf, wide)
         };
+        ivf_wall += stage.elapsed();
         let (ivf, wide) = (&ivf, &wide);
         let Some(truth) = crate::indexed::union_truth(&[&ann, ivf, wide]) else {
             continue;
@@ -2376,7 +2593,9 @@ async fn replay(
             .unwrap_or_else(|e| e.into_inner())
             .wants_cost(replayed);
         if wants_cost {
+            let stage = Instant::now();
             cost::measure(&scope, &store, state, query, config, context).await;
+            cost_wall += stage.elapsed();
         }
         scope.feedback_with_bank(
             crate::indexed::recall(&ann, &truth),
@@ -2387,15 +2606,31 @@ async fn replay(
             .increment(1);
         replayed += 1;
         drop(permit);
-        // Pace like the live sampler: the slot is free for foreground queries, and the next
-        // sample waits half as long as this one took (never over 20 ms), so replay holds a slot
-        // about two thirds of the time at most while it runs.
-        tokio::time::sleep((sample_started.elapsed() / 2).min(Duration::from_millis(20))).await;
+        // A replay while a graph serves paces like the live sampler: the slot is free for foreground
+        // queries, and the next sample waits half as long as this one took (never over 20 ms), so
+        // replay holds a slot about two thirds of the time at most while it runs. Only a first
+        // pass's graph, which does not serve yet, does not wait (Round TU1): every second it takes
+        // is a second the foreground stays on the IVF path, which answers a third as many queries
+        // as the graph. A verification runs while the foreground is on the graph, so it paces.
+        if paces(&mode) {
+            let nap = (sample_started.elapsed() / 2).min(Duration::from_millis(20));
+            sleep_wall += nap;
+            tokio::time::sleep(nap).await;
+        }
     }
     tracing::info!(
         replayed,
         why,
         permit_wait_s = permit_wait.as_secs_f64(),
+        graph_s = graph_wall.as_secs_f64(),
+        ivf_s = ivf_wall.as_secs_f64(),
+        cost_s = cost_wall.as_secs_f64(),
+        sleep_s = sleep_wall.as_secs_f64(),
+        mode = match mode {
+            Replay::Fresh => "fresh",
+            Replay::Walk => "walk",
+            Replay::Verify { .. } => "verify",
+        },
         bank = bank.len(),
         seconds = started.elapsed().as_secs_f64(),
         "warm graph calibration replayed"
@@ -2472,6 +2707,8 @@ struct ReplayAnswers {
     answers: BTreeMap<u64, IvfPair>,
     bytes: usize,
     charge: Option<Reservation>,
+    /// The replays and the build that hold these answers: they go when the last one lets go.
+    holders: usize,
 }
 impl ReplayAnswers {
     fn reset(&mut self, stamp: &ReplayStamp, offset: usize) {
@@ -2489,15 +2726,23 @@ impl ReplayAnswers {
         }
         self.offset
     }
+    /// Whether the warm-up has nothing more to do here: the answers belong to another snapshot, or a
+    /// replay (a holder besides the build) has started and computes them itself.
+    fn warm_up_done(&self, stamp: &ReplayStamp) -> bool {
+        self.stamp.as_ref() != Some(stamp) || self.holders > 1
+    }
     fn get(&self, stamp: &ReplayStamp, query: u64) -> Option<IvfPair> {
         if self.stamp.as_ref() != Some(stamp) {
             return None;
         }
         self.answers.get(&query).cloned()
     }
+    /// Keep one answer. It is kept only while someone holds the answers (an answer put after the
+    /// last holder let go would sit charged with no one to free it) and only for the snapshot the
+    /// answers are for: a put for another one is dropped rather than wiping a running replay's.
     fn put(&mut self, stamp: &ReplayStamp, query: u64, pair: IvfPair) {
-        if self.stamp.as_ref() != Some(stamp) {
-            self.reset(stamp, 0);
+        if self.holders == 0 || self.stamp.as_ref() != Some(stamp) {
+            return;
         }
         let bytes = pair.0.bytes() + pair.1.bytes() + 64;
         if self.answers.len() < REPLAY_ANSWERS
@@ -2511,18 +2756,37 @@ impl ReplayAnswers {
         }
     }
 }
-/// Drops a replay's kept answers when the replay ends, however it ends.
+/// Holds a namespace attribute's kept IVF answers while a replay or a build needs them, and drops
+/// them when the last holder ends, however it ends.
 struct ReplayAnswersGuard {
     cache: Arc<Cache>,
     key: (String, String),
 }
-impl Drop for ReplayAnswersGuard {
-    fn drop(&mut self) {
-        self.cache
+impl ReplayAnswersGuard {
+    fn new(cache: Arc<Cache>, key: (String, String)) -> Self {
+        cache
             .replay_ivf
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+            .entry(key.clone())
+            .or_default()
+            .holders += 1;
+        Self { cache, key }
+    }
+}
+impl Drop for ReplayAnswersGuard {
+    fn drop(&mut self) {
+        let mut kept = self
+            .cache
+            .replay_ivf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(answers) = kept.get_mut(&self.key) {
+            answers.holders = answers.holders.saturating_sub(1);
+            if answers.holders == 0 {
+                kept.remove(&self.key);
+            }
+        }
     }
 }
 impl BankedQuery {
@@ -2764,9 +3028,11 @@ fn stitch_pool() -> &'static rayon::ThreadPool {
 /// they add no memory-bandwidth pressure while queries run, which is what capped Round GB1's pool.
 /// A helper claims at most as many points as fit the recluster's latency budget (`ns_per_item` each,
 /// at least one), so a query waits at most that long for its core. Helpers run at background
-/// priority; the pool's workers run at normal priority and rest after each batch while the foreground
-/// and the workers need more cores than exist (`recluster::REST_FACTOR`), so a build under steady
-/// load still moves and a lightly loaded one runs at full speed. With no spare
+/// priority; the pool's workers run at normal priority and never rest (Round TU1): a graph that is
+/// built pays back about three times the CPU of the IVF path it replaces, and the build only starts
+/// when its forecast saving is twice its cost, so every second a rest adds is a second more on the
+/// slower path. The kernel's fair share bounds the workers under saturation (two of the 16 runnable
+/// threads on a six-core server). With no spare
 /// core, or another phase holding them, the batches are the same size capped at [`GRAPH_BATCH`]
 /// points, so the latency bound per batch holds in every regime.
 #[derive(Default)]
@@ -2823,8 +3089,8 @@ impl bf_vector::warm_graph::Crew for BuildCrew {
                 // A thread outside the pool is a helper: it runs only on spare cores, so it
                 // yields to everything else, and its CPU is counted when it leaves. The pool's
                 // workers keep normal priority: at idle priority they got almost no CPU while
-                // queries saturated the cores, and the build never finished. The phase makes
-                // them rest instead (see `REST_FACTOR`), which bounds their share.
+                // queries saturated the cores, and the build never finished. Fair share between
+                // them and the query threads bounds their share instead.
                 let guard = rayon::current_thread_index().is_none().then(|| {
                     #[cfg(not(all(test, target_os = "linux")))]
                     background_priority();
