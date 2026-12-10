@@ -36230,3 +36230,84 @@ slab a tight sub-cell and cut the slabs a query touches. Pass: median slabs touc
 
 Nothing was written to any bucket, and no EC2 was used (about $0.4 of S3 reads). Kept: `crates/bf-engine/examples/ss1_plan.rs` and
 `crates/bf-engine/examples/ss1/` (three numpy scripts: slab centroids, the re-split, and the metrics).
+
+## Round TU1: the graph is usable 57 percent sooner under a burst (847 to 366 s) and the first 20 minutes serve 70 percent more queries; during-build p90 is 0.9 ms worse, and the idle build is not shown to hold
+
+**Question.** GY1 found the foreground stays on the IVF path (about 1,270 q/s) until a graph is usable, then runs at 3,700 to 4,900 q/s. So each second of time to usable pays back about three times. Can it fall by 30 percent under the 16-client burst on NQ, with more queries over a fixed horizon, during-build p90 no worse, and recall and q/s at parity?
+
+**Outcome.** Two bars are met by a wide margin, and two are not met cleanly. Read the last section before releasing. The change is on branch `wt/tu1`.
+
+### What changed
+
+| Part | Before | After |
+| --- | --- | --- |
+| Build workers' rest | Each of the 2 pool workers sleeps 8 times a batch's CPU while the cores are contended (`REST_FACTOR`) | No rest (the machinery is deleted) |
+| IVF reference answers (the IVF plan and the plan at twice the probes) for the replay | Computed by the first replay, one sample at a time, while the foreground holds the cores | Computed while the first pass builds, one plan at a time under one permit, only while queries are in flight (`warm_references`), and kept until the build's last replay ends (a holder count replaces the per-replay drop) |
+| A replay sample's three plans | One after another | Together (`join!`) when the answers are not kept, holding up to three permits |
+| Replay pacing sleep | After every sample | Only in a replay of a graph that already serves (`Walk`) |
+
+### Item 1: why a calibration sample cost 12 times more under load
+
+A timing breakdown (committed: the end-of-replay line now reports `graph_s`, `ivf_s`, `cost_s`, `sleep_s`, and `mode`) on main's behavior, one run, the first pass's replay of 858 samples in 86 s (100 ms a sample):
+
+| Part | Seconds | Share |
+| --- | ---: | ---: |
+| IVF plan and the plan at twice the probes | 58.9 | 68% |
+| Pacing sleep | 15.2 | 18% |
+| Cost blocks | 5.4 | 6% |
+| Graph plan | 4.5 | 5% |
+| Waiting for a query permit | 1.0 | 1% |
+
+So it is not queueing behind permits (1 s of 86). It is the two IVF reference plans, which are CPU-bound on cores that 16 clients already saturate (about 35 ms each against 5 ms idle), plus the pacing sleep. Running the three plans together did not help much by itself (a sample's join took 64 ms against 74 ms in sequence), because the cores, not the order, are the limit. The fix is to take those plans off the critical path: they depend only on the snapshot and the query, so they are computed while the first pass builds (the build is 330 s or more), and the replay finds them kept (`ivf_s` fell from 59 s to 0.1 s; the first replay from 86 or 260 s to 41 to 51 s).
+
+**Sample count.** The replay's length is not a fixed 2,000. It ends when the controller is satisfied, and the budget is `max(2 x bank, 4,096)`. The controller needs a full window of 512 samples (`WINDOW`) per rung to accept at parity: the interval's standard error at 512 is about 0.0055, and the lower bound must clear -0.002. A verification therefore needs exactly 512 samples (509 to 592 here), and each failed rung costs another window. Fewer samples would weaken the acceptance rule, so the count is unchanged.
+
+### Item 2: the rest policy, from payoff
+
+Per unit of build work `w` (core-seconds), a build running at machine share `S` takes `w / (S x cores)` seconds. The foreground loses `w` core-seconds in total whatever `S` is (the same CPU, compressed or spread). Over a horizon longer than the build, queries served are
+
+`Q(S) = T_ivf x [ rho x H + (w / cores) x ((1 - rho) / S - 1) ]`, with `rho = T_graph / T_ivf`,
+
+which rises with `S` whenever `rho > 1` and falls when `rho < 1`. A build only starts when its forecast saving is twice its cost (`FORECAST_MARGIN`), which is `rho > 1` by construction (the forecast assumes about 2; measured here 3 to 3.5). So the derived rest is zero, and the constant goes: no new setting, and the machinery (`REST_FACTOR`, `contended`, `rest_after`, three tests) is deleted. Under saturation the kernel's fair share bounds the two pool workers at about 2 of 18 runnable threads. Helpers still run only on spare cores at idle priority, and a build still gives way to a recluster.
+
+### Measurements (3 interleaved pairs, `m7gd.2xlarge`)
+
+Base is main `3afdf12`'s tree as of the GY1 merge (v0.1.166); candidate is the branch at `cand2` (steps 1 to 3 above, before the in-flight gate described below). Order: base, cand, cand, base, base, cand. Release builds, `target-cpu=neoverse-v1`, separate target directories (binary mtimes checked), server on CPUs 0 to 5 in a 24 GiB cgroup, clients on 6 and 7, the warm NQ store (2,681,468 rows, 1,024-d f16 cosine, vector only), a fresh server per run and each arm's own copy of one warm disk cache. `bench/players/tu1_probe.sh`: a heat pass, then 16-client windows of 10 s (each followed by 100 one-client queries) from the moment the build starts until 1,200 s; then a steady pass (one-client p90 over 1,000 queries, 16-client q/s, recall@10 over all 3,452 queries). "Usable" is the server's own `usable` flag.
+
+| Run | Time to usable s | Build wall s | Queries in 1,200 s | During-build q/s | During p90 ms | After q/s | After p90 ms | Steady q/s | Steady p90 ms | Recall@10 | Peak RSS GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base 1 | 847 | 863 | 2,485,851 | 1,293 | 7.1 | 4,622 | 1.4 | 4,449 | 1.4 | 0.9832 | 11.19 |
+| cand 2 | 366 | 459 | 4,017,882 | 940 | 8.0 | 4,748 | 1.3 | 4,513 | 1.4 | 0.9823 | 10.84 |
+| cand 3 | 366 | 454 | 4,230,232 | 938 | 7.3 | 5,075 | 1.3 | 4,876 | 1.3 | 0.9846 | 10.78 |
+| base 4 | 859 | 872 | 2,519,783 | 1,310 | 7.0 | 4,351 | 2.2 | 4,709 | 1.3 | 0.9825 | 11.15 |
+| base 5 | 847 | 859 | 2,455,916 | 1,295 | 7.1 | 4,143 | 2.3 | 4,387 | 1.3 | 0.9828 | 11.24 |
+| cand 6 | 353 | 444 | 4,243,444 | 902 | 8.2 | 4,892 | 1.3 | 4,669 | 1.3 | 0.9828 | 10.73 |
+| **median base** | **847** | 863 | **2,485,851** | **1,295** | **7.1** | 4,351 | 2.2 | 4,449 | 1.3 | 0.9828 | 11.19 |
+| **median cand** | **366** | 454 | **4,230,232** | **938** | **8.0** | 4,892 | 1.3 | 4,669 | 1.3 | 0.9828 | 10.78 |
+
+- **Time to usable: 847 to 366 s, 57 percent** (bar: 30). Part of it is the build (first pass built at about 330 s with no rest, against about 610), part is the first pass's graph being accepted: it earned an effort of 84 to 94 within 41 to 51 s of install in 3 of 3 candidate runs, while in the 3 base runs it never did (the replay climbed 60, 75, 94, and 118, each window short of IVF, and ran until the finished graph replaced it). A fourth base-code run (the timing run, with a lucky first pass accepted at effort 60) reached usable at 679 s, so the pessimistic comparison is 679 to 366, 46 percent. The acceptance rule is unchanged; I cannot say how much of the base's three misses was the slow replay and how much luck of the draw on a graph built with rests.
+- **Queries over 1,200 s: 2.49 M to 4.23 M, +70 percent** (bar: more).
+- **During-build q/s: 1,295 to 938, -28 percent**, as GY1 predicted for a build that does not rest; it lasts 366 s instead of 847.
+- **During-build p90: 7.1 to 8.0 ms (+0.9 ms, +13 percent): the bar (no worse beyond the spread) is not met.** The base runs read 7.0 to 7.1 and the candidate 7.3 to 8.2. GY1 measured the same p90 for a never-resting builder (7.7 against 7.7); here it is worse by about the builder's extra core.
+- **After usable and steady:** q/s, p90, and recall at parity or better (steady 4,449 to 4,669 q/s median, p90 1.3 ms both, recall@10 0.9828 both). The base's after-usable windows include its late walk-down.
+- **Peak RSS** 11.19 to 10.78 GiB (parity; the timing run's 6.9 GiB was the lucky first-pass case where no second graph's replay overlapped).
+- **Replay lengths.** Base: first-pass replay 260 to 267 s (it ran until the swap), verification 34 to 35 s, walk 197 to 247 s. Candidate: 41 to 51 s, 2 s, 24 to 81 s.
+
+### Idle-server build time: not shown to hold
+
+`tu1_probe.sh` with `EXTRA=--idle` (heat pass, then no load; the server's `build_wall_seconds` and `build_cpu_seconds`):
+
+| Arm | Build wall s | Build CPU s |
+| --- | --- | --- |
+| base (4 runs) | 180, 183, 178, 190 | 575, 608, 588, 642 |
+| `cand2` (2 runs) | 208, 205 | 584, 586 |
+| `cand3` (4 runs) | 235, 166, 252, 179 | 760, 533, 823, 572 |
+
+`cand2` ran the IVF warm-up whether or not queries were in flight, and its idle build was 13 percent longer; `cand3` runs it only while queries are in flight (the final code), and its builds are bimodal: two read 166 and 179 s (as the base or better), and two read 235 and 252 s with about 200 more CPU seconds. I did not find the cause (the pool's rest is not involved on an idle server, the warm-up should not run, and no run could be repeated inside the instance-hour cap), so **the bar "idle build must not regress" is not demonstrated**. The loaded runs above are `cand2`; the `cand3` change only skips the warm-up when no query is in flight, so I expect the loaded behavior to be the same, but I did not run it.
+
+### For the coordinator
+
+- **Bars:** time to usable (met), queries over the horizon (met), recall and q/s at parity (met), during-build p90 (not met, +0.9 ms), idle build (not shown, bimodal). If the p90 matters more than the build time, the choice is the GY1 table's: finish sooner or yield. Today's behavior is the other end of it.
+- **Peak instance use:** 4.6 of 5 instance-hours (one `m7gd.2xlarge`, on demand); the instance, key pair, security group, and `tmp/tu1` are deleted and checked.
+- **Not measured:** the `cand3` loaded run, a sparse-foreground workload (a build that rests only when contended is unchanged there), and filtered or hybrid queries.
+- **Reproduce:** `bench/players/tu1_probe.sh NAME` (env `HORIZON=1200`, `EXTRA=--idle`) per binary, then `python3 bench/players/tu1_report.py DIR`. Results and the replay timelines are in `bench/players/results/tu1/`.

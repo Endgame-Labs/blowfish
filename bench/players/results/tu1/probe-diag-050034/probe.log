@@ -1,0 +1,137 @@
+Using CPython 3.12.3 interpreter at: /usr/bin/python3
+Creating virtual environment at: .venv
+Downloading pydantic-core (2.0MiB)
+Downloading grpcio (6.8MiB)
+Downloading numpy (14.6MiB)
+Downloading lancedb (81.2MiB)
+Downloading pyarrow (49.4MiB)
+Downloading psycopg-binary (3.9MiB)
+ Downloaded pydantic-core
+ Downloaded psycopg-binary
+ Downloaded grpcio
+ Downloaded numpy
+ Downloaded pyarrow
+ Downloaded lancedb
+Installed 33 packages in 37ms
+build started after 44 s
+{"at": 0, "qps": 899.6, "wall": 11.8, "lat": {"p50": 4.9, "p90": 6.1, "p99": 9.7, "mean": 5.2, "server_p50": 4.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 13, "qps": 1190.7, "wall": 11.8, "lat": {"p50": 4.6, "p90": 5.2, "p99": 5.7, "mean": 4.7, "server_p50": 4.0, "server_p90": 4.0}, "building": true, "usable": false}
+{"at": 26, "qps": 1182.4, "wall": 11.8, "lat": {"p50": 4.6, "p90": 5.2, "p99": 5.6, "mean": 4.7, "server_p50": 4.0, "server_p90": 4.0}, "building": true, "usable": false}
+{"at": 39, "qps": 1173.5, "wall": 11.8, "lat": {"p50": 4.7, "p90": 5.1, "p99": 5.7, "mean": 4.7, "server_p50": 4.0, "server_p90": 4.0}, "building": true, "usable": false}
+{"at": 51, "qps": 1178.8, "wall": 11.8, "lat": {"p50": 4.6, "p90": 5.0, "p99": 5.3, "mean": 4.6, "server_p50": 4.0, "server_p90": 4.0}, "building": true, "usable": false}
+{"at": 64, "qps": 978.9, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 8.0, "mean": 6.0, "server_p50": 5.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 77, "qps": 1266.4, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.2, "p99": 8.1, "mean": 6.2, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 90, "qps": 1259.2, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 8.0, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 103, "qps": 1257.9, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.0, "p99": 8.0, "mean": 6.2, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 116, "qps": 1268.5, "wall": 11.8, "lat": {"p50": 6.7, "p90": 7.5, "p99": 8.1, "mean": 6.4, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 130, "qps": 1273.8, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 6.0, "server_p50": 5.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 143, "qps": 1274.6, "wall": 11.8, "lat": {"p50": 6.1, "p90": 7.9, "p99": 9.0, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 156, "qps": 1272.4, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 8.1, "mean": 6.2, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 169, "qps": 1271.2, "wall": 11.8, "lat": {"p50": 6.1, "p90": 8.0, "p99": 8.9, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 182, "qps": 1279.8, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.0, "p99": 8.2, "mean": 6.2, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 195, "qps": 1296.7, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 8.0, "mean": 6.0, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 208, "qps": 1279.3, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.3, "mean": 5.9, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 221, "qps": 1262.3, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.6, "p99": 9.0, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 234, "qps": 1269.5, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 9.0, "mean": 6.1, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 247, "qps": 1303.1, "wall": 11.8, "lat": {"p50": 5.6, "p90": 7.0, "p99": 8.0, "mean": 5.7, "server_p50": 4.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 260, "qps": 1307.2, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 5.9, "server_p50": 5.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 273, "qps": 1293.9, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 5.9, "server_p50": 4.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 286, "qps": 1306.1, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 8.1, "mean": 6.0, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 299, "qps": 1302.0, "wall": 11.8, "lat": {"p50": 5.6, "p90": 7.0, "p99": 7.5, "mean": 5.7, "server_p50": 4.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 312, "qps": 1302.7, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 6.0, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 326, "qps": 1283.4, "wall": 11.8, "lat": {"p50": 6.1, "p90": 7.8, "p99": 8.1, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 339, "qps": 1298.9, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 9.0, "mean": 6.1, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 352, "qps": 1297.6, "wall": 11.8, "lat": {"p50": 5.9, "p90": 7.0, "p99": 8.0, "mean": 5.8, "server_p50": 4.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 365, "qps": 1287.9, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 9.0, "mean": 6.0, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 378, "qps": 1293.6, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 6.0, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 391, "qps": 1285.3, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 6.0, "server_p50": 4.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 404, "qps": 1300.4, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.0, "p99": 8.0, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 417, "qps": 1301.3, "wall": 11.8, "lat": {"p50": 5.7, "p90": 7.0, "p99": 8.0, "mean": 5.8, "server_p50": 4.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 430, "qps": 1295.8, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 6.0, "server_p50": 4.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 443, "qps": 1304.4, "wall": 11.8, "lat": {"p50": 5.6, "p90": 7.0, "p99": 9.0, "mean": 5.8, "server_p50": 4.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 456, "qps": 1297.2, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.6, "p99": 8.0, "mean": 6.1, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 469, "qps": 1304.6, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.1, "p99": 8.1, "mean": 6.0, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 482, "qps": 1307.2, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 6.1, "server_p50": 5.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 495, "qps": 1296.1, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 6.1, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 508, "qps": 1295.2, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 6.0, "server_p50": 5.0, "server_p90": 5.0}, "building": true, "usable": false}
+{"at": 521, "qps": 1288.5, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.0, "p99": 8.0, "mean": 5.9, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 534, "qps": 1263.0, "wall": 11.8, "lat": {"p50": 6.3, "p90": 8.0, "p99": 8.1, "mean": 6.5, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 548, "qps": 1249.5, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.0, "p99": 8.1, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 561, "qps": 1261.3, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.2, "p99": 8.1, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 574, "qps": 1261.5, "wall": 11.8, "lat": {"p50": 6.1, "p90": 7.7, "p99": 8.9, "mean": 6.4, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 587, "qps": 1209.6, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.0, "p99": 9.0, "mean": 6.4, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 600, "qps": 1030.5, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.6, "p99": 10.4, "mean": 6.5, "server_p50": 5.0, "server_p90": 7.0}, "building": true, "usable": false}
+{"at": 613, "qps": 1128.7, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.5, "p99": 13.2, "mean": 6.6, "server_p50": 5.0, "server_p90": 7.0}, "building": true, "usable": false}
+{"at": 626, "qps": 1113.5, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.5, "p99": 11.5, "mean": 6.4, "server_p50": 5.0, "server_p90": 7.0}, "building": true, "usable": false}
+{"at": 639, "qps": 1100.6, "wall": 11.8, "lat": {"p50": 6.0, "p90": 8.1, "p99": 10.7, "mean": 6.3, "server_p50": 5.0, "server_p90": 7.0}, "building": true, "usable": false}
+{"at": 653, "qps": 1101.4, "wall": 11.8, "lat": {"p50": 6.0, "p90": 7.5, "p99": 11.6, "mean": 6.3, "server_p50": 5.0, "server_p90": 6.0}, "building": true, "usable": false}
+{"at": 666, "qps": 1104.3, "wall": 11.8, "lat": {"p50": 6.3, "p90": 8.7, "p99": 13.1, "mean": 6.7, "server_p50": 5.0, "server_p90": 7.0}, "building": true, "usable": false}
+{"at": 679, "qps": 2066.0, "wall": 11.8, "lat": {"p50": 2.9, "p90": 4.0, "p99": 4.9, "mean": 2.9, "server_p50": 2.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 691, "qps": 4394.8, "wall": 11.8, "lat": {"p50": 2.8, "p90": 4.0, "p99": 4.2, "mean": 2.8, "server_p50": 2.0, "server_p90": 3.0}, "building": true, "usable": true}
+{"at": 704, "qps": 4412.6, "wall": 11.8, "lat": {"p50": 2.5, "p90": 3.9, "p99": 4.6, "mean": 2.8, "server_p50": 1.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 716, "qps": 4352.5, "wall": 11.8, "lat": {"p50": 2.9, "p90": 4.0, "p99": 4.9, "mean": 2.9, "server_p50": 2.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 728, "qps": 4312.0, "wall": 11.8, "lat": {"p50": 2.6, "p90": 3.5, "p99": 4.0, "mean": 2.6, "server_p50": 1.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 741, "qps": 4434.1, "wall": 11.8, "lat": {"p50": 2.4, "p90": 3.3, "p99": 4.2, "mean": 2.5, "server_p50": 1.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 753, "qps": 4445.7, "wall": 11.8, "lat": {"p50": 2.3, "p90": 3.2, "p99": 4.1, "mean": 2.4, "server_p50": 1.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 765, "qps": 4318.2, "wall": 11.8, "lat": {"p50": 2.6, "p90": 3.6, "p99": 5.0, "mean": 2.7, "server_p50": 2.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 778, "qps": 4367.4, "wall": 11.8, "lat": {"p50": 3.0, "p90": 4.1, "p99": 5.6, "mean": 3.0, "server_p50": 2.0, "server_p90": 3.0}, "building": true, "usable": true}
+{"at": 790, "qps": 4377.6, "wall": 11.8, "lat": {"p50": 2.9, "p90": 4.0, "p99": 4.4, "mean": 2.8, "server_p50": 2.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 803, "qps": 4401.8, "wall": 11.8, "lat": {"p50": 2.9, "p90": 4.0, "p99": 5.0, "mean": 2.9, "server_p50": 2.0, "server_p90": 3.0}, "building": true, "usable": true}
+{"at": 815, "qps": 4426.1, "wall": 11.8, "lat": {"p50": 2.4, "p90": 3.5, "p99": 4.6, "mean": 2.6, "server_p50": 1.0, "server_p90": 2.0}, "building": true, "usable": true}
+{"at": 827, "qps": 4429.4, "wall": 11.8, "lat": {"p50": 2.6, "p90": 4.1, "p99": 5.3, "mean": 2.9, "server_p50": 1.0, "server_p90": 3.0}, "building": true, "usable": true}
+{"at": 840, "qps": 4424.0, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.4, "p99": 1.6, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": true, "usable": true}
+{"at": 852, "qps": 4137.8, "wall": 11.8, "lat": {"p50": 1.3, "p90": 2.5, "p99": 5.0, "mean": 1.6, "server_p50": 0.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 864, "qps": 4217.7, "wall": 11.8, "lat": {"p50": 1.3, "p90": 2.7, "p99": 4.2, "mean": 1.7, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 876, "qps": 4149.8, "wall": 11.8, "lat": {"p50": 1.4, "p90": 3.1, "p99": 5.3, "mean": 1.8, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 888, "qps": 4180.2, "wall": 11.8, "lat": {"p50": 1.3, "p90": 2.1, "p99": 3.0, "mean": 1.4, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 901, "qps": 3934.2, "wall": 11.8, "lat": {"p50": 1.4, "p90": 2.5, "p99": 4.9, "mean": 1.6, "server_p50": 1.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 913, "qps": 3936.6, "wall": 11.8, "lat": {"p50": 1.4, "p90": 3.0, "p99": 5.0, "mean": 1.8, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 925, "qps": 3962.4, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.8, "p99": 3.0, "mean": 1.5, "server_p50": 1.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 937, "qps": 3992.8, "wall": 11.8, "lat": {"p50": 1.4, "p90": 2.7, "p99": 5.3, "mean": 1.7, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 949, "qps": 4019.2, "wall": 11.8, "lat": {"p50": 1.3, "p90": 2.8, "p99": 4.4, "mean": 1.6, "server_p50": 0.5, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 961, "qps": 4040.9, "wall": 11.8, "lat": {"p50": 1.4, "p90": 3.3, "p99": 4.7, "mean": 1.8, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 974, "qps": 4029.5, "wall": 11.8, "lat": {"p50": 1.3, "p90": 3.0, "p99": 5.3, "mean": 1.8, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 986, "qps": 4102.3, "wall": 11.8, "lat": {"p50": 1.3, "p90": 2.1, "p99": 3.1, "mean": 1.4, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 998, "qps": 4064.5, "wall": 11.8, "lat": {"p50": 1.3, "p90": 2.0, "p99": 4.6, "mean": 1.5, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1010, "qps": 4107.0, "wall": 11.8, "lat": {"p50": 1.3, "p90": 2.3, "p99": 5.8, "mean": 1.7, "server_p50": 1.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1022, "qps": 4076.5, "wall": 11.8, "lat": {"p50": 1.3, "p90": 2.4, "p99": 4.1, "mean": 1.6, "server_p50": 0.5, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1034, "qps": 4105.0, "wall": 11.8, "lat": {"p50": 1.3, "p90": 3.1, "p99": 4.2, "mean": 1.6, "server_p50": 0.5, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1047, "qps": 4634.1, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.3, "p99": 1.4, "mean": 1.2, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1059, "qps": 4703.6, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.4, "p99": 1.5, "mean": 1.2, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1071, "qps": 4593.4, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.5, "p99": 1.7, "mean": 1.3, "server_p50": 1.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1083, "qps": 4547.9, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.5, "p99": 1.7, "mean": 1.3, "server_p50": 0.5, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1095, "qps": 4510.3, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.5, "p99": 1.6, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1107, "qps": 4590.0, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.4, "p99": 1.6, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1119, "qps": 4515.3, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.4, "p99": 1.6, "mean": 1.2, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1131, "qps": 4623.4, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.4, "p99": 1.5, "mean": 1.2, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1143, "qps": 4563.5, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.4, "p99": 1.5, "mean": 1.2, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1155, "qps": 4485.0, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.6, "p99": 2.0, "mean": 1.3, "server_p50": 1.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1167, "qps": 4544.1, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.5, "p99": 1.7, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1180, "qps": 4590.1, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.4, "p99": 1.5, "mean": 1.2, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1192, "qps": 4627.0, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.5, "p99": 1.6, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1204, "qps": 4655.6, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.4, "p99": 1.6, "mean": 1.2, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1216, "qps": 3859.2, "wall": 11.8, "lat": {"p50": 1.8, "p90": 3.0, "p99": 4.9, "mean": 2.0, "server_p50": 1.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1228, "qps": 2861.7, "wall": 11.8, "lat": {"p50": 2.0, "p90": 3.7, "p99": 6.0, "mean": 2.4, "server_p50": 1.0, "server_p90": 2.1}, "building": false, "usable": true}
+{"at": 1240, "qps": 2718.6, "wall": 11.8, "lat": {"p50": 2.3, "p90": 3.8, "p99": 5.9, "mean": 2.6, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1253, "qps": 2662.4, "wall": 11.8, "lat": {"p50": 2.0, "p90": 4.2, "p99": 5.7, "mean": 2.4, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1265, "qps": 2639.2, "wall": 11.8, "lat": {"p50": 2.5, "p90": 4.0, "p99": 6.1, "mean": 2.8, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1278, "qps": 2569.8, "wall": 11.8, "lat": {"p50": 2.7, "p90": 5.0, "p99": 8.8, "mean": 3.0, "server_p50": 2.0, "server_p90": 3.0}, "building": false, "usable": true}
+{"at": 1290, "qps": 2636.6, "wall": 11.8, "lat": {"p50": 3.0, "p90": 4.1, "p99": 5.1, "mean": 3.0, "server_p50": 2.0, "server_p90": 3.0}, "building": false, "usable": true}
+{"at": 1303, "qps": 2484.5, "wall": 11.8, "lat": {"p50": 2.0, "p90": 3.9, "p99": 5.6, "mean": 2.6, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1315, "qps": 2433.8, "wall": 11.8, "lat": {"p50": 2.2, "p90": 3.5, "p99": 5.1, "mean": 2.6, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1327, "qps": 2615.4, "wall": 11.8, "lat": {"p50": 2.0, "p90": 4.1, "p99": 6.8, "mean": 2.5, "server_p50": 1.0, "server_p90": 2.1}, "building": false, "usable": true}
+{"at": 1340, "qps": 2568.9, "wall": 11.8, "lat": {"p50": 1.7, "p90": 3.0, "p99": 5.0, "mean": 2.0, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1352, "qps": 2636.8, "wall": 11.8, "lat": {"p50": 2.1, "p90": 3.0, "p99": 4.0, "mean": 2.3, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1364, "qps": 2655.7, "wall": 11.8, "lat": {"p50": 2.5, "p90": 3.8, "p99": 5.0, "mean": 2.7, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1377, "qps": 3058.6, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.4, "p99": 1.7, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1389, "qps": 3808.2, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.5, "p99": 1.6, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1401, "qps": 3764.3, "wall": 11.8, "lat": {"p50": 1.2, "p90": 1.4, "p99": 1.6, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1413, "qps": 2866.1, "wall": 11.8, "lat": {"p50": 2.0, "p90": 3.6, "p99": 7.0, "mean": 2.4, "server_p50": 1.0, "server_p90": 2.0}, "building": false, "usable": true}
+{"at": 1425, "qps": 2386.6, "wall": 11.8, "lat": {"p50": 5.0, "p90": 6.0, "p99": 7.0, "mean": 4.6, "server_p50": 2.0, "server_p90": 4.0}, "building": false, "usable": true}
+{"at": 1438, "qps": 2471.2, "wall": 11.8, "lat": {"p50": 1.4, "p90": 1.9, "p99": 2.4, "mean": 1.5, "server_p50": 1.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1450, "qps": 2941.0, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.6, "p99": 1.9, "mean": 1.4, "server_p50": 1.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1462, "qps": 3572.0, "wall": 11.8, "lat": {"p50": 1.3, "p90": 1.4, "p99": 1.6, "mean": 1.3, "server_p50": 0.0, "server_p90": 1.0}, "building": false, "usable": true}
+{"at": 1474, "qps": 2773.7, "wall": 11.8, "lat": {"p50": 4.3, "p90": 5.8, "p99": 7.2, "mean": 4.3, "server_p50": 2.0, "server_p90": 4.0}, "building": false, "usable": true}
+{"at": 1487, "qps": 2409.9, "wall": 11.8, "lat": {"p50": 5.2, "p90": 6.7, "p99": 7.0, "mean": 5.3, "server_p50": 3.0, "server_p90": 4.0}, "building": false, "usable": true}
+{"at": 1500, "qps": 2460.9, "wall": 11.8, "lat": {"p50": 3.0, "p90": 6.0, "p99": 7.7, "mean": 3.5, "server_p50": 1.0, "server_p90": 4.0}, "building": false, "usable": true}
+RESULT {"heat_s": 44, "time_to_usable_s": 679, "build_ended_s": 852, "queries_over_horizon": 3795333, "horizon_s": 1500, "during_qps": 1274.2, "during_p90": 7.1, "after_qps": 4089.4, "after_p90": 3.0, "build": [{"build_cpu_seconds": 918.7795573039999, "build_wall_seconds": 865.955451732, "ef": 60, "usable": true, "samples": 0}], "steady_latency": {"p50": 1.6, "p90": 3.1, "p99": 5.4, "mean": 1.9, "server_p50": 1.0, "server_p90": 1.0}, "steady_q16": [3665.1, 4227.9, 4410.0], "recall10": 0.9829, "rss_peak_gib": 6.9}

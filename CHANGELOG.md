@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A warm graph is usable sooner under a query burst. On the 2.68M-row NQ store on an `m7gd.2xlarge` with 16 clients querying throughout, the median time to a usable graph fell from 847 to 366 s, and the first 20 minutes served 4.2 M queries instead of 2.5 M, at the same recall and steady q/s. The graph build's workers no longer rest while the cores are contended (a graph pays back about three times the CPU of the IVF path, so a rest only prolongs the slow path), and the calibration's IVF reference answers are computed while the first pass builds instead of at the foreground's pace afterwards. The cost: q/s while the graph builds is 28 percent lower (938 against 1,295) and a one-client p90 during the build is about 0.9 ms higher, for less than half as long. See Round TU1 in [docs/benchmarks.md](docs/benchmarks.md) for the idle-build caveat.
+
 ## [0.1.166] - 2026-12-09
 
 ### Changed

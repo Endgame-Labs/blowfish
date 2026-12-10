@@ -1,0 +1,11 @@
+2026-12-10T06:27:11.796478Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=60 serving=None accepted=false window_graph=0.9431428571428577 window_ivf=0.96187012987013
+2026-12-10T06:27:19.697257Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=75 serving=None accepted=false window_graph=0.9471703296703302 window_ivf=0.9648351648351656
+2026-12-10T06:27:31.913516Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=94 serving=None accepted=false window_graph=0.9538747553816048 window_ivf=0.9649510763209395
+2026-12-10T06:27:42.539285Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=84 serving=Some(94) accepted=true window_graph=0.9689041095890416 window_ivf=0.9639530332681019
+2026-12-10T06:27:42.539398Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=1775 why="done" permit_wait_s=3.503728834 graph_s=23.520062215 ivf_s=0.093360099 cost_s=13.337751333 sleep_s=0.0 mode="fresh" bank=3000 seconds=40.669180598
+2026-12-10T06:29:00.239431Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=592 why="done" permit_wait_s=0.028391933 graph_s=2.245442101 ivf_s=0.022070222 cost_s=0.000611203 sleep_s=0.0 mode="verify" bank=3000 seconds=2.351636262
+2026-12-10T06:29:00.239520Z  INFO bf_engine::warm_graph: warm graph swapped for the finished graph; recalibrating
+2026-12-10T06:29:08.356707Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=60 serving=Some(75) accepted=true window_graph=0.9685351562500002 window_ivf=0.9609570312500002
+2026-12-10T06:29:16.020582Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=67 serving=Some(75) accepted=false window_graph=0.9607436399217226 window_ivf=0.9657534246575342
+2026-12-10T06:29:24.421786Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=67 serving=Some(67) accepted=true window_graph=0.9714062500000009 window_ivf=0.9651953125000006
+2026-12-10T06:29:24.423332Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=1700 why="done" permit_wait_s=0.050998355 graph_s=4.950713812 ivf_s=0.077175822 cost_s=13.991362685 sleep_s=3.132935447 mode="walk" bank=3000 seconds=24.183697321
