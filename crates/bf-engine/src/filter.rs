@@ -363,17 +363,44 @@ pub(crate) fn matches(
                     }
                 }
                 Fuzzy => {
-                    let config = fuzzy_params(params.as_ref())?;
                     let query = operand.as_str().expect("validated fuzzy query");
                     let texts = strings(actual);
                     fuzzy_work(texts.iter().map(|s| s.len()).sum(), query.len())?;
-                    texts.iter().any(|s| config.matches(s, query))
+                    with_prepared_fuzzy(params.as_ref(), query, |prepared| {
+                        prepared.is_some_and(|p| texts.iter().any(|s| p.matches(s)))
+                    })?
                 }
             })
         }
     }
 }
-// Fuzzy matching uses dynamic programming. Bound work even when an index cannot
+/// Runs `f` with the fuzzy query prepared from `params` and `query`. A filter checks
+/// one row at a time, so the last preparation is kept per thread and reused while the
+/// same query keeps coming, instead of re-parsing the parameters and rebuilding the
+/// bit masks for every row.
+fn with_prepared_fuzzy<R>(
+    params: Option<&Value>,
+    query: &str,
+    f: impl FnOnce(Option<&bf_text::PreparedFuzzy>) -> R,
+) -> Result<R, ApiError> {
+    type Cached = (Value, String, Option<bf_text::PreparedFuzzy>);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if !last
+            .as_ref()
+            .is_some_and(|(p, q, _)| Some(p) == params && q == query)
+        {
+            let config = fuzzy_params(params)?;
+            let params = params.expect("parsed above").clone();
+            *last = Some((params, query.to_owned(), config.prepare(query)));
+        }
+        Ok(f(last.as_ref().and_then(|(_, _, p)| p.as_ref())))
+    })
+}
+// Fuzzy matching is bit-parallel, but its cost still grows with the text. Bound work even when an index cannot
 // narrow candidates (and for highlight alignments, which retain match positions).
 pub(crate) fn fuzzy_work(text_bytes: usize, query_bytes: usize) -> Result<(), ApiError> {
     if text_bytes > 65536 || text_bytes.saturating_mul(query_bytes) > 1_000_000 {
