@@ -897,17 +897,13 @@ fn adjust<D: std::borrow::Borrow<bf_types::Document>>(
     add: bool,
     schema: &bf_types::Schema,
 ) {
-    for doc in docs.values() {
-        crate::text::adjust(stats, std::borrow::Borrow::borrow(doc), schema, add);
-    }
+    use rayon::prelude::*;
+    let docs: Vec<&bf_types::Document> = docs.values().map(std::borrow::Borrow::borrow).collect();
+    crate::text::adjust_batch(stats, &docs, schema, add);
     let rows = docs.len() as u64;
     let bytes: u64 = docs
-        .values()
-        .map(|d| {
-            serde_json::to_vec(std::borrow::Borrow::borrow(d))
-                .expect("document serializes")
-                .len() as u64
-        })
+        .par_iter()
+        .map(|d| serde_json::to_vec(d).expect("document serializes").len() as u64)
         .sum();
     if add {
         stats.rows += rows;

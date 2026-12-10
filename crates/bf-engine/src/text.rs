@@ -24,32 +24,105 @@ pub(crate) fn prefix(params: Option<&Value>) -> bool {
         .and_then(Value::as_bool)
         .unwrap_or(false)
 }
+/// Add one document to (or remove it from) the field statistics.
 pub(crate) fn adjust(stats: &mut NamespaceStats, doc: &Document, schema: &Schema, add: bool) {
-    for (name, cfg) in schema {
-        let Some(params) = cfg.text_config() else {
-            continue;
+    adjust_batch(stats, &[doc], schema, add);
+}
+
+/// One field's counts over a batch of documents, before they are merged into the namespace map.
+#[derive(Default)]
+struct FieldDelta {
+    documents: u64,
+    total_length: u64,
+    terms: std::collections::HashMap<String, u64, foldhash::fast::RandomState>,
+}
+impl FieldDelta {
+    fn merge(&mut self, other: FieldDelta) {
+        self.documents += other.documents;
+        self.total_length += other.total_length;
+        let (mut big, small) = if self.terms.len() >= other.terms.len() {
+            (std::mem::take(&mut self.terms), other.terms)
+        } else {
+            (other.terms, std::mem::take(&mut self.terms))
         };
-        let Some(value) = doc.get(name).filter(|v| !v.is_null()) else {
-            continue;
-        };
-        let tokens = tokens(value, &params);
-        let field = stats.text.entry(name.clone()).or_default();
-        let length = tokens.len().max(1) as u64;
-        let terms: BTreeSet<_> = tokens.iter().map(|t| &t.text).collect();
+        for (term, n) in small {
+            *big.entry(term).or_default() += n;
+        }
+        self.terms = big;
+    }
+}
+type Delta = BTreeMap<String, FieldDelta>;
+
+/// Documents per parallel task: enough to amortize a task, small enough to balance the pool.
+const ADJUST_CHUNK: usize = 256;
+
+/// Add a batch of documents to (or remove them from) the field statistics. Each document is
+/// tokenized once, on the rayon pool; every task counts into its own local map, the maps merge
+/// pairwise, and the namespace's ordered map is touched once per distinct term rather than once
+/// per token. The result is exactly what applying the documents one at a time gives: the counts
+/// are sums, and saturating at zero (removal) commutes with summing.
+pub(crate) fn adjust_batch(
+    stats: &mut NamespaceStats,
+    docs: &[&Document],
+    schema: &Schema,
+    add: bool,
+) {
+    let fields: Vec<_> = schema
+        .iter()
+        .filter_map(|(name, cfg)| Some((name, cfg.text_config()?)))
+        .collect();
+    if fields.is_empty() || docs.is_empty() {
+        return;
+    }
+    let delta = docs
+        .par_chunks(ADJUST_CHUNK)
+        .map(|chunk| {
+            let mut delta = Delta::new();
+            let mut terms: Vec<String> = Vec::new();
+            for doc in chunk {
+                for (name, params) in &fields {
+                    let Some(value) = doc.get(*name).filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    let tokens = tokens(value, params);
+                    let field = delta.entry((*name).clone()).or_default();
+                    field.documents += 1;
+                    field.total_length += tokens.len().max(1) as u64;
+                    terms.clear();
+                    terms.extend(tokens.into_iter().map(|t| t.text));
+                    terms.sort_unstable();
+                    terms.dedup();
+                    for term in terms.drain(..) {
+                        *field.terms.entry(term).or_default() += 1;
+                    }
+                }
+            }
+            delta
+        })
+        .reduce(Delta::new, |mut a, b| {
+            for (name, field) in b {
+                a.entry(name).or_default().merge(field);
+            }
+            a
+        });
+    for (name, delta) in delta {
+        let field = stats.text.entry(name).or_default();
         if add {
-            field.documents += 1;
-            field.total_length += length;
-            for term in terms {
-                *field.document_frequencies.entry(term.clone()).or_default() += 1;
+            field.documents += delta.documents;
+            field.total_length += delta.total_length;
+            let mut terms: Vec<_> = delta.terms.into_iter().collect();
+            terms.par_sort_unstable();
+            for (term, n) in terms {
+                *field.document_frequencies.entry(term).or_default() += n;
             }
         } else {
-            field.documents = field.documents.saturating_sub(1);
-            field.total_length = field.total_length.saturating_sub(length);
-            for term in terms {
-                if let Some(count) = field.document_frequencies.get_mut(term) {
-                    *count = count.saturating_sub(1);
+            field.documents = field.documents.saturating_sub(delta.documents);
+            field.total_length = field.total_length.saturating_sub(delta.total_length);
+            for (term, n) in delta.terms {
+                if let Some(count) = field.document_frequencies.get_mut(&term) {
+                    *count = count.saturating_sub(n);
                     if *count == 0 {
-                        field.document_frequencies.remove(term);
+                        field.document_frequencies.remove(&term);
                     }
                 }
             }
@@ -791,6 +864,109 @@ fn adjust_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The per-document function the batched update replaced, kept as the oracle.
+    fn adjust_reference(stats: &mut NamespaceStats, doc: &Document, schema: &Schema, add: bool) {
+        for (name, cfg) in schema {
+            let Some(params) = cfg.text_config() else {
+                continue;
+            };
+            let Some(value) = doc.get(name).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let tokens = tokens(value, &params);
+            let field = stats.text.entry(name.clone()).or_default();
+            let length = tokens.len().max(1) as u64;
+            let terms: BTreeSet<_> = tokens.iter().map(|t| &t.text).collect();
+            if add {
+                field.documents += 1;
+                field.total_length += length;
+                for term in terms {
+                    *field.document_frequencies.entry(term.clone()).or_default() += 1;
+                }
+            } else {
+                field.documents = field.documents.saturating_sub(1);
+                field.total_length = field.total_length.saturating_sub(length);
+                for term in terms {
+                    if let Some(count) = field.document_frequencies.get_mut(term) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            field.document_frequencies.remove(term);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn same(a: &NamespaceStats, b: &NamespaceStats) -> bool {
+        serde_json::to_string(&a.text).unwrap() == serde_json::to_string(&b.text).unwrap()
+    }
+    #[test]
+    fn batched_statistics_match_the_per_document_oracle() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "title":{"type":"string","full_text_search":true},
+            "tags":{"type":"[]string","full_text_search":true},
+            "body":{"type":"string","full_text_search":{"stemming":true}},
+            "n":{"type":"uint"}
+        }))
+        .unwrap();
+        let words = [
+            "red", "fox", "jumps", "over", "the", "lazy", "dog", "Foxes", "running", "dogs", "a",
+            "x1", "café", "Zebra",
+        ];
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let mut sentence = |n: usize, next: &mut dyn FnMut() -> usize| {
+            (0..n)
+                .map(|_| words[next() % words.len()])
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let docs: Vec<Document> = (0..1500)
+            .map(|i| {
+                let mut v = serde_json::json!({"n": i});
+                if i % 7 != 0 {
+                    v["title"] = sentence(next() % 6, &mut next).into();
+                }
+                if i % 5 == 0 {
+                    v["tags"] = serde_json::json!([sentence(2, &mut next), sentence(0, &mut next)]);
+                }
+                if i % 11 == 0 {
+                    v["body"] = serde_json::Value::Null;
+                } else if i % 3 == 0 {
+                    v["body"] = sentence(next() % 30, &mut next).into();
+                }
+                serde_json::from_value(v).unwrap()
+            })
+            .collect();
+        let refs: Vec<&Document> = docs.iter().collect();
+        let (mut want, mut got) = (NamespaceStats::default(), NamespaceStats::default());
+        for doc in &docs {
+            adjust_reference(&mut want, doc, &schema, true);
+        }
+        adjust_batch(&mut got, &refs, &schema, true);
+        assert!(same(&want, &got));
+        assert!(!got.text["title"].document_frequencies.is_empty());
+        // Removing a subset, a second batch added on top, and removing more than was added
+        // (saturating) all agree with one-at-a-time.
+        for (add, range) in [
+            (false, 100..900),
+            (true, 0..700),
+            (false, 0..1500),
+            (false, 0..1500),
+        ] {
+            for doc in &docs[range.clone()] {
+                adjust_reference(&mut want, doc, &schema, add);
+            }
+            adjust_batch(&mut got, &refs[range], &schema, add);
+            assert!(same(&want, &got), "add={add}");
+        }
+    }
     #[tokio::test]
     async fn immutable_corpus_statistics_are_shared_between_queries() {
         let store = Storage::open(&bf_storage::StorageConfig {
