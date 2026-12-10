@@ -36230,3 +36230,61 @@ slab a tight sub-cell and cut the slabs a query touches. Pass: median slabs touc
 
 Nothing was written to any bucket, and no EC2 was used (about $0.4 of S3 reads). Kept: `crates/bf-engine/examples/ss1_plan.rs` and
 `crates/bf-engine/examples/ss1/` (three numpy scripts: slab centroids, the re-split, and the metrics).
+
+## Round LI1: what grows with the segment count during a bulk load (kill rule applies; nothing ships)
+
+**Question.** Neon proposed that three per-flush costs grow with the segment count `S` and slow the late part of a big load (the 100M load fell from about 6,400 to 2,000 docs/s over its last rows): `statistics::removals` over all `S` segments, the text-statistics download and rebuild, and the whole-directory rebuild in `ann_dir::build`. Does one of them (or anything else that grows with `S`) take 25 percent or more of late flush time at 500 segments?
+
+**Outcome: no.** At 500 segments the largest single stage that grows is 10 percent of a flush (removals, vectors only) or 8 percent (text plus vectors). The segment builds are 70 to 80 percent and stay flat. Nothing ships, and I did not prototype a fix, because no single fix could reach the 1.35 times bar here: deleting the biggest stage outright would buy about 1.1 times.
+
+### Setup
+
+One on-demand c7gd.2xlarge (Ubuntu 24.04 arm64, about 0.7 instance-hours), main at `fa55f4a` (v0.1.166), release build, a fresh `s3://` temp prefix in the same region (server in a 10 GiB cgroup, loader on the same box), `BF_TRACE_STAGES=1`, UUID ids, 2,681,468 NQ rows (`[1024]f16`, cosine) in 5,000-row batches with four in flight. To make segments pile up fast I used the existing settings `BF_MAX_SEGMENT_ROWS` (5,000 or 1,250), `BF_BULK_FLUSH_ROWS`, and `BF_DEFER_COMPACTION_SEGMENTS=1000000` (so no merge runs). The only code change was a diagnostic stage line (`S` and tail rows at the start of each pass, and one at the end of the text merge); it is not committed. A bulk flush here takes 100,000 to 140,000 tail rows (the byte limit, not `BF_BULK_FLUSH_ROWS`, sets it on this box).
+
+| Arm | Segment rows | Text | Segments at the end | Load wall | Docs/s over the load |
+|---|---:|---|---:|---:|---:|
+| A | 5,000 | no | 522 | 140 s | 19,189 |
+| B | 1,250 | no | 2,056 | 299 s | 8,975 |
+| C | 5,000 | real NQ passages (title and text, BM25) | 533 | 199 s | 13,496 |
+| D | 1,250 | real NQ passages | about 2,000 | 420 s | 6,383 |
+
+(Arms B and D fall because tiny segments cost more to build per row, not because of `S`: their builds are already 11 to 12 s a flush at 40 segments.)
+
+### Per-flush stage time at 440 to 530 segments (late flushes, mean of 3 to 4)
+
+| Stage | Vectors only, ms (share) | Text plus vectors, ms (share) | What it is |
+|---|---:|---:|---|
+| builds | 5,457 (75%) | 7,189 (71%) | segment builds (k-means, RaBitQ, zstd), the text merge runs beside them |
+| removals (`idx live`) | 712 (10%) | 762 (8%) | `statistics::removals`: per segment, the tail's IDs against the ID filter |
+| directory (`idx dirs`) | 500 (7%) | 666 (7%) | `ann_dir::build` |
+| claim | 255 (3%) | 803 (8%) | publish the claim manifest and read it back |
+| publish | 145 (2%) | 452 (4%) | final manifest write |
+| the rest (lock, hydrate, done) | about 270 (4%) | about 240 (2%) | flat |
+| flush total | 7,321 | 10,109 | |
+
+At the first 60 segments the same stages were 309 / 203 / 262 / 141 ms (vectors) and 296 / 271 / 332 / 164 ms (text). The four stages that grow add up to 1.6 s of a 10.1 s flush with text (16 percent of the flush is growth; 27 percent is their full size), 0.9 s of 7.3 s without (12 percent).
+
+### The three hypotheses, ranked
+
+1. **`statistics::removals` (about 8 to 10 percent, linear in `S` times the tail).** It costs `S x B` Bloom probes (`IdFilter::candidates` over the whole tail for every segment; random UUIDs span every segment's `min..max` range, so nothing is skipped by range). Measured about 8 to 11 ns per ID per segment: 0.7 s at `S` = 500 and `B` = 125,000, 1.5 to 1.9 s at `S` = 2,000. I did not count `ids.bfi` reads separately, but the per-ID cost matches Bloom probes alone, so false positives were not a visible cost. It runs on at most 2 blocking workers while the other cores sit idle (builds start after it), so 8 workers would cut it about 3 times, which is a saving of 7 percent of a flush at 500 segments. Integer IDs with a consecutive run skip it entirely, so this is a UUID-ID cost.
+2. **Text-statistics merge: not on the critical path in this range.** It runs beside the builds and finished 1.0 to 1.8 s before them in every late flush (its time is flat, 5 to 7 s from the start of the pass, because the tail's own tokenizing dominates, not the object transfer). The statistics object was 8 MB at 2.68M rows. It would join the critical path only when its download and upload outgrow the build: the Wikipedia 100M load has a far larger vocabulary, and I could not test that here.
+3. **`ann_dir::build`: 7 percent here, but it scales with rows, not `S`.** It cost 480 ms at 2.68M rows for 522 segments (arm A) and 477 ms for 2,056 segments (arm B), so segment count does not drive it. The directory was 8.8 MB at 2.68M rows (about 3.3 bytes per row), so at 100M it is on the order of 300 MB rewritten per flush; the 100M notes measure 85 MB and project about 6 s a cycle.
+4. **New: the manifest (claim, then publish).** The manifest is about 5.4 KB per segment with text (2.9 MB at 533 segments), written twice and read once per flush: claim went from 170 to 920 ms and publish from 140 to 450 ms as `S` grew to 500, then to 1.06 s and 0.77 s at 2,000 segments. It is as large as removals at text-plus-vectors, and it also grows with `S`.
+
+### What would explain the 100M tail
+
+Not measured at 100M, so this is an extrapolation and not a finding. The 100M load flushed about 40,000 rows a cycle, so one segment per flush and `S` near 2,300 at the end. Take this round's stages at 2,000 segments and scale only the terms that depend on the tail (builds and removals, by 40/110): builds about 6 s, removals about 0.6 s, and the terms that do not shrink with the tail (claim 1.06 s, publish 0.77 s, directory 0.6 s at 2.68M rows but about 6 s at 100M, the text merge's transfer at a Wikipedia-sized vocabulary, and 0.25 s fixed) come to about 3 s here and probably 10 s or more at 100M. That is a late cycle of 14 to 20 s against 6 s of builds, which is the 2,000 to 2,800 docs/s the 100M notes project, and no one term is more than about half of it. The decline at 100M is the sum of manifest, directory, statistics, and removals terms that all grow with rows or `S`, each rewritten in full per flush. That is the same "Not done" list in Iteration 16 (a log-structured statistics object, an incremental directory, and manifest delta records), plus one more item: the claim publish.
+
+### Against the bar and the kill rule
+
+Late docs/s at least 1.35 times: not attempted. At 500 segments, with text, all four growing stages together are 27 percent of a flush, and no single fix removes more than 10 percent (1.11 times at most). The kill rule applies: **nothing that grows with `S` is 25 percent or more of late flush time at 500 segments**. No format change was designed here; one is only worth a round if a 100M re-run shows these terms at 30 to 40 percent of the cycle, which the extrapolation suggests but this round did not measure.
+
+### Cheap things for a later round
+
+- Run `statistics::removals` on all cores (it uses at most 2 workers now) and hash each tail ID once for all segments: saves about 7 percent of a UUID-ID flush at 500 segments and about 10 percent at 2,000.
+- Publish the claim manifest without the segment list, or skip re-reading it: the claim is 8 percent of a flush with text at 500 segments.
+- To reproduce the real late-load shape, a test needs about 40,000-row flushes with 80,000-row segments out to 100M rows, which this round did not do.
+
+### Cost and cleanup
+
+One c7gd.2xlarge for about 0.7 hours (about $0.40 with the volume). The instance is terminated, the security group and key pair are gone, and the `tmp/li1/` prefix is empty. Stage logs came from `BF_TRACE_STAGES`; the runs are reproducible with `bench/nq/load.py --uuid-ids` (with or without `--vectors-only`) against the settings in the setup paragraph.
