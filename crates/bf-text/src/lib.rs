@@ -23,7 +23,7 @@ pub use segment::{
 };
 
 mod fuzzy;
-pub use fuzzy::{EditDistance, FuzzyParams, substring_distance, substring_matches};
+pub use fuzzy::{EditDistance, FuzzyParams, PreparedFuzzy, substring_distance, substring_matches};
 
 mod highlight;
 pub use highlight::{FragmentBy, fragment_ranges, offset};
