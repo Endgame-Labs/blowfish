@@ -36474,3 +36474,83 @@ Recall is set by `ef_expand` alone: at expand 48, keeps of 48, 64, 96, and 128 r
 **Decision.** The kill rule applies. No code change, no CHANGELOG line, no setting. The experiment is in history (2811807) and reverted.
 
 **Cost.** One m7gd.2xlarge for about 16 minutes plus 40 GB of gp3 (under $0.20). The instance, volume, key pair, and security group are deleted, and nothing was left in the bucket.
+
+## Round HD1: hydrate a fused hybrid query's 10 winners, not its 100 candidates (hydrated hybrid 231 to 353 q/s on 3,452 distinct queries, 1.53 times; id-only at parity)
+
+**Question.** QM2 measured hydrated hybrid (`title` and `text`, 10 rows) at 233 q/s and 131.3M instructions a query against 391 q/s and 51.7M id-only, so hydration looked like 80M instructions and 60 percent of the CPU. Where does it go, and can a root-cause change cut it with no format change and no new setting?
+
+### What the profile found
+
+The harness's hybrid request is a `multi_query` of two legs, each `limit: 50` with `include_attributes: ["title", "text"]`, fused by `RRF` at `limit: 10`. `execute_body` runs each leg through `prepare`, and every leg hydrates the attributes of **all its 50 candidates** (about 100 distinct rows, 200 cells), then `query::execute` fuses them and keeps 10. 90 percent of the hydrated rows are thrown away.
+
+Profile of main (`b584863`, release, `target-cpu=neoverse-v1`) on the NQ hybrid store (2,681,468 rows), 16 clients, graph built, steady state, hydrated hybrid over **all 3,452 test queries** (`perf record -F 999 -g` for the flat profile and `--call-graph dwarf` at 250 Hz for the inclusive one; `bench/players/results/hd1/main-hydrated-all-flat.txt`):
+
+| Share of the server's cycles | Symbol | What it is |
+| ---: | --- | --- |
+| 36.1 percent | `projected_rows_with` (inclusive) | the whole hydration tax: 9.4 of 26.0 CPU-ms and about 70M of 124M instructions a query |
+| 32.5 percent | `cached_rows` | the row path, the whole of it on misses |
+| 27.0 percent | `decode_selected_column` | a miss decodes one 256-row block to return one or two rows |
+| **21.5 percent** | **zstd** (`ZSTD_decompressSequences` 17.8 self, `HUF_decompress4X2` 2.0, FSE table 0.6) | **decompressing the 135 KB frame** |
+| **5.0 percent** | **JSON scan** (`Selected::visit_seq`, `skip_to_escape` 3.3 self, `ignore_str` 0.7 self) | skipping the 254 rows nobody asked for |
+| 1.0 percent | `crc32fast` | the block CRC |
+| 0.85 percent | `moka` `get` | the range cache's lookup of the compressed block |
+| under 0.3 percent each | building `Value` and `String`, `serde_json` writing the response body, copies | not in the flat profile's list |
+
+So the order is: **zstd decompression (60 percent of the tax), JSON skip-scan (14 percent), then CRC and cache lookups (5 percent)**; response serialization and `Value` building are below the profile's cutoff. Neon's raw-row stage would remove the zstd and the scan but needs a second on-disk copy of the hot columns, and it is not needed once 90 percent of the misses stop being asked for.
+
+**The row cache's hit rate decides whether the tax shows.** A throwaway build of main counted lookups in `cached_rows` (not committed; no graph, so only the counts count): the 2,000-query replay that QM2 and RS3 used hits **100 percent** of its sparse row lookups in the timed pass (199,998 of 199,998), and its hot set is about 190,000 rows. Replaying all 3,452 test queries touches about 345,000 rows a column against the columns pool's 0.33 GiB cap, so the same lookups hit **36 percent** (109,016 hits and 190,999 misses over a 24-second window of the timed pass), and about 40 percent of the wanted rows (the candidates of a query sit in the same blocks after the recluster) take the whole-block path instead. A workload that does not repeat its queries is the second shape. On the first, main's hydration is cheap and the tax does not exist; on the second, it reproduces QM2's cell.
+
+| Main, cold, 16 clients, graph built | q/s | Minstr a query | CPU-ms a query |
+| --- | ---: | ---: | ---: |
+| id-only | 374.8 to 382.8 | 51.2 to 51.9 | 15.9 to 16.4 |
+| hydrated, the 2,000-query replay (100 percent hits) | 338.1 to 354.3 | 54.8 to 55.4 | 17.5 to 17.7 |
+| hydrated, all 3,452 queries (36 percent hits) | **231.2 to 232.8** | **124.1 to 124.6** | **26.0 to 26.2** |
+
+I did not find why QM2's 2,000-query hydrated cell (233 q/s) missed where this one hits; the 3,452-query shape reproduces its numbers, and I report both.
+
+### What ships
+
+**A fused request hydrates its winners once** (`indexed::execute_fused`, no setting). When a multi-query request has `rerank_by` `RRF`, at least two legs, and every leg names the same `include_attributes` (at least one besides `id`), with no filter, exclusion, computed value, or per-group limit on any leg or the top level (`fused_attributes`), then:
+
+1. The legs run with no `include_attributes`, so they take their ID-only paths (a BM25 leg reads no attribute column, the ANN leg none).
+2. `query::execute` fuses and cuts to `limit` and `offset` exactly as before; the legs rank the same candidates (an attribute a leg projects is never read by its ranking).
+3. One by-ID query over the same snapshot (`id In [winners]`, `rank_by ["id", "asc"]`, the named attributes) reads the winners' attributes, and each row takes them. Rows missing a value stay missing.
+
+Every other request (different names per leg, a leg filter, `limit.per`, a top-level projection, one leg) takes the old path unchanged, because a filter makes the legs keep every column anyway and gives nothing to defer. One way per thing: the fused path replaces the leg hydration for the requests it matches.
+
+**Tests.** `crates/bf-engine/tests/hd1_fused_hydration.rs` compares the answer with `query_exhaustive` row for row across four leg shapes (BM25, `Sum`, ANN, hybrid), five attribute shapes (same names in different orders, with and without `id`, one name, different names per leg, `id` only), four limit and offset pairs (up to 500 candidates a leg and 800 rows), with the winners in indexed segments, in the unindexed tail, edited by the tail, and deleted. Unit tests pin which requests defer. On the live store, 300 hydrated requests compared with the same request whose second leg also names `id` (a different set, so the old path) gave **0 differences** in the candidate's runs (`unfused_mismatches_of_300`).
+
+### Measurement
+
+One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, about 3.4 instance-hours, everything deleted afterward). Both binaries are release builds with `target-cpu=neoverse-v1` in separate target directories, main `b584863` (v0.1.166) and the candidate, binary mtimes checked. The NB2 hybrid store loaded once (188 s), then each run is a fresh server in a 24 GiB cgroup on CPUs 0 to 5, the clients on CPUs 6 and 7, graph waited for under load (QM2's rule, about 700 s) before the timed passes: `bench/players/hd1_arm.sh` and `hd1_drive.py`. Cold starts with an empty disk cache, warm with a copy of a finished run's cache. Order: main (m1), candidate (c1), candidate (c2), main (m2), main (m3), candidate (c3), then one warm pair.
+
+| Run | Id-only q/s, p90, Minstr | Hydrated (2,000 replay) q/s, p90, Minstr | **Hydrated, all 3,452 queries** q/s, Minstr | Peak RSS GiB (VmHWM), RSS after the last pass |
+| --- | --- | --- | --- | --- |
+| main cold 1 (m1) | 374.8, 21.1, 51.9 | 350.0, 20.6, 55.2 | not run | 9.78, 7.65 |
+| candidate cold 1 (c1) | 380.2, 20.1, 51.6 | 357.7, 19.7, 54.0 | 353.1, 53.9 | 9.59, 7.48 |
+| candidate cold 2 (c2) | 374.8, 16.3, 51.8 | 363.8, 20.8, 53.5 | 351.5, 53.9 | 9.63, 7.39 |
+| main cold 2 (m2) | 380.3, 17.2, 51.3 | 354.3, 20.7, 54.8 | 231.4, 124.1 | 9.95, 7.91 |
+| main cold 3 (m3) | 382.0, 19.5, 51.6 | 338.1, 20.1, 55.4 | 231.2, 124.6 | 9.87, 7.86 |
+| candidate cold 3 (c3) | 374.2, 21.0, 51.5 | 360.7, 20.1, 53.6 | 355.4, 53.8 | 9.96, 7.81 |
+| **median cold, main → candidate** | 380.3 → 374.8 (0.99), 19.5 → 20.1, 51.6 → 51.6 | 350.0 → 360.7 (1.03), 20.6 → 20.1, 55.2 → 53.6 | **231.4 → 353.1 (1.53)**, 124.1 → 53.9 | 9.87 → 9.63, 7.86 → 7.48 |
+| main warm | 372.8, 19.1, 51.2 | 353.9, 18.3, 54.9 | 232.4, 124.1 | 8.69, 7.19 |
+| candidate warm | 381.9, 20.1, 51.6 | 367.1, 19.5, 53.7 | 358.5, 53.9 | 8.79, 7.12 |
+
+(The profile run of main, with `perf record` running, read 382.8 / 352.5 / 232.8 q/s at 51.5 / 55.0 / 124.2 Minstr and 9.43 GiB peak; it is not in the medians.)
+
+- **The bar is met on the workload where the tax exists:** hydrated q/s 1.53 times cold (231.4 to 353.1, every candidate run above every main run) and 1.54 times warm (232.4 to 358.5), instructions a query 124.1M to 53.9M (the candidate's hydrated cost is 2.3M a query above its id-only 51.6M, the by-ID pass and the 10 winners' reads), CPU 26.1 to 17.1 ms. On QM2's 2,000-query replay, where main already hits 100 percent, the gain is 1.03 times (350.0 to 360.7): there was nothing to remove.
+- **Id-only is at parity** (0.99 times cold at the median, 1.02 warm; instructions 51.6M both; p90 19.5 and 20.1 ms) because a request without `include_attributes` does not take the fused path at all.
+- **RSS is not higher:** cold peak 9.87 to 9.63 GiB at the median (main 9.78 to 9.95, candidate 9.59 to 9.96), after the last pass 7.86 to 7.48; warm peak 8.69 to 8.79 (+0.10 GiB, inside the 0.3 bar and inside the cold run-to-run spread of 0.4 GiB).
+- **Answers are identical:** 0 of 300 hydrated responses differ from the old path on the same candidate server, and the integration test matches the exhaustive evaluator. The digests of two runs of one binary differ from each other (the graph's candidates vary from run to run), so a run-to-run digest cannot show identity; the same-server comparison does.
+- p90 of the 3,452-query shape was not measured (the 1-client latency pass runs on the 2,000-query shape); its q/s is the 16-client pass after a discarded warm-up pass.
+
+### Caveats
+
+- One store, one instance type, three cold pairs and one warm pair. Run-to-run spread is about 5 percent for the q/s cells (main's three hydrated-all runs span 231.2 to 232.8, the candidate's 351.5 to 355.4).
+- The gain needs both legs to name the same attributes and no leg filters (the harness's shape). A leg with a filter keeps every column in the old path, so it is not changed; hydrating its winners later would need the ranking to stop reading the columns it re-ranks over.
+- The by-ID pass is an `id In` query through the order path (`snapshot::allowed` per segment, then the winners' rows); with 500 candidates a leg and 800 winners it passed the exhaustive comparison, but I measured its cost only at `limit: 10`.
+- The row cache's hit rate was counted on a throwaway instrumented build with no graph; the counts are shares of lookups, not a metric the server exports.
+
+### Reproduce
+
+`bench/players/pl3_hybrid.sh load` (or `bench/hybrid/load.py`), then `hd1_arm.sh NAME TAG cold|warm` per binary (`GRAPH=1` waits for the graph, `PERF=30` records a profile under the 3,452-query load) and `python3 bench/players/hd1_report.py results/hd1.jsonl`. The runs are in `bench/players/results/hd1/hd1.jsonl`.

@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A hybrid request (`multi_query` with `RRF`) whose legs all return the same attributes now reads those attributes for the fused winners only, not for every candidate of every leg. Each leg used to hydrate its 50 candidates (about 100 rows, 200 cells) to keep 10; now the legs run ID-only and one by-ID query reads the winners. Requests whose legs differ in attributes, filter, or group by attributes are unchanged. On the 2.68M-row NQ store on an `m7gd.2xlarge` with 16 clients, hydrated hybrid (`title` and `text`, 10 rows) over all 3,452 test queries rose from 231 to 353 q/s (1.53 times cold, 1.54 times warm; 124M to 54M instructions a query), id-only hybrid is unchanged (375 against 380 q/s), peak RSS is not higher, and the answers match the old path (0 of 300 differ). Replaying 2,000 queries, which the row cache already served at a 100 percent hit rate, gained 1.03 times. Details and the profile are in `docs/benchmarks.md`, Round HD1.
+
 ## [0.1.166] - 2026-12-09
 
 ### Changed
