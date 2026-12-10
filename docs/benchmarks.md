@@ -35975,3 +35975,89 @@ Bar 1 (10 times fewer builds): met, 1,000 times. Bar 2 (foreground q/s or p90 du
 ### Reproduce
 
 Load the store with `bench/players/pl3_hybrid.sh load` (let `wait_idle.sh` finish before stopping the server), then `bench/players/rg1_arm.sh NAME TAG` per binary with each arm's own copy of one warm cache disk, and `python3 bench/players/tc1_report.py tc1.jsonl`. `rg1_drive.py` now records `counters_*` (view diagnostics when built in, tier builds, declines, compiled queries) and `bursts` (seconds, q/s, tier builds per `wait_graph` poll). The temporary `blowfish_view_diag_total` counters were not kept (they are in commit `c0a053d`, `TC1 WIP`, and removed after).
+
+## Round GC1: the graph build costs 26.5 percent fewer CPU seconds under a query burst (1,176 to 864 s on NQ), from a four-row exact kernel, deeper prefetch, and huge pages; recall, q/s, p90, and RSS at parity
+
+**Question.** TC1 found that queries run slower while a graph builds on the NQ store because the builder's own work shares the machine (2.7 times the instructions per query, and nothing in the tier churn). Where do the builder's cycles go, and can its total work shrink by a quarter with the graph as good afterward?
+
+**Outcome.** Yes. The server's own `build_cpu_seconds` (source read, encode, one-bit codes, and both Vamana passes) fell from **1,176 s (median of five base runs, 1,152 to 1,207) to 864 s (median of three candidate runs, 862 to 865)**, which is **26.5 percent**, and the build's wall time under the burst from 654 to 491 s. During the build the foreground ran **at least as fast** (id-only dense q/s 981 against 910, p90 20.0 against 19.5 ms), and after it recall@10 (0.9836 against 0.9829), q/s (1,280 against 1,183, inside the base runs' own spread of 876 to 1,408), p90 (15.9 against 17.1 ms), and peak RSS (11.07 against 11.12 GiB) are at parity (table below). The bar (build CPU down at least 25 percent, steady state at parity) is met. The foreground gap did not halve: the builder still takes the same share of the cores while it runs (38 percent of the server's samples in both arms), it just finishes a quarter sooner.
+
+### Where the build's cycles go (profile)
+
+The build already works only on quantized codes. The beam search steers with 1-bit Hamming distance on 128-byte rows (1,024 bits), and the prune and the true distances use the SQ8 codes (1,024 bytes of `i8`, an integer dot product). The f16 source rows are read once, to encode them. So "distances on the codes the IVF stage holds" was already how it works, and the cost is in how the codes are touched.
+
+`perf record -g -F 400` on the in-process build (`g41_build`, 2.68M NQ rows, six threads, an idle m7gd.2xlarge, Graviton3), base code, ranked by symbol (the beam search has the Hamming kernel, the visited set, and the beam inlined):
+
+| Where | Share of the build's CPU |
+| --- | ---: |
+| beam search (Hamming scores, visited set, beam inserts, adjacency copies) | 56.7 % |
+| `dot_neon`: SQ8 dot product (true distances, prune, reverse-edge prunes, closing prune) | 14.1 % |
+| point insertion closure (lists, locks, reverse edges) | 9.9 % |
+| `Vec::retain` in the prune | 4.3 % |
+| `Codes::between` | 1.8 % |
+| source encode, one-bit codes, and the rest | 13.2 % |
+
+Inside the beam search (annotated by instruction), 26 percent of its samples sit on the first use of a one-bit row (a load that waits for memory), 12.5 percent on taking a node's read lock (a miss on that node's adjacency record), and 6 percent on the visited set. The metered split by phase agrees (CPU seconds over six threads, base): pass 1 (beam 96) 702 s (search 519, true distances 54, own list 117, reverse edges 12, closing prune 11), pass 2 (beam 24) 306 s (search 172, true distances 16, own list 83, reverse edges 34 of which 18 s waiting for locks, closing prune 29). On the AMD EPYC the same build spends 18.7 percent in the SQ8 dot product and 66.7 percent in the inlined search, and 12 percent of all samples land on the prefetch loop, which means the one-bit rows and the lists miss everything.
+
+Under the burst (server on six cores, 16 clients on two, dense id-only queries, `perf record -p` for 120 s starting 150 s into the build, base binary): the builder is 38 percent of the server's samples (the two pool workers at 8.9 percent each and the helper threads at 20.4 percent), the six query threads about 8.7 percent each. Of the builder's samples 61 percent are the beam search, 18 percent the SQ8 dot product (`dot_neon` and `between`), and 5 percent the prune and insertion code. No kernel, lock, or allocator symbol is above 0.5 percent: the build is memory- and compute-bound in the same two places as on an idle machine.
+
+### What ships (no setting, no new constant that is not derived)
+
+1. **Four-row exact kernel** (`Codes::between_many`, `dot4_neon` on aarch64 with `dotprod`). Every true-distance loop scores one anchor row against many (the expanded nodes, the current neighbors, the prune's pool against each pick, the reverse-edge overflow, and the closing prune), so the anchor's 16-byte loads feed four `SDOT`s: 1.25 loads for each multiply instead of 2. The integer result is exact, and a test checks that every group size and tail matches `between` bit for bit. Other targets run the single-row loop.
+2. **Prefetch where the build waits.** The beam search requests 12 one-bit rows ahead (was 3): a row is two cache lines and a core keeps about a dozen requests outstanding, so 12 is derived from that (24 was no better). It also tells its caller which node it will most likely expand after the current one (`Scratch::search_hinted`), and the build requests that node's adjacency record while scoring the current one (the 12.5 percent read-lock miss). The reverse-edge pass requests all its targets' lists before taking the first lock (pass 2's reverse edges fell from 34 to 23 s, lock waits from 18 to 9 s), and the true-distance loops request the next rows of the batch.
+3. **Branch-free visited filter** in the beam search. Whether a neighbor was seen is a coin flip, so the filter always writes the id and advances by the result. This also runs in serving.
+4. **Huge pages for the SQ8 codes and the one-bit codes** (`madvise(MADV_HUGEPAGE)` on the 2.7 GB and 343 MB allocations before their first write, Linux only). Random row reads across them miss the TLB at 4 KiB pages. On a system whose `transparent_hugepage` is `madvise` (the Ubuntu default) the server held 2.06 GB of `AnonHugePages` during the candidate's build, and none in the base's. It also made the in-process serving q/s 7 percent faster; the steady-state q/s in the table is at parity.
+
+### Ablation (in-process, 2.68M rows, six threads, m7gd.2xlarge, process CPU seconds)
+
+| Change (cumulative where marked) | CPU s | recall@10 at effort 100 / 157 |
+| --- | ---: | ---: |
+| base (`GC_NOGROUP`, main at the start of the round) | 1,056 | 0.9824 / 0.9878 |
+| huge pages, branch-free visited filter, 12 rows ahead, with the cell grouping below | 774 to 800 | 0.9790 to 0.9810 / 0.9860 to 0.9871 |
+| the same without grouping | 862 | 0.9820 / 0.9875 |
+| + reverse-edge target prefetch | 856 | 0.9818 / 0.9878 |
+| + next-expansion adjacency hint | 826 | 0.9805 / 0.9876 (858 without the hint) |
+| + four-row exact kernel (**shipped**) | **735** | **0.9830 / 0.9879** |
+
+Single changes, each against its own pair: huge pages 967 to 890 (-8 percent, with grouping), branch-free filter 890 to 847, 12 rows ahead 847 to 774 to 800, 24 rows ahead 826 (no better). Spread of one config across builds: about 3 percent CPU and 0.0015 recall.
+
+**Tried and not shipped.**
+- **Insertion order grouped by one-bit-code cell** (rows whose code is nearest the same sampled center are consecutive, in eight rounds that each hold a uniform sample): -7 to -9 percent CPU, but recall@10 at effort 100 fell 0.001 to 0.002 in six of six builds, which costs more served q/s than it saves, and it needed an n-by-cells Hamming pass. Not kept.
+- **512-bit steering in pass 1**: the search got only 7 percent cheaper (so the build is not bound by the bytes it reads) and recall fell 0.004.
+- Deeper prefetch of the exact rows (8 against 4): no change.
+
+### Setup
+
+One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64; 4.1 instance-hours; the instance, key pair, security group, volume, and the `tmp/gc1` prefix were deleted and checked). Base is `fc50083` (v0.1.164 plus TC1; v0.1.165 changes no code), candidate is this round's code, both release builds with `target-cpu=neoverse-v1` (binary mtimes checked). The warm NQ fixture's store (`tmp/nq-fixture-v019/store`, copied to `tmp/gc1/store`: 2,681,468 rows, 1,024-d f16 cosine, vector only), a fresh server per run (defaults, CPUs 0 to 5 in a 24 GiB cgroup, clients on 6 and 7), the dense shape (vector ANN, top 10, id only) from `bench/players/gc1_drive.py` and `gc1_arm.sh` (derived from RG1's): a 1,000-query heat pass, then 16-client load until a graph is building ("during": 1-client latency over 1,000 queries and a timed 16-client run with the server's `perf stat`), then 16-client bursts until the graph is usable, not building, and the reserved gauge holds for 30 s ("steady": the same, then recall@10 of all 3,452 queries against the exact truth). Build CPU and wall come from the server's own status (`build_cpu_seconds`, `build_wall_seconds`). Each arm kept its own disk cache, and the first run (discarded for the numbers) filled the base's, which was copied for the candidate.
+
+**One mistake, reported.** The first three candidate runs used the base code: the base and candidate trees were built in one target directory, and cargo reused the base's `bf-vector`. The candidate's profile showed `search_with` where its code calls `search_hinted`, which is how I found it. I rebuilt the candidate in a fresh target directory and checked the symbols (`search_hinted`, `between_many`). The two of those runs that finished are kept as base-code runs (`bb1`, `bb2`), which gives five base runs and, with the discarded cold first run, the spread of the base.
+
+### Result
+
+| Run | Build CPU s | Build wall s | During: q/s | p90 ms | Minstr/query | Steady: q/s | p90 ms | Minstr/query | Recall@10 | Peak GiB | Steady GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base 1 | 1207.4 | 674.4 | 900.8 | 19.5 | 34.9 | 1182.7 | 14.3 | 4.4 | 0.9838 | 11.12 | 9.37 |
+| base (run as c1 of the first set) | 1175.7 | 654.1 | 963.8 | 19.3 | 34.9 | 1264.7 | 18.1 | 4.1 | 0.9845 | 11.11 | 9.39 |
+| base (run as c2 of the first set) | 1182.2 | 656.0 | 797.4 | 19.5 | 35.8 | 876.2 | 17.1 | 4.5 | 0.9829 | 11.23 | 9.44 |
+| base 2 | 1165.0 | 653.2 | 929.9 | 19.9 | 34.2 | 1407.8 | 18.8 | 4.4 | 0.982 | 11.03 | 9.44 |
+| base 3 | 1152.4 | 640.9 | 910.1 | 20.4 | 35.0 | 1053.5 | 16.6 | 4.2 | 0.9829 | 11.17 | 9.40 |
+| cand 1 | 864.5 | 496.3 | 987.4 | 15.6 | 35.2 | 1227.3 | 15.9 | 4.4 | 0.9838 | 11.11 | 9.33 |
+| cand 2 | 861.7 | 490.6 | 981.2 | 20.0 | 34.1 | 1364.6 | 16.2 | 4.2 | 0.9836 | 11.05 | 9.29 |
+| cand 3 | 863.6 | 489.3 | 945.0 | 21.1 | 35.1 | 1280.3 | 13.8 | 4.2 | 0.9835 | 11.07 | 9.32 |
+| **median base** | 1175.7 | 654.1 | 910.1 | 19.5 | 34.9 | 1182.7 | 17.1 | 4.4000 | 0.9829 | | |
+| **median cand** | 863.6 | 490.6 | 981.2 | 20.0 | 35.1 | 1280.3 | 15.9 | 4.2000 | 0.9836 | | |
+
+Run order: base 1, base (c1 of the first set), base (c2 of the first set), base 2, cand 1, base 3, cand 2, cand 3. **That is not three interleaved pairs**: the mistake above cost the candidate's first two slots, and the instance-hour cap left no room to repeat them. Base and candidate alternate only from base 2 on, and the base arm's spread (five runs) is wider than the build-CPU gap's noise, so the build CPU and wall comparison stands, but the q/s and p90 rows are not a paired test. The first run (cold cache, discarded) read 1,184 s of build CPU and a 7.3 GiB peak.
+
+Build CPU and build wall are the clean signals (base 1,152 to 1,207 s and 641 to 674 s, candidate 862 to 865 s and 489 to 496 s: every candidate run below every base run). The q/s numbers are noisy (the 16 clients share two cores with the load generator) (steady id q/s spans 876 to 1,408 among the five base runs), so the table does not resolve a q/s difference either way; the medians, p90, recall, and RSS are at parity.
+
+### Not done and caveats
+
+- Idle-server profile: the idle profile above is in-process (the same build code, no server and no burst); I did not run an idle server separately.
+- The builder still takes about 38 percent of the server's samples while it runs: step 3 of the brief (threads and yielding) was not needed to meet the bar and is untouched.
+- x86 was measured in process only (AMD EPYC, 6 threads: base 1,749 s of process CPU, an earlier candidate 1,469 s with the cell grouping; the shipped code was not rerun there, only its debug tests).
+- aarch64 code (`dot4_neon`, the `between_many` group path) is not compiled by the x86 gates; its clippy, its debug tests (including `between_many_matches_between_bit_for_bit`), and its release tests ran on the instance. Clippy there caught a `chunks_exact(4)` that the x86 build never compiled, fixed in the last commit (same arithmetic as the measured binary).
+
+### Reproduce
+
+In process (idle machine): `crates/bf-vector/examples/g41_build.rs` (`PLAN="1.0:96,1.2:24" BUILD_THREADS=6`), with the fixture's `data/`. Under the burst: `bench/players/gc1_arm.sh NAME TAG` per binary on a box set up like RG1's (`PROFILE=1` is the default and records a 2-minute `perf record` of the server, starting 150 s into the build), then `python3 bench/players/gc1_report.py bench/players/results/gc1/gc1.jsonl bench/players/results/gc1/peaks.txt`. The in-process logs of the ablation are in `bench/players/results/gc1/inproc/`. Build the two arms in **separate target directories** (or touch the sources): one shared directory reused the first arm's `bf-vector`.

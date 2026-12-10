@@ -22,9 +22,10 @@ PID=; for p in $(cat $CG/cgroup.procs); do if grep -q "^blowfish-" /proc/$p/comm
 echo $PID > $OUT/pid; ls -l $HOME/bin/blowfish-$ARM > $OUT/binary.txt
 cd $H
 run() { taskset -c 6,7 uv run --group others python $P/gc1_drive.py $D --url http://127.0.0.1:$PORT --pid $PID --label "$TAG" --perf --out $HOME/results/gc1.jsonl "$@" 2>&1 | cut -c1-600 >> $OUT/drive.log; }
-# PROFILE=1: sample the server for 2 minutes while the graph builds under the burst (perf.data in the run directory).
-if [ "${PROFILE:-0}" = 1 ]; then ( until grep -q '"building":true' <(curl -s localhost:$PORT/_blowfish/v1/status | tr -d ' ') 2>/dev/null; do sleep 2; done
-  sudo perf record -F 199 -g -p $PID -o $OUT/perf.data -- sleep 120 > $OUT/perf.log 2>&1 ) & fi
+# PROFILE=1 (the default): sample the server for 2 minutes while the first pass builds under the burst (perf.data in the run
+# directory), starting 150 s after the build began, past the source read, the encode, and the one-bit codes.
+if [ "${PROFILE:-1}" = 1 ]; then ( until grep -q '"building":true' <(curl -s localhost:$PORT/_blowfish/v1/status | tr -d ' ') 2>/dev/null; do sleep 2; done
+  sleep 150; sudo perf record -F 199 -g -p $PID -o $OUT/perf.data -- sleep 120 > $OUT/perf.log 2>&1 ) & fi
 run --phase during --heat
 run --phase steady --wait-graph
 { grep -E "^(VmHWM|VmRSS)" /proc/$PID/status; curl -s localhost:$PORT/metrics | grep -E "^blowfish_graph_memory_bytes"; grep -h "calibration replayed" $OUT/serve.log | cut -c1-300; } > $OUT/final.txt

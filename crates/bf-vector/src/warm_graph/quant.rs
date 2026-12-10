@@ -183,16 +183,18 @@ impl Codes {
             let row =
                 |id: u32| &self.values[id as usize * self.dims..(id as usize + 1) * self.dims];
             let mine = row(a);
-            for (ids, out) in ids.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            let (groups, _) = ids.as_chunks::<4>();
+            let (outs, _) = out.as_chunks_mut::<4>();
+            for (ids, out) in groups.iter().zip(outs) {
                 // SAFETY: dotprod was detected, and every row has `dims` (at most 4,096) values.
                 let dots = unsafe {
                     dot4_neon(mine, [row(ids[0]), row(ids[1]), row(ids[2]), row(ids[3])])
                 };
-                for ((o, &id), dot) in out.iter_mut().zip(ids).zip(dots) {
+                for ((o, &id), dot) in out.iter_mut().zip(ids.iter()).zip(dots) {
                     *o = self.distance_of(a, id, dot);
                 }
             }
-            done = ids.len() / 4 * 4;
+            done = groups.len() * 4;
         }
         for (o, &id) in out[done..].iter_mut().zip(&ids[done..]) {
             *o = self.between(a, id);
