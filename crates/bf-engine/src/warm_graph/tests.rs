@@ -5350,8 +5350,12 @@ fn replay_ivf_answers_are_kept_per_snapshot_and_reduced_to_ids_and_distances() {
         manifest_seq: 1,
     };
     let pair = || Arc::new((Compact::of(&answer(&[1, 2])), Compact::of(&answer(&[1, 2]))));
-    let mut kept = ReplayAnswers::default();
+    let mut kept = ReplayAnswers {
+        holders: 1,
+        ..Default::default()
+    };
     assert!(kept.get(&stamp(1), 7).is_none());
+    kept.start(&stamp(1), 0);
     kept.put(&stamp(1), 7, pair());
     assert!(kept.get(&stamp(1), 7).is_some());
     assert!(kept.get(&stamp(1), 8).is_none(), "another query");
@@ -5382,7 +5386,7 @@ fn replay_ivf_answers_are_kept_per_snapshot_and_reduced_to_ids_and_distances() {
     );
     assert!(kept.answers.is_empty());
     for query in 0..REPLAY_ANSWERS as u64 + 10 {
-        kept.put(&stamp(2), 100 + query, pair());
+        kept.put(&stamp(3), 100 + query, pair());
     }
     assert!(kept.answers.len() <= REPLAY_ANSWERS, "bounded");
     let banked = |v: Vec<f32>, k: usize| BankedQuery {
@@ -5449,7 +5453,11 @@ fn replay_answers_are_byte_capped_charged_and_freed() {
         seq: 1,
         manifest_seq: 1,
     };
-    let mut kept = ReplayAnswers::default();
+    let mut kept = ReplayAnswers {
+        holders: 1,
+        ..Default::default()
+    };
+    kept.start(&stamp, 0);
     for q in 0..REPLAY_ANSWERS as u64 {
         kept.put(&stamp, q, Arc::new((wide(100), wide(100))));
     }
@@ -7374,4 +7382,79 @@ fn kept_replay_answers_go_with_their_last_holder() {
     assert!(cache.replay_ivf.lock().unwrap().contains_key(&key));
     drop(later);
     assert!(cache.replay_ivf.lock().unwrap().is_empty());
+}
+
+/// Round TU1b: a verification runs while the foreground is on the graph, so it paces like a walk;
+/// only a first pass's graph, which does not serve yet, runs flat out.
+#[test]
+fn only_a_replay_of_a_graph_that_does_not_serve_runs_unpaced() {
+    // (A `Verify` needs a built entry; `paces` matches every mode, so it cannot be skipped by
+    // adding one, and the loaded replay tests drive a verification through the pacing path.)
+    assert!(paces(&Replay::Walk));
+    assert!(!paces(&Replay::Fresh));
+}
+
+/// Round TU1b: a replay never holds more permits than plans it runs, never more than the
+/// semaphore has, and never queues for the extra ones (so a foreground query waiting behind it
+/// is not held up while permits sit idle).
+#[tokio::test]
+async fn a_replay_takes_the_permits_that_are_free_and_never_queues_for_more() {
+    let queries = Arc::new(tokio::sync::Semaphore::new(2));
+    let (permit, held) = take_permits(&queries, 3).await.unwrap();
+    assert_eq!(held, 2, "two permits exist");
+    drop(permit);
+    assert_eq!(queries.available_permits(), 2);
+    let queries = Arc::new(tokio::sync::Semaphore::new(1));
+    assert_eq!(take_permits(&queries, 3).await.unwrap().1, 1);
+    // Three permits, two taken by the foreground: the replay gets the one that is free at once.
+    let queries = Arc::new(tokio::sync::Semaphore::new(3));
+    let _foreground = queries.clone().acquire_many_owned(2).await.unwrap();
+    let (_permit, held) = tokio::time::timeout(Duration::from_secs(5), take_permits(&queries, 3))
+        .await
+        .expect("must not wait for permits that are not free")
+        .unwrap();
+    assert_eq!(held, 1);
+    assert_eq!(queries.available_permits(), 0);
+    // One kept answer needs one permit.
+    let queries = Arc::new(tokio::sync::Semaphore::new(8));
+    assert_eq!(take_permits(&queries, 1).await.unwrap().1, 1);
+}
+
+/// Round TU1b: the warm-up stops when the snapshot's answers belong to another stamp, or when a
+/// replay (a second holder) has started; and an answer put with no holder is not kept.
+#[test]
+fn the_warm_up_stops_for_a_newer_snapshot_or_a_replay_and_no_holder_keeps_nothing() {
+    let stamp = |seq: u64| ReplayStamp {
+        namespace: "ns".into(),
+        generation: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+        attribute: "vector".into(),
+        seq,
+        manifest_seq: 1,
+    };
+    let pair = || Arc::new((Compact(vec![]), Compact(vec![])));
+    let mut kept = ReplayAnswers::default();
+    kept.reset(&stamp(1), 0);
+    kept.put(&stamp(1), 1, pair());
+    assert!(
+        kept.answers.is_empty() && kept.charge.is_none(),
+        "no holder: nothing is kept (or charged)"
+    );
+    kept.holders = 1;
+    assert!(!kept.warm_up_done(&stamp(1)));
+    kept.put(&stamp(1), 1, pair());
+    assert!(kept.get(&stamp(1), 1).is_some());
+    // A replay of a newer snapshot reset the answers: the warm-up's stamp is stale, and its put
+    // must not wipe the replay's.
+    kept.reset(&stamp(2), 0);
+    kept.put(&stamp(2), 5, pair());
+    assert!(kept.warm_up_done(&stamp(1)));
+    kept.put(&stamp(1), 6, pair());
+    assert!(
+        kept.get(&stamp(2), 5).is_some(),
+        "the replay's answers stay"
+    );
+    assert!(kept.get(&stamp(1), 6).is_none());
+    // A replay holding too: the warm-up leaves the bank to it.
+    kept.holders = 2;
+    assert!(kept.warm_up_done(&stamp(2)));
 }
