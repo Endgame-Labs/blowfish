@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.167] - 2026-12-10
+
 ### Changed
 
 - `Fuzzy` filters verify candidates 1.5 to 3 times faster end to end, with identical results. The verifier no longer fills a dynamic-programming table for every query character on every text character. It prepares the query once (case folded, with a bit mask per character), checks each text with bit-parallel matching (Myers, in Hyyrö's blocked form for queries over 64 characters), and, for ASCII text, first looks for the query's `distance + 1` pieces, of which one must survive intact within `distance` edits, and runs the bit-parallel scan only on windows around those hits. On 600-byte passages the verifier fell from 7.7 to 16.6 µs per row to 0.6 to 2.1 µs. Semantics are unchanged: Unicode lowercasing as before, plain Levenshtein distance counting scalar values, and the same work limit. No setting. Round FZ1 in [docs/benchmarks.md](docs/benchmarks.md).
@@ -1204,7 +1206,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.166...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.167...HEAD
+[0.1.167]: https://github.com/endgame-labs/blowfish/compare/v0.1.166...v0.1.167
 [0.1.166]: https://github.com/endgame-labs/blowfish/compare/v0.1.165...v0.1.166
 [0.1.165]: https://github.com/endgame-labs/blowfish/compare/v0.1.164...v0.1.165
 [0.1.164]: https://github.com/endgame-labs/blowfish/compare/v0.1.163...v0.1.164

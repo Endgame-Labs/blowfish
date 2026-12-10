@@ -36594,3 +36594,94 @@ The coordinator's review found that an `RRF` leg ranked by an attribute order (`
 - **Also:** a missing winner in the by-ID read is now a `debug_assert`; legs whose names differ only by `id` use the fast path.
 - **Tests:** `legs_that_read_columns_see_every_candidate_whatever_is_projected` compares seven leg sets (order with ANN, order with BM25, descending order with BM25 and ANN, `Sum` with an `Attribute` term, `Sum` with a filter term, multi-vector with BM25, multi-vector with order) across seven projections (none, `id`, other names, with and without the key, `true`) and two limits against `query_exhaustive`, over indexed segments plus a tail with a delete. It fails without the fix on the first case.
 - **Measurement:** not re-run. The measured shape (BM25 plus ANN, `title` and `text`) reads no ranking column, so `merge_legs` returns `None` and the hot path is byte-for-byte the one measured; the 1.53 times stands.
+
+## Round VR1 — Hold resident f16 vectors as f16, not as base64 f32
+
+**Design** (written before the code; results follow in the next section).
+
+**Where resident rows live.** `NamespaceState.docs` is an `imbl::OrdMap<Id, Arc<Document>>`, and a `Document` is a JSON
+`Map<String, Value>`. Rows enter it in exactly two places: `NamespaceState::apply_owned` (a committed batch, or a WAL
+entry replayed after a restart or read from the tail) and `apply_filtered` (a write's evaluation copy). Before this
+round, every f16 vector sat in a row as `Value::String` of **base64 of f32 values** (2,048 bytes for 384 dimensions, 1,536
+of them payload), though its values were already rounded to f16 and so needed only 768. The WAL's encoding 2 already
+writes those vectors as f16 base64 on disk, then `decode` expanded them back to f32 base64 in memory.
+
+**The representation.** A row holds an f16 attribute's vector as `~` plus base64 of its f16 values (1,025 bytes for 384
+dimensions; 768 of payload). `~` is not in the base64 alphabet, so the form needs no schema to read and cannot collide
+with the wire form. It is a `Value::String`, so `Document` and every generic row operation (clone, patch, compare) are
+unchanged; a raw 768-byte buffer would need a new `Value` variant or a new `Document` type touching all 224 uses of
+`.docs`, which is the larger change this round did not take. It saves 0.5 of the f32 string against 0.625 for raw
+bytes. f32 attributes keep their f32 base64 string (a 25% saving was not worth a second form).
+
+**Where the conversion happens, once each.**
+
+| Boundary | What it does |
+|---|---|
+| Write admission, `normalize_document` | Decode, check dimensions, round to f16, and write the resident string directly (the f32 string is never built for an f16 attribute). |
+| `apply_owned` (replay of an older WAL entry, whose JSON holds f32 base64) | `make_resident`: convert an f16 attribute's f32 string when every value is exactly an f16, and leave it alone otherwise, so a stored value never changes. |
+| WAL encode (`to_json`, `json_len`) | Encoding 2 writes the f16 payload as it is (it is already packed). Encoding 1, and every size count, use the f32 form, expanded only when an entry holds a resident string. The bytes written, the encoding chosen (the 64 KiB cutoff), and the sizes are identical to before. |
+| WAL decode, encoding 2 | Keeps the packed string and adds the prefix, with no expansion. |
+
+**How readers get it.** `bf_types::decode_vector` stays the strict wire decoder (a client that sends `~...` still gets
+"invalid base64 vector"). Readers of stored rows call `decode_stored_vector`, which accepts the resident form and any
+f32 form (rows from segments, or from old entries). It needs no schema. These readers changed: exact and tail scans
+(`tail.rs`, three sites), tail and candidate distance (`indexed.rs`), segment build packing (`segment.rs`), query hydration and
+`$dist` (`query.rs`, `highlight.rs`), and the recall sampler (which expands to a wire vector). There is no second decode
+path left on stored rows.
+
+**Sizes that must not move.** Segment boundaries (`build_segments`), a namespace's `approx_logical_bytes`, and the
+highlight work cap were measured on the f32 JSON of each row. They now call `bf_types::document_json_len`, which counts
+the f32 form, so segments cut at the same rows and the metadata reports the same bytes.
+
+**Verdict: built and tested, but it misses the bar.** The resident rows are 1.34 times smaller, as IW1 estimated, but the
+burst's peak RSS falls only 1.04 times (peak live heap 1.11 times), against the 1.25 times bar. The peak is set earlier
+than IW1 inferred, by the queued bodies plus the three admitted requests, and by allocator retention. Nothing else moved:
+responses, errors, the WAL's bytes, and the size counts are identical to main.
+
+**What shipped in the branch** (two commits: the code, then this section). All of it is in place and green, and it can ship
+if Kyle wants the steady-state saving on its own: `bf_types::resident` (the form, `decode_stored_vector`,
+`document_json_len`), the WAL packing and sizes in `bf-wal`, and the conversion and reader changes in `bf-engine`.
+No setting, no env var, no on-disk or WAL format change, and no wire change.
+
+**Setup.** Release builds of main (`5dcf6ef`) and the branch on this 8-vCPU VM, run alone. A local file store, indexing off,
+`max_unindexed_bytes` of 1 GiB, sixteen clients each sending one 50,777,483-byte write (24,500 rows of 384-d base64 f32, an
+f16 schema, cosine) to its own namespace, and one 1-row write every 200 ms during the burst. Three interleaved pairs
+(main, branch, branch, main, main, branch). The driver read `VmHWM`, and jemalloc's `allocated` through `/metrics` every 30 ms.
+
+| Arm | Peak RSS (`VmHWM`, MiB) | Peak live heap (MiB) | Live heap after the last ack (MiB) | Last ack (s) | 429 retries |
+|---|---|---|---|---|---|
+| Main | 1,597 / 1,559 / 1,529 | 1,441 / 1,431 / 1,448 | 1,138 / 1,138 / 1,139 | 3.54 to 3.77 | 0 |
+| Branch | 1,463 / 1,553 / 1,488 | 1,278 / 1,326 / 1,305 | 852 / 852 / 851 | 3.39 to 3.85 | 0 |
+| Ratio of means | **1.04×** | 1.11× | **1.34×** | parity | parity |
+
+(Three earlier main and branch pairs, run while I was adding the sampler, gave 1.08, 1.01, and 1.13 times on peak RSS.)
+
+- **The resident saving is real.** After every ack, the branch holds 286 MiB less (17.9 MiB per namespace), within 10% of
+  IW1's estimate of 25 MiB at 68 MiB per namespace, because a row's map node and `id` also stay resident.
+- **The peak is not the resident rows.** In the branch run whose sampler recorded it, the live heap peaked at 0.7 s
+  (1,276 MiB), when the sixteen bodies are queued (16 × 48 MiB) and the first three requests parse. Resident rows are small
+  then, so the new form cannot lower it. The branch's peak RSS sat 183 to 227 MiB above its peak live heap (main's, 81 to
+  156 MiB), from freed request memory that jemalloc keeps. That is why RSS fell less than the live heap did.
+- **The in-flight rows do shrink**, since they are normalized into the resident form at admission (IW1's stage table puts
+  the rows at 65 MiB per 48 MiB request, so roughly 32 MiB less each; I did not measure it separately), which fits the 1.11 times
+  in peak live heap.
+- **Parity.** The rows a warm query returns (`include_attributes: ["vector"]`, 10 rows over a 24,500-row tail) hash
+  identically on main and the branch. The small-write p50 on an idle server was 2.3, 3.3, and 2.3 ms on main and 7.8, 2.5, and
+  2.7 ms on the branch (the 7.8 ms did not repeat; two earlier branch runs gave 2.1 and 2.4 ms), and during the burst 26, 42, and
+  38 ms on main against 34, 44, and 42 ms (5 to 6 samples per run, too few to separate). The NQ hybrid store check was **not run**: its
+  rows are indexed and its unindexed tail is empty, so the change cannot reach it, and the bar failed first.
+- **Behavior is identical to main.** The six tests in `crates/bf-engine/tests/resident_vectors.rs` (f16 and f32,
+  float-array and base64 input, `vector_encoding` float and base64, restart replay, replay after indexing, an older WAL
+  entry with f32 strings, unrounded legacy f32 values, patches, errors, and `approx_logical_bytes`) pass on main's code and the
+  branch's. WAL bytes for the same rows are identical for resident and f32-form entries (encodings 1 and 2).
+
+**What would reach the bar** (not tried): the early peak, which is the queued bodies and the in-flight set (IW1's and SI1's
+subject), plus arena retention. Together with this change, dropping the parsed request after normalization (a conflicting
+slot would redo from the prepared rows) and avoiding `apply`'s batch clone would take the in-flight set down by about
+the same 30 to 50 MiB per request again. A 1.25 times drop in RSS needs the early peak below about 1,250 MiB.
+
+**Options.** (1) Merge only this docs section and leave the code on the branch. (2) Merge the code too: it lowers the
+steady resident memory of every f16 namespace's unindexed tail by about a quarter with no behavior change, but does not meet
+the burst bar. (3) Add the in-flight reductions above in a follow-up round, which could reach it.
+
+Scratch (driver, binaries, the main worktree) was deleted with `.scratch/`.
