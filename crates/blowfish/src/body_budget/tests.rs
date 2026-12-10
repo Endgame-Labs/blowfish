@@ -163,13 +163,105 @@ async fn a_stalled_upload_holds_no_reserve() {
     );
     assert!(poll!(&mut stalled).is_pending());
     assert_eq!(budget.permits.available_permits(), budget.capacity);
+    // Small writes have their own read-ahead pool, so the stalled upload cannot hold them.
     assert_eq!(
-        send_write(&app, "oversized", payload(BUDGET as usize + 1))
+        send_write(&app, "small", payload(128)).await.status(),
+        StatusCode::OK
+    );
+    assert!(poll!(&mut stalled).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_big_upload_gives_up_its_unread_bytes_after_the_lease() {
+    let (app, budget) = server().await;
+    let prefix = Ok::<_, Infallible>(Bytes::from_static(b"{"));
+    let body = Body::from_stream(stream::iter([prefix]).chain(stream::pending()));
+    let mut stalled = pin!(
+        app.clone().oneshot(
+            write("stalled")
+                .header("content-length", BUDGET)
+                .body(body)
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut stalled).is_pending());
+    assert_eq!(budget.large_pool.available_permits(), 0);
+    // A second big write waits at the sender: its body is not polled while the pool is empty.
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = polled.clone();
+    let frames = stream::once(async move {
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, Infallible>(Bytes::from(payload(BUDGET as usize + 1)))
+    });
+    let mut waiting = pin!(
+        app.clone().oneshot(
+            write("waiting")
+                .header("content-length", BUDGET + 1)
+                .body(Body::from_stream(frames))
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut waiting).is_pending());
+    assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    // The stalled sender gives its whole charge back when its lease runs out.
+    let response = timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            r = &mut waiting => r,
+            _ = &mut stalled => unreachable!("the stalled upload never finishes"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.unwrap().status(), StatusCode::OK);
+    assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn read_ahead_bytes_are_returned_once_the_body_holds_its_reserve() {
+    let (app, budget) = server().await;
+    assert_eq!(
+        send_write(&app, "pool", payload(BUDGET as usize + 1))
             .await
             .status(),
         StatusCode::OK
     );
-    assert!(poll!(&mut stalled).is_pending());
+    assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
+    assert_eq!(budget.small_pool.available_permits(), budget.pool_capacity);
+    assert_eq!(budget.permits.available_permits(), budget.capacity);
+}
+
+#[tokio::test]
+async fn a_body_bigger_than_the_pool_still_makes_progress_and_queued_bodies_wait_unread() {
+    // Four bodies, each bigger than the whole pool, queue behind a held reserve. Only the first
+    // is read: the others are not polled until it hands back its read-ahead bytes.
+    let (app, budget) = server().await;
+    let held = hold(&budget, budget.capacity);
+    let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut requests = Vec::new();
+    for client in 0..4 {
+        let seen = polled.clone();
+        let size = budget.pool_capacity * UNIT * 2;
+        let frames = stream::once(async move {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, Infallible>(Bytes::from(payload(size)))
+        });
+        requests.push(Box::pin(
+            app.clone().oneshot(
+                write(&format!("queued-{client}"))
+                    .header("content-length", size)
+                    .body(Body::from_stream(frames))
+                    .unwrap(),
+            ),
+        ));
+    }
+    let mut all = pin!(join_all(requests));
+    assert!(poll!(&mut all).is_pending());
+    assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(held);
+    for response in timeout(PROGRESS, all).await.unwrap() {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+    assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
