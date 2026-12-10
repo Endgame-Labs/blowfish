@@ -36985,3 +36985,28 @@ Warm zero-candidate at 40,000 rows is 0.1 to 0.3 ms against 1,400 to 1,900 ms (o
 - **Weighing off the async thread.** `get_value_weighed` computes the weight in the `on_worker` closure with the decode, so the walk over every entry runs on a worker and not on the async thread.
 
 Budget re-check: the charge is about 1.56 KB per 600-byte row (40,000 rows hold 62 MB; 150,000 about 233 MB). A single entry is admitted while it is at most the general budget (about 1.5 GiB on the 4 GiB default), so an index stops fitting at about 1.0 million rows of this shape. A segment is capped at 200,000 rows by default, so one segment's trigram index (at most about 310 MB) always fits. Re-run of `trigram_scale` after TG1b (release, loaded VM): 40,000 rows, zero-candidate filter 596 ms cold, then 0.2, 0.1, 0.2 ms warm; rare 77 ms then 7 to 10 ms; 150,000 rows 2,290 ms cold, then 0.4 to 3.2 ms warm.
+
+
+## Round TA1: the indexer's text statistics count in parallel, once per term (1.33 times faster to indexed, 20 percent less CPU; the bar of 1.25 times is met)
+
+**Question (from PB1).** PB1 found that the NQ text-only load's time to indexed is set by the indexer's statistics update, not by postings building: `text::adjust` tokenized every document a second time on one blocking thread and updated the namespace's document-frequency `BTreeMap` once per token, and `indexer::adjust` serialized every document with `serde_json` (to size it) on the same thread. Bar: at least 1.25 times faster to indexed, at most 10 percent more peak RSS, and identical BM25 results.
+
+**Profile.** In a traced run of main on the shared VM (`BF_TRACE_STAGES`), the big flush pass spent 134 of its 217 s in `idx builds`, which joins the flush segments, the compaction output, and the tail's text statistics, each started beside the others. The statistics job is one `spawn_blocking` over the whole flush, so the pass takes as long as the slower of it and the segment builds, and the single-threaded statistics job was the slower one once PB1 had made the postings builder fast. I did not time its tokenizing, `BTreeMap` updates, and `serde_json` sizing separately: the fix removes all three from the serial path at once.
+
+**Change.** `text::adjust_batch` replaces the per-document loop. Documents go through the rayon pool in tasks of 256: each is tokenized once, its distinct terms are sorted and deduplicated, and a task counts into its own hash map. The task maps merge pairwise (the smaller into the larger), and the namespace's ordered map is touched once per distinct term, in sorted order, instead of once per token. The `serde_json` sizing runs on the pool too. The single-document `adjust` is now a batch of one, so there is one implementation. Counts are sums and removal saturates at zero, which commutes with summing, so the result equals applying the documents one at a time: a test keeps the old function as an oracle and checks it on 1,500 generated documents (strings, arrays, nulls, missing fields, stemming) for an add, a partial removal, a second add, and removals past zero. No format change, no setting, and the constant (256 documents per task) is a task size, not a tunable.
+
+**Setup.** An `m7gd.2xlarge` (8 Graviton3 cores, 32 GB, local NVMe; on-demand, about 0.8 hours), main at v0.1.168. The binaries were built on the instance from one tree, copied right after each build, and their build times checked. `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity) against a release server on a local file store, one run at a time, interleaved base, TA1, and stack, three rounds. "Stack" is TA1 plus PB1's parallel-by-term postings builder (`pb1-prototype.patch`, not committed). CPU is the server's user plus system time, and instructions come from `perf stat -p`.
+
+| Arm | Indexed (s) | CPU-s | Instructions (1e12) | Peak RSS (MB) |
+|---|---:|---:|---:|---:|
+| main | 106.5, 110.8, 106.0 (mean 107.8) | 347.7, 355.5, 337.2 (346.8) | 1.88, 1.92, 1.77 (1.86) | 5,421, 5,364, 5,404 |
+| TA1 | 80.5, 80.7, 82.7 (mean 81.3) | 276.4, 274.9, 282.6 (278.0) | 1.54, 1.54, 1.55 (1.54) | 5,259, 5,254, 5,300 |
+| TA1 plus PB1 | 40.6, 41.3, 41.6 (mean 41.2) | 191.7, 190.6, 192.9 (191.8) | 1.07, 1.07, 1.08 (1.08) | 5,134, 5,108, 5,167 |
+
+TA1 alone is **1.33 times** faster to indexed, with 20 percent fewer CPU-seconds, 17 percent fewer instructions, and 2 percent less peak RSS. Stacked on PB1's builder, it is **2.62 times** faster, with 45 percent fewer CPU-seconds. Each change alone is held back by the other: PB1 alone gave 1.05 times because the statistics job was the critical path, and TA1 alone is now bound by the serial postings builds (the stretches with two busy cores). The coordinator holds PB1's patch.
+
+**Identical results.** 300 NQ test queries, each as a two-field `Sum` of BM25, a `text`-only BM25, and a `title`-only BM25 (limit 20, 18,000 rows): the SHA-256 of the ordered ids and scores is the same for main, TA1, and the stack (`a59e6e0c...c83d`).
+
+**Hybrid load (vectors plus text), once each.** Time to indexed is set by the 1,024-d vector upload (about 147 to 152 s of the load), so TA1 alone is within noise of main: main 159.3 s, 630 CPU-s, 3,866 MB, 4.11e12 instructions; TA1 163.8 s, 589 CPU-s, 3,823 MB, 3.87e12; stack 97.3 s, 514 CPU-s, 3,807 MB, 3.50e12. No regression.
+
+**Verdict.** The bar is met (1.33 against 1.25 times, RSS down, results identical), so the TA1 change ships. The stack with PB1's builder is a further 1.97 times on this load; I did not include that patch in the commit. Cost: one `m7gd.2xlarge` for about 0.8 hours (about 0.5 dollars), terminated, with its key pair, security group, and volumes deleted.
