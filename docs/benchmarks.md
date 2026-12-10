@@ -33090,7 +33090,7 @@ The first run matches SF7g's 1,493 MiB on EC2 to within 3%.
 | **RSS peak** | **1,424 MiB** | **0 MiB** | **144 MiB** |
 
 RSS keeps rising as the queue drains. The peak comes after every body has been dequeued, when the three admitted
-requests (each charged about 330 MiB) hold their parsed rows, normalized columns, and WAL buffers. Raw bodies are
+requests (each charged about 290 MiB) hold their parsed rows, normalized columns, and WAL buffers. Raw bodies are
 769 MiB (52% of the peak RSS) only at the moment the queue is fullest, and RSS is 1,143 MiB then, 280 MiB below the peak.
 
 **Why packing during upload cannot reach the bar.** Moving base64 f32 to packed f16 cuts waiting bytes by 62.5%, which would
@@ -33099,7 +33099,7 @@ three live bodies, saving about 90 MiB, so peak RSS would go from about 1,444 to
 the 1.15× kill line. A streaming parser would also add the hard parts (schema races, identical errors for
 truncated base64, wrong dimensions, NaN, and mixed f32 and f16) for a gain the measurement rules out.
 
-**Where the peak could be cut instead** (not tried here): the in-flight working set (about 330 MiB per 48 MiB
+**Where the peak could be cut instead** (not tried here): the in-flight working set (about 290 MiB charged per 48 MiB
 request, mostly parsed rows, normalized columns, and WAL buffers) and the fixed charge's fit to it. Those belong
 in a separate round.
 
