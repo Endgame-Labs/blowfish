@@ -33105,6 +33105,68 @@ in a separate round.
 
 Scratch (driver, probe logs) was deleted with `.scratch/`.
 
+## Round IW1 — Shrink a write's in-flight working set
+
+**Verdict: killed at the measurement gate. Nothing ships.** The in-flight working set is not what sets the SF7g burst's
+peak. After every write is acknowledged, the server still holds **1,133 MiB** of live heap: the sixteen namespaces'
+resident rows, about 68 MiB each. The burst's peak RSS is 1,490 to 1,510 MiB, so the in-flight transient is only
+about 360 MiB of it. Even a working set of zero would lower the peak by 1.31×, and three 48 MiB bodies alone
+put the floor near 1.17×, against the 1.3× bar. The one change tried, streaming the WAL encode, lowered the peak RSS
+by 5 to 9%.
+
+**Setup.** Release build of main (`ced7ba6`) on this 8-vCPU VM, run alone: a local file store, indexing off, a 1 GiB
+reserve, and sixteen clients each sending one 50,445,625-byte write (24,500 rows of 384-d base64 f32, f16 schema, cosine)
+to its own namespace. The profile read jemalloc's `allocated` every 4 ms and at each stage boundary, using a temporary
+probe that was reverted. The idle server holds 16 MiB.
+
+**One 48 MiB request, live heap above idle, by stage:**
+
+| Stage | Live after | Held by |
+|---|---:|---|
+| Body received | 48 MiB | the body |
+| Parsed (peak, body still held) | 112 MiB | body 48 plus parsed request 64 |
+| Body dropped | 56 MiB | parsed request: 24,500 id and vector strings plus maps |
+| Expanded and normalized rows | 121 MiB | request 56 plus rows 65; the row's vector string is a second 2,048-byte copy |
+| WAL: packed vectors | 151 MiB | a list of 24,500 packed strings (+30 MiB) |
+| WAL: JSON text | 191 MiB | one `Vec` grown to the JSON (+40 MiB) |
+| WAL: compress (**peak**) | **211 MiB** | JSON, packed strings, zstd's worst-case output buffer, and a copy to prepend the version byte |
+| After the slot commits | 64 MiB | the rows, now in the namespace state |
+
+The peak is 4.4 times the body, under the 6 times the admission charge allows (about 290 MiB per request). Alive together
+at the peak that needn't be: the packed strings and the JSON (70 MiB), and the parsed request (56 MiB), which the commit
+keeps only so a conflicting slot can redo the write.
+
+**What the burst holds.**
+
+| Moment | Live heap |
+|---|---:|
+| Bodies queued, none admitted | about 900 MiB |
+| Peak RSS (`VmHWM`, four runs) | 1,490 to 1,510 MiB |
+| After the last acknowledgment (small-write phase) | 1,133 MiB |
+
+Each write's rows stay in its namespace's state after the commit, as a 2,048-byte string plus a map node per row. With
+indexing on, the peak is the same (1,438 MiB in one run), because the indexer's own buffers fill the same room.
+
+**What was tried.** Streaming the WAL encode: pack each vector as it is written, and write the JSON straight into a
+zstd encoder with its length declared up front, so neither the packed strings nor the JSON text exist whole. It removes
+about 70 MiB from the per-request peak. Release builds, the same burst, two interleaved pairs:
+
+| Build | Peak RSS | Time to last ack |
+|---|---:|---:|
+| Main | 1,496 and 1,499 MiB | 4.17 and 4.81 s |
+| Streamed WAL | 1,426 and 1,368 MiB | 4.60 and 5.32 s |
+
+That is 1.05 to 1.10 times less, inside the run-to-run noise on time. Its frames matched one-shot compression byte for
+byte up to about 130 KB of JSON, and past a few MB they decoded to the same JSON but differed by a few bytes (zstd's
+streaming and one-shot encoders choose different matches), so it also fails the byte-identical bar.
+
+**What would reach it.** The resident row, not the write in flight: an f16 vector held as 768 bytes instead of a
+2,048-byte base64 f32 string would take about 25 MiB off each 68 MiB namespace, 400 MiB off this burst (1.37 times
+lower). That changes how every reader decodes a stored vector, with no schema at hand to tell f16 from f32 in
+`decode_vector`, so it is a separate round with its own design, not a tweak to the write path.
+
+Scratch (driver, probe logs, binaries) was deleted with `.scratch/`.
+
 ## Round IG2 — Does a larger bulk-load flush pay now that tail scans are cheap?
 
 **Verdict: no. Measured, nothing coded.** Flushing later does not cut the bytes written, and the one way to flush much
