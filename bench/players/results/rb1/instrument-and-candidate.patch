@@ -1,0 +1,91 @@
+diff --git a/crates/bf-storage/src/cache.rs b/crates/bf-storage/src/cache.rs
+index 2c90056..126255a 100644
+--- a/crates/bf-storage/src/cache.rs
++++ b/crates/bf-storage/src/cache.rs
+@@ -170,6 +170,20 @@ struct BlockKey {
+     /// Length of an exact range cached whole (its start is `index`), or 0 for a block.
+     span: u64,
+ }
++impl BlockKey {
++    /// The kind of block, for the per-class gauges.
++    fn class(&self) -> &'static str {
++        if self.span > 0 {
++            "exact"
++        } else if self.small == 0 {
++            "full"
++        } else if (self.small as usize) < SPARSE_BLOCK_BYTES {
++            "rows"
++        } else {
++            "sparse"
++        }
++    }
++}
+ /// RAM an entry of the memory tier holds beyond its payload: the key, the `Bytes` handle, and
+ /// moka's per-entry bookkeeping (about six words: the table slot, the entry's reference count,
+ /// and the links of the access and write-order queues). At 2 KiB blocks this is about 7 percent.
+@@ -654,9 +668,11 @@ impl RangeCache {
+             .weigher(|_: &BlockKey, value: &Bytes| {
+                 (value.len() as u64 + MEMORY_ENTRY_OVERHEAD).min(u32::MAX as u64) as u32
+             })
+-            .eviction_listener(|_, value: Bytes, cause| {
++            .eviction_listener(|key: std::sync::Arc<BlockKey>, value: Bytes, cause| {
+                 metrics::gauge!("blowfish_cache_bytes", "tier" => "memory")
+                     .decrement(value.len() as f64);
++                metrics::gauge!("blowfish_cache_class_bytes", "block" => key.class())
++                    .decrement(value.len() as f64);
+                 if cause == moka::notification::RemovalCause::Size {
+                     metrics::counter!("blowfish_cache_evictions_total", "tier" => "memory")
+                         .increment(1);
+@@ -757,7 +773,7 @@ impl RangeCache {
+         }
+         for task in tasks {
+             for (i, bytes) in task.await.unwrap_or_default() {
+-                if admit {
++                if admit && self.admits_memory(&wanted[i].0) {
+                     self.insert_memory(wanted[i].0.clone(), bytes.clone());
+                 }
+                 found[i] = Some((bytes, Tier::Disk));
+@@ -840,12 +856,20 @@ impl RangeCache {
+             }
+         });
+     }
++    /// Whether a block may enter the memory tier. A row-sized block (a rerank's vector row) is read
++    /// about once, so with a disk tier it lives there and the OS page cache holds the hot ones, which
++    /// the kernel can reclaim; without one, memory is the only tier and takes it.
++    fn admits_memory(&self, key: &BlockKey) -> bool {
++        self.disk.is_none() || key.class() != "rows"
++    }
+     fn insert_memory(&self, key: BlockKey, value: Bytes) {
+         if value.len() as u64 > self.config.memory_bytes || self.config.memory_bytes == 0 {
+             return;
+         }
+         // The planner and single-flight reservations guarantee one insertion per block.
+         metrics::gauge!("blowfish_cache_bytes", "tier" => "memory").increment(value.len() as f64);
++        metrics::gauge!("blowfish_cache_class_bytes", "block" => key.class())
++            .increment(value.len() as f64);
+         self.memory.insert(key, value);
+     }
+ }
+@@ -1411,6 +1435,13 @@ impl RangeReader {
+         }
+         stats.record_many(Tier::Memory, memory, memory_blocks);
+         stats.record_many(Tier::Disk, disk, disk_blocks);
++        {
++            let class = wanted.first().map_or("full", |(k, _)| k.class());
++            let misses = unresolved.len() as u64;
++            metrics::counter!("blowfish_cache_class_blocks_total", "block" => class, "result" => "memory").increment(memory_blocks);
++            metrics::counter!("blowfish_cache_class_blocks_total", "block" => class, "result" => "disk").increment(disk_blocks);
++            metrics::counter!("blowfish_cache_class_blocks_total", "block" => class, "result" => "miss").increment(misses);
++        }
+         // Serialize only the reservation of missing blocks, not network or disk I/O. The
+         // re-check under the lock closes races with fetches that finished since the lookup.
+         // A batch that the caches answered whole never takes the lock: it is one lock for the
+@@ -1497,7 +1528,7 @@ impl RangeReader {
+                         if spilling {
+                             spill.push((cache.disk_key(&key), value.clone()));
+                         }
+-                        if admit {
++                        if admit && cache.admits_memory(&key) {
+                             cache.insert_memory(key, value.clone());
+                         }
+                         values.push(value);
