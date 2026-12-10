@@ -644,3 +644,136 @@ mod queued {
         assert_eq!(budget.permits.available_permits(), budget.capacity);
     }
 }
+
+/// HTTP/2 (h2c with prior knowledge): a large upload that sits on the read-ahead pool pauses
+/// its own stream, and a small write on the same connection still completes.
+mod http2 {
+    use super::*;
+    use axum::http::Request as HttpRequest;
+    use h2::client::{self, SendRequest};
+
+    /// Send `data` on a stream, waiting for flow-control capacity as needed.
+    async fn push(stream: &mut h2::SendStream<Bytes>, mut data: Bytes, end: bool) {
+        while !data.is_empty() {
+            stream.reserve_capacity(data.len());
+            let granted = std::future::poll_fn(|cx| stream.poll_capacity(cx))
+                .await
+                .expect("stream open")
+                .unwrap();
+            stream
+                .send_data(data.split_to(granted.min(data.len())), false)
+                .unwrap();
+        }
+        if end {
+            stream.send_data(Bytes::new(), true).unwrap();
+        }
+    }
+
+    async fn start(
+        send: &mut SendRequest<Bytes>,
+        namespace: &str,
+        length: usize,
+    ) -> (h2::client::ResponseFuture, h2::SendStream<Bytes>) {
+        let request = HttpRequest::post(format!("http://localhost/v2/namespaces/{namespace}"))
+            .header("content-type", "application/json")
+            .header("content-length", length)
+            .body(())
+            .unwrap();
+        send.clone().ready().await.unwrap();
+        send.send_request(request, false).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_paused_big_upload_does_not_hold_up_a_small_write_on_the_same_connection() {
+        let (app, budget) = server().await;
+        let (address, stop, serving) = listen(app).await;
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let (mut send, connection) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(connection);
+        let big = 4 * budget.pool_capacity * UNIT;
+
+        // Stream A: a big upload that sends part of its body and then stalls, holding the pool.
+        let (a_response, mut a_stream) = start(&mut send, "a", big).await;
+        let body = Bytes::from(payload(big));
+        push(&mut a_stream, body.slice(..4096), false).await;
+        until(|| budget.large_pool.available_permits() == 0).await;
+
+        // Stream B: a second big upload, sent in full. It queues for the pool and is not read.
+        let (b_response, mut b_stream) = start(&mut send, "b", big).await;
+        let b_body = body.clone();
+        let b_sender = tokio::spawn(async move { push(&mut b_stream, b_body, true).await });
+
+        // Stream C: a small write on the same connection completes while A holds the pool.
+        let (c_response, mut c_stream) = start(&mut send, "c", 128).await;
+        push(&mut c_stream, Bytes::from(payload(128)), true).await;
+        let c = timeout(PROGRESS, c_response)
+            .await
+            .expect("a small write on the same connection must not wait for the pool")
+            .unwrap();
+        assert_eq!(c.status(), StatusCode::OK);
+
+        // B is still waiting for the pool, because A has not finished.
+        let mut b_response = pin!(b_response);
+        assert!(
+            timeout(Duration::from_millis(300), &mut b_response)
+                .await
+                .is_err()
+        );
+
+        // A finishes, gives the pool back, and then B is read and both complete.
+        push(&mut a_stream, body.slice(4096..), true).await;
+        let a = timeout(PROGRESS, a_response).await.unwrap().unwrap();
+        assert_eq!(a.status(), StatusCode::OK);
+        let b = timeout(PROGRESS, b_response).await.unwrap().unwrap();
+        assert_eq!(b.status(), StatusCode::OK);
+        b_sender.await.unwrap();
+        let _ = stop.send(());
+        serving.await.unwrap();
+    }
+
+    /// Several big uploads queue on the pool with their stream windows full. The connection window
+    /// (hyper's default is 5 MiB) is then spent on unread bytes, and a small write on the same
+    /// connection cannot send its body until the stalled holder's lease ends (6 s) and the queued uploads are read.
+    #[tokio::test]
+    async fn paused_uploads_that_fill_the_connection_window_delay_a_small_write_by_the_lease() {
+        let (app, budget) = server_with_limit(16 << 20).await;
+        let (address, stop, serving) = listen(app).await;
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let (mut send, connection) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(connection);
+        let big = 8 << 20;
+        let body = Bytes::from(payload(big));
+        let (a_response, mut a_stream) = start(&mut send, "a", big).await;
+        push(&mut a_stream, body.slice(..4096), false).await;
+        until(|| budget.large_pool.available_permits() == 0).await;
+        let mut senders = Vec::new();
+        let mut responses = Vec::new();
+        for name in ["b", "c", "d"] {
+            let (response, mut stream) = start(&mut send, name, big).await;
+            let body = body.clone();
+            senders.push(tokio::spawn(
+                async move { push(&mut stream, body, true).await },
+            ));
+            responses.push(response);
+        }
+        sleep(Duration::from_millis(500)).await;
+        let started = std::time::Instant::now();
+        let (small_response, mut small_stream) = start(&mut send, "small", 128).await;
+        push(&mut small_stream, Bytes::from(payload(128)), true).await;
+        let small = timeout(READ_AHEAD_LEASE + PROGRESS, small_response)
+            .await
+            .expect("the small write must finish once the stalled holder's lease ends")
+            .unwrap();
+        assert_eq!(small.status(), StatusCode::OK);
+        let waited = started.elapsed();
+        println!("small write waited {waited:?}");
+        // The stall is the stalled holder's lease, and no longer.
+        assert!(
+            waited > Duration::from_secs(1),
+            "the window was not full: {waited:?}"
+        );
+        drop((a_response, a_stream, responses, senders));
+        let _ = stop.send(());
+        serving.abort();
+    }
+}

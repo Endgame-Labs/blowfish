@@ -551,6 +551,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures",
+ "h2",
  "http-body-util",
  "humantime",
  "libc",

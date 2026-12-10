@@ -50,6 +50,7 @@ local-models-native = ["bf-models/local-models-native"]
 async-trait = "=0.1.92"
 object_store = "=0.14.2"
 flate2 = "1.1.9"
+h2 = "0.4.20"
 futures = "=0.3.34"
 tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }

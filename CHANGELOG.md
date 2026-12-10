@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A small write completes sooner while large uploads are in flight. The server used to read every upload as fast as the sender sent it, so on a burst of sixteen 50 MB writes a 1 KiB write waited up to 1.7 to 2.6 s behind their socket reads. The server now holds a bounded pool of read-ahead bytes (an eighth of the write reserve, 128 MiB for the default 1 GiB), and an upload that finds it full is not read, so TCP (or the HTTP/2 stream window) pushes back on the sender. Bodies of at most 4 MiB draw on a pool of their own, and a sender that holds its read-ahead for 6 s without finishing gives it back, so a slow upload cannot keep a fast one waiting. Over six interleaved burst pairs the worst 1 KiB write during the burst fell from a median of 2.1 s to 0.7 s (3.4 times; 2.6 to 6.3 times in single pairs), with no retries and the same peak RSS (0.99 times). Single-writer throughput is unchanged (10 MB bodies 0.98 times at the median). Uploads still hold no write permit while they upload. One limit: with three or more big uploads queued behind a stalled sender on one HTTP/2 (h2c) connection, a small write on that connection can wait for the 6 s lease. No setting. Rounds BB1 and BB1b in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.168] - 2026-12-10
 
 ### Changed

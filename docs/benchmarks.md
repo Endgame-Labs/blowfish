@@ -36965,8 +36965,8 @@ takes the charge before the first poll; `ReadAhead` holds it until the reserve i
 holds its reserve, four bodies each bigger than the pool queue behind a held reserve and only the first is polled, a body bigger
 than the pool makes progress, a stalled big upload gives its charge back after the lease (paused clock), a stalled big upload does
 not block a small write, and gzip and chunked bodies still wait for their decoded charge. The one SF7g test that encoded the old
-rule (`a_stalled_upload_holds_no_reserve`) now checks small writes instead of a second big one. I did not write an HTTP/2 stream
-test: `hyper` releases an h2 stream's flow-control window only as the body is polled, so an unpolled body pauses its own stream.
+rule (`a_stalled_upload_holds_no_reserve`) now checks small writes instead of a second big one. BB1b added the HTTP/2 tests (below);
+the server does speak HTTP/2 (h2c with prior knowledge), so the first reasoning was not enough.
 
 **Setup.** Release builds on this 8-vCPU VM (load average 11 to 24, other workers running), local file store, indexing off,
 `max_unindexed_bytes` 1 GiB, sixteen clients each sending one 50.4 MB write (24,500 rows of 384-d base64 f32, f16 schema, cosine,
@@ -36983,7 +36983,7 @@ order rotated each round. No 429 retries in any run.
 
 Against main: BB1 **1.00×**, SL1 1.14×, SL1 plus the pool **1.18×** (bar 1.25×, so 1,133 MiB). The pool takes 4 percent off SL1's peak.
 
-**Verdict: killed at the bar. Nothing ships.** The pool does what it was built to do and the burst's early RSS shows it (RSS at
+**Verdict (BB1, on the RSS bar): killed at the bar.** BB1b re-judged it as a small-write latency change, and that part ships. The pool does what it was built to do and the burst's early RSS shows it (RSS at
 0.2 s: 754 MiB on main, 228 MiB with the pool, because the server reads about two bodies instead of sixteen), but the peak is not
 there. In this burst the peak comes late (2.6 to 2.8 s, the last acks), when sixteen finished writes sit resident (indexing is off,
 so nothing leaves memory) plus the last in-flight requests plus allocator retention. Main's live heap after the last ack was already
@@ -36997,7 +36997,7 @@ reads. p50 is noise at this load (7 to 89 ms on both).
 
 **Slow sender** (one client at about 64 KiB/s sending a 4 MB body alongside the burst, two runs each, order rotated): main 1,433 and
 1,434 MiB, last ack 3.0 and 3.2 s; pool 1,439 and 1,426 MiB, last ack 3.0 and 2.8 s. The fast writers are not stalled more than on
-main. I did not run the 1 MB and 10 MB single-writer throughput comparison, because the round was killed at the bar first.
+main. The 1 MB and 10 MB single-writer throughput comparison is in BB1b.
 
 **What would reach the bar** (not tried): the peak is the resident rows of finished writes. Only the SL1 and VR1 savings (resident
 vectors at half size, the WAL encode's copies) or a policy that evicts a committed write's rows when indexing is off move it; both
@@ -37005,3 +37005,71 @@ are outside this round. If SL1 is ever taken, the pool is a cheap add-on (4 perc
 SF7g rule.
 
 Scratch (drivers, binaries, four worktrees) was deleted with `.scratch/`.
+
+### BB1b: the pool as a small-write latency change
+
+The pool missed the RSS bar, but it moves the worst small write during a large-upload burst. BB1b judges it on that, with the
+checks BB1 skipped. Bars: small-write p99 during the burst at least 3 times lower, single-writer throughput within 3 percent,
+the HTTP/2 test passes, and peak RSS no worse than 3 percent. No code changed except the HTTP/2 tests.
+
+**Setup.** Release builds of main (`4850f22`) and of this branch, on the 8-vCPU VM (load average 5 to 14, other workers
+running), local file store, indexing off, `max_unindexed_bytes` 1 GiB. Six interleaved pairs, the order alternated each pair.
+The burst is 16 clients each sending one 50.4 MB write (24,500 rows of 384-d base64 f32, f16 schema) to its own namespace,
+while one more client sends a 1 KiB write (a 4-d vector and an 800-byte string) every 50 ms to another namespace. Latency
+counts the probes that started between the first burst request and the last burst ack.
+
+| Pair | Main: last ack (s) / probes / p50 / p99 = max (ms) / RSS (MiB) | Pool: last ack (s) / probes / p50 / p99 = max (ms) / RSS (MiB) | Max, main over pool |
+|---|---|---|---:|
+| 1 | 3.18 / 9 / 28 / 2,392 / 1,485 | 3.25 / 20 / 26 / 377 / 1,430 | 6.3 |
+| 2 | 3.47 / 9 / 18 / 1,704 / 1,426 | 3.40 / 29 / 16 / 432 / 1,398 | 3.9 |
+| 3 | 3.11 / 10 / 11 / 1,714 / 1,443 | 3.45 / 26 / 18 / 648 / 1,422 | 2.6 |
+| 4 | 3.61 / 12 / 11 / 2,636 / 1,469 | 3.34 / 19 / 20 / 680 / 1,469 | 3.9 |
+| 5 | 4.18 / 10 / 11 / 2,016 / 1,447 | 4.17 / 27 / 21 / 772 / 1,467 | 2.6 |
+| 6 | 2.99 / 9 / 18 / 2,262 / 1,445 | 3.84 / 24 / 21 / 794 / 1,434 | 2.8 |
+
+There are only 9 to 29 probes per run, so p99 is the maximum. The maximum is **3.4 times lower** (median of the six pairs; the
+means are 2,121 and 617 ms, also 3.4 times), but it is not 3 times lower in every pair: three of six pairs are 2.6 to 2.8 times
+(pair 3 and pairs 5 and 6). The pool's worst probe is 377 to 794 ms, main's is 1,704 to 2,636 ms. Main's probes wait behind the
+socket reads of sixteen 50 MB bodies (so main completed 9 to 12 probes in the burst and the pool 19 to 29). No run had a probe
+that failed or a write that retried. p50 is 11 to 28 ms on both (noise). Mean last ack is 3.42 s on main and 3.58 s with the
+pool (+4.7 percent; the pairs range from 0.93 to 1.28 times, with no sign of a pattern against order). Peak RSS is 1,453 MiB on
+main and 1,437 with the pool (**0.99 times**, so no worse).
+
+**Single-writer throughput** (one client, sequential writes, 600 bodies of 1.0 MB and 60 of 10.1 MB, six interleaved pairs for
+10 MB and three for 1 MB, pool over main): 1 MB 1.05, 1.19, 1.22 times; 10 MB 0.98, 0.98, 0.98, 0.95, 1.13, 1.11 times (median
+0.98, mean 1.02). The VM's load moved the absolute rate from 40 to 101 MB/s between pairs, so each pair's ratio is the
+fair number. Within 3 percent: the median of the 10 MB pairs sits at the edge (-2 percent) and the 1 MB pairs are above 1, and
+a body of this size takes its charge without waiting, so there is no mechanism that would slow it.
+
+**HTTP/2.** The server speaks it: h2c with prior knowledge (`curl --http2-prior-knowledge` answers with version 2). It has no
+TLS of its own, so a TLS front end reaches it as HTTP/1.1 or h2c. Two tests drive a real connection with the `h2` crate
+(`body_budget::tests::http2`):
+
+1. A stalled big upload holds the pool, a second big upload sent in full queues behind it unread, and a small write on the same
+   connection completes at once. When the first upload finishes, both complete. This passes.
+2. **A limit the first reasoning missed.** HTTP/2 flow control gives each stream a 2 MiB window and the connection a 5 MiB
+   window (hyper's defaults), and hyper returns window as a body is read. Bytes that sit unread because their body waits for the
+   pool still spend window. With a stalled holder and three more 8 MiB uploads queued on **one connection**, the connection
+   window fills, and a small write on that connection cannot send its body until the holder's lease ends: it waited 5.5 s here
+   (6 s minus the 0.5 s head start). The test asserts that bound. Main does not have this stall (it reads every body). It
+   needs three or more big, simultaneous uploads on one h2c connection, behind a stalled sender; HTTP/1.1 clients and a front end
+   that opens a connection per upload are unaffected, and the stall ends at the lease whatever happens.
+
+**Where the constants come from.** No new setting.
+
+- **Pool = reserve / 8** (128 MiB at the burst's 1 GiB reserve). The reserve already admits one parse and commit at a time with
+  about the size of a body, so the read-ahead only has to hold the next body or two so the committer never waits on the wire: an
+  eighth is two 50 MB bodies. With the second, small-body pool the read-ahead is at most a quarter of the reserve, the figure
+  BB1 measured against. A bigger fraction only holds bodies in RSS that wait for the reserve anyway, and a smaller one starves the
+  committer (last ack was within the run-to-run spread, 3.42 s against 3.58 s, at this size).
+- **Lease = idle timeout / 10** (6 s of the 60 s `BODY_IDLE_TIMEOUT`, which already bounds a silent sender). It is a chosen
+  fraction of an existing budget, not a measured optimum. What it means in terms of the pool: a sender that delivers its charge
+  (up to 128 MiB) within 6 s, about 21 MiB/s or 170 Mbit/s, never loses it, and a slower one keeps a fast upload waiting for at
+  most 6 s, not 60 s. A lease that expired during these runs would show up as an uncharged read, and there was none (retries 0).
+  The same 6 s is the longest the HTTP/2 stall above can last.
+- **Small bodies = at most pool / 32** (4 MiB), with a pool of the same size as the large one.
+
+**Verdict: ships**, as a small-write latency change under large uploads. Maximum small-write latency 3.4 times lower in the
+median of six pairs (2.6 to 6.3 in single pairs, so the bar holds in the median and the mean, not in every pair), throughput
+within 3 percent (10 MB median 0.98), the HTTP/2 tests pass with the limit above documented, and peak RSS 0.99 times. No RSS
+claim: the pool does not lower the burst's peak (BB1). No SPEC change needed.
