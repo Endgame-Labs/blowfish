@@ -90,14 +90,11 @@ async fn serve_connections(
                         .initial_connection_window_size(H2_CONNECTION_WINDOW);
                     let connection = builder.serve_connection(TokioIo::new(io), service);
                     let mut connection = std::pin::pin!(connection);
-                    loop {
-                        tokio::select! {
-                            _ = connection.as_mut() => break,
-                            () = async { let _ = closing.wait_for(|value| *value).await; } => {
-                                connection.as_mut().graceful_shutdown();
-                                let _ = connection.as_mut().await;
-                                break;
-                            }
+                    tokio::select! {
+                        _ = connection.as_mut() => {}
+                        () = async { let _ = closing.wait_for(|value| *value).await; } => {
+                            connection.as_mut().graceful_shutdown();
+                            let _ = connection.as_mut().await;
                         }
                     }
                 });
