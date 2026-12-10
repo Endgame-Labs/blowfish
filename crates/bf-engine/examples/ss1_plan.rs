@@ -31,8 +31,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let dir = Directory::decode(&store.get_range(&tier.dir.key, 0..tier.dir.size).await?)?;
     let raw = std::fs::read(&a[3])?;
     let qs: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     let rows: usize = dir.entries().iter().map(|e| e.rows as usize).sum();
     let n = dir.entries().len();
