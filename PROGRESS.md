@@ -4,6 +4,8 @@ Newest first. Each entry says what works now and how it was checked.
 
 ## 2026-12-10
 
+- **v0.1.168: the warm graph is usable 55 percent sooner under load (TU1, TU1b).** Under a 16-client burst on the 2.68M-row NQ store, the median time to a usable graph fell from 851 to 384 s, and the first 20 minutes served 4.21 M queries instead of 2.33 M at the same recall (0.9829). The calibration's IVF reference answers are computed while the first pass builds, the build no longer rests on contended cores (that rest constant is gone, derived to zero), and verification replays stay paced without queueing for several query permits. Checked by EC2 loaded pairs and the full workspace tests.
+
 - **v0.1.167: faster fuzzy filters (FZ1).** `Fuzzy` filters verify candidates with bit-parallel matching (Myers, blocked past 64 characters) behind a pigeonhole prefilter for ASCII text, so fuzzy-filtered queries run 1.5 to 2.9 times faster end to end with identical results. Same Unicode case folding, distance, and work limit; no setting.
 
 ## 2026-12-09
