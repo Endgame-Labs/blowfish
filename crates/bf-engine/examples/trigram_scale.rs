@@ -1,0 +1,125 @@
+//! Fuzzy filter cost against namespace size: builds ROWS passages of about 600 bytes from docs/*.md, indexes them, and times zero-candidate, rare, and common fuzzy queries (filter-only and with BM25), with each repeat a distinct query so the filter cache never answers. Usage: trigram_scale ROWS
+use bf_engine::{Engine, EngineConfig};
+use bf_storage::{Storage, StorageConfig};
+use serde_json::json;
+use std::time::Instant;
+
+fn live() -> i64 {
+    bf_alloc::stats().map_or(0, |s| s.allocated as i64)
+}
+#[tokio::main]
+async fn main() {
+    let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
+    let mut text = String::new();
+    for e in std::fs::read_dir("docs").unwrap().flatten() {
+        if e.path().extension().is_some_and(|x| x == "md") {
+            text.push_str(&std::fs::read_to_string(e.path()).unwrap());
+        }
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let e = Engine::with_config(
+        Storage::open(&StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+        EngineConfig {
+            indexing: false,
+            ..Default::default()
+        },
+    );
+    let mut done = 0;
+    while done < n {
+        let mut rows = vec![];
+        for i in done..(done + 5000).min(n) {
+            let mut s = String::new();
+            while s.len() < 600 {
+                let w = words[(next() % words.len() as u64) as usize];
+                s.push_str(w);
+                s.push(' ');
+            }
+            rows.push(json!({"id": i, "t": s, "g": i % 8}));
+        }
+        done += rows.len();
+        e.write("ns", serde_json::from_value(json!({"schema":{"t":{"type":"string","fuzzy":true,"full_text_search":true}},"upsert_rows":rows})).unwrap()).await.unwrap();
+    }
+    let t0 = Instant::now();
+    e.index_namespace("ns", true).await.unwrap();
+    eprintln!("indexed {n} rows in {:?}", t0.elapsed());
+    for f in e
+        .storage()
+        .list("ns/ns/segments/")
+        .await
+        .unwrap()
+        .iter()
+        .filter(|f| f.key.contains("trigram."))
+    {
+        eprintln!("trigram file {} size {}", f.key, f.size);
+    }
+    let params = json!({"max_edit_distance":[{"min_query_chars":3,"distance":0},{"min_query_chars":6,"distance":1}],"case_sensitive":false});
+    let before = live();
+    let cases = [
+        ("zero", "qzxjvkwpmbqzx"),
+        ("rare", "turbopufer"),
+        ("common", "segmentation"),
+    ];
+    for (name, q) in cases {
+        for mode in ["filter", "bm25"] {
+            let rank = if mode == "filter" {
+                json!(["id", "asc"])
+            } else {
+                json!(["t", "BM25", "segment index"])
+            };
+            let mut times = vec![];
+            let mut count = 0;
+            for k in 0..4 {
+                let mut qq: Vec<char> = q.chars().collect();
+                if k > 0 {
+                    let l = qq.len();
+                    qq[l - 1] = (b'a' + k as u8 * 3) as char;
+                }
+                let qq: String = qq.into_iter().collect();
+                let qq = if mode == "bm25" { format!("{qq}!") } else { qq };
+                let req = json!({"rank_by":rank,"top_k":10,"filters":["t","Fuzzy",qq,params]});
+                let t = Instant::now();
+                let r = e
+                    .query("ns", serde_json::from_value(req).unwrap())
+                    .await
+                    .unwrap();
+                if k == 0 && name == "zero" && mode == "filter" {
+                    eprintln!("live heap delta after first query: {}", live() - before);
+                }
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+                count = serde_json::to_value(&r).unwrap()["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len();
+            }
+            eprintln!(
+                "{name:7} {mode:7} rows={count:3} ms: {}",
+                times
+                    .iter()
+                    .map(|t| format!("{t:8.1}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
+    }
+    let _ = e;
+    eprintln!(
+        "VmHWM: {}",
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("VmHWM"))
+            .unwrap()
+    );
+}

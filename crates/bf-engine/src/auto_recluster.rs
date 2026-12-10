@@ -1278,9 +1278,15 @@ impl Engine {
         }
         // Beside a base build, a delta takes half the memory (the base sized its slabs first).
         let beside = kind == Kind::Delta && BASE_RUNNING.load(Ordering::Acquire);
-        let Some(max_slab_rows) = slab_rows(self, beside) else {
-            defer(ns, "memory", None);
-            return Ok(None);
+        let max_slab_rows = match slab_rows(self, beside) {
+            Some(rows) => rows,
+            // Foreground `repack` drives its own rebuild even when the background budget is tight
+            // (for example, while an index pass runs in the same process).
+            None if drive => MIN_SLAB_ROWS,
+            None => {
+                defer(ns, "memory", None);
+                return Ok(None);
+            }
         };
         let scratch = scratch_dir(self);
         let need = (spill_bytes(&manifest, &target.segments, attr) as f64 * DISK_MARGIN) as u64;

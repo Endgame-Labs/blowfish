@@ -1095,6 +1095,58 @@ mod tests {
         }
     }
 
+    /// A foreground `repack` that falls back to a base rebuild still finishes when `slab_rows`
+    /// has no background room (for example, while an index pass runs in the same process).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_repack_rebuild_runs_under_tight_background_budget() {
+        let store = memory_store().await;
+        let e = Engine::with_config(
+            store.clone(),
+            EngineConfig {
+                indexing: false,
+                recall_sample_rate: 0.0,
+                retention: Duration::ZERO,
+                decoded_cache_bytes: bf_alloc::memory_limit_bytes(),
+                ..Default::default()
+            },
+        );
+        for batch in 0..2 {
+            let docs: Vec<_> = (batch * 3000..(batch + 1) * 3000)
+                .map(|id| json!({"id": id, "vector": vector(id)}))
+                .collect();
+            write(
+                &e,
+                "t",
+                json!({"distance_metric": "euclidean_squared",
+                    "schema": {"vector": {"type": "[64]f16", "ann": true}},
+                    "upsert_rows": docs}),
+            )
+            .await;
+        }
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
+        std::fs::create_dir_all(&parent).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("slab-repack-")
+            .tempdir_in(parent)
+            .unwrap();
+        e.recluster(
+            "t",
+            &ReclusterOptions {
+                attribute: "vector".into(),
+                cells: 1,
+                cluster_rows: 60,
+                max_slab_rows: 6000,
+                scratch: scratch.path().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        write(&e, "t", deleted(10, 3)).await;
+        assert!(auto_recluster::slab_rows(&e, false).is_none());
+        let report = e.repack("t", "vector").await.unwrap();
+        assert_eq!(report.rows_after, 4200);
+    }
+
     async fn memory_store() -> Storage {
         Storage::open(&StorageConfig {
             url: "memory://".into(),
