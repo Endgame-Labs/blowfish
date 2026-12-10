@@ -36061,3 +36061,44 @@ Build CPU and build wall are the clean signals (base 1,152 to 1,207 s and 641 to
 ### Reproduce
 
 In process (idle machine): `crates/bf-vector/examples/g41_build.rs` (`PLAN="1.0:96,1.2:24" BUILD_THREADS=6`), with the fixture's `data/`. Under the burst: `bench/players/gc1_arm.sh NAME TAG` per binary on a box set up like RG1's (`PROFILE=1` is the default and records a 2-minute `perf record` of the server, starting 150 s into the build), then `python3 bench/players/gc1_report.py bench/players/results/gc1/gc1.jsonl bench/players/results/gc1/peaks.txt`. The in-process logs of the ablation are in `bench/players/results/gc1/inproc/`. Build the two arms in **separate target directories** (or touch the sources): one shared directory reused the first arm's `bf-vector`.
+
+## Round IC1: synchronous compaction is not what bounds ingest (kill test failed; nothing built)
+
+**Verdict: fail, 1.00 times with compaction skipped (the bar was 1.35, the stop line 1.15). Nothing ships.** A bulk load never compacts: `tier()` returns no merge while a load is
+under way and the namespace holds fewer than `defer_compaction_segments` (1,024) segments, and a full 2.68M-row NQ load makes about 23 segments. Neon's idea (compaction in the
+indexer loop serializes flush and backpressure release) holds only past 1,024 segments, which is about 45M rows on this machine, and this test did not reach it.
+
+**Setup.** One on-demand c7gd.2xlarge (8 vCPU, 16 GB, local NVMe), main at `77092f2` (v0.1.166), release build, default settings, a fresh `file://` store on NVMe per arm, server and
+`bench/nq/load.py --vectors-only` on the same box (5,000-row batches, four in flight, 2,681,468 rows of `[1024]f16`), `BF_TRACE_STAGES=1`, `/metrics` every 5 s, OS caches dropped
+before each arm. The skip arm needs no patch: `BF_DEFER_COMPACTION_SEGMENTS=1000000` is the existing setting, so all arms are one binary (no second target dir). A third arm
+forces compaction during the load (`BF_DEFER_COMPACTION_SEGMENTS=1`) as an upper bound on what compaction can cost.
+
+| Arm | Load wall (s) | Docs/s | Indexed (s) | Server CPU (s) | Segment build (s, summed) | Compaction passes | 429 retries |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| main 1 | 50 | 55,091 | 54 | 282 | 39.7 | 0 | 0 |
+| main 2 | 50 | about 55,000 | 54 | 290 | 39.5 | 2 | 0 |
+| skip compaction 1 | 50 | about 55,000 | 53 | 287 | 39.4 | 2 (see below) | 0 |
+| skip compaction 2 | 50 | about 55,000 | 53 | 284 | 39.8 | 0 | 1 |
+| forced compaction 1 | 56 | about 48,000 | 60 | 316 | 54.7 | 6 | 0 |
+| forced compaction 2 | 56 | about 48,000 | 63 | 330 | 58.7 | 10 | 0 |
+
+- **Skip against main: 1.00 times** on docs/s (50 s both) and 1.02 times on time to indexed. The two or so compaction passes that show up in some default and skip arms are
+  forced end-of-load passes (they bypass the deferral), after the loader has finished; they do not hold back the writes.
+- **Upper bound.** Even compaction forced to run during the load costs only 1.12 times in load wall and 1.12 to 1.17 times in time to indexed. The most skipping could ever have
+  bought here is 1.12, below the 1.15 stop line, and the default already skips it.
+- **There was no backpressure to measure.** The loader saw no 429s in five of six arms (one in a skip arm). The indexer keeps up at this rate: 23 passes, each 1.6 s or less.
+- **What bounds this load: the box.** The 8 vCPUs run at 68 percent user, 10 system, and 20 idle, with the Python loader on the same machine. Server CPU is about 285 CPU-seconds
+  (5.2 cores). The per-group WAL stages sum to 28.4 s serialize, 39.7 s zstd compress, and 11.1 s payload put over 537 groups (they overlap across four writers), and segment builds
+  sum to 39.7 s (k-means and RaBitQ, per IG1). Object-store traffic: 5.6 GB of puts.
+
+**The premise's numbers do not describe this workload.** The 4,501 and 4,891 docs/s in the brief are the 10M and 100M Wikipedia loads, with text and older builds (see Iteration 16
+and the 100M section). The same NQ vectors-only load now takes 50 s for 2.68M rows. I did not load text (the fixture bucket holds only `corpus.f16`, not the NQ passages), so the BM25
+text-statistics merge was not in this run. That does not change the verdict on compaction (it is gated by segment count either way), but a text load is slower than 55,000 docs/s.
+
+**Not tested, so not ruled out.** Compaction past 1,024 segments (about 45M rows here, in the 100M run's second half), where the rate did fall from 6,400 to 2,000 docs/s over the
+last 5M rows. That decline was never profiled (the 100M section says so). If Kyle wants the decoupled compactor looked at, the test is a 100M load with the 1,024 limit crossed early
+(a smaller `BF_DEFER_COMPACTION_SEGMENTS`, say 64, on a 20M load), compared against the same load with deferral off. The cheaper first step there is to look at what the
+indexer pass spends after the limit: the 100M run's late-load slowdown also coincides with directory, statistics, and manifest rewrites that grow with the namespace
+(Iteration 16, "Not done").
+
+**Cost.** One c7gd.2xlarge for about 0.5 hours (about $0.40). Everything is terminated (instance, key pair, security group); no S3 prefix was written (the fixture was only read).
