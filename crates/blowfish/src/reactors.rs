@@ -46,6 +46,70 @@ async fn dispatch(
     }
 }
 
+/// HTTP/2 streams one connection may have open (hyper's default, stated so the windows below
+/// derive from it).
+const H2_MAX_STREAMS: u32 = 200;
+/// HTTP/2 flow-control window of one stream, which is the most that a stream whose body is not
+/// being read (queued on the read-ahead pool) buffers. A quarter of a MiB keeps a single upload
+/// fast on a LAN (it only needs a window per round trip) while a queued stream stays cheap.
+const H2_STREAM_WINDOW: u32 = 256 * 1024;
+/// The connection window is every stream's window together. Streams that are not being read can
+/// then never exhaust it, so a small write on the same connection always has credit to send its
+/// body. Worst case, a connection buffers `H2_MAX_STREAMS * H2_STREAM_WINDOW` = 50 MiB of unread
+/// bytes, and only a peer that fills 200 streams reaches it; the bodies main would hold for the
+/// same 200 uploads are whole requests, up to the request limit each.
+const H2_CONNECTION_WINDOW: u32 = H2_MAX_STREAMS * H2_STREAM_WINDOW;
+
+/// Accept connections and serve `app` on each (HTTP/1.1, or HTTP/2 with prior knowledge) until
+/// `shutdown` resolves, then let the connections in flight finish. Dropping the future drops them.
+async fn serve_connections(
+    mut listener: Connections,
+    app: Router,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto::Builder,
+        service::TowerToHyperService,
+    };
+    let (closing, _) = watch::channel(false);
+    let mut connections = tokio::task::JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            (io, _peer) = listener.accept() => {
+                let service = TowerToHyperService::new(app.clone());
+                let mut closing = closing.subscribe();
+                connections.spawn(async move {
+                    let mut builder = Builder::new(TokioExecutor::new());
+                    builder
+                        .http2()
+                        .max_concurrent_streams(H2_MAX_STREAMS)
+                        .initial_stream_window_size(H2_STREAM_WINDOW)
+                        .initial_connection_window_size(H2_CONNECTION_WINDOW);
+                    let connection = builder.serve_connection(TokioIo::new(io), service);
+                    let mut connection = std::pin::pin!(connection);
+                    loop {
+                        tokio::select! {
+                            _ = connection.as_mut() => break,
+                            () = async { let _ = closing.wait_for(|value| *value).await; } => {
+                                connection.as_mut().graceful_shutdown();
+                                let _ = connection.as_mut().await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+    let _ = closing.send(true);
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
 struct Connections {
     incoming: mpsc::Receiver<(std::net::TcpStream, SocketAddr)>,
     address: SocketAddr,
@@ -211,10 +275,13 @@ async fn serve_count(
                 let result = runtime.and_then(|runtime| {
                     let (result, drained) =
                         runtime.block_on(bf_engine::on_query_reactor(io_runtime, async move {
-                            let serving = axum::serve(Connections { incoming, address }, app)
-                                .with_graceful_shutdown(async move {
+                            let serving = serve_connections(
+                                Connections { incoming, address },
+                                app,
+                                async move {
                                     let _ = stopped.wait_for(|value| *value).await;
-                                });
+                                },
+                            );
                             // Past the caller's deadline, drop the connections and their requests
                             // instead of draining them.
                             let result = tokio::select! {

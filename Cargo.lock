@@ -555,6 +555,7 @@ dependencies = [
  "h2",
  "http-body-util",
  "humantime",
+ "hyper-util",
  "libc",
  "memchr",
  "metrics",

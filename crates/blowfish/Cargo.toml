@@ -21,6 +21,7 @@ humantime = "=2.4.0"
 memchr = "=2.8.3"
 mime = "0.3.18"
 axum = "0.8.9"
+hyper-util = { version = "0.1.21", features = ["server-auto", "tokio", "service"] }
 bf-engine = { path = "../bf-engine" }
 bf-models = { path = "../bf-models" }
 bf-storage = { path = "../bf-storage" }

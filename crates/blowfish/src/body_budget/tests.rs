@@ -731,11 +731,11 @@ mod http2 {
         serving.await.unwrap();
     }
 
-    /// Several big uploads queue on the pool with their stream windows full. The connection window
-    /// (hyper's default is 5 MiB) is then spent on unread bytes, and a small write on the same
-    /// connection cannot send its body until the stalled holder's lease ends (6 s) and the queued uploads are read.
+    /// Several big uploads queue on the pool with their stream windows full. Their unread bytes
+    /// cannot spend the whole connection window, so a small write on the same connection still
+    /// sends its body and completes promptly, well before the stalled holder's lease ends.
     #[tokio::test]
-    async fn paused_uploads_that_fill_the_connection_window_delay_a_small_write_by_the_lease() {
+    async fn stalled_big_uploads_on_one_connection_do_not_delay_a_small_write() {
         let (app, budget) = server_with_limit(16 << 20).await;
         let (address, stop, serving) = listen(app).await;
         let tcp = TcpStream::connect(address).await.unwrap();
@@ -748,7 +748,7 @@ mod http2 {
         until(|| budget.large_pool.available_permits() == 0).await;
         let mut senders = Vec::new();
         let mut responses = Vec::new();
-        for name in ["b", "c", "d"] {
+        for name in ["b", "c", "d", "e", "f"] {
             let (response, mut stream) = start(&mut send, name, big).await;
             let body = body.clone();
             senders.push(tokio::spawn(
@@ -760,18 +760,13 @@ mod http2 {
         let started = std::time::Instant::now();
         let (small_response, mut small_stream) = start(&mut send, "small", 128).await;
         push(&mut small_stream, Bytes::from(payload(128)), true).await;
-        let small = timeout(READ_AHEAD_LEASE + PROGRESS, small_response)
+        let small = timeout(Duration::from_secs(1), small_response)
             .await
-            .expect("the small write must finish once the stalled holder's lease ends")
+            .expect("the small write must not wait for stalled uploads")
             .unwrap();
         assert_eq!(small.status(), StatusCode::OK);
         let waited = started.elapsed();
-        println!("small write waited {waited:?}");
-        // The stall is the stalled holder's lease, and no longer.
-        assert!(
-            waited > Duration::from_secs(1),
-            "the window was not full: {waited:?}"
-        );
+        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
         drop((a_response, a_stream, responses, senders));
         let _ = stop.send(());
         serving.abort();
