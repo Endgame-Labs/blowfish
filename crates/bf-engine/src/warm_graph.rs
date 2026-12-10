@@ -1831,6 +1831,20 @@ impl Cache {
                     }
                     return;
                 };
+                // The IVF answers the first replay would compute while the foreground waits on the
+                // slow path are computed now, a plan at a time, while the first pass builds, and
+                // kept until this build's last replay ends (Round TU1).
+                let _answers = ReplayAnswersGuard::new(
+                    engine.0.hot_graph.clone(),
+                    (ns.clone(), attribute.clone()),
+                );
+                let warming = tokio::spawn(warm_references(
+                    engine.clone(),
+                    ns.clone(),
+                    key.clone(),
+                    state.clone(),
+                    cancel.clone(),
+                ));
                 let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<Entry>>();
                 let build = engine.construct_hot_graph(
                     &ns,
@@ -1859,6 +1873,7 @@ impl Cache {
                         }
                     }
                 };
+                warming.abort();
                 if let Ok(Some(entry)) = &result
                     && !cancel.cancelled()
                 {
@@ -2169,6 +2184,103 @@ fn install_first_pass(
     });
     Some(entry)
 }
+/// Compute the replay's IVF answers (the IVF plan and the plan at twice the probes) for the banked
+/// queries while a graph builds (Round TU1). They depend on the snapshot and the query alone, never
+/// on a graph or an effort, so the first replay of the first pass's graph, which is the critical path
+/// to a usable graph under a burst (86 s for 858 samples, 59 s of it these two plans, against 10 ms a
+/// sample idle), finds them kept instead of computing them at the foreground's pace. The CPU is the
+/// replay's own, moved earlier: one plan at a time under one query permit. It ends with the bank, a
+/// replaced snapshot, or when the build task aborts it.
+async fn warm_references(
+    engine: Engine,
+    ns: String,
+    key: Key,
+    state: NamespaceState,
+    cancel: HotCancellation,
+) {
+    let config = engine.0.config.clone();
+    if config.recall_sample_rate <= 0.0 {
+        return;
+    }
+    let cache = engine.0.hot_graph.clone();
+    let bank = cache.banked(&ns, &key.attribute, key.generation);
+    if bank.len() < 32 {
+        return;
+    }
+    let state = engine
+        .snapshot(&ns, &bf_types::Consistency::Strong)
+        .await
+        .ok()
+        .map_or(state, |(state, _)| state);
+    if state.created_at != key.generation {
+        return;
+    }
+    let stamp = ReplayStamp {
+        namespace: ns.clone(),
+        generation: key.generation,
+        attribute: key.attribute.clone(),
+        seq: state.seq,
+        manifest_seq: state.manifest_seq,
+    };
+    let answers_key = (ns.clone(), key.attribute.clone());
+    cache
+        .replay_ivf
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(answers_key.clone())
+        .or_default()
+        .start(&stamp, 0);
+    let mut wide_config = config.clone();
+    wide_config.ann_nprobe = config.ann_nprobe.saturating_mul(2);
+    let store = engine.0.store.clone();
+    for banked in &bank {
+        if cancel.cancelled() || engine.0.stop.stopping() {
+            return;
+        }
+        let identity = banked.identity();
+        let kept = cache
+            .replay_ivf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&answers_key)
+            .is_some_and(|kept| kept.get(&stamp, identity).is_some());
+        if kept {
+            continue;
+        }
+        let request = banked.request(&key.attribute);
+        let Ok(_permit) = engine.0.queries.clone().acquire_owned().await else {
+            return;
+        };
+        let context = read_cache::ReadContext {
+            hot_graph: Some(Scope::new(cache.clone(), &ns).trial()),
+            ..read_cache::ReadContext::new(engine.0.read_cache.clone())
+        }
+        .ivf_reference();
+        let Ok((ivf, ivf_cpu)) =
+            trial_plan(&store, &state, &request, &config, context.clone()).await
+        else {
+            continue;
+        };
+        let Ok((wide, wide_cpu)) =
+            trial_plan(&store, &state, &request, &wide_config, context).await
+        else {
+            continue;
+        };
+        calibration_cpu("ivf", ivf_cpu);
+        calibration_cpu("wide", wide_cpu);
+        cache
+            .replay_ivf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(answers_key.clone())
+            .or_default()
+            .put(
+                &stamp,
+                identity,
+                Arc::new((Compact::of(&ivf), Compact::of(&wide))),
+            );
+    }
+}
 /// What a replay is for.
 #[derive(Clone)]
 enum Replay {
@@ -2243,10 +2355,7 @@ async fn replay(
         manifest_seq: state.manifest_seq,
     };
     let answers_key = (ns.to_owned(), key.attribute.clone());
-    let _answers_guard = ReplayAnswersGuard {
-        cache: cache.clone(),
-        key: answers_key.clone(),
-    };
+    let _answers_guard = ReplayAnswersGuard::new(cache.clone(), answers_key.clone());
     let offset = cache
         .replay_ivf
         .lock()
@@ -2525,6 +2634,8 @@ struct ReplayAnswers {
     answers: BTreeMap<u64, IvfPair>,
     bytes: usize,
     charge: Option<Reservation>,
+    /// The replays and the build that hold these answers: they go when the last one lets go.
+    holders: usize,
 }
 impl ReplayAnswers {
     fn reset(&mut self, stamp: &ReplayStamp, offset: usize) {
@@ -2564,18 +2675,37 @@ impl ReplayAnswers {
         }
     }
 }
-/// Drops a replay's kept answers when the replay ends, however it ends.
+/// Holds a namespace attribute's kept IVF answers while a replay or a build needs them, and drops
+/// them when the last holder ends, however it ends.
 struct ReplayAnswersGuard {
     cache: Arc<Cache>,
     key: (String, String),
 }
-impl Drop for ReplayAnswersGuard {
-    fn drop(&mut self) {
-        self.cache
+impl ReplayAnswersGuard {
+    fn new(cache: Arc<Cache>, key: (String, String)) -> Self {
+        cache
             .replay_ivf
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+            .entry(key.clone())
+            .or_default()
+            .holders += 1;
+        Self { cache, key }
+    }
+}
+impl Drop for ReplayAnswersGuard {
+    fn drop(&mut self) {
+        let mut kept = self
+            .cache
+            .replay_ivf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(answers) = kept.get_mut(&self.key) {
+            answers.holders = answers.holders.saturating_sub(1);
+            if answers.holders == 0 {
+                kept.remove(&self.key);
+            }
+        }
     }
 }
 impl BankedQuery {
