@@ -36714,6 +36714,139 @@ the burst bar. (3) Add the in-flight reductions above in a follow-up round, whic
 
 Scratch (driver, binaries, the main worktree) was deleted with `.scratch/`.
 
+## Round PB1: building text postings in parallel by term cuts CPU 20 percent but not time to indexed (1.05 times; bar 1.3 times missed, nothing ships)
+
+**Question (from the hourly consult).** On the NQ text-only load, the serial inserts in `build_text` (`bf-text`'s `SegmentBuilder::add_document`) were assumed to take 45 percent of the 36 s load. If a parallel-by-term builder makes that phase 2.5 times faster, time to indexed should fall 1.37 times. Bar: at least 1.3 times faster to indexed, at most 10 percent more peak RSS, and identical segments.
+
+**Setup.** Main at `58b8b1b` (v0.1.167), `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity), a release server on a local file store with no pinning, 8 vCPUs, and no other load. "Indexed" is `index.status == "up-to-date"` on the namespace metadata. CPU is the server's user plus system time. The baseline took 29.6, 24.9, and 28.6 s to load (the 36 s in the BM2 write-up was a busier VM).
+
+**Step 1: the kill test.** Temporary timers in `build_text` (not kept), summed over 14 segment builds (28 field builds): the text field's `add_document` loop took 160 s of builder-thread time (11.8 s of each 16.3 s, 200,000-row segment build), tokenizing 40 s, and `finish` 32 s. The title field's `add_document` took 2 s in all. That is 35 percent of the load's 464 CPU-seconds, so the 23 percent kill line did not fire, and I built the prototype.
+
+**Step 2: the prototype.** Per document, tokens sort by `(hash, text, element, position)` on the rayon pool. Per-shard hash maps (one per thread, a term never spans two) append each chunk's postings in row order in parallel, and the shards merge into the same term-ordered map at `finish`, so the encoder is untouched. A test kept the old one-map builder as an oracle: identical bytes for 0 to 2,500 rows with and without positions, one batch, uneven batches, one document at a time, and 1, 2, 3, and 7 threads. The loop fell from 11.8 s to under 2 s per segment.
+
+**Step 3: the load, three pairs (main M, prototype P).**
+
+| Run | Loaded | Indexed | CPU-s | Peak RSS |
+|---|---:|---:|---:|---:|
+| M1 | 29.6 s | 139.6 s | 473.7 | 5,440 MB |
+| P1 | 23.0 s | 138.7 s | 379.0 | 5,277 MB |
+| M2 | 28.6 s | 145.0 s | 479.2 | 5,405 MB |
+| P2 | 23.5 s | 140.4 s | 396.5 | 5,217 MB |
+| M3 | 24.9 s | 144.6 s | 481.8 | 5,376 MB |
+| P3 | 21.7 s | 130.7 s | 366.0 | 5,238 MB |
+
+Means: indexed 143.1 s (M) and 136.6 s (P), **1.05 times**; CPU 478 s and 380 s (**20 percent less**); peak RSS 5,407 MB and 5,244 MB (3 percent less); load phase 27.7 s and 22.7 s (1.2 times). Three more P runs (two under `perf`, one for a CPU timeline) gave 131.6 to 138.5 s. Identical segments were checked by the oracle test, not by comparing the stores of the load runs (file names carry UUIDs). The hybrid load was not run, because nothing ships.
+
+**Why the wall time did not move.** Segment builds overlap and run on blocking threads beside the indexer, so the serial `add_document` loop was CPU the machine could spare, not the critical path. A CPU timeline of the prototype shows 1.5 to 2 busy cores for 15 to 20 s stretches in the middle and for the last 40 s of the run (the load has 4 cores busy at best). Samples in those stretches (`perf`, no frame pointers) put the busiest thread on `bf_engine::text::adjust` (11 to 15 percent of all samples: it tokenizes every document a second time and updates the namespace's per-term document-frequency `BTreeMap`, called serially per document from `indexer.rs` `adjust`), `memcmp` (18 to 23 percent, mostly that map and its sorted keys), and `serde_json` string escaping (18 to 20 percent, of the statistics or term dictionaries being serialized). **The next candidate is that statistics path**, not the postings builder: reuse the tokens the build already made, count document frequencies per shard in parallel, and check what is serialized and how often. I did not test that.
+
+**Verdict.** Miss on the bar (1.05 times against 1.3 times), so nothing ships. The prototype, with the oracle test, is `pb1-prototype.patch` in the worktree root (not committed), and it is a clean win on CPU (20 percent) if CPU ever becomes the limit. Scratch (binaries, stores, the NQ download, and `target/`) was deleted.
+
+## Round SL1 — Staged write-request lifetimes, together with VR1's resident vectors
+
+**Verdict: killed at the bar. The burst's peak RSS falls 1.16 times against main, not 1.25 times.** Cutting the write path's
+in-flight memory is worth 37 MiB per 48 MiB write, but it cannot reach the bar at the allocator's default 1 s decay. The
+one lever that reaches it (a 100 ms busy decay, 1.28 times) is a `SPEC.md` decision and costs 11 to 26 percent of
+indexed write throughput, so it is not shipped. The VR1 code and one byte-identical WAL encoding commit stay on the
+branch for Kyle to take or leave; nothing is in the CHANGELOG.
+
+**Setup.** Release builds on this 8-vCPU VM (load average 11 to 16, other workers running), local file store, indexing off,
+`max_unindexed_bytes` 1 GiB, sixteen clients each sending one 50.8 MB write (24,500 rows of 384-d base64 f32, f16 schema,
+cosine, created by the write) to its own namespace, and one 1-row write every 200 ms during the burst. The driver read
+`VmHWM` and jemalloc's `allocated` through `/metrics` every 30 ms. Builds: main (`09346e3`), VR1 (`a902781`), and VR1 plus
+the WAL commit ("SL1").
+
+**Where the live heap is at the peak** (one 48 MiB write alone, jemalloc `allocated` above idle, sampled every 4 ms; the
+sixteen-write burst agrees with these within 10 percent):
+
+| Stage | Live above idle | What is held |
+|---|---:|---|
+| Body received | 57 MiB | the body |
+| Parsed, body still held (peak of the stage) | 120 MiB | body 48, request 66 |
+| Body dropped | 66 MiB | the parsed request: 24,500 packed rows of about 2,100 bytes in jemalloc's 2,560-byte class, so 63 MiB for a 48 MiB body |
+| Expanded (peak of the stage) | 131 MiB | request 66 plus 24,500 raw rows of 2 KiB strings, 65 |
+| Normalized | 115 to 123 MiB | request 54 to 66, rows in the resident form 61 |
+| WAL encode, VR1 (**peak**) | **207 MiB** | request, rows, 24,500 packed-string copies (30), JSON text grown by doubling (40), zstd output, and a copy of it to prepend the version byte |
+| WAL encode, SL1 | 170 MiB | request, rows, the JSON text sized once (27), and the zstd buffer (28; only the compressed bytes are touched) |
+| After the slot commits | 61 MiB | the rows, now in the namespace state |
+
+At the burst's live-heap peak (about 1.2 s, 1,240 MiB on SL1) the server holds thirteen queued bodies (624 MiB, the
+SF7g design: bodies are fully received before they queue), three admitted requests of 165 to 175 MiB each, and the first
+resident rows. Raw bodies are 50 percent of it, the in-flight set 40 percent. Retention (jemalloc `resident` minus
+`allocated`) is 150 to 300 MiB on top.
+
+**What was cut** (commit `SL1: encode a large WAL entry ...`, in `bf-wal`). Same bytes, no setting:
+- Resident f16 vectors are written from the rows as they are. The list of 24,500 quoted copies is gone (`PackedValue::Payload`).
+- The JSON text is allocated once at its exact length (`packed_json_len`, counted through placeholders as `json_len` is),
+  instead of doubling.
+- The version byte is inserted into the compressed buffer in place, not copied into a second one.
+
+A test (`encoding_bytes_are_those_of_the_plain_writer`) checks the JSON against `serde_json::to_vec` of the packed entry and
+the whole payload against `[version] + zstd::bulk::compress`, for rows in the f32 and the resident forms. On the burst,
+the decompressed WAL entries of main and SL1 for three namespaces have the same SHA-256 once `write_id`, `committed_at`, and the batch
+timestamps are removed, with the same JSON length (25,689,779, 25,725,389, 25,725,389 bytes) and compressed sizes equal to within the one
+byte that a timestamp's variable-length fraction adds.
+
+**Burst results**, three interleaved triples (main, SL1 plus the request drop, SL1), default decay:
+
+| Build | Peak RSS (`VmHWM`, MiB) | Peak live heap (MiB) | Live heap after the last ack (MiB) | Last ack (s) | 429 retries |
+|---|---|---|---|---|---|
+| Main | 1,619 / 1,619 / 1,588 (earlier pairs: 1,605, 1,573) | 1,517 / 1,503 / 1,459 | 1,138 to 1,139 | 5.12 / 5.09 / 5.82 | 0 |
+| VR1 | 1,487 (one run; VR1's own table has 1,463 to 1,553) | 1,296 | 851 | 4.15 | 0 |
+| SL1 (VR1 plus the WAL commit) | 1,385 / 1,389 / 1,372 | 1,240 | 852 to 854 | 4.91 / 4.33 / 5.03 | 0 |
+| Ratio of means, main to SL1 | **1.16×** | 1.20× | 1.34× | parity | parity |
+
+Time to the last ack and the small-write p50 (idle: main 6.0 to 10.6 ms, SL1 6.9 to 9.2 ms, on a loaded VM) are inside the
+noise at this load.
+
+**Where the rest of the gap is.** Three experiments, each on the same burst:
+
+| Experiment | Peak RSS (MiB) | Against main (mean 1,609) |
+|---|---|---|
+| SL1 | 1,372 to 1,389 | 1.16× |
+| SL1 and the parsed request dropped after `prepare` (**not shippable**, see below) | 1,328 / 1,398 / 1,283 | 1.20× |
+| SL1 and `BF_BUSY_DECAY_MS=100` | 1,249 / 1,253 / 1,249 | 1.28× |
+| SL1 and `BF_BUSY_DECAY_MS=30` | 1,218 / 1,222 | 1.32× |
+
+- **Retention is the largest lever, then the request.** At 1 s decay the RSS sits 150 to 300 MiB above the live heap, from
+  freed per-row allocations (the request's 24,500 rows, the 24,500 raw expanded rows) that jemalloc keeps dirty for a second
+  or two (`dirty_decay_ms` and `muzzy_decay_ms` are both 1,000; muzzy 0 alone moved the peak from 1,409 and 1,371 to 1,352 and 1,360, and dirty 300 with muzzy 0 gave 1,232 and 1,226). Dropping
+  the request lowers the live peak by 185 MiB (1,296 to 1,111 on VR1) but lowers the RSS peak by only 5 percent, because
+  the freed rows turn into retention. A 100 ms decay brings the RSS to the live peak (1,240 MiB), where the live heap
+  becomes the floor.
+- **The decay costs indexed write throughput.** Sixteen persistent clients, 12 batches each of 4,900 rows (10 MB), indexing on, three
+  alternating pairs: 207,900, 207,700, and 210,700 rows/s at 1,000 ms against 185,900, 175,000, and 154,900 at 100 ms, a
+  loss of 11 to 26 percent. With indexing off, two pairs (a build of mine was running, so noisy): 176,700 and 195,800 rows/s against 190,700 and 184,100 (parity).
+  So the cost is the index builds' own churn, and a short decay for writes alone would be parity. That is a change to the
+  adaptive-decay policy in `SPEC.md` (iteration 18), which is Kyle's, and it would help only a server whose builds are idle
+  while a burst arrives.
+- **Dropping the parsed request is not behavior-preserving as it stands.** A conflicting WAL slot or a moved state makes
+  `commit_front` put the pending writes back and `prepare` them again from the request. The normalized rows in the
+  flight's entry are not a faithful stand-in: a create-with-schema write needs the raw request to infer against a schema
+  another writer created first, rows equal to the stored row (or skipped by a condition) are not in the batch, and a patch
+  or a condition needs the original operands. Rebuilding exactly means holding the request in a compact form (the rows'
+  vectors are already half that size resident, but non-vector values and ordering are not), or failing the redo with a
+  retryable 503, which changes behavior in multi-writer deployments. The 1.20 times above is the ceiling for dropping it
+  with no redo at all.
+- **Admitting before reading the body** (the brief's last item): hyper reads a body only when the handler polls it. The
+  server's `BodyBudget::receive` polls it to the end before it queues for the reserve, on purpose (SF7g: an upload holds no
+  permit, so a slow client cannot starve the reserve). The 624 MiB of queued bodies are that design's price; reading them after
+  admission would leave them unread in the clients and the kernel instead of in RSS, but it hands a permit to every slow upload, which is SF7g's decision to undo. I did not try it.
+- **`apply`'s batch clone** runs only for a group of small writes (`index + 1 < pending.len()`), never for a large write,
+  which is its own flight; it is not in the burst.
+
+**Cost of the WAL commit.** It adds one counting pass over placeholders (`packed_json_len`) and removes a copy of the vector
+strings, a regrow of the JSON, and a copy of the compressed bytes. I did not measure it apart from the burst, where the last ack
+is at parity (above). The throughput runs above used the SL1 binary at both decays, not main.
+
+**What would reach the bar** (not tried, for Kyle): (1) a write-only short decay, 100 ms while only writes run and 1 s while a
+build runs, which reaches 1.28 times on this burst, parity on write-only throughput, and nothing under a concurrent build;
+(2) holding the request's rows in one contiguous arena instead of 24,500 small allocations, which removes the 11 MiB of
+size-class slack per request and puts the freed bytes in jemalloc's dedicated arena for allocations over 8 MiB (I did not check how fast it purges), so finishing
+a request might leave no dirty pages (a change to `WriteDocument`, with 224 users of the type); (3) reading the
+expanded rows' vectors straight into the resident form (the raw-row stage is 65 MiB and its frees are the retention),
+which needs a way to tell a converted vector from a client's `~` string without changing the error order.
+
+Scratch (driver, binaries, the main worktree) was deleted with `.scratch/`.
 ## Round TG1: the trigram index is charged at its resident size, so a fuzzy query stops decoding it (ships; 40,000 rows: 1,000 to 1,900 ms to 0.1 to 0.4 ms warm)
 
 **Measured first.** The segment's `trigram.*.bfx` is JSON of two maps (`sensitive` and `folded`, trigram to Roaring bitmap), and each bitmap is written as an array of its serialized bytes, one decimal number per byte. So the file is about 3 times its decoded size. `get_value` charged every decoded value to the cache at 16 times its file size, a stand-in for "decoded is bigger than the file" that is wrong for this one.
