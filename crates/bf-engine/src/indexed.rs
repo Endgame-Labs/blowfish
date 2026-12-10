@@ -709,17 +709,10 @@ async fn prepare(
             }
         }
     }
+    let fan_out = state.segments.len() > 1 && (threshold.is_none() || crate::fan_out());
     let Some(context) = crate::read_cache::context()
-        .filter(|_| state.segments.len() > 1 && (threshold.is_none() || crate::fan_out()))
+        .filter(|c| fan_out || (!state.segments.is_empty() && c.boost_share.is_some()))
     else {
-        let _share_lease = if let Some(share) =
-            crate::read_cache::context().and_then(|c| c.boost_share)
-            && let Some(docs) = state.segments.first().and_then(|s| s.files.get("docs"))
-        {
-            share.enter(&docs.key, q).await
-        } else {
-            None
-        };
         let mut out = prepare_one(
             store,
             state,
@@ -752,6 +745,22 @@ async fn prepare(
             } else {
                 None
             };
+            if !fan_out {
+                let _share_lease = share_lease;
+                let mut state = (*base).clone();
+                state.segments.push(segment);
+                return prepare_one(
+                    &store,
+                    &state,
+                    &q,
+                    &config,
+                    force_exact,
+                    outer,
+                    threshold.as_deref(),
+                    None,
+                )
+                .await;
+            }
             let permit = context
                 .cache
                 .workers
