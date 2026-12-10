@@ -293,3 +293,7 @@ S3 until the run is cleaned up.
 32. 2026-12-08: The warm graph build's workers run at normal priority and rest only while queries, writes, and index
     passes need more cores than exist (rounds SF8 to SF8c). Idle priority starved the build indefinitely under steady
     load; resting keeps foreground latency at parity and finishes the build.
+33. 2026-12-10: Match turbopuffer's exact native-embedding API and SDK contract so clients never need to send vectors
+    over the wire: generated vector columns are named `$embed_<attribute>`, patching an embedded source attribute
+    returns HTTP 400, query-time `Embed` accepts compatible model overrides, `compute_attributes` resolves `Embed`
+    expressions, and `scripts/compat_models.sh` runs in CI against the official turbopuffer Python SDK.

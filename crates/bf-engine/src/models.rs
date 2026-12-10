@@ -155,7 +155,7 @@ impl Engine {
         Ok(Some((tokens, start.elapsed().as_millis() as u64)))
     }
 
-    /// Replace every `Embed` rank expression with the vector it produces.
+    /// Replace every `Embed` rank or computed expression with the vector it produces.
     async fn resolve_embeds(
         &self,
         models: &Arc<Models>,
@@ -173,6 +173,9 @@ impl Engine {
             {
                 found.push((attribute.clone(), expression.clone()));
             }
+        });
+        visit_computed_embeds(request, &mut |attribute, expression| {
+            found.push((attribute.to_string(), expression.clone()));
         });
         if found.is_empty() {
             return Ok(());
@@ -203,6 +206,11 @@ impl Engine {
                     vector,
                 };
             }
+        });
+        rewrite_computed_embeds(request, &mut |attr, expr| {
+            let (attribute, vector) = vectors.pop_front().expect("one vector per expression");
+            *attr = Value::String(attribute);
+            *expr = json!(vector);
         });
         Ok(())
     }
@@ -407,8 +415,82 @@ pub(crate) fn needs_models(request: &QueryRequest) -> bool {
         }
     }
     request.rank_by.as_ref().is_some_and(embeds)
+        || request
+            .compute_attributes
+            .as_ref()
+            .is_some_and(|attrs| attrs.values().any(value_has_embed))
         || request.rerank_by.as_ref().is_some_and(|v| v.is_object())
         || request.queries.iter().flatten().any(needs_models)
+}
+
+fn is_embed_call(v: &Value) -> bool {
+    v.as_array()
+        .is_some_and(|a| a.first().and_then(Value::as_str) == Some("Embed"))
+}
+
+fn is_vector_embed_expr(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| {
+        a.len() == 3
+            && a[0].is_string()
+            && matches!(a[1].as_str(), Some("ANN" | "kNN" | "VectorDist"))
+            && is_embed_call(&a[2])
+    })
+}
+
+fn value_has_embed(v: &Value) -> bool {
+    if is_vector_embed_expr(v) {
+        return true;
+    }
+    v.as_array()
+        .is_some_and(|items| items.iter().any(value_has_embed))
+}
+
+fn visit_computed_embeds(request: &QueryRequest, f: &mut dyn FnMut(&str, &Value)) {
+    fn walk(v: &Value, f: &mut dyn FnMut(&str, &Value)) {
+        if is_vector_embed_expr(v) {
+            let a = v.as_array().expect("checked array");
+            f(a[0].as_str().expect("checked string"), &a[2]);
+            return;
+        }
+        if let Some(items) = v.as_array() {
+            for item in items {
+                walk(item, f);
+            }
+        }
+    }
+    for expr in request.compute_attributes.iter().flatten().map(|(_, v)| v) {
+        walk(expr, f);
+    }
+    for q in request.queries.iter().flatten() {
+        visit_computed_embeds(q, f);
+    }
+}
+
+fn rewrite_computed_embeds(request: &mut QueryRequest, f: &mut dyn FnMut(&mut Value, &mut Value)) {
+    fn walk(v: &mut Value, f: &mut dyn FnMut(&mut Value, &mut Value)) {
+        if is_vector_embed_expr(v) {
+            let a = v.as_array_mut().expect("checked array");
+            let (head, tail) = a.split_at_mut(2);
+            f(&mut head[0], &mut tail[0]);
+            return;
+        }
+        if let Some(items) = v.as_array_mut() {
+            for item in items {
+                walk(item, f);
+            }
+        }
+    }
+    for expr in request
+        .compute_attributes
+        .iter_mut()
+        .flatten()
+        .map(|(_, v)| v)
+    {
+        walk(expr, f);
+    }
+    for q in request.queries.iter_mut().flatten() {
+        rewrite_computed_embeds(q, f);
+    }
 }
 
 fn visit_ranks(request: &mut QueryRequest, f: &mut dyn FnMut(&mut RankBy)) {
@@ -468,15 +550,10 @@ fn resolve_expression(
         ))),
     };
     if let Some(spec) = attr.embed_spec() {
-        if explicit.as_ref().is_some_and(|m| *m != spec.model) {
-            return Err(ApiError::bad(format!(
-                "attribute '{attribute}' is embedded with '{}'; Embed cannot use a different model",
-                spec.model
-            )));
-        }
         let target = spec.target(attribute);
+        let model = explicit.unwrap_or(spec.model);
         let dims = vector_dims(&target)?;
-        return Ok((target, spec.model, dims, text));
+        return Ok((target, model, dims, text));
     }
     let dims = vector_dims(attribute).map_err(|_| {
         ApiError::bad(format!(
@@ -592,6 +669,12 @@ mod needs_models_tests {
         ));
         assert!(needs(
             json!({"rank_by":["vector","ANN",v],"rerank_by":{"model":"m","attribute":"t","query":"q"}})
+        ));
+        assert!(needs(
+            json!({"rank_by":["id","asc"],"compute_attributes":{"d":["text","VectorDist",["Embed","fox"]]}})
+        ));
+        assert!(!needs(
+            json!({"rank_by":["id","asc"],"compute_attributes":{"d":["vector","VectorDist",v]}})
         ));
     }
 }
