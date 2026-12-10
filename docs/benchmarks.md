@@ -36230,3 +36230,28 @@ slab a tight sub-cell and cut the slabs a query touches. Pass: median slabs touc
 
 Nothing was written to any bucket, and no EC2 was used (about $0.4 of S3 reads). Kept: `crates/bf-engine/examples/ss1_plan.rs` and
 `crates/bf-engine/examples/ss1/` (three numpy scripts: slab centroids, the re-split, and the metrics).
+
+## Round RB1: row blocks are in the range cache's RAM tier for about 25 seconds of a cold start, and never when RSS peaks or settles (killed; nothing ships)
+
+**Question.** Neon's idea: a rerank reads about 30 of 2.68M rows, so the 2 KiB row blocks QM1 added have little reuse, yet they sit in the range cache's memory tier (moka) and inflate anonymous RSS. With a disk tier present, admitting them to disk only would let the kernel's page cache hold the hot ones. Neon estimated steady RSS falling from 9.37 to about 4.2 GiB. Kill rule: row blocks under 1 GiB of the RAM tier at peak and at steady state.
+
+**Outcome: killed, nothing ships.** In every cold run, row blocks leave the memory tier within about 25 seconds of the exact-vector tails staging (`release_cached`, RS2), long before the graph build, so **they are 0.0 GiB at the RSS peak and 0.0 GiB at steady state**. The peak (9.6 GiB hybrid, 7.3 GiB dense) is the graph build and swap, and the steady RSS (7.5 GiB hybrid, 4.6 GiB dense) is the graph and the other caches. A disk-only row path cannot lower either. Neon's 9.37 to 4.2 GiB cannot come from this, because the 5 GiB it removes was never row blocks at those moments.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64; 0.96 instance-hours; the instance, key pair, security group, volumes, and `tmp/rb1` prefix deleted and checked). Main `fa55f4a` plus a measurement patch (`bench/players/results/rb1/instrument-and-candidate.patch`, the first hunks): a gauge `blowfish_cache_class_bytes{block}` of the memory tier's payload bytes by block class (`rows` is a block smaller than the 16 KiB sparse block, `sparse`, `full`, and `exact`) and counters `blowfish_cache_class_blocks_total{block,result}` of memory, disk, and miss per lookup. The harness is QM2's (CPUs 0 to 5 in a 24 GiB cgroup, clients on 6 and 7, cold means an empty cache disk, `wait_graph` drives its burst), sampled every 5 seconds by `bench/players/rb1_arm.sh` and read with `rb1_report.py`. Three cold runs, one per shape:
+
+| Run | Row blocks peak (GiB, at s) | Row blocks when RSS peaks | Row blocks at steady | Row hit rate in RAM | Peak RSS GiB | Steady RSS GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hybrid store (NB2, QM2's driver), cold | 3.00 at 50 s | 0.00 | 0.00 | 70 percent at 70 s, 63 percent at the end | 9.6 (7.6 at 55 s, with the 3.0 GiB held) | 7.5 |
+| Dense NQ fixture, cold, 1-client heat pass, then bursts | 3.16 at 45 s | 0.00 | 0.00 | 71 percent at 65 s | 7.3 (6.9 at 446 s) | 4.6 |
+| Dense NQ fixture, cold, 16 clients from the first request for 420 s | 0.93 at 20 s, flat | 0.93 | 0.93 | 28 percent, falling to 27 | 6.5 | 6.5 (no graph yet) |
+
+- **When the tails stage** (the first two runs), `blowfish_ann_staging_total{outcome="exact"}` appears at 60 to 70 s, `release_cached` returns the row blocks (the RAM tier falls from 3.2 to 0.04 GiB in one 5 s sample), and the rows never come back, since reranks then read the staged files. The row blocks' RAM hit rate is 70 percent while they are held, so they are reused, not read once.
+- **The first run's early RSS** (7.6 GiB at 55 s, 3.0 of it rows) is below its later peak, so a disk-only path could trim an early transient but not the peak.
+- **When the tails never stage** (the saturated run), the tier holds 0.93 GiB of rows, under the kill line, and it stops growing at 20 s (the same row reads continue, with a falling hit rate, but nothing more is admitted). QM1's 3.9 GiB of cold row blocks came from its hybrid harness with an idle server after the heat pass. I did not reproduce a saturated hybrid run, so a case with more than 1 GiB of rows held through a peak is **unmeasured** here.
+- **Not run:** a warm start (the tails are staged on disk and QM1 showed the row path is never read, so rows are 0), and the candidate itself. I wrote it (a `BlockKey` of class `rows` skips `insert_memory` in the fetch path and in the disk promotion when a disk tier exists; it is in the patch's last hunks) and did not build or time it, because the kill rule fired before the pairs.
+
+**Where the memory is instead.** I did not trace Neon's 9.37 GiB figure to a run. In these runs the whole memory tier at steady state is 0.39 GiB (0.62 after the hydrated pass: `full` 0.38 and `sparse` 0.23), so the range cache is no longer where RSS goes once the tails are staged; the graph (3.6 GiB), the view and exact-vector pools, and the build's transient are. The only place row blocks were large is the first minute of a cold start.
+
+### Reproduce
+
+Apply `bench/players/results/rb1/instrument-and-candidate.patch` (instrumentation hunks only), build, load the stores (`pl3_hybrid.sh load` with `D=` the data directory, or copy the dense fixture's `store/`), then `bench/players/rb1_arm.sh NAME TAG cold` (dense, `SAT=420` for the saturated run, `STORE=hybrid D=...` for the hybrid driver) and `python3 bench/players/rb1_report.py samples.txt`. The sampled timelines are in `bench/players/results/rb1/samples-*.txt`.
