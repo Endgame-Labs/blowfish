@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-10
+
+- **v0.1.167: faster fuzzy filters (FZ1).** `Fuzzy` filters verify candidates with bit-parallel matching (Myers, blocked past 64 characters) behind a pigeonhole prefilter for ASCII text, so fuzzy-filtered queries run 1.5 to 2.9 times faster end to end with identical results. Same Unicode case folding, distance, and work limit; no setting.
+
 ## 2026-12-09
 
 - **v0.1.166: cheaper warm graph builds (GC1).** A warm graph build costs 26.5 percent fewer CPU seconds (1,176 to 864 on the 2.68M-row NQ store under a 16-client burst, m7gd.2xlarge) and finishes about a quarter sooner, with recall@10, served q/s, p90, and peak RSS at parity. The beam search prefetches the one-bit rows and adjacency it visits next, scores four rows per exact dot, filters visited nodes without branches, and the codes ask for huge pages on Linux. Checked by a bit-for-bit test of the four-row dot, the full workspace tests, and aarch64 tests on the instance.
