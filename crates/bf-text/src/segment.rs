@@ -650,15 +650,21 @@ impl TermPostings {
     }
 }
 
-/// A fast non-cryptographic hash of a term (FxHash over 8-byte words), used to pick a term's shard
-/// and to key the shard maps. Output bytes never depend on it: shards merge in term order.
-#[derive(Default, Clone, Copy)]
-struct TermHasher(u64);
+/// A fast hash of a term (FxHash over 8-byte words from a random per-builder seed), used to pick a
+/// term's shard and to key the shard maps. The seed is unknown to writers, so crafted words cannot
+/// be made to collide on purpose. Output bytes never depend on it: shards merge in term order.
+#[derive(Clone, Copy)]
+struct TermHasher {
+    state: u64,
+    seed: u64,
+    #[cfg(test)]
+    degenerate: bool,
+}
 impl TermHasher {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     #[inline]
     fn add(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::K);
     }
 }
 impl std::hash::Hasher for TermHasher {
@@ -680,17 +686,50 @@ impl std::hash::Hasher for TermHasher {
     }
     #[inline]
     fn finish(&self) -> u64 {
-        // Fold the high bits down: shard choice uses the top bits, the map uses the low ones.
-        self.0 ^ (self.0 >> 29)
+        #[cfg(test)]
+        if self.degenerate {
+            return 0;
+        }
+        // Mix the seed in last (a keyed multiply), then fold the high bits down: shard choice
+        // uses the top bits, the map uses the low ones.
+        let h = (self.state ^ self.seed).wrapping_mul(Self::K);
+        h ^ (h >> 29)
     }
 }
-type TermMap =
-    std::collections::HashMap<String, TermPostings, std::hash::BuildHasherDefault<TermHasher>>;
-fn term_hash(term: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = TermHasher::default();
-    term.hash(&mut hasher);
-    hasher.finish()
+/// Builds [`TermHasher`]s that share one seed.
+#[derive(Clone, Copy)]
+struct TermState {
+    seed: u64,
+    #[cfg(test)]
+    degenerate: bool,
+}
+impl Default for TermState {
+    /// A fresh random seed (std's `RandomState` draws its keys from the OS).
+    fn default() -> Self {
+        use std::hash::BuildHasher;
+        Self {
+            seed: std::collections::hash_map::RandomState::new().hash_one(0x9e37_79b9u32) | 1,
+            #[cfg(test)]
+            degenerate: false,
+        }
+    }
+}
+impl std::hash::BuildHasher for TermState {
+    type Hasher = TermHasher;
+    #[inline]
+    fn build_hasher(&self) -> TermHasher {
+        TermHasher {
+            // The seed also starts the state, so a collision must hold for the keyed state.
+            state: self.seed,
+            seed: self.seed,
+            #[cfg(test)]
+            degenerate: self.degenerate,
+        }
+    }
+}
+type TermMap = std::collections::HashMap<String, TermPostings, TermState>;
+fn term_hash(state: &TermState, term: &str) -> u64 {
+    std::hash::BuildHasher::hash_one(state, term)
 }
 
 /// One document's tokens grouped by term: `(term hash, token index)` ordered by hash, then term
@@ -705,11 +744,11 @@ struct GroupedDocument {
 fn shard_of(hash: u64, shards: usize) -> usize {
     ((hash as u128 * shards as u128) >> 64) as usize
 }
-fn group_document(tokens: &[Token], shards: usize) -> GroupedDocument {
+fn group_document(tokens: &[Token], shards: usize, state: &TermState) -> GroupedDocument {
     let mut entries: Vec<(u64, u32)> = tokens
         .iter()
         .enumerate()
-        .map(|(i, token)| (term_hash(&token.text), i as u32))
+        .map(|(i, token)| (term_hash(state, &token.text), i as u32))
         .collect();
     entries.sort_unstable_by(|a, b| {
         let (x, y) = (&tokens[a.1 as usize], &tokens[b.1 as usize]);
@@ -741,7 +780,9 @@ fn group_document(tokens: &[Token], shards: usize) -> GroupedDocument {
 #[derive(Default)]
 pub struct SegmentBuilder {
     lengths: Vec<u32>,
-    /// Terms in order. Empty until [`Self::settle`] merges the shards.
+    /// The random hash seed shared by every shard map and the shard choice.
+    hasher: TermState,
+    /// Terms in order, for builders filled directly (tests); the shards merge at finish.
     postings: BTreeMap<String, TermPostings>,
     shards: Vec<TermMap>,
     positions: bool,
@@ -787,14 +828,15 @@ impl SegmentBuilder {
         debug_assert!(self.postings.is_empty(), "documents added after settle");
         if self.shards.is_empty() {
             self.shards = (0..rayon::current_num_threads().max(1))
-                .map(|_| TermMap::default())
+                .map(|_| TermMap::with_hasher(self.hasher))
                 .collect();
         }
         let shards = self.shards.len();
+        let state = self.hasher;
         let parallel = docs.len() >= 16 && shards > 1;
         let group = |doc: &Option<T>| {
             doc.as_ref()
-                .map(|tokens| group_document(tokens.as_ref(), shards))
+                .map(|tokens| group_document(tokens.as_ref(), shards, &state))
         };
         let grouped: Vec<Option<GroupedDocument>> = if parallel {
             docs.par_iter().map(group).collect()
@@ -851,17 +893,25 @@ impl SegmentBuilder {
             self.shards.iter_mut().enumerate().try_for_each(append)
         }
     }
-    /// Merge the shards into the term-ordered map every reader of `postings` expects.
-    fn settle(&mut self) {
-        if self.shards.is_empty() {
-            return;
+    /// The terms in order, merged out of the shards (plus `postings` when a builder was filled
+    /// that way). One sorted `Vec` sized up front: no map is rebuilt and no sort scratch is
+    /// allocated beyond it.
+    fn sorted_terms(&mut self) -> Vec<(String, TermPostings)> {
+        let shards = std::mem::take(&mut self.shards);
+        let mut all: Vec<(String, TermPostings)> = Vec::with_capacity(
+            shards.iter().map(TermMap::len).sum::<usize>() + self.postings.len(),
+        );
+        all.extend(std::mem::take(&mut self.postings));
+        for shard in shards {
+            all.extend(shard);
         }
-        let mut all: Vec<(String, TermPostings)> = std::mem::take(&mut self.shards)
-            .into_iter()
-            .flatten()
-            .collect();
         all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        self.postings = all.into_iter().collect();
+        all
+    }
+    /// Move the merged terms into `postings`, for experiments that read them directly.
+    #[cfg(test)]
+    pub(crate) fn settle(&mut self) {
+        self.postings = self.sorted_terms().into_iter().collect();
     }
     /// Add a missing/null field while preserving row alignment. Missing fields
     /// are excluded from BM25 corpus counts; present but empty fields count as
@@ -913,14 +963,14 @@ impl SegmentBuilder {
     }
 
     fn finish_colocated_impl(mut self, compressed_positions: bool) -> io::Result<Vec<u8>> {
-        self.settle();
+        let sorted = self.sorted_terms();
         let packer = BitPacker4x::new();
         // Phase 1: compress every term's blocks. `post` holds the blocks of all terms in order and
         // `pos` the phrase positions; block offsets are relative until phase 2 places them.
         let mut post: Vec<u8> = Vec::new();
         let mut pos: Vec<u8> = Vec::new();
-        let mut terms: Vec<(&str, Vec<BlockMeta>)> = Vec::with_capacity(self.postings.len());
-        for (term, postings) in self.postings.iter() {
+        let mut terms: Vec<(&str, Vec<BlockMeta>)> = Vec::with_capacity(sorted.len());
+        for (term, postings) in sorted.iter() {
             let mut blocks = Vec::new();
             for first in (0..postings.rows.len()).step_by(BLOCK) {
                 let last = (first + BLOCK).min(postings.rows.len());
@@ -6260,6 +6310,93 @@ mod sharded_build {
             });
             assert!(bytes == expected, "{threads} threads");
         }
+    }
+
+    /// Run `body` on a dedicated pool of `threads`, so the parallel path runs on any machine.
+    fn on_pool<R: Send>(threads: usize, body: impl FnOnce() -> R + Send) -> R {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(body)
+    }
+
+    #[test]
+    fn random_documents_match_the_oracle_on_every_pool_size() {
+        for seed in 1..=24u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let vocabulary = 1 + (next() % 300) as usize;
+            let docs: Vec<Option<Vec<Token>>> = (0..(20 + next() % 200))
+                .map(|_| match next() % 9 {
+                    0 => None,
+                    _ => {
+                        let n = next() % 30;
+                        let words: Vec<String> = (0..n)
+                            .map(|_| {
+                                let pick = (next() % vocabulary as u64) as usize;
+                                format!("w{}", pick * pick % vocabulary)
+                            })
+                            .collect();
+                        Some(crate::analysis::tokenize(
+                            &words.join(" "),
+                            &bf_text_params(false, false),
+                        ))
+                    }
+                })
+                .collect();
+            for positions in [true, false] {
+                let expected = oracle(&docs, positions).finish().unwrap();
+                for threads in [1, 2, 3, 7] {
+                    let batch = 1 + (next() % 64) as usize;
+                    let bytes = on_pool(threads, || {
+                        let mut builder = SegmentBuilder::new(positions);
+                        for chunk in docs.chunks(batch) {
+                            builder.add_documents(chunk).unwrap();
+                        }
+                        builder.finish().unwrap()
+                    });
+                    assert!(
+                        bytes == expected,
+                        "seed {seed}, {threads} threads, positions {positions}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colliding_hashes_and_one_hot_shard_keep_the_bytes() {
+        let docs = documents(600);
+        for positions in [true, false] {
+            let expected = oracle(&docs, positions).finish().unwrap();
+            for threads in [2, 7] {
+                let bytes = on_pool(threads, || {
+                    let mut builder = SegmentBuilder::new(positions);
+                    // Every term hashes to 0: one shard gets everything, and its map collides fully.
+                    builder.hasher.degenerate = true;
+                    builder.add_documents(&docs).unwrap();
+                    builder.finish().unwrap()
+                });
+                assert!(
+                    bytes == expected,
+                    "{threads} threads, positions {positions}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_builder_draws_its_own_hash_seed() {
+        let seeds: std::collections::HashSet<u64> = (0..8)
+            .map(|_| SegmentBuilder::new(false).hasher.seed)
+            .collect();
+        assert!(seeds.len() > 1);
     }
 }
 
