@@ -36083,7 +36083,7 @@ forces compaction during the load (`BF_DEFER_COMPACTION_SEGMENTS=1`) as an upper
 | forced compaction 2 | 56 | about 48,000 | 63 | 330 | 58.7 | 10 | 0 |
 
 - **Skip against main: 1.00 times** on docs/s (50 s both) and 1.02 times on time to indexed. The two or so compaction passes that show up in some default and skip arms are
-  forced end-of-load passes (they bypass the deferral), after the loader has finished; they do not hold back the writes.
+  most likely forced passes at the end of the load (they bypass the deferral; I did not check the timing of each), and load wall was 50 s regardless.
 - **Upper bound.** Even compaction forced to run during the load costs only 1.12 times in load wall and 1.12 to 1.17 times in time to indexed. The most skipping could ever have
   bought here is 1.12, below the 1.15 stop line, and the default already skips it.
 - **There was no backpressure to measure.** The loader saw no 429s in five of six arms (one in a skip arm). The indexer keeps up at this rate: 23 passes, each 1.6 s or less.
