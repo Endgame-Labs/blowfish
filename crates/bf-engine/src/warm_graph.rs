@@ -2300,8 +2300,32 @@ async fn replay(
         let request = banked.request(&key.attribute);
         let query = &request;
         let sample_started = Instant::now();
+        let identity = banked.identity();
+        let cached = cache
+            .replay_ivf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&answers_key)
+            .and_then(|kept| kept.get(&stamp, identity));
+        // A sample with no kept IVF answers runs three plans that depend on nothing from one
+        // another (Round TU1): the graph's, the IVF's, and the IVF's at twice the probes. Each
+        // plan queues behind the foreground's in the one FIFO worker pool, so run one after
+        // another a sample waited three times as long under a burst (117 ms against 10 idle).
+        // They run together instead, holding a permit each (three at most), so the replay still
+        // never has more plans in flight than the foreground's queries are allowed.
+        let wanted = if cached.is_some() {
+            1
+        } else {
+            engine.0.config.query_concurrency.clamp(1, 3)
+        };
         let waited = Instant::now();
-        let Ok(permit) = engine.0.queries.clone().acquire_owned().await else {
+        let Ok(permit) = engine
+            .0
+            .queries
+            .clone()
+            .acquire_many_owned(wanted as u32)
+            .await
+        else {
             break;
         };
         permit_wait += waited.elapsed();
@@ -2318,7 +2342,19 @@ async fn replay(
         let store = engine.0.store.clone();
         let ivf_context = context.ivf_reference();
         let stage = Instant::now();
-        let ann = trial_plan(&store, state, query, config, context.clone()).await;
+        let (ann, answers) = if cached.is_some() {
+            (
+                trial_plan(&store, state, query, config, context.clone()).await,
+                None,
+            )
+        } else {
+            let (ann, ivf, wide) = tokio::join!(
+                trial_plan(&store, state, query, config, context.clone()),
+                trial_plan(&store, state, query, config, ivf_context.clone()),
+                trial_plan(&store, state, query, &wide_config, ivf_context.clone()),
+            );
+            (ann, Some((ivf, wide)))
+        };
         graph_wall += stage.elapsed();
         let Ok((ann, ann_cpu)) = ann else {
             drop(permit);
@@ -2331,30 +2367,16 @@ async fn replay(
             why = "graph not used";
             break;
         }
-        let identity = banked.identity();
-        let cached = cache
-            .replay_ivf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&answers_key)
-            .and_then(|kept| kept.get(&stamp, identity));
         let stage = Instant::now();
         let (ivf, wide) = if let Some(pair) = cached {
             metrics::counter!("blowfish_ann_replay_ivf_total", "result" => "hit").increment(1);
             (pair.0.expand(&ann), pair.1.expand(&ann))
         } else {
             metrics::counter!("blowfish_ann_replay_ivf_total", "result" => "miss").increment(1);
-            let Ok((ivf, ivf_cpu)) =
-                trial_plan(&store, state, query, config, ivf_context.clone()).await
-            else {
+            let Some((Ok((ivf, ivf_cpu)), Ok((wide, wide_cpu)))) = answers else {
                 continue;
             };
             calibration_cpu("ivf", ivf_cpu);
-            let Ok((wide, wide_cpu)) =
-                trial_plan(&store, state, query, &wide_config, ivf_context).await
-            else {
-                continue;
-            };
             calibration_cpu("wide", wide_cpu);
             cache
                 .replay_ivf
@@ -2397,12 +2419,18 @@ async fn replay(
             .increment(1);
         replayed += 1;
         drop(permit);
-        // Pace like the live sampler: the slot is free for foreground queries, and the next
-        // sample waits half as long as this one took (never over 20 ms), so replay holds a slot
-        // about two thirds of the time at most while it runs.
-        let nap = (sample_started.elapsed() / 2).min(Duration::from_millis(20));
-        sleep_wall += nap;
-        tokio::time::sleep(nap).await;
+        // A replay of a graph that already serves paces like the live sampler: the slot is free
+        // for foreground queries, and the next sample waits half as long as this one took (never
+        // over 20 ms), so replay holds a slot about two thirds of the time at most while it runs.
+        // A replay of a graph that does not serve yet (a first pass's or a candidate) does not
+        // wait (Round TU1): every second it takes is a second the foreground stays on the IVF
+        // path, which answers a third as many queries as the graph, and it takes one sample's
+        // permits at a time, so the foreground still has the rest of its slots.
+        if matches!(mode, Replay::Walk) {
+            let nap = (sample_started.elapsed() / 2).min(Duration::from_millis(20));
+            sleep_wall += nap;
+            tokio::time::sleep(nap).await;
+        }
     }
     tracing::info!(
         replayed,
@@ -2785,9 +2813,11 @@ fn stitch_pool() -> &'static rayon::ThreadPool {
 /// they add no memory-bandwidth pressure while queries run, which is what capped Round GB1's pool.
 /// A helper claims at most as many points as fit the recluster's latency budget (`ns_per_item` each,
 /// at least one), so a query waits at most that long for its core. Helpers run at background
-/// priority; the pool's workers run at normal priority and rest after each batch while the foreground
-/// and the workers need more cores than exist (`recluster::REST_FACTOR`), so a build under steady
-/// load still moves and a lightly loaded one runs at full speed. With no spare
+/// priority; the pool's workers run at normal priority and never rest (Round TU1): a graph that is
+/// built pays back about three times the CPU of the IVF path it replaces, and the build only starts
+/// when its forecast saving is twice its cost, so every second a rest adds is a second more on the
+/// slower path. The kernel's fair share bounds the workers under saturation (two of the 16 runnable
+/// threads on a six-core server). With no spare
 /// core, or another phase holding them, the batches are the same size capped at [`GRAPH_BATCH`]
 /// points, so the latency bound per batch holds in every regime.
 #[derive(Default)]
@@ -2844,8 +2874,8 @@ impl bf_vector::warm_graph::Crew for BuildCrew {
                 // A thread outside the pool is a helper: it runs only on spare cores, so it
                 // yields to everything else, and its CPU is counted when it leaves. The pool's
                 // workers keep normal priority: at idle priority they got almost no CPU while
-                // queries saturated the cores, and the build never finished. The phase makes
-                // them rest instead (see `REST_FACTOR`), which bounds their share.
+                // queries saturated the cores, and the build never finished. Fair share between
+                // them and the query threads bounds their share instead.
                 let guard = rayon::current_thread_index().is_none().then(|| {
                     #[cfg(not(all(test, target_os = "linux")))]
                     background_priority();
