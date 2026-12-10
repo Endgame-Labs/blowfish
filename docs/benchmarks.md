@@ -37185,6 +37185,49 @@ well, a client problem, so I switched to Node. Node's default `maxSessionMemory`
 history this fix closes. No SPEC change needed.
 
 
+### BB1d: review fixes (h2 windows, charged gzip and chunked growth, header timeout)
+
+**1. The h2 stream window is back to hyper's 1 MiB.** BB1c's 256 KiB window capped one upload at window / RTT (12.8 MB/s at
+20 ms, 3.2 MB/s at 80 ms). Now: stream window 1 MiB (hyper's default), **64 streams per connection** (hyper's default is 200),
+connection window = 64 x 1 MiB = **64 MiB**, so unread streams still cannot exhaust it and a small write on the same connection
+keeps its credit. `adaptive_window` is not used, because its windows grow without a bound I can state. Worst case unread h2
+bytes: 64 MiB per connection, only for a peer that fills all 64 streams. The number of connections is not bounded, so the process
+total is not either (main holds whole bodies for the same uploads). The cost of the lower stream count: a client wanting more
+than 64 requests in flight on one connection queues the rest itself. The BB1b/BB1c stall tests still pass.
+
+**Single h2c upload of 10 MB through a delay proxy** (`tc netem` is not available on this VM, so a userspace proxy delays every
+chunk each way; h2 flow control is end to end, so the window and RTT limit shows): main 23.6 MB/s at 20 ms RTT and 11.2 at 50 ms;
+branch 24.2 and 12.5. The two match, as expected: main and the branch both have a 1 MiB window now (the BB1c 256 KiB window would
+cap at 13 MB/s at 20 ms and 5 MB/s at 50 ms, by window / RTT).
+
+**2. Gzip and chunked bodies are charged as they grow.** A body whose decoded size is not declared used to start at 1/32 of the
+pool and then grow only when the pool had room, so once the pool was full about 32 such bodies could each read up to the decoded
+limit. Now (a) the wire Content-Length, noted by `limit_idle` before decompression drops it, picks the lane and the first charge
+(a gzip body decodes to at least about its wire size), (b) growth is charged: from the large pool if it has room, otherwise the
+body stops reading (the sender is held back), gives up its old charge, and queues for a fresh charge of its whole size (so two
+growing bodies cannot wait on each other), and (c) a body bigger than the pool takes the whole pool and no more, as a body with a
+declared length does. When the 6 s lease runs out, a decoded body keeps the charge for the bytes it has read (real memory)
+instead of giving everything back, because decoded growth can far outrun a slow wire. Test
+`many_gzip_and_chunked_bodies_read_only_what_the_pool_charges`: 40 gzip bodies, then 40 chunked bodies, of 200 KiB each with the
+reserve held; the bytes polled stay under the pool plus a frame each plus one body (not 40 times 200 KiB).
+
+**3. HTTP/1 header-read timeout.** `builder.http1().timer(TokioTimer::new())` gives hyper's 30 s header-read timeout, which
+needs a timer; main had none. A client that stalls while sending headers is now dropped after 30 s. Upgrades and CONNECT are
+intentionally off (commented). **5.** The first-chunk end-of-stream check now uses the lease too.
+
+**Re-measure** (release builds of main `5bc2abc` and the branch, local file store, indexing off, 1 GiB reserve; 16 uploads of
+51 MB plus a 1 KiB write every 50 ms; a Node client, 2 connections for h2c; loaded 8-vCPU VM):
+
+| Run | Probe max main / branch (ms) | Last ack main / branch (s) | Peak RSS main / branch (MiB) |
+|---|---:|---:|---:|
+| HTTP/1.1 pair 1 | 2,581 / 604 | 5.22 / 4.30 | 1,574 / 1,639 |
+| HTTP/1.1 pair 2 | 2,729 / 554 | 3.56 / 3.85 | 1,605 / 1,616 |
+| h2c | 2,806 / 463 | 3.89 / 3.80 | 1,612 / 1,590 |
+
+The small-write max is 4.3 to 4.9 times lower on HTTP/1.1 and 6.1 times lower on h2c, so the BB1c result holds (this probe sends
+every 50 ms, and the load was high, so the absolute values differ from BB1c's). No failures or retries.
+
+
 ## Round TA1: the indexer's text statistics count in parallel, once per term (1.33 times faster to indexed, 20 percent less CPU; the bar of 1.25 times is met)
 
 **Question (from PB1).** PB1 found that the NQ text-only load's time to indexed is set by the indexer's statistics update, not by postings building: `text::adjust` tokenized every document a second time on one blocking thread and updated the namespace's document-frequency `BTreeMap` once per token, and `indexer::adjust` serialized every document with `serde_json` (to size it) on the same thread. Bar: at least 1.25 times faster to indexed, at most 10 percent more peak RSS, and identical BM25 results.

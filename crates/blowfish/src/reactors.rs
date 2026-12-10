@@ -46,18 +46,22 @@ async fn dispatch(
     }
 }
 
-/// HTTP/2 streams one connection may have open (hyper's default, stated so the windows below
-/// derive from it).
-const H2_MAX_STREAMS: u32 = 200;
-/// HTTP/2 flow-control window of one stream, which is the most that a stream whose body is not
-/// being read (queued on the read-ahead pool) buffers. A quarter of a MiB keeps a single upload
-/// fast on a LAN (it only needs a window per round trip) while a queued stream stays cheap.
-const H2_STREAM_WINDOW: u32 = 256 * 1024;
+/// HTTP/2 streams one connection may have open. hyper's default is 200; 64 keeps the connection
+/// window below at a modest 64 MiB while each stream keeps hyper's default window. A client that
+/// wants more requests in flight queues the rest itself, as it already does past any server's limit.
+const H2_MAX_STREAMS: u32 = 64;
+/// HTTP/2 flow-control window of one stream: hyper's default of 1 MiB, so a single upload is not
+/// held to a smaller window per round trip (window / RTT: 1 MiB at 20 ms is 52 MB/s, where the
+/// 256 KiB window of BB1c capped it at 12.8 MB/s). It is also the most that a stream whose body
+/// is not being read (queued on the read-ahead pool) buffers.
+const H2_STREAM_WINDOW: u32 = 1 << 20;
 /// The connection window is every stream's window together. Streams that are not being read can
 /// then never exhaust it, so a small write on the same connection always has credit to send its
-/// body. Worst case, a connection buffers `H2_MAX_STREAMS * H2_STREAM_WINDOW` = 50 MiB of unread
-/// bytes, and only a peer that fills 200 streams reaches it; the bodies main would hold for the
-/// same 200 uploads are whole requests, up to the request limit each.
+/// body. Worst case, a connection buffers `H2_MAX_STREAMS * H2_STREAM_WINDOW` = 64 MiB of unread
+/// bytes, and only a peer that fills all 64 streams reaches it. The number of connections is not
+/// bounded here, so the total is not either; the bodies main would hold for the same uploads are
+/// whole requests, up to the request limit each. BDP-based `adaptive_window` is not used: it
+/// grows the windows without a bound that this derivation could state.
 const H2_CONNECTION_WINDOW: u32 = H2_MAX_STREAMS * H2_STREAM_WINDOW;
 
 /// Accept connections and serve `app` on each (HTTP/1.1, or HTTP/2 with prior knowledge) until
@@ -68,7 +72,7 @@ async fn serve_connections(
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     use hyper_util::{
-        rt::{TokioExecutor, TokioIo},
+        rt::{TokioExecutor, TokioIo, TokioTimer},
         server::conn::auto::Builder,
         service::TowerToHyperService,
     };
@@ -83,6 +87,10 @@ async fn serve_connections(
                 let mut closing = closing.subscribe();
                 connections.spawn(async move {
                     let mut builder = Builder::new(TokioExecutor::new());
+                    // Upgrades and the CONNECT protocol are intentionally off: no route uses them.
+                    // The timer gives HTTP/1 hyper's 30 s header-read timeout, so a client that
+                    // stalls while sending headers is dropped.
+                    builder.http1().timer(TokioTimer::new());
                     builder
                         .http2()
                         .max_concurrent_streams(H2_MAX_STREAMS)

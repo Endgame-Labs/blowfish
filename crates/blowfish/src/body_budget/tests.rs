@@ -295,6 +295,69 @@ async fn gzip_and_chunked_uploads_wait_for_their_decoded_charge() {
     }
 }
 
+/// Many bodies whose decoded size is not declared (gzip, chunked) cannot read ahead without a
+/// charge: with the write reserve held, the bytes read stay near the pool, not near
+/// the sum of the bodies. Before BB1d, bodies grew uncharged once the pool was full.
+#[tokio::test]
+async fn many_gzip_and_chunked_bodies_read_only_what_the_pool_charges() {
+    const BODIES: usize = 40;
+    const FRAME: usize = 1024;
+    let (app, budget) = server().await;
+    let raw = payload(200 << 10);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::none());
+    encoder.write_all(&raw).unwrap();
+    let gzip = encoder.finish().unwrap();
+    for (name, wire) in [("gzip", Some(gzip.clone())), ("chunked", None)] {
+        let held = hold(&budget, budget.capacity);
+        let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut requests = Vec::new();
+        for client in 0..BODIES {
+            let source = wire.clone().unwrap_or_else(|| raw.clone());
+            let seen = polled.clone();
+            let frames = stream::iter(
+                source
+                    .chunks(FRAME)
+                    .map(Bytes::copy_from_slice)
+                    .collect::<Vec<_>>(),
+            )
+            .map(move |frame| {
+                seen.fetch_add(frame.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, Infallible>(frame)
+            });
+            let mut request = write(&format!("{name}-{client}"));
+            if wire.is_some() {
+                request = request
+                    .header("content-encoding", "gzip")
+                    .header("content-length", source.len());
+            }
+            requests.push(Box::pin(
+                app.clone()
+                    .oneshot(request.body(Body::from_stream(frames)).unwrap()),
+            ));
+        }
+        let mut all = pin!(join_all(requests));
+        for _ in 0..50 {
+            assert!(poll!(&mut all).is_pending());
+            tokio::task::yield_now().await;
+        }
+        // The pool is 16 KiB. A body that outgrows its whole pool continues alone; a lone gzip body
+        // reads at most its own wire size, and chunked bodies read a frame beyond their charge each.
+        let read = polled.load(std::sync::atomic::Ordering::SeqCst);
+        let bound = budget.pool_capacity * UNIT + BODIES * FRAME + raw.len();
+        assert!(
+            read <= bound,
+            "{name}: read {read} bytes, more than the bound {bound}"
+        );
+        assert!(read < BODIES * raw.len() / 4, "{name}: read {read} bytes");
+        drop(held);
+        for response in timeout(Duration::from_secs(20), all).await.unwrap() {
+            assert_eq!(response.unwrap().status(), StatusCode::OK);
+        }
+        assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
+        assert_eq!(budget.small_pool.available_permits(), budget.pool_capacity);
+    }
+}
+
 #[tokio::test]
 async fn a_disconnected_waiter_leaves_the_queue_intact() {
     let (app, budget) = server().await;
