@@ -921,7 +921,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) as usize
         };
-        let mut sentence = |n: usize, next: &mut dyn FnMut() -> usize| {
+        let sentence = |n: usize, next: &mut dyn FnMut() -> usize| {
             (0..n)
                 .map(|_| words[next() % words.len()])
                 .collect::<Vec<_>>()
