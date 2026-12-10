@@ -1,0 +1,2 @@
+build started after 44 s
+IDLE {"heat_s": 44, "idle_build_s": 227, "build": [{"build_cpu_seconds": 573.163896515, "build_wall_seconds": 174.555447823, "ef": 60, "usable": false, "samples": 220}]}
