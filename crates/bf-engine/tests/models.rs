@@ -16,7 +16,8 @@ fn embed_text(text: &str) -> Vec<f64> {
     let mut v = vec![0.0; DIMS];
     let text = text
         .trim_start_matches("doc: ")
-        .trim_start_matches("query: ");
+        .trim_start_matches("query: ")
+        .trim_start_matches("alt: ");
     for w in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
         if !w.is_empty() {
             v[w.bytes().map(usize::from).sum::<usize>() % DIMS] += 1.0;
@@ -86,6 +87,9 @@ async fn engine(indexing: bool) -> (Engine, Fake) {
         serde_json::from_value(json!({
             "fake-embed": {"provider":"openai_embeddings","base_url":url,"dims":DIMS,"allowed_dims":[4],"retries":0,
                 "query_prefix":"query: ","document_prefix":"doc: "},
+            "fake-embed-alt": {"provider":"openai_embeddings","base_url":url,"dims":DIMS,"retries":0,
+                "query_prefix":"alt: ","document_prefix":"doc: "},
+            "fake-embed-small": {"provider":"openai_embeddings","base_url":url,"dims":4,"retries":0},
             "fake-rerank": {"provider":"rerank","base_url":url,"retries":0},
         }))
         .unwrap(),
@@ -142,9 +146,9 @@ async fn write_time_embedding_and_embed_queries() {
             .iter()
             .all(|t| t.starts_with("doc: "))
     );
-    // The generated column is named embed_<attribute>, and the schema echoes the setting.
+    // The generated column is named $embed_<attribute>, and the schema echoes the setting.
     let meta = e.metadata("n").await.unwrap();
-    assert_eq!(meta["schema"]["embed_text"]["type"], "[8]f32");
+    assert_eq!(meta["schema"]["$embed_text"]["type"], "[8]f32");
     assert_eq!(meta["schema"]["text"]["embed"], "fake-embed");
     let r = query(
         &e,
@@ -157,11 +161,11 @@ async fn write_time_embedding_and_embed_queries() {
     assert!(r["performance"]["embedding_ms"].is_u64());
     assert_eq!(fake.embedded.lock().unwrap().last().unwrap(), "query: fox");
     // Explicit model on the vector attribute, and kNN.
-    let r = query(&e, json!({"rank_by":["embed_text","kNN",["Embed","fox",{"model":"fake-embed"}]],"top_k":2,"filters":["id","Gt",0]})).await.unwrap();
+    let r = query(&e, json!({"rank_by":["$embed_text","kNN",["Embed","fox",{"model":"fake-embed"}]],"top_k":2,"filters":["id","Gt",0]})).await.unwrap();
     assert_eq!(ids(&r), vec![3, 1]);
     // Embedded vectors are returned like any attribute.
-    let r = query(&e, json!({"rank_by":["text","ANN",["Embed","dog"]],"top_k":1,"include_attributes":["embed_text"]})).await.unwrap();
-    assert_eq!(r["rows"][0]["embed_text"].as_array().unwrap().len(), 8);
+    let r = query(&e, json!({"rank_by":["text","ANN",["Embed","dog"]],"top_k":1,"include_attributes":["$embed_text"]})).await.unwrap();
+    assert_eq!(r["rows"][0]["$embed_text"].as_array().unwrap().len(), 8);
     // Embed composes inside a score expression.
     let r = query(&e, json!({"rank_by":["Sum",[["text","ANN",["Embed","fox"]],["text","ANN",["Embed","fox"]]]],"top_k":1})).await;
     assert!(r.is_err() || ids(&r.unwrap()).len() == 1);
@@ -169,7 +173,7 @@ async fn write_time_embedding_and_embed_queries() {
     // attribute's embed setting targets it, which it does here.
     let r = query(
         &e,
-        json!({"rank_by":["embed_text","ANN",["Embed","fox"]],"top_k":1}),
+        json!({"rank_by":["$embed_text","ANN",["Embed","fox"]],"top_k":1}),
     )
     .await
     .unwrap();
@@ -230,13 +234,20 @@ async fn supplied_vectors_skip_the_provider_and_are_validated() {
     seed(&e).await;
     let before = fake.embedded.lock().unwrap().len();
     write(&e, json!({"upsert_rows":[
-        {"id":5,"text":"supplied","embed_text":[1,0,0,0,0,0,0,0]},{"id":6,"text":"computed words"}]})).await.unwrap();
+        {"id":5,"text":"supplied","$embed_text":[1,0,0,0,0,0,0,0]},{"id":6,"text":"computed words"}]})).await.unwrap();
     let after = fake.embedded.lock().unwrap().clone();
     assert_eq!(after.len(), before + 1);
     assert_eq!(after.last().unwrap(), "doc: computed words");
     let bad = write(
         &e,
-        json!({"upsert_rows":[{"id":7,"text":"x","embed_text":[1,0]}]}),
+        json!({"upsert_rows":[{"id":7,"text":"x","$embed_text":[1,0]}]}),
+    )
+    .await;
+    assert_eq!(bad.unwrap_err().status, 400);
+    // Arbitrary $-prefixed attribute names are still rejected.
+    let bad = write(
+        &e,
+        json!({"upsert_rows":[{"id":7,"text":"x","$embed_other":[1,0,0,0,0,0,0,0]}]}),
     )
     .await;
     assert_eq!(bad.unwrap_err().status, 400);
@@ -245,7 +256,7 @@ async fn supplied_vectors_skip_the_provider_and_are_validated() {
     assert_eq!(bad.unwrap_err().status, 400);
     write(
         &e,
-        json!({"upsert_rows":[{"id":8,"embed_text":[0,1,0,0,0,0,0,0]}]}),
+        json!({"upsert_rows":[{"id":8,"$embed_text":[0,1,0,0,0,0,0,0]}]}),
     )
     .await
     .unwrap();
@@ -420,7 +431,7 @@ async fn provider_errors_map_to_http_statuses() {
 async fn single_query_rerank_orders_by_score() {
     let (e, fake) = engine(false).await;
     seed(&e).await;
-    write(&e, json!({"upsert_rows":[{"id":5,"text":"jumps high fox"}, {"id":6,"embed_text":[0,0,0,0,0,0,0,1]}]})).await.unwrap();
+    write(&e, json!({"upsert_rows":[{"id":5,"text":"jumps high fox"}, {"id":6,"$embed_text":[0,0,0,0,0,0,0,1]}]})).await.unwrap();
     let r = query(
         &e,
         json!({"rank_by":["text","BM25","fox jumps"],"limit":10,
@@ -615,4 +626,149 @@ async fn plain_vector_queries_are_unchanged_by_configured_models() {
 async fn seed_n(e: &Engine) {
     write(e, json!({"schema":{"text":{"type":"string","embed":"fake-embed"}},"upsert_rows":[
         {"id":21,"text":"fox den","vector":[0,0,1,0]},{"id":22,"text":"dog bed","vector":[0,0,0,1]}]})).await.unwrap();
+}
+
+#[tokio::test]
+async fn patching_an_embedded_source_attribute_is_rejected() {
+    let (e, _) = engine(false).await;
+    write(
+        &e,
+        json!({"schema":{"text":{"type":"string","embed":"fake-embed"},"tag":"string"},
+               "upsert_rows":[{"id":1,"text":"brown fox","tag":"a"}]}),
+    )
+    .await
+    .unwrap();
+    // Patching an unrelated attribute succeeds.
+    write(&e, json!({"patch_rows":[{"id":1,"tag":"b"}]}))
+        .await
+        .unwrap();
+    // Patching the embedded source attribute via patch_rows, patch_columns, or patch_by_filter is 400.
+    for bad in [
+        json!({"patch_rows":[{"id":1,"text":"new text"}]}),
+        json!({"patch_columns":{"id":[1],"text":["new text"]}}),
+        json!({"patch_by_filter":{"filters":["id","Eq",1],"patch":{"text":"new text"}}}),
+    ] {
+        let err = write(&e, bad).await.unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("embedded"), "{}", err.message);
+    }
+    // Once embed is removed from the schema, patching the attribute works again.
+    write(
+        &e,
+        json!({"schema":{"text":{"type":"string","embed":null}}}),
+    )
+    .await
+    .unwrap();
+    write(&e, json!({"patch_rows":[{"id":1,"text":"patched"}]}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn embed_query_allows_compatible_model_override_and_rejects_mismatched_dims() {
+    let (e, fake) = engine(false).await;
+    seed(&e).await;
+    // Override model on an embedded string attribute with matching dims succeeds and uses its prefix.
+    let r = query(
+        &e,
+        json!({"rank_by":["text","ANN",["Embed","fox",{"model":"fake-embed-alt"}]],"top_k":2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&r), vec![3, 1]);
+    assert_eq!(fake.embedded.lock().unwrap().last().unwrap(), "alt: fox");
+    // Override model whose dims do not match the column (4 vs 8) returns 400.
+    let err = query(
+        &e,
+        json!({"rank_by":["text","ANN",["Embed","fox",{"model":"fake-embed-small"}]],"top_k":2}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+}
+
+#[tokio::test]
+async fn compute_attributes_resolves_embed_expressions() {
+    let (e, _) = engine(false).await;
+    seed(&e).await;
+    let r = query(
+        &e,
+        json!({
+            "rank_by": ["id", "asc"],
+            "top_k": 4,
+            "compute_attributes": {
+                "dist": ["text", "VectorDist", ["Embed", "fox"]],
+                "dist_explicit": ["$embed_text", "VectorDist", ["Embed", "fox", {"model": "fake-embed-alt"}]],
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(r["performance"]["embedding_tokens"].as_u64().unwrap() > 0);
+    let rows = r["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let d1 = rows[0]["dist"].as_f64().unwrap();
+    let d2 = rows[1]["dist"].as_f64().unwrap();
+    let d3 = rows[2]["dist"].as_f64().unwrap();
+    assert!(
+        d3 <= d1 && d1 < d2,
+        "fox rows should be closer than dog: {rows:?}"
+    );
+    assert!((d3 - rows[2]["dist_explicit"].as_f64().unwrap()).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn write_to_embedded_namespace_without_models_returns_clear_400() {
+    let store = Storage::open(&StorageConfig {
+        url: "memory://".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // Seed using an engine with models configured on the shared in-memory store.
+    let fake = Fake::default();
+    let app = Router::new()
+        .route("/v1/embeddings", post(embeddings))
+        .with_state(fake);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let models = bf_models::Models::new(
+        serde_json::from_value(json!({
+            "fake-embed": {"provider":"openai_embeddings","base_url":url,"dims":DIMS,"retries":0},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let with_models = Engine::with_config(
+        store.clone(),
+        EngineConfig {
+            indexing: false,
+            models: Some(models),
+            ..Default::default()
+        },
+    );
+    write(
+        &with_models,
+        json!({"schema":{"text":{"type":"string","embed":"fake-embed"}},
+               "upsert_rows":[{"id":1,"text":"fox"}]}),
+    )
+    .await
+    .unwrap();
+    // Reopen on the same store without [models]: writing text without a vector explains why.
+    let without_models = Engine::with_config(
+        store,
+        EngineConfig {
+            indexing: false,
+            ..Default::default()
+        },
+    );
+    let err = write(
+        &without_models,
+        json!({"upsert_rows":[{"id":2,"text":"dog"}]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("[models]"), "{}", err.message);
 }

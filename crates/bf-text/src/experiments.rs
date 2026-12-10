@@ -525,6 +525,7 @@ fn reorder_msmarco() {
             continue;
         }
         let start = Instant::now();
+        builder.settle();
         let order = bisect_documents(&builder);
         let partition_seconds = start.elapsed().as_secs_f64();
         assert!(
