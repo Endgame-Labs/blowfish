@@ -36421,6 +36421,43 @@ Late docs/s at least 1.35 times: not attempted. At 500 segments, with text, all 
 One c7gd.2xlarge for about 0.7 hours (about $0.40 with the volume). The instance is terminated, the security group and key pair are gone, and the `tmp/li1/` prefix is empty. Stage logs came from `BF_TRACE_STAGES`; the runs are reproducible with `bench/nq/load.py --uuid-ids` (with or without `--vectors-only`) against the settings in the setup paragraph.
 
 
+### TU1b: review fixes, the final code under the burst, and the idle build is not bimodal
+
+**Fixes** (`warm_graph.rs`; the review found no correctness bug, only foreground-latency risks and waste):
+
+1. A `Verify` replay paces like a `Walk` again (`paces`): the foreground is already on the graph then. Only a first pass's graph, which does not serve yet, runs flat out.
+2. A replay no longer waits for three permits at once, which blocked every foreground query behind it in the semaphore's FIFO queue while permits sat idle. It waits for one, then takes up to two more only if free right now (`take_permits`), and runs as many of its three plans together as it holds permits (3, 2 then 1, or 1 at a time). At `query_concurrency` 1 or 2 it never runs more plans than permits.
+3. The warm-up (`warm_references`) looks at the namespace's snapshot every 32 banked queries (the bank's own minimum) and stops on a newer one. Its `put` for another snapshot is now dropped instead of calling `reset()`, so it and a running replay can no longer wipe each other.
+4. The warm-up stops when a replay starts (a second holder of the answers), so the two no longer walk the same bank from offset 0.
+5. An answer is kept only while someone holds the answers (`holders > 0`), and the warm-up task is aborted on drop (`AbortOnDrop`), so a panicking build task cannot leave an orphaned entry of up to 8 MiB.
+6. Tests: pacing by mode, permits taken without queueing (including a semaphore smaller than the plan count and one with free permits only partly available), the warm-up stopping on a newer stamp or a second holder, and no entry when there is no holder. Workspace clippy is clean, and the debug `cargo test --workspace` passes (1,217 tests).
+
+**Setup.** One on-demand `m7gd.2xlarge` (3.3 instance-hours; the instance, key pair, security group, and `tmp/tu1b` prefix are deleted and checked). Base is main `ced7ba6` (v0.1.166, a docs-only merge since), candidate is the branch's fix commit (the same code, formatted), both release builds with `target-cpu=neoverse-v1`, separate target directories, binary mtimes checked. Same harness as TU1 (`tu1_probe.sh`; 16 clients, server on CPUs 0 to 5 in 24 GiB, `BLOWFISH_SINGLE_WRITER=true`), each arm with its own copy of one disk cache primed by one discarded idle run. Order: base, cand, cand, base. A first attempt on this instance ran without `BLOWFISH_SINGLE_WRITER` and read every query's WAL tail from S3 (78,000 HEADs, one-client p50 12 ms against 4), so I aborted it and discarded it.
+
+| Run | Time to usable s | Queries in 1,200 s | During q/s | During p90 ms | During p99 ms (median window) | Served q/s (after usable) | Served p90 ms | Steady q/s | Steady p90 ms | Recall@10 | Peak RSS GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base 1 | 933 | 2,017,922 | 1,148 | 8.0 | 9.0 | 4,115 | 2.7 | 4,673 | 1.3 | 0.9826 | 11.26 |
+| cand 2 | 416 | 4,087,214 | 908 | 7.0 | 8.0 | 5,016 | 1.2 | 4,669 | 1.3 | 0.9827 | 10.73 |
+| cand 3 | 351 | 4,338,104 | 908 | 7.1 | 8.0 | 4,937 | 1.3 | 4,690 | 1.3 | 0.9831 | 10.90 |
+| base 4 | 768 | 2,644,410 | 1,307 | 7.1 | 8.0 | 4,207 | 2.1 | 4,212 | 1.5 | 0.9832 | 10.85 |
+| **median base** | **851** | **2.33 M** | **1,228** | **7.6** | 8.5 | 4,161 | 2.4 | 4,443 | 1.4 | 0.9829 | 11.06 |
+| **median cand** | **384** | **4.21 M** | **908** | **7.05** | 8.0 | 4,977 | 1.25 | 4,680 | 1.3 | 0.9829 | 10.82 |
+
+- **Time to usable: 851 to 384 s (-55 percent)**, and **queries over the first 1,200 s: 2.33 M to 4.21 M (+81 percent)**, which is TU1's gain (847 to 366 s, +70 percent) holding on the final code, with the fixes and the in-flight gate. Both candidate runs beat both base runs.
+- **During-build p90: 7.6 to 7.05 ms, no worse (bar: TU1's 8.0 ms)**; the TU1 candidate's +0.9 ms did not reappear (7.0 and 7.1 ms here, the base reading 8.0 and 7.1). During-build q/s is still 26 percent lower (908 against 1,228), for 430 s of building instead of 850.
+- Recall, steady q/s and p90, and peak RSS are at parity or better.
+
+**The idle build is not bimodal.** `tu1_probe.py --idle` reads the server's `build_wall_seconds` and `build_cpu_seconds` when the build stops, and the status then shows one of two graphs: the first pass's graph (built at about 170 to 183 s, about 530 to 570 CPU s) or the finished graph (constructed at 233 to 244 s, about 200 CPU s more, the second pass). TU1's "fast" idle runs (166 and 179 s) read the first-pass graph and its "slow" ones (235 and 252 s) read the finished graph; the build did not change. Each log in `bench/players/results/tu1b/` has both lines (`first pass built ... seconds=` and `constructed; calibrating recall ... seconds=`). Idle runs here (three each, plus one discarded priming run for base):
+
+| Arm | First pass built s | Finished graph constructed s | Build CPU s as reported |
+| --- | --- | --- | --- |
+| base (4 runs) | 174, 174, 183, 175 | 236, 236, 244, 236 | 571, 571, 570, 573 |
+| cand (3 runs) | 176, 169, 167 | 242, 235, 233 | 545, 531, 530 |
+
+Main shows the same two numbers, and the candidate is at parity or slightly faster (the first pass's CPU is 5 percent lower, because it builds without rests), so **the idle bar holds** and TU1 did not cause the spread. The earlier "base 178 to 190 s" TU1 idle figures were all first-pass reads, so the TU1 idle comparison mixed the two. In all six idle runs the finished graph's replay ended without earning an effort in time, and the first pass's graph kept serving, as in the loaded runs. `tu1_probe.py` should report both lines instead of whichever graph the status shows; I did not change the probe's output in this round.
+
+**Not measured:** a sparse foreground (a build that rests only when contended is unchanged), filtered or hybrid queries, and writes arriving during a build (the stamp re-check is covered by unit tests, not a load).
+
 ## Round AM1: switching alpha from 1.0 to 1.2 partway through Pass 1 and dropping Pass 2 fails its kill test (build CPU rises 11 to 29 percent instead of falling); nothing ships
 
 **Question.** Neon's idea (2026-12-10): run Pass 1 at alpha 1.0 for the first `f * n` insertions, then at alpha 1.2, and drop Pass 2 (or shrink it to a repair pass over the first `f * n` nodes). The late insertions would prune against an already navigable graph, so Pass 2's 262 s would go away.
