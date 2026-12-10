@@ -36133,3 +36133,61 @@ Base recall spread between its two builds is 0.0008 (effort 100) and 0.0007 (eff
 - A wider second pass (beam 36) buys back about 0.002 of the recall lost at beam 64 for 69 CPU-seconds, which leaves it at about the same CPU and recall as beam 72 with the 24 second beam.
 - A 9 percent saving with a recall gain of 0.001 is real but small, adds a wave schedule (a first-wave size, a growth factor, and the medoid moved to the front) to the build, and was not run on the server, so it does not meet the bar for replacing the random start. I did not ship it. If a later round wants to bank it, the change is local to `vamana.rs` (about 40 lines): empty lists, `order` split at `1,024 * 4^k`, one `crew.run` per wave.
 - Not tried: a smaller first wave or growth factor 2 or 8, steering the waves' first 1,024 nodes with exact distances, and a third pass. None was run, since the beam-for-beam comparison above already shows the recall loss at every beam below 96.
+
+## Round GY1: the graph builder takes under a core while a burst runs, and the foreground gap is the path, not the builder (nothing ships)
+
+**Question.** GC1 left the builder at about 38 percent of the server's samples during a build, with foreground q/s during the build (910 to 981) well under steady (1,183 to 1,280). Can the builder yield to foreground queries (idle scheduling, fewer threads, or cooperative yielding) so that the during-build q/s and p90 gap against steady halves, without a build under load stalling?
+
+**Outcome: the kill rule applies; nothing ships.** The builder is not where the gap comes from. Over a whole build under 16 clients, the builder takes 0.9 of the 6 cores (15 percent of the server's CPU), and the foreground is on the IVF path until the finished graph is verified. The graph path then answers 3 times as many queries per second. Giving up all of the builder's priority (everything at `SCHED_IDLE`) buys 5 percent q/s and 8 percent 1-client p90, at the price of a build 28 percent longer, and a longer build is a longer stay on the slow path. Letting the builder go flat out does the opposite. Both ends are measured below.
+
+### How the builder shares the machine today (item 1)
+
+| Part | What it is |
+| --- | --- |
+| Pool | `warm-graph-N`: `clamp(cores / 3, 2, 6)` rayon threads (2 on the 6 cores of the test server), normal priority. They run the source read, the SQ8 encode, the one-bit codes, and the insertion batches |
+| Rest | After each insertion batch a pool worker sleeps 8 times that batch's CPU time while `foreground units + workers > cores` (`REST_FACTOR`, `contended`). That is a duty cycle of at most 1 in 9 per worker. The source read, encode, and one-bit phases do not rest |
+| Helpers | `bf-recluster-elastic-N`: up to `cores - 1 - pool` extra threads (3 here), `SCHED_IDLE` and nice 19, which park between batches whenever a query, write, or index pass is in flight, so under a burst they run only in gaps |
+| Queries | `bf-query` threads and the tokio runtime, unchanged. A query never queues behind a builder task: the builder runs on its own threads, and the queries' permits are separate |
+
+So the scheduling the brief asks for (low priority, a thread count derived from the cores, yielding at batch boundaries) is already there in two of its three forms. Measured per thread name (`/proc/PID/task`, 10 to 32 second windows, 16 clients on two pinned cores, server on six, NQ store, m7gd.2xlarge): while a pass 1 batch loop runs, the pool takes 0.35 core, the helpers 0.17 core, and the six query threads 4.8 cores; the build's encode phase takes the pool to 1.3 cores for about 15 seconds.
+
+### What the foreground sees, over the whole build (base, 4 runs)
+
+Windows of 10 seconds of 16-client load, with 1-client p50 and p90 after each (100 queries), the server's own `build_wall_seconds`, and threads by name.
+
+| Run | Build wall s | During q/s (median) | During 1-client p90 ms | Builder cores | After build q/s | After p90 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| base, run 1 | not logged | 1,274 | 7.7 | 0.9 | 3,704 | 2.9 |
+| base, run 2 | 872 | 1,268 | 7.7 | 0.9 | 3,971 | 2.8 |
+| base, run 3 (a compile ran on the box for the first 4 minutes, so the first 20 windows are dropped) | not logged | 1,249 | 8.0 | 0.9 | 4,187 | 1.9 |
+| **builder at `SCHED_IDLE` from the start** (`chrt -i` on the pool, helpers already) | **1,117** | **1,372** | **7.0** | **0.6** | 3,955 | 2.1 |
+| **pool workers never rest** (experiment binary, `rests = None`) | **471** | **957** | 7.7 | **1.6** | 4,097 | 2.5 |
+| idle server (no load after the heat pass) | 184 | n/a | n/a | n/a | n/a | n/a |
+
+The path switch is the whole story: while the build runs, queries are served by IVF at about 1,270 q/s; once the finished graph is verified, the same load is served at 3,700 to 4,200 q/s with a 1-client p90 of 2 to 3 ms instead of 8. The first pass's graph is built at 610 seconds (326 with no rests, about 860 at idle priority), but it is never accepted: its calibration climbs effort 60, 75, 94, and 118 and each window reads below IVF (graph 0.944 to 0.960 against IVF 0.963 to 0.967), so queries stay on IVF until pass 2 is done and the finished graph is verified (`warm graph swapped for the finished graph`). So **time to usable is the build's wall time**, and the foreground gap is that many seconds long.
+
+The paired scheduling probe (one build, 8 windows of 32 seconds, the builder alternating between its own scheduling and `SCHED_IDLE`, four of each): normal 1,305, 1,307, 1,312, 1,302 q/s against idle 1,370, 1,373, 1,372, 1,368, which is **+5.0 percent**, and 1-client p90 8.0 against 7.0 ms. The builder's CPU in those windows fell from 0.52 to 0.27 core, and the gain is exactly that freed CPU (queries have 6 cores minus the builder). Nothing more can be taken from the builder by scheduling: at most 9 percent of the server.
+
+### Against the bar
+
+- **During-build gap halved: no.** The real gap is 1,270 against about 3,800 q/s (a third) and 7.7 against about 2.5 ms p90. The best case of yielding (everything at idle priority) moves q/s by 5 percent and p90 by 0.7 ms: about 4 percent of the gap, not half. GC1's "steady" of 1,183 to 1,280 q/s does not reproduce here: the same instance, the same pinned clients, and GC1's own 2,000-query pass (`rg1_drive.timed`) read **3,566, 3,774, and 3,591 q/s** on the finished graph in this round (GC1 had `perf stat` on the server; I did not). I could not tell from the data whether the difference is that, the cold disk cache after a restart, or a state its steady pass was in. What I can say is that the brief's gap (a quarter) is the smaller of two gaps, and the larger one is path, not scheduling.
+- **Idle-server build time within 5 percent:** satisfied by construction (idle scheduling costs nothing on an idle server; the idle build took 184 s of server wall and 603 CPU seconds), but moot.
+- **A bound so that a saturated build always finishes:** the helpers at idle priority and the pool at normal priority with a rest duty of 1 in 9 is already that bound; the pool at `SCHED_IDLE` still finished (1,117 s, because the helpers use the gaps), so no stall either way.
+
+### What would help, and is a decision for Kyle
+
+The choice is not whether the builder yields but how long the foreground stays on IVF:
+
+| Builder | Build wall | q/s while it builds | Queries served in the first 20 minutes (graph at 3,800 q/s once usable) |
+| --- | ---: | ---: | ---: |
+| `SCHED_IDLE` | 1,117 s | 1,372 | about 1.9 M |
+| today | 872 s | 1,270 | about 2.4 M |
+| pool never rests | 471 s | 957 | about 3.2 M |
+
+Over a 20-minute horizon the unyielding builder serves a third more queries than today's, although it serves a quarter fewer queries per second while it runs, and the brief's metric (during-build q/s) ranks the three the other way round. A load that lasts only the length of the build (a burst) prefers yielding; a sustained load prefers finishing. If a decision is wanted, the lower-risk one is today's: it is the middle, and neither end moves the gap that matters. **Other levers, not tried here (out of scope):** accept the first pass's graph at a lower effort sooner (its quality, 0.96 against IVF's 0.967, is close), or run the calibration's replay (which took 117 ms a sample under the burst against 10 ms idle) at a higher share. No SPEC change is needed.
+
+### Setup, cost, and reproduce
+
+One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64): 1.8 instance-hours; the instance, volume, key pair, security group, and the `tmp/gy1` prefix are deleted and checked (only the old stuck X1 key pair remains). Base is main at `0805428` (the GC1 merge); the experiment binary is the same tree with the pool workers' rest turned off (`let rests = None` in `Phase::for_batches`; not committed). Release builds, `target-cpu=neoverse-v1`, separate target directories. Server on CPUs 0 to 5 in a 24 GiB cgroup, clients on 6 and 7, the warm NQ store copied to `tmp/gy1/store`, `RUST_LOG=info`. The three planned interleaved pairs against main were not run: with no candidate that moves the metric, there was nothing to pair.
+
+`bench/players/gy1_probe.sh NAME [WINDOWS] [SECONDS]` with `EXTRA="--timeline --after 3"` (a timeline of the whole build, windows with thread-name CPU), `EXTRA="--force B"` (the builder at idle priority), `EXTRA="--idle"` (an idle build), or no extra (the ABAB probe); `gy1_probe.py` is the driver. Results are in `bench/players/results/gy1/`. Run it from a box set up as in RG1 and GC1.
