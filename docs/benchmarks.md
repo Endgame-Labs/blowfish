@@ -36713,3 +36713,30 @@ steady resident memory of every f16 namespace's unindexed tail by about a quarte
 the burst bar. (3) Add the in-flight reductions above in a follow-up round, which could reach it.
 
 Scratch (driver, binaries, the main worktree) was deleted with `.scratch/`.
+
+## Round PB1: building text postings in parallel by term cuts CPU 20 percent but not time to indexed (1.05 times; bar 1.3 times missed, nothing ships)
+
+**Question (from the hourly consult).** On the NQ text-only load, the serial inserts in `build_text` (`bf-text`'s `SegmentBuilder::add_document`) were assumed to take 45 percent of the 36 s load. If a parallel-by-term builder makes that phase 2.5 times faster, time to indexed should fall 1.37 times. Bar: at least 1.3 times faster to indexed, at most 10 percent more peak RSS, and identical segments.
+
+**Setup.** Main at `58b8b1b` (v0.1.167), `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity), a release server on a local file store with no pinning, 8 vCPUs, and no other load. "Indexed" is `index.status == "up-to-date"` on the namespace metadata. CPU is the server's user plus system time. The baseline took 29.6, 24.9, and 28.6 s to load (the 36 s in the BM2 write-up was a busier VM).
+
+**Step 1: the kill test.** Temporary timers in `build_text` (not kept), summed over 14 segment builds (28 field builds): the text field's `add_document` loop took 160 s of builder-thread time (11.8 s of each 16.3 s, 200,000-row segment build), tokenizing 40 s, and `finish` 32 s. The title field's `add_document` took 2 s in all. That is 35 percent of the load's 464 CPU-seconds, so the 23 percent kill line did not fire, and I built the prototype.
+
+**Step 2: the prototype.** Per document, tokens sort by `(hash, text, element, position)` on the rayon pool. Per-shard hash maps (one per thread, a term never spans two) append each chunk's postings in row order in parallel, and the shards merge into the same term-ordered map at `finish`, so the encoder is untouched. A test kept the old one-map builder as an oracle: identical bytes for 0 to 2,500 rows with and without positions, one batch, uneven batches, one document at a time, and 1, 2, 3, and 7 threads. The loop fell from 11.8 s to under 2 s per segment.
+
+**Step 3: the load, three pairs (main M, prototype P).**
+
+| Run | Loaded | Indexed | CPU-s | Peak RSS |
+|---|---:|---:|---:|---:|
+| M1 | 29.6 s | 139.6 s | 473.7 | 5,440 MB |
+| P1 | 23.0 s | 138.7 s | 379.0 | 5,277 MB |
+| M2 | 28.6 s | 145.0 s | 479.2 | 5,405 MB |
+| P2 | 23.5 s | 140.4 s | 396.5 | 5,217 MB |
+| M3 | 24.9 s | 144.6 s | 481.8 | 5,376 MB |
+| P3 | 21.7 s | 130.7 s | 366.0 | 5,238 MB |
+
+Means: indexed 143.1 s (M) and 136.6 s (P), **1.05 times**; CPU 478 s and 380 s (**20 percent less**); peak RSS 5,407 MB and 5,244 MB (3 percent less); load phase 27.7 s and 22.7 s (1.2 times). Three more P runs (two under `perf`, one for a CPU timeline) gave 131.6 to 138.5 s. Identical segments were checked by the oracle test, not by comparing the stores of the load runs (file names carry UUIDs). The hybrid load was not run, because nothing ships.
+
+**Why the wall time did not move.** Segment builds overlap and run on blocking threads beside the indexer, so the serial `add_document` loop was CPU the machine could spare, not the critical path. A CPU timeline of the prototype shows 1.5 to 2 busy cores for 15 to 20 s stretches in the middle and for the last 40 s of the run (the load has 4 cores busy at best). Samples in those stretches (`perf`, no frame pointers) put the busiest thread on `bf_engine::text::adjust` (11 to 15 percent of all samples: it tokenizes every document a second time and updates the namespace's per-term document-frequency `BTreeMap`, called serially per document from `indexer.rs` `adjust`), `memcmp` (18 to 23 percent, mostly that map and its sorted keys), and `serde_json` string escaping (18 to 20 percent, of the statistics or term dictionaries being serialized). **The next candidate is that statistics path**, not the postings builder: reuse the tokens the build already made, count document frequencies per shard in parallel, and check what is serialized and how often. I did not test that.
+
+**Verdict.** Miss on the bar (1.05 times against 1.3 times), so nothing ships. The prototype, with the oracle test, is `pb1-prototype.patch` in the worktree root (not committed), and it is a clean win on CPU (20 percent) if CPU ever becomes the limit. Scratch (binaries, stores, the NQ download, and `target/`) was deleted.
