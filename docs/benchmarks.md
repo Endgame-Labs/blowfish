@@ -33061,6 +33061,112 @@ paired completion time was 1.601× main (1.517–1.639). Waiting bodies contribu
 RSS outside the reserve. The median paired idle p50 ratio was 1.013×
 (0.976–1.504).
 
+## Round SI1 — Pack vectors while a write uploads, not after
+
+**Verdict: killed at the measurement gate. Nothing coded, nothing ships.** At the SF7g burst's RSS peak, raw
+request bodies are about 10% of resident memory, under the round's 30% bar. Packing vectors during upload could
+trim at most about 90 MiB (6%) from the peak, against the 345 MiB needed to reach 1,148 MiB.
+
+**Setup.** Release build of main (`b584863`) on this 8-vCPU VM, run alone. Sixteen clients each sent one
+50,434,512-byte write (24,500 rows of 384-d base64 f32, f16 schema, cosine) to its own namespace. The server used
+a local file store, indexing off, and a 1 GiB reserve, the SF7g burst's shape. A temporary probe thread (reverted) sampled
+`VmRSS` every 15 ms next to two byte counters: bodies fully received and waiting for the FIFO queue, and bodies
+whose reservation was held (parse and commit).
+
+| Run | Time to last ack | Peak `VmHWM` |
+|---|---:|---:|
+| Main, no probe | 2.92 s | 1,459 MiB |
+| Main, probe | 2.78 s | 1,444 MiB |
+
+The first run matches SF7g's 1,493 MiB on EC2 to within 3%.
+
+**What holds the memory** (probe run, sampled every 150 ms):
+
+| Moment | RSS | Raw bodies waiting | Raw bodies in parse or commit (3 × 48 MiB) |
+|---|---:|---:|---:|
+| Queue fullest | 1,143 MiB | 625 MiB | 144 MiB |
+| Half drained | 1,224 MiB | 480 MiB | 144 MiB |
+| Mostly drained | 1,343 MiB | 192 MiB | 144 MiB |
+| **RSS peak** | **1,424 MiB** | **0 MiB** | **144 MiB** |
+
+RSS keeps rising as the queue drains. The peak comes after every body has been dequeued, when the three admitted
+requests (each charged about 290 MiB) hold their parsed rows, normalized columns, and WAL buffers. Raw bodies are
+769 MiB (52% of the peak RSS) only at the moment the queue is fullest, and RSS is 1,143 MiB then, 280 MiB below the peak.
+
+**Why packing during upload cannot reach the bar.** Moving base64 f32 to packed f16 cuts waiting bytes by 62.5%, which would
+lower the early samples, but the peak is set later by the in-flight working set. At the peak, packing would shrink only the
+three live bodies, saving about 90 MiB, so peak RSS would go from about 1,444 to about 1,350 MiB (1.07× less) against
+the 1.15× kill line. A streaming parser would also add the hard parts (schema races, identical errors for
+truncated base64, wrong dimensions, NaN, and mixed f32 and f16) for a gain the measurement rules out.
+
+**Where the peak could be cut instead** (not tried here): the in-flight working set (about 290 MiB charged per 48 MiB
+request, mostly parsed rows, normalized columns, and WAL buffers) and the fixed charge's fit to it. Those belong
+in a separate round.
+
+Scratch (driver, probe logs) was deleted with `.scratch/`.
+
+## Round IW1 — Shrink a write's in-flight working set
+
+**Verdict: killed at the measurement gate. Nothing ships.** The in-flight working set is not what sets the SF7g burst's
+peak. After every write is acknowledged, the server still holds **1,133 MiB** of live heap: the sixteen namespaces'
+resident rows, about 68 MiB each. The burst's peak RSS is 1,490 to 1,510 MiB, so the in-flight transient is only
+about 360 MiB of it. Even a working set of zero would lower the peak by 1.31×, and three 48 MiB bodies alone
+put the floor near 1.17×, against the 1.3× bar. The one change tried, streaming the WAL encode, lowered the peak RSS
+by 5 to 9%.
+
+**Setup.** Release build of main (`ced7ba6`) on this 8-vCPU VM, run alone: a local file store, indexing off, a 1 GiB
+reserve, and sixteen clients each sending one 50,445,625-byte write (24,500 rows of 384-d base64 f32, f16 schema, cosine)
+to its own namespace. The profile read jemalloc's `allocated` every 4 ms and at each stage boundary, using a temporary
+probe that was reverted. The idle server holds 16 MiB.
+
+**One 48 MiB request, live heap above idle, by stage:**
+
+| Stage | Live after | Held by |
+|---|---:|---|
+| Body received | 48 MiB | the body |
+| Parsed (peak, body still held) | 112 MiB | body 48 plus parsed request 64 |
+| Body dropped | 56 MiB | parsed request: 24,500 id and vector strings plus maps |
+| Expanded and normalized rows | 121 MiB | request 56 plus rows 65; the row's vector string is a second 2,048-byte copy |
+| WAL: packed vectors | 151 MiB | a list of 24,500 packed strings (+30 MiB) |
+| WAL: JSON text | 191 MiB | one `Vec` grown to the JSON (+40 MiB) |
+| WAL: compress (**peak**) | **211 MiB** | JSON, packed strings, zstd's worst-case output buffer, and a copy to prepend the version byte |
+| After the slot commits | 64 MiB | the rows, now in the namespace state |
+
+The peak is 4.4 times the body, under the 6 times the admission charge allows (about 290 MiB per request). Alive together
+at the peak that needn't be: the packed strings and the JSON (70 MiB), and the parsed request (56 MiB), which the commit
+keeps only so a conflicting slot can redo the write.
+
+**What the burst holds.**
+
+| Moment | Live heap |
+|---|---:|
+| Bodies queued, none admitted | about 900 MiB |
+| Peak RSS (`VmHWM`, four runs) | 1,490 to 1,510 MiB |
+| After the last acknowledgment (small-write phase) | 1,133 MiB |
+
+Each write's rows stay in its namespace's state after the commit, as a 2,048-byte string plus a map node per row. With
+indexing on, the peak is the same (1,438 MiB in one run), because the indexer's own buffers fill the same room.
+
+**What was tried.** Streaming the WAL encode: pack each vector as it is written, and write the JSON straight into a
+zstd encoder with its length declared up front, so neither the packed strings nor the JSON text exist whole. It removes
+about 70 MiB from the per-request peak. Release builds, the same burst, two interleaved pairs:
+
+| Build | Peak RSS | Time to last ack |
+|---|---:|---:|
+| Main | 1,496 and 1,499 MiB | 4.17 and 4.81 s |
+| Streamed WAL | 1,426 and 1,368 MiB | 4.60 and 5.32 s |
+
+That is 1.05 to 1.10 times less, inside the run-to-run noise on time. Its frames matched one-shot compression byte for
+byte up to about 130 KB of JSON, and past a few MB they decoded to the same JSON but differed by a few bytes (zstd's
+streaming and one-shot encoders choose different matches), so it also fails the byte-identical bar.
+
+**What would reach it.** The resident row, not the write in flight: an f16 vector held as 768 bytes instead of a
+2,048-byte base64 f32 string would take about 25 MiB off each 68 MiB namespace, 400 MiB off this burst (1.37 times
+lower). That changes how every reader decodes a stored vector, with no schema at hand to tell f16 from f32 in
+`decode_vector`, so it is a separate round with its own design, not a tweak to the write path.
+
+Scratch (driver, probe logs, binaries) was deleted with `.scratch/`.
+
 ## Round IG2 — Does a larger bulk-load flush pay now that tail scans are cheap?
 
 **Verdict: no. Measured, nothing coded.** Flushing later does not cut the bytes written, and the one way to flush much
