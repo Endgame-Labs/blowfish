@@ -36937,6 +36937,54 @@ expanded rows' vectors straight into the resident form (the raw-row stage is 65 
 which needs a way to tell a converted vector from a client's `~` string without changing the error order.
 
 Scratch (driver, binaries, the main worktree) was deleted with `.scratch/`.
+## Round TG1: the trigram index is charged at its resident size, so a fuzzy query stops decoding it (ships; 40,000 rows: 1,000 to 1,900 ms to 0.1 to 0.4 ms warm)
+
+**Measured first.** The segment's `trigram.*.bfx` is JSON of two maps (`sensitive` and `folded`, trigram to Roaring bitmap), and each bitmap is written as an array of its serialized bytes, one decimal number per byte. So the file is about 3 times its decoded size. `get_value` charged every decoded value to the cache at 16 times its file size, a stand-in for "decoded is bigger than the file" that is wrong for this one.
+
+| Rows (600-byte passages) | File | Old charge (16x) | Heap the decode holds | New charge |
+|---:|---:|---:|---:|---:|
+| 6,000 | 37.0 MB | 592 MB | 21.8 MB | 19.2 MB |
+| 40,000 | 154.8 MB | 2.48 GB | 62.3 MB | 62.1 MB |
+| 150,000 | 512.3 MB | 8.2 GB | not measured | about 233 MB (TG1b) |
+
+The heap column is jemalloc's `allocated` before and after the decode. The new charge (`Trigrams::resident_bytes`) is derived, not tuned: a key string rounded to 16 bytes, its `BTreeMap` slot at 1.5 times the key and bitmap handles (nodes average two thirds full), and each bitmap's serialized size rounded to 16 and raised an eighth for allocator size classes. The cache's general budget on this VM was 1.61 GiB, so the old 40,000-row charge never fit, and every query decoded the whole index.
+
+**Which queries use it.** `Fuzzy`, `Regex`, `Glob`, `NotGlob`, `IGlob`, and `NotIGlob` (one path in `segment.rs`, `filter_rows`); `contains` and the text filters use the BM25 index. The fix covers all six.
+
+**What changed.**
+- The trigram index is charged at `Trigrams::resident_bytes`. The other `get_value` callers keep their charge.
+- A cold decode reads the file's exact `serde_json::to_vec` shape directly (digits of each bitmap parsed in one loop; an escaped key goes through serde alone), and anything else (spacing, damage) goes through serde as before. Cold decode of the 40,000-row index fell from about 1.0 s to 0.4 s (loaded VM; read of the 155 MB file included). A test checks the direct reader against serde on escaped keys, Unicode, 70,000-row containers, pretty-printed input, and damaged input.
+- The index format and filter semantics are unchanged.
+
+**Numbers** (release, `crates/bf-engine/examples/trigram_scale.rs`, memory storage, jemalloc; the VM's load average was 15 to 25 from other workers, so read ratios; every repeat is a distinct query so the filter cache never answers; `ms:` is queries 1 to 4, the first one cold).
+
+| Rows | Case | Main (first, then repeats) | TG1 (first, then repeats) |
+|---:|---|---|---|
+| 6,000 | zero-candidate, filter only | 225, 0.3, 0.1, 0.1 | 152, 0.2, 0.1, 0.0 |
+| 6,000 | rare, filter only | 10.4, 1.5, 1.3, 1.2 | 9.9, 1.0, 0.8, 0.7 |
+| 6,000 | common, filter only | 19.5, 4.1, 3.4, 4.5 | 11.4, 3.5, 3.6, 4.4 |
+| 40,000 | zero-candidate, filter only | 1,867, 1,656, 1,408, 1,628 | 599, 0.3, 0.1, 0.0 |
+| 40,000 | zero-candidate, BM25 + fuzzy | 1,727, 1,546, 1,531, 1,440 | 0.4, 0.1, 0.3, 0.4 |
+| 40,000 | rare, filter only | 1,945, 1,366, 1,684, 1,537 | 55, 9.1, 6.3, 6.5 |
+| 40,000 | common, filter only | 1,500, 1,754, 1,521, 1,435 | 79, 26, 27, 26 |
+| 150,000 | zero-candidate, filter only | 3,848, 3,589, 3,625, 4,018 | 2,298, 0.7, 1.8, 0.1 |
+| 150,000 | rare, filter only | 4,695, 4,621, 4,101, 4,351 | 334, 39, 38, 38 |
+| 150,000 | common, filter only | 4,776, 4,328, 4,195, 4,000 | 449, 128, 131, 129 |
+
+Warm zero-candidate at 40,000 rows is 0.1 to 0.3 ms against 1,400 to 1,900 ms (over 5,000 times; the bar was 20 times and 10 ms). Warm time at larger sizes follows the candidates (rare 6.5 ms at 40,000 and 38 ms at 150,000 for a 3.75 times larger namespace; this corpus reuses its words, so its candidate sets are big). 6,000 rows is unchanged. Peak RSS (the whole harness, which also holds the data): 208 against 231 MB at 6,000 (index kept now), 729 against 731 MB at 40,000, and 2.12 against 1.89 GB at 150,000. All 10 answer sets (ID lists) are identical to main at every size.
+
+**Not fixed: the cold query still reads and decodes the whole index** (155 MB at 40,000 rows, 512 MB at 150,000: 0.4 s and 2.3 s here, and on S3 that file's transfer too). A query needs about 10 of the 35,000 trigrams per map. Reading only those needs a new on-disk layout, so it is written up, not built. Sketch for the coordinator and Kyle:
+- **Layout.** A sorted fence of trigram keys with each posting's offset and length (one small block read first), then the serialized bitmaps back to back, so a query range-reads the fence and then its few trigrams through the existing range cache. The bitmaps are stored as raw bytes, not as JSON numbers, which also cuts the file about 3 times (155 to about 50 MB).
+- **Neon's proposal** drops the `folded` map for ASCII trigrams and unions up to 8 case variants of each query trigram at query time (another 2 times off the file). That changes candidate computation for non-ASCII case folding (`ß`, `İ`), so it needs the property tests FZ1 used. It is a separate step.
+- **Sol's proposal** (scan the column with FZ1's verifier when the index is not cached) reads the text instead of the index, which is more data than the 10 trigrams need; I did not test it.
+- A reader for the old format stays, so existing segments keep working until they are compacted.
+
+**TG1b: three fixes from the review.**
+- **Strictness.** The direct decoder now returns `None` (so serde decides) for a raw control byte (below 0x20) in a key, and for a number with a leading zero (`007`). A test mutates a valid index at every byte (23 replacement values, an insertion of each, and a deletion), plus 10,000 random multi-byte mutations, and asserts the direct path and serde agree on Ok or Err and on the value.
+- **`resident_bytes` undercounted** (1.3 to 1.5 times typically, up to about 4 times for rare trigrams spread over many 65,536-row containers). Leaves are about 55 percent full under ascending inserts, and a 540-byte leaf lands in jemalloc's 640-byte class, so a slot costs about 107 bytes plus 16 for internal nodes (it was 72). Each roaring `Container` also takes 32 bytes in its `Vec` that the serialized size misses. The charge is now serialized size plus 32 per container plus the slot cost (derivation in the doc comment; roaring's own `statistics()` byte counts are wrong, so only its container count is used). `resident_bytes_tracks_the_allocator` decodes an ordinary 20,000-row index (1,118 trigrams, 27 MB file) and a 300,000-row index of rare trigrams spread over 5 containers, and compares with jemalloc's `allocated`: estimate / measured is 0.96 to 1.00 and 0.92 to 1.03 (median of seven decodes; the test asserts 0.9 to 1.5).
+- **Weighing off the async thread.** `get_value_weighed` computes the weight in the `on_worker` closure with the decode, so the walk over every entry runs on a worker and not on the async thread.
+
+Budget re-check: the charge is about 1.56 KB per 600-byte row (40,000 rows hold 62 MB; 150,000 about 233 MB). A single entry is admitted while it is at most the general budget (about 1.5 GiB on the 4 GiB default), so an index stops fitting at about 1.0 million rows of this shape. A segment is capped at 200,000 rows by default, so one segment's trigram index (at most about 310 MB) always fits. Re-run of `trigram_scale` after TG1b (release, loaded VM): 40,000 rows, zero-candidate filter 596 ms cold, then 0.2, 0.1, 0.2 ms warm; rare 77 ms then 7 to 10 ms; 150,000 rows 2,290 ms cold, then 0.4 to 3.2 ms warm.
 
 
 ## Round TA1: the indexer's text statistics count in parallel, once per term (1.33 times faster to indexed, 20 percent less CPU; the bar of 1.25 times is met)
