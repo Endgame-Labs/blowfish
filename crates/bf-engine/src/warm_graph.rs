@@ -2256,6 +2256,10 @@ async fn replay(
         .start(&stamp, 0);
     let mut pass = Pass::default();
     let mut permit_wait = Duration::ZERO;
+    // Where a sample's wall time goes (the end-of-replay line reports the sums): the graph's plan,
+    // the IVF and wide plans, the cost block, and the pacing sleep.
+    let (mut graph_wall, mut ivf_wall, mut cost_wall, mut sleep_wall) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
     // Why the loop ended, and how long it queued for query permits: a replay that queues for long
     // is starved by foreground traffic, and the end-of-replay line says so.
     let mut why = "budget";
@@ -2313,7 +2317,9 @@ async fn replay(
         };
         let store = engine.0.store.clone();
         let ivf_context = context.ivf_reference();
+        let stage = Instant::now();
         let ann = trial_plan(&store, state, query, config, context.clone()).await;
+        graph_wall += stage.elapsed();
         let Ok((ann, ann_cpu)) = ann else {
             drop(permit);
             continue;
@@ -2332,6 +2338,7 @@ async fn replay(
             .unwrap_or_else(|e| e.into_inner())
             .get(&answers_key)
             .and_then(|kept| kept.get(&stamp, identity));
+        let stage = Instant::now();
         let (ivf, wide) = if let Some(pair) = cached {
             metrics::counter!("blowfish_ann_replay_ivf_total", "result" => "hit").increment(1);
             (pair.0.expand(&ann), pair.1.expand(&ann))
@@ -2362,6 +2369,7 @@ async fn replay(
                 );
             (ivf, wide)
         };
+        ivf_wall += stage.elapsed();
         let (ivf, wide) = (&ivf, &wide);
         let Some(truth) = crate::indexed::union_truth(&[&ann, ivf, wide]) else {
             continue;
@@ -2376,7 +2384,9 @@ async fn replay(
             .unwrap_or_else(|e| e.into_inner())
             .wants_cost(replayed);
         if wants_cost {
+            let stage = Instant::now();
             cost::measure(&scope, &store, state, query, config, context).await;
+            cost_wall += stage.elapsed();
         }
         scope.feedback_with_bank(
             crate::indexed::recall(&ann, &truth),
@@ -2390,12 +2400,23 @@ async fn replay(
         // Pace like the live sampler: the slot is free for foreground queries, and the next
         // sample waits half as long as this one took (never over 20 ms), so replay holds a slot
         // about two thirds of the time at most while it runs.
-        tokio::time::sleep((sample_started.elapsed() / 2).min(Duration::from_millis(20))).await;
+        let nap = (sample_started.elapsed() / 2).min(Duration::from_millis(20));
+        sleep_wall += nap;
+        tokio::time::sleep(nap).await;
     }
     tracing::info!(
         replayed,
         why,
         permit_wait_s = permit_wait.as_secs_f64(),
+        graph_s = graph_wall.as_secs_f64(),
+        ivf_s = ivf_wall.as_secs_f64(),
+        cost_s = cost_wall.as_secs_f64(),
+        sleep_s = sleep_wall.as_secs_f64(),
+        mode = match mode {
+            Replay::Fresh => "fresh",
+            Replay::Walk => "walk",
+            Replay::Verify { .. } => "verify",
+        },
         bank = bank.len(),
         seconds = started.elapsed().as_secs_f64(),
         "warm graph calibration replayed"
