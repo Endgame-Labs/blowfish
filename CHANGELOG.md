@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- Fuzzy, regex, and glob filters no longer decode their trigram index again on every query once the index is large (at 40,000 passages of 600 bytes on a 1.6 GiB decoded cache). The decoded index was charged to the decoded-value cache at 16 times its file size, but the file is JSON (each bitmap byte is written as a number), so the decoded index is only about 0.4 of the file: at 40,000 passages of 600 bytes the charge was 2.5 GB for 62 MB of heap, over the cache's general budget, so every query paid a full decode (about 1 second, even with zero candidates). It is now charged at its resident size, measured against the allocator (62.1 MB charged, 62.3 MB held), and a warm zero-candidate query takes 0.1 to 0.7 ms at 40,000 and 150,000 rows instead of 1.0 to 1.9 s and 3.6 to 4.0 s. A cold decode is also about twice as fast, because bitmap byte arrays are parsed directly instead of one serde element at a time. Results are identical, and the index format is unchanged. No setting. Round TG1 in [docs/benchmarks.md](docs/benchmarks.md).
+
 ### Changed
 
 - `Fuzzy` filters verify candidates 1.5 to 3 times faster end to end, with identical results. The verifier no longer fills a dynamic-programming table for every query character on every text character. It prepares the query once (case folded, with a bit mask per character), checks each text with bit-parallel matching (Myers, in Hyyrö's blocked form for queries over 64 characters), and, for ASCII text, first looks for the query's `distance + 1` pieces, of which one must survive intact within `distance` edits, and runs the bit-parallel scan only on windows around those hits. On 600-byte passages the verifier fell from 7.7 to 16.6 µs per row to 0.6 to 2.1 µs. Semantics are unchanged: Unicode lowercasing as before, plain Levenshtein distance counting scalar values, and the same work limit. No setting. Round FZ1 in [docs/benchmarks.md](docs/benchmarks.md).

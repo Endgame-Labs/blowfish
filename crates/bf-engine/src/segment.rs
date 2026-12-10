@@ -626,6 +626,15 @@ pub(crate) async fn get_value<T: DeserializeOwned + Send + Sync + 'static>(
     store: &Storage,
     file: &SegmentFile,
 ) -> Result<Arc<T>, ApiError> {
+    get_value_weighed(store, file, decode::<T>, |_| file.size.saturating_mul(16)).await
+}
+/// [`get_value`] with its own decoder, and the decoded value's resident size as its cache charge.
+pub(crate) async fn get_value_weighed<T: Send + Sync + 'static>(
+    store: &Storage,
+    file: &SegmentFile,
+    decode: fn(&[u8]) -> Result<T, ApiError>,
+    weigh: impl FnOnce(&T) -> u64,
+) -> Result<Arc<T>, ApiError> {
     if let Some(value) = read_cache::get(&file.key, file.size) {
         return Ok(value);
     }
@@ -639,12 +648,9 @@ pub(crate) async fn get_value<T: DeserializeOwned + Send + Sync + 'static>(
         .and_then(|c| c.blocks.first())
         .ok_or_else(corrupt)?;
     let data = read_block(&reader, b).await?;
-    let value = crate::ann_dir::on_worker(async move { decode::<T>(&data) }).await?;
-    Ok(read_cache::insert(
-        &file.key,
-        file.size.saturating_mul(16),
-        value,
-    ))
+    let value = crate::ann_dir::on_worker(async move { decode(&data) }).await?;
+    let bytes = weigh(&value);
+    Ok(read_cache::insert(&file.key, bytes, value))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2816,8 +2822,13 @@ pub(crate) fn filter_rows<'a>(
                         | bf_types::FilterOp::NotIGlob
                 ) && let Some(file) = segment.files.get(&format!("trigram:{attribute}"))
                 {
-                    let index: std::sync::Arc<crate::pattern::Trigrams> =
-                        get_value(store, file).await?;
+                    let index: std::sync::Arc<crate::pattern::Trigrams> = get_value_weighed(
+                        store,
+                        file,
+                        |bytes| crate::pattern::Trigrams::decode(bytes).map_err(index_error),
+                        crate::pattern::Trigrams::resident_bytes,
+                    )
+                    .await?;
                     let candidates = index.candidates(f, live)?;
                     let columns = std::collections::BTreeSet::from([attribute.clone()]);
                     let docs =
