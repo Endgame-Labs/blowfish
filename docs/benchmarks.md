@@ -36584,3 +36584,13 @@ One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64, about 3.4 instance-
 ### Reproduce
 
 `bench/players/pl3_hybrid.sh load` (or `bench/hybrid/load.py`), then `hd1_arm.sh NAME TAG cold|warm` per binary (`GRAPH=1` waits for the graph, `PERF=30` records a profile under the 3,452-query load) and `python3 bench/players/hd1_report.py results/hd1.jsonl`. The runs are in `bench/players/results/hd1/hd1.jsonl`.
+
+### HD1b: the order-leg merge bug, fixed at the root
+
+The coordinator's review found that an `RRF` leg ranked by an attribute order (`["n","asc"]`) returned wrong rows once the legs were ID-only: candidates from the ANN and BM25 legs reached the merge with no `n`, were compared as null, and sorted first. The old path had the same bug whenever the order key was not in the legs' names and an ANN leg was present.
+
+- **Fix:** `merge_legs` (`indexed.rs`) widens every leg's read to the union of the columns any leg's ranking reads (order keys, `Attribute` and `Filter` terms anywhere in the expression, and the legs' own filters), whatever `include_attributes` or `exclude_attributes` says. The prefetch hint in `snapshot.rs` uses the same legs, so it warms what execution reads. Output projection still comes from the original request, so no extra column reaches a row. A fused leg set therefore needs no extra eligibility rule: the merge is correct for any projection, and the fast path stays on.
+- **Multi-vector legs** need no carried column: a candidate without the vector is skipped by that leg, as the leg's own search would not have returned it.
+- **Also:** a missing winner in the by-ID read is now a `debug_assert`; legs whose names differ only by `id` use the fast path.
+- **Tests:** `legs_that_read_columns_see_every_candidate_whatever_is_projected` compares seven leg sets (order with ANN, order with BM25, descending order with BM25 and ANN, `Sum` with an `Attribute` term, `Sum` with a filter term, multi-vector with BM25, multi-vector with order) across seven projections (none, `id`, other names, with and without the key, `true`) and two limits against `query_exhaustive`, over indexed segments plus a tail with a delete. It fails without the fix on the first case.
+- **Measurement:** not re-run. The measured shape (BM25 plus ANN, `title` and `text`) reads no ranking column, so `merge_legs` returns `None` and the hot path is byte-for-byte the one measured; the 1.53 times stands.

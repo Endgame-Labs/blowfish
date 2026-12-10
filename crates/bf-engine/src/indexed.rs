@@ -35,6 +35,78 @@ pub(crate) fn rank_key(rank: &RankBy) -> Vec<u8> {
     }
 }
 
+/// Stored columns a leg's ranking reads off the merged candidate documents: order keys,
+/// `Attribute` terms, and `Filter` terms anywhere in the expression, plus the leg's own filter.
+/// (Text and vector scores arrive in the score maps, not from document columns.)
+fn rank_columns(rank: &RankBy, columns: &mut BTreeSet<String>) {
+    match rank {
+        RankBy::Order(keys) => {
+            columns.extend(keys.iter().map(|k| k.attribute.clone()));
+        }
+        RankBy::Attribute(name) => {
+            columns.insert(name.clone());
+        }
+        RankBy::Filter(filter) => filter_columns(filter, columns),
+        RankBy::Sum(xs) | RankBy::Max(xs) => {
+            for x in xs {
+                rank_columns(x, columns);
+            }
+        }
+        RankBy::Product { expr, .. }
+        | RankBy::Saturate { expr, .. }
+        | RankBy::Decay { expr, .. }
+        | RankBy::Dist { expr, .. } => rank_columns(expr, columns),
+        _ => {}
+    }
+}
+/// The legs of a multi-query request as the merge needs them read. Every leg's candidates are
+/// ranked again over the union of all legs' candidates, so each candidate must carry every column
+/// any leg's ranking reads (an order key, an attribute term, a filter), whichever leg found it
+/// and whatever the user projects: output projection is applied later from the original request.
+/// `None` when the legs already read what the merge needs (or the request has no legs).
+pub(crate) fn merge_legs(request: &QueryRequest) -> Option<Vec<QueryRequest>> {
+    let legs = request.queries.as_deref()?;
+    let mut need = BTreeSet::new();
+    for leg in legs {
+        if let Some(rank) = &leg.rank_by {
+            rank_columns(rank, &mut need);
+        }
+        if let Some(filter) = &leg.filters {
+            filter_columns(filter, &mut need);
+        }
+    }
+    need.remove("id");
+    if need.is_empty() {
+        return None;
+    }
+    Some(
+        legs.iter()
+            .map(|leg| {
+                let mut leg = leg.clone();
+                if let Some(excluded) = &mut leg.exclude_attributes {
+                    excluded.retain(|name| !need.contains(name));
+                } else {
+                    match &mut leg.include_attributes {
+                        Some(IncludeAttributes::All(true)) => {}
+                        Some(IncludeAttributes::Names(names)) => {
+                            for name in &need {
+                                if !names.contains(name) {
+                                    names.push(name.clone());
+                                }
+                            }
+                        }
+                        _ => {
+                            leg.include_attributes =
+                                Some(IncludeAttributes::Names(need.iter().cloned().collect()));
+                        }
+                    }
+                }
+                leg
+            })
+            .collect(),
+    )
+}
+
 fn filter_columns(filter: &Filter, columns: &mut BTreeSet<String>) {
     match filter {
         Filter::And(filters) | Filter::Or(filters) => {
@@ -180,10 +252,11 @@ async fn execute_validated(
     let fork_ann = outer.contends();
     // Subqueries (for example the ANN and BM25 halves of a hybrid query) read independent
     // files, so they run concurrently. Results merge in request order.
+    let merged_legs = merge_legs(request);
     let parts = futures::future::try_join_all(
-        request
-            .queries
+        merged_legs
             .as_deref()
+            .or(request.queries.as_deref())
             .unwrap_or(std::slice::from_ref(request))
             .iter()
             .map(|q| {
@@ -300,7 +373,9 @@ fn fused_attributes(request: &QueryRequest) -> Option<Vec<String>> {
         {
             return None;
         }
+        // `id` is in every row already, so legs naming it and legs not naming it still agree.
         let mut leg_names = leg_names.clone();
+        leg_names.retain(|name| name != "id");
         leg_names.sort();
         leg_names.dedup();
         match &names {
@@ -308,7 +383,7 @@ fn fused_attributes(request: &QueryRequest) -> Option<Vec<String>> {
             _ => names = Some(leg_names),
         }
     }
-    names.filter(|names| names.iter().any(|name| name != "id"))
+    names.filter(|names| !names.is_empty())
 }
 /// A fused request with its legs ID-only, then the winners' attributes read in one by-ID
 /// query over the same snapshot. The legs rank candidates exactly as before (an attribute
@@ -366,7 +441,12 @@ async fn execute_fused(
         let Some(id) = row.get("id").map(serde_json::Value::to_string) else {
             continue;
         };
-        if let Some(mut doc) = found.remove(&id) {
+        let doc = found.remove(&id);
+        debug_assert!(
+            doc.is_some(),
+            "fused winner {id} missing from the by-ID read"
+        );
+        if let Some(mut doc) = doc {
             doc.remove("$dist");
             for (name, value) in doc {
                 row.entry(name).or_insert(value);
