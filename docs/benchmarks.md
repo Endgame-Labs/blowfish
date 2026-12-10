@@ -36255,3 +36255,38 @@ Nothing was written to any bucket, and no EC2 was used (about $0.4 of S3 reads).
 ### Reproduce
 
 Apply `bench/players/results/rb1/instrument-and-candidate.patch` (instrumentation hunks only), build, load the stores (`pl3_hybrid.sh load` with `D=` the data directory, or copy the dense fixture's `store/`), then `bench/players/rb1_arm.sh NAME TAG cold` (dense, `SAT=420` for the saturated run, `STORE=hybrid D=...` for the hybrid driver) and `python3 bench/players/rb1_report.py samples.txt`. The sampled timelines are in `bench/players/results/rb1/samples-*.txt`.
+
+
+## Round AM1: switching alpha from 1.0 to 1.2 partway through Pass 1 and dropping Pass 2 fails its kill test (build CPU rises 11 to 29 percent instead of falling); nothing ships
+
+**Question.** Neon's idea (2026-12-10): run Pass 1 at alpha 1.0 for the first `f * n` insertions, then at alpha 1.2, and drop Pass 2 (or shrink it to a repair pass over the first `f * n` nodes). The late insertions would prune against an already navigable graph, so Pass 2's 262 s would go away.
+
+**Outcome: kill, nothing ships.** No arm saves CPU: every arm costs more than the base's 734 s, and every no-Pass-2 arm loses 0.0012 to 0.0023 of recall@10 at effort 157, past the 0.001 kill line, with effort 100 at -0.0001 to -0.0013. The kill rule was "recall drops by more than 0.001 at either effort for every `f`, or CPU savings under 20 percent". Both halves hold.
+
+### Setup
+
+In-process `g41_build` (2.68M NQ rows, 6 build threads, 8 serve threads, 4 s per effort), one m7gd.2xlarge (Ubuntu 24.04 arm64, `target-cpu=neoverse-v1`), one binary for every arm. The prototype added `switch` and `late_alpha` to `Pass` (insertions at or past `switch * order.len()` prune with `late_alpha`, as does the closing cleanup) and a `PLAN` syntax `alpha:beam:from:to:switch:late_alpha`. The base is the production plan (`1.0:96,1.2:24`); base ran twice, before and after the candidates. About 0.4 instance-hours; the instance, key pair, and security group are deleted and checked. The prototype is not committed.
+
+### Result
+
+| Arm (`PLAN`) | Build CPU s | vs base | Wall s | recall@10 ef 100 | recall@10 ef 157 | q/s ef 100 | q/s ef 157 | scores/pt, Pass 1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base, run 1 (`1.0:96,1.2:24`) | 734.6 | | 125.2 | 0.9816 | 0.9884 | 19,121 | 13,586 | 2,557 |
+| base, run 2 | 734.3 | | 125.2 | 0.9825 | 0.9885 | 19,100 | 13,586 | |
+| f 0.25, no Pass 2 | 947.5 | +29 % | 160.0 | 0.9803 | 0.9866 | 17,292 | 12,263 | 3,785 |
+| f 0.35, no Pass 2 | 876.8 | +19 % | 149.9 | 0.9815 | 0.9861 | 16,826 | 12,092 | 3,494 |
+| f 0.5, no Pass 2 | 815.9 | +11 % | 138.1 | 0.9804 | 0.9866 | 17,601 | 12,580 | 3,458 |
+| f 0.25, repair pass `1.2:24` over the first 0.25 N | 1,094.5 | +49 % | 187.2 | 0.9810 | 0.9868 | 17,232 | 12,359 | |
+
+Base spread between its two builds: 0.0009 at effort 100, 0.0001 at effort 157.
+
+### Why it fails
+
+- **Alpha 1.2 makes the beam search costlier, not cheaper.** The list keeps more of its candidates, so every later insertion's search runs over a denser graph: Pass 1's scores per point rise from 2,557 (alpha 1.0) to 3,458 to 3,785, and its CPU from 490 s to 706 s (f 0.5) to 809 s (f 0.25). Pass 1 at alpha 1.0 is already 490 of the base's 734 CPU-seconds, so the most Pass 2 could give back is 33 percent, and Pass 1 grows by more than Pass 2 saves at every `f`. The saving shrinks as `f` grows (the closer to uniform alpha 1.0, the cheaper), which is the opposite of what the late switch assumed.
+- **Pass 2 at beam 24 is cheap for what it buys.** Its 204 s pays for itself: at alpha 1.2 it reaches about 908 scores per point on top of a graph whose lists are already pruned at 1.0, and the plans without it read 0.0012 to 0.0023 lower in recall at effort 157, with q/s 9 to 12 percent lower (more scores per query: 893 against 832 at effort 100).
+- **The repair pass does not rescue it.** A repair pass over the first 0.25 N adds 147 CPU-seconds for 0.0007 and 0.0002 of recall (effort 100 and 157), and still reads 0.0006 and 0.0016 under base.
+
+### What is left
+
+Nothing in this direction: the single-pass cost is set by the alpha used for the early insertions (G41), and a late switch only moves the cost into the later insertions. The server confirmation (3 interleaved pairs) was not run, since there is no candidate. No SPEC change is needed.
+
