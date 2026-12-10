@@ -13,6 +13,20 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - The indexer's text statistics update is 1.33 times faster to indexed on the NQ text-only load (107.8 to 81.3 s on an `m7gd.2xlarge`), with 20 percent fewer CPU-seconds and the same BM25 results. It used to tokenize every document again on one thread and update the per-term document-frequency map once per token, and size each document with `serde_json` on the same thread. Now documents are tokenized once on the thread pool, each task counts its own terms, the counts merge pairwise, and the namespace's map is updated once per distinct term. The statistics are identical to the old per-document function (an oracle test). No format change, no setting. Round TA1 in [docs/benchmarks.md](docs/benchmarks.md).
 
+## [0.1.169] - 2026-12-10
+
+### Changed
+
+- Server-side native embeddings (`embed` on string attributes and `["Embed", ...]` in queries) now match turbopuffer's SDK and API contract. The default generated vector column is named `$embed_<attribute>` (previously `embed_<attribute>`), and schemas and rows accept that generated name while still rejecting other `$`-prefixed names. Query-time `["Embed", text, {"model": "..."}]` overrides now work with any configured model whose vector dimensions match the attribute. `compute_attributes` resolves `Embed` expressions inside `VectorDist`, `ANN`, and `kNN`. Writes to an existing embedded namespace on a server without `[models]` now return a clear HTTP 400. See [docs/models.md](docs/models.md).
+- A hybrid request (`multi_query` with `RRF`) whose legs all return the same attributes now reads those attributes for the fused winners only, not for every candidate of every leg. Each leg used to hydrate its 50 candidates (about 100 rows, 200 cells) to keep 10; now the legs run ID-only and one by-ID query reads the winners. Requests whose legs differ in attributes, filter, or group by attributes are unchanged. On the 2.68M-row NQ store on an `m7gd.2xlarge` with 16 clients, hydrated hybrid (`title` and `text`, 10 rows) over all 3,452 test queries rose from 231 to 353 q/s (1.53 times cold, 1.54 times warm; 124M to 54M instructions a query), id-only hybrid is unchanged (375 against 380 q/s), peak RSS is not higher, and the answers match the old path (0 of 300 differ). Replaying 2,000 queries, which the row cache already served at a 100 percent hit rate, gained 1.03 times. Details and the profile are in `docs/benchmarks.md`, Round HD1.
+
+### Fixed
+
+- `patch_rows`, `patch_columns`, and `patch_by_filter` now reject patches to embedded source attributes with HTTP 400 (matching turbopuffer; upsert the row to re-embed).
+- A fused (`RRF`) request with a leg ranked by an attribute order (`["n", "asc"]`), an `Attribute` term, or a `Filter` term returned wrong rows when another leg found candidates that lacked that column (they sorted first as null, so true top rows fell out). Each candidate now carries every column any leg's ranking reads, whatever `include_attributes` says; output projection is unchanged. The bug predates the entry above (it needed an ANN leg and an order key missing from the legs' names); the faster hybrid path would have widened it, so it is fixed at the root. Legs whose names differ only by `id` now use the fast path too.
+- Boosted BM25 weight sweeps now bound in-flight shared segments to `search_concurrency` even on low-core hosts (`fan_out == false`), preventing transient memory spikes when fast weights run ahead of slow ones.
+- Foreground `Engine::repack` rebuilds now fall back to `MIN_SLAB_ROWS` instead of returning HTTP 409 when concurrent background indexing tightens the slab memory budget.
+
 ## [0.1.168] - 2026-12-10
 
 ### Changed
@@ -24,8 +38,6 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 ### Changed
 
 - `Fuzzy` filters verify candidates 1.5 to 3 times faster end to end, with identical results. The verifier no longer fills a dynamic-programming table for every query character on every text character. It prepares the query once (case folded, with a bit mask per character), checks each text with bit-parallel matching (Myers, in Hyyrö's blocked form for queries over 64 characters), and, for ASCII text, first looks for the query's `distance + 1` pieces, of which one must survive intact within `distance` edits, and runs the bit-parallel scan only on windows around those hits. On 600-byte passages the verifier fell from 7.7 to 16.6 µs per row to 0.6 to 2.1 µs. Semantics are unchanged: Unicode lowercasing as before, plain Levenshtein distance counting scalar values, and the same work limit. No setting. Round FZ1 in [docs/benchmarks.md](docs/benchmarks.md).
-- A hybrid request (`multi_query` with `RRF`) whose legs all return the same attributes now reads those attributes for the fused winners only, not for every candidate of every leg. Each leg used to hydrate its 50 candidates (about 100 rows, 200 cells) to keep 10; now the legs run ID-only and one by-ID query reads the winners. Requests whose legs differ in attributes, filter, or group by attributes are unchanged. On the 2.68M-row NQ store on an `m7gd.2xlarge` with 16 clients, hydrated hybrid (`title` and `text`, 10 rows) over all 3,452 test queries rose from 231 to 353 q/s (1.53 times cold, 1.54 times warm; 124M to 54M instructions a query), id-only hybrid is unchanged (375 against 380 q/s), peak RSS is not higher, and the answers match the old path (0 of 300 differ). Replaying 2,000 queries, which the row cache already served at a 100 percent hit rate, gained 1.03 times. Details and the profile are in `docs/benchmarks.md`, Round HD1.
-- Fixed: a fused (`RRF`) request with a leg ranked by an attribute order (`["n", "asc"]`), an `Attribute` term, or a `Filter` term returned wrong rows when another leg found candidates that lacked that column (they sorted first as null, so true top rows fell out). Each candidate now carries every column any leg's ranking reads, whatever `include_attributes` says; output projection is unchanged. The bug predates the entry above (it needed an ANN leg and an order key missing from the legs' names); the faster hybrid path would have widened it, so it is fixed at the root. Legs whose names differ only by `id` now use the fast path too.
 
 ## [0.1.166] - 2026-12-09
 
@@ -1221,7 +1233,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.168...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.169...HEAD
+[0.1.169]: https://github.com/endgame-labs/blowfish/compare/v0.1.168...v0.1.169
 [0.1.168]: https://github.com/endgame-labs/blowfish/compare/v0.1.167...v0.1.168
 [0.1.167]: https://github.com/endgame-labs/blowfish/compare/v0.1.166...v0.1.167
 [0.1.166]: https://github.com/endgame-labs/blowfish/compare/v0.1.165...v0.1.166

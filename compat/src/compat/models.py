@@ -20,7 +20,7 @@ DOCS = [
 
 
 def _dims(schema):
-    return int(schema["embed_text"]["type"].split("]")[0].lstrip("["))
+    return int(schema["$embed_text"]["type"].split("]")[0].lstrip("["))
 
 
 def _ids(result):
@@ -48,18 +48,23 @@ def scenarios(embed, rerank):
         r = ns.query(rank_by=["text", "ANN", ["Embed", "river europe"]], top_k=2)
         assert set(_ids(r)) == {1, 4}, _ids(r)
         assert (r.performance.embedding_tokens or 0) > 0 and r.performance.embedding_ms is not None
-        r = ns.query(rank_by=["embed_text", "ANN", ["Embed", "highest mountain", {"model": embed}]], top_k=1)
+        r = ns.query(rank_by=["$embed_text", "ANN", ["Embed", "highest mountain", {"model": embed}]], top_k=1)
         assert _ids(r) == [2], _ids(r)
-        r = ns.query(rank_by=["text", "ANN", ["Embed", "river"]], top_k=1, include_attributes=["embed_text"])
-        assert len(r.rows[0]["embed_text"]) == dims
+        r = ns.query(rank_by=["text", "ANN", ["Embed", "river"]], top_k=1, include_attributes=["$embed_text"])
+        assert len(r.rows[0]["$embed_text"]) == dims
+        r = ns.query(rank_by=["id", "asc"], top_k=2,
+                     compute_attributes={"d": ["text", "VectorDist", ["Embed", "river europe"]]})
+        assert r.rows[0]["d"] < r.rows[1]["d"], r.rows
 
     def supplied_vectors(ns):
         ns.write(schema={"text": {"type": "string", "embed": embed}}, upsert_rows=[{"id": 1, "text": "river"}])
         dims = _dims(ns.metadata().model_dump()["schema"])
-        ns.write(upsert_rows=[{"id": 2, "text": "supplied", "embed_text": [1.0] + [0.0] * (dims - 1)}])
-        r = ns.query(rank_by=["id", "asc"], top_k=10, include_attributes=["embed_text"])
-        assert r.rows[1]["embed_text"][0] == 1.0 or abs(r.rows[1]["embed_text"][0] - 1.0) < 1e-6
-        _expect_status(400, lambda: ns.write(upsert_rows=[{"id": 3, "text": "x", "embed_text": [1.0, 0.0]}]))
+        ns.write(upsert_rows=[{"id": 2, "text": "supplied", "$embed_text": [1.0] + [0.0] * (dims - 1)}])
+        r = ns.query(rank_by=["id", "asc"], top_k=10, include_attributes=["$embed_text"])
+        assert r.rows[1]["$embed_text"][0] == 1.0 or abs(r.rows[1]["$embed_text"][0] - 1.0) < 1e-6
+        _expect_status(400, lambda: ns.write(upsert_rows=[{"id": 3, "text": "x", "$embed_text": [1.0, 0.0]}]))
+        # Patching an embedded source attribute returns 400 (must upsert instead).
+        _expect_status(400, lambda: ns.write(patch_rows=[{"id": 1, "text": "updated"}]))
 
     def write_limit(ns):
         ns.write(schema={"text": {"type": "string", "embed": embed}}, upsert_rows=[{"id": 0, "text": "seed"}])
