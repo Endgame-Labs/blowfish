@@ -4,6 +4,12 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.168] - 2026-12-10
+
+### Changed
+
+- A warm graph is usable sooner under a query burst. On the 2.68M-row NQ store on an `m7gd.2xlarge` with 16 clients querying throughout, the median time to a usable graph fell from 847 to 366 s, and the first 20 minutes served 4.2 M queries instead of 2.5 M, at the same recall and steady q/s. The graph build's workers no longer rest while the cores are contended (a graph pays back about three times the CPU of the IVF path, so a rest only prolongs the slow path), and the calibration's IVF reference answers are computed while the first pass builds instead of at the foreground's pace afterwards. The cost: q/s while the graph builds is lower (908 against 1,228 on the final code), for less than half as long. Re-measured on the final code (Round TU1b): median time to usable 851 to 384 s, 2.33 M to 4.21 M queries in the first 20 minutes, during-build p90 7.6 to 7.05 ms, and an idle build at parity (the earlier "bimodal" idle build was the probe reading the first pass's graph or the finished one). A verification of a graph that already serves stays paced, a calibration replay no longer queues for several query permits at once, and the IVF warm-up stops when the snapshot moves or a replay starts. See Rounds TU1 and TU1b in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.167] - 2026-12-10
 
 ### Changed
@@ -1204,7 +1210,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.167...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.168...HEAD
+[0.1.168]: https://github.com/endgame-labs/blowfish/compare/v0.1.167...v0.1.168
 [0.1.167]: https://github.com/endgame-labs/blowfish/compare/v0.1.166...v0.1.167
 [0.1.166]: https://github.com/endgame-labs/blowfish/compare/v0.1.165...v0.1.166
 [0.1.165]: https://github.com/endgame-labs/blowfish/compare/v0.1.164...v0.1.165
