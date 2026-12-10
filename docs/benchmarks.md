@@ -36348,3 +36348,23 @@ Base spread between its two builds: 0.0009 at effort 100, 0.0001 at effort 157.
 
 Nothing in this direction: the single-pass cost is set by the alpha used for the early insertions (G41), and a late switch only moves the cost into the later insertions. The server confirmation (3 interleaved pairs) was not run, since there is no candidate. No SPEC change is needed.
 
+
+## Round EX1: expanding only the best `ef_expand` beam slots while keeping a wider beam gives no saving (1.00 times the evaluations at matched recall, against a 1.35 bar); nothing ships
+
+**Question.** Neon's idea (2026-12-10): `Scratch::search_hinted` uses one `ef` both for how many candidates the beam keeps and for which slots get expanded. Expanding only the best `ef_expand` slots while keeping `ef_keep` of them should reach the same recall with fewer SQ8 and Hamming evaluations. Pass: at least 1.35 times fewer evaluations at matched recall (0.960 and 0.980 at k 10, 0.950 at k 50) with in-process q/s up 1.2 times. Kill: under 1.15 times.
+
+**Setup.** One on-demand m7gd.2xlarge (Ubuntu 24.04 arm64), the full NQ graph built in process with the production builder (2,681,468 rows, 1,024 dimensions, 3,452 queries, 104 s with 8 workers), single thread, best of two passes. The experiment was a `Scratch::set_expand` cap (beam positions at or past it are never expanded; the beam still holds `ef_keep`) and the `ex1_sweep` example (both are in commit 2811807 and reverted in the next commit). The grid was `ef_keep` from 30 to 512 (the shortlist is 30 at k 10 and 75 at k 50, as in production) and `ef_expand` from 16 to `ef_keep`; `ef_expand == ef_keep` is today's walk. Recall is after the exact f16 rerank.
+
+**Result: kill.** At every matched recall point the cheapest configuration is today's `ef_expand == ef_keep`.
+
+| Target | Today's walk (`ef`) | Recall | Evaluations per query | In-process us per query | Best capped config | Ratio |
+|---|---|---|---|---|---|---|
+| k 10, 0.960 | 48 | 0.9643 | 519 | 255 | none cheaper (48 expand with keep 64 or 96 costs 590 and 702 evaluations) | 1.00 |
+| k 10, 0.980 | 96 | 0.9812 | 810 | 389 | none cheaper (96 expand with keep 128 costs 931) | 1.00 |
+| k 50, 0.950 | 96 | 0.9527 | 809 | 450 | none cheaper | 1.00 |
+
+Recall is set by `ef_expand` alone: at expand 48, keeps of 48, 64, 96, and 128 return 0.9643, 0.9648, 0.9653, and 0.9651, while the evaluations climb from 519 to 590, 702, and 790. Slots kept beyond the expanded ones are scored (they are admitted by the looser threshold) but never steer, so they cost evaluations and buy nothing, since the exact rerank already takes only the best 30 (or 75) of the beam (RK1 found the same from the other side). The k 50 grid was stopped after 21 rows (every row through keep 96 and expand 80 to 96, the 0.950 target reached by the baseline alone); the k 10 grid ran to completion (115 rows). The one near-tie, k 50 target 0.930, had a capped config 3 percent faster in time and 4 percent dearer in evaluations, inside the noise.
+
+**Decision.** The kill rule applies. No code change, no CHANGELOG line, no setting. The experiment is in history (2811807) and reverted.
+
+**Cost.** One m7gd.2xlarge for about 16 minutes plus 40 GB of gp3 (under $0.20). The instance, volume, key pair, and security group are deleted, and nothing was left in the bucket.
