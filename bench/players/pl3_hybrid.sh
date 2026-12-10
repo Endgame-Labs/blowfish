@@ -4,7 +4,7 @@
 # Usage: pl3_hybrid.sh load | measure
 set -uo pipefail
 source ~/.pl_env
-P="$HOME/src/bench/players"; H="$HOME/src/bench/hybrid"; D=/mnt/nvme/data; OUT=$HOME/results/pl3-hybrid${REP:+-$REP}.jsonl; mkdir -p "$HOME/results"
+P="$HOME/src/bench/players"; H="$HOME/src/bench/hybrid"; D=${D:-/mnt/nvme/data}; OUT=$HOME/results/pl3-hybrid${REP:+-$REP}.jsonl; mkdir -p "$HOME/results"
 cd "$H"
 case $1 in
 load)

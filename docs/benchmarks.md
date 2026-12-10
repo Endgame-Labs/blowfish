@@ -36231,6 +36231,144 @@ slab a tight sub-cell and cut the slabs a query touches. Pass: median slabs touc
 Nothing was written to any bucket, and no EC2 was used (about $0.4 of S3 reads). Kept: `crates/bf-engine/examples/ss1_plan.rs` and
 `crates/bf-engine/examples/ss1/` (three numpy scripts: slab centroids, the re-split, and the metrics).
 
+## Round RB1: row blocks are in the range cache's RAM tier for about 25 seconds of a cold start, and never when RSS peaks or settles (killed; nothing ships)
+
+**Question.** Neon's idea: a rerank reads about 30 of 2.68M rows, so the 2 KiB row blocks QM1 added have little reuse, yet they sit in the range cache's memory tier (moka) and inflate anonymous RSS. With a disk tier present, admitting them to disk only would let the kernel's page cache hold the hot ones. Neon estimated steady RSS falling from 9.37 to about 4.2 GiB. Kill rule: row blocks under 1 GiB of the RAM tier at peak and at steady state.
+
+**Outcome: killed, nothing ships.** In every cold run, row blocks leave the memory tier within about 25 seconds of the exact-vector tails staging (`release_cached`, RS2), long before the graph build, so **they are 0.0 GiB at the RSS peak and 0.0 GiB at steady state**. The peak (9.6 GiB hybrid, 7.3 GiB dense) is the graph build and swap, and the steady RSS (7.5 GiB hybrid, 4.6 GiB dense) is the graph and the other caches. A disk-only row path cannot lower either. Neon's 9.37 to 4.2 GiB cannot come from this, because the 5 GiB it removes was never row blocks at those moments.
+
+**Setup.** One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64; 0.96 instance-hours; the instance, key pair, security group, volumes, and `tmp/rb1` prefix deleted and checked). Main `fa55f4a` plus a measurement patch (`bench/players/results/rb1/instrument-and-candidate.patch`, the first hunks): a gauge `blowfish_cache_class_bytes{block}` of the memory tier's payload bytes by block class (`rows` is a block smaller than the 16 KiB sparse block, `sparse`, `full`, and `exact`) and counters `blowfish_cache_class_blocks_total{block,result}` of memory, disk, and miss per lookup. The harness is QM2's (CPUs 0 to 5 in a 24 GiB cgroup, clients on 6 and 7, cold means an empty cache disk, `wait_graph` drives its burst), sampled every 5 seconds by `bench/players/rb1_arm.sh` and read with `rb1_report.py`. Three cold runs, one per shape:
+
+| Run | Row blocks peak (GiB, at s) | Row blocks when RSS peaks | Row blocks at steady | Row hit rate in RAM | Peak RSS GiB | Steady RSS GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hybrid store (NB2, QM2's driver), cold | 3.00 at 50 s | 0.00 | 0.00 | 70 percent at 70 s, 63 percent at the end | 9.6 (7.6 at 55 s, with the 3.0 GiB held) | 7.5 |
+| Dense NQ fixture, cold, 1-client heat pass, then bursts | 3.16 at 45 s | 0.00 | 0.00 | 71 percent at 65 s | 7.3 (6.9 at 446 s) | 4.6 |
+| Dense NQ fixture, cold, 16 clients from the first request for 420 s | 0.93 at 20 s, flat | 0.93 | 0.93 | 28 percent, falling to 27 | 6.5 | 6.5 (no graph yet) |
+
+- **When the tails stage** (the first two runs), `blowfish_ann_staging_total{outcome="exact"}` appears at 60 to 70 s, `release_cached` returns the row blocks (the RAM tier falls from 3.2 to 0.04 GiB in one 5 s sample), and the rows never come back, since reranks then read the staged files. The row blocks' RAM hit rate is 70 percent while they are held, so they are reused, not read once.
+- **The first run's early RSS** (7.6 GiB at 55 s, 3.0 of it rows) is below its later peak, so a disk-only path could trim an early transient but not the peak.
+- **When the tails never stage** (the saturated run), the tier holds 0.93 GiB of rows, under the kill line, and it stops growing at 20 s (the same row reads continue, with a falling hit rate, but nothing more is admitted). QM1's 3.9 GiB of cold row blocks came from its hybrid harness with an idle server after the heat pass. I did not reproduce a saturated hybrid run, so a case with more than 1 GiB of rows held through a peak is **unmeasured** here.
+- **Not run:** a warm start (the tails are staged on disk and QM1 showed the row path is never read, so rows are 0), and the candidate itself. I wrote it (a `BlockKey` of class `rows` skips `insert_memory` in the fetch path and in the disk promotion when a disk tier exists; it is in the patch's last hunks) and did not build or time it, because the kill rule fired before the pairs.
+
+**Where the memory is instead.** I did not trace Neon's 9.37 GiB figure to a run. In these runs the whole memory tier at steady state is 0.39 GiB (0.62 after the hydrated pass: `full` 0.38 and `sparse` 0.23), so the range cache is no longer where RSS goes once the tails are staged; the graph (3.6 GiB), the view and exact-vector pools, and the build's transient are. The only place row blocks were large is the first minute of a cold start.
+
+### Reproduce
+
+Apply `bench/players/results/rb1/instrument-and-candidate.patch` (instrumentation hunks only), build, load the stores (`pl3_hybrid.sh load` with `D=` the data directory, or copy the dense fixture's `store/`), then `bench/players/rb1_arm.sh NAME TAG cold` (dense, `SAT=420` for the saturated run, `STORE=hybrid D=...` for the hybrid driver) and `python3 bench/players/rb1_report.py samples.txt`. The sampled timelines are in `bench/players/results/rb1/samples-*.txt`.
+
+## Round LI1: what grows with the segment count during a bulk load (kill rule applies; nothing ships)
+
+**Question.** Neon proposed that three per-flush costs grow with the segment count `S` and slow the late part of a big load (the 100M load fell from about 6,400 to 2,000 docs/s over its last rows): `statistics::removals` over all `S` segments, the text-statistics download and rebuild, and the whole-directory rebuild in `ann_dir::build`. Does one of them (or anything else that grows with `S`) take 25 percent or more of late flush time at 500 segments?
+
+**Outcome: no.** At 500 segments the largest single stage that grows is 10 percent of a flush (removals, vectors only) or 8 percent (text plus vectors). The segment builds are 70 to 80 percent and stay flat. Nothing ships, and I did not prototype a fix, because no single fix could reach the 1.35 times bar here: deleting the biggest stage outright would buy about 1.1 times.
+
+### Setup
+
+One on-demand c7gd.2xlarge (Ubuntu 24.04 arm64, about 0.7 instance-hours), main at `fa55f4a` (v0.1.166), release build, a fresh `s3://` temp prefix in the same region (server in a 10 GiB cgroup, loader on the same box), `BF_TRACE_STAGES=1`, UUID ids, 2,681,468 NQ rows (`[1024]f16`, cosine) in 5,000-row batches with four in flight. To make segments pile up fast I used the existing settings `BF_MAX_SEGMENT_ROWS` (5,000 or 1,250), `BF_BULK_FLUSH_ROWS`, and `BF_DEFER_COMPACTION_SEGMENTS=1000000` (so no merge runs). The only code change was a diagnostic stage line (`S` and tail rows at the start of each pass, and one at the end of the text merge); it is not committed. A bulk flush here takes 100,000 to 140,000 tail rows (the byte limit, not `BF_BULK_FLUSH_ROWS`, sets it on this box).
+
+| Arm | Segment rows | Text | Segments at the end | Load wall | Docs/s over the load |
+|---|---:|---|---:|---:|---:|
+| A | 5,000 | no | 522 | 140 s | 19,189 |
+| B | 1,250 | no | 2,056 | 299 s | 8,975 |
+| C | 5,000 | real NQ passages (title and text, BM25) | 533 | 199 s | 13,496 |
+| D | 1,250 | real NQ passages | about 2,000 | 420 s | 6,383 |
+
+(Arms B and D fall because tiny segments cost more to build per row, not because of `S`: their builds are already 11 to 12 s a flush at 40 segments.)
+
+### Per-flush stage time at 440 to 530 segments (late flushes, mean of 3 to 4)
+
+| Stage | Vectors only, ms (share) | Text plus vectors, ms (share) | What it is |
+|---|---:|---:|---|
+| builds | 5,457 (75%) | 7,189 (71%) | segment builds (k-means, RaBitQ, zstd), the text merge runs beside them |
+| removals (`idx live`) | 712 (10%) | 762 (8%) | `statistics::removals`: per segment, the tail's IDs against the ID filter |
+| directory (`idx dirs`) | 500 (7%) | 666 (7%) | `ann_dir::build` |
+| claim | 255 (3%) | 803 (8%) | publish the claim manifest and read it back |
+| publish | 145 (2%) | 452 (4%) | final manifest write |
+| the rest (lock, hydrate, done) | about 270 (4%) | about 240 (2%) | flat |
+| flush total | 7,321 | 10,109 | |
+
+At the first 60 segments the same stages were 309 / 203 / 262 / 141 ms (vectors) and 296 / 271 / 332 / 164 ms (text). The four stages that grow add up to 1.6 s of a 10.1 s flush with text (16 percent of the flush is growth; 27 percent is their full size), 0.9 s of 7.3 s without (12 percent).
+
+### The three hypotheses, ranked
+
+1. **`statistics::removals` (about 8 to 10 percent, linear in `S` times the tail).** It costs `S x B` Bloom probes (`IdFilter::candidates` over the whole tail for every segment; random UUIDs span every segment's `min..max` range, so nothing is skipped by range). Measured about 8 to 11 ns per ID per segment: 0.7 s at `S` = 500 and `B` = 125,000, 1.5 to 1.9 s at `S` = 2,000. I did not count `ids.bfi` reads separately, but the per-ID cost matches Bloom probes alone, so false positives were not a visible cost. It runs on at most 2 blocking workers while the other cores sit idle (builds start after it), so 8 workers would cut it about 3 times, which is a saving of 7 percent of a flush at 500 segments. Integer IDs with a consecutive run skip it entirely, so this is a UUID-ID cost.
+2. **Text-statistics merge: not on the critical path in this range.** It runs beside the builds and finished 1.0 to 1.8 s before them in every late flush (its time is flat, 5 to 7 s from the start of the pass, because the tail's own tokenizing dominates, not the object transfer). The statistics object was 8 MB at 2.68M rows. It would join the critical path only when its download and upload outgrow the build: the Wikipedia 100M load has a far larger vocabulary, and I could not test that here.
+3. **`ann_dir::build`: 7 percent here, but it scales with rows, not `S`.** It cost 480 ms at 2.68M rows for 522 segments (arm A) and 477 ms for 2,056 segments (arm B), so segment count does not drive it. The directory was 8.8 MB at 2.68M rows (about 3.3 bytes per row), so at 100M it is on the order of 300 MB rewritten per flush; the 100M notes measure 85 MB and project about 6 s a cycle.
+4. **New: the manifest (claim, then publish).** The manifest is about 5.4 KB per segment with text (2.9 MB at 533 segments), written twice and read once per flush: claim went from 170 to 920 ms and publish from 140 to 450 ms as `S` grew to 500, then to 1.06 s and 0.77 s at 2,000 segments. It is as large as removals at text-plus-vectors, and it also grows with `S`.
+
+### What would explain the 100M tail
+
+Not measured at 100M, so this is an extrapolation and not a finding. The 100M load flushed about 40,000 rows a cycle, so one segment per flush and `S` near 2,300 at the end. Take this round's stages at 2,000 segments and scale only the terms that depend on the tail (builds and removals, by 40/110): builds about 6 s, removals about 0.6 s, and the terms that do not shrink with the tail (claim 1.06 s, publish 0.77 s, directory 0.6 s at 2.68M rows but about 6 s at 100M, the text merge's transfer at a Wikipedia-sized vocabulary, and 0.25 s fixed) come to about 3 s here and probably 10 s or more at 100M. That is a late cycle of 14 to 20 s against 6 s of builds, which is the 2,000 to 2,800 docs/s the 100M notes project, and no one term is more than about half of it. The decline at 100M is the sum of manifest, directory, statistics, and removals terms that all grow with rows or `S`, each rewritten in full per flush. That is the same "Not done" list in Iteration 16 (a log-structured statistics object, an incremental directory, and manifest delta records), plus one more item: the claim publish.
+
+### Against the bar and the kill rule
+
+Late docs/s at least 1.35 times: not attempted. At 500 segments, with text, all four growing stages together are 27 percent of a flush, and no single fix removes more than 10 percent (1.11 times at most). The kill rule applies: **nothing that grows with `S` is 25 percent or more of late flush time at 500 segments**. No format change was designed here; one is only worth a round if a 100M re-run shows these terms at 30 to 40 percent of the cycle, which the extrapolation suggests but this round did not measure.
+
+### Cheap things for a later round
+
+- Run `statistics::removals` on all cores (it uses at most 2 workers now) and hash each tail ID once for all segments: saves about 7 percent of a UUID-ID flush at 500 segments and about 10 percent at 2,000.
+- Publish the claim manifest without the segment list, or skip re-reading it: the claim is 8 percent of a flush with text at 500 segments.
+- To reproduce the real late-load shape, a test needs about 40,000-row flushes with 80,000-row segments out to 100M rows, which this round did not do.
+
+### Cost and cleanup
+
+One c7gd.2xlarge for about 0.7 hours (about $0.40 with the volume). The instance is terminated, the security group and key pair are gone, and the `tmp/li1/` prefix is empty. Stage logs came from `BF_TRACE_STAGES`; the runs are reproducible with `bench/nq/load.py --uuid-ids` (with or without `--vectors-only`) against the settings in the setup paragraph.
+
+
+## Round AM1: switching alpha from 1.0 to 1.2 partway through Pass 1 and dropping Pass 2 fails its kill test (build CPU rises 11 to 29 percent instead of falling); nothing ships
+
+**Question.** Neon's idea (2026-12-10): run Pass 1 at alpha 1.0 for the first `f * n` insertions, then at alpha 1.2, and drop Pass 2 (or shrink it to a repair pass over the first `f * n` nodes). The late insertions would prune against an already navigable graph, so Pass 2's 262 s would go away.
+
+**Outcome: kill, nothing ships.** No arm saves CPU: every arm costs more than the base's 734 s, and every no-Pass-2 arm loses 0.0012 to 0.0023 of recall@10 at effort 157, past the 0.001 kill line, with effort 100 at -0.0001 to -0.0013. The kill rule was "recall drops by more than 0.001 at either effort for every `f`, or CPU savings under 20 percent". Both halves hold.
+
+### Setup
+
+In-process `g41_build` (2.68M NQ rows, 6 build threads, 8 serve threads, 4 s per effort), one m7gd.2xlarge (Ubuntu 24.04 arm64, `target-cpu=neoverse-v1`), one binary for every arm. The prototype added `switch` and `late_alpha` to `Pass` (insertions at or past `switch * order.len()` prune with `late_alpha`, as does the closing cleanup) and a `PLAN` syntax `alpha:beam:from:to:switch:late_alpha`. The base is the production plan (`1.0:96,1.2:24`); base ran twice, before and after the candidates. About 0.4 instance-hours; the instance, key pair, and security group are deleted and checked. The prototype is not committed.
+
+### Result
+
+| Arm (`PLAN`) | Build CPU s | vs base | Wall s | recall@10 ef 100 | recall@10 ef 157 | q/s ef 100 | q/s ef 157 | scores/pt, Pass 1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base, run 1 (`1.0:96,1.2:24`) | 734.6 | | 125.2 | 0.9816 | 0.9884 | 19,121 | 13,586 | 2,557 |
+| base, run 2 | 734.3 | | 125.2 | 0.9825 | 0.9885 | 19,100 | 13,586 | |
+| f 0.25, no Pass 2 | 947.5 | +29 % | 160.0 | 0.9803 | 0.9866 | 17,292 | 12,263 | 3,785 |
+| f 0.35, no Pass 2 | 876.8 | +19 % | 149.9 | 0.9815 | 0.9861 | 16,826 | 12,092 | 3,494 |
+| f 0.5, no Pass 2 | 815.9 | +11 % | 138.1 | 0.9804 | 0.9866 | 17,601 | 12,580 | 3,458 |
+| f 0.25, repair pass `1.2:24` over the first 0.25 N | 1,094.5 | +49 % | 187.2 | 0.9810 | 0.9868 | 17,232 | 12,359 | |
+
+Base spread between its two builds: 0.0009 at effort 100, 0.0001 at effort 157.
+
+### Why it fails
+
+- **Alpha 1.2 makes the beam search costlier, not cheaper.** The list keeps more of its candidates, so every later insertion's search runs over a denser graph: Pass 1's scores per point rise from 2,557 (alpha 1.0) to 3,458 to 3,785, and its CPU from 490 s to 706 s (f 0.5) to 809 s (f 0.25). Pass 1 at alpha 1.0 is already 490 of the base's 734 CPU-seconds, so the most Pass 2 could give back is 33 percent, and Pass 1 grows by more than Pass 2 saves at every `f`. The saving shrinks as `f` grows (the closer to uniform alpha 1.0, the cheaper), which is the opposite of what the late switch assumed.
+- **Pass 2 at beam 24 is cheap for what it buys.** Its 204 s pays for itself: at alpha 1.2 it reaches about 908 scores per point on top of a graph whose lists are already pruned at 1.0, and the plans without it read 0.0012 to 0.0023 lower in recall at effort 157, with q/s 9 to 12 percent lower (more scores per query: 893 against 832 at effort 100).
+- **The repair pass does not rescue it.** A repair pass over the first 0.25 N adds 147 CPU-seconds for 0.0007 and 0.0002 of recall (effort 100 and 157), and still reads 0.0006 and 0.0016 under base.
+
+### What is left
+
+Nothing in this direction: the single-pass cost is set by the alpha used for the early insertions (G41), and a late switch only moves the cost into the later insertions. The server confirmation (3 interleaved pairs) was not run, since there is no candidate. No SPEC change is needed.
+
+
+## Round EX1: expanding only the best `ef_expand` beam slots while keeping a wider beam gives no saving (1.00 times the evaluations at matched recall, against a 1.35 bar); nothing ships
+
+**Question.** Neon's idea (2026-12-10): `Scratch::search_hinted` uses one `ef` both for how many candidates the beam keeps and for which slots get expanded. Expanding only the best `ef_expand` slots while keeping `ef_keep` of them should reach the same recall with fewer SQ8 and Hamming evaluations. Pass: at least 1.35 times fewer evaluations at matched recall (0.960 and 0.980 at k 10, 0.950 at k 50) with in-process q/s up 1.2 times. Kill: under 1.15 times.
+
+**Setup.** One on-demand m7gd.2xlarge (Ubuntu 24.04 arm64), the full NQ graph built in process with the production builder (2,681,468 rows, 1,024 dimensions, 3,452 queries, 104 s with 8 workers), single thread, best of two passes. The experiment was a `Scratch::set_expand` cap (beam positions at or past it are never expanded; the beam still holds `ef_keep`) and the `ex1_sweep` example (both are in commit 2811807 and reverted in the next commit). The grid was `ef_keep` from 30 to 512 (the shortlist is 30 at k 10 and 75 at k 50, as in production) and `ef_expand` from 16 to `ef_keep`; `ef_expand == ef_keep` is today's walk. Recall is after the exact f16 rerank.
+
+**Result: kill.** At every matched recall point the cheapest configuration is today's `ef_expand == ef_keep`.
+
+| Target | Today's walk (`ef`) | Recall | Evaluations per query | In-process us per query | Best capped config | Ratio |
+|---|---|---|---|---|---|---|
+| k 10, 0.960 | 48 | 0.9643 | 519 | 255 | none cheaper (48 expand with keep 64 or 96 costs 590 and 702 evaluations) | 1.00 |
+| k 10, 0.980 | 96 | 0.9812 | 810 | 389 | none cheaper (96 expand with keep 128 costs 931) | 1.00 |
+| k 50, 0.950 | 96 | 0.9527 | 809 | 450 | none cheaper | 1.00 |
+
+Recall is set by `ef_expand` alone: at expand 48, keeps of 48, 64, 96, and 128 return 0.9643, 0.9648, 0.9653, and 0.9651, while the evaluations climb from 519 to 590, 702, and 790. Slots kept beyond the expanded ones are scored (they are admitted by the looser threshold) but never steer, so they cost evaluations and buy nothing, since the exact rerank already takes only the best 30 (or 75) of the beam (RK1 found the same from the other side). The k 50 grid was stopped after 21 rows (every row through keep 96 and expand 80 to 96, the 0.950 target reached by the baseline alone); the k 10 grid ran to completion (115 rows). The one near-tie, k 50 target 0.930, had a capped config 3 percent faster in time and 4 percent dearer in evaluations, inside the noise.
+
+**Decision.** The kill rule applies. No code change, no CHANGELOG line, no setting. The experiment is in history (2811807) and reverted.
+
+**Cost.** One m7gd.2xlarge for about 16 minutes plus 40 GB of gp3 (under $0.20). The instance, volume, key pair, and security group are deleted, and nothing was left in the bucket.
+
 ## Round TU1: the graph is usable 57 percent sooner under a burst (847 to 366 s) and the first 20 minutes serve 70 percent more queries; during-build p90 is 0.9 ms worse, and the idle build is not shown to hold
 
 **Question.** GY1 found the foreground stays on the IVF path (about 1,270 q/s) until a graph is usable, then runs at 3,700 to 4,900 q/s. So each second of time to usable pays back about three times. Can it fall by 30 percent under the 16-client burst on NQ, with more queries over a fixed horizon, during-build p90 no worse, and recall and q/s at parity?
