@@ -650,12 +650,101 @@ impl TermPostings {
     }
 }
 
+/// A fast non-cryptographic hash of a term (FxHash over 8-byte words), used to pick a term's shard
+/// and to key the shard maps. Output bytes never depend on it: shards merge in term order.
+#[derive(Default, Clone, Copy)]
+struct TermHasher(u64);
+impl TermHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+impl std::hash::Hasher for TermHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_le_bytes(chunk.try_into().expect("eight bytes")));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(word) ^ ((rest.len() as u64) << 56));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, byte: u8) {
+        self.add(byte as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // Fold the high bits down: shard choice uses the top bits, the map uses the low ones.
+        self.0 ^ (self.0 >> 29)
+    }
+}
+type TermMap =
+    std::collections::HashMap<String, TermPostings, std::hash::BuildHasherDefault<TermHasher>>;
+fn term_hash(term: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = TermHasher::default();
+    term.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// One document's tokens grouped by term: `(term hash, token index)` ordered by hash, then term
+/// text, then `(element, position)`, so every term's occurrences are contiguous and its
+/// positions ascend. `starts[s]..starts[s + 1]` is the slice that belongs to shard `s`.
+struct GroupedDocument {
+    entries: Vec<(u64, u32)>,
+    starts: Vec<u32>,
+}
+/// The shard a term hash belongs to: a monotone function of the hash, so shards are contiguous
+/// runs of a hash-ordered list.
+fn shard_of(hash: u64, shards: usize) -> usize {
+    ((hash as u128 * shards as u128) >> 64) as usize
+}
+fn group_document(tokens: &[Token], shards: usize) -> GroupedDocument {
+    let mut entries: Vec<(u64, u32)> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, token)| (term_hash(&token.text), i as u32))
+        .collect();
+    entries.sort_unstable_by(|a, b| {
+        let (x, y) = (&tokens[a.1 as usize], &tokens[b.1 as usize]);
+        a.0.cmp(&b.0)
+            .then_with(|| x.text.cmp(&y.text))
+            .then_with(|| (x.element, x.position).cmp(&(y.element, y.position)))
+    });
+    let mut starts = vec![entries.len() as u32; shards + 1];
+    let mut next = 0;
+    for (i, entry) in entries.iter().enumerate() {
+        let shard = shard_of(entry.0, shards);
+        while next <= shard {
+            starts[next] = i as u32;
+            next += 1;
+        }
+    }
+    GroupedDocument { entries, starts }
+}
+
 /// Incremental segment writer. Rows are assigned consecutive zero-based ordinals;
 /// use `add_missing_document` for a missing/null field to keep row alignment with other indexes.
+///
+/// Postings accumulate in hash shards (a term never spans two), so a batch of documents is
+/// grouped by term in parallel per document, then appended in parallel per shard in row order.
+/// The shards merge into term order when the segment is finished, so the bytes do not depend on
+/// the shard count or the thread count. The shard count is the rayon pool's thread count, read
+/// when the first batch arrives: one shard per thread keeps every thread busy in the append
+/// phase, and more would only split the same work into smaller pieces.
 #[derive(Default)]
 pub struct SegmentBuilder {
     lengths: Vec<u32>,
+    /// Terms in order. Empty until [`Self::settle`] merges the shards.
     postings: BTreeMap<String, TermPostings>,
+    shards: Vec<TermMap>,
     positions: bool,
     tokenizer: Tokenizer,
 }
@@ -679,28 +768,101 @@ impl SegmentBuilder {
     /// Add one analyzed document and return its segment-local row ID.
     pub fn add_document(&mut self, tokens: &[Token]) -> io::Result<u32> {
         let row = u32::try_from(self.lengths.len()).map_err(|_| input("too many segment rows"))?;
-        let length =
-            u32::try_from(tokens.len().max(1)).map_err(|_| input("too many tokens in document"))?;
-        let mut terms: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
-        for token in tokens {
-            terms
-                .entry(&token.text)
-                .or_default()
-                .push((token.element, token.position));
-        }
-        self.lengths.push(length);
-        for (term, mut positions) in terms {
-            positions.sort_unstable();
-            let entry = match self.postings.get_mut(term) {
-                Some(entry) => entry,
-                None => self.postings.entry(term.into()).or_default(),
-            };
-            entry.positions.extend_from_slice(&positions);
-            u32::try_from(entry.positions.len()).map_err(|_| input("too many positions"))?;
-            entry.rows.push(row);
-            entry.ends.push(entry.positions.len() as u32);
-        }
+        self.add_documents(&[Some(tokens)])?;
         Ok(row)
+    }
+    /// Add analyzed documents in row order (`None` is a missing field, as in
+    /// [`Self::add_missing_document`]). The same bytes result as adding them one at a time; a
+    /// large batch is grouped and appended on the rayon pool.
+    pub fn add_documents<T: AsRef<[Token]> + Sync>(
+        &mut self,
+        docs: &[Option<T>],
+    ) -> io::Result<()> {
+        use rayon::prelude::*;
+        let first = self.lengths.len();
+        u32::try_from(first + docs.len()).map_err(|_| input("too many segment rows"))?;
+        for tokens in docs.iter().flatten() {
+            u32::try_from(tokens.as_ref().len().max(1))
+                .map_err(|_| input("too many tokens in document"))?;
+        }
+        debug_assert!(self.postings.is_empty(), "documents added after settle");
+        if self.shards.is_empty() {
+            self.shards = (0..rayon::current_num_threads().max(1))
+                .map(|_| TermMap::default())
+                .collect();
+        }
+        let shards = self.shards.len();
+        let parallel = docs.len() >= 16 && shards > 1;
+        let group = |doc: &Option<T>| {
+            doc.as_ref()
+                .map(|tokens| group_document(tokens.as_ref(), shards))
+        };
+        let grouped: Vec<Option<GroupedDocument>> = if parallel {
+            docs.par_iter().map(group).collect()
+        } else {
+            docs.iter().map(group).collect()
+        };
+        for doc in docs {
+            self.lengths
+                .push(doc.as_ref().map_or(0, |t| t.as_ref().len().max(1) as u32));
+        }
+        let append = |(shard, map): (usize, &mut TermMap)| -> io::Result<()> {
+            for (i, (doc, grouped)) in docs.iter().zip(&grouped).enumerate() {
+                let (Some(doc), Some(grouped)) = (doc, grouped) else {
+                    continue;
+                };
+                let tokens = doc.as_ref();
+                let row = (first + i) as u32;
+                let range = grouped.starts[shard] as usize..grouped.starts[shard + 1] as usize;
+                let entries = &grouped.entries[range];
+                let mut at = 0;
+                while at < entries.len() {
+                    let term = tokens[entries[at].1 as usize].text.as_str();
+                    let mut end = at + 1;
+                    while end < entries.len()
+                        && entries[end].0 == entries[at].0
+                        && tokens[entries[end].1 as usize].text == term
+                    {
+                        end += 1;
+                    }
+                    let entry = match map.get_mut(term) {
+                        Some(entry) => entry,
+                        None => map.entry(term.into()).or_default(),
+                    };
+                    entry.positions.extend(
+                        entries[at..end]
+                            .iter()
+                            .map(|e| &tokens[e.1 as usize])
+                            .map(|t| (t.element, t.position)),
+                    );
+                    u32::try_from(entry.positions.len())
+                        .map_err(|_| input("too many positions"))?;
+                    entry.rows.push(row);
+                    entry.ends.push(entry.positions.len() as u32);
+                    at = end;
+                }
+            }
+            Ok(())
+        };
+        if parallel {
+            let results: Vec<io::Result<()>> =
+                self.shards.par_iter_mut().enumerate().map(append).collect();
+            results.into_iter().collect()
+        } else {
+            self.shards.iter_mut().enumerate().try_for_each(append)
+        }
+    }
+    /// Merge the shards into the term-ordered map every reader of `postings` expects.
+    fn settle(&mut self) {
+        if self.shards.is_empty() {
+            return;
+        }
+        let mut all: Vec<(String, TermPostings)> = std::mem::take(&mut self.shards)
+            .into_iter()
+            .flatten()
+            .collect();
+        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.postings = all.into_iter().collect();
     }
     /// Add a missing/null field while preserving row alignment. Missing fields
     /// are excluded from BM25 corpus counts; present but empty fields count as
@@ -751,7 +913,8 @@ impl SegmentBuilder {
         bundle::format_six(self.finish_colocated_impl(true)?)
     }
 
-    fn finish_colocated_impl(self, compressed_positions: bool) -> io::Result<Vec<u8>> {
+    fn finish_colocated_impl(mut self, compressed_positions: bool) -> io::Result<Vec<u8>> {
+        self.settle();
         let packer = BitPacker4x::new();
         // Phase 1: compress every term's blocks. `post` holds the blocks of all terms in order and
         // `pos` the phrase positions; block offsets are relative until phase 2 places them.
@@ -5886,6 +6049,218 @@ mod posting_cache_tests {
         assert!(memo.dense_bytes <= MEMO_POSTING_BYTES);
         assert!(memo.dense_order.len() <= capacity);
         assert_eq!(memo.order.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod sharded_build {
+    use super::*;
+
+    /// The builder as it was before postings were sharded: one ordered map, one document at a time.
+    fn oracle(docs: &[Option<Vec<Token>>], positions: bool) -> SegmentBuilder {
+        let mut builder = SegmentBuilder::new(positions);
+        for tokens in docs {
+            let row = builder.lengths.len() as u32;
+            let Some(tokens) = tokens else {
+                builder.lengths.push(0);
+                continue;
+            };
+            builder.lengths.push(tokens.len().max(1) as u32);
+            let mut terms: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
+            for token in tokens {
+                terms
+                    .entry(&token.text)
+                    .or_default()
+                    .push((token.element, token.position));
+            }
+            for (term, mut found) in terms {
+                found.sort_unstable();
+                let entry = builder.postings.entry(term.into()).or_default();
+                entry.positions.extend_from_slice(&found);
+                entry.rows.push(row);
+                entry.ends.push(entry.positions.len() as u32);
+            }
+        }
+        builder
+    }
+
+    /// Deterministic documents: a few hot terms in most rows, a long tail of rare ones, several
+    /// elements, repeated terms, non-ASCII text, empty documents, and missing ones.
+    fn documents(rows: usize) -> Vec<Option<Vec<Token>>> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        (0..rows)
+            .map(|row| {
+                if row % 17 == 3 {
+                    return None;
+                }
+                let count = if row % 13 == 5 {
+                    0
+                } else {
+                    (next() % 90) as usize
+                };
+                let mut element = 0;
+                let mut position = 0;
+                Some(
+                    (0..count)
+                        .map(|_| {
+                            if next() % 11 == 0 {
+                                element += 1;
+                                position = 0;
+                            }
+                            position += 1;
+                            let pick = next();
+                            let text = match pick % 4 {
+                                0 => format!("hot{}", pick >> 8 & 3),
+                                1 => format!("café{}", pick >> 8 & 63),
+                                _ => format!("rare{}", pick >> 8 & 0xfff),
+                            };
+                            Token {
+                                text,
+                                position,
+                                element,
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sharded_postings_give_the_same_bytes_as_one_ordered_map() {
+        for positions in [true, false] {
+            for rows in [0, 1, 15, 16, 17, 700, 2500] {
+                let docs = documents(rows);
+                let expected = oracle(&docs, positions).finish().unwrap();
+                // One batch, several uneven batches, and one document at a time.
+                let mut whole = SegmentBuilder::new(positions);
+                whole.add_documents(&docs).unwrap();
+                assert!(
+                    whole.finish().unwrap() == expected,
+                    "{rows} rows, one batch"
+                );
+                let mut split = SegmentBuilder::new(positions);
+                for batch in docs.chunks(333) {
+                    split.add_documents(batch).unwrap();
+                }
+                assert!(split.finish().unwrap() == expected, "{rows} rows, batches");
+                if rows <= 700 {
+                    let mut single = SegmentBuilder::new(positions);
+                    for doc in &docs {
+                        match doc {
+                            Some(tokens) => single.add_document(tokens).map(|_| ()),
+                            None => single.add_missing_document().map(|_| ()),
+                        }
+                        .unwrap();
+                    }
+                    assert!(single.finish().unwrap() == expected, "{rows} rows, singly");
+                }
+            }
+        }
+    }
+
+    /// Real analysis: stemming, accent folding, string arrays, Unicode, empty and missing fields,
+    /// and a few terms that appear in nearly every row.
+    #[test]
+    fn analyzed_text_gives_the_same_bytes_as_one_ordered_map() {
+        const WORDS: [&str; 24] = [
+            "the",
+            "running",
+            "runs",
+            "Ran",
+            "café",
+            "Cafés",
+            "naïve",
+            "über",
+            "日本語",
+            "データ",
+            "searching",
+            "searches",
+            "engines",
+            "engine",
+            "blowfish",
+            "swimming",
+            "ünïcödé",
+            "a",
+            "storage",
+            "objects",
+            "buckets",
+            "bucket",
+            "query",
+            "queries",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for params in [bf_text_params(false, false), bf_text_params(true, true)] {
+            let docs: Vec<Option<Vec<Token>>> = (0..1500)
+                .map(|row| match row % 11 {
+                    0 => None,
+                    1 => Some(crate::analysis::tokenize("", &params)),
+                    _ => {
+                        let elements = 1 + next() % 4;
+                        let texts: Vec<String> = (0..elements)
+                            .map(|_| {
+                                let words = next() % 40;
+                                (0..words)
+                                    .map(|_| {
+                                        // Squaring the pick makes the first words very hot.
+                                        let pick = (next() % 24) as usize;
+                                        WORDS[pick * pick / 24]
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                            .collect();
+                        Some(crate::analysis::tokenize_array(&texts, &params))
+                    }
+                })
+                .collect();
+            for positions in [true, false] {
+                let expected = oracle(&docs, positions).finish().unwrap();
+                let mut sharded = SegmentBuilder::new(positions);
+                for batch in docs.chunks(400) {
+                    sharded.add_documents(batch).unwrap();
+                }
+                assert!(sharded.finish().unwrap() == expected, "{params:?}");
+            }
+        }
+    }
+
+    fn bf_text_params(stemming: bool, ascii_folding: bool) -> crate::FtsParams {
+        crate::FtsParams {
+            stemming,
+            ascii_folding,
+            ..crate::FtsParams::default()
+        }
+    }
+
+    #[test]
+    fn the_shard_count_does_not_change_the_bytes() {
+        let docs = documents(900);
+        let expected = oracle(&docs, true).finish().unwrap();
+        for threads in [1, 2, 3, 7] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let bytes = pool.install(|| {
+                let mut builder = SegmentBuilder::new(true);
+                builder.add_documents(&docs).unwrap();
+                builder.finish().unwrap()
+            });
+            assert!(bytes == expected, "{threads} threads");
+        }
     }
 }
 

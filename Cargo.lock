@@ -398,6 +398,7 @@ dependencies = [
  "fst",
  "futures",
  "proptest",
+ "rayon",
  "roaring",
  "serde",
  "serde_json",

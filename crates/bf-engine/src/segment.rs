@@ -789,7 +789,8 @@ async fn id_filter(store: &Storage, segment: &Segment) -> Result<Option<Arc<IdFi
     Ok(Some(read_cache::insert(&key, size, filter)))
 }
 /// Build documents and filter dictionaries in sorted global-ID order.
-/// Tokenize in parallel (bounded chunks keep memory flat), then feed the builder in row order.
+/// Tokenize in parallel (bounded chunks keep memory flat), then feed the builder a chunk at a time
+/// in row order (it groups and appends on the same pool).
 fn build_text(
     values: Vec<Option<Value>>,
     params: bf_text::FtsParams,
@@ -801,16 +802,7 @@ fn build_text(
             .par_iter()
             .map(|value| value.as_ref().map(|v| crate::text::tokens(v, &params)))
             .collect();
-        for tokens in tokens {
-            match tokens {
-                Some(tokens) => {
-                    builder.add_document(&tokens).map_err(index_error)?;
-                }
-                None => {
-                    builder.add_missing_document().map_err(index_error)?;
-                }
-            }
-        }
+        builder.add_documents(&tokens).map_err(index_error)?;
     }
     text_file_parts(builder.finish().map_err(index_error)?)
 }
