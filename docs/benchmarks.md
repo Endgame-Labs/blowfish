@@ -36191,3 +36191,42 @@ Over a 20-minute horizon the unyielding builder serves a third more queries than
 One on-demand `m7gd.2xlarge` (us-west-2, Ubuntu 24.04 arm64): 1.8 instance-hours; the instance, volume, key pair, security group, and the `tmp/gy1` prefix are deleted and checked (only the old stuck X1 key pair remains). Base is main at `0805428` (the GC1 merge); the experiment binary is the same tree with the pool workers' rest turned off (`let rests = None` in `Phase::for_batches`; not committed). Release builds, `target-cpu=neoverse-v1`, separate target directories. Server on CPUs 0 to 5 in a 24 GiB cgroup, clients on 6 and 7, the warm NQ store copied to `tmp/gy1/store`, `RUST_LOG=info`. The three planned interleaved pairs against main were not run: with no candidate that moves the metric, there was nothing to pair.
 
 `bench/players/gy1_probe.sh NAME [WINDOWS] [SECONDS]` with `EXTRA="--timeline --after 3"` (a timeline of the whole build, windows with thread-name CPU), `EXTRA="--force B"` (the builder at idle priority), `EXTRA="--idle"` (an idle build), or no extra (the ABAB probe); `gy1_probe.py` is the driver. Results are in `bench/players/results/gy1/`. Run it from a box set up as in RG1 and GC1.
+
+
+## Round SS1: splitting an oversized coarse cell into spatially tight slabs (kill test failed; nothing built)
+
+Hypothesis (Neon, 2026-12-10): `assign_leaves` splits a cell bigger than `max_slab_rows` by chopping its leaf list in index
+order, so nearby leaves land in different slabs. A balanced `pieces`-way k-means over the cell's leaf centers would make each
+slab a tight sub-cell and cut the slabs a query touches. Pass: median slabs touched per query falls at least 2.5 times. Kill: under 2 times.
+
+**Result: killed. The median falls 1.33 times against today's chop, and 1.67 times against the retained fixture's layout. No engine code changed.**
+
+### Method (read-only, from this VM)
+
+- Layout: `c16_layout` on `v014/big` (`wikipedia-100m`, 160 slabs, 499,920 leaves, 1,024-d): every leaf's slab, rows, vector range, and exact rotated center.
+  About 500,000 ranged GETs and 2 GB of reads (about $0.4); no slab bodies were read.
+- Probe plan: `ss1_plan` replays `resident_plan`'s rule with the production defaults (`nprobe` 64, `rerank_factor` 32, `k` 10): the
+  3,200 leaves nearest by `Directory::center_distances`, for the 200 held-out queries of `oracle-100m.npz`.
+  The rerank leaves are not known without scanning, so I use the 72 nearest leaves (C16's median rerank count) as a proxy, and 16 as a lower one.
+- Cells: slab files do not say which cell they came from. Slabs of one cell have near-identical centroids (squared distance 0.0002 to
+  0.002 apart, against 0.2 for slabs of different cells), so I merged slabs under 0.005 into 55 cells (one to 11 slabs each; a few may be two cells merged).
+- Layouts compared, per cell, with the same slab count: **A** the fixture as built; **B** today's rule emulated (leaves in
+  two-level parent-group order, chopped by rows); **C** balanced k-means over leaf centers (rows capped at 1.03 times the mean).
+
+### Result (median / p90 over 200 queries)
+
+| Layout | Slabs, 72 nearest leaves | Slabs, 16 nearest | Slabs, all 3,200 probed | Summed per-slab span of the 72, GiB |
+|---|---:|---:|---:|---:|
+| A fixture as built | 10 / 17 | 6 / 9 | 78 / 108 | 3.6 / 5.9 (4.6 / 6.9 with an emulated tour) |
+| B today's chop, emulated | 8 / 12 | 4 / 6 | 61 / 85 | 3.0 / 4.6 |
+| C balanced spatial k-means | 6 / 11 | 3 / 6 | 52.5 / 76 | 2.7 / 4.5 |
+
+- C against B: 1.33 times (72 leaves), 1.33 times (16), 1.16 times (all probed). C against A: 1.67 times, 2.0 times, 1.49 times.
+- A query's 72 nearest leaves already sit in **4 coarse cells** at median (7 at p90; 2 for the nearest 16). Slabs touched can never fall
+  below the cells touched, so the best conceivable cut from 10 slabs is 2.5 times, and a real split reached 1.67 times.
+- The fixture's pieces are interleaved (same-cell centroids coincide), so today's code, which chops by parent group, already beats
+  the fixture by 1.25 times. The remaining gain is small, and C16's 15 slabs per query are mostly cells, not intra-cell chopping.
+- Caveat: the 72 nearest leaves undercount C16's traced 15 slabs, so these ratios are on a proxy. The ceiling argument holds either way.
+
+Nothing was written to any bucket, and no EC2 was used (about $0.4 of S3 reads). Kept: `crates/bf-engine/examples/ss1_plan.rs` and
+`crates/bf-engine/examples/ss1/` (three numpy scripts: slab centroids, the re-split, and the metrics).
