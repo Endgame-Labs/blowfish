@@ -94,6 +94,19 @@ async fn execute_body(
 ) -> Result<QueryResponse, ApiError> {
     // Validate the complete request before touching index files, preserving M1 errors.
     query::validate(state, request)?;
+    if let Some(names) = fused_attributes(request) {
+        return execute_fused(store, state, request, &names, config, force_exact).await;
+    }
+    execute_validated(store, state, request, config, force_exact).await
+}
+/// [`execute_body`] after validation and with no deferred hydration.
+async fn execute_validated(
+    store: &Storage,
+    state: &NamespaceState,
+    request: &QueryRequest,
+    config: &EngineConfig,
+    force_exact: bool,
+) -> Result<QueryResponse, ApiError> {
     if crate::streaming::supports(request) {
         return crate::streaming::execute(store, state, request).await;
     }
@@ -250,6 +263,117 @@ async fn execute_body(
         crate::ann::stage(started, "bm25 merge");
     }
     result
+}
+/// The named attributes of a fused multi-query request whose rows can be hydrated after the
+/// fusion: an `RRF` of at least two plain legs (no filter, exclusion, computed value, or
+/// per-group limit) that all name the same attributes, under a top level that adds none of
+/// those either. Every candidate a leg returns would read those attributes, but only the fused
+/// top `limit` rows reach the response (10 of about 100 for 50 candidates a leg). `None` for any
+/// other request, which hydrates in its legs as before.
+fn fused_attributes(request: &QueryRequest) -> Option<Vec<String>> {
+    let legs = request.queries.as_deref().filter(|legs| legs.len() >= 2)?;
+    if !request
+        .rerank_by
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|a| a.first().is_some_and(|name| name == "RRF"))
+        || request.rank_by.is_some()
+        || request.filters.is_some()
+        || request.include_attributes.is_some()
+        || request.exclude_attributes.is_some()
+        || request.compute_attributes.is_some()
+        || request.limit.as_ref().and_then(Limit::per).is_some()
+    {
+        return None;
+    }
+    let mut names: Option<Vec<String>> = None;
+    for leg in legs {
+        let Some(IncludeAttributes::Names(leg_names)) = &leg.include_attributes else {
+            return None;
+        };
+        if leg.queries.is_some()
+            || leg.rerank_by.is_some()
+            || leg.filters.is_some()
+            || leg.exclude_attributes.is_some()
+            || leg.compute_attributes.is_some()
+            || leg.limit.as_ref().and_then(Limit::per).is_some()
+        {
+            return None;
+        }
+        let mut leg_names = leg_names.clone();
+        leg_names.sort();
+        leg_names.dedup();
+        match &names {
+            Some(have) if *have != leg_names => return None,
+            _ => names = Some(leg_names),
+        }
+    }
+    names.filter(|names| names.iter().any(|name| name != "id"))
+}
+/// A fused request with its legs ID-only, then the winners' attributes read in one by-ID
+/// query over the same snapshot. The legs rank candidates exactly as before (an attribute
+/// they would have projected is not read by the ranking), so the rows are the same rows with
+/// the same attributes.
+async fn execute_fused(
+    store: &Storage,
+    state: &NamespaceState,
+    request: &QueryRequest,
+    names: &[String],
+    config: &EngineConfig,
+    force_exact: bool,
+) -> Result<QueryResponse, ApiError> {
+    let mut ids_only = request.clone();
+    for leg in ids_only.queries.iter_mut().flatten() {
+        leg.include_attributes = None;
+    }
+    let mut response = execute_validated(store, state, &ids_only, config, force_exact).await?;
+    let Some(rows) = response
+        .results
+        .as_mut()
+        .and_then(|results| results.first_mut())
+        .and_then(|result| result.rows.as_mut())
+        .filter(|rows| !rows.is_empty())
+    else {
+        return Ok(response);
+    };
+    let ids: Vec<serde_json::Value> = rows
+        .iter()
+        .filter_map(|row| row.get("id").cloned())
+        .collect();
+    let by_id = QueryRequest {
+        rank_by: Some(RankBy::parse(serde_json::json!(["id", "asc"]))?),
+        filters: Some(Filter::Compare {
+            attribute: "id".into(),
+            op: FilterOp::In,
+            value: serde_json::Value::Array(ids.clone()),
+            params: None,
+        }),
+        limit: Some(Limit::Total(ids.len())),
+        include_attributes: Some(IncludeAttributes::Names(names.to_vec())),
+        vector_encoding: request.vector_encoding,
+        consistency: request.consistency.clone(),
+        ..Default::default()
+    };
+    let found = execute(store, state, &by_id, config, force_exact).await?;
+    let mut found: std::collections::HashMap<String, Document> = found
+        .result
+        .rows
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| Some((row.get("id")?.to_string(), row)))
+        .collect();
+    for row in rows.iter_mut() {
+        let Some(id) = row.get("id").map(serde_json::Value::to_string) else {
+            continue;
+        };
+        if let Some(mut doc) = found.remove(&id) {
+            doc.remove("$dist");
+            for (name, value) in doc {
+                row.entry(name).or_insert(value);
+            }
+        }
+    }
+    Ok(response)
 }
 /// Add a leg's candidate document, keeping every attribute either leg read for the row. Legs
 /// project different columns (an ANN leg naming no attributes reads none), and each leg is ranked
@@ -2479,5 +2603,71 @@ mod union_truth_tests {
         let mut bad = answer(&[("a", 0.1)]);
         bad.result.rows.as_mut().unwrap()[0].remove("$dist");
         assert!(union_truth(&[&bad]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod fused_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn request(body: serde_json::Value) -> QueryRequest {
+        serde_json::from_value(body).unwrap()
+    }
+    fn leg(include: serde_json::Value) -> serde_json::Value {
+        json!({"rank_by": ["title", "BM25", "x"], "limit": 50, "include_attributes": include})
+    }
+
+    #[test]
+    fn same_names_on_every_leg_defer_hydration() {
+        let r = request(
+            json!({"queries": [leg(json!(["title", "text"])), leg(json!(["text", "title"]))],
+                               "rerank_by": ["RRF"], "limit": 10}),
+        );
+        assert_eq!(
+            fused_attributes(&r),
+            Some(vec!["text".into(), "title".into()])
+        );
+    }
+
+    #[test]
+    fn everything_else_hydrates_in_the_legs() {
+        let two = |a: serde_json::Value, b: serde_json::Value, extra: serde_json::Value| {
+            let mut body = json!({"queries": [a, b], "rerank_by": ["RRF"], "limit": 10});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            request(body)
+        };
+        let same = || (leg(json!(["title"])), leg(json!(["title"])));
+        // Different names, ID only, and no projection.
+        assert!(
+            fused_attributes(&two(leg(json!(["title"])), leg(json!(["text"])), json!({})))
+                .is_none()
+        );
+        assert!(
+            fused_attributes(&two(leg(json!(["id"])), leg(json!(["id"])), json!({}))).is_none()
+        );
+        assert!(fused_attributes(&two(leg(json!(false)), leg(json!(false)), json!({}))).is_none());
+        // Groups at the top level, a top-level projection, and no rerank.
+        let (a, b) = same();
+        assert!(
+            fused_attributes(&two(
+                a,
+                b,
+                json!({"limit": {"total": 10, "per": {"attributes": ["n"], "limit": 1}}})
+            ))
+            .is_none()
+        );
+        let (a, b) = same();
+        assert!(fused_attributes(&two(a, b, json!({"include_attributes": ["title"]}))).is_none());
+        let (a, b) = same();
+        assert!(fused_attributes(&two(a, b, json!({"rerank_by": null}))).is_none());
+        // A leg with a filter keeps every column anyway.
+        let mut filtered = leg(json!(["title"]));
+        filtered["filters"] = json!(["n", "Gt", 1]);
+        assert!(fused_attributes(&two(filtered, leg(json!(["title"])), json!({}))).is_none());
+        let (a, b) = same();
+        assert!(fused_attributes(&two(a, b, json!({}))).is_some());
     }
 }
