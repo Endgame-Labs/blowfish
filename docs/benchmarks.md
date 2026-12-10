@@ -36066,7 +36066,7 @@ In process (idle machine): `crates/bf-vector/examples/g41_build.rs` (`PLAN="1.0:
 
 **Question.** GC1 left the builder at about 38 percent of the server's samples during a build, with foreground q/s during the build (910 to 981) well under steady (1,183 to 1,280). Can the builder yield to foreground queries (idle scheduling, fewer threads, or cooperative yielding) so that the during-build q/s and p90 gap against steady halves, without a build under load stalling?
 
-**Outcome: the kill rule applies; nothing ships.** The builder is not where the gap comes from. Over a whole build under 16 clients, the builder takes 0.9 of the 6 cores (13 percent of the server's CPU), and the foreground is on the IVF path until the finished graph is verified. The graph path then answers 3 times as many queries per second. Giving up all of the builder's priority (everything at `SCHED_IDLE`) buys 5 percent q/s and 8 percent 1-client p90, at the price of a build 28 percent longer, and a longer build is a longer stay on the slow path. Letting the builder go flat out does the opposite. Both ends are measured below.
+**Outcome: the kill rule applies; nothing ships.** The builder is not where the gap comes from. Over a whole build under 16 clients, the builder takes 0.9 of the 6 cores (15 percent of the server's CPU), and the foreground is on the IVF path until the finished graph is verified. The graph path then answers 3 times as many queries per second. Giving up all of the builder's priority (everything at `SCHED_IDLE`) buys 5 percent q/s and 8 percent 1-client p90, at the price of a build 28 percent longer, and a longer build is a longer stay on the slow path. Letting the builder go flat out does the opposite. Both ends are measured below.
 
 ### How the builder shares the machine today (item 1)
 
@@ -36085,9 +36085,9 @@ Windows of 10 seconds of 16-client load, with 1-client p50 and p90 after each (1
 
 | Run | Build wall s | During q/s (median) | During 1-client p90 ms | Builder cores | After build q/s | After p90 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| base, run 1 | not timed (stopped at 8 windows) | 1,274 | 7.7 | 0.9 | 3,704 | 2.9 |
+| base, run 1 | not logged | 1,274 | 7.7 | 0.9 | 3,704 | 2.9 |
 | base, run 2 | 872 | 1,268 | 7.7 | 0.9 | 3,971 | 2.8 |
-| base, run 3 (a compile ran on the box for the first 4 minutes, so the first 20 windows are dropped) | 859 to 872 | 1,249 | 8.0 | 0.9 | 4,187 | 1.9 |
+| base, run 3 (a compile ran on the box for the first 4 minutes, so the first 20 windows are dropped) | not logged | 1,249 | 8.0 | 0.9 | 4,187 | 1.9 |
 | **builder at `SCHED_IDLE` from the start** (`chrt -i` on the pool, helpers already) | **1,117** | **1,372** | **7.0** | **0.6** | 3,955 | 2.1 |
 | **pool workers never rest** (experiment binary, `rests = None`) | **471** | **957** | 7.7 | **1.6** | 4,097 | 2.5 |
 | idle server (no load after the heat pass) | 184 | n/a | n/a | n/a | n/a | n/a |
@@ -36110,9 +36110,9 @@ The choice is not whether the builder yields but how long the foreground stays o
 | --- | ---: | ---: | ---: |
 | `SCHED_IDLE` | 1,117 s | 1,372 | about 1.9 M |
 | today | 872 s | 1,270 | about 2.4 M |
-| pool never rests | 471 s | 957 | about 3.4 M |
+| pool never rests | 471 s | 957 | about 3.2 M |
 
-Over a 20-minute horizon the unyielding builder serves 40 percent more queries than today's, although it serves a quarter fewer queries per second while it runs, and the brief's metric (during-build q/s) ranks the three the other way round. A load that lasts only the length of the build (a burst) prefers yielding; a sustained load prefers finishing. If a decision is wanted, the lower-risk one is today's: it is the middle, and neither end moves the gap that matters. **Other levers, not tried here (out of scope):** accept the first pass's graph at a lower effort sooner (its quality, 0.96 against IVF's 0.967, is close), or run the calibration's replay (which took 117 ms a sample under the burst against 10 ms idle) at a higher share. No SPEC change is needed.
+Over a 20-minute horizon the unyielding builder serves a third more queries than today's, although it serves a quarter fewer queries per second while it runs, and the brief's metric (during-build q/s) ranks the three the other way round. A load that lasts only the length of the build (a burst) prefers yielding; a sustained load prefers finishing. If a decision is wanted, the lower-risk one is today's: it is the middle, and neither end moves the gap that matters. **Other levers, not tried here (out of scope):** accept the first pass's graph at a lower effort sooner (its quality, 0.96 against IVF's 0.967, is close), or run the calibration's replay (which took 117 ms a sample under the burst against 10 ms idle) at a higher share. No SPEC change is needed.
 
 ### Setup, cost, and reproduce
 
