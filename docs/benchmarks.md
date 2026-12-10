@@ -36847,3 +36847,71 @@ expanded rows' vectors straight into the resident form (the raw-row stage is 65 
 which needs a way to tell a converted vector from a client's `~` string without changing the error order.
 
 Scratch (driver, binaries, the main worktree) was deleted with `.scratch/`.
+
+## Round BB1 — A bounded read-ahead pool, so queued upload bytes wait at the sender
+
+**Design (written before the measurements).** SF7g's rule stays: an upload holds no parse and commit permit while it
+uploads. A second, separate pool of read-ahead bytes bounds what the server has read but not yet admitted.
+
+- **Pool size, no new setting:** an eighth of the write reserve (`max_unindexed_bytes`): 128 MiB for the 1 GiB reserve of the
+  burst. A larger pool only holds bodies in RSS that wait for commit anyway.
+- **Charge:** a body with a declared length takes `min(length, pool)` before the server polls it, FIFO. A body bigger than
+  the pool takes the whole pool, so it always makes progress. While the pool is empty nothing polls the body, so no data is
+  read, hyper sends no `100 Continue`, and TCP (or the HTTP/2 stream window, per stream) pushes back on the sender. The
+  charge is returned when the body holds its reserve (or fails or disconnects).
+- **No deadlock:** a body takes its whole charge before its first poll and never waits for more, so no body can hold part of
+  the pool while it waits for the rest.
+- **Small bodies:** bodies of at most 1/32 of the pool (4 MiB at 1 GiB) draw on a second pool of the same size, so a stalled big
+  upload cannot hold up small writes. Worst case the read-ahead is a quarter of the reserve.
+- **Slow senders:** a sender holds its charge for a lease of a tenth of the 60 s idle timeout (6 s), then gives all of it back
+  and reads on uncharged (it adds memory at its own slow rate). A slow upload therefore keeps a fast one waiting at most 6 s,
+  not 60 s, with no setting.
+- **Gzip and chunked bodies** have no declared length after decompression (the decompression layer drops it). They take a
+  first charge of 1/32 of the pool, then grow it by what the pool has room for as decoded bytes arrive, never waiting for
+  more; the lease applies to them as well. They are accounted in decoded bytes, as before.
+
+**Implementation** (`crates/blowfish/src/body_budget.rs`, commit `BB1: a bounded read-ahead pool ...`). `BodyBudget::admit_read`
+takes the charge before the first poll; `ReadAhead` holds it until the reserve is held. Tests: the charge returns when the body
+holds its reserve, four bodies each bigger than the pool queue behind a held reserve and only the first is polled, a body bigger
+than the pool makes progress, a stalled big upload gives its charge back after the lease (paused clock), a stalled big upload does
+not block a small write, and gzip and chunked bodies still wait for their decoded charge. The one SF7g test that encoded the old
+rule (`a_stalled_upload_holds_no_reserve`) now checks small writes instead of a second big one. I did not write an HTTP/2 stream
+test: `hyper` releases an h2 stream's flow-control window only as the body is polled, so an unpolled body pauses its own stream.
+
+**Setup.** Release builds on this 8-vCPU VM (load average 11 to 24, other workers running), local file store, indexing off,
+`max_unindexed_bytes` 1 GiB, sixteen clients each sending one 50.4 MB write (24,500 rows of 384-d base64 f32, f16 schema, cosine,
+created by the write) to its own namespace, one 1-row write every 200 ms during the burst, and `VmHWM` read at the end. Builds:
+main (`84c6244`), main plus the pool ("BB1"), SL1 (`wt/sl1`, unshipped), and SL1 plus the pool. Three interleaved rounds, the
+order rotated each round. No 429 retries in any run.
+
+| Build | Peak RSS (MiB), three runs | Mean | Last ack (s) | Small-write max (ms) |
+|---|---|---:|---|---|
+| Main | 1,427 / 1,433 / 1,388 (plus 1,460 in a timeline run) | 1,416 | 2.9 to 3.3 | 1,100 to 2,300 |
+| Main plus the pool (BB1) | 1,427 / 1,426 / 1,448 (plus 1,413) | 1,434 | 3.0 / 3.3 / 3.0 | 300 to 360 |
+| SL1 | 1,220 / 1,221 / 1,285 | 1,242 | 2.9 / 2.4 / 2.7 | 1,000 to 1,200 |
+| SL1 plus the pool | 1,196 / 1,222 / 1,180 | 1,199 | 2.7 / 2.5 / 2.5 | 200 to 360 |
+
+Against main: BB1 **1.00×**, SL1 1.14×, SL1 plus the pool **1.18×** (bar 1.25×, so 1,133 MiB). The pool takes 4 percent off SL1's peak.
+
+**Verdict: killed at the bar. Nothing ships.** The pool does what it was built to do and the burst's early RSS shows it (RSS at
+0.2 s: 754 MiB on main, 228 MiB with the pool, because the server reads about two bodies instead of sixteen), but the peak is not
+there. In this burst the peak comes late (2.6 to 2.8 s, the last acks), when sixteen finished writes sit resident (indexing is off,
+so nothing leaves memory) plus the last in-flight requests plus allocator retention. Main's live heap after the last ack was already
+1,138 MiB in SL1's measurement, so no cap on bytes read ahead can bring main's peak under about 1,200 MiB. Queued bodies are the
+peak only if the commits finish about as fast as the uploads arrive, which is how SF7g's EC2 burst behaved (peak at 1.2 s) and not
+how this loaded VM behaves. The reachable gain needs SL1's resident-row savings, and even then the pool adds 4 percent.
+
+**Side effect worth knowing.** The worst small-write latency during the burst fell from 1.1 to 2.3 s on main to 0.2 to 0.36 s with the
+pool, in all six runs with it. Small bodies draw on their own pool and are no longer behind sixteen unread 48 MiB bodies' socket
+reads. p50 is noise at this load (7 to 89 ms on both).
+
+**Slow sender** (one client at about 64 KiB/s sending a 4 MB body alongside the burst, two runs each, order rotated): main 1,433 and
+1,434 MiB, last ack 3.0 and 3.2 s; pool 1,439 and 1,426 MiB, last ack 3.0 and 2.8 s. The fast writers are not stalled more than on
+main. I did not run the 1 MB and 10 MB single-writer throughput comparison, because the round was killed at the bar first.
+
+**What would reach the bar** (not tried): the peak is the resident rows of finished writes. Only the SL1 and VR1 savings (resident
+vectors at half size, the WAL encode's copies) or a policy that evicts a committed write's rows when indexing is off move it; both
+are outside this round. If SL1 is ever taken, the pool is a cheap add-on (4 percent peak, the small-write tail) that reverses no
+SF7g rule.
+
+Scratch (drivers, binaries, four worktrees) was deleted with `.scratch/`.
