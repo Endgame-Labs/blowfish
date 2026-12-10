@@ -2258,8 +2258,12 @@ async fn replay(
     let mut permit_wait = Duration::ZERO;
     // Where a sample's wall time goes (the end-of-replay line reports the sums): the graph's plan,
     // the IVF and wide plans, the cost block, and the pacing sleep.
-    let (mut graph_wall, mut ivf_wall, mut cost_wall, mut sleep_wall) =
-        (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let (mut graph_wall, mut ivf_wall, mut cost_wall, mut sleep_wall) = (
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::ZERO,
+    );
     // Why the loop ended, and how long it queued for query permits: a replay that queues for long
     // is starved by foreground traffic, and the end-of-replay line says so.
     let mut why = "budget";
