@@ -36102,3 +36102,34 @@ indexer pass spends after the limit: the 100M run's late-load slowdown also coin
 (Iteration 16, "Not done").
 
 **Cost.** One c7gd.2xlarge for about 0.5 hours (about $0.40). Everything is terminated (instance, key pair, security group); no S3 prefix was written (the fixture was only read).
+## Round VI1: building the Vamana graph without random initial edges fails its kill test (build CPU falls 20 to 25 percent only at a recall loss of 0.0014 to 0.003); nothing ships
+
+**Question.** Pass 1 gives every node 48 random edges, so every insertion searches a random graph and `measure` scores the 48 random neighbors before pruning. If the lists start empty and nodes are inserted in geometrically growing waves (1,024, then times four up to N, the medoid first, each wave searching only what is already built), no random neighbor is ever scored, and a smaller Pass 1 beam might do. Neon's estimate was 864 to about 600 CPU-seconds.
+
+**Outcome: fail, nothing ships.** The waves do cut build CPU, but all of the saving beyond 9 percent comes from the smaller beam, and the smaller beam costs recall that the waves do not win back. The pass bar (CPU at least 20 percent lower, recall@10 within 0.0005 at both efforts) is met by no arm: the arms that reach 20 percent lower CPU lose at least 0.0014 at effort 100 and 0.0023 at effort 157, past the 0.001 fail line.
+
+### Setup
+
+In-process `g41_build` (`PLAN` as `alpha:beam,alpha:beam`; second pass beam 24 unless noted), the 2.68M-row NQ fixture's `data/`, six build threads, eight serve threads, one m7gd.2xlarge (Ubuntu 24.04, arm64, `target-cpu=neoverse-v1`), one binary for every arm: the prototype read a temporary `VI_WAVE` (first wave size, 0 for the old random start), so base and candidate ran on the same box and the same build. About 0.4 instance-hours; the instance, key pair, and security group were deleted and checked. Process CPU is `process_cpu` from `g41_build`. Base ran twice (before and after the candidates) and read 758.5 and 758.4 s.
+
+### Result (waves: first wave 1,024, factor 4, medoid first)
+
+| Arm | Pass 1 beam | Pass 2 beam | Build CPU s | vs base | recall@10 ef 100 | recall@10 ef 157 | q/s ef 100 | q/s ef 157 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base (random start), run 1 | 96 | 24 | 758.5 | | 0.9811 | 0.9875 | 17,944 | 12,901 |
+| base, run 2 | 96 | 24 | 758.4 | | 0.9819 | 0.9882 | 18,166 | 12,928 |
+| waves | 96 | 24 | 691.5 | -8.8 % | 0.9828 | 0.9883 | 18,352 | 13,253 |
+| waves | 80 | 24 | 607.7 | -19.9 % | 0.9795 | 0.9849 | 18,568 | 13,112 |
+| waves | 72 | 24 | 569.1 | -25.0 % | 0.9797 | 0.9856 | 18,598 | 13,322 |
+| waves | 64 | 24 | 518.8 | -31.6 % | 0.9764 | 0.9857 | 18,866 | 13,595 |
+| waves | 64 | 36 | 587.6 | -22.5 % | 0.9783 | 0.9851 | 18,314 | 13,375 |
+| waves | 48 | 24 | 439.9 | -42.0 % | 0.9741 | 0.9825 | 19,204 | 13,952 |
+
+Base recall spread between its two builds is 0.0008 (effort 100) and 0.0007 (effort 157). At the same beam (96) the waves cost 8.8 percent less CPU at equal or slightly better recall. Pass 1's own list work halves (own list plus prune 87.6 to 45.1 s, from not measuring the 48 random neighbors), but the beam search itself only falls from 369.5 to 350.0 s, so the 1.4 times Neon estimated is not there at beam 96: the search, not the random-neighbor scoring, is most of the cost. The CPU saving past 9 percent is the beam's, and the served q/s gain across the arms tracks the smaller beam's sparser graph (fewer scores per query), not graph quality: the scores per query barely move (820 to 835 at effort 100), so the extra q/s at low beams is the recall loss showing up as less work, not a better graph.
+
+### Why it fails, and what is left
+
+- Beam 96 is the right Pass 1 beam for degree 48 (Round G46 found the same), and the random start does not hurt it: the waves keep that recall and save 9 percent CPU, below the 15 percent floor.
+- A wider second pass (beam 36) buys back about 0.002 of the recall lost at beam 64 for 69 CPU-seconds, which leaves it at about the same CPU and recall as beam 72 with the 24 second beam.
+- A 9 percent saving with a recall gain of 0.001 is real but small, adds a wave schedule (a first-wave size, a growth factor, and the medoid moved to the front) to the build, and was not run on the server, so it does not meet the bar for replacing the random start. I did not ship it. If a later round wants to bank it, the change is local to `vamana.rs` (about 40 lines): empty lists, `order` split at `1,024 * 4^k`, one `crew.run` per wave.
+- Not tried: a smaller first wave or growth factor 2 or 8, steering the waves' first 1,024 nodes with exact distances, and a third pass. None was run, since the beam-for-beam comparison above already shows the recall loss at every beam below 96.
