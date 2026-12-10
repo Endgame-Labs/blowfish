@@ -36474,3 +36474,33 @@ Recall is set by `ef_expand` alone: at expand 48, keeps of 48, 64, 96, and 128 r
 **Decision.** The kill rule applies. No code change, no CHANGELOG line, no setting. The experiment is in history (2811807) and reverted.
 
 **Cost.** One m7gd.2xlarge for about 16 minutes plus 40 GB of gp3 (under $0.20). The instance, volume, key pair, and security group are deleted, and nothing was left in the bucket.
+
+## Round FZ1: a bit-parallel fuzzy verifier (ships; 3.3 to 10 times faster per row, 1.5 to 2.9 times end to end)
+
+**Question.** Does the `Fuzzy` verifier (`bf-text/src/fuzzy.rs`, called per candidate row from `filter::matches`) dominate a fuzzy-filtered query's CPU, and does a bit-parallel verifier fix it? Only `Fuzzy` uses it: `Glob`, `IGlob`, and `Regex` go through the `regex` crate.
+
+**Kill test (passed).** On 4,928 prose passages of about 600 bytes (this repo's docs, so not NQ), the old DP cost 8.6 to 16.6 µs per row for 9 to 17 character queries (about 14 ns per text character), while lowercasing the row cost 0.2 µs and parsing the filter parameters 0.2 to 0.3 µs. The DP was 75 to 99 percent of `FuzzyParams::matches`, far over the 15 percent bar.
+
+**What changed.**
+- The query is prepared once per query (a one-entry per-thread cache in `filter.rs` keyed by the filter's parameters and query), not once per row.
+- Matching is Myers bit-parallel, in Hyyrö's blocked form for queries over 64 characters (exact, any length), and it stops at the first position within the limit.
+- For ASCII text, a pigeonhole prefilter finds the `distance + 1` query pieces with a 2-byte bit table, and Myers runs only on merged windows around the hits (disjoint, so never more than one pass over the text). Non-ASCII text uses Myers over the whole text.
+- ASCII text is lowercased bytewise (identical to `str::to_lowercase` for ASCII) with no allocation.
+- The old DP is gone from the verifier. `substring_matches` (highlighting) keeps its own DP because it needs alignment start offsets, which the bit-parallel form does not give.
+
+**Equivalence.** The old DP lives in the test module as the oracle. Property tests (4,000 to 6,000 cases each) compare `substring_distance` and `matches` against it on random Unicode (case folding `Σ σ ς İ ß`, combining marks, four-byte scalars), queries of 55 to 200 characters with planted copies, block-boundary lengths (1, 2, 63, 64, 65, 127, 128, 129, 192, 193), empty and all-match and no-match inputs, and ASCII queries mutated by up to four random edits in mixed case. Breaking the piece window's left bound on purpose makes the piece-search test fail within a few cases.
+
+**Numbers** (release, shared 8-core VM with a load average of 6 to 9, so read ratios, not absolutes).
+
+| Case (4,928 rows, trigram candidates) | Old verify per row | New verify per row | Faster |
+|---|---:|---:|---:|
+| `retrieval`, distance 2 (2,963 candidates) | 6.9 µs | 2.1 µs | 3.3x |
+| `turbopufer`, distance 1 (119) | 6.9 µs | 0.9 µs | 7.8x |
+| `namespace segment`, distance 2 (665) | 11.8 µs | 1.3 µs | 9.0x |
+| `Namespace`, case sensitive, distance 1 (482) | 6.5 µs | 0.6 µs | 10.5x |
+
+The scan alone (no filter overhead) fell from 14 to 16 ns per text character to 2.0 to 2.4 ns, including for a 101-character query (multiword).
+
+End to end through `Engine::query` on a 6,000-row indexed namespace (memory storage, so no object-store latency; median of three runs, 7 distinct queries per set, filter cache cold for each): filter-only, distance 2, 120 to 82 ms for the set (1.46 times); filter-only, distance 1, 173 to 107 ms (1.6 times); BM25 plus fuzzy filter, 70 to 24 ms (2.9 times). Bar was 1.15 times.
+
+**Found on the way (not changed here).** At 40,000 passages of 600 bytes, every fuzzy query cost about 0.9 s even with zero candidates, old and new alike: the trigram index (decoded size charged at 16 times its file size) no longer fits the decoded-value cache, so each query decodes it again. At 6,000 rows the index stays cached and a zero-candidate query takes under 1 ms. A cheaper in-memory representation or a larger charge budget for the trigram index would matter more than the verifier at that size.
