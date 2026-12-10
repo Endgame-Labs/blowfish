@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- The indexer's text statistics update is 1.33 times faster to indexed on the NQ text-only load (107.8 to 81.3 s on an `m7gd.2xlarge`), with 20 percent fewer CPU-seconds and the same BM25 results. It used to tokenize every document again on one thread and update the per-term document-frequency map once per token, and size each document with `serde_json` on the same thread. Now documents are tokenized once on the thread pool, each task counts its own terms, the counts merge pairwise, and the namespace's map is updated once per distinct term. The statistics are identical to the old per-document function (an oracle test). No format change, no setting. Round TA1 in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.168] - 2026-12-10
 
 ### Changed
