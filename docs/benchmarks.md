@@ -36945,7 +36945,7 @@ Scratch (driver, binaries, the main worktree) was deleted with `.scratch/`.
 |---:|---:|---:|---:|---:|
 | 6,000 | 37.0 MB | 592 MB | 21.8 MB | 19.2 MB |
 | 40,000 | 154.8 MB | 2.48 GB | 62.3 MB | 62.1 MB |
-| 150,000 | 512.3 MB | 8.2 GB | not measured | about 205 MB |
+| 150,000 | 512.3 MB | 8.2 GB | not measured | about 233 MB (TG1b) |
 
 The heap column is jemalloc's `allocated` before and after the decode. The new charge (`Trigrams::resident_bytes`) is derived, not tuned: a key string rounded to 16 bytes, its `BTreeMap` slot at 1.5 times the key and bitmap handles (nodes average two thirds full), and each bitmap's serialized size rounded to 16 and raised an eighth for allocator size classes. The cache's general budget on this VM was 1.61 GiB, so the old 40,000-row charge never fit, and every query decoded the whole index.
 
@@ -36978,3 +36978,10 @@ Warm zero-candidate at 40,000 rows is 0.1 to 0.3 ms against 1,400 to 1,900 ms (o
 - **Neon's proposal** drops the `folded` map for ASCII trigrams and unions up to 8 case variants of each query trigram at query time (another 2 times off the file). That changes candidate computation for non-ASCII case folding (`ß`, `İ`), so it needs the property tests FZ1 used. It is a separate step.
 - **Sol's proposal** (scan the column with FZ1's verifier when the index is not cached) reads the text instead of the index, which is more data than the 10 trigrams need; I did not test it.
 - A reader for the old format stays, so existing segments keep working until they are compacted.
+
+**TG1b: three fixes from the review.**
+- **Strictness.** The direct decoder now returns `None` (so serde decides) for a raw control byte (below 0x20) in a key, and for a number with a leading zero (`007`). A test mutates a valid index at every byte (23 replacement values, an insertion of each, and a deletion), plus 10,000 random multi-byte mutations, and asserts the direct path and serde agree on Ok or Err and on the value.
+- **`resident_bytes` undercounted** (1.3 to 1.5 times typically, up to about 4 times for rare trigrams spread over many 65,536-row containers). Leaves are about 55 percent full under ascending inserts, and a 540-byte leaf lands in jemalloc's 640-byte class, so a slot costs about 107 bytes plus 16 for internal nodes (it was 72). Each roaring `Container` also takes 32 bytes in its `Vec` that the serialized size misses. The charge is now serialized size plus 32 per container plus the slot cost (derivation in the doc comment; roaring's own `statistics()` byte counts are wrong, so only its container count is used). `resident_bytes_tracks_the_allocator` decodes an ordinary 20,000-row index (1,118 trigrams, 27 MB file) and a 300,000-row index of rare trigrams spread over 5 containers, and compares with jemalloc's `allocated`: estimate / measured is 0.96 to 1.00 and 0.92 to 1.03 (median of seven decodes; the test asserts 0.9 to 1.5).
+- **Weighing off the async thread.** `get_value_weighed` computes the weight in the `on_worker` closure with the decode, so the walk over every entry runs on a worker and not on the async thread.
+
+Budget re-check: the charge is about 1.56 KB per 600-byte row (40,000 rows hold 62 MB; 150,000 about 233 MB). A single entry is admitted while it is at most the general budget (about 1.5 GiB on the 4 GiB default), so an index stops fitting at about 1.0 million rows of this shape. A segment is capped at 200,000 rows by default, so one segment's trigram index (at most about 310 MB) always fits. Re-run of `trigram_scale` after TG1b (release, loaded VM): 40,000 rows, zero-candidate filter 596 ms cold, then 0.2, 0.1, 0.2 ms warm; rare 77 ms then 7 to 10 ms; 150,000 rows 2,290 ms cold, then 0.4 to 3.2 ms warm.
