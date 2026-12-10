@@ -44,8 +44,9 @@ use std::{
 pub(crate) struct TextShare {
     me: std::sync::Weak<TextShare>,
     segments: Mutex<HashMap<String, Arc<SegmentShare>>>,
-    /// How many subqueries share each clause-and-filters key.
-    users: HashMap<String, usize>,
+    /// How many subqueries share each clause-and-filters key, and the semaphore capping how many
+    /// segments of that sweep may hold shared score blocks at once.
+    users: HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>,
 }
 /// The scores of one scored window (`f32` bits by row; 0 for a row that does not match).
 type Block = Arc<ScoreBlock>;
@@ -88,6 +89,8 @@ pub(crate) struct SegmentShare {
     key: String,
     /// Subqueries that have not yet finished this segment.
     remaining: std::sync::atomic::AtomicUsize,
+    /// Held until every subquery finishes this segment (dropped after clearing `scored`).
+    permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     bounds: tokio::sync::OnceCell<Arc<Vec<f64>>>,
     /// Every window scored so far.
     scored: tokio::sync::Mutex<Blocks>,
@@ -95,11 +98,12 @@ pub(crate) struct SegmentShare {
     /// (one pass over the postings and one set of per-search costs), so the others find them done.
     wanted: Mutex<Vec<usize>>,
 }
-/// Held by a subquery while it works on a segment; the last one out releases the segment's share.
-pub(crate) struct Finish<'a>(&'a SegmentShare);
-impl Drop for Finish<'_> {
+/// Held by a subquery while it works on a segment; the last one out releases the segment's share
+/// and its concurrency slot.
+pub(crate) struct SegmentLease(Arc<SegmentShare>);
+impl Drop for SegmentLease {
     fn drop(&mut self) {
-        let share = self.0;
+        let share = &self.0;
         let left = share
             .remaining
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -117,22 +121,36 @@ impl Drop for Finish<'_> {
             if let Ok(mut scored) = share.scored.try_lock() {
                 *scored = Vec::new();
             }
+            share.permit.lock().expect("text share permit lock").take();
         }
     }
+}
+fn shareable(q: &QueryRequest) -> bool {
+    q.limit.as_ref().and_then(Limit::per).is_none()
+        && q.aggregate_by.is_none()
+        && q.group_by.is_none()
 }
 impl TextShare {
     /// A share for the subqueries of a multi-query when at least two of them are boosted over the
     /// same clause and filters, else `None` (a lone query keeps no copy of its scored windows).
-    pub(crate) fn of_queries(queries: &[QueryRequest]) -> Option<Arc<Self>> {
-        let mut users: HashMap<String, usize> = HashMap::new();
+    /// `max_in_flight` caps how many segments of each shared sweep may hold scores at once, so a
+    /// fast subquery cannot run arbitrarily far ahead of a slow one and pin the whole namespace.
+    pub(crate) fn of_queries(queries: &[QueryRequest], max_in_flight: usize) -> Option<Arc<Self>> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
         for key in queries
             .iter()
-            .filter(|q| q.limit.as_ref().and_then(Limit::per).is_none())
+            .filter(|q| shareable(q))
             .filter_map(share_key)
         {
-            *users.entry(key).or_default() += 1;
+            *counts.entry(key).or_default() += 1;
         }
-        users.values().any(|&n| n > 1).then(|| {
+        let slots = max_in_flight.max(1);
+        let users: HashMap<String, (usize, Arc<tokio::sync::Semaphore>)> = counts
+            .into_iter()
+            .filter(|&(_, n)| n > 1)
+            .map(|(k, n)| (k, (n, Arc::new(tokio::sync::Semaphore::new(slots)))))
+            .collect();
+        (!users.is_empty()).then(|| {
             Arc::new_cyclic(|me| Self {
                 me: me.clone(),
                 segments: Mutex::default(),
@@ -140,26 +158,59 @@ impl TextShare {
             })
         })
     }
-    /// The segment's share for a subquery's clause and filters.
+    /// Enter `docs_key` for `q`, waiting for a concurrency slot only when creating a new segment
+    /// share. Must be awaited before acquiring a worker permit so slow subqueries can always make
+    /// progress on already-opened segments.
+    pub(crate) async fn enter(&self, docs_key: &str, q: &QueryRequest) -> Option<SegmentLease> {
+        if !shareable(q) {
+            return None;
+        }
+        let own = share_key(q)?;
+        let (count, sem) = {
+            let (count, sem) = self.users.get(&own)?;
+            (*count, sem.clone())
+        };
+        let key = format!("{docs_key}|{own}");
+        if let Some(existing) = self
+            .segments
+            .lock()
+            .expect("text share lock")
+            .get(&key)
+            .cloned()
+        {
+            return Some(SegmentLease(existing));
+        }
+        let permit = sem.acquire_owned().await.ok()?;
+        let mut segments = self.segments.lock().expect("text share lock");
+        if let Some(existing) = segments.get(&key).cloned() {
+            drop(segments);
+            drop(permit);
+            return Some(SegmentLease(existing));
+        }
+        let share = Arc::new(SegmentShare {
+            parent: self.me.clone(),
+            key: key.clone(),
+            remaining: count.into(),
+            permit: Mutex::new(Some(permit)),
+            bounds: Default::default(),
+            scored: Default::default(),
+            wanted: Default::default(),
+        });
+        segments.insert(key, share.clone());
+        Some(SegmentLease(share))
+    }
+    /// The segment's share for a subquery's clause and filters, if entered.
     pub(crate) fn segment(&self, docs_key: &str, q: &QueryRequest) -> Option<Arc<SegmentShare>> {
+        if !shareable(q) {
+            return None;
+        }
         let own = share_key(q)?;
         let key = format!("{docs_key}|{own}");
-        let mut segments = self.segments.lock().expect("text share lock");
-        Some(
-            segments
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    Arc::new(SegmentShare {
-                        parent: self.me.clone(),
-                        key,
-                        remaining: self.users.get(&own).copied().unwrap_or(1).into(),
-                        bounds: Default::default(),
-                        scored: Default::default(),
-                        wanted: Default::default(),
-                    })
-                })
-                .clone(),
-        )
+        self.segments
+            .lock()
+            .expect("text share lock")
+            .get(&key)
+            .cloned()
     }
 }
 /// What makes two subqueries' text work interchangeable: the clause and the filters (so the same
@@ -518,7 +569,6 @@ pub(crate) async fn select(
     share: Option<&SegmentShare>,
 ) -> Result<Option<Selection>, ApiError> {
     let started = std::time::Instant::now();
-    let _finish = share.map(Finish);
     let maxima = maxima(store, state, seg, boost.attribute()).await?;
     let Some(column) = maxima.0.as_ref() else {
         return Ok(None);

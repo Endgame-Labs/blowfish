@@ -145,7 +145,9 @@ async fn execute_inner(
 ) -> Result<QueryResponse, ApiError> {
     // Boosted subqueries over one clause (a sweep of weights) score each text window once.
     if let Some(queries) = &request.queries
-        && let Some(share) = crate::boosted::TextShare::of_queries(queries)
+        && request.rerank_by.is_none()
+        && let Some(share) =
+            crate::boosted::TextShare::of_queries(queries, config.search_concurrency)
         && let Some(mut context) = crate::read_cache::context()
     {
         context.boost_share = Some(share);
@@ -710,6 +712,14 @@ async fn prepare(
     let Some(context) = crate::read_cache::context()
         .filter(|_| state.segments.len() > 1 && (threshold.is_none() || crate::fan_out()))
     else {
+        let _share_lease = if let Some(share) =
+            crate::read_cache::context().and_then(|c| c.boost_share)
+            && let Some(docs) = state.segments.first().and_then(|s| s.files.get("docs"))
+        {
+            share.enter(&docs.key, q).await
+        } else {
+            None
+        };
         let mut out = prepare_one(
             store,
             state,
@@ -735,6 +745,13 @@ async fn prepare(
         let base = base.clone();
         let threshold = threshold.clone();
         async move {
+            let share_lease = if let Some(share) = &context.boost_share
+                && let Some(docs) = segment.files.get("docs")
+            {
+                share.enter(&docs.key, &q).await
+            } else {
+                None
+            };
             let permit = context
                 .cache
                 .workers
@@ -747,6 +764,7 @@ async fn prepare(
             // query first polled inline would otherwise capture).
             crate::query_worker::block_on_owned(crate::query_worker::shared_runtime(), async move {
                 let _permit = permit;
+                let _share_lease = share_lease;
                 let mut state = (*base).clone();
                 state.segments.push(segment);
                 crate::warm_graph::measure_cpu(
