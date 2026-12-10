@@ -1,0 +1,12 @@
+2026-12-10T05:36:25.849303Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=60 serving=None accepted=false window_graph=0.9452186588921284 window_ivf=0.9676384839650151
+2026-12-10T05:37:03.523308Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=75 serving=None accepted=false window_graph=0.9497651663405096 window_ivf=0.9585322896281799
+2026-12-10T05:37:39.412338Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=94 serving=None accepted=false window_graph=0.9609589041095894 window_ivf=0.9691389432485326
+2026-12-10T05:38:15.447339Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=118 serving=None accepted=false window_graph=0.9598238747553818 window_ivf=0.9649119373776907
+2026-12-10T05:38:35.329437Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=284 why="done" permit_wait_s=1.412406924 graph_s=1.636986332 ivf_s=0.010782798 cost_s=0.00035561 sleep_s=0.0 mode="verify" bank=3000 seconds=3.089888207
+2026-12-10T05:38:35.331973Z  INFO bf_engine::warm_graph: warm graph swapped for the finished graph; recalibrating
+2026-12-10T05:38:35.341398Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=2121 why="holder changed" permit_wait_s=7.073930203 graph_s=136.87286561 ivf_s=0.040042359 cost_s=10.87126046 sleep_s=0.0 mode="fresh" bank=3000 seconds=155.191534787
+2026-12-10T05:39:04.764715Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=75 serving=Some(94) accepted=true window_graph=0.975112219451372 window_ivf=0.9628678304239404
+2026-12-10T05:39:28.608091Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=60 serving=Some(75) accepted=true window_graph=0.9749367088607594 window_ivf=0.9615506329113926
+2026-12-10T05:40:16.540916Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=67 serving=Some(75) accepted=false window_graph=0.9660937500000002 window_ivf=0.9680859375
+2026-12-10T05:41:17.879224Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=75 serving=Some(75) accepted=false window_graph=0.9605468750000002 window_ivf=0.9629882812500005
+2026-12-10T05:41:17.900926Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=2177 why="done" permit_wait_s=0.336864869 graph_s=104.635669052 ivf_s=0.038625649 cost_s=15.682302923 sleep_s=39.261352074 mode="walk" bank=3000 seconds=162.568808242

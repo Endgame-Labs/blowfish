@@ -1,0 +1,4 @@
+2026-12-10T08:32:43.940681Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=60 serving=None accepted=false window_graph=0.932313167259787 window_ivf=0.9585409252669042
+2026-12-10T08:33:02.048641Z  INFO bf_engine::warm_graph: warm graph effort moved tiers=1 trial=75 serving=None accepted=false window_graph=0.9636206896551726 window_ivf=0.9807471264367815
+2026-12-10T08:33:19.114018Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=175 why="budget" permit_wait_s=0.000117106 bank=3000 seconds=1.006932383
+2026-12-10T08:33:19.177207Z  INFO bf_engine::warm_graph: warm graph calibration replayed replayed=606 why="budget" permit_wait_s=0.000801962 bank=3000 seconds=66.670848085
