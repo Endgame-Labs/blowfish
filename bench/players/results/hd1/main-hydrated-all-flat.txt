@@ -1,0 +1,38 @@
+ 18.05% [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0} - - 
+ 17.58% [.] ZSTD_decompressSequences - - 
+ 6.28% [.] <bf_text::segment::SegmentReader>::search_unreported::{closure#0}::{closure#25} - - 
+ 3.32% [.] <serde_json::read::SliceRead>::skip_to_escape - - 
+ 1.96% [.] HUF_decompress4X2_usingDTable_internal - - 
+ 1.67% [.] <alloc::vec::Vec<core::option::Option<bf_text::segment::Postings>> as alloc::vec::spec_from_iter::SpecFromIter<core::option::Option<bf_text::segment::Postings>, core::iter::adapters::map::Map<core::s
+ 1.26% [.] memcmp - - 
+ 1.14% [.] <bf_engine::sum_text::SumPlan>::total::go::<<bf_engine::sum_text::SegmentSum>::stage_three::{closure#0}::{closure#3}::{closure#0}, <bf_engine::sum_text::SegmentSum>::stage_three::{closure#0}::{closur
+ 1.11% [.] <bf_text::segment::SearchThreshold>::offer::<alloc::vec::drain::Drain<f32>> - - 
+ 1.10% [.] <bf_text::segment::Postings>::window_at - - 
+ 1.10% [.] <bf_vector::warm_graph::stitch::Stitch>::candidates_with_norms - - 
+ 1.02% [k] __arch_copy_to_user - - 
+ 1.01% [.] <crc32fast::specialized::aarch64::State>::update - - 
+ 0.85% [.] <moka::sync::cache::Cache<bf_storage::cache::BlockKey, bytes::bytes::Bytes>>::get::<bf_storage::cache::BlockKey> - - 
+ 0.77% [.] bf_engine::local_ann_codec::decode - - 
+ 0.74% [.] _rjem_je_edata_heap_remove_first - - 
+ 0.73% [k] _raw_spin_unlock_irqrestore - - 
+ 0.66% [.] <serde_json::read::SliceRead as serde_json::read::Read>::ignore_str - - 
+ 0.63% [.] ZSTD_buildFSETable - - 
+ 0.58% [.] <alloc::collections::binary_heap::PeekMut<core::cmp::Reverse<bf_text::segment::SearchHit>> as core::ops::drop::Drop>::drop - - 
+ 0.54% [.] 0x00000000000a1bc0 - - 
+ 0.54% [.] <crossbeam_epoch::internal::Global>::try_advance - - 
+ 0.51% [.] <bf_text::scoring::BoundCache>::frame - - 
+ 0.47% [.] <alloc::vec::Vec<(usize, usize)>>::retain::<<bf_text::segment::SegmentReader>::read_search_blocks::{closure#0}::{closure#0}>::{closure#0} - - 
+ 0.46% [.] bf_engine::segment::projected_rows_with::{closure#0}::{closure#6}::{closure#0} - - 
+ 0.44% [.] _rjem_malloc - - 
+ 0.44% [.] 0x00000000000a2e04 - - 
+ 0.43% [.] <bf_engine::sum_text::SumPlan>::total::go::<<bf_engine::sum_text::SegmentSum>::stage_two::{closure#0}::{closure#2}::{closure#0}, <bf_engine::sum_text::SegmentSum>::stage_two::{closure#0}::{closure#2}
+ 0.42% [k] __pi_clear_page - - 
+ 0.41% [.] <fst::raw::node::Node>::new - - 
+ 0.41% [.] _rjem_je_arena_ralloc_no_move - - 
+ 0.40% [.] rtree_metadata_read - - 
+ 0.40% [.] tcache_bin_flush_edatas_lookup - - 
+ 0.39% [.] <core::iter::adapters::filter::Filter<core::slice::iter::Iter<bf_text::segment::SearchTerm>, <bf_text::segment::SegmentReader>::search_unreported::{closure#0}::{closure#19}> as core::iter::traits::it
+ 0.38% [k] el0_svc - - 
+ 0.37% [.] <bf_text::segment::SegmentReader>::first_windows - - 
+ 0.32% [.] bf_vector::warm_graph::quant::dot_neon - - 
+ 0.31% [.] <bf_engine::segment::decode_selected_column::Selected as serde_core::de::Visitor>::visit_seq::<serde_json::de::SeqAccess<serde_json::read::SliceRead>> - - 

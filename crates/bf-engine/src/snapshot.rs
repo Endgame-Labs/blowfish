@@ -404,9 +404,10 @@ impl OpenHint {
             filters: Vec::new(),
         };
         let outer = crate::indexed::Outer::of(request);
-        for q in request
-            .queries
+        let merged_legs = crate::indexed::merge_legs(request);
+        for q in merged_legs
             .as_deref()
+            .or(request.queries.as_deref())
             .unwrap_or(std::slice::from_ref(request))
         {
             match &q.rank_by {
