@@ -255,3 +255,76 @@ async fn legs_that_read_columns_see_every_candidate_whatever_is_projected() {
         }
     }
 }
+
+/// HD1c: a leg's own `limit.per` columns, `exclude_attributes`, a filtered leg next to an
+/// unfiltered one, and a `Sum(BM25, Attribute)` leg all match the exhaustive path.
+#[tokio::test]
+async fn leg_level_per_columns_and_other_leg_shapes_match_exhaustive() {
+    let e = node().await;
+    let rows: Vec<Value> = (0..500)
+        .map(|id| {
+            let mut r = row(id);
+            r["category"] = json!(format!("c{}", id % 8));
+            r
+        })
+        .collect();
+    write(
+        &e,
+        json!({"schema": {"title": {"type":"string","full_text_search":true},
+                          "text": {"type":"string","full_text_search":true},
+                          "vector": {"type":"[4]f32","ann":{"distance_metric":"cosine_distance"}},
+                          "n": {"type":"uint"}, "category": {"type":"string"}},
+               "distance_metric": "cosine_distance",
+               "upsert_rows": rows[..400]}),
+    )
+    .await;
+    e.index_namespace("t", true).await.unwrap();
+    write(&e, json!({"upsert_rows": rows[400..]})).await;
+    let per = |attrs: Value, limit: u64| json!({"total": 30, "per": {"attributes": attrs, "limit": limit}});
+    let bm25 = json!(["title", "BM25", "red fox"]);
+    let cases = [
+        (
+            "leg per category",
+            vec![
+                json!({"rank_by": ["n","asc"], "limit": per(json!(["category"]), 2)}),
+                json!({"rank_by": bm25, "limit": 30}),
+            ],
+        ),
+        (
+            "leg per category projected away",
+            vec![
+                json!({"rank_by": ["n","asc"], "limit": per(json!(["category"]), 2), "include_attributes": ["n"]}),
+                json!({"rank_by": ann(), "limit": 30, "include_attributes": ["title"]}),
+            ],
+        ),
+        (
+            "exclude_attributes",
+            vec![
+                json!({"rank_by": ["n","asc"], "limit": 30, "exclude_attributes": ["n", "text"]}),
+                json!({"rank_by": bm25, "limit": 30, "exclude_attributes": ["n"]}),
+            ],
+        ),
+        (
+            "filtered next to unfiltered",
+            vec![
+                json!({"rank_by": bm25, "limit": 30, "filters": ["n", "Lt", 3]}),
+                json!({"rank_by": ann(), "limit": 30}),
+            ],
+        ),
+        (
+            "sum bm25 attribute",
+            vec![
+                json!({"rank_by": ["Sum", [bm25, ["Attribute", "n"]]], "limit": 30}),
+                json!({"rank_by": ann(), "limit": 30, "include_attributes": ["title"]}),
+            ],
+        ),
+    ];
+    for (name, queries) in &cases {
+        let body = json!({"queries": queries, "rerank_by": ["RRF"], "limit": 20});
+        let q: QueryRequest = serde_json::from_value(body.clone()).unwrap();
+        let fast = e.query("t", q.clone()).await.unwrap();
+        let slow = e.query_exhaustive("t", q).await.unwrap();
+        let (f, s) = same(&fast, &slow);
+        assert_eq!(f, s, "{name} {body}");
+    }
+}

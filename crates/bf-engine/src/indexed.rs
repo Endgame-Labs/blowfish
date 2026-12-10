@@ -74,6 +74,9 @@ pub(crate) fn merge_legs(request: &QueryRequest) -> Option<Vec<QueryRequest>> {
         if let Some(filter) = &leg.filters {
             filter_columns(filter, &mut need);
         }
+        if let Some(per) = leg.limit.as_ref().and_then(Limit::per) {
+            need.extend(per.attributes.iter().cloned());
+        }
     }
     need.remove("id");
     if need.is_empty() {

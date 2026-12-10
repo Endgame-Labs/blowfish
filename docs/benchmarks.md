@@ -36713,6 +36713,13 @@ The coordinator's review found that an `RRF` leg ranked by an attribute order (`
 - **Tests:** `legs_that_read_columns_see_every_candidate_whatever_is_projected` compares seven leg sets (order with ANN, order with BM25, descending order with BM25 and ANN, `Sum` with an `Attribute` term, `Sum` with a filter term, multi-vector with BM25, multi-vector with order) across seven projections (none, `id`, other names, with and without the key, `true`) and two limits against `query_exhaustive`, over indexed segments plus a tail with a delete. It fails without the fix on the first case.
 - **Measurement:** not re-run. The measured shape (BM25 plus ANN, `title` and `text`) reads no ranking column, so `merge_legs` returns `None` and the hot path is byte-for-byte the one measured; the 1.53 times stands.
 
+### HD1c: leg-level `limit.per` columns join the merge union
+
+`single` keys its per-group counts on each candidate's `limit.per` attributes, so a leg with its own `limit.per` reads those columns off every merged candidate. `merge_legs` did not add them: in `[{Order by n, limit.per category}, {BM25}]` the BM25 leg's candidates reached the Order leg without `category`, were grouped as Null, and the per-group limits came out wrong. Each leg's `limit.per` attributes now join the union (top-level `limit.per` was already fine). Nothing else in `single` or `execute` reads a document column per candidate (aggregation and `group_by` are not part of multi-query legs).
+
+- **Tests:** `leg_level_per_columns_and_other_leg_shapes_match_exhaustive` compares five leg sets against `query_exhaustive`: a leg-level `limit.per` (also with the column projected away), `exclude_attributes`, a filtered leg next to an unfiltered one, and a `Sum(BM25, Attribute)` leg. The `limit.per` projected-away case fails without the fix and passes with it.
+- **Not done:** the optional asymmetric-filter widening (an unfiltered leg widened to filter columns loses the ids-only path), which was not trivial.
+
 ## Round VR1 — Hold resident f16 vectors as f16, not as base64 f32
 
 **Design** (written before the code; results follow in the next section).
