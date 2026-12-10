@@ -2189,8 +2189,8 @@ fn install_first_pass(
 /// on a graph or an effort, so the first replay of the first pass's graph, which is the critical path
 /// to a usable graph under a burst (86 s for 858 samples, 59 s of it these two plans, against 10 ms a
 /// sample idle), finds them kept instead of computing them at the foreground's pace. The CPU is the
-/// replay's own, moved earlier: one plan at a time under one query permit. It ends with the bank, a
-/// replaced snapshot, or when the build task aborts it.
+/// replay's own, moved earlier: one plan at a time under one query permit, and only while queries
+/// are in flight. It ends with the bank, a replaced snapshot, or when the build task aborts it.
 async fn warm_references(
     engine: Engine,
     ns: String,
@@ -2246,6 +2246,15 @@ async fn warm_references(
             .is_some_and(|kept| kept.get(&stamp, identity).is_some());
         if kept {
             continue;
+        }
+        // Only while queries are in flight: the replay is slow because the foreground holds the
+        // cores, so on a server with none the replay computes these itself in a few seconds, and
+        // doing it here would only slow the build (an idle build took 13 percent longer with it).
+        while crate::QUERIES_IN_FLIGHT.load(Ordering::Relaxed) == 0 {
+            if cancel.cancelled() || engine.0.stop.stopping() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let request = banked.request(&key.attribute);
         let Ok(_permit) = engine.0.queries.clone().acquire_owned().await else {
