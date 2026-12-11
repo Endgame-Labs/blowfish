@@ -775,22 +775,48 @@ pub fn score_document(
 
 /// Position-free term counts for an immutable document. Reuse these across
 /// queries when only BM25 scores and corpus deltas are needed.
+///
+/// The distinct terms sit in byte order in one string, with a table of each term's end offset and
+/// count. A tree of owned strings costs about 130 bytes per distinct term (leaf slack, a string
+/// header, and an allocation per term); this costs 8 bytes plus the term itself, so the analysis
+/// of an unindexed tail no longer outweighs the rows it summarizes.
 #[derive(Clone, Debug, Default)]
 pub struct DocumentTerms {
     length: u32,
-    frequencies: BTreeMap<String, u32>,
+    text: Box<str>,
+    /// `(end offset in text, count)` for each distinct term, in the terms' byte order.
+    entries: Box<[(u32, u32)]>,
 }
 impl DocumentTerms {
     /// Analyze already-tokenized input once, retaining exact term frequencies.
     pub fn new(tokens: &[Token]) -> Self {
-        let mut frequencies = BTreeMap::new();
-        for token in tokens {
-            *frequencies.entry(token.text.clone()).or_default() += 1;
+        let mut terms: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+        terms.sort_unstable();
+        let mut text = String::new();
+        let mut entries: Vec<(u32, u32)> = Vec::new();
+        let mut previous: Option<&str> = None;
+        for term in terms {
+            if previous == Some(term) {
+                entries.last_mut().expect("a run has an entry").1 += 1;
+            } else {
+                text.push_str(term);
+                entries.push((text.len() as u32, 1));
+                previous = Some(term);
+            }
         }
         Self {
             length: tokens.len() as u32,
-            frequencies,
+            text: text.into_boxed_str(),
+            entries: entries.into_boxed_slice(),
         }
+    }
+    fn term(&self, index: usize) -> &str {
+        let start = if index == 0 {
+            0
+        } else {
+            self.entries[index - 1].0 as usize
+        };
+        &self.text[start..self.entries[index].0 as usize]
     }
     /// Retained token count, before the corpus's minimum-one normalization.
     pub fn len(&self) -> u32 {
@@ -802,13 +828,37 @@ impl DocumentTerms {
     }
     /// Number of occurrences of an exact term.
     pub fn frequency(&self, term: &str) -> u32 {
-        self.frequencies.get(term).copied().unwrap_or(0)
+        let (mut low, mut high) = (0, self.entries.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match self.term(mid).cmp(term) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => return self.entries[mid].1,
+            }
+        }
+        0
     }
-    /// Conservative allocation charge, including sparsely populated tree nodes.
+    /// Whether any term starts with `prefix`: the first term at or after it in byte order does.
+    fn has_prefix(&self, prefix: &str) -> bool {
+        let (mut low, mut high) = (0, self.entries.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.term(mid) < prefix {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low < self.entries.len() && self.term(low).starts_with(prefix)
+    }
+    /// Allocation charge: the struct, the term bytes, and the entry table, each with the
+    /// allocator's size-class rounding (jemalloc's classes are at most 25 percent apart) and then
+    /// rounded up to a multiple of 16 bytes.
     pub fn resident_bytes(&self) -> u64 {
-        (std::mem::size_of::<Self>()
-            + (self.frequencies.len() / 5 + 1) * 512
-            + self.frequencies.keys().map(String::capacity).sum::<usize>()) as u64
+        let round = |n: usize| (n + n / 4).div_ceil(16) * 16;
+        (std::mem::size_of::<Self>() + round(self.text.len()) + round(self.entries.len() * 8))
+            as u64
     }
 }
 
@@ -847,11 +897,7 @@ impl<'a> PreparedQuery<'a> {
             score += weight.score(document.frequency(term), document.length);
         }
         if let Some(prefix) = self.prefix
-            && document
-                .frequencies
-                .range(prefix.to_owned()..)
-                .next()
-                .is_some_and(|(term, _)| term.starts_with(prefix))
+            && document.has_prefix(prefix)
         {
             score += 1.0;
         }
@@ -861,6 +907,41 @@ impl<'a> PreparedQuery<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn document_terms_match_a_tree_of_counts() {
+        let words = [
+            "fox", "Fox", "a", "", "été", "zebra", "fo", "foxes", "0", "a b",
+        ];
+        for seed in 0..200u32 {
+            let tokens: Vec<Token> = (0..(seed % 40))
+                .map(|i| Token {
+                    text: words[((seed * 7 + i * i * 3 + i) % words.len() as u32) as usize]
+                        .to_string(),
+                    position: i,
+                    element: 0,
+                })
+                .collect();
+            let mut expected: BTreeMap<&str, u32> = BTreeMap::new();
+            for token in &tokens {
+                *expected.entry(token.text.as_str()).or_default() += 1;
+            }
+            let terms = DocumentTerms::new(&tokens);
+            assert_eq!(terms.len() as usize, tokens.len());
+            assert_eq!(terms.is_empty(), tokens.is_empty());
+            for word in words.iter().chain(&["zzz", "f", "foxe", "é"]) {
+                assert_eq!(
+                    terms.frequency(word),
+                    expected.get(word).copied().unwrap_or(0),
+                    "{word:?}"
+                );
+            }
+            let tree_bytes = expected.len() * 130;
+            if expected.len() > 8 {
+                assert!(terms.resident_bytes() < tree_bytes as u64);
+            }
+        }
+        assert_eq!(DocumentTerms::default().frequency("x"), 0);
+    }
     use super::*;
     use proptest::prelude::*;
 
