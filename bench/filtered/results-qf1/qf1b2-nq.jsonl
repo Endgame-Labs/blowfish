@@ -1,0 +1,12 @@
+{"arm": "base", "share": 0.5, "allowed": 1340734, "queries": 300, "recall10": 0.9927}
+{"arm": "c", "share": 0.5, "allowed": 1340734, "queries": 300, "recall10": 0.9927}
+{"arm": "base", "share": 0.5, "allowed": 1340734, "queries": 300, "recall10": 0.9927}
+{"arm": "c", "share": 0.5, "allowed": 1340734, "queries": 300, "recall10": 0.9927}
+{"arm": "base", "share": 0.25, "allowed": 670367, "queries": 300, "recall10": 0.996}
+{"arm": "c", "share": 0.25, "allowed": 670367, "queries": 300, "recall10": 0.996}
+{"arm": "base", "share": 0.25, "allowed": 670367, "queries": 300, "recall10": 0.996}
+{"arm": "c", "share": 0.25, "allowed": 670367, "queries": 300, "recall10": 0.996}
+{"arm": "base", "share": 0.05, "allowed": 134073, "queries": 300, "recall10": 1.0}
+{"arm": "c", "share": 0.05, "allowed": 134073, "queries": 300, "recall10": 1.0}
+{"arm": "base", "share": 0.05, "allowed": 134073, "queries": 300, "recall10": 1.0}
+{"arm": "c", "share": 0.05, "allowed": 134073, "queries": 300, "recall10": 1.0}

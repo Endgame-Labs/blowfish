@@ -37684,7 +37684,7 @@ The post-filter walk's frontier is above it at every recall, and the allowed-onl
 | Shortlist 15, screen 1,000 | 0.9994 | 5,873 |
 | Shortlist 15, screen 500 | 0.9964 | 6,640 |
 
-These q/s are from the first sweep (12,000 requests per setting, with the older driver, which read within 8 percent of the corrected one at that size; they compare settings only). A shortlist of 15 loses nothing on any NB1 filter and halves the exact rerank (a block-cache lookup, a read, and a checksum per row, 8 to 9 percent of cycles on the narrow filters). A screen of 1,000 loses 0.0004 on `bucket < 50`. Round QF1 took both, and Round QF1b kept only the shortlist: 1.5 times `k` (the shortlist `plan` already gives larger `k`, from Round G8), with a floor at the largest walked page (10). The screen of 1,000 cost 0.0020 of recall on `lang = de` (0.9982 to 0.9962 on one graph, in the QF1b table below), more than the 0.0005 allowed, so it stays at main's 1,000 + 100 per wanted row (2,000 at `k` 10). The screen of 500 reads 0.9964 on `bucket < 50`, and G15 measured NQ losing 0.002 to 0.003 at 1,000 to 2,000, so there is no room.
+These q/s are from the first sweep (12,000 requests per setting, with the older driver, which read within 8 percent of the corrected one at that size; they compare settings only). A shortlist of 15 loses nothing on any NB1 filter and halves the exact rerank (a block-cache lookup, a read, and a checksum per row, 8 to 9 percent of cycles on the narrow filters). A screen of 1,000 loses 0.0004 on `bucket < 50`. Round QF1 took both at 15 and 1,000, and Round QF1b kept only a shortlist, at twice `k` (20 at `k` 10, with a floor at the largest walked page; 15 failed two recall tests, see Results). The screen of 1,000 cost 0.0020 of recall on `lang = de` (0.9982 to 0.9962 on one graph, in the QF1b table below), more than the 0.0005 allowed, so it stays at main's 1,000 + 100 per wanted row (2,000 at `k` 10). The screen of 500 reads 0.9964 on `bucket < 50`, and G15 measured NQ losing 0.002 to 0.003 at 1,000 to 2,000, so there is no room.
 
 **4. One pass to pick the rows to rescore.** The scan found its cutoff from histograms and then made three passes over the 51,035 distances (boundary rows for the ties, survivors, collection), 15.4 percent of cycles on `bucket < 50`. It is one pass now (rows under the cutoff, and the rows at it in a second list from which the earliest tier rows fill the screen). It returns the same rows: the chunk-independence, packed-versus-node-list, and tie-by-tier-row tests pass unchanged. Alone it is 1.03 times (paired, two rounds: 2,651 to 2,743 q/s on `bucket < 50` and 3,387 to 3,479 on `bucket < 10`); the profile's share was a poor guide to how much of it the single pass saves.
 
@@ -37694,22 +37694,26 @@ Not tried: a per-node 64-bit filter tag table, filter-aware Vamana links, a leaf
 
 ### Results (Round QF1b: what ships, on one graph)
 
-The first QF1 results (a candidate with the calibrated-beam walk and the screen of 1,000, 1.28 to 1.40 times) are withdrawn: its two servers built separate graphs and calibrated to different beams (232 and 290), the walk rule is a recall risk, and the screen costs recall. Round QF1b measured on a fresh `m7gd.2xlarge` (about 0.8 instance-hours), with **one server and one graph**: a measurement build switched its code path between three arms by a file read every 200 ms (the switch was never committed), so the beams match. The arms: `base` (main v0.1.173: shortlist 30, screen 2,000, three-pass selection), `a` (what ships: shortlist 15 for the scan and the filtered walk, one-pass selection, screen 2,000), and `b` (`a` with the screen of 1,000, dropped). NB1 as above (16 clients, 3 alternating passes of 24,000 requests per arm and filter, medians; the graph calibrated at ef 363 and was heated by the same mixed-filter load):
+The first QF1 results (a candidate with the calibrated-beam walk and the screen of 1,000, 1.28 to 1.40 times) are withdrawn: its two servers built separate graphs and calibrated to different beams (232 and 290), the walk rule is a recall risk, and the screen costs recall. Round QF1b measured on fresh `m7gd.2xlarge` boxes (two runs, about 1.5 instance-hours together), each with **one server and one graph**: a measurement build switched its code path between arms by a file read every 200 ms (the switch was never committed), so the beams match. The arms: `base` (main v0.1.173: shortlist 30, screen 2,000, three-pass selection), `a` (shortlist 15, one-pass selection, screen 2,000), `b` (`a` with the screen of 1,000), and `c` (**what ships**: shortlist 20, one-pass selection, screen 2,000). NB1 as above (16 clients, 3 alternating passes of 24,000 requests per arm and filter, medians; each graph heated by the same mixed-filter load).
 
-| Filter | Main q/s | Ships (`a`) q/s | Ratio | Recall@10 main / `a` | `b` q/s | `b` ratio | Recall@10 `b` |
-| --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
-| `bucket < 50` | 4,293 | 4,992 | 1.163 | 0.9998 / 0.9998 | 5,694 | 1.326 | 0.9994 |
-| `bucket < 10` | 7,067 | 8,276 | 1.171 | 1.0000 / 1.0000 | 9,455 | 1.338 | 0.9998 |
-| `lang = de` | 2,165 | 2,431 | 1.123 | 0.9982 / 0.9982 | 2,546 | 1.176 | 0.9962 |
-| `len_bucket < 50` | 2,204 | 2,374 | 1.077 | 0.9966 / 0.9966 | 2,326 | 1.055 | 0.9966 |
-| Unfiltered `["id"]` | 3,992 | 4,022 | 1.007 | 0.9924 to 0.9948 / 0.9924 to 0.9944 | 4,033 | 1.010 | 0.9924 |
+**Run 2, the shipped arm `c`** (the graph's own calibration; main and `c` in one server):
 
-**The bar is met by `a`:** at least 1.10 times on three filters (1.16, 1.17, and 1.12) at identical recall, no filter or unfiltered rate more than 3 percent below main (the slowest is `len_bucket < 50` at 1.077, still faster). `b` is faster on the scan filters and loses recall (0.0020 on `lang = de`, against the 0.0005 allowed), so it is not shipped. Raw lines: `bench/filtered/results-qf1/qf1b.jsonl`.
+| Filter | Main q/s | Ships (`c`) q/s | Ratio | Recall@10 main / `c` | `a` (shortlist 15) ratio |
+| --- | ---: | ---: | ---: | --- | ---: |
+| `bucket < 50` | 4,630 | 5,297 | 1.144 | 0.9998 / 0.9998 | 1.178 |
+| `bucket < 10` | 6,929 | 7,659 | 1.105 | 1.0000 / 1.0000 | 1.182 |
+| `lang = de` | 2,222 | 2,429 | 1.093 | 0.9982 / 0.9982 | 1.124 |
+| `len_bucket < 50` | 2,146 | 2,252 | 1.049 | 0.9956 / 0.9956 | 1.080 |
+| Unfiltered `["id"]` | 3,896 | 3,931 | 1.009 | 0.9936 / 0.9936 | 1.011 |
 
-Two recall checks on the same server:
+**The bar is met by `c`:** at least 1.10 times on two filters (1.14 and 1.11) at identical recall, no filter or the unfiltered rate more than 3 percent below main (the slowest is `len_bucket < 50` at 1.049, still faster), and the unfiltered rate within 3 percent (1.009). Raw lines: `bench/filtered/results-qf1/qf1b2.jsonl`.
 
-- **`k` 100** (200 queries, exact top 100 by brute force; the scan shortlist is 150 and the screen 10,000 at `k` 100, against 300 and 11,000): recall@100 on `bucket < 50` 1.0000 and 1.0000, `bucket < 10` 1.0000 and 1.0000, `lang = de` 0.9998 and 0.9998, `len_bucket < 50` 0.9852 and 0.9852 (main and `a`). `bench/filtered/qf1b_k100.py`.
-- **Warm NQ** (2,681,468 rows, 1,024 dimensions; the graph calibrated at ef 48; 300 queries; filters `id < share of the rows`, since the NQ namespace has no other attribute; exact truth by brute force; each arm twice, alternating, every query answered by the warm graph): recall@10 on main and `a` is identical, 0.9927 at a 50 percent filter (walk), 0.9957 at 25 percent, and 1.0000 at 5 percent (scan). `bench/filtered/qf1b_nq.py`, `qf1b-nq.jsonl`.
+**Why 20 and not 15.** Run 1 measured `a` (shortlist 15) and `b` (screen 1,000 as well) on its own graph (`qf1b.jsonl`): `a` was 1.16, 1.17, 1.12, and 1.08 times on the same four filters at identical recall, and `b` 1.33, 1.34, 1.18, and 1.06 times, with recall@10 of 0.9994, 0.9998, 0.9962 (0.0020 below main on `lang = de`, against the 0.0005 allowed), and 0.9966. The screen of 1,000 is dropped for that recall. Shortlist 15 kept recall on NB1 to four places, but then the debug test run failed two brute-force recall tests of the broad filtered walk's fallback and retry (a 1.7 thousand row fixture, a mask beyond the first beam: 8 of 10 at 15 and 10 of 10 at 20), so 15 is the edge of what an SQ8 shortlist can rank. 20 (twice `k`) passes them and keeps most of the gain; `c` is `a` with 20.
+
+Two recall checks on the same servers:
+
+- **`k` 100** (200 queries, exact top 100 by brute force; the scan shortlist is 200 and the screen 11,000 at `k` 100, against 300 and 11,000): recall@100 on `bucket < 50` 1.0000, `bucket < 10` 1.0000, `lang = de` 0.9998, and `len_bucket < 50` 0.9852, identical for main and `c` (and for `a`, in run 1). `bench/filtered/qf1b_k100.py`.
+- **Warm NQ** (2,681,468 rows, 1,024 dimensions; the graph calibrated at ef 60, and at ef 48 in run 1, the case the dropped beam rule would have hurt; 300 queries; filters `id < share of the rows`, since the NQ namespace has no other attribute; exact truth by brute force; each arm twice, alternating, every query answered by the warm graph): recall@10 on main and `c` is identical, 0.9927 at a 50 percent filter (walk), 0.9960 at 25 percent, and 1.0000 at 5 percent (scan); run 1's main and `a` read 0.9927, 0.9957, and 1.0000. `bench/filtered/qf1b_nq.py`, `qf1b-nq.jsonl`, `qf1b2-nq.jsonl`.
 
 The one-pass selection is exact (same rows and ties; the existing tests pass), and the unfiltered code is untouched.
 

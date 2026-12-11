@@ -3473,15 +3473,15 @@ impl Drop for ScratchLoan<'_> {
         }
     }
 }
-/// Rows kept by SQ8 distance for the exact rerank of a filtered scan or walk, for `k` wanted rows: one and a
-/// half times `k`, the shortlist Round G8 found no recall beyond (see [`plan`]), and no fewer than
-/// that for the largest page the walk serves. Round QF1 measured NB1 (1,000,000 rows, 1,024
-/// dimensions) at 15 against the 30 it was, on one graph with main: recall@10 identical to four places
-/// on every filter (0.9998 on `bucket < 50`, 1.0000 on `bucket < 10`, 0.9982 on `lang = de`, 0.9966 on
-/// `len_bucket < 50`), and recall@100 identical (the shortlist is 150 at `k` 100, 300 before). The exact
-/// rerank (a cache lookup, a read, and a checksum per row) fell by half.
+/// Rows kept by SQ8 distance for the exact rerank of a filtered scan or walk, for `k` wanted rows: twice
+/// `k`, and no fewer than that for the largest page the walk serves. The rule was three times `k` (at
+/// least 30). Round QF1b measured 1.5 times `k` on NB1 (1,000,000 rows, 1,024 dimensions) with no recall
+/// loss, but the brute-force fallback and retry tests of the broad filtered walk (a 1.7 thousand row
+/// fixture whose mask lies beyond the first beam) read 8 of 10 at 15 and pass at 20, so 15 is the edge
+/// and 20 the rule. The exact rerank (a cache lookup, a read, and a checksum per row) is a third fewer
+/// rows than at 30.
 fn filtered_shortlist(k: usize) -> usize {
-    (k * 3).div_ceil(2).max(WALK_MAX_K * 3 / 2)
+    (k * 2).max(WALK_MAX_K * 2)
 }
 /// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan, beyond 100 per wanted row.
 /// Round G15 measured full NQ (2.68M rows): for `k` 10 a screen of 5,000 rows keeps recall@10 at
