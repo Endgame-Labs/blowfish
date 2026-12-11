@@ -38269,3 +38269,62 @@ not evidence on its own.
 
 If the hint is wanted for the large-scale case: merge `wt/la1-warm` (one commit, `bf-engine` only, `RowSource` carries the read and the
 hint, no setting). It needs the CHANGELOG and a measurement on a 10M spill first.
+
+## Round LA2: the spill read-ahead hint where the spill misses the page cache (kill: no gain at 6, 7, 8, or 10 GiB; slower and worse for queries at 6 and 7)
+
+**Verdict: kill, ship nothing.** LA1's `posix_fadvise(WILLNEED)` on each batch's spill rows cut the replay's assignment passes from 95 to
+117 s down to 62 to 64 s in a 1.5 GiB cgroup. In the real server, on the load LA1 could not use, it does not help anywhere I could make
+the spill miss the cache, and where the cache is squeezed it hurts: the recluster is no faster at 6 GiB, 15 percent slower at 7 GiB, and
+query latency during it is 2.5 to 4 times worse. The hint is not on the branch (the commit that adds it is reverted, so the crates are
+identical to main).
+
+**Where.** One on-demand `m7gd.2xlarge` (Graviton 3, 8 vCPU, 32 GiB, local NVMe), us-west-2, Amazon Linux 2023, built with
+`target-cpu=neoverse-v1`, main (`842bd2fe`) and the candidate (main plus the hint, Linux-gated) built on the box. The load is FM1's, from
+`bench/la1/drive.py append`: a 1M-row NQ base built once on the box (`drive.py write`), a fresh copy per run, page cache dropped before each
+run, 120 s of warm hybrid queries with 4 clients, 600,000 appended rows (5,000-row batches, 4 in flight), 200 s of settle, a systemd scope
+with the memory limit shown and swap off, `TMPDIR` on the NVMe, and the stage timer. The merge recluster copies 1.6M rows, so its spill is
+3.3 GB of f16 vectors. Runs alternated main and candidate (3 pairs at 6 and 7 GiB, 2 at 8 GiB, 1 at 10 GiB). About 2.3 instance-hours
+(about $1); the instance, key pair, and security group are deleted, and the run wrote nothing to the bucket.
+
+### Results (recluster wall time from the sampler's `blowfish_recluster_running` window; query latency inside that window)
+
+| Cgroup | Run | Recluster s | Order s | Score s | Refine s | Reassign s | Query p50 / p90 ms during |
+|---|---|---:|---:|---:|---:|---:|---|
+| 6 GiB | main 1, 2, 3 | 109.5, 134.8, 133.0 | 12.3, 16.7, 16.2 | 28.8, 41.9, 42.6 | 8.7, 8.6, 8.2 | 13.6, 13.4, 12.8 | 39 / 95, 42 / 191, 47 / 187 |
+| 6 GiB | candidate 1, 2, 3 | 126.3, 123.8, 124.5 | 16.1, 16.9, 15.9 | 35.5, 36.3, 35.4 | 5.5, 5.8, 5.9 | 13.4, 13.0, 12.6 | 215 / 444, 97 / 353, 182 / 405 |
+| 7 GiB | main 1, 2, 3 | 93.7, 90.6, 88.4 | 12.8, 12.5, 12.6 | 27.0, 25.2, 26.4 | 5.7, 3.6, 3.3 | 5.0, 5.8, 4.8 | 39 / 96, 34 / 89, 35 / 90 |
+| 7 GiB | candidate 1, 2, 3 | 113.4, 113.0, 84.9 | 16.0, 15.6, 13.0 | 32.7, 32.4, 25.9 | 3.6, 4.3, 2.5 | 10.6, 11.2, 4.9 | 135 / 285, 109 / 399, 41 / 100 |
+| 8 GiB | main 1, 2 | 73.3, 77.7 | 10.8, 11.9 | 18.4, 21.2 | 1.6, 2.1 | 4.6, 4.6 | 21 / 51, 27 / 73 |
+| 8 GiB | candidate 1, 2 | 73.2, 71.6 | 11.1, 10.6 | 18.8, 18.5 | 1.7, 1.8 | 4.8, 4.8 | 23 / 53, 21 / 50 |
+| 10 GiB | main | 68.8 | 8.7 | 18.2 | 1.6 | 4.6 | 19.5 / 37.0 |
+| 10 GiB | candidate | 69.2 | 9.0 | 18.5 | 1.8 | 4.7 | 18.4 / 36.5 |
+
+Means of recluster seconds, main against candidate: **6 GiB 125.8 against 124.9 (0.7 percent faster; bar 15)**, **7 GiB 90.9 against 103.8
+(14 percent slower)**, 8 GiB 75.5 against 72.4 (4 percent faster, inside the spread of main's own two runs), **10 GiB 68.8 against 69.2
+(0.6 percent slower; bar: no worse than 3)**. Query p50 during the recluster, 6 GiB: 42.7 ms against 164.7; 7 GiB: 36.0 against 94.9.
+The one 7 GiB candidate run that matched main (candidate 3) shows the spread: a run can land either way, but two of three did not.
+No server run was OOM-killed. I did not compare partitions or recall for these runs, because nothing ships.
+
+### Why it does not carry over from the replay
+
+- **The spill really is uncached at 6 GiB.** The stage timer's cumulative spill read time was 158 to 228 thread-seconds at 6 GiB against
+  23 to 29 at 8 GiB, and reassign went from 4.6 to 13 s. So the load does what the brief wanted. The hint still did not shorten it:
+  reassign stayed at 13 s, and only refine improved (8.5 to 5.7 s, about 3 s).
+- **A cgroup at its limit evicts what the hint reads ahead.** In the replay the cgroup held only the spill. In the server it also holds
+  the memory-mapped indexes the 4 query clients keep touching, so a page the hint pulled in can be evicted before the batch reads it,
+  which is a second read. This is my reading of the numbers, not something I traced (for example with `perf trace` on the fault path).
+- **It competes with the queries for the device.** The hint submits a batch's reads at once, and the queries' own page faults queue
+  behind them: p50 during the recluster rose 3.9 times at 6 GiB and 2.6 times at 7 GiB.
+- **Where the cache holds the spill (8 and 10 GiB) it does nothing**, as LA1 found.
+
+### What this means
+
+- The one load where the spill misses the cache and the hint has room to help is a namespace much larger than memory (LA1's 10M-row
+  case), where I could not build a base within this round's 3 instance-hours and NQ's first corpus file has only 1M rows. The replay's
+  gain may well hold there with no queries running, but a recluster that runs while queries are served did not gain at 6 or 7 GiB.
+  A later round would need a 10M base and a measurement at its real memory limit before the hint is worth merging.
+- The hint is not on any branch now. LA1's commit `9752b921` (merged into history, then reverted here) holds it: a Linux-gated
+  `posix_fadvise` per row of each batch, one syscall per row. A batch's rows are random in the spill, so adjacent rows to coalesce into
+  ranges are rare, and I did not build that.
+- The driver is unchanged (`bench/la1/drive.py`); the two scripts that ran the pairs are not kept, since they only cd, copy the base,
+  drop the cache, and call it.
