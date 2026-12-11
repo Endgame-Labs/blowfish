@@ -114,6 +114,62 @@ async fn main() {
             );
         }
     }
+    // Case-sensitive and case-insensitive pattern filters (filter only, `id` order). Each repeat
+    // changes one letter so the filter cache never answers; `sens` rows read the case-sensitive
+    // postings, `fold` rows the folded ones.
+    let sens = json!({"max_edit_distance":[{"min_query_chars":3,"distance":0},{"min_query_chars":6,"distance":1}],"case_sensitive":true});
+    let patterns: [(&str, &str, &str, serde_json::Value); 6] = [
+        ("sens-fuzzy", "Fuzzy", "Segmentation", sens),
+        ("sens-regex-rare", "Regex", "turbopuffe[rs]", json!(null)),
+        ("sens-regex-common", "Regex", "segmentatio[ns]", json!(null)),
+        ("sens-glob", "Glob", "*Segment*", json!(null)),
+        ("fold-iglob", "IGlob", "*segmentatio?*", json!(null)),
+        ("fold-regex", "Regex", "(?i)turbopuffe[rs]", json!(null)),
+    ];
+    for (name, op, q, extra) in patterns {
+        let mut times = vec![];
+        let mut count = 0;
+        for k in 0..4u8 {
+            // Each repeat adds a distinct alternative that matches nothing, so the filter cache
+            // never answers and the real query's trigrams stay the same.
+            let mut qq = q.to_owned();
+            if k > 0 {
+                qq = match op {
+                    "Fuzzy" => {
+                        qq.pop();
+                        qq.push((b'a' + k * 3) as char);
+                        qq
+                    }
+                    "Regex" => format!("{q}|zzq{k}zz"),
+                    _ => format!("{{{q},*zzq{k}zz*}}"),
+                };
+            }
+            let filter = if extra.is_null() {
+                json!(["t", op, qq])
+            } else {
+                json!(["t", op, qq, extra])
+            };
+            let req = json!({"rank_by":["id","asc"],"top_k":10,"filters":filter});
+            let t = Instant::now();
+            let r = e
+                .query("ns", serde_json::from_value(req).unwrap())
+                .await
+                .unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+            count = serde_json::to_value(&r).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .len();
+        }
+        eprintln!(
+            "{name:18} rows={count:3} ms: {}",
+            times
+                .iter()
+                .map(|t| format!("{t:8.1}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
     let _ = e;
     eprintln!(
         "VmHWM: {}",

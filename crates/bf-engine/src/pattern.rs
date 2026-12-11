@@ -6,8 +6,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Opens the binary form; the legacy JSON form starts with `{`, so the two never mix.
+/// Opens the first binary form: two full maps, one per case mode. The legacy JSON form starts
+/// with `{`, so the forms never mix.
 const MAGIC: &[u8; 8] = b"BFTG0001";
+/// Opens the shared form, the only one written now: the same layout, but the first map holds
+/// only the trigrams that contain a non-ASCII character, and a case-sensitive query reads an
+/// all-ASCII trigram from the folded map (see [`Trigrams::locate`]).
+const MAGIC_SHARED: &[u8; 8] = b"BFTG0002";
 /// The builder's form: two maps (trigram to Roaring bitmap), which [`TrigramFile::to_binary`]
 /// writes as the binary layout described there. The JSON a serde round trip of this gives is
 /// the legacy stored form, which [`Trigrams`] still reads. A query never holds one; it holds a
@@ -255,6 +260,8 @@ struct Filled {
 pub(crate) struct Trigrams {
     /// Whether the stored bitmaps are Roaring's bytes (the binary form) or JSON arrays (legacy).
     binary: bool,
+    /// Whether the case-sensitive map holds only non-ASCII trigrams (`BFTG0002`).
+    shared: bool,
     sides: [Keys; 2],
     origin: Origin,
     /// Heap bytes held whatever has been read: the key tables and a held copy of the JSON.
@@ -282,7 +289,7 @@ impl Trigrams {
         bytes: &[u8],
         object: Option<(bf_wal::SegmentFile, u64)>,
     ) -> Result<Self, ApiError> {
-        if bytes.starts_with(MAGIC) {
+        if bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_SHARED) {
             let sides = scan_binary(bytes).ok_or_else(crate::segment::corrupt)?;
             let (origin, held) = match object {
                 Some((file, base)) => (Origin::Object { file, base }, 0),
@@ -291,6 +298,7 @@ impl Trigrams {
             let base = sides.iter().map(Keys::heap_bytes).sum::<u64>() + held as u64;
             return Ok(Self {
                 binary: true,
+                shared: bytes.starts_with(MAGIC_SHARED),
                 sides,
                 origin,
                 base,
@@ -325,6 +333,7 @@ impl Trigrams {
         let base = sides.iter().map(Keys::heap_bytes).sum::<u64>() + held;
         Ok(Self {
             binary: false,
+            shared: false,
             sides,
             origin,
             base,
@@ -438,6 +447,18 @@ impl Trigrams {
         }
         Ok(out)
     }
+    /// Which map holds `gram` for a query in `side`, and its position there. In the shared form
+    /// an all-ASCII trigram is always read from the folded map, lowercased: a text window of
+    /// ASCII characters lowercases to the same window (lowercasing is per character for ASCII,
+    /// and an expanding `İ` only inserts characters between windows), so the folded postings are
+    /// a superset of the exact ones, and every candidate is verified against the original text.
+    fn locate(&self, side: Side, gram: &str) -> Option<(Side, usize)> {
+        if self.shared && side == Side::Sensitive && gram.is_ascii() {
+            let i = self.sides[Side::Folded as usize].find(&gram.to_ascii_lowercase())?;
+            return Some((Side::Folded, i));
+        }
+        Some((side, self.sides[side as usize].find(gram)?))
+    }
     pub async fn candidates(
         &self,
         store: &bf_storage::Storage,
@@ -448,8 +469,8 @@ impl Trigrams {
         // bitmaps lists them, and the next has them all.
         let mut wanted = Vec::new();
         self.compute(f, live, &mut |side, gram| {
-            if let Some(i) = self.sides[side as usize].find(gram) {
-                wanted.push((side, i));
+            if let Some(at) = self.locate(side, gram) {
+                wanted.push(at);
             }
             None
         })?;
@@ -457,8 +478,7 @@ impl Trigrams {
         wanted.dedup();
         let got = self.resolve(store, &wanted).await?;
         self.compute(f, live, &mut |side, gram| {
-            let i = self.sides[side as usize].find(gram)?;
-            got.get(&(side, i)).cloned()
+            got.get(&self.locate(side, gram)?).cloned()
         })
     }
     fn compute(
@@ -528,7 +548,8 @@ impl Trigrams {
 /// Looks up a trigram's bitmap in one of the two maps.
 type Postings<'a> = dyn FnMut(Side, &str) -> Option<Arc<RoaringBitmap>> + 'a;
 impl TrigramFile {
-    /// The stored bytes: [`MAGIC`], then the sensitive map and the folded map, each as
+    /// The stored bytes: [`MAGIC_SHARED`], then the sensitive map (only the trigrams with a
+    /// non-ASCII character, as [`TrigramFile::build`] makes it) and the folded map, each as
     ///
     /// - `n` (u32), the number of trigrams, and `keys_len` (u32), the bytes of all the keys;
     /// - `n` key end offsets (u32 each, into the key blob);
@@ -540,13 +561,21 @@ impl TrigramFile {
     /// All integers are little-endian. A key is found by binary search over the end offsets, and
     /// a bitmap is one range of the file.
     pub fn to_binary(&self) -> Result<Vec<u8>, ApiError> {
+        self.write(MAGIC_SHARED)
+    }
+    /// The first binary form, for tests of the reader (the maps must be [`Self::build_full`]).
+    #[cfg(test)]
+    fn to_binary_v1(&self) -> Result<Vec<u8>, ApiError> {
+        self.write(MAGIC)
+    }
+    fn write(&self, magic: &[u8; 8]) -> Result<Vec<u8>, ApiError> {
         let size: usize = [&self.sensitive, &self.folded]
             .iter()
             .flat_map(|map| map.values())
             .map(RoaringBitmap::serialized_size)
             .sum();
         let mut out = Vec::with_capacity(MAGIC.len() + size + 64 * 1024);
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(magic);
         for map in [&self.sensitive, &self.folded] {
             let n = u32::try_from(map.len()).map_err(crate::segment::index_error)?;
             let keys_len = u32::try_from(map.keys().map(String::len).sum::<usize>())
@@ -574,7 +603,21 @@ impl TrigramFile {
         }
         Ok(out)
     }
+    /// The index of `docs`' attribute `name`, for writing: the folded map in full, and the
+    /// sensitive map only for trigrams with a non-ASCII character.
     pub fn build<D: std::borrow::Borrow<Document>>(docs: &BTreeMap<Id, D>, name: &str) -> Self {
+        Self::build_with(docs, name, true)
+    }
+    /// Both maps in full (the first binary form and the legacy JSON hold these).
+    #[cfg(test)]
+    fn build_full<D: std::borrow::Borrow<Document>>(docs: &BTreeMap<Id, D>, name: &str) -> Self {
+        Self::build_with(docs, name, false)
+    }
+    fn build_with<D: std::borrow::Borrow<Document>>(
+        docs: &BTreeMap<Id, D>,
+        name: &str,
+        shared: bool,
+    ) -> Self {
         let mut out = Self::default();
         for (row, doc) in docs.values().enumerate() {
             let Some(value) = doc.borrow().get(name) else {
@@ -592,6 +635,9 @@ impl TrigramFile {
             };
             for s in strings {
                 for gram in grams(s) {
+                    if shared && gram.is_ascii() {
+                        continue;
+                    }
                     out.sensitive.entry(gram).or_default().insert(row as u32);
                 }
                 for gram in grams(&s.to_lowercase()) {
@@ -842,7 +888,7 @@ mod tests {
                 Document::from_iter([("s".into(), json!(s))]),
             );
         }
-        let file = TrigramFile::build(&docs, "s");
+        let file = TrigramFile::build_full(&docs, "s");
         let bytes = serde_json::to_vec(&file).unwrap();
         let same = |a: &Trigrams, b: &TrigramFile| a.entries().unwrap() == maps(b);
         let direct = Trigrams::open(&bytes, None).unwrap();
@@ -913,7 +959,7 @@ mod tests {
             "xyzzy",
         ];
         let docs = docs_of(texts.iter().map(|s| s.to_string()));
-        let bytes = serde_json::to_vec(&TrigramFile::build(&docs, "s")).unwrap();
+        let bytes = serde_json::to_vec(&TrigramFile::build_full(&docs, "s")).unwrap();
         let check = |m: &[u8]| {
             // Opening notes the keys and where each bitmap sits; reading every bitmap is what
             // checks their bodies.
@@ -990,9 +1036,9 @@ mod tests {
     /// Both stored forms read to the same bitmaps, and a binary file is a fraction of the JSON.
     #[test]
     fn binary_and_json_forms_read_the_same() {
-        let file = TrigramFile::build(&mixed_docs(), "s");
+        let file = TrigramFile::build_full(&mixed_docs(), "s");
         let json = serde_json::to_vec(&file).unwrap();
-        let binary = file.to_binary().unwrap();
+        let binary = file.to_binary_v1().unwrap();
         assert!(binary.starts_with(MAGIC));
         assert!(
             binary.len() * 2 < json.len(),
@@ -1005,9 +1051,9 @@ mod tests {
         assert!(from_binary.entries().unwrap() == maps(&file));
         assert!(Trigrams::open(&json, None).unwrap().entries().unwrap() == maps(&file));
         // Writing is deterministic.
-        assert!(binary == file.to_binary().unwrap());
+        assert!(binary == file.to_binary_v1().unwrap());
         // An empty index and one empty side.
-        let empty = TrigramFile::default().to_binary().unwrap();
+        let empty = TrigramFile::default().to_binary_v1().unwrap();
         assert!(
             Trigrams::open(&empty, None)
                 .unwrap()
@@ -1021,9 +1067,9 @@ mod tests {
     #[tokio::test]
     async fn binary_and_json_forms_give_the_same_candidates() {
         let docs = mixed_docs();
-        let file = TrigramFile::build(&docs, "s");
+        let file = TrigramFile::build_full(&docs, "s");
         let json = Trigrams::open(&serde_json::to_vec(&file).unwrap(), None).unwrap();
-        let binary = Trigrams::open(&file.to_binary().unwrap(), None).unwrap();
+        let binary = Trigrams::open(&file.to_binary_v1().unwrap(), None).unwrap();
         let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
             url: "memory://".into(),
             ..Default::default()
@@ -1058,6 +1104,147 @@ mod tests {
         }
         assert!(nonempty >= 8, "the filters should mostly match something");
     }
+    /// The shared form (`BFTG0002`) answers every case-sensitive and case-insensitive pattern
+    /// with a superset of the full form's candidates, and never loses a true match: mixed case,
+    /// `İ`, `ß`, Greek final sigma, the Kelvin sign, regex classes, and negated globs.
+    #[tokio::test]
+    async fn shared_form_never_loses_a_match() {
+        let texts = [
+            "Hello World",
+            "HELLO WORLD",
+            "hello world",
+            "hElLo",
+            "İstanbul İSTANBUL istanbul ISTANBUL",
+            "Straße STRASSE strasse",
+            "ΟΔΟΣ οδος ΑΣ Σ ΣΑΣ",
+            "\u{212a}elvin Kelvin kelvin",
+            "caf\u{e9} CAF\u{c9} cafe",
+            "ab",
+            "",
+        ];
+        let mut docs = docs_of(texts.iter().map(|s| s.to_string()));
+        for i in 0..200u64 {
+            docs.insert(
+                Id::Uint(100 + i),
+                Document::from_iter([("s".into(), json!(format!("Row{i} HELLO {}", i % 3)))]),
+            );
+        }
+        let full = TrigramFile::build_full(&docs, "s");
+        let shared_file = TrigramFile::build(&docs, "s");
+        let (v1, v2) = (
+            full.to_binary_v1().unwrap(),
+            shared_file.to_binary().unwrap(),
+        );
+        assert!(v2.starts_with(MAGIC_SHARED) && v2.len() < v1.len());
+        let (full, shared) = (
+            Trigrams::open(&v1, None).unwrap(),
+            Trigrams::open(&v2, None).unwrap(),
+        );
+        assert!(shared.shared && !full.shared);
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let live: RoaringBitmap = (0..docs.len() as u32).collect();
+        let rows: Vec<String> = docs
+            .values()
+            .map(|d| d["s"].as_str().unwrap().to_owned())
+            .collect();
+        let regexes = [
+            "Hello",
+            "HELLO",
+            "hello",
+            "(?i)hello",
+            "[Hh]ello",
+            "^Hel",
+            "Wor|WOR",
+            "İstan",
+            "ISTAN",
+            "istan",
+            "(?i)istanbul",
+            "Straße",
+            "STRASSE",
+            "(?i)strasse",
+            "ΟΔΟΣ",
+            "οδος",
+            "ΑΣ",
+            "ΣΑΣ",
+            "(?i)οδος",
+            "Kelvin",
+            "\\x{212a}elvin",
+            "(?i)kelvin",
+            "café",
+            "CAFÉ",
+            "(?i)café",
+            "Row1[0-9] HELLO",
+            "ab",
+            "abc",
+            "zzz",
+        ];
+        let mut filters: Vec<(String, serde_json::Value, Box<dyn Fn(&str) -> bool>)> = vec![];
+        for r in regexes {
+            let re = regex::Regex::new(r).unwrap();
+            filters.push((
+                format!("Regex {r}"),
+                json!(["s", "Regex", r]),
+                Box::new(move |t| re.is_match(t)),
+            ));
+        }
+        for g in [
+            "*Hello*",
+            "*HELLO*",
+            "*hello*",
+            "*İstan*",
+            "*Straße*",
+            "*ΟΔΟΣ*",
+            "*Row1?*",
+        ] {
+            for op in ["Glob", "IGlob", "NotGlob", "NotIGlob"] {
+                filters.push((format!("{op} {g}"), json!(["s", op, g]), Box::new(|_| true)));
+            }
+        }
+        let mut exact_checked = 0;
+        for (name, f, truth) in &filters {
+            let f = Filter::parse(f.clone()).unwrap();
+            let a = full.candidates(&store, &f, &live).await.unwrap();
+            let b = shared.candidates(&store, &f, &live).await.unwrap();
+            assert!(
+                a.is_subset(&b),
+                "{name}: shared lost candidates of the full form"
+            );
+            if name.starts_with("Regex") {
+                for (row, text) in rows.iter().enumerate() {
+                    if truth(text) {
+                        assert!(b.contains(row as u32), "{name}: lost match {text:?}");
+                        exact_checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(exact_checked > 40);
+        let fuzzy = |q: &str, d: u32, sensitive: bool| json!(["s","Fuzzy",q,{"max_edit_distance":[{"min_query_chars":3*(d+1),"distance":d}],"case_sensitive":sensitive}]);
+        for (q, d, sensitive) in [
+            ("Hello", 0, true),
+            ("HELLO", 1, true),
+            ("hellp", 1, true),
+            ("İstanbul", 1, true),
+            ("Straße", 1, true),
+            ("ΟΔΟΣ", 0, true),
+            ("Kelvin", 1, true),
+            ("hello", 1, false),
+            ("ΟΔΟΣ", 1, false),
+        ] {
+            let f = Filter::parse(fuzzy(q, d, sensitive)).unwrap();
+            let a = full.candidates(&store, &f, &live).await.unwrap();
+            let b = shared.candidates(&store, &f, &live).await.unwrap();
+            assert!(a.is_subset(&b), "fuzzy {q}");
+            if !sensitive {
+                assert!(a == b, "the folded side is unchanged: {q}");
+            }
+        }
+    }
     /// A damaged binary file is refused at open (its framing) or at the first read of the
     /// bitmap that is damaged, and never panics: every prefix, then single and multi-byte
     /// mutations, then a table that disagrees with its blobs.
@@ -1068,8 +1255,8 @@ mod tests {
                 .into_iter()
                 .map(String::from),
         );
-        let file = TrigramFile::build(&docs, "s");
-        let bytes = file.to_binary().unwrap();
+        let file = TrigramFile::build_full(&docs, "s");
+        let bytes = file.to_binary_v1().unwrap();
         let read = |m: &[u8]| Trigrams::open(m, None).and_then(|t| t.entries());
         assert!(read(&bytes).unwrap() == maps(&file));
         for len in 0..bytes.len() {
@@ -1111,7 +1298,7 @@ mod tests {
                 .map(String::from),
         );
         let index = Trigrams::open(
-            &serde_json::to_vec(&TrigramFile::build(&docs, "s")).unwrap(),
+            &serde_json::to_vec(&TrigramFile::build_full(&docs, "s")).unwrap(),
             None,
         )
         .unwrap();
@@ -1152,7 +1339,7 @@ mod tests {
                 .map(String::from),
         );
         let index = Trigrams::open(
-            &serde_json::to_vec(&TrigramFile::build(&docs, "s")).unwrap(),
+            &serde_json::to_vec(&TrigramFile::build_full(&docs, "s")).unwrap(),
             None,
         )
         .unwrap();
@@ -1214,9 +1401,9 @@ mod tests {
             .into_iter()
             .flat_map(|(n, d)| [(n, false, d.clone()), (n, true, d)])
         {
-            let file = TrigramFile::build(&docs, "s");
+            let file = TrigramFile::build_full(&docs, "s");
             let bytes = if binary {
-                file.to_binary().unwrap()
+                file.to_binary_v1().unwrap()
             } else {
                 serde_json::to_vec(&file).unwrap()
             };
@@ -1314,7 +1501,7 @@ mod tests {
             })
             .collect();
         let index = Trigrams::open(
-            &serde_json::to_vec(&TrigramFile::build(&docs, "s")).unwrap(),
+            &serde_json::to_vec(&TrigramFile::build_full(&docs, "s")).unwrap(),
             None,
         )
         .unwrap();
