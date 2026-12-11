@@ -275,8 +275,9 @@ fn bitmap_bytes(bitmap: &RoaringBitmap) -> u64 {
 }
 impl Trigrams {
     /// Index a stored file's trigram bytes (binary, or legacy JSON). `object` says where they can be
-    /// read again (the file and their offset in it); without it, or when the JSON is not the exact bytes this module
-    /// writes (spacing, repeated or unsorted keys), a canonical copy is held instead.
+    /// read again (the file and their offset in it); without it, or when legacy JSON is not the
+    /// exact bytes this module wrote (spacing, repeated or unsorted keys), a canonical copy is held
+    /// instead.
     pub fn open(
         bytes: &[u8],
         object: Option<(bf_wal::SegmentFile, u64)>,
