@@ -37895,3 +37895,100 @@ cutting the 36 s and 24 s) and a faster blocked GEMM kernel (i8mm or BF16) for t
 those; I did not.
 
 No code, SPEC, or CHANGELOG change.
+
+## Round LA1: the merge recluster's assignment passes (kill: no gain on FM1's load; a spill the page cache cannot hold is the one place it pays)
+
+**Verdict: kill, ship nothing.** On FM1's load the merge recluster takes 70 to 73 s on main and 70 to 72 s on the candidate (3 runs
+each, same box), so the 20 percent bar is missed by a wide margin. The profile is the result, and one finding is worth keeping: when
+the spill does not fit the page cache, the recluster's random row reads make it 1.6 to 1.9 times slower, and a read-ahead hint
+closes most of that with byte-identical output. That change is on the side branch `wt/la1-warm` (commit `9752b921`), not merged.
+
+**Where.** One on-demand `m7gd.2xlarge` (Graviton 3, 8 vCPU, 32 GiB, local NVMe), us-west-2, Amazon Linux 2023, built with
+`target-cpu=neoverse-v1`. The FM1 load is `bench/la1/drive.py append` (RP1's driver, plus a timestamp per query so it can report latency
+inside the recluster window): a 1M-row NQ base built by `drive.py write` on the same box, a fresh copy per run, 120 s of warm hybrid
+queries with 4 clients, 600,000 appended rows (5,000-row batches, 4 in flight), 240 s of settle, a 10 GiB systemd scope with swap
+off, `TMPDIR` on the NVMe, and the server's stage timer (`BF_TRACE_STAGES`). About 2 instance-hours, about $1; the instance, key
+pair, security group, and bucket prefix are deleted.
+
+### Questions, answered
+
+1. **What is the "order" stage?** It is already a counting sort by nearest group, so the sort is linear and cheap. The 9 s is the pass
+   in front of it: every row is read, decoded, and scored against the groups of its 4 nearest cells (about 98 scalar distances a row).
+   It only sets visiting order for cache locality. Moving it to the BF16 matrix path would change which rows share a block, and so
+   which candidates a row sees, so it is not byte-identical; I estimate at most 5 to 6 s (7 to 8 percent) and did not build it.
+2. **What is the "score" stage?** 641 centers compared per row, on the native BF16 matrix path (`bf16_matrix_accelerated` is true on
+   Graviton), with exact verification. Batch size does not matter: 12-row batches (the helpers' latency budget), 512, and 2,048 gave
+   the same time to 1 percent (53.5 s total for the pass set on 4 pool threads each). The elastic helpers cost one thing: the pool
+   alone (4 threads, helpers parked) takes about 2 times as long as all 8 cores (score 29.2 against 15.6 s in a replay).
+3. **Does refine and reassign rescore every row?** Yes, and no old row can be skipped: a merge retrains every leaf from fresh samples
+   (`leaf_kmeans`), so no row keeps a leaf, and 600,000 appended rows over 32 cells touch every cell. Cell-selective work would need
+   leaves that persist across merges, which is a format and design change, not a pass change. On FM1's load the three stages cost
+   **6.8 to 7.4 s** (refine 1.5 to 1.8, neighbor lists 0.7 to 0.9, reassign 4.6 to 4.8), not RP1's 24 s: that figure does not
+   reproduce here, and I found why below.
+4. **Would an i8mm or blocked BF16 kernel score faster?** For the reassign pass, no: I ported it to the screened BF16 matrix path
+   that the first pass uses (each leaf's 80 neighbors as one packed group, exact verification). It picks the same winners (the
+   output file is byte-identical to the scalar path's), and it is slower: 4.05 against 2.72 s at 4 threads and 2.6 against 2.4 s at
+   8 on Graviton, and 5.9 against 2.6 s on this VM's Zen 4. Each leaf has only about 200 rows against 80 centers, too small for the
+   matrix kernel to beat the four-row kernel on packed, cache-resident centers. I did not microbenchmark i8mm, because it would need
+   new rounding bounds for the verification, and the stage it would speed up (score, 19 s) is not where this round found slack.
+
+### The replay: 1.6M NQ rows, `replay_leaf_assignment`
+
+The first 1.6M NQ vectors (1,024-d f16), a coarse partition of 32 cells from a k-means over a 32,768-row sample (not FM1's own
+cells), 200-row leaves (8,000 leaves), the real `assign_leaves`, rows read by `pread` from a flat file. Stage seconds:
+
+| Setup | leaf k-means | order | score | refine | neighbors | reassign | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 8 threads, everything cached | 5.2 | 4.2 | 15.6 | 0.8 | 0.3 | 2.4 | 28.7 |
+| 4 threads plus 3 helpers, cached | 6.5 | 4.7 | 16.6 | 1.5 | 0.5 | 2.7 | 32.5 to 34.0 |
+| 4 pool threads only (helpers parked as under queries), cached | 10.0 | 7.8 | 29.2 | 1.6 | 0.5 | 4.4 | 53.5 |
+| Same, in a 1.5 GiB cgroup (the spill cannot stay cached), main | 14.9 to 18.7 | 8.7 to 9.2 | 39.3 to 51.7 | 14.3 to 19.7 | 0.5 | 16.8 to 17.3 | **94.7 to 117.3** |
+| Same, with the read-ahead hint | 10.2 to 10.3 | 8.6 to 8.7 | 29.5 to 30.7 | 5.9 to 6.2 | 0.5 | 6.7 to 7.9 | **61.8 to 64.0** |
+
+With the cache short, `iostat` showed about 45,000 to 52,000 reads a second and 465 MB/s at 100 percent utilization, with a queue of
+about 4 to 5 (the pool's threads, one blocking `pread` each): the device's round trip per row sets the time, not its bandwidth. The
+refine and reassign stages read every row in leaf order, which is random in the spill, so they paid the most (3 to 9 times their cached
+time); the first pass is partly sequential. The hint is `posix_fadvise(WILLNEED)` on each row of a batch before the batch reads
+them (the k-means sample, the order pass, the score pass, each leaf in refine, and each reassign batch), so the batch's reads overlap.
+**The output of the first pass, refine, and reassign is byte-identical** with and without the hint (`cmp` on the replay's output). Two
+variants gave nothing more and are not kept: warming the next batch ahead as well (61.9 to 62.1 s), and `POSIX_FADV_RANDOM` on the file
+(62.3 to 62.8 s).
+
+### The paired run: FM1's load, main against the candidate (`wt/la1-warm`), same instance, interleaved
+
+At 10 GiB the spill stays cached, so the hint has nothing to hide. Recluster wall time (the sampler's `blowfish_recluster_running`
+window), stage seconds from the server log, and query latency inside the window (4 hybrid clients):
+
+| Run | Recluster s | leaf assignment s (order, score) | refine plus neighbors plus reassign s | p50 / p90 ms during | Queries |
+|---|---:|---:|---:|---:|---:|
+| main 1 | 70.0 | 27.3 (8.8, 18.5) | 6.8 | 18.4 / 41.9 | 11,686 |
+| candidate 1 | 70.0 | 27.9 (9.0, 18.9) | 7.3 | 19.4 / 39.4 | 11,655 |
+| main 2 | 72.6 | 29.2 (9.6, 19.5) | 7.3 | 21.8 / 52.7 | 9,852 |
+| candidate 2 | 70.9 | 27.9 (8.9, 19.0) | 7.4 | 20.0 / 45.4 | 10,938 |
+| main 3 | 73.5 | 29.6 (9.6, 20.0) | 7.0 | 29.5 / 59.0 | 8,332 |
+| candidate 3 | 72.4 | 28.5 (9.0, 19.5) | 7.4 | 20.7 / 47.1 | 10,734 |
+| **Mean, main** | **72.0** | 28.7 | 7.0 | 23.2 / 51.2 | |
+| **Mean, candidate** | **71.1** | 28.1 | 7.4 | 20.0 / 43.9 | |
+
+The candidate is 1.2 percent faster (bar: 20 percent), within the run-to-run spread (main alone spans 70.0 to 73.5 s). The p50
+inside the window is lower for the candidate (20.0 against 23.2 ms, bar: no worse than 5 percent), but main's third run alone is 29.5
+ms, so I read it as noise. Recall@10 was not re-run: the partitions are byte-identical to main's (replay `cmp`), so it cannot differ.
+The other stages (copy 8 to 10, coarse assignment 4, leaf k-means 11.2 to 11.4, install) are the same in both.
+
+One pair at 8 GiB, where the caches shrink and the spill competes for the page cache: main 80.1 s (score 23.2, refine 4.1), candidate
+72.8 s (score 18.9, refine 1.8), p50 during 36.1 against 27.6 ms. That is 9 percent in one pair, directionally the replay's result and
+not evidence on its own.
+
+### What this means
+
+- **FM1's 24 s of refine and reassign was a cache effect, not compute.** In RP1's runs the spill was evidently partly uncached; here
+  it is not, and the same stages take 7 s. At 10M rows (a 20 GB spill, never cached on a 32 GiB box) every random pass is
+  device-bound, which is where the hint pays: 1.6 to 1.9 times in the replay. That is a better case for a later round than FM1's.
+- **On a cached spill, the recluster is compute-bound by the first assignment (28 of 71 s), leaf k-means (11), the copy (9), and the
+  slabs (about 10).** None of them has a cheap, quality-neutral cut. LW1 already showed a warm start cannot reach 15 percent, the
+  reassign pass is 4.6 s, and a faster BF16 kernel would have to beat a path that is already matrix-based.
+- **The replay's input builder** (`make_flat_input`) and the `LA1_FOREGROUND` and `LA1_WARM` switches are on `wt/la1-warm` in
+  `recluster/experiment.rs` (ignored, test-only), with `RR4_THREADS=4` and a cgroup, to reproduce the table above.
+
+If the hint is wanted for the large-scale case: merge `wt/la1-warm` (one commit, `bf-engine` only, `RowSource` carries the read and the
+hint, no setting). It needs the CHANGELOG and a measurement on a 10M spill first.
