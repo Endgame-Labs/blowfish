@@ -1608,13 +1608,15 @@ impl Engine {
         // This node wrote the manifest and holds the tail in memory, so adopt the checkpoint
         // directly. Re-reading the tail from the object store would download every unindexed
         // document again on every publication, with the state locked against writes.
-        if !current.fast_forward(&manifest, generation, state.seq) {
+        let retired = current.fast_forward_retiring(&manifest, generation, state.seq);
+        if retired.is_none() {
             let truncated = self.catch_up_prefix(&wal, &mut current).await?;
             handle
                 .backlog
                 .store(truncated, std::sync::atomic::Ordering::Release);
         }
         drop(current);
+        drop(retired);
         self.retire_capped_view(&wal, &handle.state.load());
         crate::ann::stage(t0, "idx done");
         Ok(true)
@@ -2065,51 +2067,83 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Syn
     Ok(out)
 }
 
-/// Run `builds` with at most `window` in flight, keeping their order. As one finishes the next
-/// starts (no barrier between groups); a finished result waits only for the ones before it, and
-/// results are small, so the worst case of memory is still `window` builds, the same as groups.
+/// Run `builds` with at most `window` in flight, keeping the order of results. As one finishes
+/// the next starts, even while an earlier, slower build is still running: the stream is
+/// unordered (`buffered` would count finished results waiting on an earlier one against the
+/// window), and results are sorted by index afterwards. Results are small, and at most `window`
+/// builds hold memory. A failure is reported as soon as it happens, and dropping the rest of
+/// the stream cancels the builds still in flight.
 async fn run_windowed<T, E, F: std::future::Future<Output = Result<T, E>>>(
     builds: Vec<F>,
     window: usize,
 ) -> Result<Vec<T>, E> {
     use futures::{StreamExt, TryStreamExt};
-    futures::stream::iter(builds)
-        .buffered(window.max(1))
+    let mut out: Vec<(usize, T)> = futures::stream::iter(builds.into_iter().enumerate())
+        .map(|(i, f)| async move { f.await.map(|v| (i, v)) })
+        .buffer_unordered(window.max(1))
         .try_collect()
-        .await
+        .await?;
+    out.sort_by_key(|(i, _)| *i);
+    Ok(out.into_iter().map(|(_, v)| v).collect())
 }
 
 #[cfg(test)]
 mod tests {
     /// The window never holds more than `window` builds in flight, keeps the order of results,
-    /// and starts the next build as soon as one finishes (the slowest first build does not
-    /// hold the rest back).
+    /// and starts the next build as soon as one finishes: build 0 is held until builds 1 to 6
+    /// are done, so a build beyond the window must start while build 0 still runs (both a
+    /// barrier and `buffered` would deadlock or fail this).
     #[tokio::test]
     async fn windowed_builds_stay_within_the_window_and_in_order() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
-        let started_while_first_runs = AtomicUsize::new(0);
-        let (active, peak, early) = (&active, &peak, &started_while_first_runs);
-        let builds: Vec<_> = (0..12usize)
-            .map(|i| async move {
+        let finished_others = AtomicUsize::new(0);
+        let (active, peak, others) = (&active, &peak, &finished_others);
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let mut gate = Some(gate);
+        let mut builds = Vec::new();
+        for i in 0..12usize {
+            let gate = if i == 0 { gate.take() } else { None };
+            builds.push(async move {
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
-                if i > 0 && i < 8 && active.load(Ordering::SeqCst) > 0 {
-                    early.fetch_add(1, Ordering::SeqCst);
+                if let Some(g) = gate {
+                    // Build 0 waits until builds 1..=6 finished (window is 3, so 3..=6 are
+                    // beyond it); the timeout turns a stuck window into a failure.
+                    tokio::time::timeout(std::time::Duration::from_secs(5), g)
+                        .await
+                        .expect("build 0 was never released: the window did not slide")
+                        .unwrap();
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(1 + (i as u64 % 3))).await;
                 }
-                let ms = if i == 0 { 60 } else { 1 + (i as u64 % 3) };
-                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 active.fetch_sub(1, Ordering::SeqCst);
                 Ok::<usize, ()>(i)
+            });
+        }
+        // The releaser is itself a future driven alongside: it waits for builds 1..=6.
+        let releaser = async {
+            while others.load(Ordering::SeqCst) < 6 {
+                tokio::task::yield_now().await;
+            }
+            let _ = release.send(());
+        };
+        let counted: Vec<_> = builds
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| async move {
+                let r = b.await;
+                if i > 0 {
+                    others.fetch_add(1, Ordering::SeqCst);
+                }
+                r
             })
             .collect();
-        let out = run_windowed(builds, 3).await.unwrap();
-        assert_eq!(out, (0..12).collect::<Vec<_>>());
+        let (out, ()) = tokio::join!(run_windowed(counted, 3), releaser);
+        assert_eq!(out.unwrap(), (0..12).collect::<Vec<_>>());
         assert!(peak.load(Ordering::SeqCst) <= 3, "peak {:?}", peak);
         assert_eq!(peak.load(Ordering::SeqCst), 3);
-        // With a barrier, builds 3..8 could not start before build 0 finished.
-        assert!(early.load(Ordering::SeqCst) >= 7);
         assert!(
             run_windowed(vec![async { Err::<u8, _>("x") }], 0)
                 .await

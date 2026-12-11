@@ -407,6 +407,19 @@ impl NamespaceState {
         generation: u64,
         through: u64,
     ) -> bool {
+        self.fast_forward_retiring(manifest, generation, through)
+            .is_some()
+    }
+
+    /// `fast_forward`, handing back the replaced overlay maps so the caller can drop them after
+    /// releasing the write lock: freeing a million-entry tree is not done under the lock.
+    #[must_use]
+    pub(crate) fn fast_forward_retiring(
+        &mut self,
+        manifest: &bf_wal::Manifest,
+        generation: u64,
+        through: u64,
+    ) -> Option<RetiredOverlay> {
         if manifest.deleted
             || generation < self.manifest_seq
             || self.indexed_through > through
@@ -419,7 +432,7 @@ impl NamespaceState {
             || self.entries.iter().filter(|e| e.seq <= through).count() as u64
                 != through - self.indexed_through
         {
-            return false;
+            return None;
         }
         // Only ids written after `through` stay in the overlay: after a load-sized flush that is
         // a handful out of a million. One pass over the marks finds them, and the three maps are
@@ -442,7 +455,7 @@ impl NamespaceState {
             .filter(|(id, _)| shadowed.contains(id))
             .map(|(id, _)| id.clone())
             .collect();
-        self.marks = survivors.into_iter().collect();
+        let marks = std::mem::replace(&mut self.marks, survivors.into_iter().collect());
         self.entries.retain(|e| e.seq > through);
         self.tail_bytes = self.entries.iter().map(|e| e.bytes).sum();
         self.tail_since = self.entries.first().map(|e| e.at);
@@ -463,9 +476,17 @@ impl NamespaceState {
         self.bulk_load_at = manifest.bulk_load_at;
         self.stats = manifest.stats.clone().into();
         self.checkpoint_refreshed = Instant::now();
-        true
+        Some(RetiredOverlay(docs, shadowed, marks))
     }
 }
+
+/// The overlay maps a fast-forward replaced, kept alive only so they are freed outside the lock.
+#[allow(dead_code)]
+pub(crate) struct RetiredOverlay(
+    imbl::OrdMap<Id, Arc<Document>>,
+    imbl::OrdSet<Id>,
+    imbl::OrdMap<Id, u64>,
+);
 /// Query-local diagnostics; backend durations sum overlapping requests.
 #[derive(Clone, Debug)]
 pub struct QueryDiagnostics {
