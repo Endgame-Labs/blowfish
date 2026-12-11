@@ -297,3 +297,8 @@ S3 until the run is cleaned up.
     over the wire: generated vector columns are named `$embed_<attribute>`, patching an embedded source attribute
     returns HTTP 400, query-time `Embed` accepts compatible model overrides, `compute_attributes` resolves `Embed`
     expressions, and `scripts/compat_models.sh` runs in CI against the official turbopuffer Python SDK.
+34. 2026-12-10: Support Google Cloud Storage natively via `gs://bucket/prefix` using `object_store`'s `gcp` feature
+    rather than GCS's S3-compatible XML endpoint. Native GCS maps create-only writes to `ifGenerationMatch=0` for
+    safe multi-writer coordination and uses standard Google credentials (`GOOGLE_*`, Application Default Credentials,
+    or the GCE metadata server) without HMAC keys. `storage.region` and `storage.profile` are rejected for `gs://`,
+    and `storage.endpoint` selects an emulator.
