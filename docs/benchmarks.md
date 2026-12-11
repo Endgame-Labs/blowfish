@@ -37094,3 +37094,18 @@ PB3's prototype missed its 1.3 times bar but was better on every axis, so it shi
 - `windowed_builds_stay_within_the_window_and_in_order` checks that at most `build_concurrency` builds are in flight, that results keep their order, and that later builds start while the slow first one still runs.
 
 **Memory, sliding window against the chunk barrier.** Both hold at most `build_concurrency` builds in flight, so the worst case is the same: `build_concurrency` segments at their largest stage (the sorted terms and postings of a 200,000-row segment, plus its encoded buffers). Finished results are small (`bf_wal::Segment` metadata; the bytes are already in the store), and `buffered` holds a finished result only until the ones before it complete. What differs is the typical peak. With a barrier, all builds of a group walk through the same stages together, so their largest stages (merged postings, then the compressed and transcoded copies) coincide, and a group's tail runs with fewer builds but the next group cannot start. A sliding window staggers the builds, so their peaks overlap less, and that is the 13 percent lower peak RSS that PB3 measured. `finish` on the pool adds range buffers for `post` and `pos`, which together equal the old single buffers and are freed once joined.
+
+## Round PB3c: the build window really slides (NQ text-only 1.22 times faster to indexed on re-measure)
+
+**Review finding.** PB3b's `run_windowed` used `buffered(n)`, which counts finished results waiting for an earlier one against the window: while build 0 ran, finished builds 1 and 2 kept their slots and build 3 could not start, so the window was a barrier in disguise whenever the first build was the slowest. It now uses `enumerate()`, `buffer_unordered(window)`, and a sort by index (results are small `Segment` metadata), so the next build starts the moment any slot frees. A failure is now reported as soon as it happens, and dropping the stream cancels the builds still in flight. The old test could not fail (it checked `active > 0` right after its own increment). The new one holds build 0 on a oneshot that is released only after builds 1 to 6 finish, so it needs builds beyond the window to start while build 0 runs; I checked that it fails (a 5 s timeout) with `buffered` in place. `peak <= window` and the order assertions stay. `fast_forward_retiring` also hands back the replaced `docs`, `shadowed`, and `marks` maps, and the indexer drops them after the state lock is released, so freeing a million-entry tree is no longer done under the lock.
+
+**Re-measure.** One `m7gd.2xlarge` (Ubuntu 24.04, local NVMe, on-demand, about 0.2 hours of the instance, well under 1 dollar), main (merged into the branch before the run) against the branch head, release builds on the instance, `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity), one server on a local file store at a time, interleaved M F M F. Indexed is `index.status` reading `up-to-date`.
+
+| Run | Indexed | CPU-s | Peak RSS |
+|---|---:|---:|---:|
+| main 1 | 42.2 s | 185 | 5,115 MB |
+| PB3c 1 | 32.9 s | 180 | 5,112 MB |
+| main 2 | 40.2 s | 184 | 5,120 MB |
+| PB3c 2 | 34.3 s | 180 | 5,135 MB |
+
+Means 41.2 s and 33.6 s: **1.22 times**, above PB3's 1.17 times, with 2 percent less CPU. Peak RSS is level here (PB3 measured 13 percent lower); this measurement samples the server's `VmHWM`, so I do not claim the memory saving. The hybrid load was not repeated, so its 1.13 times is PB3's. The instance, key pair, security group, and volumes were deleted and verified.
