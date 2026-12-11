@@ -225,6 +225,8 @@ def query_body(kind, data, i):
         legs = [{"rank_by": bm, "limit": 50, "include_attributes": ["id"]},
                 {"rank_by": ["vector", "ANN", v], "limit": 50, "include_attributes": ["id"]}]
         return f"/v2/namespaces/{NS}/query?stainless_overload=multiQuery", {"queries": legs, "rerank_by": ["RRF", {"rank_constant": 60}], "limit": 10}
+    if kind == "bm25":
+        return f"/v2/namespaces/{NS}/query", {"rank_by": bm, "limit": 10, "include_attributes": ["id"]}
     return f"/v2/namespaces/{NS}/query", {"rank_by": ["vector", "ANN", v], "limit": 10, "include_attributes": ["id"],
                                           "filters": ["category", "Eq", i % 8]}
 
@@ -305,9 +307,11 @@ def main():
             load(srv.base, data, a.batch, a.inflight, stats, offset=a.id_offset, schema=False)
             res["load_s"] = round(time.monotonic() - t0, 1)
             res["load_rows_per_s"] = round(data.rows / res["load_s"])
+            res["results_bm25_tail"] = fixed_results(srv.base, data, "bm25")
             time.sleep(a.settle)
             stop.set()
             res["query"] = pcts(out["lat"]); res["query_errors"] = len(out["errors"])
+            res["results_bm25_after"] = fixed_results(srv.base, data, "bm25")
             res["results_hybrid_after"] = fixed_results(srv.base, data, "hybrid")
             res["append_peak"] = {k: max(r.get(k, 0) for r in smp.rows[smp.mark:]) for k in ("VmRSS", "RssAnon", "alloc_byteskind=allocated", "decoded_cache_bytespool=text_terms", "cg_current")}
         else:
