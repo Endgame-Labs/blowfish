@@ -37770,3 +37770,100 @@ ceiling, divided by 4, so a full tail's flush fits under the ceiling. `m7gd.2xla
   `VmHWM` (reserved: 1.3 to 1.7), **inside FM2's 1.2 to 1.7 GiB, not larger**: the post-load recluster sets it.
 - At 20 GiB the limit is not engaged (room 8.5 GiB over 4 exceeds the cap) and the rate is +5.1 percent against main (bar: within 5).
 - BM25 results are identical to main's in all runs. About 0.8 instance-hours; everything deleted.
+
+## Round RP1: the post-load recluster peak (no change ships: the recluster's own memory is small, and the peak is the old tier's caches plus run-to-run baseline)
+
+**Verdict: kill, ship nothing.** I profiled the recluster that follows FM1's load at a 10 GiB cgroup and tried the one change the
+profile supports (below). It did not lower the peak by a margin that the run-to-run spread lets me claim, so the code is reverted.
+The profile is the result.
+
+**Where.** An `m7gd.2xlarge` (Graviton 3, 8 vCPU, 32 GiB, local NVMe), us-west-2, S3 in the same region, `TMPDIR` on the NVMe, a
+systemd scope with `MemoryMax` 10 GiB and swap off. Main (`af850c13`) and the candidate were built on the instance. The base is a
+1M-row NQ namespace built by `bench/rp1/drive.py write`; every run copies a fresh store, warms for 120 s with four hybrid clients,
+appends 600,000 rows (5,000-row batches, four in flight), and settles for 240 s. About 1.6 instance-hours; everything is deleted.
+`bench/rp1/drive.py` is FM2's driver plus the recluster window (`blowfish_recluster_running`) and a series that keeps every sample.
+
+### The recluster, stage by stage (1.6M rows, a merge build reusing the base's 32 cells, 10 GiB)
+
+| Stage | Seconds |
+|---|---:|
+| copy the 13 inputs to the spill (on NVMe) | 8 |
+| coarse assignment | 3 |
+| leaf k-means (7,982 leaves) | 13 |
+| leaf assignment (order 10, score 25) | 36 |
+| refine centers and reassign | 24 |
+| 32 slabs encoded and uploaded | 10 to 13 |
+| directory, then install by an index pass | 3 to 4 |
+| **Total** | **70 to 114** (the run-to-run spread is the queries' share of the 8 cores) |
+
+It starts 5 to 39 s after the last write (after the tail's flush and compaction), and `max_slab_rows` is 132,678.
+
+### Memory by owner (jemalloc heap profiles, `lg_prof_sample:19`, a dump every 4 s)
+
+The process sits on a plateau for the first 70 to 90 s of the recluster and adds a step at the end:
+
+| Owner | Live at the plateau | Notes |
+|---|---:|---|
+| Range cache, memory tier | 2.4 GiB | at its cap |
+| Decoded views (the compiled old tier) | 2.3 GiB | at its cap; freed only when the new tier installs |
+| Warm exact vectors | 1.1 GiB | the old tier's; freed at install, then refilled for the new one |
+| Text terms and the general decoded pool | 0.5 GiB | |
+| **In-flight queries' segment searches** | **about 1.0 GiB** | `prepare_segment`, `search_internal`, a growing buffer per query over the 13 uncovered segments; absent in a quiet moment |
+| Allocator: resident beyond allocated | 0.7 GiB | |
+| **The recluster's own state before the slabs** | **under 70 MiB** | `assign_leaves` 22 to 53 MiB, the rest of `recluster_with_spill` 15 MiB; the spill is on disk, the row-offset and present arrays are 8 MB |
+| **The slab phase** | **+0.3 to 0.6 GiB** | packed rows read from the spill about 260 MB, the laid-out blob and the container copy 210 to 420 MB, over 2 to 3 slabs of about 50,000 rows |
+
+- **What the 0.4 to 0.9 GiB rise over the write peak is.** It is the slab phase (measured as the peak over the plateau just before:
+  +0.46, +0.57, +0.45, +0.44, and +0.43 GiB in five main runs) on top of a plateau that is mostly budgeted caches. The recluster's
+  assignment stages hold almost nothing.
+- **Whether the slab budget is accurate.** It is conservative, not short. `available` is the limit minus the caches at their caps,
+  and gives 132,678 rows at 12,000 bytes, a 1.59 GB budget. Slabs are about 50,000 rows (32 cells, 1.6M rows), so the build
+  holds 0.3 to 0.6 GiB, about a third of the budget. The 12,000 bytes per row is right for a slab (50,000 rows is 600 MB); what the
+  budget never sees is the queries' own 1 GiB and the allocator's 0.7 GiB.
+- **Whether the recluster is the highest point.** Not reliably. In five main runs the recluster peak against the load peak was
+  8,506 against 8,653, 7,955 against 9,150, and 8,529 against 8,552 MiB (lower), and 8,857 against 8,729 and 9,290 against 8,955
+  (higher, the second with the heap profiler on). FM2b's reading (the recluster is the highest) holds in two of five runs, by
+  0.1 to 0.3 GiB.
+- **The baseline moves by a gigabyte.** The plateau at the start of the recluster was 7.3 to 8.0 GiB in four main runs and 6.8 to
+  7.5 GiB in three candidate runs, with the same caches (cache 2.4, views 2.3, exact 1.1 GiB in both). The difference is live heap
+  that no gauge names (about 1.2 GiB between two runs), most likely the in-flight queries' segment searches.
+
+### What I tried
+
+**Slab admission by measured memory.** The wait before the next slab's encoding (`must_wait`) also held it back while the allocator's
+committed bytes plus the slab's build bytes would pass the writers' 80 percent ceiling (and more than one upload was in flight), so
+the build adds no more slabs than the headroom allows. It is one function and no setting, with the writers' ceiling constant reused.
+
+| Pair | Build | Load peak RSS (MiB) | Recluster peak RSS (MiB) | Plateau to slab peak (MiB) | Recluster seconds |
+|---|---|---:|---:|---:|---:|
+| 1 | main | 8,653 | 8,506 | +461 | 104 |
+| 1 | candidate | 8,462 | 7,398 | +447 | 70 |
+| 2 | main | 9,150 | 7,955 | +444 | 87 |
+| 2 | candidate | 8,726 | 7,999 | +269 | 104 |
+| 3 | main | 8,552 | 8,529 | +425 | 104 |
+| 3 | candidate | 8,595 | 7,660 | +540 | 76 |
+| **Mean** | main | 8,785 | **8,330** | +443 | 98 |
+| **Mean** | candidate | 8,594 | **7,686** | +419 | 83 |
+
+The candidate's mean peak is 0.63 GiB lower, which meets the bar's number and which I **do not claim**: pairs 1 and 3 differ by about a
+gigabyte *before the recluster starts* (plateaus of 6.9 against 7.9 GiB), and the change acts only in the slab phase, where the growth
+over the plateau is the same (+0.42 against +0.44 GiB). Pair 2, where the plateaus match, is equal (7,999 against 7,955). The
+admission probably never engaged: the candidate plateaus sat 1 GiB or more under the 8,192 MiB ceiling. Three pairs cannot resolve
+a 0.3 GiB effect against a 1 GiB baseline spread, and the load and settle phases are the same code in both builds. The 20 GiB run was
+not made, since no change ships.
+
+### What would lower the peak (not built)
+
+- **The old tier's views and exact vectors (3.4 GiB) are dead weight after install**, but they serve queries until then, so
+  releasing them early trades query latency for memory. This is the only owner big enough for the 0.5 GiB bar, and it needs the
+  warm tier (`warm_ann`, `read_cache` view pool) to give the memory up on demand; I did not change it in a round about the recluster.
+- **Fewer copies per slab** (about 0.2 GiB): `EncodedIndex::finish` lays the blob out while the encoder's buffers are alive, and
+  `Fragment::build_ann` copies the blob into the container. Both are in `bf-vector`, which this round does not own.
+- **Per-query segment-search memory** (1 GiB, the unexplained baseline spread): a bound on what a query holds for the uncovered
+  segments would lower the plateau and the load peak alike.
+- **The advisor leads.** Cell-selective merge-on-write would touch fewer cells, which cuts the 36 s of leaf assignment and the 24 s
+  of refinement (time), not the slab phase's memory unless fewer slabs are rewritten. A phased build, upload, and drop is what
+  the slab loop already is (uploads overlap the next encoding and free as they finish); the profile shows 2 to 3 slabs live.
+  i8mm or BF16 blocked GEMM shortens the 36 s of leaf assignment (CPU), not memory.
+- **Measure the baseline first.** Any next change to this peak needs a paired design that fixes the plateau (for example, quiet the
+  queries at the recluster's start) or many more runs, because the plateau varies by 1 GiB between identical runs.
