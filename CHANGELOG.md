@@ -6,7 +6,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Fixed
 
-- A recluster whose spill lands in a memory-backed directory no longer overshoots the memory limit. With no disk cache configured, the spill goes to the system's temporary directory, which is a `tmpfs` on Amazon Linux 2023: at 1M rows that is 2 to 3 GiB of shared memory that no write limit sees, and a 10 GiB cgroup killed the server for it. The build now detects `tmpfs` and `ramfs` (`statfs`) and subtracts the spill's size from the memory it sizes slabs from, deferring when too little is left. Disk-backed directories and macOS are unchanged, and there is no new setting.
+- A recluster whose spill lands in a memory-backed directory no longer overshoots the memory limit. With no disk cache configured, the spill goes to the system's temporary directory, which is a `tmpfs` on Amazon Linux 2023: at 1M rows that is 2 to 3 GiB of shared memory that no write limit sees, and a 10 GiB cgroup killed the server for it. The build now detects `tmpfs` and `ramfs` (`statfs`) and subtracts the spill's size from the memory it sizes slabs from, deferring when too little is left. On an `m7gd.2xlarge` at 1M rows the recluster takes the same time with the spill in `/tmp` as on disk (31.3 s each, two runs), and slabs shrink from 559,240 to 388,573 rows at a 10 GiB limit; that load did not OOM main at 10, 8, or 6 GiB, so the kill itself is not reproduced. Disk-backed directories and macOS are unchanged, and there is no new setting.
 
 ## [0.1.173] - 2026-12-11
 
