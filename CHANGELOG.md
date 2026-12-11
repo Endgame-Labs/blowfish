@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.171] - 2026-12-10
+
 ### Added
 
 - Google Cloud Storage buckets work natively as `gs://bucket/prefix` (PR #5). Create-only writes map to GCS generation preconditions, so the startup probe finds conditional writes and several writers are safe. Credentials follow the `GOOGLE_*` variables, then application default credentials, then the metadata server; `storage.endpoint` selects an emulator. See SPEC decision 34.
@@ -1251,7 +1253,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.170...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.171...HEAD
+[0.1.171]: https://github.com/endgame-labs/blowfish/compare/v0.1.170...v0.1.171
 [0.1.170]: https://github.com/endgame-labs/blowfish/compare/v0.1.169...v0.1.170
 [0.1.169]: https://github.com/endgame-labs/blowfish/compare/v0.1.168...v0.1.169
 [0.1.168]: https://github.com/endgame-labs/blowfish/compare/v0.1.167...v0.1.168
