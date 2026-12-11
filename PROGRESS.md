@@ -4,6 +4,8 @@ Newest first. Each entry says what works now and how it was checked.
 
 ## 2026-12-11
 
+- **v0.1.173: text indexing 1.33 times faster with a third less CPU (PB4).** On the NQ text-only load, time to indexed fell from 33.1 to 24.9 s, CPU from 181 to 120 core-seconds, and peak RSS by 12 percent (three interleaved pairs on an `m7gd.2xlarge`); hybrid indexing is 1.16 times faster. A flush takes its text statistics from its own segment builds instead of tokenizing every document a second time, a text segment's `finish` writes the bundled layout in one pass, builds start while later documents are still being sized, and namespace metadata reuses the tail's byte count while the tail is unchanged. Segments and BM25 results are identical. Text indexing on this load is now 4.3 times faster than at v0.1.169.
+
 - **v0.1.172: peak memory 17.5 percent lower while appending and querying (FM1).** An unindexed tail row's cached BM25 analysis is one sorted term string with an offset-and-count table instead of a tree of owned strings (about 8 bytes per term plus the term, from about 130). On a warm 1M NQ namespace appending 600,000 rows under 4 hybrid clients, peak RSS fell from 15.6 to 12.8 GiB (three interleaved pairs on an `m7gd.2xlarge`), appends ran 8 percent faster, query p99 halved, and BM25 results are identical.
 
 ## 2026-12-10

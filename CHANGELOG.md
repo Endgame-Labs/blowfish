@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.173] - 2026-12-11
+
 ### Changed
 
 - Text indexing is 1.33 times faster to indexed on the NQ text-only load (33.1 to 24.9 s on an `m7gd.2xlarge`, three interleaved pairs), with 34 percent fewer CPU-seconds (182 to 120), 12 percent lower peak RSS, and an identical 300-query result hash, row count, and logical byte count. The hybrid load is 1.16 times faster (86.8 to 75.0 s, one run each). Five changes, none of which changes a format or adds a setting:
@@ -1270,7 +1272,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.172...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.173...HEAD
+[0.1.173]: https://github.com/endgame-labs/blowfish/compare/v0.1.172...v0.1.173
 [0.1.172]: https://github.com/endgame-labs/blowfish/compare/v0.1.171...v0.1.172
 [0.1.171]: https://github.com/endgame-labs/blowfish/compare/v0.1.170...v0.1.171
 [0.1.170]: https://github.com/endgame-labs/blowfish/compare/v0.1.169...v0.1.170
