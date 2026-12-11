@@ -37042,3 +37042,44 @@ PB2 is **1.99 times** faster to indexed, with 32 percent fewer CPU-seconds, 31 p
 **Verdict.** The bar is met (1.99 against 1.5 times, RSS down, results identical), so the builder ships. Cost: one `m7gd.2xlarge` for about 0.4 hours (about 0.3 dollars), terminated, with its key pair, security group, and volumes deleted and verified.
 
 **PB2b: review fixes.** The term hash is now seeded randomly per builder (for both shard choice and the shard maps), so a writer cannot craft words that collide on purpose; output bytes never depended on the hash, so they are unchanged. `finish` now merges the shards into one pre-sized sorted `Vec` instead of collecting into a `BTreeMap` (no unsized `flatten().collect()` growth and no sort scratch on top). New tests: a seeded random loop over 24 seeds against the oracle on dedicated pools of 1, 2, 3, and 7 threads with positions on and off, and a test-only degenerate hasher (every term hashes to 0: one hot shard, fully colliding maps) that is still byte-identical. CPU on a 60,000-document synthetic Zipf build (6 interleaved pairs, user plus system seconds): seeded 3.91 against fixed-seed 3.97, so no regression (the 3 percent bar is met; `perf` is not installed here, so this is CPU time rather than instructions).
+
+## Round PB3: profile text indexing after PB2, and the serial `finish` that hid behind it (1.16 times faster to indexed; the bar of 1.3 times is missed, nothing ships)
+
+**Question.** After TA1 and PB2, the NQ text-only load indexes in about 40 s, on 4.6 of 8 cores. Where does the rest of the wall time go, and does the next one or two leads reach 1.3 times faster to indexed (at most 10 percent more peak RSS, identical segments and results)?
+
+**Setup.** An `m7gd.2xlarge` (8 Graviton3 cores, 32 GB, local NVMe; on-demand, about 1.9 hours, about 1 dollar), Ubuntu 24.04, main at v0.1.170. Release builds on the instance with separate source trees, binary mtimes checked. `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity) against a release server on a local file store, one run at a time, interleaved. CPU is the server's user plus system time sampled each second from `/proc`. Stage timings come from `BF_TRACE_STAGES`.
+
+**Profile (main).**
+- The load is 3 or 4 flushes in a row (a flush starts only when the last one is published). Time is spent in four places, and the machine is under-used in all of them: 135 of the 320 core-seconds in 40 s are idle.
+- **Segment builds are most of it.** A 200,000-row text segment's `build_text` took 2.9 to 4.7 s in a pair of concurrent builds (`build_concurrency` is 2 here). Splitting one build: tokenizing 0.3 to 1.1 s and `add_documents` 0.5 to 1.6 s (both on the pool), then **`finish` 1.8 s on one thread** (the title field's is 0.07 s). `finish` is the ordered merge and sort of 250,000 terms (0.1 s), phase 1 compressing postings and positions (0.43 s), phase 2 laying out records and FST chunks (0.16 s), and the `bundle` transcode (decodes every term again, re-lays it out as the slim format: about 0.6 s), then the subword pass (0.4 s). Each build group therefore ended with two cores busy for about 1.8 s.
+- **`fast_forward` under the write lock.** After a flush publishes, `NamespaceState::fast_forward` probed `marks` once per doc and once per shadowed id, then removed every dead mark one at a time: a million-row flush held the state lock for about 1 s on one core (the publish to done stage).
+- **The chunk barrier.** `build_segments` ran segments in groups of `build_concurrency` with a join between groups, so a group's serial tail idled the next group's start.
+- **Not the leads the advisors listed.** Shard imbalance (the busiest shard against the mean) is small next to the above: a perf profile of the load is flat (memcmp 7 percent, JSON escaping 6, zstd 6, tokenizing 9 across stats and builds, hash-map inserts 9), with no single hot function. Tokenizing twice (stats and builder) and JSON sizing twice (stats and the segment cutter) are real but each is about 4 to 5 percent of CPU: at most about 1 s of wall time.
+
+**Change tried (prototype, `pb3-prototype.patch` in the worktree root, not committed).** No format change, no setting, and every constant derived.
+1. **`finish` runs on the pool.** `sorted_terms` sorts in parallel. Phase 1 compresses ranges of terms in parallel into their own `post` and `pos` buffers (range size derived from the term count and the thread count), then joins them in term order and shifts each block's offsets. `bundle_as` decodes dictionary chunks in parallel (each into its own terms and position buffer, shifted when joined), and the subword pass streams chunks in parallel. The record layout, the dictionary fixed point, and the byte order stay serial.
+2. **`fast_forward` rebuilds from survivors.** One pass over `marks` collects the ids written after the flush (a handful), and `docs`, `shadowed`, and `marks` are rebuilt from them. Same result, no probe and no remove per row.
+3. **A sliding window of builds.** `build_segments` feeds the segments through `buffered(build_concurrency)` instead of groups with a barrier, still in order and with the same bound on builds in flight.
+
+**Identical output.** A new test in `bf-text` builds 6,000 generated rows (Zipf-like hot words, compounds, accents, several elements, empty and missing fields) with positions on and off, on pools of 1, 2, 3, and 8 threads, and pins the output's length and FNV-1a fingerprint, taken from v0.1.170. The pin is also a byte-for-byte `cmp` against the files v0.1.170 wrote. On the load, 300 NQ test queries, each as a two-field `Sum` of BM25, a `text` BM25, and a `title` BM25 (limit 20, 18,000 rows): the SHA-256 of the ordered ids and scores is the same for main and the prototype (`9b14e3c3...a9b9`).
+
+**Three interleaved pairs (main M, prototype F).**
+
+| Run | Indexed | CPU-s | Peak RSS |
+|---|---:|---:|---:|
+| M1 | 39.7 s | 185.2 | 5,332 MB |
+| F1 | 33.8 s | 180.8 | 4,632 MB |
+| M2 | 39.7 s | 188.3 | 5,356 MB |
+| F2 | 34.1 s | 180.6 | 4,521 MB |
+| M3 | 38.9 s | 183.3 | 5,024 MB |
+| F3 | 33.1 s | 180.6 | 4,550 MB |
+
+Means: indexed 39.4 s (M) and 33.7 s (F), **1.17 times**; CPU 185.6 and 180.7 s (3 percent less); peak RSS 5,237 and 4,568 MB (13 percent less; I did not separate which change frees it). Hybrid (vectors plus text), once each: 94.9 s and 84.0 s (1.13 times), 487 and 479 CPU-s, 3,886 and 3,771 MB.
+
+**Other things tried.**
+- Overlapping the analysis of the next 1,024 documents with the append of the previous ones (`rayon::join`): no change (34.3 s both ways), so it is not in the patch.
+- `BF_BUILD_CONCURRENCY` 3 and 4 on the prototype: 33.3 s and 32.8 s, with peak RSS 5.6 GB (about 6 percent above main). Worth about 1 s and costs memory, so not taken.
+
+**Where the remaining idle time is.** The load phase (the first 14 s) shares the 8 cores with the Python client and the write path (the client's share was not measured). After the load, a flush's sizing and statistics pass saturates the pool for 4 s (7.3 cores), and the builds run at 5.4 to 6 cores, with each flush draining at 3 to 4 cores while its last two segments finish. What is left in `finish` is the serial dictionary fixed point in `bundle_as` (an FST built three or four times per bundle group, and each group's base offset depends on the group before it, so it cannot split without changing the padding bytes), about 0.5 s per text segment. Closing the gap to 1.3 times needs about 3 s more: overlapping one flush's statistics and sizing with the previous flush's builds (Neon's barrier-free pipeline) is the only lead big enough, and it is a larger change than this round's time box.
+
+**Verdict.** Miss on the bar (1.17 times against 1.3 times), so nothing ships and the CHANGELOG is unchanged. The prototype, its oracle test, and the pins are in `pb3-prototype.patch`; the three changes are independent, and each is a clean win on its own metric: the `fast_forward` rewrite also shortens the write-lock stall by about a second per million-row flush. The instance, key pair, security group, and volumes were deleted and verified.
