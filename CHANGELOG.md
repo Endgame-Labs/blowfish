@@ -12,6 +12,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
   Round QF1 in [docs/benchmarks.md](docs/benchmarks.md), which also reports that main v0.1.173 already runs 1.12 to 1.43 times Qdrant 1.20's rate at its first recall@10 of 0.95 on all four filters (1.72 to 2.91 times at 0.99), and what the walk-beam, scan-screen, and allowed-only-walk leads that did not ship did.
 
+## [0.1.174] - 2026-12-11
+
 ### Fixed
 
 - A recluster whose spill lands in a memory-backed directory no longer overshoots the memory limit. With no disk cache configured, the spill goes to the system's temporary directory, which is a `tmpfs` on Amazon Linux 2023: at 1M rows that is 2 to 3 GiB of shared memory that no write limit sees, and a 10 GiB cgroup killed the server for it. The build now detects `tmpfs` and `ramfs` (`statfs`) and subtracts the spill's size from the memory it sizes slabs from, deferring when too little is left. On an `m7gd.2xlarge` at 1M rows the recluster takes the same time with the spill in `/tmp` as on disk (31.3 s each, two runs), and slabs shrink from 559,240 to 388,573 rows at a 10 GiB limit; that load did not OOM main at 10, 8, or 6 GiB, so the kill itself is not reproduced. Disk-backed directories and macOS are unchanged, and there is no new setting.
@@ -1285,7 +1287,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.173...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.174...HEAD
+[0.1.174]: https://github.com/endgame-labs/blowfish/compare/v0.1.173...v0.1.174
 [0.1.173]: https://github.com/endgame-labs/blowfish/compare/v0.1.172...v0.1.173
 [0.1.172]: https://github.com/endgame-labs/blowfish/compare/v0.1.171...v0.1.172
 [0.1.171]: https://github.com/endgame-labs/blowfish/compare/v0.1.170...v0.1.171
