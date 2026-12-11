@@ -89,6 +89,22 @@ fn replay_leaf_assignment() {
     let dims = coarse[0].len();
     let read =
         |g: u32, buf: &mut Vec<u8>| read_flat_row(&file, offsets[g as usize], dims, half, buf);
+    let advice = std::env::var_os("LA1_WARM").is_some();
+    let warm = |g: u32| {
+        if advice {
+            use std::os::fd::AsRawFd;
+            let width = (dims * if half { 2 } else { 4 }) as u64;
+            // SAFETY: the descriptor is open, and the call only advises.
+            unsafe {
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    (u64::from(offsets[g as usize]) * width) as libc::off_t,
+                    width as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                );
+            }
+        }
+    };
     let threads = std::env::var("RR4_THREADS")
         .unwrap_or_else(|_| "4".into())
         .parse()
@@ -97,6 +113,10 @@ fn replay_leaf_assignment() {
         .num_threads(threads)
         .build()
         .unwrap();
+    if std::env::var_os("LA1_FOREGROUND").is_some() {
+        // Park the elastic helpers, as a query load does: only the pool's workers run.
+        crate::QUERIES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     println!(
         "RR4 native_bf16_matrix={}",
         bf_vector::bf16_matrix_accelerated()
@@ -104,9 +124,18 @@ fn replay_leaf_assignment() {
     let start = std::time::Instant::now();
     let jobs = pool
         .install(|| {
-            assign_leaves(&present, &read, &coarse, cells, cluster_rows, max, &|| {
-                false
-            })
+            assign_leaves(
+                &present,
+                &RowSource {
+                    read: &read,
+                    warm: &warm,
+                },
+                &coarse,
+                cells,
+                cluster_rows,
+                max,
+                &|| false,
+            )
         })
         .unwrap();
     let elapsed = start.elapsed().as_secs_f64();
@@ -405,4 +434,46 @@ async fn rr7_quality() {
     let output = PathBuf::from(std::env::var_os("RR7_OUTPUT").unwrap());
     assert!(output.components().any(|p| p.as_os_str() == ".scratch"));
     std::fs::write(output, serde_json::to_vec(&outputs).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "builds a replay input from a flat f16 file: LA1_FLAT (dir with vectors.f16), LA1_ROWS"]
+fn make_flat_input() {
+    let root = PathBuf::from(std::env::var_os("LA1_FLAT").expect("LA1_FLAT"));
+    assert!(root.components().any(|p| p.as_os_str() == ".scratch"));
+    let rows: usize = std::env::var("LA1_ROWS").unwrap().parse().unwrap();
+    let dims = 1024;
+    let file = std::fs::File::open(root.join("vectors.f16")).unwrap();
+    let mut buf = Vec::new();
+    let present: Vec<u32> = (0..rows as u32).collect();
+    let step = rows / 32_768;
+    let sample: Vec<Vec<f32>> = (0..32_768)
+        .map(|i| read_flat_row(&file, (i * step) as u32, dims, true, &mut buf))
+        .collect();
+    let refs: Vec<&[f32]> = sample.iter().map(Vec::as_slice).collect();
+    let coarse = math::kmeans(&refs, 32, 8, 1);
+    let cells: Vec<Vec<u32>> = {
+        let ids: Vec<(u32, usize)> = present
+            .par_iter()
+            .map_init(Vec::new, |buf, g| {
+                let v = read_flat_row(&file, *g, dims, true, buf);
+                (*g, bf_vector::nearest_center(&v, &coarse))
+            })
+            .collect();
+        let mut cells = vec![Vec::new(); 32];
+        for (g, c) in ids {
+            cells[c].push(g);
+        }
+        cells
+    };
+    let offsets: Vec<u32> = present.clone();
+    std::fs::write(
+        root.join("input.json"),
+        serde_json::to_vec(&(&present, &coarse, &cells, 200usize, 132_678usize, &offsets)).unwrap(),
+    )
+    .unwrap();
+    println!(
+        "cells: {:?}",
+        cells.iter().map(Vec::len).collect::<Vec<_>>()
+    );
 }
