@@ -16,7 +16,7 @@ const METADATA_DIRS: &[&str] = &[
 ];
 
 /// Namespace subdirectories that hold only data.
-const DATA_DIRS: &[&str] = &["wal-data", "segments", "slabs"];
+const DATA_DIRS: &[&str] = &["wal-data", "segments", "slabs", "manifest-data"];
 
 /// Whether `key` (an object key or listing prefix) is under a data-only namespace directory.
 pub(crate) fn is_data_key(key: &str) -> bool {
@@ -43,7 +43,7 @@ pub fn is_metadata_key(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_metadata_key;
+    use super::{is_data_key, is_metadata_key};
 
     #[test]
     fn classifies_keys_and_prefixes() {
@@ -61,15 +61,20 @@ mod tests {
             "blowfish.json",
         ] {
             assert!(is_metadata_key(key), "{key}");
+            assert!(!is_data_key(key), "{key}");
         }
         for key in [
             "ns/a/wal-data/00000000000000000001-x.wal",
             "ns/a/segments/01J/docs.bfc",
             "ns/a/slabs/slab-1",
-            "ns/a/",
+            "ns/a/manifest-data/current",
+            "ns/a/manifest-data/",
             "ns/wal/segments/x",
         ] {
             assert!(!is_metadata_key(key), "{key}");
+            assert!(is_data_key(key), "{key}");
         }
+        assert!(!is_metadata_key("ns/a/"));
+        assert!(!is_data_key("ns/a/"));
     }
 }

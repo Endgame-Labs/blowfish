@@ -1571,6 +1571,7 @@ mod warm_start_tests {
                 1024,
                 Duration::from_secs(600),
             )),
+            None,
         )
         .await
         .unwrap();

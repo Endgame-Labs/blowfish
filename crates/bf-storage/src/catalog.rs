@@ -37,7 +37,9 @@ const STORE: &str = "postgres-catalog";
 /// Version of `MIGRATION`. Raise it with every change to the SQL below: a catalog at a lower
 /// version is upgraded at startup, and a server older than its catalog refuses to start.
 /// 2: `bf_abandoned` and `bf_abandon` (reclaiming payloads of rebasable writes).
-const SCHEMA_VERSION: i32 = 2;
+/// 3: `bf_objects_write_id` partial index for `write_id` lookups in `bf_create_next` and
+///    `bf_abandon`.
+const SCHEMA_VERSION: i32 = 3;
 
 const MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS bf_objects (
@@ -50,6 +52,10 @@ CREATE TABLE IF NOT EXISTS bf_objects (
     wal_tombstone boolean,
     PRIMARY KEY (deployment, key)
 );
+
+CREATE INDEX IF NOT EXISTS bf_objects_write_id
+    ON bf_objects (deployment, write_id)
+    WHERE write_id IS NOT NULL;
 
 -- Write IDs whose rebasable payloads were reclaimed uncommitted: they can never commit.
 CREATE TABLE IF NOT EXISTS bf_abandoned (

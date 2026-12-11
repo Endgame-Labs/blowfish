@@ -2274,12 +2274,7 @@ enum Landing {
 /// WAL entries a rebased commit fetches at once while replaying the entries before its slot.
 const REBASE_READ_AHEAD: usize = 16;
 
-async fn land_rebased(
-    wal: &Wal,
-    known: u64,
-    front: &Flight,
-    staged: &bf_wal::Staged,
-) -> Landing {
+async fn land_rebased(wal: &Wal, known: u64, front: &Flight, staged: &bf_wal::Staged) -> Landing {
     match wal.commit_next(known, &front.entry, staged).await {
         Ok(bf_wal::NextCommit::Committed(seq)) => Landing::At(seq),
         Ok(bf_wal::NextCommit::Conflict) => {
@@ -2436,9 +2431,10 @@ async fn commit_front(
                             Ok(())
                         } else if current.seq < front.seq {
                             // Another node committed intervening slots: replay the gap, then this entry.
-                            let gap_res = if front.rebase {
+                            if front.rebase {
+                                let gap_start = current.seq + 1;
                                 let gap =
-                                    replay_gap(wal, store, &mut current, current.seq + 1, front.seq)
+                                    replay_gap(wal, store, &mut current, gap_start, front.seq)
                                         .await;
                                 match gap {
                                     Ok(()) => {
@@ -2458,8 +2454,7 @@ async fn commit_front(
                                 }
                             } else {
                                 catch_up(wal, &mut current, store).await
-                            };
-                            gap_res
+                            }
                         } else {
                             // A strong read or indexing already incorporated this slot.
                             Ok(())
