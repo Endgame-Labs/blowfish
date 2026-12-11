@@ -350,12 +350,148 @@ async fn many_gzip_and_chunked_bodies_read_only_what_the_pool_charges() {
         );
         assert!(read < BODIES * raw.len() / 4, "{name}: read {read} bytes");
         drop(held);
-        for response in timeout(Duration::from_secs(20), all).await.unwrap() {
+        for response in timeout(Duration::from_secs(40), all).await.unwrap() {
             assert_eq!(response.unwrap().status(), StatusCode::OK);
         }
         assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
         assert_eq!(budget.small_pool.available_permits(), budget.pool_capacity);
     }
+}
+
+/// A chunked body that sends one tiny frame every 3 s holds its charge for one lease and no
+/// longer: the pool is whole again after 6 s, and a large write queued behind it proceeds.
+#[tokio::test(start_paused = true)]
+async fn a_slow_chunked_body_returns_the_pool_within_the_lease() {
+    let (app, budget) = server().await;
+    let frames = stream::unfold(0, |sent| async move {
+        if sent >= 10 {
+            return None;
+        }
+        sleep(Duration::from_secs(3)).await;
+        Some((Ok::<_, Infallible>(Bytes::from_static(b" ")), sent + 1))
+    });
+    let slow = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = app
+                .oneshot(write("slow").body(Body::from_stream(frames)).unwrap())
+                .await;
+        }
+    });
+    sleep(Duration::from_secs(1)).await;
+    assert!(budget.large_pool.available_permits() < budget.pool_capacity);
+    let large = tokio::spawn({
+        let app = app.clone();
+        async move {
+            send_write(&app, "large", payload(BUDGET as usize + 1))
+                .await
+                .status()
+        }
+    });
+    let started = TokioInstant::now();
+    assert_eq!(
+        timeout(Duration::from_secs(10), large)
+            .await
+            .unwrap()
+            .unwrap(),
+        StatusCode::OK
+    );
+    assert!(started.elapsed() <= READ_AHEAD_LEASE + Duration::from_secs(1));
+    assert!(!slow.is_finished());
+    assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
+    slow.abort();
+}
+
+/// A body that queues to grow late in its lease keeps its charge until the lease ends, and reads
+/// nothing uncharged before then.
+#[tokio::test(start_paused = true)]
+async fn a_body_waiting_to_grow_keeps_its_charge_until_the_lease_ends() {
+    let (app, budget) = server().await;
+    let held = budget
+        .large_pool
+        .clone()
+        .try_acquire_many_owned(budget.pool_capacity as u32 - 1)
+        .unwrap();
+    let third = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = third.clone();
+    let frames = stream::unfold(0, move |step| {
+        let seen = seen.clone();
+        async move {
+            match step {
+                0 => Some((Ok::<_, Infallible>(Bytes::from_static(b" ")), 1)),
+                1 => {
+                    sleep(Duration::from_secs(4)).await;
+                    Some((Ok(Bytes::from(vec![b' '; 8 * UNIT])), 2))
+                }
+                2 => {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    None
+                }
+                _ => None,
+            }
+        }
+    });
+    let body = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = app
+                .oneshot(write("late").body(Body::from_stream(frames)).unwrap())
+                .await;
+        }
+    });
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        budget.large_pool.available_permits(),
+        0,
+        "the charge is kept"
+    );
+    assert!(
+        !third.load(std::sync::atomic::Ordering::SeqCst),
+        "nothing is read uncharged yet"
+    );
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        budget.large_pool.available_permits(),
+        1,
+        "the lease released the charge"
+    );
+    sleep(Duration::from_secs(1)).await;
+    assert!(third.load(std::sync::atomic::Ordering::SeqCst));
+    drop(held);
+    body.abort();
+}
+
+/// A small gzip body decodes to a few chunks and stays in the small lane, so it never queues
+/// behind big uploads in the large pool.
+#[tokio::test(start_paused = true)]
+async fn a_small_gzip_body_stays_in_the_small_lane() {
+    let (app, budget) = server().await;
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::none());
+    gzip.write_all(&payload(300)).unwrap();
+    gzip.flush().unwrap();
+    let prefix = Ok::<_, Infallible>(Bytes::copy_from_slice(gzip.get_ref()));
+    let body = Body::from_stream(stream::iter([prefix]).chain(stream::pending()));
+    let request = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = app
+                .oneshot(
+                    write("small-gzip")
+                        .header("content-encoding", "gzip")
+                        .header("content-length", "600")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await;
+        }
+    });
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        budget.small_pool.available_permits(),
+        budget.pool_capacity - 1
+    );
+    assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
+    request.abort();
 }
 
 #[tokio::test]

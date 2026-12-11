@@ -26,9 +26,10 @@ const UNIT: usize = 1024;
 /// Bound silence between wire frames, including while decoding gzip uploads.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A sender may hold read-ahead bytes for this long, a tenth of the idle timeout. After that it
-/// gives all of them back and reads on without a charge (a sender that slow adds memory at its
-/// own slow rate), so a slow upload cannot keep a fast one waiting for the idle timeout.
+/// A sender may hold read-ahead bytes for this long, a tenth of the idle timeout, fixed from
+/// admission with no renewal. After that it gives all of them back and reads on without a charge
+/// (a sender that slow adds memory at its own slow rate), so a slow upload cannot keep a fast one
+/// waiting for the idle timeout.
 const READ_AHEAD_LEASE: Duration = Duration::from_secs(6);
 /// The read-ahead pool is an eighth of the write reserve. A pool bigger than a few bodies keeps the
 /// reader far enough ahead of parse and commit, and anything more is memory that waits in RSS.
@@ -72,14 +73,19 @@ pub(crate) struct BodyBudget {
 }
 
 /// The read-ahead bytes one body holds from the moment the server starts polling it until it
-/// holds its reserve. A body never waits for read-ahead bytes while it holds some (it takes its
-/// whole charge before the first poll, and the charge only shrinks), so the pool cannot deadlock.
+/// holds its reserve. The charge never outlives the lease: a fixed `READ_AHEAD_LEASE` from
+/// admission, with no renewal, after which the body gives back everything and reads the rest
+/// uncharged, exactly as on main.
+///
+/// Within the lease a growing body may wait for more of the pool while it keeps what it holds.
+/// Hold-and-wait could deadlock bodies on each other, but every wait ends at the lease, which
+/// releases every charge, so the pool always comes back within one lease.
 struct ReadAhead {
     permit: Option<OwnedSemaphorePermit>,
     pool: Arc<Semaphore>,
-    /// The sender keeps its unread charge until this moment.
+    /// The charge is released at this moment, whatever the body is doing.
     lease_ends: tokio::time::Instant,
-    /// A body with no declared length grows its charge as bytes arrive, when the pool has room.
+    /// A body with no declared length grows its charge as bytes arrive.
     grows: bool,
 }
 
@@ -88,59 +94,72 @@ impl ReadAhead {
         self.permit.as_ref().map_or(0, |p| p.num_permits())
     }
 
-    /// Charge the bytes read so far. A body with no declared decoded length starts with a small
-    /// charge, so its growth is charged here: from the pool if it has room, otherwise the body
-    /// stops reading (the sender is held back) and queues for a fresh charge of the whole size,
-    /// in the large pool. It gives up its old charge first, so two growing bodies cannot wait on
-    /// each other. A body bigger than the pool takes the whole pool and no more.
-    async fn grow_to(&mut self, read: usize, large: &Arc<Semaphore>, capacity: usize) {
-        let need = read.div_ceil(UNIT).min(capacity);
+    /// Give back the whole charge and read the rest uncharged.
+    fn expire(&mut self) {
+        self.permit = None;
+        self.grows = false;
+    }
+
+    /// Release the charge if the lease has run out.
+    fn check_lease(&mut self) {
+        if self.permit.is_some() && tokio::time::Instant::now() >= self.lease_ends {
+            self.expire();
+        }
+    }
+
+    /// Take `units` from `pool` now, or wait for them while keeping the current charge. The wait
+    /// ends at the lease; `None` means the lease ran out.
+    async fn acquire(
+        &mut self,
+        pool: &Arc<Semaphore>,
+        units: usize,
+    ) -> Option<OwnedSemaphorePermit> {
+        if let Ok(permit) = pool.clone().try_acquire_many_owned(units as u32) {
+            return Some(permit);
+        }
+        match timeout_at(
+            self.lease_ends,
+            pool.clone().acquire_many_owned(units as u32),
+        )
+        .await
+        {
+            Ok(permit) => Some(permit.expect("the read-ahead pool is never closed")),
+            Err(_) => None,
+        }
+    }
+
+    /// Charge the bytes read so far, for a body with no declared decoded length. A small-lane body
+    /// grows in the small pool while it fits the lane, then moves to the large pool (taking the
+    /// whole charge there before giving up the small one). A body bigger than the pool takes the
+    /// whole pool and no more.
+    async fn grow_to(&mut self, read: usize, budget: &BodyBudget) {
+        self.check_lease();
+        let need = read.div_ceil(UNIT).min(budget.pool_capacity);
         let held = self.held();
         if !self.grows || self.permit.is_none() || need <= held {
             return;
         }
-        // Growth belongs to the large lane: a small-lane body that outgrows its lane moves over.
-        if Arc::ptr_eq(&self.pool, large)
-            && let Ok(more) = self
-                .pool
-                .clone()
-                .try_acquire_many_owned((need - held) as u32)
-        {
-            if let Some(permit) = self.permit.as_mut() {
-                permit.merge(more);
+        let in_small = Arc::ptr_eq(&self.pool, &budget.small_pool);
+        if in_small && need > budget.small_limit / UNIT {
+            let large = budget.large_pool.clone();
+            match self.acquire(&large, need).await {
+                Some(permit) => {
+                    self.permit = Some(permit);
+                    self.pool = large;
+                }
+                None => self.expire(),
             }
             return;
         }
-        self.permit = None;
-        self.pool = large.clone();
-        // Waiting is bounded by the lease of the bodies ahead; this body's own lease ends the wait.
-        match timeout_at(
-            self.lease_ends,
-            large.clone().acquire_many_owned(need as u32),
-        )
-        .await
-        {
-            Ok(permit) => self.permit = Some(permit.expect("the read-ahead pool is never closed")),
-            Err(_) => self.grows = false,
-        }
-    }
-
-    /// The lease has run out. A body of declared length gives back everything. A decoded body
-    /// keeps the charge for what it has read, which is memory it really holds, because its
-    /// decoded size can far exceed the wire rate that makes it slow.
-    fn expire(&mut self, read: usize) {
-        if self.grows
-            && let Some(permit) = self.permit.as_mut()
-        {
-            let keep = read.div_ceil(UNIT).min(permit.num_permits());
-            if let Some(extra) = permit.split(permit.num_permits() - keep) {
-                drop(extra);
+        let pool = self.pool.clone();
+        match self.acquire(&pool, need - held).await {
+            Some(more) => {
+                if let Some(permit) = self.permit.as_mut() {
+                    permit.merge(more);
+                }
             }
-            self.lease_ends = tokio::time::Instant::now() + READ_AHEAD_LEASE;
-            return;
+            None => self.expire(),
         }
-        self.permit = None;
-        self.grows = false;
     }
 }
 
@@ -242,9 +261,9 @@ impl BodyBudget {
     ) -> Result<(Bytes, usize), HttpError> {
         let declared = exact.unwrap_or_default();
         self.check_size(declared)?;
-        let mut chunk = match next_leased(&mut body, ahead, 0).await? {
+        let mut chunk = match next_leased(&mut body, ahead).await? {
             Some(data) if exact == Some(data.len()) => {
-                if next_leased(&mut body, ahead, data.len()).await?.is_some() {
+                if next_leased(&mut body, ahead).await?.is_some() {
                     return Err(length_mismatch());
                 }
                 let size = data.len();
@@ -257,9 +276,7 @@ impl BodyBudget {
         while let Some(data) = chunk {
             let size = bytes.len().saturating_add(data.len());
             self.check_size(size)?;
-            ahead
-                .grow_to(size, &self.large_pool, self.pool_capacity)
-                .await;
+            ahead.grow_to(size, self).await;
             if let Some(declared) = exact {
                 if size > declared {
                     return Err(length_mismatch());
@@ -270,7 +287,7 @@ impl BodyBudget {
             }
             bytes.extend_from_slice(&data);
             drop(data);
-            chunk = next_leased(&mut body, ahead, bytes.len()).await?;
+            chunk = next_leased(&mut body, ahead).await?;
         }
         if exact.is_some_and(|declared| declared != bytes.len()) {
             return Err(length_mismatch());
@@ -293,19 +310,16 @@ impl BodyBudget {
     }
 }
 
-/// Poll the next chunk, giving up the sender's charge when its lease runs out.
-async fn next_leased(
-    body: &mut Body,
-    ahead: &mut ReadAhead,
-    read: usize,
-) -> Result<Option<Bytes>, HttpError> {
+/// Poll the next chunk, giving up the sender's whole charge when its lease runs out.
+async fn next_leased(body: &mut Body, ahead: &mut ReadAhead) -> Result<Option<Bytes>, HttpError> {
+    ahead.check_lease();
     if ahead.permit.is_none() {
         return next_data(body).await;
     }
     match timeout_at(ahead.lease_ends, next_data(body)).await {
         Ok(data) => data,
         Err(_) => {
-            ahead.expire(read);
+            ahead.expire();
             next_data(body).await
         }
     }

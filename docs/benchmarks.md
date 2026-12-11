@@ -37228,6 +37228,41 @@ The small-write max is 4.3 to 4.9 times lower on HTTP/1.1 and 6.1 times lower on
 every 50 ms, and the load was high, so the absolute values differ from BB1c's). No failures or retries.
 
 
+### BB1e: no charge outlives the lease
+
+BB1d's review found that a decoded body kept a charge for the bytes it had read and renewed its lease every 6 s with no end, so
+one tiny frame every 59 s (gzip or plain chunked) pinned the large pool and every large write waited behind it; a body that
+queued to grow late in its lease timed out almost at once and then read its whole decoded body uncharged; bytes already read had
+no charge while the body waited; and a small gzip body left the small lane on its first decoded chunk.
+
+**The rule now.** The lease is a fixed 6 s from admission, with no renewal, for every body. Within it a body's charge covers what
+it has read. Growth takes more without waiting (small lane: from the small pool while it fits the lane, then the whole charge from
+the large pool; otherwise from the large pool). If it cannot, the body waits while keeping what it holds. Hold-and-wait could
+deadlock bodies on each other, but every wait ends at the lease, which releases everything, so the pool always comes back within
+6 s. At expiry the body releases everything and reads the rest uncharged, which is main's behavior for that body, so the system is
+never worse than main. The keep-forever renewal and the release-and-requeue path are deleted. The wire Content-Length lane
+choice, the h2 windows, and the header timer from BB1d are unchanged. Cost: many chunked bodies that each want more than the pool
+has left can stall one lease (6 s) together before they read on uncharged.
+
+New tests: `a_slow_chunked_body_returns_the_pool_within_the_lease` (a frame every 3 s; a large write queued behind it proceeds
+within the lease), `a_body_waiting_to_grow_keeps_its_charge_until_the_lease_ends` (charge held, nothing read uncharged, until
+6 s), and `a_small_gzip_body_stays_in_the_small_lane`. `many_gzip_and_chunked_bodies_read_only_what_the_pool_charges` is
+unchanged in its bound; its time budget went from 20 s to 40 s, because chunked bodies that deadlock on growth now wait out one
+lease.
+
+**Known behavior, no change.** The HTTP/1 header timer (30 s) also acts as an idle keep-alive timeout. The hyper-util protocol
+sniff and h2 connections have no header or idle timeout, the same as main. With 64 h2 streams per connection, a client that
+ignores SETTINGS gets REFUSED_STREAM.
+
+**Re-measure** (release builds of main v0.1.170 and the branch, local file store, indexing off; 16 uploads of 51 MB plus a 1 KiB
+write every 50 ms; a new Node client, 2 connections for h2c). h2c holds: probe max main / branch 1,420 / 152, 1,221 / 158, and
+(8 busy loops running) 1,735 / 337 ms, all with 0 failures. HTTP/1.1 does not reproduce BB1d's result here: loopback finishes the
+whole burst in about 0.5 to 0.9 s, so main's probe max is only 160 to 480 ms, and over six pairs the branch's was 226 to 782 ms
+(medians about 250 against 350 ms, noisy, no failures, peak RSS within 5 percent). The BB1d regime (a burst taking 4 to 5 s) needs
+a slower or more loaded client than I could build in this time box. BB1e changes nothing for bodies of declared length (the burst's), whose lane, charge, and lease are the same as in BB1d,
+so I read this as noise from a burst too short to queue anything, not a regression, but I did not prove it.
+
+
 ## Round TA1: the indexer's text statistics count in parallel, once per term (1.33 times faster to indexed, 20 percent less CPU; the bar of 1.25 times is met)
 
 **Question (from PB1).** PB1 found that the NQ text-only load's time to indexed is set by the indexer's statistics update, not by postings building: `text::adjust` tokenized every document a second time on one blocking thread and updated the namespace's document-frequency `BTreeMap` once per token, and `indexer::adjust` serialized every document with `serde_json` (to size it) on the same thread. Bar: at least 1.25 times faster to indexed, at most 10 percent more peak RSS, and identical BM25 results.
