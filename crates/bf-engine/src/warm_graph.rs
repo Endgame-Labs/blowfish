@@ -3476,23 +3476,25 @@ impl Drop for ScratchLoan<'_> {
 /// Rows kept by SQ8 distance for the exact rerank of a filtered scan or walk, for `k` wanted rows: one and a
 /// half times `k`, the shortlist Round G8 found no recall beyond (see [`plan`]), and no fewer than
 /// that for the largest page the walk serves. Round QF1 measured NB1 (1,000,000 rows, 1,024
-/// dimensions) at 15 against the 30 it was: recall@10 identical to four places (0.9998 on `bucket < 50`,
-/// 1.0000 on `bucket < 10`, 0.9984 on `lang = de`), and the exact rerank (a cache lookup, a read,
-/// and a checksum per row) fell by half.
+/// dimensions) at 15 against the 30 it was, on one graph with main: recall@10 identical to four places
+/// on every filter (0.9998 on `bucket < 50`, 1.0000 on `bucket < 10`, 0.9982 on `lang = de`, 0.9966 on
+/// `len_bucket < 50`), and recall@100 identical (the shortlist is 150 at `k` 100, 300 before). The exact
+/// rerank (a cache lookup, a read, and a checksum per row) fell by half.
 fn filtered_shortlist(k: usize) -> usize {
     (k * 3).div_ceil(2).max(WALK_MAX_K * 3 / 2)
 }
-/// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan: 100 per wanted row, and no
-/// fewer than for the largest page the walk serves. Round G15 measured full NQ (2.68M rows): for
-/// `k` 10 a screen of 5,000 rows keeps recall@10 at 1.000 for filters from 0.5 to 20 percent of the
-/// rows, and 1,000 to 2,000 lose 0.002 to 0.003. Round F3 measured NB1 at 2,000: 0.9998 to 1.000.
-/// Round QF1 measured NB1 at 1,000 (the 1,000 base of the earlier rule gone, 100 rows per wanted
-/// row left): recall@10 0.9994 on `bucket < 50` and 0.9998 on `bucket < 10` (from 0.9998 and 1.0000),
-/// and the SQ8 rescore of 1,000 fewer rows is a tenth of a 5 percent scan's cycles.
+/// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan, beyond 100 per wanted row.
+/// Round G15 measured full NQ (2.68M rows): for `k` 10 a screen of 5,000 rows keeps recall@10 at
+/// 1.000 for filters from 0.5 to 20 percent of the rows, where 1,000 to 2,000 lose 0.002 to 0.003.
+/// Round F3 measured NB1 (1M rows, 1,024 dimensions) at 1,000 (a screen of 2,000 at `k` 10): recall@10
+/// 0.9998 to 1.000 on `bucket < 50`, `bucket < 10`, and `lang = de and bucket < 50` (1.000 at 5,000), and
+/// 0.998 to 0.999 on `lang = de` (0.999). Round QF1b tried 100 rows per wanted row (1,000 at `k` 10) on
+/// one graph: 1.15 times the q/s on the two bucket filters, but recall@10 fell 0.0004 and 0.0002 there
+/// and 0.0020 on `lang = de` (0.9982 to 0.9962), so the screen stays at 2,000 for `k` 10.
+const SCAN_SCREEN_BASE: usize = 1000;
 fn scan_screen(k: usize) -> usize {
-    SCAN_SCREEN_PER_ROW * k.max(WALK_MAX_K)
+    SCAN_SCREEN_BASE + 100 * k
 }
-const SCAN_SCREEN_PER_ROW: usize = 100;
 /// The most allowed rows a filtered query scans, as a share of the graph's rows (1 in
 /// `SCAN_SHARE`, 12.5%). The scan screens each allowed row's 128-byte one-bit code, rescores the
 /// best few thousand with SQ8, and reranks the best few exactly. While few queries are in flight
