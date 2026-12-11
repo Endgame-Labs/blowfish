@@ -37017,3 +37017,28 @@ TA1 alone is **1.33 times** faster to indexed, with 20 percent fewer CPU-seconds
 **Hybrid load (vectors plus text), once each.** Time to indexed is set by the 1,024-d vector upload (about 147 to 152 s of the load), so TA1 alone is within noise of main: main 159.3 s, 630 CPU-s, 3,866 MB, 4.11e12 instructions; TA1 163.8 s, 589 CPU-s, 3,823 MB, 3.87e12; stack 97.3 s, 514 CPU-s, 3,807 MB, 3.50e12. No regression.
 
 **Verdict.** The bar is met (1.33 against 1.25 times, RSS down, results identical), so the TA1 change ships. The stack with PB1's builder is a further 1.97 times on this load; I did not include that patch in the commit. Cost: one `m7gd.2xlarge` for about 0.8 hours (about 0.5 dollars), terminated, with its key pair, security group, and volumes deleted.
+
+## Round PB2: the parallel-by-term postings builder lands on top of TA1 (1.99 times faster to indexed; the bar of 1.5 times is met)
+
+**Question.** PB1's builder cut load CPU by 20 percent but not wall time, because the serial text statistics were the critical path. TA1 fixed the statistics and moved the critical path onto the serial postings builds, and measured the two stacked at 2.62 times. PB2 turns the prototype into production code. Bar: at least 1.5 times faster to indexed than main (which includes TA1), at most 10 percent more peak RSS, and identical segments and results.
+
+**Change.** `SegmentBuilder::add_documents` takes a batch of analyzed documents (`None` is a missing field). Each document's tokens are sorted by `(term hash, term, element, position)` on the rayon pool, so a term's occurrences are contiguous and its positions ascend. Then one task per hash shard appends the documents' postings to its own map in row order, in parallel. A term never spans two shards. The shards merge into the term-ordered map when `finish` runs, so the encoder is untouched. `add_document` is a batch of one, so there is one implementation, and `build_text` in `bf-engine` feeds each tokenized chunk to `add_documents`. The shard count is the rayon pool's thread count, read when the first batch arrives (one shard per thread keeps every thread busy in the append phase), so no setting was added. No format change.
+
+**Tests.** A test keeps the old one-ordered-map builder as an oracle and checks identical bytes for 0 to 2,500 generated rows with and without positions (one batch, uneven batches, and one document at a time), for 1, 2, 3, and 7 threads, and for 1,500 rows of real analysis (stemming, accent folding, string arrays with several elements, Unicode text, empty and missing fields, and a few terms in nearly every row).
+
+**Setup.** An `m7gd.2xlarge` (8 Graviton3 cores, 32 GB, local NVMe; on-demand, about 0.4 hours), Ubuntu 24.04. Main (`git archive` of the parent commit, v0.1.168 with TA1) and the PB2 commit were built on the instance and copied right after each build. `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity) against a release server on a local file store, one run at a time, interleaved, three pairs. "Indexed" is the namespace metadata's `index.status` reading `up-to-date`. CPU is the server's user plus system time, and instructions come from `perf stat -p`.
+
+| Arm | Indexed (s) | CPU-s | Instructions (1e12) | Peak RSS (MB) |
+|---|---:|---:|---:|---:|
+| main | 84.1, 85.1, 84.0 (mean 84.4) | 284.0, 286.2, 284.6 (284.9) | 1.56, 1.56, 1.56 | 5,299, 5,292, 5,288 |
+| PB2 | 42.3, 42.3, 42.3 (mean 42.3) | 196.6, 194.1, 192.2 (194.3) | 1.07, 1.07, 1.07 | 5,163, 5,145, 5,136 |
+
+PB2 is **1.99 times** faster to indexed, with 32 percent fewer CPU-seconds, 31 percent fewer instructions, and 3 percent less peak RSS. The load phase itself is slower while indexing runs beside it (14.0 s against 8.6 s) because the builder now uses every core, but the namespace is indexed in half the time.
+
+**Identical results.** 300 NQ test queries, each as a two-field `Sum` of BM25, a `text`-only BM25, and a `title`-only BM25 (limit 20, 18,000 rows): the SHA-256 of the ordered ids and scores is the same for main and PB2 (`636f50ae...b3c2`), on the stores each built.
+
+**Hybrid load (vectors plus text), once each.** main 166.2 s indexed, 588 CPU-s, 3,874 MB; PB2 98.4 s, 514 CPU-s, 3,749 MB (1.69 times faster).
+
+**Verdict.** The bar is met (1.99 against 1.5 times, RSS down, results identical), so the builder ships. Cost: one `m7gd.2xlarge` for about 0.4 hours (about 0.3 dollars), terminated, with its key pair, security group, and volumes deleted and verified.
+
+**PB2b: review fixes.** The term hash is now seeded randomly per builder (for both shard choice and the shard maps), so a writer cannot craft words that collide on purpose; output bytes never depended on the hash, so they are unchanged. `finish` now merges the shards into one pre-sized sorted `Vec` instead of collecting into a `BTreeMap` (no unsized `flatten().collect()` growth and no sort scratch on top). New tests: a seeded random loop over 24 seeds against the oracle on dedicated pools of 1, 2, 3, and 7 threads with positions on and off, and a test-only degenerate hasher (every term hashes to 0: one hot shard, fully colliding maps) that is still byte-identical. CPU on a 60,000-document synthetic Zipf build (6 interleaved pairs, user plus system seconds): seeded 3.91 against fixed-seed 3.97, so no regression (the 3 percent bar is met; `perf` is not installed here, so this is CPU time rather than instructions).

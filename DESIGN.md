@@ -391,7 +391,7 @@ most of the relevant ecosystem (tantivy, the object_store crate, SlateDB, and La
 | Cache | `foyer` | Hybrid memory and disk; used by SlateDB and RisingWave |
 | Bitmaps | `roaring` | |
 | Text analysis | `tantivy` (tokenizers and `Bm25Weight` only), `rust-stemmers` | |
-| Postings | `bitpacking`, `fst` | |
+| Postings | `bitpacking`, `fst`, `rayon` | `bf-text` now uses rayon's global pool to build postings in parallel: one hash shard per pool thread, a random per-builder term-hash seed, and bytes that never depend on the thread count |
 | Vectors | blowfish's own IVF and RaBitQ; `numkong`, `half` | No off-the-shelf crate does object-storage IVF the way blowfish needs. `lance-index` and `rabitq-rs` are references |
 | Columns | Custom Arrow-style layouts (maybe `arrow-buffer`) | Full Parquet costs more round trips than I want |
 | Observability | `tracing`, Prometheus metrics | |

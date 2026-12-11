@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.170] - 2026-12-10
+
 ### Fixed
 
 - Fuzzy, regex, and glob filters no longer decode their trigram index again on every query once the index is large (at 40,000 passages of 600 bytes on a 1.6 GiB decoded cache). The decoded index was charged to the decoded-value cache at 16 times its file size, but the file is JSON (each bitmap byte is written as a number), so the decoded index is only about 0.4 of the file: at 40,000 passages of 600 bytes the charge was 2.5 GB for 62 MB of heap, over the cache's general budget, so every query paid a full decode (about 1 second, even with zero candidates). It is now charged at its resident size, measured against the allocator (within 0.9 to 1.05 times what the allocator reports, tested for an ordinary index and for rare trigrams scattered across many containers), and a warm zero-candidate query takes 0.1 to 0.7 ms at 40,000 and 150,000 rows instead of 1.0 to 1.9 s and 3.6 to 4.0 s. A cold decode is also about twice as fast, because bitmap byte arrays are parsed directly instead of one serde element at a time. Results are identical, and the index format is unchanged. No setting. Round TG1 in [docs/benchmarks.md](docs/benchmarks.md).
@@ -12,6 +14,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 ### Changed
 
 - The indexer's text statistics update is 1.33 times faster to indexed on the NQ text-only load (107.8 to 81.3 s on an `m7gd.2xlarge`), with 20 percent fewer CPU-seconds and the same BM25 results. It used to tokenize every document again on one thread and update the per-term document-frequency map once per token, and size each document with `serde_json` on the same thread. Now documents are tokenized once on the thread pool, each task counts its own terms, the counts merge pairwise, and the namespace's map is updated once per distinct term. The statistics are identical to the old per-document function (an oracle test). No format change, no setting. Round TA1 in [docs/benchmarks.md](docs/benchmarks.md).
+- Text segments build their postings in parallel by term: the NQ text-only load is 2.0 times faster to indexed (84.4 to 42.3 s on an `m7gd.2xlarge`, on top of the statistics change above), with 31 percent fewer CPU-seconds, 3 percent less peak RSS, and identical BM25 results. The segment builder used to insert every token into one ordered map on one thread. Now each document's tokens are grouped by term on the rayon pool, each hash shard (one per pool thread, and a term never spans two) appends its terms' postings in row order in parallel, and the shards merge into term order when the segment is finished. The segment bytes do not depend on the shard or thread count, so there is no format change and no setting. The hybrid load is 1.7 times faster to indexed (166 to 98 s).
 
 ## [0.1.169] - 2026-12-10
 
@@ -1233,7 +1236,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.169...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.170...HEAD
+[0.1.170]: https://github.com/endgame-labs/blowfish/compare/v0.1.169...v0.1.170
 [0.1.169]: https://github.com/endgame-labs/blowfish/compare/v0.1.168...v0.1.169
 [0.1.168]: https://github.com/endgame-labs/blowfish/compare/v0.1.167...v0.1.168
 [0.1.167]: https://github.com/endgame-labs/blowfish/compare/v0.1.166...v0.1.167
