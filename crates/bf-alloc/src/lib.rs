@@ -220,6 +220,7 @@ pub fn committed_bytes() -> Option<u64> {
 
 /// Whether a cgroup with this `memory.max` (`None` for `max` or unreadable) bounds this process
 /// alone, so its `memory.stat` is the process's own accounting.
+#[cfg(any(target_os = "linux", test))]
 fn cgroup_is_limited(limit: Option<u64>, host: u64) -> bool {
     limit.is_some_and(|l| l <= host)
 }
