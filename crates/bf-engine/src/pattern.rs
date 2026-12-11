@@ -503,11 +503,10 @@ impl Trigrams {
         let got = self.resolve(store, &wanted).await?;
         self.compute(f, live, &mut |side, gram| {
             let at = self.locate(side, gram)?;
-            let rows = got.get(&at.keep)?;
-            match at.less {
-                Some(less) => Some(Arc::new(&**rows - &**got.get(&less)?)),
-                None => Some(rows.clone()),
-            }
+            Some(Posting {
+                keep: got.get(&at.keep)?.clone(),
+                less: at.less.and_then(|less| got.get(&less).cloned()),
+            })
         })
     }
     fn compute(
@@ -563,7 +562,7 @@ impl Trigrams {
         let mut counts = BTreeMap::<u32, usize>::new();
         for gram in grams {
             if let Some(rows) = postings(side, &gram) {
-                for row in &*rows & live {
+                for row in rows.within(live) {
                     *counts.entry(row).or_default() += 1;
                 }
             }
@@ -575,7 +574,30 @@ impl Trigrams {
     }
 }
 /// Looks up a trigram's bitmap in one of the two maps.
-type Postings<'a> = dyn FnMut(Side, &str) -> Option<Arc<RoaringBitmap>> + 'a;
+type Postings<'a> = dyn FnMut(Side, &str) -> Option<Posting> + 'a;
+/// One trigram's rows: those of `keep`, less those of `less`. Applied to the rows a query still
+/// holds, which are fewer than the postings, so the difference is never built.
+struct Posting {
+    keep: Arc<RoaringBitmap>,
+    less: Option<Arc<RoaringBitmap>>,
+}
+impl Posting {
+    /// The rows of `live` with this trigram.
+    fn within(&self, live: &RoaringBitmap) -> RoaringBitmap {
+        let mut rows = &*self.keep & live;
+        if let Some(less) = &self.less {
+            rows -= &**less;
+        }
+        rows
+    }
+    /// Drops the rows of `rows` without this trigram.
+    fn narrow(&self, rows: &mut RoaringBitmap) {
+        *rows &= &*self.keep;
+        if let Some(less) = &self.less {
+            *rows -= &**less;
+        }
+    }
+}
 impl TrigramFile {
     /// The stored bytes: [`MAGIC_SHARED`], then the sensitive map (only the trigrams with a
     /// [`plain`] trigrams as differences, as [`TrigramFile::build`] makes it) and the folded map, each as
@@ -740,7 +762,7 @@ fn regex_candidates(
             let mut rows = live.clone();
             for gram in grams(&text) {
                 match postings(Side::Sensitive, &gram) {
-                    Some(bitmap) => rows &= &*bitmap,
+                    Some(posting) => posting.narrow(&mut rows),
                     None => rows.clear(),
                 }
             }
