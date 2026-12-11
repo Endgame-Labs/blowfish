@@ -420,16 +420,22 @@ impl Engine {
             let spill = spill.clone();
             let spill_offsets = spill_offsets.clone();
             move |g: u32| {
-                use std::os::fd::AsRawFd;
-                // SAFETY: the descriptor is open for the file's life, and the call only advises.
-                unsafe {
-                    libc::posix_fadvise(
-                        spill.as_raw_fd(),
-                        (u64::from(spill_offsets[g as usize]) * width as u64) as libc::off_t,
-                        width as libc::off_t,
-                        libc::POSIX_FADV_WILLNEED,
-                    );
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: the descriptor is open for the file's life, and the call only
+                    // advises; a failure leaves the ordinary read to fetch the page.
+                    unsafe {
+                        libc::posix_fadvise(
+                            spill.as_raw_fd(),
+                            (u64::from(spill_offsets[g as usize]) * width as u64) as libc::off_t,
+                            width as libc::off_t,
+                            libc::POSIX_FADV_WILLNEED,
+                        );
+                    }
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (&spill, &spill_offsets, g);
             }
         };
         let reused = match &target.coarse {

@@ -91,6 +91,7 @@ fn replay_leaf_assignment() {
         |g: u32, buf: &mut Vec<u8>| read_flat_row(&file, offsets[g as usize], dims, half, buf);
     let advice = std::env::var_os("LA1_WARM").is_some();
     let warm = |g: u32| {
+        #[cfg(target_os = "linux")]
         if advice {
             use std::os::fd::AsRawFd;
             let width = (dims * if half { 2 } else { 4 }) as u64;
@@ -104,6 +105,8 @@ fn replay_leaf_assignment() {
                 );
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (advice, g);
     };
     let threads = std::env::var("RR4_THREADS")
         .unwrap_or_else(|_| "4".into())
