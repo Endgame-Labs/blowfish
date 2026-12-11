@@ -4,6 +4,13 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.171] - 2026-12-10
+
+### Added
+
+- Google Cloud Storage buckets work natively as `gs://bucket/prefix` (PR #5). Create-only writes map to GCS generation preconditions, so the startup probe finds conditional writes and several writers are safe. Credentials follow the `GOOGLE_*` variables, then application default credentials, then the metadata server; `storage.endpoint` selects an emulator. See SPEC decision 34.
+- An experimental, opt-in Postgres metadata catalog (`storage.catalog_url`, off by default) for multi-writer deployments (PR #6). Metadata keys (WAL commit records, manifests, leases, and settings) live in one Postgres table while data stays in the bucket, and unconditional upserts that keep the schema commit at the next free slot instead of racing for it. Object-storage-only mode remains the default, with no database dependency. See SPEC decision 35 and `docs/design/postgres-catalog.md`.
+
 ### Fixed
 
 - A multi-query weight sweep over a BM25 clause (the same text clause with different boosts) no longer hangs. Its subqueries share scored text windows with a cap on how many segments hold them at once, and a slow subquery could wait forever for a slot held by segments only it could release. Waiters now re-check for a share a sibling has already created, so the sweep always advances, and sharing still happens on a single-segment namespace.
@@ -1246,7 +1253,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.170...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.171...HEAD
+[0.1.171]: https://github.com/endgame-labs/blowfish/compare/v0.1.170...v0.1.171
 [0.1.170]: https://github.com/endgame-labs/blowfish/compare/v0.1.169...v0.1.170
 [0.1.169]: https://github.com/endgame-labs/blowfish/compare/v0.1.168...v0.1.169
 [0.1.168]: https://github.com/endgame-labs/blowfish/compare/v0.1.167...v0.1.168
