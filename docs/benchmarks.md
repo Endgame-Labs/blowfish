@@ -37814,7 +37814,7 @@ The process sits on a plateau for the first 70 to 90 s of the recluster and adds
 | **The slab phase** | **+0.3 to 0.6 GiB** | packed rows read from the spill about 260 MB, the laid-out blob and the container copy 210 to 420 MB, over 2 to 3 slabs of about 50,000 rows |
 
 - **What the 0.4 to 0.9 GiB rise over the write peak is.** It is the slab phase (measured as the peak over the plateau just before:
-  +0.46, +0.57, +0.45, +0.44, and +0.43 GiB in five main runs) on top of a plateau that is mostly budgeted caches. The recluster's
+  +0.46, +0.57, +0.38, +0.44, and +0.43 GiB in five main runs) on top of a plateau that is mostly budgeted caches. The recluster's
   assignment stages hold almost nothing.
 - **Whether the slab budget is accurate.** It is conservative, not short. `available` is the limit minus the caches at their caps,
   and gives 132,678 rows at 12,000 bytes, a 1.59 GB budget. Slabs are about 50,000 rows (32 cells, 1.6M rows), so the build
