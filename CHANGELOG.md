@@ -8,6 +8,16 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - The trigram index behind fuzzy, regex, and glob filters is stored in binary, so it is 67 to 68 percent smaller (154.6 to 50.8 MB at 40,000 passages of 600 bytes, 512 to 163.5 MB at 150,000) and the first such query on a segment is 2.9 to 3.3 times faster (229 to 72 ms at 40,000 rows, 754 to 259 ms at 150,000), with the harness's peak RSS 43 to 45 percent lower. The file was the JSON of two maps with every Roaring bitmap written as decimal numbers; it is now a sorted key table with offsets and each bitmap in Roaring's portable serialization, read lazily and in one object as before. Warm queries and answers are unchanged (the same candidates from both forms on 14 pattern filters). New segments are written in binary, and segments written by older releases stay readable until compaction or recluster rewrites them. No setting. **Format note:** the bucket format marker does not change, but v0.1.174 and older cannot read a binary trigram index (they refuse it with a corrupt-index error on the first fuzzy, regex, or glob query), so after this release writes to a bucket, do not go back to an older binary. Round TB1 in [docs/benchmarks.md](docs/benchmarks.md).
 
+## [0.1.175] - 2026-12-11
+
+### Changed
+
+- Filtered vector queries on the warm graph are 1.05 to 1.14 times faster at 16 clients on 1,000,000 multilingual 1,024-dimension rows, with recall@10 identical to the previous release on every filter (one `m7gd.2xlarge`, one server and one graph, three alternating 24,000-request passes per arm): `bucket < 50` 4,630 to 5,297 q/s (1.14 times), `bucket < 10` 6,929 to 7,659 (1.11), `lang = de` 2,222 to 2,429 (1.09), `len_bucket < 50` 2,146 to 2,252 (1.05). Unfiltered queries run the same code (1.01 times, within noise). Recall@100 on the same filters, and filtered recall@10 on warm NQ (2.68 million rows, filters of 50, 25, and 5 percent), are identical. Two changes, neither of which changes a format or a setting:
+  - A filtered scan's and a filtered walk's exact-rerank shortlist is twice `k` (20 at `k` 10, was 30), which cuts the exact rerank by a third.
+  - The scan picks the rows to rescore in one pass over the Hamming distances instead of three, with the same rows and ties (the existing chunk, packing, and tie tests pass unchanged).
+
+  Round QF1 in [docs/benchmarks.md](docs/benchmarks.md), which also reports that main v0.1.173 already runs 1.12 to 1.43 times Qdrant 1.20's rate at its first recall@10 of 0.95 on all four filters (1.72 to 2.91 times at 0.99), and what the walk-beam, scan-screen, and allowed-only-walk leads that did not ship did.
+
 ## [0.1.174] - 2026-12-11
 
 ### Fixed
@@ -1283,7 +1293,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.174...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.175...HEAD
+[0.1.175]: https://github.com/endgame-labs/blowfish/compare/v0.1.174...v0.1.175
 [0.1.174]: https://github.com/endgame-labs/blowfish/compare/v0.1.173...v0.1.174
 [0.1.173]: https://github.com/endgame-labs/blowfish/compare/v0.1.172...v0.1.173
 [0.1.172]: https://github.com/endgame-labs/blowfish/compare/v0.1.171...v0.1.172
