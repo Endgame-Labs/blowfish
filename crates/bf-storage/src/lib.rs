@@ -363,6 +363,11 @@ impl Storage {
                         .map_err(|_| Error::Config("invalid S3 prefix"))?,
                 )
             }
+            "gs" => {
+                let (b, prefix, gcs_ns) = gcs_builder(&url, config)?;
+                namespace = gcs_ns;
+                (Arc::new(b.build()?), prefix)
+            }
             "memory" => {
                 // Each open creates a different ephemeral backend, even with the same URL.
                 namespace = format!("memory:{}", Uuid::new_v4());
@@ -373,7 +378,7 @@ impl Storage {
             }
             _ => {
                 return Err(Error::Config(
-                    "supported storage schemes are file, s3, and memory",
+                    "supported storage schemes are file, s3, gs, and memory",
                 ));
             }
         };
@@ -383,7 +388,7 @@ impl Storage {
         }
         let mapped_reads = local.is_some();
         // The pool starts warming as soon as the backend exists (see `from_backend_with_local`).
-        let warm = (url.scheme() == "s3").then(|| {
+        let warm = matches!(url.scheme(), "s3" | "gs").then(|| {
             let fixed = std::env::var("BF_WARM_CONNECTIONS")
                 .ok()
                 .and_then(|v| v.parse().ok());
@@ -1563,4 +1568,90 @@ mod multipart_abort_tests {
         wait_for(&aborts).await;
         assert_eq!(aborts.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn gcs_config_validation_and_cache_identity() {
+        let cfg = |u: &str| StorageConfig {
+            url: u.into(),
+            ..StorageConfig::default()
+        };
+
+        let missing_bucket = cfg("gs://");
+        let url = url::Url::parse(&missing_bucket.url).unwrap();
+        assert!(matches!(
+            gcs_builder(&url, &missing_bucket),
+            Err(Error::Config(msg)) if msg.contains("bucket")
+        ));
+
+        let mut with_region = cfg("gs://my-bucket/prefix");
+        with_region.region = Some("us-central1".into());
+        let url = url::Url::parse(&with_region.url).unwrap();
+        assert!(matches!(
+            gcs_builder(&url, &with_region),
+            Err(Error::Config(msg)) if msg.contains("S3 only")
+        ));
+
+        let mut with_profile = cfg("gs://my-bucket/prefix");
+        with_profile.profile = Some("dev".into());
+        let url = url::Url::parse(&with_profile.url).unwrap();
+        assert!(matches!(
+            gcs_builder(&url, &with_profile),
+            Err(Error::Config(msg)) if msg.contains("S3 only")
+        ));
+
+        let plain = cfg("gs://my-bucket/prefix");
+        let (_, prefix, ns_plain) =
+            gcs_builder(&url::Url::parse(&plain.url).unwrap(), &plain).unwrap();
+        assert_eq!(prefix.as_ref(), "prefix");
+
+        let mut with_endpoint = cfg("gs://my-bucket/prefix");
+        with_endpoint.endpoint = Some("http://127.0.0.1:4443/".into());
+        let (_, _, ns_endpoint) = gcs_builder(
+            &url::Url::parse(&with_endpoint.url).unwrap(),
+            &with_endpoint,
+        )
+        .unwrap();
+        assert_ne!(ns_plain, ns_endpoint);
+        assert!(ns_endpoint.contains("http://127.0.0.1:4443"));
+        assert!(!ns_endpoint.contains("http://127.0.0.1:4443/"));
+    }
+}
+
+fn gcs_builder(
+    url: &url::Url,
+    config: &StorageConfig,
+) -> Result<(object_store::gcp::GoogleCloudStorageBuilder, Path, String), Error> {
+    let bucket = url
+        .host_str()
+        .filter(|b| !b.is_empty())
+        .ok_or(Error::Config("GCS URL needs a bucket"))?;
+    if config.region.is_some() || config.profile.is_some() {
+        return Err(Error::Config(
+            "storage region and profile apply to S3 only; GCS takes credentials from GOOGLE_APPLICATION_CREDENTIALS, gcloud's application default credentials, or the instance's service account",
+        ));
+    }
+    // Credentials, in order: GOOGLE_SERVICE_ACCOUNT (a key file), GOOGLE_SERVICE_ACCOUNT_KEY,
+    // GOOGLE_APPLICATION_CREDENTIALS or gcloud's application default credentials, then
+    // the metadata server. Conditional creates use `ifGenerationMatch=0`.
+    use object_store::gcp::GoogleConfigKey;
+    // Set single client options on top of the environment's (GOOGLE_PROXY_URL,
+    // GOOGLE_TIMEOUT, ...) instead of replacing them. As for S3, keep idle connections
+    // for ten minutes.
+    let mut b = object_store::gcp::GoogleCloudStorageBuilder::from_env()
+        .with_bucket_name(bucket)
+        .with_config(
+            GoogleConfigKey::Client(object_store::ClientConfigKey::PoolIdleTimeout),
+            "600s",
+        );
+    // An emulator such as fake-gcs-server (with GOOGLE_SKIP_SIGNATURE=true).
+    if let Some(endpoint) = &config.endpoint {
+        b = b.with_base_url(endpoint.trim_end_matches('/'));
+    }
+    // The base URL may also come from GOOGLE_BASE_URL: key the cache by the one in use.
+    let namespace =
+        serde_json::to_string(&(&config.url, b.get_config_value(&GoogleConfigKey::BaseUrl)))
+            .expect("cache identity serializes");
+    let prefix =
+        Path::from_url_path(url.path()).map_err(|_| Error::Config("invalid GCS prefix"))?;
+    Ok((b, prefix, namespace))
 }

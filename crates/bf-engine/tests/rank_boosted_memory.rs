@@ -45,3 +45,32 @@ async fn weight_sweep_score_memory_stays_bounded_over_many_segments() {
     eprintln!("peak shared score bytes: {peak}");
     assert!(peak < 200_000, "peak {peak} bytes");
 }
+
+/// A weight sweep shares its text scores even when the namespace has a single segment, so
+/// sharing never depends on fanning out across segments.
+#[tokio::test]
+async fn single_segment_sweep_still_shares() {
+    let e = node().await;
+    let body = json!({"upsert_rows": batch_with(0..3000, varied),
+        "schema": {"text":{"type":"string","full_text_search":true},
+            "m":{"type":"uint","filterable":false}}});
+    write(&e, body).await;
+    e.index_namespace("t", true).await.unwrap();
+    let sub = |w: f64| {
+        json!({"rank_by": ["Sum", [clause("w1 w2 w3"), ["Product", w, ["Attribute", "m"]]]],
+            "top_k": 10})
+    };
+    let request: bf_types::QueryRequest =
+        serde_json::from_value(json!({"queries": [sub(0.05), sub(0.5), sub(5.0), sub(40.0)]}))
+            .unwrap();
+    let (before, reused) = (
+        bf_engine::shared_score_bytes(),
+        bf_engine::boost_outcomes().reused,
+    );
+    e.query("t", request).await.unwrap();
+    assert!(
+        bf_engine::boost_outcomes().reused > reused,
+        "the sweep must share on one segment"
+    );
+    assert_eq!(bf_engine::shared_score_bytes(), before);
+}

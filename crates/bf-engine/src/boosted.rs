@@ -44,9 +44,19 @@ use std::{
 pub(crate) struct TextShare {
     me: std::sync::Weak<TextShare>,
     segments: Mutex<HashMap<String, Arc<SegmentShare>>>,
-    /// How many subqueries share each clause-and-filters key, and the semaphore capping how many
-    /// segments of that sweep may hold shared score blocks at once.
-    users: HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>,
+    /// Per clause-and-filters sweep state (subquery count, in-flight cap, and wakeup notifier).
+    users: HashMap<String, Arc<Sweep>>,
+}
+/// Coordination state for one clause-and-filters weight sweep.
+struct Sweep {
+    /// Subqueries participating in this sweep.
+    users: usize,
+    /// Maximum segments of this sweep that may hold shared score blocks at once.
+    max_in_flight: usize,
+    /// Segments of this sweep currently open in `TextShare::segments` (guarded by `segments`).
+    in_flight: std::sync::atomic::AtomicUsize,
+    /// Woken whenever a segment of this sweep is inserted into or removed from `segments`.
+    changed: tokio::sync::Notify,
 }
 /// The scores of one scored window (`f32` bits by row; 0 for a row that does not match).
 type Block = Arc<ScoreBlock>;
@@ -86,11 +96,10 @@ type Blocks = Vec<Option<Block>>;
 /// One segment's shared text work.
 pub(crate) struct SegmentShare {
     parent: std::sync::Weak<TextShare>,
+    sweep: Arc<Sweep>,
     key: String,
     /// Subqueries that have not yet finished this segment.
     remaining: std::sync::atomic::AtomicUsize,
-    /// Held until every subquery finishes this segment (dropped after clearing `scored`).
-    permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     bounds: tokio::sync::OnceCell<Arc<Vec<f64>>>,
     /// Every window scored so far.
     scored: tokio::sync::Mutex<Blocks>,
@@ -104,24 +113,26 @@ pub(crate) struct SegmentLease(Arc<SegmentShare>);
 impl Drop for SegmentLease {
     fn drop(&mut self) {
         let share = &self.0;
-        let left = share
-            .remaining
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                Some(n.saturating_sub(1))
-            })
-            .unwrap_or(1);
-        if left <= 1 {
-            if let Some(parent) = share.parent.upgrade() {
-                parent
-                    .segments
-                    .lock()
-                    .expect("text share lock")
-                    .remove(&share.key);
-            }
+        let left = share.remaining.fetch_sub(1, Ordering::AcqRel);
+        if left == 1 {
             if let Ok(mut scored) = share.scored.try_lock() {
                 *scored = Vec::new();
             }
-            share.permit.lock().expect("text share permit lock").take();
+            if let Some(parent) = share.parent.upgrade() {
+                let mut segments = parent
+                    .segments
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if segments.remove(&share.key).is_some() {
+                    let active = share.sweep.in_flight.load(Ordering::Relaxed);
+                    share
+                        .sweep
+                        .in_flight
+                        .store(active.saturating_sub(1), Ordering::Relaxed);
+                    drop(segments);
+                    share.sweep.changed.notify_waiters();
+                }
+            }
         }
     }
 }
@@ -145,10 +156,20 @@ impl TextShare {
             *counts.entry(key).or_default() += 1;
         }
         let slots = max_in_flight.max(1);
-        let users: HashMap<String, (usize, Arc<tokio::sync::Semaphore>)> = counts
+        let users: HashMap<String, Arc<Sweep>> = counts
             .into_iter()
             .filter(|&(_, n)| n > 1)
-            .map(|(k, n)| (k, (n, Arc::new(tokio::sync::Semaphore::new(slots)))))
+            .map(|(k, n)| {
+                (
+                    k,
+                    Arc::new(Sweep {
+                        users: n,
+                        max_in_flight: slots,
+                        in_flight: 0.into(),
+                        changed: tokio::sync::Notify::new(),
+                    }),
+                )
+            })
             .collect();
         (!users.is_empty()).then(|| {
             Arc::new_cyclic(|me| Self {
@@ -166,38 +187,42 @@ impl TextShare {
             return None;
         }
         let own = share_key(q)?;
-        let (count, sem) = {
-            let (count, sem) = self.users.get(&own)?;
-            (*count, sem.clone())
-        };
+        let sweep = self.users.get(&own)?.clone();
         let key = format!("{docs_key}|{own}");
-        if let Some(existing) = self
-            .segments
-            .lock()
-            .expect("text share lock")
-            .get(&key)
-            .cloned()
-        {
-            return Some(SegmentLease(existing));
+        loop {
+            let notified = sweep.changed.notified();
+            tokio::pin!(notified);
+            // Register before checking `segments` so neither a sibling insert nor a slot release
+            // can slip between our check and awaiting `notified`.
+            notified.as_mut().enable();
+            {
+                let mut segments = self
+                    .segments
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = segments.get(&key).cloned() {
+                    return Some(SegmentLease(existing));
+                }
+                let active = sweep.in_flight.load(Ordering::Relaxed);
+                if active < sweep.max_in_flight {
+                    sweep.in_flight.store(active + 1, Ordering::Relaxed);
+                    let share = Arc::new(SegmentShare {
+                        parent: self.me.clone(),
+                        sweep: sweep.clone(),
+                        key: key.clone(),
+                        remaining: sweep.users.into(),
+                        bounds: Default::default(),
+                        scored: Default::default(),
+                        wanted: Default::default(),
+                    });
+                    segments.insert(key, share.clone());
+                    drop(segments);
+                    sweep.changed.notify_waiters();
+                    return Some(SegmentLease(share));
+                }
+            }
+            notified.await;
         }
-        let permit = sem.acquire_owned().await.ok()?;
-        let mut segments = self.segments.lock().expect("text share lock");
-        if let Some(existing) = segments.get(&key).cloned() {
-            drop(segments);
-            drop(permit);
-            return Some(SegmentLease(existing));
-        }
-        let share = Arc::new(SegmentShare {
-            parent: self.me.clone(),
-            key: key.clone(),
-            remaining: count.into(),
-            permit: Mutex::new(Some(permit)),
-            bounds: Default::default(),
-            scored: Default::default(),
-            wanted: Default::default(),
-        });
-        segments.insert(key, share.clone());
-        Some(SegmentLease(share))
     }
     /// The segment's share for a subquery's clause and filters, if entered.
     pub(crate) fn segment(&self, docs_key: &str, q: &QueryRequest) -> Option<Arc<SegmentShare>> {
@@ -208,7 +233,7 @@ impl TextShare {
         let key = format!("{docs_key}|{own}");
         self.segments
             .lock()
-            .expect("text share lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
             .cloned()
     }
@@ -239,10 +264,15 @@ impl SegmentShare {
     ) -> std::io::Result<Vec<(usize, Block)>> {
         self.wanted
             .lock()
-            .expect("wanted windows lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend_from_slice(windows);
         let mut scored = self.scored.lock().await;
-        let mut missing = std::mem::take(&mut *self.wanted.lock().expect("wanted windows lock"));
+        let mut missing = std::mem::take(
+            &mut *self
+                .wanted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         missing.sort_unstable();
         missing.dedup();
         if scored.is_empty() {
@@ -752,4 +782,69 @@ pub(crate) async fn select(
         rows: selected,
         hits: all_hits,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextShare;
+    use bf_types::QueryRequest;
+    use futures::{StreamExt, future::join_all};
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn text_share_enter_does_not_deadlock_when_siblings_queue_behind_cap() {
+        let sub = |w: f64| -> QueryRequest {
+            serde_json::from_value(json!({
+                "rank_by": ["Sum", [["text", "BM25", "hello"], ["Product", w, ["Attribute", "m"]]]],
+                "top_k": 10
+            }))
+            .unwrap()
+        };
+        let queries = vec![sub(0.1), sub(1.0), sub(10.0), sub(100.0)];
+        let max_in_flight = 2;
+        let share = TextShare::of_queries(&queries, max_in_flight).expect("shareable sweep");
+        let segs: Vec<String> = (0..32).map(|i| format!("seg-{i}")).collect();
+        let sweep = share.users.values().next().unwrap().clone();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            join_all(queries.iter().enumerate().map(|(qi, q)| {
+                let share = share.clone();
+                let segs = segs.clone();
+                let q = q.clone();
+                let sweep = sweep.clone();
+                async move {
+                    futures::stream::iter(segs)
+                        .map(|seg| {
+                            let share = share.clone();
+                            let q = q.clone();
+                            let sweep = sweep.clone();
+                            async move {
+                                let lease = share.enter(&seg, &q).await.expect("segment lease");
+                                assert!(
+                                    sweep.in_flight.load(Ordering::Acquire) <= max_in_flight,
+                                    "exceeded max_in_flight"
+                                );
+                                // Stagger subqueries so fast ones queue on new segments while slow
+                                // ones are still catching up on already-open segments.
+                                for _ in 0..=qi {
+                                    tokio::task::yield_now().await;
+                                }
+                                drop(lease);
+                            }
+                        })
+                        .buffer_unordered(4)
+                        .collect::<Vec<()>>()
+                        .await;
+                }
+            })),
+        )
+        .await
+        .expect("TextShare::enter must not deadlock when siblings wait for the same segment");
+
+        assert_eq!(sweep.in_flight.load(Ordering::Acquire), 0);
+        assert!(share.segments.lock().unwrap().is_empty());
+    }
 }

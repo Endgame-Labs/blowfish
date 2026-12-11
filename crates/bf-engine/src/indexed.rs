@@ -733,6 +733,11 @@ async fn prepare(
     let mut base = state.without_docs();
     base.segments.clear();
     let base = std::sync::Arc::new(base);
+    // Shared boosted text scores (`TextShare`) stay deadlock free only because every subquery of a
+    // sweep enters every `docs` segment through this stream, `buffer_unordered` starts segments in order
+    // with the same width for every subquery, and siblings are cancelled together (`try_join_all`
+    // in the callers). A new path that skips this stream, or drops one subquery alone, must leave
+    // its sweep first, or its siblings can wait forever on the in-flight cap.
     let parts = futures::stream::iter(state.segments.iter().cloned().map(|segment| {
         let context = context.clone();
         let store = store.clone();
