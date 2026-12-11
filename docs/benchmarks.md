@@ -37596,3 +37596,120 @@ Change 3 alone did nothing here, and I keep it because the first build now start
 **Still left.** The tail flush and the 0.3 to 1.3 s between passes (the 250 ms tick and the bulk-load wait), about 1.2 s of idle cores while a flush's last segments finish, and the load phase sharing the 8 cores with the Python client.
 
 The instance, key pair, and security group were deleted, and no volume tagged `Project=blowfish` remains.
+
+## Round QF1: warm filtered vector search against Qdrant 1.20, again, and what 1.25 times on the two worst filters took (ships)
+
+NB1 again (1,000,000 multilingual Wikipedia rows, 1,024 dimensions, f16 cosine, 32 installed slabs), on one on-demand `m7gd.2xlarge` (Ubuntu 24.04, Graviton3, local NVMe) in us-west-2, about 2.4 instance-hours (about $1.3). Servers ran on CPUs 0 to 5 (blowfish in a 15 GiB cgroup, Qdrant in a 24 GiB container) and 16 client processes on CPUs 6 and 7, with `top_k: 10`, `include_attributes: ["id"]`, eventual consistency, and 500 queries. Main was v0.1.173 (`d065622`); the candidate is this branch. Both blowfish arms ran side by side against their own copy of the same stored namespace, each heated by the same four-client mixed-filter load until its graph was usable, and every comparison alternates arms (a pass is 24,000 requests after a 3,000-request warmup; the median of three passes). The driver (`bench/filtered/qf1_drive.py`) encodes every request and opens its connection before a barrier, so its clock covers requests only. The driver F2 and F3 used (`measure.py`) starts its clock before slow clients finish encoding, and read 40 to 45 percent low at 24,000 requests on this box (4,667 against 2,853 q/s for the same server); every table below uses the corrected driver. Qdrant 1.20.0 used `m=16`, `ef_construct=100`, and payload indexes built before loading.
+
+### The gap on this box
+
+I could not reproduce F5's gap. With the corrected driver, main at v0.1.173 runs faster than Qdrant at its first `hnsw_ef` with recall@10 of at least 0.95, and at higher recall, on all four filters.
+
+| Filter | Allowed rows | Qdrant first ef at 0.95 | Qdrant recall, q/s | Main recall, q/s | Main / Qdrant |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 51,035 | 64 | 0.9704, 3,648 | 0.9998, 4,388 | 1.20 |
+| `lang = de` | 200,000 | 128 | 0.9696, 1,780 | 0.9984, 2,121 | 1.19 |
+| `bucket < 10` | 11,057 | 64 | 0.9652, 4,575 | 1.0000, 6,520 | 1.43 |
+| `len_bucket < 50` | 500,000 | 128 | 0.9668, 1,894 | 0.9972, 2,124 | 1.12 |
+
+At the first Qdrant `ef` with recall@10 of 0.99 or better (the candidate rows are this round's change, measured below):
+
+| Filter | Qdrant ef | Qdrant recall, q/s | Main recall, q/s | Candidate recall, q/s | Main / Qdrant | Candidate / Qdrant at 0.95 | Candidate / Qdrant at 0.99 |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: |
+| `bucket < 50` | 128 | 0.9910, 2,545 | 0.9998, 4,388 | 0.9994, 6,160 | 1.72 | 1.69 | 2.42 |
+| `lang = de` | 512 | 0.9952, 730 | 0.9984, 2,121 | 0.9964, 2,710 | 2.91 | 1.52 | 3.71 |
+| `bucket < 10` | 256 | 0.9958, 2,756 | 1.0000, 6,520 | 0.9998, 9,020 | 2.37 | 1.97 | 3.27 |
+| `len_bucket < 50` | 512 | 0.9944, 738 | 0.9972, 2,124 | 0.9950, 2,844 | 2.88 | 1.50 | 3.85 |
+
+Qdrant's recall at the 0.95 row's `ef` is above; "Main / Qdrant" in this table is at the 0.99 row, and "Candidate / Qdrant at 0.95" divides by the first table's rates. Every Qdrant figure is the median of three 24,000-request passes with 16 clients.
+
+F5's numbers for main (1,877 to 2,552 q/s on `bucket < 50`, 1,252 to 1,281 on `len_bucket < 50`) were taken at v0.1.131, before the packed scan and the other changes of v0.1.132 to v0.1.173. Main now reads 2.3 and 1.7 times F5's rates on those two filters (a different instance, and the corrected driver), and Qdrant at ef 64 and 128 matches F5's 3,672 and 2,007 within 6 percent, so the gap closed on the blowfish side. The round's bar was set against main, not Qdrant, so I went on.
+
+### Profile of main
+
+`perf stat` over a whole client run (a recall pass of 500 queries before and after, 24,000 timed requests, a warmup of 3,000, and 16 connection requests: 28,016 queries), server only:
+
+| Filter | Path | M cycles / query | M instructions / query | CPU ms / query |
+| --- | --- | ---: | ---: | ---: |
+| `bucket < 50` | scan of 51,035 rows | 3.57 | 5.49 | 1.56 |
+| `lang = de` | pilot, then scan of 200,000 rows (78 percent) or walk | 7.23 | 13.52 | 3.02 |
+| `bucket < 10` | scan of 11,057 rows | 2.34 | 2.96 | 1.04 |
+| `len_bucket < 50` | walk at beam 800 (and a scan fallback on 3 percent of queries) | 7.34 | 9.27 | 3.05 |
+
+What the cycles go to, from `perf record` (frame pointers, 8 seconds of 16-client load per filter; shares of all samples):
+
+| Filter | Hamming screen | Walk (beam, Hamming skips, scoring loop) | SQ8 rescore (`dot_neon`, `Codes::score`) | Picking rows to rescore (three passes) | Exact rerank's block-cache lookups (moka) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | 21.6% | | 12.7% | 15.4% | 7.5% |
+| `lang = de` | 33.6% | 11.1% | 10.4% + 2.2% | 12.0% | 3.0% |
+| `bucket < 10` | 6.5% | | 14.6% | 13.3% | 8.9% |
+| `len_bucket < 50` | 3.7% (fallback scans) | 37.2% | 15.7% + 7.0% | | 3.1% |
+
+In process (`crates/bf-vector` graph on the same data, one thread, 500 queries), a walk at beam 800 on the 50 percent filter makes 4,535 SQ8 scores (2.07 ms), a beam of 464 about 2,900. A scan screens every allowed row (51,035 or 11,057 or 200,000 one-bit codes), rescored 2,000 by SQ8, and reranks 30 exactly.
+
+What Qdrant does fewer of: I did not get a per-query visited-node count out of Qdrant 1.20 (its telemetry has none), so this part is inference and not a measurement. At `ef` 64 to 128 and `m=16` it walks the HNSW graph with `ef`-sized candidate lists, checks the filter on each visited point, and scores only matching ones, using the payload indexes to add links so the subgraph stays connected. Its work per query does not depend on the allowed share. Blowfish's scan work is proportional to the allowed rows (a one-bit code each), which is why it loses to a graph walk on a share above a few percent, and why on this graph the walk's cost is set by how many allowed rows its beam holds.
+
+### What the profile pointed at, and what I tried
+
+**1. The walk's beam (`len_bucket < 50`, 37 percent walk, 23 percent scoring).** The beam holds 40 allowed rows per wanted row (400 at `k` 10), so a 50 percent filter walks at 800 where the unfiltered walk is calibrated at 232 to match IVF's recall. A sweep of the beam on the server (one pass of 12,000 requests per setting, 16 clients; main's own 800 read 2,140 q/s):
+
+| Beam (post-filter walk) | 50 | 100 | 200 | 300 | 400 | 600 | 800 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recall@10 | 0.9074 | 0.9458 | 0.9804 | 0.9884 | 0.9920 | 0.9962 | 0.9974 |
+| q/s | 6,106 | 5,337 | 3,826 | 3,412 | 3,074 | 2,486 | 2,140 |
+
+The unfiltered walk at the calibrated beam reads recall 0.9922 to 0.9944. A filtered walk that holds the same number of allowed rows in its beam as the unfiltered one (232 allowed rows, a beam of 464) reads 0.9950 on this filter, and recall is then the same whatever the filter. That is the rule now: `walk_rows` is the calibrated beam, capped at the old 40 per wanted row, over the filter's share. The constant stays as the cap, and as the walk and scan crossover of the retry budget. A graph that needs more than 400 allowed rows for IVF's recall (a harder dataset) keeps the old 800, so recall at any beam is never below what the old rule served.
+
+**2. An allowed-only walk (Neon's filter tag lead, in its simplest form).** A walk whose beam holds allowed nodes only scores half as many rows at a 50 percent filter. I built it on the graph (`allowed_candidates`: it expands only allowed neighbors, seeds from the allowed rows of a short unfiltered pilot walk or from the entry nodes' allowed neighbors, and shares the existing beam search). In process on this data it looked better than the post-filter walk (recall 0.982 at beam 400 with 2,245 scores, against 0.967 at beam 800 with 4,535 scores). On the server it was not:
+
+| Setting (`len_bucket < 50`) | Recall@10 | q/s |
+| --- | ---: | ---: |
+| Post-filter beam 200 | 0.9804 | 3,826 |
+| Post-filter beam 400 | 0.9920 | 3,074 |
+| Allowed-only, beam 300, no pilot | 0.9716 | 3,404 |
+| Allowed-only, beam 300, pilot of 64 | 0.9776 | 3,058 |
+| Allowed-only, beam 400, no pilot | 0.9812 | 2,906 |
+| Allowed-only, beam 400, pilot of 64 | 0.9846 | 2,700 |
+| Allowed-only, beam 600, pilot of 64 | 0.9888 | 2,107 |
+
+The post-filter walk's frontier is above it at every recall, and the allowed-only walk's recall flattens near 0.985 to 0.99 (it cannot cross a gap between allowed regions that the post-filter walk routes through). The server's post-filter walk also reads 0.997 at beam 800 where the same call in process reads 0.967 on the same rows, and I did not find out why (the allowed-only walk reads about the same in both, 0.980 to 0.982 at beam 400, and an in-process build that inserts the rows in random order read the same post-filter recall as the corpus order, 0.9666 against 0.9672). I did not ship it, and it is deleted. On `lang = de` it did better (the first sweep, with the understated driver, read recall 0.9906 at 3,238 q/s against main's 1,596 on the same driver), and that is the lead I would take next: the 78 percent of German-filter queries whose neighbors are in another language scan 200,000 rows today.
+
+**3. The scan's shortlist and screen (all three scan filters, 12 to 23 percent of cycles).** In process and on the server, with the exact SQ8 rescore and one-bit screen swept (one pass of 12,000 requests per setting; the first line is the control of the same build):
+
+| Setting (`bucket < 50`) | Recall@10 | q/s |
+| --- | ---: | ---: |
+| Shortlist 30, screen 2,000 (main's) | 0.9998 | 4,590 |
+| Shortlist 30, screen 1,000 | 0.9994 | 5,274 |
+| Shortlist 15, screen 2,000 | 0.9998 | 5,277 |
+| Shortlist 15, screen 1,000 | 0.9994 | 5,873 |
+| Shortlist 15, screen 500 | 0.9964 | 6,640 |
+
+These q/s are from the first sweep (12,000 requests per setting, with the older driver, which read within 8 percent of the corrected one at that size; they compare settings only). A shortlist of 15 loses nothing on any NB1 filter and halves the exact rerank (a block-cache lookup, a read, and a checksum per row, 8 to 9 percent of cycles on the narrow filters). A screen of 1,000 loses 0.0004 on `bucket < 50`. I took both, as 1.5 times `k` (the shortlist `plan` already gives larger `k`, from Round G8) and 100 per wanted row (the term of the old rule that was not a constant), each with a floor at the largest walked page (10). I did not take the screen of 500 (0.9964, and G15 measured NQ losing 0.002 to 0.003 at 1,000 to 2,000, so there is no room).
+
+**4. One pass to pick the rows to rescore.** The scan found its cutoff from histograms and then made three passes over the 51,035 distances (boundary rows for the ties, survivors, collection), 15.4 percent of cycles on `bucket < 50`. It is one pass now (rows under the cutoff, and the rows at it in a second list from which the earliest tier rows fill the screen). It returns the same rows: the chunk-independence, packed-versus-node-list, and tie-by-tier-row tests pass unchanged. Alone it is 1.03 times (paired, two rounds: 2,651 to 2,743 q/s on `bucket < 50` and 3,387 to 3,479 on `bucket < 10`); the profile's share was a poor guide to how much of it the single pass saves.
+
+The filtered walk reranks 15 as well. That alone moved `len_bucket < 50` from 1.24 to 1.34 times main at the same recall (0.9950).
+
+Not tried: a per-node 64-bit filter tag table, filter-aware Vamana links, a leaf-partitioned `ScanMask`, one filtered walk across a stitched base and delta, a soft-penalty beam, and a multi-index Hamming lookup. The first two build on the walk of item 2, which the server measurement above did not support, and the rest do not touch what the profile says costs most.
+
+### Results
+
+Paired against main on one box (arms alternating, three passes of 24,000 requests at 16 clients, medians; the candidate is a build of this branch):
+
+| Filter | Main q/s | Candidate q/s | Ratio | Recall@10 main / candidate | M cycles per query, main / candidate | M instructions per query, main / candidate |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| `bucket < 50` | 4,388 | 6,160 | 1.404 | 0.9998 / 0.9994 | 3.57 / 2.50 | 5.49 / 4.24 |
+| `len_bucket < 50` | 2,124 | 2,844 | 1.339 | 0.9972 / 0.9950 | 7.34 / 5.44 | 9.27 / 6.99 |
+| `lang = de` | 2,121 | 2,710 | 1.278 | 0.9984 / 0.9964 | 7.23 / 5.68 | 13.52 / 10.98 |
+| `bucket < 10` | 6,520 | 9,020 | 1.383 | 1.0000 / 0.9998 | 2.34 / 1.65 | 2.96 / 2.18 |
+| Unfiltered `["id"]` | 4,195 | 3,901 | 0.930 | 0.9922 / 0.9940 | | |
+
+**The bar is met:** at least 1.25 times main on `bucket < 50` and `len_bucket < 50` (1.404 and 1.339), no filter slower, and recall@10 of at least 0.995 (above the 0.99 reported). The unfiltered row is not evidence of a change, and it does not show that the unfiltered rate is within 3 percent either. The unfiltered code is untouched (`git diff` shows no change to `plan`, the unfiltered walk, `navigation`, `vamana`, or `stitch`), but each server builds its own graph, and two builds of the same data calibrate to different beams: main's controller settled at a serving beam of 232 and the candidate's at 290 (trial 185 and 232), and the pairs read 3,798 and 3,860 q/s (1.016, an earlier pair, at recall 0.9944 and 0.9938), then 4,195 and 3,901 (0.930) and 4,305 and 3,776 (0.877, recall 0.9922 and 0.9914). The ratio follows the graphs, not the code. F5 held one graph and its beam fixed with the diagnostic modes to measure this, and I did not; a same-graph check of the unfiltered walk is the one guard of the brief this round did not measure. The candidate's wider serving beam also made its filtered walks wider than they would be at 232 (a walk of `walk_rows` over the share: 580 slots against 464 at a 50 percent filter), so its filtered rows are on the conservative side.
+
+The same comparison at the first Qdrant `ef` with recall of 0.99 or better is the second table in "The gap on this box".
+
+### Notes
+
+- No persisted format, setting, or wire change. The warm graph is rebuilt from the tier, as before.
+- `bench/filtered/qf1_drive.py`, `qf1_pair.sh`, `qf1_agg.py`, `qf1_cpu.sh`, `qf1_profile.sh`, `qf1_qdrant.sh`, and `qf1_sweep.sh` hold the corrected driver and the runs; `bench/players/qf1_serve.sh` starts one arm.
+- Everything used (the instance, its key pair and security group, and `tmp/qf1/` in the measurement bucket) is deleted.
