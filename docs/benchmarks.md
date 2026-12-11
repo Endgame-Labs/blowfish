@@ -37386,6 +37386,40 @@ Heap that the harness's first queries leave (jemalloc `allocated` delta, which i
 
 **Not done, and why.** A streaming scan that reads the block in chunks would avoid the 512 MB buffer and the page-fault cost of filling it (most of the 0.72 s here; on S3 it overlaps with the transfer), but it needs the footer first and an incremental CRC, which is a larger change to `ObjectReader`. The compressed-stream wrapper in Sol's idea is a format change, and the flat CSR layout in the second advisor's lead is what this does for the keys (the bitmaps stay as their serialized bytes until read, so a decoded `BTreeMap` slot and container overhead is never paid for the other 99.9 percent of trigrams).
 
+## Round TB1: the trigram index is binary, so it is 3 times smaller and the first pattern query is 3 times faster (ships; 40,000 and 150,000 rows)
+
+**Question.** The stored trigram index (fuzzy, regex, and glob filters) was the JSON of two maps, with each Roaring bitmap written as an array of decimal numbers. Does a binary layout make it smaller and faster to open, cold and warm?
+
+**Main first (release, `trigram_scale`, memory storage, 600-byte passages; the VM was at load 1 to 2).** The trigram file is 86 percent of a segment's bytes (154.6 of 179.4 MB at 40,000 rows, 512 of 601 MB at 150,000), and opening it is the whole of the first query (first zero-candidate query 229 ms at 40,000 rows and 754 ms at 150,000, against 0.1 ms warm). The "under 5 percent" stop does not apply.
+
+**Format.** The block starts with the magic `BFTG0001` (JSON starts with `{`, so the two never mix). Each of the two maps (sensitive, folded) is: the trigram count and key-blob length (u32 each), the key end offsets (u32 each), the bitmap end offsets (u64 each), the key blob (UTF-8, ascending), and the bitmap blob (Roaring's portable serialization, back to back, in key order). Integers are little-endian. Opening one pass checks the framing (offsets monotonic, keys on character boundaries and strictly ascending, lengths summing to the file's) and notes where each bitmap sits; a query reads and decodes only the bitmaps it asks for, as in TG2, and a bitmap is checked when it is read. The legacy JSON reader is kept for reading only; the writer writes only binary. No setting.
+
+**Format note for the release notes.** New segments write the binary trigram index; segments written by older releases stay readable and are rewritten as compaction and recluster rebuild them. The bucket format marker is **not** bumped, as with text segment format 9: an older release meets the magic where it expects JSON and refuses the file with a corrupt-index error on the first fuzzy, regex, or glob query (it never misreads it). Only those filters on an upgraded segment are affected, so after this release writes to a bucket, do not go back to an older binary.
+
+**Numbers** (3 interleaved runs each; the 40,000-row figures are the median over 9 runs; `first` is the first query of a case, `warm` the median of its three distinct repeats).
+
+| Rows | Measure | Main | TB1 |
+|---:|---|---:|---:|
+| 40,000 | Trigram file | 154.6 MB | 50.8 MB (67.1 percent smaller) |
+| 40,000 | Segment bytes | 179.4 MB | 75.5 MB |
+| 40,000 | First zero-candidate query (opens the index) | 238 ms | 72 ms (3.3 times) |
+| 40,000 | Heap left by the first query (includes the held file) | 159.8 MB | 55.7 MB |
+| 40,000 | Peak RSS of the harness | 679 to 698 MB | 386 to 388 MB |
+| 150,000 | Trigram file | 512.1 MB | 163.5 MB (68.1 percent smaller) |
+| 150,000 | Segment bytes | 601.2 MB | 252.6 MB |
+| 150,000 | First zero-candidate query | 754 ms (702 to 1,071) | 259 ms (191 to 280; 2.9 times) |
+| 150,000 | Peak RSS of the harness | 1.91 to 2.09 GB | 1.145 GB |
+| 150,000 | First rare / common query | 257 / 366 ms | 262 / 328 ms |
+| 150,000 | Warm rare / common (median) | 33.4 / 119.4 ms | 32.6 / 116.4 ms |
+
+On S3 the first query also reads 68 percent fewer bytes (the file is fetched whole), which these memory-storage runs do not show; I did not run an R2 measurement, since the byte count and the transfer-bound first query follow from it.
+
+**Warm, and a control.** At 150,000 rows every warm case is level or faster (-14 to -2 percent). At 40,000 rows the filter-only rare case reads 5.9 to 8.0 ms and the common one 25.7 to 29.4 ms, and the branch build looked 5 to 16 percent slower than the main build. To see whether the format did that, I built the branch with the writer switched back to JSON (the same readers and the same query path) and ran it interleaved with the other two (5 rounds at 40,000 rows): rare 7.6 (main), 8.2 (branch, JSON), and 7.8 (branch, binary) ms; common 30.4, 32.3, and 31.8 ms; BM25 common 11.8, 13.4, and 13.4 ms. The branch's JSON build is as slow as its binary build, so the gap is the build (code layout), not the format: at the same code, binary against JSON is level within noise. Warm queries read the same decoded bitmaps and cost the same.
+
+**Against the bars.** Trigram bytes at least 40 percent smaller: met (67 and 68 percent). Cold first pattern query at least 15 percent faster or warm open at least 25 percent faster: met on the first query that opens the index (3.3 and 2.9 times); the first rare and common queries are dominated by verifying candidates and are level. Nothing slower than 3 percent: warm times match the same-code JSON build within noise, and the main binary is 5 to 10 percent faster on three 40,000-row warm cases for a reason the control shows is not the format, which I could not remove (reported, not hidden).
+
+**Tests.** `binary_and_json_forms_read_the_same` (both forms read to the same bitmaps, empty index, deterministic bytes, binary under half the JSON); `binary_and_json_forms_give_the_same_candidates` (14 glob, iglob, regex, and fuzzy filters over 70,000 rows return identical candidate sets from both forms); `damaged_binary_files_are_refused_without_panicking` (every prefix, a trailing byte, every deleted byte, bit flips at every byte, and 5,000 random multi-byte mutations: no panic, and truncation or deletion always refused); and `resident_bytes_tracks_the_allocator` now runs for both forms. The legacy JSON tests are unchanged.
+
 ## Round PB3: profile text indexing after PB2, and the serial `finish` that hid behind it (1.16 times faster to indexed; the bar of 1.3 times is missed, nothing ships)
 
 **Question.** After TA1 and PB2, the NQ text-only load indexes in about 40 s, on 4.6 of 8 cores. Where does the rest of the wall time go, and does the next one or two leads reach 1.3 times faster to indexed (at most 10 percent more peak RSS, identical segments and results)?
@@ -37993,6 +38027,123 @@ not made, since no change ships.
   i8mm or BF16 blocked GEMM shortens the 36 s of leaf assignment (CPU), not memory.
 - **Measure the baseline first.** Any next change to this peak needs a paired design that fixes the plateau (for example, quiet the
   queries at the recluster's start) or many more runs, because the plateau varies by 1 GiB between identical runs.
+
+## Round FM3: caches give memory back under pressure (kill, ship nothing: the memory comes back, but the queries pay for it)
+
+**Verdict: kill.** I built the mechanism, and it works as a mechanism: the caches shrink within seconds, and the bytes leave the
+process (RSS falls with the caches). But at a 10 GiB cgroup it does not lower the peak by the 1 GiB the bar asks for, and the
+append-rate gain (1.14 to 1.21 times) costs queries more than the bar allows: query p90 during the append is 2.5 to 5 times
+main's, and during the recluster 8 to 10 times. A narrowed version (below) keeps the rate gain and fits the bar only when the latency
+is read over the whole run, not per phase, and I ran it twice, not in three pairs, so I do not ship it. The measurement is the result.
+
+**Where.** An `m7gd.2xlarge` (Graviton 3, 8 vCPU, 32 GiB, local NVMe), us-west-2, S3 in the same region, `TMPDIR` on the NVMe, a
+systemd scope with `MemoryMax` and swap off. Main (`2991c07d`, v0.1.175) and the candidates were built on the instance (separate
+target directories: cargo hashes workspace paths by their relative path, so two trees sharing one target directory reuse
+each other's artifacts). Every run copies a fresh 1M-row NQ store (built once by main), warms for 120 s with four hybrid clients,
+appends 600,000 rows (5,000-row batches, four in flight), and settles for 180 s. About 1.9 instance-hours; everything is deleted
+(instance, key pair, security group, and the `tmp/fm3/` prefix). The driver is `bench/fm3/drive.py` (RP1's, plus a timestamped
+latency list so latency can be cut by phase: the append, the recluster window, and the rest).
+
+### The mechanism (built, then reverted)
+
+- **One signal.** `bf_alloc` read `committed_bytes` every 100 ms. The room under FM2's 80 percent ceiling gives the **squeeze**:
+  0 when the room is at least the span, and 1 when it is zero, linear between. The **span** is `4 * max_unindexed_bytes`,
+  the room at which `drain::tail_limit` stops being the configured limit (its room/4 rule), so the point is derived, not new.
+- **Floor and hysteresis.** A cache's effective capacity runs from its full size to a quarter of it. The quarter is my choice, the
+  one constant I did not derive. The squeeze never falls while work is in flight (so caches do not refill into the room they gave up),
+  and is zero when nothing has been writing for the allocator's 15 s decay linger.
+- **Shedding.** A ticker thread tells each registered cache the squeeze. A cache lowers its effective capacity, evicts entries
+  down to it (moka has no resize: the entries go in no particular order, and inserts are refused while the cache is over the lowered
+  capacity), and restores the capacity at squeeze 0. No setting.
+- **Do evicted bytes return to the OS?** Yes. With the busy decay (1 s), RSS tracks the caches: in the full-squeeze run (a2), the
+  range cache memory tier fell from 2.4 to 0.6 GiB, the exact vectors from 1.15 to 0.53 GiB, and `VmRSS` fell from 7.7 to
+  5.0 GiB during the recluster (main sat at 7.7 to 8.2 GiB). The recluster peak in the full-squeeze runs was 6.1 to 7.1 GiB against
+  main's 8.2 to 9.0 GiB. The load peak is the problem: it comes 10 to 20 s into the append, while the squeeze is still ramping, and
+  is 0.2 to 0.8 GiB lower, not 1 GiB.
+- **Views (2.3 GiB)** were not touched: they hold the compiled old tier, and rebuilding one costs far more than a cache refill
+  (RP1's latency trade).
+
+### Results (one instance, each run on a fresh copy of the same store)
+
+Latency columns are p50 / p90 / p99 in ms: **whole run** (the append, the recluster, and the settle), then **during the append**
+and **during the recluster window**, with the number of queries in each. Runs a1, a2, and b1 predate the per-phase series (the
+append-window figure comes from the driver's own split, and the recluster window is missing).
+
+| Run | Build | Cgroup | Peak `VmHWM` (MiB) | Plateau before the append (MiB) | Append rows/s | 429s | Whole run | During the append | During the recluster (queries) |
+|---|---|---|---:|---:|---:|---:|---|---|---|
+| a1 | main | 10 GiB | 8,875 | 5,606 | 14,493 | 49 | 43 / 108 / 403 | 255 / 557 / 1,851 | |
+| a2 | full squeeze | 10 GiB | 8,435 | 5,288 | 17,595 | 12 | 44 / 119 / 875 | 871 / 2,114 / 4,192 | |
+| b1 | full squeeze | 10 GiB | 8,232 | 5,133 | 14,888 | 0 | 46 / 108 / 1,082 | 937 / 2,342 / 5,815 | |
+| b2 | main | 10 GiB | 9,091 | 5,890 | 13,100 | 68 | 38 / 102 / 368 | 242 / 456 / 1,221 | 27 / 61 / 144 (12,776) |
+| c1 | main | 10 GiB | 8,631 | 5,471 | 15,666 | 41 | 44 / 101 / 431 | 294 / 721 / 1,540 | 36 / 71 / 153 (9,139) |
+| c2 | full squeeze | 10 GiB | 8,079 | 5,459 | 18,462 | 0 | 47 / 205 / 1,088 | 793 / 1,816 / 3,355 | 379 / 605 / 5,213 (680) |
+| e1 | squeeze the range cache only | 10 GiB | 8,888 | 6,009 | 16,000 | 45 | 61 / 178 / 908 | 733 / 2,328 / 3,731 | 149 / 221 / 432 (1,838) |
+| e2 | squeeze the exact vectors only, held through the recluster | 10 GiB | 8,551 | 5,773 | 16,575 | 35 | 73 / 153 / 536 | 291 / 857 / 1,670 | 80 / 146 / 335 (4,133) |
+| f1 | squeeze the exact vectors only, released when writes stop | 10 GiB | 8,550 | 5,290 | 17,291 | 31 | 65 / 132 / 528 | 327 / 1,152 / 2,258 | 76 / 138 / 314 (3,897) |
+| f2 | same as f1 | 10 GiB | 9,089 | 5,415 | 16,807 | 40 | 61 / 124 / 474 | 303 / 993 / 3,161 | 67 / 122 / 266 (4,898) |
+| d1 | main | 20 GiB | 13,296 | 7,245 | 18,462 | 20 | 14 / 67 / 190 | 260 / 2,160 / 4,871 | 42 / 75 / 156 (6,477) |
+| d2 | full squeeze | 20 GiB | 12,484 | 6,583 | 17,442 | 28 | 16 / 114 / 382 | 273 / 2,161 / 3,716 | 105 / 148 / 280 (2,538) |
+| g1 | same as f1 | 20 GiB | 12,968 | 7,395 | 20,000 | 3 | 17 / 71 / 212 | 260 / 2,135 / 4,393 | 27 / 67 / 139 (8,293) |
+| g2 | main | 20 GiB | 15,041 | 6,949 | 18,293 | 7 | 18 / 69 / 198 | 285 / 2,499 / 5,191 | 33 / 70 / 140 (7,606) |
+
+Order of the pairs: a (main, then squeeze), b (squeeze, then main), c (main, then squeeze), d (main, then squeeze). Rows f and g
+were run after the first reading, as a second design, so f1 and f2 are not paired with a main run of their own: they are
+read against the three main runs at 10 GiB (a1, b2, and c1).
+
+**Full squeeze (both caches, held while anything is in flight), three pairs at 10 GiB:**
+
+- **Peak `VmHWM`:** 8,435, 8,232, and 8,079 MiB (mean 8,249) against 8,875, 9,091, and 8,631 (mean 8,866): **0.6 GiB lower**, not 1.
+  The plateau before the append was also lower in the branch runs (5.1 to 5.5 GiB against 5.5 to 5.9, a mean of 0.36 GiB), which
+  is more than half of the gap by itself (RP1's baseline noise).
+- **Append rate:** 17,595, 14,888, and 18,462 (mean 16,982) against 14,493, 13,100, and 15,666 (mean 14,420): **1.18 times**, and
+  429s fall from 41 to 68 to 0 to 12. Per pair 1.21, 1.14, and 1.18 times.
+- **Queries:** whole-run p90 is 119, 108, and 205 against 108, 102, and 101 ms (1.10, 1.06, and 2.0 times), and p99 is 875, 1,082,
+  and 1,088 against 403, 368, and 431 (2.2, 2.9, and 2.5 times). During the append p90 is **3.8, 5.1, and 2.5 times** main's, and
+  the one pair with a recluster series shows the recluster window at 379 / 605 / 5,213 ms against 36 / 71 / 153 ms, with 680 queries
+  answered against 9,139. The squeeze is held through the whole recluster (work is in flight), so the old tier's caches are at a
+  quarter of their size while queries compete with the slab build.
+- **Bar:** 10 GiB peak 1 GiB lower: **missed** (0.6). Rate 1.10 times: met (1.18). Query p90 within 1.3 times and p99 within 2: **missed**
+  in every reading except the p90 of two of three whole runs. At 20 GiB (one pair, d): rate 5.5 percent lower, whole-run p99 2.0 times:
+  **missed** (the squeeze reaches the 20 GiB run too: its room falls below the 5 GiB span during the append, and the recluster
+  window shows 2,538 queries against 6,477).
+
+**Which cache costs the queries (e1, e2).** The range cache is the working set of the query path: squeezing it alone (e1) raised the
+whole-run p99 to 908 ms and the recluster-window p50 to 149 ms, with no peak benefit (8,888 MiB). The exact vectors alone (e2) cost
+less, and they carry the whole rate gain: 16,575 rows/s.
+
+**The narrowed candidate (exact vectors only, released 15 s after the last write: f1, f2, g1).** No peak reduction (8,550 and 9,089 MiB
+against 8,631 to 9,091 for main). Append rate 17,291 and 16,807 against main's 13,100 to 15,666: **1.17 and 1.20 times** the mean
+(and above every main run). Whole-run p90 is 132 and 124 ms (1.27 and 1.19 times main's mean of 104), and p99 is 528 and 474 ms
+(1.32 and 1.18 times of 401): inside the bar if the bar reads the whole run. But p50 is 1.5 times higher (61 to 65 against
+38 to 44 ms), p90 during the append is 1.7 to 2.0 times main's (992 to 1,152 against 456 to 721 ms), and during the recluster
+2.0 times (122 to 138 against 61 to 71 ms; 3,900 to 4,900 queries answered against 9,100 to 12,800): the exact-vector cache
+refills one query at a time, and every miss runs a plain exact read meanwhile (and the decline gate closes for a while). At 20 GiB
+(one pair, g1 against g2): 20,000 against 18,293 rows/s, and the same latency (17 / 71 / 212 against 18 / 69 / 198 ms), with
+`VmHWM` 12,968 against 15,041 MiB, a gap larger than the plateau noise between g2 and d1 (13,296 MiB), so I read it as noise.
+
+**Identical results.** All 200 fixed BM25 queries are identical to a1's, right after the append and after settling, in all fourteen
+runs; the fused hybrid results match a1's in 187 to 200 of 200 (main against main: 188 to 196), the ANN leg's run-to-run variation
+on tied rows, as in FM1 and FM2.
+
+### Why it falls short
+
+- The caches are not slack. At a 10 GiB cgroup, the range cache memory tier (2.4 GiB) and the exact vectors (1.1 GiB) are the query
+  path's working set, and a quarter of each is not enough to serve hybrid queries at a normal rate. What a squeeze buys the
+  writers (a larger `room`, so a larger `tail_limit`) it takes from the readers in the same seconds.
+- The peak comes 10 to 20 s into the append, when the tail grows at 330 MiB per second. A reactive squeeze (it reads the room every
+  100 ms and the room is already low) has given back only part of the memory by then. To lower the peak by a gigabyte it would
+  have to give back before the append, which is the cost the first reading rejects.
+- The recluster peak falls by 1.5 to 2 GiB with the full squeeze, but it is not the highest point of the run at this scale (RP1's
+  finding), so the process-wide `VmHWM` does not follow.
+
+### Leads, if the writers' rate is worth the readers' latency
+
+- **Exact vectors only, released when writes stop** is the one version with a measured gain (1.17 to 1.20 times the append rate at
+  10 GiB, and no change at 20 GiB), at a whole-run p90 of 1.2 to 1.3 times. It wants three paired runs at 10 GiB and 20 GiB, and a
+  refill that does not wait for queries (the exact rows can be read ahead in the background when the squeeze falls), before it
+  could ship. It is about 80 lines (a signal in `bf_alloc`, a `Shed` impl on `WarmTier`, and one call on the write path).
+- **Starting the squeeze earlier** (when a bulk load is detected, not when the room has fallen) would lower the load peak but spend
+  query latency for the whole load.
 
 ## Round LW1: warm-starting the merge recluster's centers (kill at the profile gate, nothing ships)
 
