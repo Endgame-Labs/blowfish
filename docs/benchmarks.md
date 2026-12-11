@@ -37619,3 +37619,154 @@ On Amazon Linux 2023 `/tmp` is a tmpfs, and with no disk cache directory the rec
 **Result.** The branch's default-`/tmp` recluster takes 31.3 s on average against 31.3 s for the disk `TMPDIR` arm (the bar was 15 percent), and nothing was OOM-killed. The slab size drops by the spill's share exactly where the spill is in RAM (388,573 rows against 559,240 at 10 GiB) and is unchanged on disk. **Not reproduced:** main with the default `/tmp` was not killed at 10, 8, or 6 GiB on this load, so these runs show the accounting and its cost (none, in time), not a prevented kill. FM2's kill needed its own load shape, and the spill is one of several shared-memory users there. Unit tests cover the detection (`TMPFS_MAGIC`, `RAMFS_MAGIC`, and a real `statfs` on `/dev/shm` and on a disk path) and the reservation.
 
 About 1.2 instance-hours; the instance, key pair, and security group were deleted.
+
+## Round FM2: writers wait for memory headroom, so an append burst at a 10 GiB cgroup is pushed back instead of OOM-killed (ships)
+
+**Verdict: ships.** The FM1 load (a warm 1M-row NQ namespace, then 600,000 appended rows with four hybrid query clients, S3) is
+OOM-killed on main at a 10 GiB cgroup in two of three runs (a third survived with 9.7 GiB of anonymous memory). With this
+change it ran 3 of 3 times at 10 GiB with no OOM, peak `VmHWM` 8.5 to 8.8 GiB, appending at 94.5 percent of main's rate at 20 GiB.
+At 20 GiB the append rate is within 1.6 percent of main (the bar was 5), and the limit never engages there.
+
+**Where.** An `m7gd.2xlarge` (Graviton 3, 8 vCPU, 32 GiB, local NVMe), us-west-2, blowfish on S3 in the same region, clients on the
+same host, a systemd scope with `MemoryMax` and swap off. Main (`83476d2d`, FM1 merged) and the candidate were built on that
+instance. About 2.8 instance-hours. The driver is `bench/fm2/drive.py` (FM1's, plus 429 counts and a series that survives a kill).
+Every run copies a fresh 1M-row store, warms for 120 s with four hybrid clients, appends 600,000 rows (5,000-row batches, four in
+flight, honoring `Retry-After`), then settles for 120 s.
+
+### What grows before the kill
+
+| Owner (10 GiB, main, the survivor: anonymous 5.3 GiB before the append, 9.7 GiB at its peak) | Share of the growth |
+|---|---|
+| The caches (range cache memory tier, decoded views, text terms, warm exact) | flat, at their budgets, until the kill (the text-terms cache fills to 320 MiB in the first 10 s) |
+| The unindexed tail's resident rows, their analysis, the flush snapshot, and the segment build | all of the roughly 4.5 GiB: 5.3 to 9.7 GiB in 20 s, about 330 MiB per second |
+
+The configured limit is 1.25 GiB of *logical* tail bytes (`max_unindexed_bytes`, an eighth of memory). The tail costs about 3.4 times
+that in memory while it waits for its flush (rows as maps, the analysis, the snapshot the pass clones, and the build's working
+set), so the process grew by 4.3 GiB on top of 5.3 GiB of warm caches and graph. The limit knew nothing about the caches, the
+second tail a flush pins, or the allocator's retained pages.
+
+### What shipped
+
+One function, `drain::tail_limit`, replaces the fixed `max_unindexed_bytes` in the three places that read it (the 429, the pacing
+toward the indexer's drain rate, and the bulk flush trigger):
+
+- `committed` is the cgroup's anonymous plus shared-memory pages (`memory.stat`, read at most every 100 ms; the allocator's
+  `allocated` bytes without a cgroup). That is what the OOM killer weighs: it includes the allocator's retained pages (0.4 to 1.5 GiB
+  above `allocated` in these runs) and a memory-backed temporary directory, and leaves out reclaimable page cache.
+- `ceiling` is 80 percent of the memory limit. `room = ceiling - committed`.
+- The limit is `tail_bytes + room / 4`, kept within `max_unindexed_bytes / 8` and `max_unindexed_bytes`. The factor 4 is the measured
+  3.4 times the tail costs, rounded up. Everything else is derived: the limit comes from the cgroup limit, the caches and graph
+  occupy `committed` on their own, and a flushing tail counts because its snapshot and build are in `committed`.
+- With room, the limit is the configured one and nothing changes (the 20 GiB arm). Without room, the pacing delay grows as the tail
+  nears the limit, then writers get a 429 with `Retry-After` (the existing mechanism), and the flush starts at three quarters of the
+  limit instead of three quarters of the configured one. The floor keeps writes alive when caches alone fill the room.
+
+There are no new settings. `max_unindexed_bytes` is still the cap.
+
+### Results (same instance, a fresh copy of the same store each run, `TMPDIR` on the NVMe)
+
+| Run | Cgroup | Peak `VmHWM` (MiB) | Before the append (MiB) | Append rows/s | 429s | Query p50 / p90 / p99 (ms) |
+|---|---|---:|---:|---:|---:|---|
+| main (default `/tmp`, a tmpfs) | 10 GiB | OOM-killed (see the limits) | 5,300 | | | |
+| main | 10 GiB | 9,665 | 5,297 | 18,576 | 34 | 45 / 97 / 420 |
+| main | 10 GiB | OOM-killed (anonymous 10.2 GiB, 20 s into the append) | 5,300 | | | |
+| **FM2 1** | 10 GiB | **8,480** | 5,262 | 16,620 | 25 | 32 / 75 / 492 |
+| **FM2 2** | 10 GiB | **8,832** | 5,130 | 16,901 | 35 | 40 / 96 / 576 |
+| **FM2 3** | 10 GiB | **8,640** | 5,108 | 16,043 | 29 | 44 / 113 / 694 |
+| main | 20 GiB | 12,864 | 6,757 | 17,964 | 22 | 41 / 82 / 365 |
+| main | 20 GiB | 12,688 | 6,336 | 17,647 | 24 | 46 / 87 / 407 |
+| main | 20 GiB | 13,731 | 7,398 | 16,854 | 28 | 41 / 88 / 467 |
+| FM2 | 20 GiB | 13,696 | 7,530 | 17,493 | 24 | 43 / 86 / 440 |
+| FM2 | 20 GiB | 13,506 | 7,479 | 17,341 | 24 | 52 / 99 / 485 |
+| FM2 | 20 GiB | 14,246 | 7,124 | 16,807 | 25 | 44 / 89 / 460 |
+
+(A killed run has no rate: the driver retries forever against a dead server, so I interrupted it and kept its series.)
+
+- **No OOM at 10 GiB, 3 of 3** (main: killed in 2 of 3 runs, and the one survivor ended 4 percent under the limit). Peak `VmHWM` is 8.5 to 8.8 GiB, against 9.7 GiB for main's one survivor, and the cgroup never reached the limit with
+  anonymous memory.
+- **Rate at 10 GiB is 94.5 percent of main's mean at 20 GiB** (16,521 against 17,488 rows per second; the bar was 85). All 600,000
+  rows arrive in each run, in 36 to 37 s.
+- **Rate at 20 GiB is 1.6 percent below main** (17,214 against 17,488), inside the 5 percent bar. The limit does not engage there:
+  the 429 counts are the same as main's.
+- **Query p99 at 10 GiB is 492 to 694 ms**, better than FM1's 20 GiB arm (908 to 1,967 ms, with its different run length), and 19 to
+  68 percent worse than main's three 20 GiB runs on this instance (365 to 467 ms). Read it as the cost of smaller flushes and a
+  hotter cgroup; p50 and p90 are the same.
+- **Peak at 20 GiB is not lower.** The candidate's 20 GiB peaks (13.5 to 14.2 GiB) are above main's first two (12.7 to 12.9) and equal
+  to main's third (13.7 GiB). The difference is the RSS before the append (6.3 to 7.5 GiB, which varies from run to run for main as
+  well), not the growth (6.0 to 7.1 GiB for both). The change is not a footprint cut at 20 GiB, and does not claim to be.
+- **Identical results.** 200 fixed BM25 queries, right after the append and again after settling: 200 of 200 identical in all
+  twelve runs, across 10 and 20 GiB. The fused hybrid results match main's 20 GiB run 186 to 200 of 200; main against main
+  matches 193 of 200, and FM2 against FM2 at 10 GiB 189, so the difference is the ANN leg's run-to-run variation on tied duplicate
+  rows, as in FM1.
+
+### Tuning I did on the way (in-tree commits, not shipped separately)
+
+| Ceiling and signal | Peak `VmHWM` at 10 GiB (one run each) |
+|---|---|
+| 85 percent of the allocator's `allocated` bytes | 9,088 MiB (builds started after the check overshot by 0.5 GiB) |
+| 75 percent of `allocated` | 8,485 MiB |
+| 80 percent of cgroup anonymous plus shared memory (shipped) | 8,480, 8,832, and 8,640 MiB |
+
+### Honest limits
+
+- **A memory-backed temporary directory still OOM-kills this load.** On this AMI `/tmp` is a tmpfs, and the recluster's spill file
+  (2 to 3 GiB for 1M rows of 1,024-d vectors) goes to `std::env::temp_dir()` when no disk cache directory is set. The cgroup counts
+  it as shared memory, and the spill starts after the writers are quiet, so no write limit can see it: with the default `/tmp`
+  both main and this change were killed at 10 GiB (anonymous 7.9 GiB plus 2.3 GiB of tmpfs). The measured runs set `TMPDIR` to
+  the local disk, which is how Docker and most systemd hosts run. FM1's unexplained "2 GiB of page cache" in `memory.peak` is
+  probably this. The fix is for the recluster to budget its spill against `committed_bytes` or to refuse a memory-backed
+  directory; I did not attempt it here (the read path, not the write path).
+- **The margin at 10 GiB is 1.2 to 1.7 GiB.** The peak still overshoots the 8 GiB ceiling by 0.4 to 0.8 GiB, because a build that
+  starts after the check allocates in a burst. Shedding `build_concurrency` from 2 to 1 near the ceiling (Neon's lead) is the next
+  step if a smaller cgroup needs it.
+- **Smaller cgroups get a harder squeeze.** When the caches and graph alone fill the ceiling, the limit is `max_unindexed_bytes / 8`
+  and writers see frequent 429s: slow, not dead.
+- **Pre-append RSS varies by 1 GiB between identical runs** at 20 GiB (main 6.3 to 7.4, FM2 7.1 to 7.5); I did not find why.
+
+### Leads not taken
+
+- **Charging `flushing_tail_bytes` separately** (Neon): `committed` already includes the snapshot a pass clones, and the tail
+  counts logically until the publish, so a second counter would have double-charged.
+- **A fixed amplification model of the tail** (`serde_json::Map` plus `OrdMap` at 2 to 2.5 times): the measured total, snapshot and
+  build included, is 3.4 times, and the allocator reports the truth directly.
+
+## Round FM2b: review fixes for the headroom tail limit, and why the flush's working set is not reserved in the admission
+
+**Verdict.** The shared-cgroup and multi-namespace fixes ship. Reserving the flush's working set inside the admission was built and
+measured, and **rejected**: it halved the append rate at 10 GiB and did not lower the peak.
+
+**What changed (ships).**
+- `committed_bytes` reads the cgroup's `memory.stat` only when that cgroup's own `memory.max` is a number at or below host RAM
+  (a cgroup with `max` also holds every other process on the host). Otherwise it is the allocator's live bytes, and the fixed
+  limit where there are none. `memory.stat` falls back to the root file the way `memory.max` does, and the cgroup directory is read once.
+- `tail_limit(max, ns, tail)` sums every namespace's tail (a registry in `drain.rs`; an entry ends with its index pass or after
+  60 s idle) and gives a namespace the total less the others' tails. The floor is split among the namespaces that hold a tail, and is
+  at least one byte.
+- The bulk-flush trigger floor (`max(limit * 3 / 4, max / 4)`) is **not** added: when the limit sits at its floor (an eighth of the
+  maximum), a trigger above the limit would leave writers refused while the tail still "waits", until the bulk-flush age.
+
+**Reserving the build in the admission (rejected).** The limit was the room between the memory in use without the tails and the
+ceiling, divided by 4, so a full tail's flush fits under the ceiling. `m7gd.2xlarge`, S3, `TMPDIR` on NVMe, the FM2 load:
+
+| Run | Cgroup | Append rows/s | Query p50 / p90 / p99 (ms) | `VmHWM` (MiB) | Load-phase peak RSS | Post-load peak RSS |
+|---|---|---:|---|---:|---:|---:|
+| reserved | 10 GiB | 9,836 | 71 / 186 / 452 | 8,963 | 8,376 | 8,900 |
+| reserved | 10 GiB | 10,239 | 236 / 391 / 768 | 8,606 | 7,981 | 8,402 |
+| unreserved (the admission that ships) | 10 GiB | 15,190 | 40 / 97 / 517 | 8,795 | 8,678 | 8,564 |
+| unreserved | 10 GiB | 13,730 | 80 / 303 / 731 | 8,899 | 8,530 | 8,428 |
+| candidate, limit not engaged | 20 GiB | 19,048 | 33 / 89 / 635 | 12,726 | 12,408 | 12,019 |
+| main (`d0656220`) | 20 GiB | 18,127 | 38 / 84 / 501 | 12,871 | 12,784 | 11,579 |
+
+- The append rate with the reservation is 54 percent of main's at 20 GiB (bar: 85), and query p50 doubles or worse. The flush starts at
+  three quarters of a limit of about 0.5 GiB, so segments are small and writers wait for the indexer.
+- The peak did not fall, because **the recluster that follows a bulk load peaks higher than the load does** (a merge build over
+  1.6M rows starting about 55 s after the last write: 8.4 to 8.9 GiB against 8.0 to 8.4 GiB during the load). The tail limit does not
+  govern that peak. The next lever is the recluster's build budget, not the writers.
+- The amplification of 3.4 holds at a second point: a 1.25 GiB tail grew the process by about 4.9 GiB at 20 GiB, a 0.5 GiB tail by
+  2.3 GiB at 10 GiB. A full reservation of that therefore leaves about 0.5 GiB of tail on a 5.9 GiB base.
+- The unreserved admission (the tail plus a quarter of the room, as FM2 shipped it) ran 2 of 2 at 10 GiB with no OOM, at 15,190 and
+  13,730 rows/s, **mean 80 percent of main's 20 GiB rate, below the 85 percent bar** (FM2 measured 94.5 percent on another instance;
+  the pre-append RSS here was 5.4 to 5.9 GiB, which leaves a different room). The margin under the cgroup limit is 1.3 to 1.4 GiB at
+  `VmHWM` (reserved: 1.3 to 1.7), **inside FM2's 1.2 to 1.7 GiB, not larger**: the post-load recluster sets it.
+- At 20 GiB the limit is not engaged (room 8.5 GiB over 4 exceeds the cap) and the rate is +5.1 percent against main (bar: within 5).
+- BM25 results are identical to main's in all runs. About 0.8 instance-hours; everything deleted.
