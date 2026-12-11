@@ -2220,6 +2220,8 @@ type WriteResult = Result<WriteResponse, ApiError>;
 /// A group whose payload is uploading (or uploaded) and whose slot is not yet committed.
 struct Flight {
     seq: u64,
+    /// Committed with `Wal::commit_next` (see `rebasable`): `seq` is only a guess.
+    rebase: bool,
     entry: Arc<WalEntry>,
     upload: tokio::task::JoinHandle<Result<bf_wal::Staged, bf_wal::Error>>,
     /// The entry's serialized size, counted off the commit worker while the payload uploads.
@@ -2237,6 +2239,80 @@ fn serialized_size(entry: &WalEntry) -> u64 {
 
 /// Operations that cannot be evaluated against in-flight groups: deletes, copies, and writes
 /// that scan the whole namespace.
+/// Whether a request's effect is the same whatever is committed between the state it was
+/// prepared against and its slot, as long as the schema is unchanged: an unconditional upsert.
+/// Such writes commute with every other write (DuckLake's "inserts never conflict"), so with a
+/// catalog they take the next free slot instead of racing for an exact one. Deletes are not
+/// included (only live rows are logged), nor patches and conditions (they read the row).
+fn rebasable(op: &Operation) -> bool {
+    let Operation::Write(req, None, ..) = op else {
+        return false;
+    };
+    (req.upsert_rows.is_some() || req.upsert_columns.is_some())
+        && req.patch_rows.is_none()
+        && req.patch_columns.is_none()
+        && req.deletes.is_none()
+        && req.delete_by_filter.is_none()
+        && req.patch_by_filter.is_none()
+        && req.upsert_condition.is_none()
+        && req.patch_condition.is_none()
+        && req.delete_condition.is_none()
+        && req.copy_from_namespace.is_none()
+        && req.branch_from_namespace.is_none()
+}
+
+/// Where the oldest flight's entry landed, or why it did not.
+enum Landing {
+    At(u64),
+    /// Lost a race: resync, then prepare the writes again.
+    Retry(ApiError),
+    Failed(ApiError),
+}
+
+/// Commit a rebasable flight at the next free slot after the state's position, then replay the
+/// entries other writers committed in between, so the state reaches the slot before this one.
+/// WAL entries a rebased commit fetches at once while replaying the entries before its slot.
+const REBASE_READ_AHEAD: usize = 16;
+
+async fn land_rebased(wal: &Wal, known: u64, front: &Flight, staged: &bf_wal::Staged) -> Landing {
+    match wal.commit_next(known, &front.entry, staged).await {
+        Ok(bf_wal::NextCommit::Committed(seq)) => Landing::At(seq),
+        Ok(bf_wal::NextCommit::Conflict) => {
+            let _ = wal.discard(front.seq, &front.entry, staged).await;
+            Landing::Retry(ApiError::new(503, "WAL slot lost"))
+        }
+        Err(e) => {
+            let _ = wal.discard(front.seq, &front.entry, staged).await;
+            Landing::Failed(log_error(e))
+        }
+    }
+}
+
+/// Replay slots `from..to` (exclusive of `to`) into `current`, fetching up to `REBASE_READ_AHEAD`
+/// slots concurrently.
+async fn replay_gap(
+    wal: &Wal,
+    store: &Storage,
+    current: &mut NamespaceState,
+    from: u64,
+    to: u64,
+) -> Result<(), ApiError> {
+    use futures::StreamExt;
+    let mut entries = futures::stream::iter(from..to)
+        .map(|n| async move { (n, wal.read(n).await) })
+        .buffered(REBASE_READ_AHEAD);
+    while let Some((n, entry)) = entries.next().await {
+        let entry = match entry {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Err(ApiError::new(500, "WAL slot missing")),
+            Err(e) => return Err(log_error(e)),
+        };
+        let bytes = serialized_size(&entry);
+        branch::replay_sized(store, wal, n, entry, bytes, current).await?;
+    }
+    Ok(())
+}
+
 fn is_barrier(op: &Operation) -> bool {
     match op {
         Operation::Delete(_activity) | Operation::Write(_, Some(_), _activity, ..) => true,
@@ -2272,22 +2348,30 @@ async fn commit_front(
         Err(e) => {
             // A failed stage can have an ambiguous PUT outcome. Its task has finished, so
             // attempt cleanup even though it could not return a Staged value.
-            let _ = wal
-                .discard(front.seq, &front.entry, &bf_wal::Staged::maybe_uploaded())
-                .await;
+            let unknown = if front.rebase {
+                bf_wal::Staged::maybe_uploaded_unslotted()
+            } else {
+                bf_wal::Staged::maybe_uploaded()
+            };
+            let _ = wal.discard(front.seq, &front.entry, &unknown).await;
             Some(e)
         }
         Ok(staged) => {
-            if state.load().seq + 1 != front.seq {
+            let known = state.load().seq;
+            let mut counted = None;
+            let mut local = None;
+            let stage = Instant::now();
+            let landing = if front.rebase {
+                land_rebased(wal, known, &front, &staged).await
+            } else if known + 1 != front.seq {
                 // The state moved (a catch-up replayed someone else's slot): resync and redo.
-                retry = true;
                 let _ = wal.discard(front.seq, &front.entry, &staged).await;
-                Some(ApiError::new(503, "WAL position changed"))
+                Landing::Retry(ApiError::new(503, "WAL position changed"))
             } else {
                 // A same-node reader may see the durable slot before the PUT returns. Share
                 // the uploaded entry with that reader so it can replay after confirming the
                 // slot without downloading the payload that this process already holds.
-                let counted = if staged.is_external() {
+                counted = if staged.is_external() {
                     Some(
                         (&mut front.size)
                             .await
@@ -2296,17 +2380,31 @@ async fn commit_front(
                 } else {
                     None
                 };
-                let local = counted
+                local = counted
                     .map(|bytes| wal.offer_local_replay(front.seq, front.entry.clone(), bytes));
-                let stage = Instant::now();
                 let committed = wal.commit(front.seq, &front.entry, &staged).await;
                 bf_wal::record_commit(&committed, front.start);
                 match committed {
                     Ok(CreateResult::Conflict) => {
-                        retry = true;
-                        Some(ApiError::new(503, "WAL slot lost"))
+                        Landing::Retry(ApiError::new(503, "WAL slot lost"))
                     }
-                    Ok(_) => {
+                    Ok(_) => Landing::At(front.seq),
+                    Err(e) => {
+                        // A failed PUT or identity read can leave an occupied slot. Only the
+                        // orphan sweep can safely reclaim this payload once it checks the fence.
+                        Landing::Failed(log_error(e))
+                    }
+                }
+            };
+            {
+                match landing {
+                    Landing::Retry(e) => {
+                        retry = true;
+                        Some(e)
+                    }
+                    Landing::Failed(e) => Some(e),
+                    Landing::At(seq) => {
+                        front.seq = seq;
                         record_stage("append", stage);
                         let stage = Instant::now();
                         let bytes = match counted {
@@ -2332,8 +2430,31 @@ async fn commit_front(
                             current.sole_verified = Some(Instant::now());
                             Ok(())
                         } else if current.seq < front.seq {
-                            // Another node may have committed intervening slots.
-                            catch_up(wal, &mut current, store).await
+                            // Another node committed intervening slots: replay the gap, then this entry.
+                            if front.rebase {
+                                let gap_start = current.seq + 1;
+                                let gap =
+                                    replay_gap(wal, store, &mut current, gap_start, front.seq)
+                                        .await;
+                                match gap {
+                                    Ok(()) => {
+                                        drop(local);
+                                        let entry = std::mem::replace(
+                                            &mut front.entry,
+                                            Arc::new(WalEntry::new(vec![])),
+                                        );
+                                        let entry = Arc::try_unwrap(entry)
+                                            .unwrap_or_else(|shared| (*shared).clone());
+                                        current.replay_sized(front.seq, entry, bytes);
+                                        current.refreshed = Instant::now();
+                                        current.sole_verified = Some(Instant::now());
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                catch_up(wal, &mut current, store).await
+                            }
                         } else {
                             // A strong read or indexing already incorporated this slot.
                             Ok(())
@@ -2353,19 +2474,30 @@ async fn commit_front(
                                 return;
                             }
                             Err(e) => {
-                                // Committed but not applied locally: resync from the log.
+                                // The write is already durable at `front.seq`: mark local state
+                                // stale so the next read or write resyncs from the log, and
+                                // acknowledge the committed write instead of reporting failure.
+                                tracing::warn!(
+                                    seq = front.seq,
+                                    error = %e.message,
+                                    "committed WAL entry could not be replayed locally; deferring resync"
+                                );
                                 current.sole_verified = None;
                                 current.refreshed = Instant::now()
                                     .checked_sub(std::time::Duration::from_secs(60))
                                     .unwrap_or(current.refreshed);
-                                Some(e)
+                                drop(current);
+                                for (p, result) in front.pending.into_iter().zip(front.results) {
+                                    let result = result.map(|mut r| {
+                                        r.performance.server_total_ms =
+                                            front.start.elapsed().as_millis() as u64;
+                                        r
+                                    });
+                                    let _ = p.reply.send(result);
+                                }
+                                return;
                             }
                         }
-                    }
-                    Err(e) => {
-                        // A failed PUT or identity read can leave an occupied slot. Only the
-                        // orphan sweep can safely reclaim this payload once it checks the fence.
-                        Some(log_error(e))
                     }
                 }
             }
@@ -2387,10 +2519,12 @@ async fn commit_front(
             // Later flights never reached their slots. Let each upload finish before deleting:
             // aborting its task does not stop a running poll or a remote PUT, which could land
             // after the delete. Cleanup owns the handle, independently of the failed writers.
-            let (wal, seq, entry, upload) = (wal.clone(), f.seq, f.entry, f.upload);
+            let (wal, seq, entry, upload, rebase) =
+                (wal.clone(), f.seq, f.entry, f.upload, f.rebase);
             tokio::spawn(async move {
                 let staged = match upload.await {
                     Ok(Ok(staged)) => staged,
+                    _ if rebase => bf_wal::Staged::maybe_uploaded_unslotted(),
                     _ => bf_wal::Staged::maybe_uploaded(),
                 };
                 if let Err(error) = wal.discard(seq, &entry, &staged).await {
@@ -2667,6 +2801,13 @@ async fn commit_worker(
         }
         record_stage("prepare", stage);
         let seq = current.seq + flights.len() as u64 + 1;
+        // Rebasable only if no batch changes the schema or metric of the state it builds on.
+        let rebase = wal.rebases()
+            && current.exists
+            && pending.iter().all(|p| rebasable(&p.request))
+            && batches
+                .iter()
+                .all(|b| b.schema == current.schema && b.distance_metric == current.metric);
         drop(current);
         if batches.is_empty() {
             reply_all(pending, Ok(results), start);
@@ -2675,7 +2816,13 @@ async fn commit_worker(
         let entry = Arc::new(WalEntry::new(batches));
         let upload = {
             let (wal, entry) = (wal.clone(), entry.clone());
-            tokio::spawn(async move { wal.stage(seq, &entry).await })
+            tokio::spawn(async move {
+                if rebase {
+                    wal.stage_unslotted(&entry).await
+                } else {
+                    wal.stage(seq, &entry).await
+                }
+            })
         };
         let size = {
             let entry = entry.clone();
@@ -2683,6 +2830,7 @@ async fn commit_worker(
         };
         flights.push_back(Flight {
             seq,
+            rebase,
             entry,
             upload,
             size,

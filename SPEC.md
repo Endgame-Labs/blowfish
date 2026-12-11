@@ -302,3 +302,7 @@ S3 until the run is cleaned up.
     safe multi-writer coordination and uses standard Google credentials (`GOOGLE_*`, Application Default Credentials,
     or the GCE metadata server) without HMAC keys. `storage.region` and `storage.profile` are rejected for `gs://`,
     and `storage.endpoint` selects an emulator.
+35. 2026-12-10: Add an experimental, opt-in Postgres metadata catalog (`storage.catalog_url`) with DuckLake-style WAL
+    commits for multi-writer deployments (`docs/design/postgres-catalog.md`). Object-storage-only mode remains the
+    default with zero database dependency; when `storage.catalog_url` is configured, metadata keys route to Postgres
+    and data objects stay in the bucket.
