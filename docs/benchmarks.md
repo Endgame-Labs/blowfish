@@ -37453,6 +37453,95 @@ PB3's prototype missed its 1.3 times bar but was better on every axis, so it shi
 
 Means 41.2 s and 33.6 s: **1.22 times**, above PB3's 1.17 times, with 2 percent less CPU. Peak RSS is level here (PB3 measured 13 percent lower); this measurement samples the server's `VmHWM`, so I do not claim the memory saving. The hybrid load was not repeated, so its 1.13 times is PB3's. The instance, key pair, security group, and volumes were deleted and verified.
 
+## Round FM1: a tail row's BM25 term counts are one sorted string, not a tree (append-while-querying peak RSS 17.5 percent lower, ships)
+
+**Verdict: ships.** The peak RSS of a warm 1M-row NQ namespace that takes 600,000 more rows while four clients run hybrid
+(BM25 plus ANN, RRF) queries falls from a mean of 15,553 MiB to 12,829 MiB (**1.21 times, 17.5 percent lower**; the bar was
+15 percent) in three interleaved pairs. Rows per second, query count, and p99 all improve, and BM25 results are identical.
+One pair is under the bar (14.8 percent), so the claim is the mean.
+
+**Where.** An `m7gd.2xlarge` (Graviton 3, 8 vCPU, 32 GiB, local NVMe), us-west-2, blowfish on S3 in the same region, clients on the
+same host. The server ran in a systemd scope with `MemoryMax` 20 GiB and swap off (so no budget or cgroup pressure shaped the
+comparison). Both binaries were built on that instance (`-C target-cpu=neoverse-v1`), main at `220faae7` and this branch.
+Instance time was about 1.2 hours. The driver is `bench/fm1/drive.py` (`write`, `read`, and `append` modes; it samples
+`VmRSS`, `RssAnon`, jemalloc, the caches' own gauges, and the cgroup every 250 ms).
+
+### The profile (top owners by load)
+
+Heap profiles (`heap-profile` feature, `lg_prof_sample:19`, a dump every 3 to 5 s, read with `jeprof`), together with the
+gauges.
+
+| Load | Peak RSS | Top owners at the peak |
+|---|---:|---|
+| **Append while querying** (warm 1M, then 600,000 rows, 4 hybrid clients; main, 20 GiB cgroup) | 14.8 to 16.0 GiB (OOM-killed at 10 GiB) | (1) the warm graph and ANN rerank reads, 4.7 GiB of 10.5 GiB sampled (44 percent), 2.4 GiB of it range-cache blocks; (2) the write path's resident rows (`pre_normalize`), 2.2 to 2.4 GiB (21 to 23 percent); (3) **the BM25 analysis of the unindexed tail, 1.97 GiB (19 percent)**, every row's `DocumentTerms` |
+| Write-heavy (1M NQ rows loaded with 2 hybrid clients, S3, 10 GiB cgroup) | 6.2 GiB, at the end, still rising | (1) range cache memory tier 2.4 GiB; (2) decoded views 2.3 GiB; (3) warm exact and graph build 0.9 GiB and growing. All three are budgeted caches and compiled tiers at their caps. During the load itself the anonymous peak is 4.2 GiB, of which the tail analysis is 1.43 GiB (36 percent of the live heap at 4.0 GiB; local file store, same load) |
+| Read-heavy (warm 1M vector-plus-filter, 4 clients, caches full, S3, 10 GiB cgroup) | 5.9 GiB (still rising at the end) | graph memory 2.2 GiB, range cache memory tier 1.65 GiB, decoded general pool 0.48 GiB, then warm exact. All budgeted; no waste to cut |
+
+On a `file://` store the peak is dominated by `RssFile` instead (6.3 of 8.4 GiB): each local object is mapped twice (a random-advice
+mapping and a sequential one, `bf-storage/src/mapped.rs`), and `VmRSS` counts a shared page once per mapping. That is an artifact of
+the local backend, not of an S3 deployment, so I did not tune it.
+
+Only the first row has an owner that is neither a cap nor needed: a tail row's `DocumentTerms` was a `BTreeMap<String, u32>`,
+about 130 bytes per distinct term (leaf slack, string header, one allocation per term), so on NQ passages (about 65 distinct
+terms) the analysis of a row cost 2 to 3 times its source bytes. Every hybrid or BM25 query gathers the analysis of the whole
+unindexed tail and pins it for its own lifetime. The `text_terms` cache holds 512 MiB at this budget, so concurrent queries
+evicted each other's entries and re-analyzed, and each held its own copy.
+
+### What shipped
+
+`bf_text::DocumentTerms` stores the distinct terms in byte order in one `Box<str>` with a table of `(end offset, count)`
+(8 bytes per term plus the term itself). `frequency` and the prefix check are binary searches that return what the tree returned.
+`resident_bytes` charges the real size (with 25 percent for the allocator's size classes), so the `text_terms` cache admits about
+six times more rows for the same budget and stays bounded. There are no new settings. A test checks it against a `BTreeMap`
+reference over 200 generated token lists, including empty terms, non-ASCII terms, and prefixes.
+
+### Results, three interleaved pairs (main, then this branch, same instance, a fresh copy of the same store each run)
+
+| Pair | Build | Peak `VmHWM` (MiB) | RSS before the append (MiB) | Append rows/s | Queries in the run | p50 / p90 / p99 (ms) |
+|---|---|---:|---:|---:|---:|---|
+| 1 | main | 16,010 | 6,620 | 15,113 | 2,411 | 62 / 162 / 3,825 |
+| 1 | FM1 | 13,063 | 6,686 | 17,391 | 3,224 | 54 / 119 / 1,967 |
+| 2 | main | 15,806 | 6,957 | 15,152 | 2,794 | 60 / 122 / 2,684 |
+| 2 | FM1 | 12,783 | 7,340 | 16,393 | 4,756 | 50 / 96 / 1,360 |
+| 3 | main | 14,841 | 7,210 | 16,393 | 4,073 | 55 / 107 / 1,914 |
+| 3 | FM1 | 12,638 | 6,378 | 16,620 | 4,985 | 47 / 89 / 908 |
+| **Mean** | main | **15,553** | 6,929 | 15,553 | 3,093 | |
+| **Mean** | FM1 | **12,829** | 6,801 | 16,801 | 4,322 | |
+
+Per pair the peak is 18.4, 19.1, and 14.8 percent lower. The query count in a run is what four closed-loop clients completed
+(the append phase is shorter than the settle window, so it is a rate comparison). Throughput and p99 are better, not just
+within 5 percent, which fits the cause: the analysis cache now holds the tail, so a query no longer re-tokenizes it.
+
+- **Cgroup `memory.peak` fell less (15,568 to 14,336 MiB, 7.9 percent).** It counts reclaimable page cache, and the FM1 runs
+  carried about 2 GiB of it that main's did not (cgroup peak minus `VmHWM`: main about 16 MiB, FM1 530 to 2,000 MiB). I did not find
+  where that cache comes from (the S3 backend maps nothing). It is reclaimable under pressure, so `VmHWM`, which prior rounds
+  used, is the number reported.
+- **Identical results.** 200 fixed BM25 queries, run right after the append (the tail is unindexed and analyzed) and again after
+  settling: 200 of 200 identical between main and FM1 in both states (pair 3), and between pair 2's FM1 run and pair 3's main
+  run. The fused hybrid results of 200 queries match 183 of 200 (FM1 against main) and 184 of 200 (main against main), so the
+  difference is the ANN leg's run-to-run variation (the appended rows duplicate the first 600,000 rows' content, so ties are
+  common), not this change.
+
+### Honest limits
+
+- **The 10 GiB cgroup still OOM-kills this load.** Both main (anonymous 10.4 GiB at the kill) and FM1 were killed at
+  `MemoryMax` 10 GiB (one run each). The peak is now 12.8 GiB at a 20 GiB budget, but the caches scale with the cgroup, so a 10 GiB
+  server has less cache and still needs the append's transient (resident rows 2.2 GiB, builds, graph rebuild reads). Closing that
+  gap is a design question, not this change: a write path that holds fewer resident rows (see IW1 and SL1), or backpressure that
+  watches RSS.
+- **The write-heavy load's own peak is not this owner.** After a bulk load the peak is the recluster, the graph build, and the
+  caches filling (6.2 GiB, still rising when the run ended). The tail analysis shows up in the anonymous peak during the load
+  (4.9 to 3.9 GiB on the local store) but not in the run's maximum.
+
+### Leads not taken
+
+- **A process-wide tail watermark with a largest-first flush:** this load has one namespace, so there is nothing to order. A
+  multi-namespace profile would be needed first.
+- **Isolated jemalloc arenas with explicit purge:** at the append peak jemalloc's `resident` is 16,159 MiB against `allocated`
+  15,698 MiB (3 percent), so retention is not the owner.
+- **Releasing staged ANN bytes promptly:** `forget_cached` already frees the range-cache blocks a published stage serves
+  (`local_ann.rs`, with a test); the remaining 1.6 to 3.5 GiB of range cache is the row cache for rerank reads, at its budget.
+- **An LZ4 tier in the decoded and range caches:** the caches are at their caps and are not the unbounded owner.
 ## Round PB4: the next ingest bite after PB3 (NQ text-only 1.33 times faster to indexed, hybrid 1.16 times, 34 percent fewer CPU-seconds)
 
 **Question.** With PB3c's windowed builds and parallel `finish` on main, NQ text-only indexes in about 33 s on 8 cores. Where does the rest go, and do the next one or two leads reach 1.2 times faster to indexed, with at most 10 percent more peak RSS and identical segments and results?

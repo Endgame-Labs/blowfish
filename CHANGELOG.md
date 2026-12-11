@@ -14,6 +14,7 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
   - The statistics merge folds per worker instead of per chunk of documents, and publishing a checkpoint rebuilds its three overlay maps side by side.
 
   Round PB4 in [docs/benchmarks.md](docs/benchmarks.md).
+- The BM25 analysis of an unindexed tail row (`DocumentTerms`) is a sorted term string with an offset-and-count table instead of a tree of owned strings: about 8 bytes per distinct term plus the term, down from about 130. A warm 1M-row NQ namespace that takes 600,000 more rows while four clients run hybrid queries peaks at 12.8 GiB RSS instead of 15.6 GiB (17.5 percent lower, three interleaved pairs on an `m7gd.2xlarge`), with append rows per second 8 percent higher and query p99 down by about half. BM25 results are identical. Round FM1 in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## [0.1.171] - 2026-12-10
 
