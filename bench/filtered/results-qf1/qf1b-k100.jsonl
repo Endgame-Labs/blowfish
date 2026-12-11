@@ -1,0 +1,8 @@
+{"arm": "base", "filter": "bucket_lt50", "k": 100, "queries": 200, "recall100": 1.0}
+{"arm": "base", "filter": "bucket_lt10", "k": 100, "queries": 200, "recall100": 1.0}
+{"arm": "base", "filter": "lang_de", "k": 100, "queries": 200, "recall100": 0.9998}
+{"arm": "base", "filter": "len50", "k": 100, "queries": 200, "recall100": 0.9852}
+{"arm": "a", "filter": "bucket_lt50", "k": 100, "queries": 200, "recall100": 1.0}
+{"arm": "a", "filter": "bucket_lt10", "k": 100, "queries": 200, "recall100": 1.0}
+{"arm": "a", "filter": "lang_de", "k": 100, "queries": 200, "recall100": 0.9998}
+{"arm": "a", "filter": "len50", "k": 100, "queries": 200, "recall100": 0.9852}

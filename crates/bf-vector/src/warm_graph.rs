@@ -84,13 +84,6 @@ pub struct HotScanRows {
     nodes: Vec<u32>,
     packed: Option<binary::Bits>,
 }
-/// Which rows win the ties at the screen's Hamming cutoff.
-enum Ties {
-    /// The first rows of each chunk, in a chunk's share (ids in tier-row order).
-    Quotas(Vec<usize>),
-    /// Every row up to this tier row (ids in any order).
-    Row(u32),
-}
 impl HotGraph {
     /// How long each construction phase took.
     pub fn phases(&self) -> BuildPhases {
@@ -311,10 +304,31 @@ impl HotGraph {
         } else {
             (Vec::new(), Vec::new())
         };
-        // Get the global Hamming cutoff, then decide which rows win the ties at it. Ids in tier-row
-        // order (an uncached scan) give each chunk the share of ties that falls inside it. Ids in
-        // node order (a cached list) are not in row order, so the boundary row is found instead.
-        let (cutoff, ties) = if screen {
+        // Get the global Hamming cutoff, and with it the rows to rescore: every row under the cutoff,
+        // and the earliest tier rows among those at it (the rows of the cutoff's ties that fill `keep`).
+        let order = |a: &(f32, u32), b: &(f32, u32)| {
+            a.0.total_cmp(&b.0)
+                .then(self.rows[a.1 as usize].cmp(&self.rows[b.1 as usize]))
+        };
+        let best = |mut scored: Vec<(f32, u32)>| {
+            if scored.len() > count {
+                scored.select_nth_unstable_by(count - 1, order);
+                scored.truncate(count);
+            }
+            scored
+        };
+        // Stage two: rescore each chunk's survivors with SQ8 and keep its best `count`.
+        let rescore = |survivors: &[u32]| {
+            let mut scored = Vec::with_capacity(survivors.len());
+            for (i, &id) in survivors.iter().enumerate() {
+                if let Some(&next) = survivors.get(i + AHEAD) {
+                    self.codes.prefetch(next);
+                }
+                scored.push((self.codes.score(&code, scale, id), id));
+            }
+            best(scored)
+        };
+        let mut locals: Vec<Vec<(f32, u32)>> = if screen {
             let mut total = vec![0usize; self.codes.dims + 1];
             for h in &histograms {
                 total.iter_mut().zip(h).for_each(|(t, x)| *t += x);
@@ -324,89 +338,38 @@ impl HotGraph {
                 below += total[cutoff];
                 cutoff += 1;
             }
-            let mut wanted = keep - below;
-            let ties = if prepared.is_none() {
-                Ties::Quotas(
-                    histograms
-                        .iter()
-                        .map(|h| {
-                            let q = wanted.min(h[cutoff]);
-                            wanted -= q;
-                            q
-                        })
-                        .collect(),
-                )
-            } else if wanted < total[cutoff] {
-                let mut boundary: Vec<u32> = ids
-                    .par_chunks(chunk)
-                    .zip(&distances)
-                    .flat_map_iter(|(part, distance)| {
-                        part.iter()
-                            .zip(distance)
-                            .filter(|(_, d)| usize::from(**d) == cutoff)
-                            .map(|(&node, _)| self.rows[node as usize])
-                    })
-                    .collect();
-                Ties::Row(*boundary.select_nth_unstable(wanted - 1).1)
-            } else {
-                Ties::Row(u32::MAX)
-            };
-            (cutoff, ties)
-        } else {
-            (0, Ties::Row(u32::MAX))
-        };
-        let order = |a: &(f32, u32), b: &(f32, u32)| {
-            a.0.total_cmp(&b.0)
-                .then(self.rows[a.1 as usize].cmp(&self.rows[b.1 as usize]))
-        };
-        // Stage two: rescore each chunk's survivors with SQ8 and keep its best `count`.
-        let best = |mut scored: Vec<(f32, u32)>| {
-            if scored.len() > count {
-                scored.select_nth_unstable_by(count - 1, order);
-                scored.truncate(count);
-            }
-            scored
-        };
-        let mut locals: Vec<Vec<(f32, u32)>> = ids
-            .par_chunks(chunk)
-            .enumerate()
-            .map(|(c, part)| {
-                let survivors: Vec<u32> = if screen {
-                    let mut quota = match &ties {
-                        Ties::Quotas(q) => q[c],
-                        Ties::Row(_) => 0,
-                    };
-                    part.iter()
-                        .zip(&distances[c])
-                        .filter(|(id, d)| {
-                            let d = usize::from(**d);
-                            d < cutoff
-                                || (d == cutoff
-                                    && match &ties {
-                                        Ties::Row(row) => self.rows[**id as usize] <= *row,
-                                        Ties::Quotas(_) => {
-                                            quota > 0 && {
-                                                quota -= 1;
-                                                true
-                                            }
-                                        }
-                                    })
-                        })
-                        .map(|(id, _)| *id)
-                        .collect()
-                } else {
-                    part.to_vec()
-                };
-                let mut scored = Vec::with_capacity(survivors.len());
-                for (i, &id) in survivors.iter().enumerate() {
-                    if let Some(&next) = survivors.get(i + AHEAD) {
-                        self.codes.prefetch(next);
+            let wanted = keep - below;
+            // One pass over each chunk's distances splits its rows into those under the cutoff and
+            // those at it.
+            let (mut under, ties): (Vec<Vec<u32>>, Vec<Vec<u32>>) = ids
+                .par_chunks(chunk)
+                .zip(&distances)
+                .map(|(part, distance)| {
+                    let (mut under, mut ties) = (Vec::new(), Vec::new());
+                    for (&id, &d) in part.iter().zip(distance) {
+                        let d = usize::from(d);
+                        if d < cutoff {
+                            under.push(id);
+                        } else if d == cutoff {
+                            ties.push(id);
+                        }
                     }
-                    scored.push((self.codes.score(&code, scale, id), id));
-                }
-                best(scored)
-            })
-            .collect();
+                    (under, ties)
+                })
+                .unzip();
+            let mut ties: Vec<u32> = ties.into_iter().flatten().collect();
+            if wanted < ties.len() {
+                ties.select_nth_unstable_by_key(wanted - 1, |&node| self.rows[node as usize]);
+                ties.truncate(wanted);
+            }
+            under.push(ties);
+            under
+                .par_iter()
+                .map(|survivors| rescore(survivors))
+                .collect()
+        } else {
+            ids.par_chunks(chunk).map(rescore).collect()
+        };
         let mut scored = if locals.len() == 1 {
             locals.pop().unwrap()
         } else {

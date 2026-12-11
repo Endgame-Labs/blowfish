@@ -1,0 +1,8 @@
+{"arm": "base", "filter": "len50", "queries": 28016, "m_cycles_per_query": 7.339, "m_instructions_per_query": 9.274, "cpu_ms_per_query": 3.051}
+{"arm": "cand", "filter": "len50", "queries": 28016, "m_cycles_per_query": 5.442, "m_instructions_per_query": 6.994, "cpu_ms_per_query": 2.292}
+{"arm": "base", "filter": "bucket_lt50", "queries": 28016, "m_cycles_per_query": 3.568, "m_instructions_per_query": 5.491, "cpu_ms_per_query": 1.562}
+{"arm": "cand", "filter": "bucket_lt50", "queries": 28016, "m_cycles_per_query": 2.499, "m_instructions_per_query": 4.235, "cpu_ms_per_query": 1.118}
+{"arm": "base", "filter": "lang_de", "queries": 28016, "m_cycles_per_query": 7.232, "m_instructions_per_query": 13.52, "cpu_ms_per_query": 3.019}
+{"arm": "cand", "filter": "lang_de", "queries": 28016, "m_cycles_per_query": 5.683, "m_instructions_per_query": 10.981, "cpu_ms_per_query": 2.41}
+{"arm": "base", "filter": "bucket_lt10", "queries": 28016, "m_cycles_per_query": 2.341, "m_instructions_per_query": 2.963, "cpu_ms_per_query": 1.044}
+{"arm": "cand", "filter": "bucket_lt10", "queries": 28016, "m_cycles_per_query": 1.647, "m_instructions_per_query": 2.184, "cpu_ms_per_query": 0.748}

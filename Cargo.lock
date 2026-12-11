@@ -280,7 +280,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bf-alloc"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "metrics",
  "tikv-jemalloc-ctl",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "bf-auth"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "bf-storage",
  "bytes",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "bf-engine"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "bf-models"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "axum",
  "bf-types",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "bf-storage"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "async-trait",
  "bf-alloc",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "bf-text"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "alyze",
  "async-trait",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "bf-types"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "base64 0.22.1",
  "bf-text",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "bf-vector"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "base64 0.23.1",
  "bf-vector",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "bf-wal"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "blowfish"
-version = "0.1.174"
+version = "0.1.175"
 dependencies = [
  "async-trait",
  "axum",
