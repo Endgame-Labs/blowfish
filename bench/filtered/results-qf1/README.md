@@ -11,3 +11,6 @@ One JSON line per run: recall@10, and the 16-client q/s of each pass. Medians an
 - `qf1-sweep.jsonl`: the post-filter and allowed-only walk sweep on `len_bucket < 50` (12,000-request passes).
 - `sweep1.jsonl`: the first sweep (allowed-only beam on `len_bucket < 50` and `lang = de`; scan shortlist and screen on
   the two bucket filters), taken with the older clock at 12,000 requests.
+- `qf1b.jsonl`, `qf1b-k100.jsonl`, and `qf1b-nq.jsonl` (Round QF1b): the same-graph passes (arms `base`, `a`, and `b` in the tag; `a` ships),
+  the recall@100 check, and the warm-NQ filtered recall@10 check. `qf1.jsonl` and `qf1-cpu.jsonl` measured the first candidate,
+  which was withdrawn.

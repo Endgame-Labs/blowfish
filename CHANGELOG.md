@@ -6,12 +6,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ### Changed
 
-- Filtered vector queries on the warm graph are 1.28 to 1.40 times faster at 16 clients on 1,000,000 multilingual 1,024-dimension rows (one `m7gd.2xlarge`, three alternating 24,000-request passes per arm, recall@10 at least 0.995 on all four filters): `bucket < 50` 4,388 to 6,160 q/s (1.40 times), `len_bucket < 50` 2,124 to 2,844 (1.34), `lang = de` 2,121 to 2,710 (1.28), `bucket < 10` 6,520 to 9,020 (1.38). Server CPU per query fell by 20 to 28 percent. Unfiltered queries run the same code. Three changes, none of which changes a format or a setting:
-  - A broad filter's post-filter walk holds as many allowed rows in its beam as the unfiltered walk's calibrated beam (the effort that matches IVF's recall), capped at the 40 per wanted row the rule used before, instead of always 40 per wanted row. On a 50 percent filter at a calibrated beam of 232 that is 464 slots instead of 800. Recall@10 moved from 0.9972 to 0.9950 on `len_bucket < 50`, 0.9984 to 0.9964 on `lang = de`, and the same unfiltered recall (0.994) is the target.
-  - A filtered scan's exact-rerank shortlist is 1.5 times `k` (15 at `k` 10, was 30) and its one-bit screen keeps 100 rows per wanted row (1,000 at `k` 10, was 2,000), and a filtered walk also reranks 15. Recall@10 on `bucket < 50` is 0.9994 (was 0.9998) and on `bucket < 10` 0.9998 (was 1.0000).
+- Filtered vector queries on the warm graph are 1.08 to 1.17 times faster at 16 clients on 1,000,000 multilingual 1,024-dimension rows, with recall@10 identical to the previous release on every filter (one `m7gd.2xlarge`, one server and one graph, three alternating 24,000-request passes per arm): `bucket < 50` 4,293 to 4,992 q/s (1.16 times), `bucket < 10` 7,067 to 8,276 (1.17), `lang = de` 2,165 to 2,431 (1.12), `len_bucket < 50` 2,204 to 2,374 (1.08). Unfiltered queries run the same code (1.01 times, within noise). Recall@100 on the same filters, and filtered recall@10 on warm NQ (2.68 million rows, filters of 50, 25, and 5 percent), are identical. Two changes, neither of which changes a format or a setting:
+  - A filtered scan's and a filtered walk's exact-rerank shortlist is 1.5 times `k` (15 at `k` 10, was 30), which halves the exact rerank.
   - The scan picks the rows to rescore in one pass over the Hamming distances instead of three, with the same rows and ties (the existing chunk, packing, and tie tests pass unchanged).
 
-  Round QF1 in [docs/benchmarks.md](docs/benchmarks.md), which also reports that on this box main already ran 1.12 to 1.43 times Qdrant 1.20's rate at its first recall of 0.95 on all four filters, and what the allowed-only walk and the other leads did.
+  Round QF1 in [docs/benchmarks.md](docs/benchmarks.md), which also reports that main v0.1.173 already runs 1.12 to 1.43 times Qdrant 1.20's rate at its first recall@10 of 0.95 on all four filters (1.72 to 2.91 times at 0.99), and what the walk-beam, scan-screen, and allowed-only-walk leads that did not ship did.
 
 ## [0.1.173] - 2026-12-11
 
