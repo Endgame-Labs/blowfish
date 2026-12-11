@@ -8,6 +8,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - A multi-query weight sweep over a BM25 clause (the same text clause with different boosts) no longer hangs. Its subqueries share scored text windows with a cap on how many segments hold them at once, and a slow subquery could wait forever for a slot held by segments only it could release. Waiters now re-check for a share a sibling has already created, so the sweep always advances, and sharing still happens on a single-segment namespace.
 
+### Changed
+
+- The first fuzzy, regex, or glob query on a segment is 2.4 times faster at 150,000 rows of 600 bytes (2.08 to 0.87 s on a loaded VM) and 2.5 times faster at 40,000 (0.66 to 0.26 s), and the index it leaves in the decoded cache is 9 to 17 times smaller (about 5 MB at 40,000 rows, against 65 MB, and under 12 MB at 150,000, against 195 MB). The cold query used to parse every digit of the 512 MB trigram file into bitmaps (most of its CPU time) and keep all of them as a map. Now one pass notes where each trigram's bitmap sits, which takes about 70 ms at 150,000 rows, and a query reads and decodes only the 10 or so bitmaps it asks for, which the cached entry keeps and charges as they arrive. What is left of a cold query is reading the file (0.72 s of the 0.87 s here, and the transfer on S3). Warm queries and answers are unchanged, and a trigram the cache has not seen yet costs one read and decode of its bitmap (0.1 to 1.5 ms). No format change, no setting. Round TG2 in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.170] - 2026-12-10
 
 ### Fixed

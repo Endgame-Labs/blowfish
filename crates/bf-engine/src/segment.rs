@@ -283,7 +283,9 @@ fn charge_memo(
         let (key, ptr) = (key.to_owned(), Arc::as_ptr(&index) as usize);
         index.set_memo_charge(
             limit,
-            Arc::new(move |memo| cache.recharge::<bf_text::SegmentReader>(&key, ptr, base + memo)),
+            Arc::new(move |memo| {
+                cache.recharge::<bf_text::SegmentReader>(&key, ptr, base + memo);
+            }),
         );
     }
     index
@@ -657,6 +659,45 @@ pub(crate) async fn get_value_weighed<T: Send + Sync + 'static>(
     })
     .await?;
     Ok(read_cache::insert(&file.key, bytes, value))
+}
+
+/// A segment's trigram index: one pass over the file notes where each bitmap sits, and a query
+/// reads the few bitmaps it needs, which the cached entry keeps and charges as they arrive.
+async fn trigram_index(
+    store: &Storage,
+    file: &SegmentFile,
+) -> Result<Arc<crate::pattern::Trigrams>, ApiError> {
+    use crate::pattern::Trigrams;
+    if let Some(index) = read_cache::get::<Trigrams>(&file.key, file.size) {
+        return Ok(index);
+    }
+    let mut reader = ObjectReader::new(store, file);
+    let bytes = reader.read(0..file.size).await.map_err(index_error)?;
+    let dir = decode_directory(&reader, &bytes, 0)?;
+    reader.prefetched = Some((0, bytes));
+    let b = dir
+        .columns
+        .get("value")
+        .and_then(|c| c.blocks.first())
+        .ok_or_else(corrupt)?;
+    let data = read_block(&reader, b).await?;
+    let (file_ref, offset) = (file.clone(), b.offset);
+    let index =
+        crate::ann_dir::on_worker(async move { Trigrams::open(&data, Some((file_ref, offset))) })
+            .await?;
+    let resident = index.resident_bytes();
+    let index = read_cache::insert(&file.key, resident, index);
+    if let Some(cache) = read_cache::context().map(|c| c.cache) {
+        // Weak: the cache holds the entry, which holds this callback.
+        let cache = Arc::downgrade(&cache);
+        let (key, ptr) = (file.key.clone(), Arc::as_ptr(&index) as usize);
+        index.charge_with(Box::new(move |bytes| {
+            cache
+                .upgrade()
+                .is_some_and(|cache| cache.recharge::<Trigrams>(&key, ptr, bytes))
+        }));
+    }
+    Ok(index)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1277,7 +1318,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
                 put_value(
                     store,
                     format!("{prefix}/trigram.{column}.bfx"),
-                    &crate::pattern::Trigrams::build(docs, name),
+                    &crate::pattern::TrigramFile::build(docs, name),
                 )
                 .await?,
             );
@@ -2820,14 +2861,8 @@ pub(crate) fn filter_rows<'a>(
                         | bf_types::FilterOp::NotIGlob
                 ) && let Some(file) = segment.files.get(&format!("trigram:{attribute}"))
                 {
-                    let index: std::sync::Arc<crate::pattern::Trigrams> = get_value_weighed(
-                        store,
-                        file,
-                        |bytes| crate::pattern::Trigrams::decode(bytes).map_err(index_error),
-                        crate::pattern::Trigrams::resident_bytes,
-                    )
-                    .await?;
-                    let candidates = index.candidates(f, live)?;
+                    let index = trigram_index(store, file).await?;
+                    let candidates = index.candidates(store, f, live).await?;
                     let columns = std::collections::BTreeSet::from([attribute.clone()]);
                     let docs =
                         projected_documents(store, segment, &candidates, Some(&columns)).await?;

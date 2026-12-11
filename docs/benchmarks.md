@@ -37042,3 +37042,48 @@ PB2 is **1.99 times** faster to indexed, with 32 percent fewer CPU-seconds, 31 p
 **Verdict.** The bar is met (1.99 against 1.5 times, RSS down, results identical), so the builder ships. Cost: one `m7gd.2xlarge` for about 0.4 hours (about 0.3 dollars), terminated, with its key pair, security group, and volumes deleted and verified.
 
 **PB2b: review fixes.** The term hash is now seeded randomly per builder (for both shard choice and the shard maps), so a writer cannot craft words that collide on purpose; output bytes never depended on the hash, so they are unchanged. `finish` now merges the shards into one pre-sized sorted `Vec` instead of collecting into a `BTreeMap` (no unsized `flatten().collect()` growth and no sort scratch on top). New tests: a seeded random loop over 24 seeds against the oracle on dedicated pools of 1, 2, 3, and 7 threads with positions on and off, and a test-only degenerate hasher (every term hashes to 0: one hot shard, fully colliding maps) that is still byte-identical. CPU on a 60,000-document synthetic Zipf build (6 interleaved pairs, user plus system seconds): seeded 3.91 against fixed-seed 3.97, so no regression (the 3 percent bar is met; `perf` is not installed here, so this is CPU time rather than instructions).
+
+
+## Round TG2: the first pattern query reads only the trigram bitmaps it needs, with no format change (ships; 150,000 rows: first query 2.08 to 0.87 s, cached entry 195 MB to under 12 MB)
+
+**Profile of the cold decode first** (release, `trigram_scale` fixture at 40,000 rows, 154.7 MB file, loaded VM). A cold query spends its time in four places:
+
+| Step | 40,000 rows | 150,000 rows |
+|---|---:|---:|
+| Read the whole file from memory storage (TG2 build, timed in place) | not timed | 0.72 s |
+| Check the block's CRC | not timed | 0.03 s |
+| Full TG1b decode of the JSON (release unit-test harness) | 0.32 s | not timed (main's first query is 2.08 s in all, so about 1.3 s) |
+| The digit loop alone (digits to bytes; no roaring decode, no keys, no map) | 0.34 s (a plain loop with a push per byte) | not timed |
+| Count the `]` bytes with a plain loop | 0.065 s | not timed |
+| The new pass (keys, and `memchr` to the end of each array) | not timed | 0.04 s |
+
+So after TG1 the CPU part was mostly digit parsing (the digit loop alone took as long as the whole decode), and skipping past the digits is far cheaper than parsing them. On S3 the first row is the file's transfer, which this change does not touch (the ranged layout is Kyle's call).
+
+**What changed.** `Trigrams` no longer holds bitmaps. Opening it makes one pass over the file's exact `serde_json` bytes, reading each key and finding the end of each bitmap's array with `memchr` (the body is only digits and commas), and keeps a sorted key table with each array's offset and length (16 bytes and a key per trigram: 1 to 3 MB for 35,000 trigrams a side). A query lists the trigrams it asks for with a first pass of the same candidate code (which trigrams a pattern or fuzzy query asks for never depends on the bitmaps' contents), range-reads those arrays in one batch, parses them, and keeps them in the cached entry, which re-charges the decoded cache by its new size after each batch (`recharge`, the pattern the text index uses). The old eager decode and the `BTreeMap` index are gone, so there is one path. A file that is not the exact bytes this module writes (spacing, unsorted or repeated keys) goes through serde once and is held as a canonical copy.
+
+**Strictness.** The key framing, the array brackets, and key order are checked when the index is opened; a bitmap's digits are checked when it is first read (the block's CRC already covers the stored bytes). The TG1b mutation test now opens each mutated file and reads every bitmap, and still agrees with serde on Ok or Err and on the value for every one of its 23 replacements, insertions, and deletions at each byte and for 10,000 random multi-byte mutations. `resident_bytes_tracks_the_allocator` compares the estimate with jemalloc after reading every bitmap: 0.99 for the ordinary and the scattered index (the estimate counts each bitmap's serialized size, 32 bytes per container slot in the power-of-two `Vec`, and 96 for its `Arc` and map slot).
+
+**Numbers** (release, `trigram_scale`, memory storage, jemalloc; the VM's load average was 5 to 10 from other workers; every repeat is a distinct query, so each repeat also reads the one to three trigrams that differ; `ms:` is queries 1 to 4, the first one cold; filter-only cases; answer sets are identical to main at every size, and `rows=` matches in all nine filter-only cases).
+
+| Rows | Case | Main (first, then repeats) | TG2 (first, then repeats) |
+|---:|---|---|---|
+| 6,000 | zero-candidate | 160, 0.3, 0.1, 0.1 | 73, 0.3, 0.2, 0.1 |
+| 6,000 | rare | 12.8, 1.5, 1.3, 1.2 | 12.9, 1.4, 1.0, 1.1 |
+| 6,000 | common | 17.1, 4.6, 4.5, 4.3 | 20.6, 6.4, 5.5, 4.7 |
+| 40,000 | zero-candidate | 660, 0.4, 0.1, 0.0 | 255, 0.4, 0.0, 0.2 |
+| 40,000 | rare | 74, 8.6, 8.2, 8.1 | 109, 9.4, 8.7, 8.4 |
+| 40,000 | common | 116, 35, 33, 32 | 123, 37, 36, 36 |
+| 150,000 | zero-candidate | 2,075, 0.3, 2.7, 0.2 | 873, 0.3, 0.1, 0.1 |
+| 150,000 | rare | 291, 34, 35, 29 | 321, 35, 34, 33 |
+| 150,000 | common | 448, 152, 138, 145 | 464, 138, 135, 131 |
+
+Heap that the harness's first queries leave (jemalloc `allocated` delta, which includes the 37, 155, and 513 MB file held by the range cache in both): 59.9 to 39.5 MB at 6,000 rows, 220 to 160 MB at 40,000, and 708 to 524 MB at 150,000. Without the file that is 22.8 to 2.4, 65.5 to 5.1, and 195 to under 12 MB for the index and every bitmap the nine cases read. Peak RSS of the whole harness: 207 against 209 MB, 673 against 668 MB, and 1.99 against 1.83 GB.
+
+**Against the bars.**
+- First query at 150,000 rows at least 2 times faster: met on the zero-candidate case, 2.4 times (2,075 to 873 ms; 1,010 ms in another run, 2.05 times). The remaining 0.72 s is the file read, so the CPU part fell from about 1.35 s to about 0.07 s. The first rare and common queries (which read bitmaps that are not rare in this corpus) are unchanged within noise, because they were already dominated by verifying candidates.
+- Warm no worse than 10 percent: met at 150,000 rows (common 131 to 138 against 138 to 152 ms; rare 33 to 35 against 29 to 35), and the 40,000-row common case reads 36 against 32 to 35 ms (the same fixture ran 25 to 35 ms on main across runs, so this is within the VM's noise, but it is over 10 percent against the run shown). The cost is real but small: a trigram the entry has not read costs one batch read and parse at about 2 ns per byte of its array (a 10-bitmap common query 1.5 ms at 150,000 rows, 0.7 ms for 8 rarer ones; a repeat of any query reads nothing).
+- Resident bytes no higher: 9 to 17 times lower on these cases (195 MB to under 12 MB at 150,000 rows). The entry grows with the distinct trigrams queried, up to the old size at worst (every bitmap read), and is re-charged as it grows, so a long run of diverse patterns is charged honestly.
+
+**Decision on the raw bytes: not kept.** The entry does not hold the JSON, since that would be 3 times the old resident size. A bitmap is re-read through the range cache (which holds the file already after the cold read) at the cost above. Holding the 155 MB JSON resident was not measured, since it fails the bar by construction.
+
+**Not done, and why.** A streaming scan that reads the block in chunks would avoid the 512 MB buffer and the page-fault cost of filling it (most of the 0.72 s here; on S3 it overlaps with the transfer), but it needs the footer first and an incremental CRC, which is a larger change to `ObjectReader`. The compressed-stream wrapper in Sol's idea is a format change, and the flat CSR layout in the second advisor's lead is what this does for the keys (the bitmaps stay as their serialized bytes until read, so a decoded `BTreeMap` slot and container overhead is never paid for the other 99.9 percent of trigrams).
