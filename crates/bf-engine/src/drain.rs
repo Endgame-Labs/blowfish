@@ -55,14 +55,16 @@ pub(crate) fn record(bytes: u64, elapsed: Duration) {
     };
 }
 
-/// The process may use this share of its memory limit before writers wait: the rest is for the
-/// allocator's fragmentation, the page cache, and what the build of one pass holds beyond the
-/// estimate below.
+/// The process may use this share of its memory limit before writers wait. The rest is the
+/// margin for what the admission rule below does not count: a flush's snapshot and build working
+/// set, which starts after the check and adds a transient 0.4 to 0.8 GiB above the ceiling on a
+/// 10 GiB cgroup (FM2 and FM2b), plus the allocator's fragmentation and the page cache.
 const CEILING_PERCENT: u64 = 80;
-/// Bytes of memory the whole life of one logical byte of unindexed tail costs, from the row
-/// arriving to its flush finishing: the resident rows and their analysis, plus the snapshot and
-/// build working set of the pass that flushes them. Measured on a 10 GiB cgroup (FM2): a tail
-/// capped at 1.25 GiB logical grew the process by 4.3 GiB, 3.4 times, rounded up to 4.
+/// Bytes of memory one more logical byte of unindexed tail costs while it waits for its flush
+/// and is flushed: the resident rows and their analysis, plus the snapshot and build working
+/// set of the pass. Measured twice on an `m7gd.2xlarge`: 3.4 times (FM2, a 1.25 GiB tail growing
+/// the process by 4.3 GiB; FM2b, a 20 GiB cgroup growing 4.9 GiB against 2.3 GiB at a 0.5 GiB
+/// tail), rounded up to 4.
 const TAIL_AMPLIFICATION: u64 = 4;
 /// Tails reported by namespaces that have not written or flushed for this long are forgotten.
 const TAIL_TTL: Duration = Duration::from_secs(60);
@@ -93,14 +95,17 @@ fn report_tail(ns: &str, tail_bytes: u64) -> (u64, u64) {
 /// the process is close to its memory limit. Every user of the limit (the 429, the pacing, and the
 /// flush trigger) reads this one function.
 ///
-/// Memory in use already holds every tail's resident rows, so the base the tails sit on is
-/// `used` minus the tails, and it does not move as a tail grows. The total tail the process may
-/// carry is what the room between that base and the ceiling holds at [`TAIL_AMPLIFICATION`]:
-/// the reservation is real, because a tail that fills it still has its flush's working set
-/// inside the ceiling. This namespace may hold that total less the other namespaces' tails.
-/// The total never drops below an eighth of `max_unindexed` (so a process full of caches still
-/// makes progress and the indexer has a tail to flush), split among the namespaces with a tail,
-/// and it is `max_unindexed` whenever memory use is not known.
+/// The tails of all namespaces together may grow by what the room under the ceiling holds at
+/// [`TAIL_AMPLIFICATION`]: writers are admitted until memory in use reaches the ceiling, and the
+/// margin above it (see [`CEILING_PERCENT`]) holds the flush's working set. Reserving that
+/// working set in the admission as well, so a full tail could flush entirely under the ceiling,
+/// was measured and rejected: at 10 GiB it halved the append rate (9,800 to 10,200 rows per
+/// second against 18,100 on main at 20 GiB) and raised query p50 from 38 to 70 to 236 ms, and
+/// the peak did not fall, because the recluster that follows a bulk load peaks higher than the
+/// load does. This namespace may hold the total less the other namespaces' tails. The total never
+/// drops below an eighth of `max_unindexed` (so a process full of caches still makes progress
+/// and the indexer has a tail to flush), split among the namespaces with a tail, and it is
+/// `max_unindexed` whenever memory use is not known.
 pub(crate) fn tail_limit(max_unindexed: u64, ns: &str, tail_bytes: u64) -> u64 {
     let (others, active) = report_tail(ns, tail_bytes);
     limit_at(
@@ -125,8 +130,11 @@ fn limit_at(
         return max_unindexed;
     };
     let ceiling = memory_limit / 100 * CEILING_PERCENT;
-    let base = used.saturating_sub(tail_bytes.saturating_add(others));
-    let total = (ceiling.saturating_sub(base) / TAIL_AMPLIFICATION).min(max_unindexed);
+    let room = ceiling.saturating_sub(used);
+    let total = tail_bytes
+        .saturating_add(others)
+        .saturating_add(room / TAIL_AMPLIFICATION)
+        .min(max_unindexed);
     // At least one byte: a limit of zero would refuse a write onto an empty tail forever.
     let floor = (max_unindexed / 8 / active.max(1)).max(1);
     total.saturating_sub(others).max(floor).min(max_unindexed)
@@ -202,47 +210,32 @@ mod tests {
     fn tail_limit_follows_the_room_under_the_ceiling() {
         // Plenty of room: the configured limit.
         assert_eq!(limit_at(MAX, 0, 0, 1, Some(2_000 * M), MEM), MAX);
-        // 3,000 MiB used with a 400 MiB tail: the base is 2,600, the room 5,400, so 1,350 MiB of
-        // tail, capped at the configured limit.
-        assert_eq!(limit_at(MAX, 400 * M, 0, 1, Some(3_000 * M), MEM), MAX);
-        // Base 6,000 MiB leaves 2,000 MiB, which holds 500 MiB of tail in all.
-        assert_eq!(limit_at(MAX, 100 * M, 0, 1, Some(6_100 * M), MEM), 500 * M);
-        // Past the ceiling the limit is the floor, so the indexer still has a tail to flush.
+        // 6,000 MiB used leaves 2,000 MiB, which holds 500 MiB more tail.
+        assert_eq!(limit_at(MAX, 100 * M, 0, 1, Some(6_000 * M), MEM), 600 * M);
+        // At the ceiling the limit is the tail itself (writers are refused), never below the floor.
+        assert_eq!(limit_at(MAX, 400 * M, 0, 1, Some(8_000 * M), MEM), 400 * M);
         assert_eq!(limit_at(MAX, 0, 0, 1, Some(9_000 * M), MEM), MAX / 8);
+        // The limit never exceeds the configured one.
+        assert_eq!(limit_at(MAX, 1280 * M, 0, 1, Some(0), MEM), MAX);
         // Memory use unknown (or a shared cgroup): the configured limit.
         assert_eq!(limit_at(MAX, 100 * M, 0, 1, None, MEM), MAX);
     }
 
     #[test]
-    fn the_reservation_leaves_room_for_the_build() {
-        // A writer admitted up to the limit must fit its whole amplified tail under the ceiling.
-        for base in [500u64, 2_000, 4_000, 6_000] {
-            let tail = limit_at(MAX, 0, 0, 1, Some(base * M), MEM);
-            let tail = tail.max(MAX / 8);
-            assert!(
-                base * M + tail * TAIL_AMPLIFICATION <= MEM / 100 * CEILING_PERCENT
-                    || tail == MAX / 8,
-                "base {base} MiB admits a {} MiB tail",
-                tail / M
-            );
-        }
-        // The limit does not climb as the tail grows (the base is used minus the tail).
-        let at = |tail: u64| limit_at(MAX, tail, 0, 1, Some((4_000 + tail / M) * M), MEM);
-        assert_eq!(at(0), at(300 * M));
-    }
-
-    #[test]
-    fn namespaces_share_the_limit() {
-        // Base 6,000 MiB: 500 MiB of tail for the process, 300 MiB held by another namespace.
+    fn namespaces_share_the_room() {
+        // 6,000 MiB used: 500 MiB more tail for the process, split by who asks. Another
+        // namespace holds 300 MiB, this one 100 MiB, so this one may reach 100 + 500.
         assert_eq!(
-            limit_at(MAX, 100 * M, 300 * M, 2, Some(6_400 * M), MEM),
-            200 * M
+            limit_at(MAX, 100 * M, 300 * M, 2, Some(6_000 * M), MEM),
+            600 * M
         );
-        // Nothing left: each of four namespaces gets a quarter of the floor, not the whole.
+        // Two namespaces with no room left do not each get the whole floor.
         assert_eq!(
-            limit_at(MAX, 0, 900 * M, 4, Some(9_900 * M), MEM),
-            MAX / 8 / 4
+            limit_at(MAX, 0, 900 * M, 2, Some(9_900 * M), MEM),
+            MAX / 8 / 2
         );
+        // The others hold more than the configured total: this one still has the floor.
+        assert_eq!(limit_at(MAX, 0, 2_000 * M, 4, Some(0), MEM), MAX / 8 / 4);
     }
 
     #[test]

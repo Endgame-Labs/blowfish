@@ -37706,3 +37706,44 @@ There are no new settings. `max_unindexed_bytes` is still the cap.
   counts logically until the publish, so a second counter would have double-charged.
 - **A fixed amplification model of the tail** (`serde_json::Map` plus `OrdMap` at 2 to 2.5 times): the measured total, snapshot and
   build included, is 3.4 times, and the allocator reports the truth directly.
+
+## Round FM2b: review fixes for the headroom tail limit, and why the flush's working set is not reserved in the admission
+
+**Verdict.** The shared-cgroup and multi-namespace fixes ship. Reserving the flush's working set inside the admission was built and
+measured, and **rejected**: it halved the append rate at 10 GiB and did not lower the peak.
+
+**What changed (ships).**
+- `committed_bytes` reads the cgroup's `memory.stat` only when that cgroup's own `memory.max` is a number at or below host RAM
+  (a cgroup with `max` also holds every other process on the host). Otherwise it is the allocator's live bytes, and the fixed
+  limit where there are none. `memory.stat` falls back to the root file the way `memory.max` does, and the cgroup directory is read once.
+- `tail_limit(max, ns, tail)` sums every namespace's tail (a registry in `drain.rs`; an entry ends with its index pass or after
+  60 s idle) and gives a namespace the total less the others' tails. The floor is split among the namespaces that hold a tail, and is
+  at least one byte.
+- The bulk-flush trigger floor (`max(limit * 3 / 4, max / 4)`) is **not** added: when the limit sits at its floor (an eighth of the
+  maximum), a trigger above the limit would leave writers refused while the tail still "waits", until the bulk-flush age.
+
+**Reserving the build in the admission (rejected).** The limit was the room between the memory in use without the tails and the
+ceiling, divided by 4, so a full tail's flush fits under the ceiling. `m7gd.2xlarge`, S3, `TMPDIR` on NVMe, the FM2 load:
+
+| Run | Cgroup | Append rows/s | Query p50 / p90 / p99 (ms) | `VmHWM` (MiB) | Load-phase peak RSS | Post-load peak RSS |
+|---|---|---:|---|---:|---:|---:|
+| reserved | 10 GiB | 9,836 | 71 / 186 / 452 | 8,963 | 8,376 | 8,900 |
+| reserved | 10 GiB | 10,239 | 236 / 391 / 768 | 8,606 | 7,981 | 8,402 |
+| unreserved (the admission that ships) | 10 GiB | 15,190 | 40 / 97 / 517 | 8,795 | 8,678 | 8,564 |
+| unreserved | 10 GiB | 13,730 | 80 / 303 / 731 | 8,899 | 8,530 | 8,428 |
+| candidate, limit not engaged | 20 GiB | 19,048 | 33 / 89 / 635 | 12,726 | 12,408 | 12,019 |
+| main (`d0656220`) | 20 GiB | 18,127 | 38 / 84 / 501 | 12,871 | 12,784 | 11,579 |
+
+- The append rate with the reservation is 54 percent of main's at 20 GiB (bar: 85), and query p50 doubles or worse. The flush starts at
+  three quarters of a limit of about 0.5 GiB, so segments are small and writers wait for the indexer.
+- The peak did not fall, because **the recluster that follows a bulk load peaks higher than the load does** (a merge build over
+  1.6M rows starting about 55 s after the last write: 8.4 to 8.9 GiB against 8.0 to 8.4 GiB during the load). The tail limit does not
+  govern that peak. The next lever is the recluster's build budget, not the writers.
+- The amplification of 3.4 holds at a second point: a 1.25 GiB tail grew the process by about 4.9 GiB at 20 GiB, a 0.5 GiB tail by
+  2.3 GiB at 10 GiB. A full reservation of that therefore leaves about 0.5 GiB of tail on a 5.9 GiB base.
+- The unreserved admission (the tail plus a quarter of the room, as FM2 shipped it) ran 2 of 2 at 10 GiB with no OOM, at 15,190 and
+  13,730 rows/s, **mean 80 percent of main's 20 GiB rate, below the 85 percent bar** (FM2 measured 94.5 percent on another instance;
+  the pre-append RSS here was 5.4 to 5.9 GiB, which leaves a different room). The margin under the cgroup limit is 0.9 to 1.1 GiB at
+  `VmHWM`, **not larger than FM2's 1.2 to 1.7 GiB**: the post-load recluster sets it.
+- At 20 GiB the limit is not engaged (room 8.5 GiB over 4 exceeds the cap) and the rate is +5.1 percent against main (bar: within 5).
+- BM25 results are identical to main's in all runs. About 0.8 instance-hours; everything deleted.
