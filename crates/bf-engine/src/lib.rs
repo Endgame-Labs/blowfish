@@ -407,6 +407,19 @@ impl NamespaceState {
         generation: u64,
         through: u64,
     ) -> bool {
+        self.fast_forward_retiring(manifest, generation, through)
+            .is_some()
+    }
+
+    /// `fast_forward`, handing back the replaced overlay maps so the caller can drop them after
+    /// releasing the write lock: freeing a million-entry tree is not done under the lock.
+    #[must_use]
+    pub(crate) fn fast_forward_retiring(
+        &mut self,
+        manifest: &bf_wal::Manifest,
+        generation: u64,
+        through: u64,
+    ) -> Option<RetiredOverlay> {
         if manifest.deleted
             || generation < self.manifest_seq
             || self.indexed_through > through
@@ -419,29 +432,30 @@ impl NamespaceState {
             || self.entries.iter().filter(|e| e.seq <= through).count() as u64
                 != through - self.indexed_through
         {
-            return false;
+            return None;
         }
-        let marks = std::mem::take(&mut self.marks);
-        let dead_marks: Vec<Id> = marks
+        // Only ids written after `through` stay in the overlay: after a load-sized flush that is
+        // a handful out of a million. One pass over the marks finds them, and the three maps are
+        // rebuilt from that list, instead of probing `marks` for every doc and every shadowed id
+        // and removing every dead mark one at a time (about a second, under the write lock).
+        let survivors: Vec<(Id, u64)> = self
+            .marks
             .iter()
-            .filter(|(_, m)| **m <= through)
+            .filter(|(_, m)| **m > through)
+            .map(|(id, m)| (id.clone(), *m))
+            .collect();
+        let docs = std::mem::take(&mut self.docs);
+        let shadowed = std::mem::take(&mut self.shadowed);
+        self.docs = survivors
+            .iter()
+            .filter_map(|(id, _)| docs.get(id).map(|doc| (id.clone(), doc.clone())))
+            .collect();
+        self.shadowed = survivors
+            .iter()
+            .filter(|(id, _)| shadowed.contains(id))
             .map(|(id, _)| id.clone())
             .collect();
-        self.docs
-            .retain(|id, _| marks.get(id).is_some_and(|m| *m > through));
-        let dropped: Vec<Id> = self
-            .shadowed
-            .iter()
-            .filter(|id| !marks.get(*id).is_some_and(|m| *m > through))
-            .cloned()
-            .collect();
-        for id in dropped {
-            self.shadowed.remove(&id);
-        }
-        self.marks = marks;
-        for id in dead_marks {
-            self.marks.remove(&id);
-        }
+        let marks = std::mem::replace(&mut self.marks, survivors.into_iter().collect());
         self.entries.retain(|e| e.seq > through);
         self.tail_bytes = self.entries.iter().map(|e| e.bytes).sum();
         self.tail_since = self.entries.first().map(|e| e.at);
@@ -462,9 +476,17 @@ impl NamespaceState {
         self.bulk_load_at = manifest.bulk_load_at;
         self.stats = manifest.stats.clone().into();
         self.checkpoint_refreshed = Instant::now();
-        true
+        Some(RetiredOverlay(docs, shadowed, marks))
     }
 }
+
+/// The overlay maps a fast-forward replaced, kept alive only so they are freed outside the lock.
+#[allow(dead_code)]
+pub(crate) struct RetiredOverlay(
+    imbl::OrdMap<Id, Arc<Document>>,
+    imbl::OrdSet<Id>,
+    imbl::OrdMap<Id, u64>,
+);
 /// Query-local diagnostics; backend durations sum overlapping requests.
 #[derive(Clone, Debug)]
 pub struct QueryDiagnostics {
@@ -2906,6 +2928,57 @@ mod tail_tests {
             pruned_through: 0,
             bulk_load_at: None,
             root: false,
+        }
+    }
+
+    /// `fast_forward` rebuilds the overlay from the marks that survive. Against the earlier
+    /// probe-and-remove pass (kept here as the reference), over a long run of overwrites and
+    /// deletes, every cut point leaves the same docs, shadowed ids, and marks.
+    #[test]
+    fn fast_forward_matches_probe_and_remove_reference() {
+        let total = 40u64;
+        for through in [0, 1, 7, 20, 39, 40] {
+            let mut state = NamespaceState::default();
+            let mut x = 0x9e37_79b9u64;
+            for seq in 1..=total {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let a = (x >> 33) % 12;
+                let b = (x >> 40) % 12;
+                let e = if seq % 3 == 0 {
+                    entry(&[a], &[b])
+                } else {
+                    entry(&[a, b], &[])
+                };
+                state.replay(seq, &e);
+            }
+            // Reference: the old algorithm, run on copies of the maps.
+            let marks = state.marks.clone();
+            let mut docs = state.docs.clone();
+            docs.retain(|id, _| marks.get(id).is_some_and(|m| *m > through));
+            let mut shadowed = state.shadowed.clone();
+            let dropped: Vec<Id> = shadowed
+                .iter()
+                .filter(|id| !marks.get(*id).is_some_and(|m| *m > through))
+                .cloned()
+                .collect();
+            for id in dropped {
+                shadowed.remove(&id);
+            }
+            let mut want_marks = marks.clone();
+            for (id, m) in marks.iter() {
+                if *m <= through {
+                    want_marks.remove(id);
+                }
+            }
+            assert!(state.fast_forward(&manifest(through), 1, through));
+            assert_eq!(
+                state.docs.keys().collect::<Vec<_>>(),
+                docs.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(state.shadowed, shadowed, "through {through}");
+            assert_eq!(state.marks, want_marks, "through {through}");
         }
     }
 

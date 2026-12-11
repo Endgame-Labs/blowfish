@@ -1608,13 +1608,15 @@ impl Engine {
         // This node wrote the manifest and holds the tail in memory, so adopt the checkpoint
         // directly. Re-reading the tail from the object store would download every unindexed
         // document again on every publication, with the state locked against writes.
-        if !current.fast_forward(&manifest, generation, state.seq) {
+        let retired = current.fast_forward_retiring(&manifest, generation, state.seq);
+        if retired.is_none() {
             let truncated = self.catch_up_prefix(&wal, &mut current).await?;
             handle
                 .backlog
                 .store(truncated, std::sync::atomic::Ordering::Release);
         }
         drop(current);
+        drop(retired);
         self.retire_capped_view(&wal, &handle.state.load());
         crate::ann::stage(t0, "idx done");
         Ok(true)
@@ -2044,30 +2046,111 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Syn
     }
     crate::ann::stage(bs0, "bs vectors split");
     drop(vectors);
-    // Segments are independent: build a few at once, keeping their order.
-    let mut out = Vec::with_capacity(batches.len());
-    let mut batch_vectors = batch_vectors.into_iter();
-    for group in batches.chunks(config.build_concurrency.max(1)) {
-        let mut builds = Vec::with_capacity(group.len());
-        for batch in group {
-            let vectors = batch_vectors.next().unwrap_or_default();
-            builds.push(segment::build_with_delegation(
+    // Segments are independent: build a few at once, keeping their order. A window slides over
+    // them (not groups with a barrier between), so the next segment starts its parallel stages
+    // while the previous one is in its serial tail.
+    let builds: Vec<_> = batches
+        .iter()
+        .zip(batch_vectors)
+        .map(|(batch, vectors)| {
+            segment::build_with_delegation(
                 store, ns, schema, metric, batch, vectors, start, end, delegated,
-            ));
-        }
-        let started = std::time::Instant::now();
-        let built = futures::future::try_join_all(builds).await?;
-        let rows: u32 = built.iter().map(|s| s.row_count).sum();
-        metrics::counter!("blowfish_segment_build_millis_total")
-            .increment((started.elapsed().as_secs_f64() * 1000.0) as u64);
-        metrics::counter!("blowfish_segment_build_rows_total").increment(rows as u64);
-        out.extend(built);
-    }
+            )
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let out: Vec<bf_wal::Segment> = run_windowed(builds, config.build_concurrency).await?;
+    let rows: u32 = out.iter().map(|s| s.row_count).sum();
+    metrics::counter!("blowfish_segment_build_millis_total")
+        .increment((started.elapsed().as_secs_f64() * 1000.0) as u64);
+    metrics::counter!("blowfish_segment_build_rows_total").increment(rows as u64);
     Ok(out)
+}
+
+/// Run `builds` with at most `window` in flight, keeping the order of results. As one finishes
+/// the next starts, even while an earlier, slower build is still running: the stream is
+/// unordered (`buffered` would count finished results waiting on an earlier one against the
+/// window), and results are sorted by index afterwards. Results are small, and at most `window`
+/// builds hold memory. A failure is reported as soon as it happens, and dropping the rest of
+/// the stream cancels the builds still in flight.
+async fn run_windowed<T, E, F: std::future::Future<Output = Result<T, E>>>(
+    builds: Vec<F>,
+    window: usize,
+) -> Result<Vec<T>, E> {
+    use futures::{StreamExt, TryStreamExt};
+    let mut out: Vec<(usize, T)> = futures::stream::iter(builds.into_iter().enumerate())
+        .map(|(i, f)| async move { f.await.map(|v| (i, v)) })
+        .buffer_unordered(window.max(1))
+        .try_collect()
+        .await?;
+    out.sort_by_key(|(i, _)| *i);
+    Ok(out.into_iter().map(|(_, v)| v).collect())
 }
 
 #[cfg(test)]
 mod tests {
+    /// The window never holds more than `window` builds in flight, keeps the order of results,
+    /// and starts the next build as soon as one finishes: build 0 is held until builds 1 to 6
+    /// are done, so a build beyond the window must start while build 0 still runs (both a
+    /// barrier and `buffered` would deadlock or fail this).
+    #[tokio::test]
+    async fn windowed_builds_stay_within_the_window_and_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let finished_others = AtomicUsize::new(0);
+        let (active, peak, others) = (&active, &peak, &finished_others);
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let mut gate = Some(gate);
+        let mut builds = Vec::new();
+        for i in 0..12usize {
+            let gate = if i == 0 { gate.take() } else { None };
+            builds.push(async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                if let Some(g) = gate {
+                    // Build 0 waits until builds 1..=6 finished (window is 3, so 3..=6 are
+                    // beyond it); the timeout turns a stuck window into a failure.
+                    tokio::time::timeout(std::time::Duration::from_secs(5), g)
+                        .await
+                        .expect("build 0 was never released: the window did not slide")
+                        .unwrap();
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(1 + (i as u64 % 3))).await;
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok::<usize, ()>(i)
+            });
+        }
+        // The releaser is itself a future driven alongside: it waits for builds 1..=6.
+        let releaser = async {
+            while others.load(Ordering::SeqCst) < 6 {
+                tokio::task::yield_now().await;
+            }
+            let _ = release.send(());
+        };
+        let counted: Vec<_> = builds
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| async move {
+                let r = b.await;
+                if i > 0 {
+                    others.fetch_add(1, Ordering::SeqCst);
+                }
+                r
+            })
+            .collect();
+        let (out, ()) = tokio::join!(run_windowed(counted, 3), releaser);
+        assert_eq!(out.unwrap(), (0..12).collect::<Vec<_>>());
+        assert!(peak.load(Ordering::SeqCst) <= 3, "peak {:?}", peak);
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        assert!(
+            run_windowed(vec![async { Err::<u8, _>("x") }], 0)
+                .await
+                .is_err()
+        );
+    }
+
     use super::*;
 
     fn names(n: usize) -> Vec<String> {

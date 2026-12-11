@@ -119,108 +119,131 @@ fn bundle_as(bytes: Vec<u8>, compressed_positions: bool, output: u32) -> io::Res
         return Err(invalid("invalid transcode document lengths"));
     }
     let has_positions = u32::from_le_bytes(footer[12..16].try_into().unwrap()) != 0;
-    let mut terms = Vec::new();
-    let mut position_data = Vec::new();
-    for (_, offset, len, crc) in &header.chunks {
-        let blob = checked_slice(&bytes, *offset as usize..*offset as usize + *len as usize)?;
-        verify(blob, *crc)?;
-        let blob = Bytes::copy_from_slice(blob);
-        let map = if version >= VERSION_BUNDLED {
-            SegmentReader::decode_bundle(&blob, false)?
-        } else {
-            fst::Map::new(blob).map_err(|e| invalid(&e.to_string()))?
-        };
-        let mut stream = map.stream();
-        while let Some((text, handle)) = stream.next() {
-            let df = (handle & DF_MASK) as u32;
-            let count = (df as usize).div_ceil(BLOCK);
-            let size = RECORD_HEADER + BLOCK_META * count + 4;
-            let offset = (handle >> DF_BITS) as usize;
-            let record = checked_slice(&bytes, offset..offset + size)?;
-            verify(
-                &record[..size - 4],
-                u32::from_le_bytes(record[size - 4..].try_into().unwrap()),
-            )?;
-            let mut c = Cursor::new(&record[..size - 4]);
-            if df == 0 || c.u32()? != df || c.u32()? as usize != count {
-                return Err(invalid("invalid bundled term record"));
-            }
-            let mut blocks = (0..count)
-                .map(|_| BlockMeta::decode(&mut c))
-                .collect::<io::Result<Vec<_>>>()?;
-            let mut previous = None;
-            for (i, b) in blocks.iter().enumerate() {
-                check_block(b, docs, previous, lengths as u64, has_positions)?;
-                if b.count as usize != (df as usize - i * BLOCK).min(BLOCK) {
-                    return Err(invalid("invalid transcode block count"));
-                }
-                previous = Some(b.last);
-            }
-            let mut payloads = Vec::with_capacity(blocks.len());
-            for b in &mut blocks {
-                let posting = checked_slice(
-                    &bytes,
-                    b.offset as usize..b.offset as usize + b.size as usize,
+    // Each dictionary chunk decodes on its own: its terms, and its positions in a buffer of its
+    // own, whose offsets shift to their place when the chunks join in order.
+    let decode_chunk =
+        |&(_, offset, len, crc): &(Vec<u8>, u64, u32, u32)| -> io::Result<(Vec<Term>, Vec<u8>)> {
+            let mut terms = Vec::new();
+            let mut position_data = Vec::new();
+            let blob = checked_slice(&bytes, offset as usize..offset as usize + len as usize)?;
+            verify(blob, crc)?;
+            let blob = Bytes::copy_from_slice(blob);
+            let map = if version >= VERSION_BUNDLED {
+                SegmentReader::decode_bundle(&blob, false)?
+            } else {
+                fst::Map::new(blob).map_err(|e| invalid(&e.to_string()))?
+            };
+            let mut stream = map.stream();
+            while let Some((text, handle)) = stream.next() {
+                let df = (handle & DF_MASK) as u32;
+                let count = (df as usize).div_ceil(BLOCK);
+                let size = RECORD_HEADER + BLOCK_META * count + 4;
+                let offset = (handle >> DF_BITS) as usize;
+                let record = checked_slice(&bytes, offset..offset + size)?;
+                verify(
+                    &record[..size - 4],
+                    u32::from_le_bytes(record[size - 4..].try_into().unwrap()),
                 )?;
-                verify(posting, b.crc)?;
-                let decoded = packed_postings(posting, b)?;
-                if decoded.iter().any(|&(row, tf)| {
-                    tf > doc_lengths[row as usize] || doc_lengths[row as usize] < b.min_length
-                }) {
-                    return Err(invalid("invalid transcode posting length"));
+                let mut c = Cursor::new(&record[..size - 4]);
+                if df == 0 || c.u32()? != df || c.u32()? as usize != count {
+                    return Err(invalid("invalid bundled term record"));
                 }
-                let payload = if output_compact && b.count < BLOCK as u32 {
-                    compact::encode_tail(&decoded)
-                } else {
-                    posting.to_vec()
-                };
-                b.size = payload.len() as u32;
-                b.crc = crc32fast::hash(&payload);
-                payloads.push(payload);
-                let start = usize::try_from(b.positions)
-                    .map_err(|_| invalid("position offset overflow"))?;
-                let end = start
-                    .checked_add(b.positions_size as usize)
-                    .ok_or_else(|| invalid("position size overflow"))?;
-                if start < positions || end > chunks_start {
-                    return Err(invalid("phrase positions outside their region"));
-                }
-                let raw = checked_slice(&bytes, start..end)?;
-                verify(raw, b.positions_crc)?;
-                let new_start = position_data.len();
-                if compressed_positions || !output_compressed {
-                    if !raw.is_empty() {
-                        let mut decoder = positions::Decoder::new(raw, compressed_positions)?;
-                        for &(_, tf) in &decoded {
-                            decoder.document(tf)?;
-                        }
-                        decoder.finish()?;
+                let mut blocks = (0..count)
+                    .map(|_| BlockMeta::decode(&mut c))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let mut previous = None;
+                for (i, b) in blocks.iter().enumerate() {
+                    check_block(b, docs, previous, lengths as u64, has_positions)?;
+                    if b.count as usize != (df as usize - i * BLOCK).min(BLOCK) {
+                        return Err(invalid("invalid transcode block count"));
                     }
-                    position_data.extend_from_slice(raw);
-                } else if !raw.is_empty() {
-                    let frequencies = decoded.iter().map(|&(_, tf)| tf);
-                    let mut decoder = positions::Decoder::new(raw, false)?;
-                    let documents = frequencies
-                        .map(|tf| decoder.document(tf))
-                        .collect::<io::Result<Vec<_>>>()?;
-                    decoder.finish()?;
-                    positions::encode(documents.iter().map(Vec::as_slice), &mut position_data);
+                    previous = Some(b.last);
                 }
-                b.positions = new_start as u64;
-                b.positions_size = u32::try_from(position_data.len() - new_start)
-                    .map_err(|_| input("position block too large"))?;
-                b.positions_crc = crc32fast::hash(&position_data[new_start..]);
+                let mut payloads = Vec::with_capacity(blocks.len());
+                for b in &mut blocks {
+                    let posting = checked_slice(
+                        &bytes,
+                        b.offset as usize..b.offset as usize + b.size as usize,
+                    )?;
+                    verify(posting, b.crc)?;
+                    let decoded = packed_postings(posting, b)?;
+                    if decoded.iter().any(|&(row, tf)| {
+                        tf > doc_lengths[row as usize] || doc_lengths[row as usize] < b.min_length
+                    }) {
+                        return Err(invalid("invalid transcode posting length"));
+                    }
+                    let payload = if output_compact && b.count < BLOCK as u32 {
+                        compact::encode_tail(&decoded)
+                    } else {
+                        posting.to_vec()
+                    };
+                    b.size = payload.len() as u32;
+                    b.crc = crc32fast::hash(&payload);
+                    payloads.push(payload);
+                    let start = usize::try_from(b.positions)
+                        .map_err(|_| invalid("position offset overflow"))?;
+                    let end = start
+                        .checked_add(b.positions_size as usize)
+                        .ok_or_else(|| invalid("position size overflow"))?;
+                    if start < positions || end > chunks_start {
+                        return Err(invalid("phrase positions outside their region"));
+                    }
+                    let raw = checked_slice(&bytes, start..end)?;
+                    verify(raw, b.positions_crc)?;
+                    let new_start = position_data.len();
+                    if compressed_positions || !output_compressed {
+                        if !raw.is_empty() {
+                            let mut decoder = positions::Decoder::new(raw, compressed_positions)?;
+                            for &(_, tf) in &decoded {
+                                decoder.document(tf)?;
+                            }
+                            decoder.finish()?;
+                        }
+                        position_data.extend_from_slice(raw);
+                    } else if !raw.is_empty() {
+                        let frequencies = decoded.iter().map(|&(_, tf)| tf);
+                        let mut decoder = positions::Decoder::new(raw, false)?;
+                        let documents = frequencies
+                            .map(|tf| decoder.document(tf))
+                            .collect::<io::Result<Vec<_>>>()?;
+                        decoder.finish()?;
+                        positions::encode(documents.iter().map(Vec::as_slice), &mut position_data);
+                    }
+                    b.positions = new_start as u64;
+                    b.positions_size = u32::try_from(position_data.len() - new_start)
+                        .map_err(|_| input("position block too large"))?;
+                    b.positions_crc = crc32fast::hash(&position_data[new_start..]);
+                }
+                terms.push(Term {
+                    text: text.to_vec(),
+                    df,
+                    blocks,
+                    payloads,
+                    compact: output_compact,
+                    slim: output_slim,
+                    positions: has_positions,
+                });
             }
-            terms.push(Term {
-                text: text.to_vec(),
-                df,
-                blocks,
-                payloads,
-                compact: output_compact,
-                slim: output_slim,
-                positions: has_positions,
-            });
+            Ok((terms, position_data))
+        };
+    use rayon::prelude::*;
+    let decoded_chunks: Vec<(Vec<Term>, Vec<u8>)> = header
+        .chunks
+        .par_iter()
+        .map(decode_chunk)
+        .collect::<io::Result<_>>()?;
+    let mut terms: Vec<Term> = Vec::with_capacity(decoded_chunks.iter().map(|c| c.0.len()).sum());
+    let mut position_data: Vec<u8> =
+        Vec::with_capacity(decoded_chunks.iter().map(|c| c.1.len()).sum());
+    for (mut chunk_terms, chunk_positions) in decoded_chunks {
+        let base = position_data.len() as u64;
+        for term in &mut chunk_terms {
+            for b in &mut term.blocks {
+                b.positions += base;
+            }
         }
+        position_data.extend_from_slice(&chunk_positions);
+        terms.append(&mut chunk_terms);
     }
     let mut out = Vec::new();
     for term in &mut terms {
