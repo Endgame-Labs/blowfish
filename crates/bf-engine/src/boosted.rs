@@ -119,7 +119,10 @@ impl Drop for SegmentLease {
                 *scored = Vec::new();
             }
             if let Some(parent) = share.parent.upgrade() {
-                let mut segments = parent.segments.lock().expect("text share lock");
+                let mut segments = parent
+                    .segments
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if segments.remove(&share.key).is_some() {
                     let active = share.sweep.in_flight.load(Ordering::Relaxed);
                     share
@@ -193,7 +196,10 @@ impl TextShare {
             // can slip between our check and awaiting `notified`.
             notified.as_mut().enable();
             {
-                let mut segments = self.segments.lock().expect("text share lock");
+                let mut segments = self
+                    .segments
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(existing) = segments.get(&key).cloned() {
                     return Some(SegmentLease(existing));
                 }
@@ -227,7 +233,7 @@ impl TextShare {
         let key = format!("{docs_key}|{own}");
         self.segments
             .lock()
-            .expect("text share lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
             .cloned()
     }
@@ -258,10 +264,15 @@ impl SegmentShare {
     ) -> std::io::Result<Vec<(usize, Block)>> {
         self.wanted
             .lock()
-            .expect("wanted windows lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend_from_slice(windows);
         let mut scored = self.scored.lock().await;
-        let mut missing = std::mem::take(&mut *self.wanted.lock().expect("wanted windows lock"));
+        let mut missing = std::mem::take(
+            &mut *self
+                .wanted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         missing.sort_unstable();
         missing.dedup();
         if scored.is_empty() {
