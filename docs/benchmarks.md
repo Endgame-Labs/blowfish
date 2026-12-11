@@ -37263,6 +37263,29 @@ a slower or more loaded client than I could build in this time box. BB1e changes
 so I read this as noise from a burst too short to queue anything, not a regression, but I did not prove it.
 
 
+### BB1f: the HTTP/1.1 win, confirmed when the burst queues
+
+**Question.** BB1e's loopback burst finished in 0.5 to 0.9 s, so nothing queued and its HTTP/1.1 numbers were noise. Does the win from BB1b and BB1d hold on ba1db76 when the burst is long enough to queue, and is the branch ever worse than main when nothing queues?
+
+**Setup.** Release builds of main (3d8e2a6, v0.1.170) and ba1db76 in separate target dirs, built in parallel (binary mtimes 4 s apart). Local file store, indexing off, default pool (1 GiB reserve). A Node HTTP/1.1 client with one keep-alive connection per upload, bodies of 50.8 MB (24,500 rows, 384-d base64 f32 into an f16 schema), and a 1 KiB write probe every 50 ms to another namespace on its own connection. Arms run in interleaved pairs, with the order alternated. The VM was loaded the whole time (load average 20 to 24 from other workers), which makes absolute times high but hits both arms alike. Medians are over the pairs. EC2 was not needed.
+
+| Run (pairs) | Arm | Probe p50 (ms) | Probe p99 (ms) | Probe max (ms) | Burst (s) | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| 64 uploads, unlimited (4) | main | 3,510 | 8,215 | 8,292 | 10.5 | 5,399 |
+| | branch | 316 | 741 | 771 | 9.9 | 5,292 |
+| 16 uploads at 50 MB/s each (4) | main | 29 | 1,834 | 1,860 | 4.55 | 1,880 |
+| | branch | 24 | 775 | 797 | 4.53 | 1,833 |
+| 16 uploads, unlimited (6) | main | 340 | 2,151 | 2,151 | 3.69 | 1,847 |
+| | branch | 130 | 947 | 947 | 3.31 | 1,830 |
+| 2 uploads, nothing queues (6) | main | 12.0 | 36.1 | 36.1 | 0.95 | 422 |
+| | branch | 12.5 | 31.7 | 31.7 | 0.88 | 416 |
+
+Per-pair probe max, main to branch, 64 uploads: 7,592 / 716, 13,461 / 812, 8,992 / 729, and 6,952 / 828 ms (**8.4 to 16.6 times lower, median 10.8**). 16 uploads at 50 MB/s: 2.3, 2.7, 2.1, and 1.9 times lower. The 16-upload unlimited burst took 3 to 5 s here (the loaded VM slowed the drain, so it queued, unlike BB1e), and the branch's max was lower in 5 of 6 pairs (median 2.3 times). Failures: 0 in every run (no 413, no 5xx, no client errors), and every upload returned 200. Peak RSS is the same within 2 percent; 64 uploads reach about 5.3 GB in both arms, because the pool bounds bytes read ahead, not the bodies that both main and the branch hold once admitted.
+
+**The unqueued case.** With 2 uploads (100 MB, inside the 128 MiB pool) nothing waits, and the arms match: probe p50 12.0 against 12.5 ms, max 36.1 against 31.7 ms, burst 0.95 against 0.88 s, RSS 422 against 416 MiB. So BB1e's apparent slowdown (branch 226 to 782 ms against main 160 to 480 ms, six pairs) was noise from a sub-second burst on a load-sensitive max. I found no cost from the per-poll expiry check or the semaphore traffic at this resolution, so I did not profile further and changed no code.
+
+**Verdict: merge.** The bar (queued HTTP/1.1 probe max at least 2 times better) is met at 10.8 times with 64 uploads and about 2.3 times with 16 uploads at a realistic 50 MB/s, and the unqueued medians are within noise.
+
 ## Round TA1: the indexer's text statistics count in parallel, once per term (1.33 times faster to indexed, 20 percent less CPU; the bar of 1.25 times is met)
 
 **Question (from PB1).** PB1 found that the NQ text-only load's time to indexed is set by the indexer's statistics update, not by postings building: `text::adjust` tokenized every document a second time on one blocking thread and updated the namespace's document-frequency `BTreeMap` once per token, and `indexer::adjust` serialized every document with `serde_json` (to size it) on the same thread. Bar: at least 1.25 times faster to indexed, at most 10 percent more peak RSS, and identical BM25 results.
