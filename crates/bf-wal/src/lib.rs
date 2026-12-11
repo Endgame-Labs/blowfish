@@ -150,6 +150,37 @@ static DECODERS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLo
 fn json_len(entry: &WalEntry) -> u64 {
     entry.json_len()
 }
+/// Outcome of [`Wal::commit_next`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextCommit {
+    /// The entry holds this slot.
+    Committed(u64),
+    /// An entry committed after the writer's position may change this entry's meaning: catch
+    /// up and revalidate.
+    Conflict,
+}
+
+/// What an entry does to the namespace's schema, for the catalog's rebase check. Replaying a
+/// batch replaces the namespace's schema and metric with the batch's, so two entries commute
+/// only if they carry the same ones. `Some(0)`: changes nothing (an empty fence). `Some(fp)`:
+/// every batch carries the schema and metric hashed as `fp` (never 0). `None`: batches disagree,
+/// so the entry changes the schema partway and conflicts with every rebasing writer.
+pub fn fingerprint(entry: &WalEntry) -> Option<i64> {
+    let mut batches = entry.batches.iter().map(|b| {
+        let json = serde_json::to_vec(&(&b.schema, &b.distance_metric)).unwrap_or_default();
+        // FNV-1a: stable across processes and releases, unlike `DefaultHasher`.
+        let hash = json.iter().fold(0xcbf29ce484222325u64, |h, byte| {
+            (h ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        });
+        // 63 bits, so the value is positive, and never the reserved 0.
+        ((hash >> 1) as i64).max(1)
+    });
+    let Some(first) = batches.next() else {
+        return Some(0);
+    };
+    batches.all(|fp| fp == first).then_some(first)
+}
+
 /// A replayed entry with its serialized size, counted once where it was decoded.
 #[derive(Debug, Clone)]
 pub struct SizedEntry {
@@ -807,7 +838,11 @@ fn record_stage(stage: &'static str, since: std::time::Instant) {
 
 /// A prepared payload awaiting its slot's commit.
 #[derive(Debug, Clone)]
-pub struct Staged(StagedPayload);
+pub struct Staged {
+    payload: StagedPayload,
+    /// Staged under the slot-independent key (`wal-data/<write id>.wal`), for `commit_next`.
+    unslotted: bool,
+}
 #[derive(Debug, Clone)]
 enum StagedPayload {
     Inline(bytes::Bytes),
@@ -817,13 +852,23 @@ enum StagedPayload {
 impl Staged {
     /// Whether committing this entry sends a slot referencing an out-of-line payload.
     pub fn is_external(&self) -> bool {
-        matches!(self.0, StagedPayload::External(_))
+        matches!(self.payload, StagedPayload::External(_))
     }
 
     /// A completed upload with an unknown outcome: `discard` attempts the delete regardless.
     /// The caller must wait for an abandoned upload to finish before discarding its payload.
     pub fn maybe_uploaded() -> Self {
-        Self(StagedPayload::External(None))
+        Self {
+            payload: StagedPayload::External(None),
+            unslotted: false,
+        }
+    }
+    /// [`Staged::maybe_uploaded`] for a payload staged with [`Wal::stage_unslotted`].
+    pub fn maybe_uploaded_unslotted() -> Self {
+        Self {
+            payload: StagedPayload::External(None),
+            unslotted: true,
+        }
     }
 }
 struct LocalPayload {
@@ -914,9 +959,21 @@ impl Wal {
     /// Inline payloads stay in memory until `commit`. Staging concurrently and committing
     /// in order keeps multiple large uploads in flight at once.
     pub async fn stage(&self, seq: u64, entry: &WalEntry) -> Result<Staged, Error> {
+        self.stage_at(Some(seq), entry).await
+    }
+    /// [`Wal::stage`] for an entry whose slot is not known yet ([`Wal::commit_next`] picks it):
+    /// the payload goes under a key that names only the entry's write ID.
+    pub async fn stage_unslotted(&self, entry: &WalEntry) -> Result<Staged, Error> {
+        self.stage_at(None, entry).await
+    }
+    async fn stage_at(&self, seq: Option<u64>, entry: &WalEntry) -> Result<Staged, Error> {
         self.store.cached_bucket_format()?;
+        let unslotted = seq.is_none();
         if entry.tombstone {
-            return Ok(Staged(StagedPayload::Tombstone));
+            return Ok(Staged {
+                payload: StagedPayload::Tombstone,
+                unslotted,
+            });
         }
         let payload = off_reactor(|| {
             let started = std::time::Instant::now();
@@ -930,10 +987,16 @@ impl Wal {
         })?;
         let len = payload.len();
         if len <= INLINE_PAYLOAD_BYTES {
-            return Ok(Staged(StagedPayload::Inline(payload.into())));
+            return Ok(Staged {
+                payload: StagedPayload::Inline(payload.into()),
+                unslotted,
+            });
         }
         // The key carries this attempt's UUID, so large uploads can use concurrent parts.
-        let key = self.staged_payload_key(seq, entry.write_id);
+        let key = match seq {
+            Some(seq) => self.staged_payload_key(seq, entry.write_id),
+            None => self.payload_key(entry.write_id),
+        };
         let started = std::time::Instant::now();
         let result = if len >= WAL_MULTIPART_MIN && self.store.is_conditional() {
             self.store
@@ -948,15 +1011,21 @@ impl Wal {
         if result == CreateResult::Created {
             metrics::counter!("blowfish_wal_bytes_written_total").increment(len as u64);
         }
-        Ok(Staged(StagedPayload::External(Some(len as u64))))
+        Ok(Staged {
+            payload: StagedPayload::External(Some(len as u64)),
+            unslotted,
+        })
     }
     /// Delete a staged payload whose slot was never attempted or is known to reference
     /// a different write. Leave ambiguous commits for the orphan sweep.
     pub async fn discard(&self, seq: u64, entry: &WalEntry, staged: &Staged) -> Result<(), Error> {
         if staged.is_external() {
-            self.store
-                .delete(&self.staged_payload_key(seq, entry.write_id))
-                .await?;
+            let key = if staged.unslotted {
+                self.payload_key(entry.write_id)
+            } else {
+                self.staged_payload_key(seq, entry.write_id)
+            };
+            self.store.delete(&key).await?;
         }
         Ok(())
     }
@@ -966,11 +1035,14 @@ impl Wal {
     /// must lose its conditional commit, rather than publish a reference to a deleted payload.
     /// Fill earlier gaps in order, preserving the contiguous log. Payloads referenced by occupied
     /// slots remain intact, regardless of age; checkpoint reclamation is a separate operation.
-    /// Legacy UUID-only keys have no attempted slot to fence and are left untouched.
+    /// UUID-only keys name no slot. With a catalog they are rebasable writes' payloads: each is
+    /// fenced in the catalog (it can then never commit) before it is deleted, and kept if its
+    /// write committed. Without a catalog they are legacy and left untouched.
     pub async fn collect_orphan_payloads(&self, cutoff: DateTime<Utc>) -> Result<usize, Error> {
         self.store.check_bucket_format().await?;
         self.latest_manifest().await?;
         let mut attempts = std::collections::BTreeMap::<u64, Vec<String>>::new();
+        let mut unslotted = vec![];
         for object in self
             .store
             .list(&format!("ns/{}/wal-data/", self.namespace))
@@ -990,9 +1062,26 @@ impl Wal {
                 .filter(|seq| *seq > 0);
             if let Some(seq) = attempt {
                 attempts.entry(seq).or_default().push(object.key);
+            } else if let Some(id) = object
+                .key
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".wal"))
+                .and_then(|name| Uuid::parse_str(name).ok())
+            {
+                unslotted.push((id, object.key));
             }
         }
         let mut removed = 0;
+        if self.store.has_catalog() {
+            let dir = format!("ns/{}/wal/", self.namespace);
+            for (id, key) in unslotted {
+                if self.store.abandon_write(&dir, id).await? {
+                    self.store.delete(&key).await?;
+                    removed += 1;
+                }
+            }
+        }
         for (seq, keys) in attempts {
             let record = match self.record(seq).await? {
                 Some(record) => record,
@@ -1027,7 +1116,7 @@ impl Wal {
         staged: &Staged,
     ) -> Result<CreateResult, Error> {
         self.store.cached_bucket_format()?;
-        let payload_bytes = match staged.0 {
+        let payload_bytes = match staged.payload {
             StagedPayload::External(bytes) => bytes,
             _ => None,
         };
@@ -1042,7 +1131,7 @@ impl Wal {
             compressed_inline: None,
         };
         let started = std::time::Instant::now();
-        let record = match &staged.0 {
+        let record = match &staged.payload {
             StagedPayload::Inline(payload) => record.encode_compressed(payload)?,
             _ => record.encode()?.into(),
         };
@@ -1051,7 +1140,13 @@ impl Wal {
         let started = std::time::Instant::now();
         let result = self
             .store
-            .create_with_id(&self.key(seq), record, entry.write_id)
+            .create_slot(
+                &self.key(seq),
+                record,
+                entry.write_id,
+                fingerprint(entry),
+                entry.tombstone,
+            )
             .await?;
         record_stage("slot_put", started);
         if result == CreateResult::Created {
@@ -1068,6 +1163,79 @@ impl Wal {
             self.discard(seq, entry, staged).await?;
         }
         Ok(result)
+    }
+    /// Whether [`Wal::commit_next`] is available: metadata lives in a catalog that queues
+    /// commits per namespace.
+    pub fn rebases(&self) -> bool {
+        self.store.has_catalog()
+    }
+    /// Commit at the next free slot after `known`, DuckLake-style: no race for an exact slot.
+    /// The catalog refuses (`NextCommit::Conflict`) when an entry committed after `known` could
+    /// change the meaning of this one: a different schema fingerprint, a namespace tombstone, or
+    /// an entry of unknown effect. Only entries that are valid in any order relative to such
+    /// entries may use this (unconditional upserts under an unchanged schema); `fingerprint`
+    /// must be `Some`. The payload must have been staged with [`Wal::stage_unslotted`]. On
+    /// `Conflict` the staged payload is kept, so a retry can reuse it.
+    pub async fn commit_next(
+        &self,
+        known: u64,
+        entry: &WalEntry,
+        staged: &Staged,
+    ) -> Result<NextCommit, Error> {
+        self.store.cached_bucket_format()?;
+        let fp = fingerprint(entry).ok_or(Error::Format)?;
+        if !staged.unslotted || entry.tombstone {
+            return Err(Error::Format);
+        }
+        let payload_bytes = match staged.payload {
+            StagedPayload::External(bytes) => bytes,
+            _ => None,
+        };
+        let record = CommitRecord {
+            write_id: entry.write_id,
+            // The payload key names only the write ID, so the record does not depend on its slot.
+            payload_seq: None,
+            committed_at: entry.committed_at,
+            tombstone: false,
+            inline: None,
+            redacted: false,
+            payload_bytes,
+            compressed_inline: None,
+        };
+        let started = std::time::Instant::now();
+        let record = match &staged.payload {
+            StagedPayload::Inline(payload) => record.encode_compressed(payload)?,
+            _ => record.encode()?.into(),
+        };
+        let record_len = record.len();
+        let result = self
+            .store
+            .create_next(
+                &format!("ns/{}/wal/", self.namespace),
+                known,
+                record,
+                entry.write_id,
+                fp,
+                false,
+            )
+            .await?;
+        record_stage("slot_put", started);
+        Ok(match result {
+            bf_storage::NextResult::Committed(seq) => {
+                metrics::counter!("blowfish_wal_bytes_written_total").increment(record_len as u64);
+                metrics::histogram!("blowfish_wal_batch_requests")
+                    .record(entry.batches.len() as f64);
+                if seq != known + 1 {
+                    metrics::counter!("blowfish_wal_rebased_commits_total").increment(1);
+                }
+                NextCommit::Committed(seq)
+            }
+            bf_storage::NextResult::AlreadyCommitted(seq) => NextCommit::Committed(seq),
+            bf_storage::NextResult::Conflict => {
+                metrics::counter!("blowfish_wal_cas_conflicts_total").increment(1);
+                NextCommit::Conflict
+            }
+        })
     }
     async fn record(&self, seq: u64) -> Result<Option<CommitRecord>, Error> {
         self.read_record(seq, SLOT_PREFIX_BYTES).await
