@@ -6,8 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The stored form: the JSON of two maps (trigram to Roaring bitmap), which the builder fills
-/// and serde reads or writes. A query never holds one; it holds a [`Trigrams`].
+/// Opens the binary form; the legacy JSON form starts with `{`, so the two never mix.
+const MAGIC: &[u8; 8] = b"BFTG0001";
+/// The builder's form: two maps (trigram to Roaring bitmap), which [`TrigramFile::to_binary`]
+/// writes as the binary layout described there. The JSON a serde round trip of this gives is
+/// the legacy stored form, which [`Trigrams`] still reads. A query never holds one; it holds a
+/// [`Trigrams`].
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct TrigramFile {
     sensitive: BTreeMap<String, RoaringBitmap>,
@@ -23,7 +27,7 @@ enum Side {
 struct Keys {
     text: String,
     ends: Vec<u32>,
-    /// Offset in the JSON and length of `[...]`, per key.
+    /// Offset in the index bytes and length of the key's bitmap (binary) or `[...]` (legacy JSON).
     spans: Vec<(u64, u32)>,
 }
 impl Keys {
@@ -173,6 +177,54 @@ fn parse_bitmap(text: &[u8]) -> Result<RoaringBitmap, ApiError> {
         _ => serde_json::from_slice(text).map_err(|_| crate::segment::corrupt()),
     }
 }
+/// Reads `N` little-endian bytes at `at`, or `None` past the end.
+fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at.checked_add(N)?)?.try_into().ok()
+}
+/// A bitmap's stored bytes in the binary form: Roaring's portable serialization, all of it.
+fn parse_binary_bitmap(bytes: &[u8]) -> Result<RoaringBitmap, ApiError> {
+    let mut rest = bytes;
+    match RoaringBitmap::deserialize_from(&mut rest) {
+        Ok(bitmap) if rest.is_empty() => Ok(bitmap),
+        _ => Err(crate::segment::corrupt()),
+    }
+}
+/// Both maps of the binary form, noting where each bitmap sits without reading any of them.
+/// `None` for anything that is not the exact layout [`TrigramFile::to_binary`] writes: a
+/// wrong length, a key out of order or split inside a character, or offsets that go backwards.
+fn scan_binary(bytes: &[u8]) -> Option<[Keys; 2]> {
+    let mut at = MAGIC.len();
+    let mut side = || -> Option<Keys> {
+        let n = u32::from_le_bytes(le(bytes, at)?) as usize;
+        let keys_len = u32::from_le_bytes(le(bytes, at + 4)?) as usize;
+        let key_ends = at.checked_add(8)?;
+        let bitmap_ends = key_ends.checked_add(n.checked_mul(4)?)?;
+        let key_blob = bitmap_ends.checked_add(n.checked_mul(8)?)?;
+        let bitmap_blob = key_blob.checked_add(keys_len)?;
+        let text = std::str::from_utf8(bytes.get(key_blob..bitmap_blob)?).ok()?;
+        let mut out = Keys::default();
+        let (mut key_start, mut bitmap_start) = (0usize, 0u64);
+        for i in 0..n {
+            let key_end = u32::from_le_bytes(le(bytes, key_ends + 4 * i)?) as usize;
+            let bitmap_end = u64::from_le_bytes(le(bytes, bitmap_ends + 8 * i)?);
+            let len = bitmap_end.checked_sub(bitmap_start)?;
+            out.push(
+                text.get(key_start..key_end)?,
+                (bitmap_blob as u64 + bitmap_start, u32::try_from(len).ok()?),
+            )?;
+            (key_start, bitmap_start) = (key_end, bitmap_end);
+        }
+        // The last key ends the blob, and the last bitmap ends the side.
+        (key_start == keys_len).then_some(())?;
+        at = bitmap_blob.checked_add(usize::try_from(bitmap_start).ok()?)?;
+        (at <= bytes.len()).then_some(())?;
+        out.shrink();
+        Some(out)
+    };
+    let sensitive = side()?;
+    let folded = side()?;
+    (at == bytes.len()).then_some([sensitive, folded])
+}
 fn grams(text: &str) -> Vec<String> {
     text.chars()
         .collect::<Vec<_>>()
@@ -185,7 +237,7 @@ fn grams(text: &str) -> Vec<String> {
 enum Origin {
     Object {
         file: bf_wal::SegmentFile,
-        /// Where the JSON starts in the file.
+        /// Where the index bytes start in the file.
         base: u64,
     },
     Resident(Bytes),
@@ -197,10 +249,12 @@ struct Filled {
     bytes: u64,
 }
 /// A segment's trigram index for queries: the keys and where each bitmap sits in the stored
-/// JSON, built by one pass over the file, and the bitmaps themselves, read and decoded when a
+/// bytes, built by one pass over the file's tables (or its JSON, for a legacy file), and the bitmaps themselves, read and decoded when a
 /// query asks for one and kept (and charged) from then on. A fuzzy or pattern query needs about
 /// 10 of the 35,000 trigrams, and decoding the digits of the rest was most of a cold query.
 pub(crate) struct Trigrams {
+    /// Whether the stored bitmaps are Roaring's bytes (the binary form) or JSON arrays (legacy).
+    binary: bool,
     sides: [Keys; 2],
     origin: Origin,
     /// Heap bytes held whatever has been read: the key tables and a held copy of the JSON.
@@ -220,13 +274,30 @@ fn bitmap_bytes(bitmap: &RoaringBitmap) -> u64 {
     96 + bitmap.serialized_size() as u64 + 32 * containers.next_power_of_two().max(4)
 }
 impl Trigrams {
-    /// Index a stored file's JSON. `object` says where it can be read again (the file and the
-    /// JSON's offset in it); without it, or when the JSON is not the exact bytes this module
-    /// writes (spacing, repeated or unsorted keys), a canonical copy is held instead.
+    /// Index a stored file's trigram bytes (binary, or legacy JSON). `object` says where they can be
+    /// read again (the file and their offset in it); without it, or when legacy JSON is not the
+    /// exact bytes this module wrote (spacing, repeated or unsorted keys), a canonical copy is held
+    /// instead.
     pub fn open(
         bytes: &[u8],
         object: Option<(bf_wal::SegmentFile, u64)>,
     ) -> Result<Self, ApiError> {
+        if bytes.starts_with(MAGIC) {
+            let sides = scan_binary(bytes).ok_or_else(crate::segment::corrupt)?;
+            let (origin, held) = match object {
+                Some((file, base)) => (Origin::Object { file, base }, 0),
+                None => (Origin::Resident(Bytes::copy_from_slice(bytes)), bytes.len()),
+            };
+            let base = sides.iter().map(Keys::heap_bytes).sum::<u64>() + held as u64;
+            return Ok(Self {
+                binary: true,
+                sides,
+                origin,
+                base,
+                filled: Mutex::default(),
+                charge: OnceLock::new(),
+            });
+        }
         let scan = |bytes: &[u8]| {
             let mut r = Reader(bytes);
             r.eat(b"{\"sensitive\":")?;
@@ -253,6 +324,7 @@ impl Trigrams {
         };
         let base = sides.iter().map(Keys::heap_bytes).sum::<u64>() + held;
         Ok(Self {
+            binary: false,
             sides,
             origin,
             base,
@@ -315,7 +387,12 @@ impl Trigrams {
         };
         let mut added = Vec::with_capacity(missing.len());
         for (want, text) in missing.into_iter().zip(&texts) {
-            added.push((want, Arc::new(parse_bitmap(text)?)));
+            let bitmap = if self.binary {
+                parse_binary_bitmap(text)?
+            } else {
+                parse_bitmap(text)?
+            };
+            added.push((want, Arc::new(bitmap)));
         }
         // The charge is made under the lock, so two fills report in the order they land.
         let mut filled = self.filled.lock().expect("trigram lock");
@@ -350,7 +427,12 @@ impl Trigrams {
         for (s, keys) in self.sides.iter().enumerate() {
             for i in 0..keys.ends.len() {
                 let (at, len) = keys.spans[i];
-                let bitmap = parse_bitmap(&bytes[at as usize..at as usize + len as usize])?;
+                let text = &bytes[at as usize..at as usize + len as usize];
+                let bitmap = if self.binary {
+                    parse_binary_bitmap(text)?
+                } else {
+                    parse_bitmap(text)?
+                };
                 out.insert((s == 1, keys.key(i).to_owned()), bitmap);
             }
         }
@@ -446,6 +528,52 @@ impl Trigrams {
 /// Looks up a trigram's bitmap in one of the two maps.
 type Postings<'a> = dyn FnMut(Side, &str) -> Option<Arc<RoaringBitmap>> + 'a;
 impl TrigramFile {
+    /// The stored bytes: [`MAGIC`], then the sensitive map and the folded map, each as
+    ///
+    /// - `n` (u32), the number of trigrams, and `keys_len` (u32), the bytes of all the keys;
+    /// - `n` key end offsets (u32 each, into the key blob);
+    /// - `n` bitmap end offsets (u64 each, into the bitmap blob);
+    /// - the key blob: every trigram's UTF-8 in ascending byte order, back to back;
+    /// - the bitmap blob: every trigram's bitmap in Roaring's portable serialization, back to
+    ///   back, in key order.
+    ///
+    /// All integers are little-endian. A key is found by binary search over the end offsets, and
+    /// a bitmap is one range of the file.
+    pub fn to_binary(&self) -> Result<Vec<u8>, ApiError> {
+        let size: usize = [&self.sensitive, &self.folded]
+            .iter()
+            .flat_map(|map| map.values())
+            .map(RoaringBitmap::serialized_size)
+            .sum();
+        let mut out = Vec::with_capacity(MAGIC.len() + size + 64 * 1024);
+        out.extend_from_slice(MAGIC);
+        for map in [&self.sensitive, &self.folded] {
+            let n = u32::try_from(map.len()).map_err(crate::segment::index_error)?;
+            let keys_len = u32::try_from(map.keys().map(String::len).sum::<usize>())
+                .map_err(crate::segment::index_error)?;
+            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(&keys_len.to_le_bytes());
+            let mut end = 0u32;
+            for key in map.keys() {
+                end += key.len() as u32;
+                out.extend_from_slice(&end.to_le_bytes());
+            }
+            let mut end = 0u64;
+            for bitmap in map.values() {
+                end += bitmap.serialized_size() as u64;
+                out.extend_from_slice(&end.to_le_bytes());
+            }
+            for key in map.keys() {
+                out.extend_from_slice(key.as_bytes());
+            }
+            for bitmap in map.values() {
+                bitmap
+                    .serialize_into(&mut out)
+                    .map_err(crate::segment::index_error)?;
+            }
+        }
+        Ok(out)
+    }
     pub fn build<D: std::borrow::Borrow<Document>>(docs: &BTreeMap<Id, D>, name: &str) -> Self {
         let mut out = Self::default();
         for (row, doc) in docs.values().enumerate() {
@@ -839,6 +967,140 @@ mod tests {
             check(&m);
         }
     }
+    fn mixed_docs() -> BTreeMap<Id, Document> {
+        let mut texts: Vec<String> = [
+            "say \"hello\" back\\slash tab\there\u{1}",
+            "Ünïcödé 🐡 straße İstanbul",
+            "plain ascii text with repeated repeated repeated words",
+            "alpha beta gamma",
+            "alphabet soup",
+            "ab",
+            "",
+        ]
+        .map(String::from)
+        .to_vec();
+        // Dense, sparse, and run-length containers over more than one 65,536-row chunk.
+        texts.extend((0..70_000u64).map(|i| match i % 7 {
+            0 => "dense run abc".into(),
+            1 => format!("rare{}", i % 5003),
+            _ => "xyz".into(),
+        }));
+        docs_of(texts.into_iter())
+    }
+    /// Both stored forms read to the same bitmaps, and a binary file is a fraction of the JSON.
+    #[test]
+    fn binary_and_json_forms_read_the_same() {
+        let file = TrigramFile::build(&mixed_docs(), "s");
+        let json = serde_json::to_vec(&file).unwrap();
+        let binary = file.to_binary().unwrap();
+        assert!(binary.starts_with(MAGIC));
+        assert!(
+            binary.len() * 2 < json.len(),
+            "{} vs {}",
+            binary.len(),
+            json.len()
+        );
+        let from_binary = Trigrams::open(&binary, None).unwrap();
+        assert!(from_binary.binary);
+        assert!(from_binary.entries().unwrap() == maps(&file));
+        assert!(Trigrams::open(&json, None).unwrap().entries().unwrap() == maps(&file));
+        // Writing is deterministic.
+        assert!(binary == file.to_binary().unwrap());
+        // An empty index and one empty side.
+        let empty = TrigramFile::default().to_binary().unwrap();
+        assert!(
+            Trigrams::open(&empty, None)
+                .unwrap()
+                .entries()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    /// Every kind of pattern filter returns the same candidates from the JSON form and the
+    /// binary form of one index.
+    #[tokio::test]
+    async fn binary_and_json_forms_give_the_same_candidates() {
+        let docs = mixed_docs();
+        let file = TrigramFile::build(&docs, "s");
+        let json = Trigrams::open(&serde_json::to_vec(&file).unwrap(), None).unwrap();
+        let binary = Trigrams::open(&file.to_binary().unwrap(), None).unwrap();
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let live: RoaringBitmap = (0..docs.len() as u32).filter(|r| r % 11 != 3).collect();
+        let fuzzy = |q: &str, d: u32, sensitive: bool| json!(["s","Fuzzy",q,{"max_edit_distance":[{"min_query_chars":3*(d+1),"distance":d}],"case_sensitive":sensitive}]);
+        let filters = [
+            json!(["s", "Glob", "*alpha*"]),
+            json!(["s", "IGlob", "*ALPHA*"]),
+            json!(["s", "NotGlob", "*alpha*"]),
+            json!(["s", "Glob", "rare5*"]),
+            json!(["s", "Regex", "dense (run|walk) a.c"]),
+            json!(["s", "Regex", "(?i)STRASSE|straße"]),
+            json!(["s", "Regex", "^$"]),
+            json!(["s", "Regex", "zzzzzz"]),
+            fuzzy("alpah", 1, false),
+            fuzzy("ALPHABET", 2, true),
+            fuzzy("denze run", 1, false),
+            fuzzy("🐡 straße", 1, false),
+            fuzzy("qqqqqqqq", 1, false),
+            fuzzy("ab", 0, false),
+        ];
+        let mut nonempty = 0;
+        for f in filters {
+            let f = Filter::parse(f).unwrap();
+            let a = json.candidates(&store, &f, &live).await.unwrap();
+            let b = binary.candidates(&store, &f, &live).await.unwrap();
+            assert!(a == b, "candidates differ for {f:?}");
+            nonempty += usize::from(!a.is_empty());
+        }
+        assert!(nonempty >= 8, "the filters should mostly match something");
+    }
+    /// A damaged binary file is refused at open (its framing) or at the first read of the
+    /// bitmap that is damaged, and never panics: every prefix, then single and multi-byte
+    /// mutations, then a table that disagrees with its blobs.
+    #[test]
+    fn damaged_binary_files_are_refused_without_panicking() {
+        let docs = docs_of(
+            ["say \"hi\" a\\b", "Ünï 🐡 straße", "abcabc abcd", "xyzzy"]
+                .into_iter()
+                .map(String::from),
+        );
+        let file = TrigramFile::build(&docs, "s");
+        let bytes = file.to_binary().unwrap();
+        let read = |m: &[u8]| Trigrams::open(m, None).and_then(|t| t.entries());
+        assert!(read(&bytes).unwrap() == maps(&file));
+        for len in 0..bytes.len() {
+            assert!(read(&bytes[..len]).is_err(), "prefix {len}");
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(read(&extra).is_err());
+        let mut seed = 0x2545f4914f6cdd1du64;
+        for i in 0..bytes.len() {
+            for flip in [0x01u8, 0x80, 0xff] {
+                let mut m = bytes.clone();
+                m[i] ^= flip;
+                let _ = read(&m);
+            }
+            let mut m = bytes.clone();
+            m.remove(i);
+            assert!(read(&m).is_err(), "removed byte {i}");
+        }
+        for _ in 0..5_000 {
+            let mut m = bytes.clone();
+            for _ in 0..1 + seed % 3 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let at = (seed >> 8) as usize % m.len();
+                m[at] = seed as u8;
+            }
+            let _ = read(&m);
+        }
+    }
     /// A query reads only the bitmaps it asks for, charges each as it arrives, and a repeat
     /// reads nothing more.
     #[tokio::test]
@@ -947,9 +1209,18 @@ mod tests {
                 "common filler".to_string()
             }
         }));
-        for (name, docs) in [("ordinary", ordinary), ("scattered", scattered)] {
-            let bytes = serde_json::to_vec(&TrigramFile::build(&docs, "s")).unwrap();
-            drop(docs);
+        let cases = [("ordinary", ordinary), ("scattered", scattered)];
+        for (name, binary, docs) in cases
+            .into_iter()
+            .flat_map(|(n, d)| [(n, false, d.clone()), (n, true, d)])
+        {
+            let file = TrigramFile::build(&docs, "s");
+            let bytes = if binary {
+                file.to_binary().unwrap()
+            } else {
+                serde_json::to_vec(&file).unwrap()
+            };
+            drop((docs, file));
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
@@ -1001,7 +1272,7 @@ mod tests {
             }
             ratios.sort_by(f64::total_cmp);
             let ratio = ratios[ratios.len() / 2];
-            eprintln!("{name}: estimate / measured = {ratios:.2?}");
+            eprintln!("{name} (binary: {binary}): estimate / measured = {ratios:.2?}");
             assert!(
                 (0.9..=1.5).contains(&ratio),
                 "{name}: estimate is {ratio:.2} times the measured heap"
