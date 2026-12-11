@@ -589,7 +589,7 @@ impl Engine {
         // those first in line starve the rest. It joins the busy set once it is due, on the tick
         // that finds it so (this check reads local state only).
         if (state.seq != state.indexed_through
-            && !tail_waits(&state, &self.0.config, tail_age(&state)))
+            && !tail_waits(ns, &state, &self.0.config, tail_age(&state)))
             || handle.backlog.load(std::sync::atomic::Ordering::Acquire)
             || self.0.jobs.has_pending(ns)
         {
@@ -1067,7 +1067,7 @@ impl Engine {
                 && !will_rebuild
                 && !upgrade
                 && will_compact.is_empty()
-                && tail_waits(&state, &self.0.config, tail_age(&state))
+                && tail_waits(ns, &state, &self.0.config, tail_age(&state))
             {
                 return Ok(false);
             }
@@ -1121,7 +1121,7 @@ impl Engine {
             && !rebuild
             && !upgrade
             && compact.is_empty()
-            && tail_waits(&state, &self.0.config, age)
+            && tail_waits(ns, &state, &self.0.config, age)
         {
             return Ok(false);
         }
@@ -1868,13 +1868,13 @@ fn tail_age(state: &NamespaceState) -> Duration {
 }
 /// Whether a tail is not yet worth a pass: small and young, or part of a bulk load that keeps
 /// accumulating.
-fn tail_waits(state: &NamespaceState, config: &EngineConfig, tail_age: Duration) -> bool {
+fn tail_waits(ns: &str, state: &NamespaceState, config: &EngineConfig, tail_age: Duration) -> bool {
     (state.shadowed.len() < config.index_rows
         && state.tail_bytes < config.index_bytes
         && tail_age < config.index_age)
-        || bulk_wait(state, config, tail_age)
+        || bulk_wait(ns, state, config, tail_age)
 }
-fn bulk_wait(state: &NamespaceState, config: &EngineConfig, tail_age: Duration) -> bool {
+fn bulk_wait(ns: &str, state: &NamespaceState, config: &EngineConfig, tail_age: Duration) -> bool {
     config.index_age >= Duration::from_secs(1)
         && (tail_age < config.index_age
             || state.docs.len() as f64 / tail_age.as_secs_f64().max(1.0)
@@ -1882,9 +1882,9 @@ fn bulk_wait(state: &NamespaceState, config: &EngineConfig, tail_age: Duration) 
         && state.shadowed.len() < config.bulk_flush_rows
         && tail_age < config.bulk_flush_age
         && state.tail_bytes
-            < config
-                .bulk_flush_bytes
-                .min(crate::drain::tail_limit(config.max_unindexed_bytes, state.tail_bytes) / 4 * 3)
+            < config.bulk_flush_bytes.min(
+                crate::drain::tail_limit(config.max_unindexed_bytes, ns, state.tail_bytes) / 4 * 3,
+            )
         && Utc::now()
             .signed_duration_since(state.updated_at)
             .to_std()
@@ -2482,17 +2482,17 @@ mod tests {
                 state.shadowed.insert(bf_types::Id::Uint(id));
             }
             assert_eq!(
-                bulk_wait(&state, &config, Duration::from_secs(6)),
+                bulk_wait("t", &state, &config, Duration::from_secs(6)),
                 rate >= 2000,
                 "rate={rate}"
             );
-            assert!(bulk_wait(&state, &config, Duration::from_secs(1)));
-            assert!(!bulk_wait(&state, &config, config.bulk_flush_age));
+            assert!(bulk_wait("t", &state, &config, Duration::from_secs(1)));
+            assert!(!bulk_wait("t", &state, &config, config.bulk_flush_age));
             state.updated_at = Utc::now() - chrono::Duration::seconds(2);
-            assert!(!bulk_wait(&state, &config, Duration::from_secs(6)));
+            assert!(!bulk_wait("t", &state, &config, Duration::from_secs(6)));
             state.updated_at = Utc::now();
             state.tail_bytes = config.bulk_flush_bytes;
-            assert!(!bulk_wait(&state, &config, Duration::from_secs(6)));
+            assert!(!bulk_wait("t", &state, &config, Duration::from_secs(6)));
         }
     }
 

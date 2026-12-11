@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Fixed
+
+- The memory-headroom tail limit reserves room for the flush. The limit is now the room between the memory in use without the tails and 80 percent of the memory limit, divided by four (the measured cost of a tail and its flush), so a tail that fills the limit still has its build inside the ceiling. It was the tail plus a quarter of the room, which admitted writers up to the ceiling itself. The limit is shared by all namespaces (it was per namespace, so several could each take the floor), and a cgroup with `memory.max = max` is no longer read (it counts every process on the host); the allocator's live bytes are used instead. No new settings.
+
 ## [0.1.173] - 2026-12-11
 
 ### Changed

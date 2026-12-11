@@ -199,8 +199,11 @@ pub fn stats() -> Option<Stats> {
 /// Memory the kernel will not take back from this process under pressure, read at most every
 /// 100 ms (cheap enough to consult on every write): the cgroup's anonymous pages plus its
 /// shared-memory pages (a memory-backed temporary directory counts), which is what the
-/// out-of-memory killer weighs. Page cache is left out, since reclaim frees it. Without a cgroup
-/// it is the allocator's `allocated` bytes, and `None` where neither is available.
+/// out-of-memory killer weighs. Page cache is left out, since reclaim frees it. The cgroup is
+/// read only when it has a limit of its own, a number at or below the host's RAM: a cgroup with
+/// `memory.max = max` also holds every other process on the host, whose memory says nothing
+/// about this one. Otherwise it is the allocator's `allocated` bytes, and `None` where that is
+/// not available either.
 pub fn committed_bytes() -> Option<u64> {
     static AT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
     static VALUE: AtomicU64 = AtomicU64::new(0);
@@ -215,10 +218,26 @@ pub fn committed_bytes() -> Option<u64> {
     Some(used)
 }
 
+/// Whether a cgroup with this `memory.max` (`None` for `max` or unreadable) bounds this process
+/// alone, so its `memory.stat` is the process's own accounting.
+fn cgroup_is_limited(limit: Option<u64>, host: u64) -> bool {
+    limit.is_some_and(|l| l <= host)
+}
+
 fn cgroup_unreclaimable_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let stat = std::fs::read_to_string(format!("{}/memory.stat", own_cgroup_dir()?)).ok()?;
+        static LIMITED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let limited = *LIMITED.get_or_init(|| {
+            cgroup_is_limited(
+                cgroup_limit_bytes(),
+                host_memory_bytes().unwrap_or(u64::MAX),
+            )
+        });
+        if !limited {
+            return None;
+        }
+        let stat = cgroup_file("memory.stat")?;
         let field = |name: &str| {
             stat.lines().find_map(|l| {
                 let (k, v) = l.split_once(' ')?;
@@ -377,18 +396,26 @@ fn host_memory_bytes() -> Option<u64> {
     Some(kb.saturating_mul(1024))
 }
 
-/// This process's cgroup (v2) directory.
-fn own_cgroup_dir() -> Option<String> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
-    Some(format!("/sys/fs/cgroup{}", path.trim_end()))
+/// This process's cgroup (v2) directory, read once.
+fn own_cgroup_dir() -> Option<&'static str> {
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+        Some(format!("/sys/fs/cgroup{}", path.trim_end()))
+    })
+    .as_deref()
+}
+
+/// A cgroup file's contents: this process's cgroup's, else the root cgroup's.
+fn cgroup_file(name: &str) -> Option<String> {
+    own_cgroup_dir()
+        .and_then(|dir| std::fs::read_to_string(format!("{dir}/{name}")).ok())
+        .or_else(|| std::fs::read_to_string(format!("/sys/fs/cgroup/{name}")).ok())
 }
 
 fn cgroup_limit_bytes() -> Option<u64> {
-    let own =
-        own_cgroup_dir().and_then(|dir| std::fs::read_to_string(format!("{dir}/memory.max")).ok());
-    own.or_else(|| std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    cgroup_file("memory.max").and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 #[cfg(test)]
@@ -402,6 +429,16 @@ mod memory_tests {
         assert!(used >= 1 << 20, "{used}");
         assert!(used < (1 << 44), "{used}");
         std::hint::black_box(&held);
+    }
+
+    /// A cgroup is this process's own accounting only with a numeric limit at or below host RAM.
+    #[test]
+    fn shared_cgroup_is_not_the_process() {
+        let host = 32 << 30;
+        assert!(super::cgroup_is_limited(Some(10 << 30), host));
+        assert!(super::cgroup_is_limited(Some(host), host));
+        assert!(!super::cgroup_is_limited(None, host), "memory.max = max");
+        assert!(!super::cgroup_is_limited(Some(host + 1), host));
     }
 
     #[test]
