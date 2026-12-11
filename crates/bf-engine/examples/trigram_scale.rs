@@ -49,7 +49,7 @@ async fn main() {
             rows.push(json!({"id": i, "t": s, "g": i % 8}));
         }
         done += rows.len();
-        e.write("ns", serde_json::from_value(json!({"schema":{"t":{"type":"string","fuzzy":true,"full_text_search":true}},"upsert_rows":rows})).unwrap()).await.unwrap();
+        e.write("ns", serde_json::from_value(json!({"schema":{"t":{"type":"string","fuzzy":true,"regex":true,"glob":true,"full_text_search":true}},"upsert_rows":rows})).unwrap()).await.unwrap();
     }
     let t0 = Instant::now();
     e.index_namespace("ns", true).await.unwrap();

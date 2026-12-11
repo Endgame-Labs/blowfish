@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Opens the first binary form: two full maps, one per case mode. The legacy JSON form starts
 /// with `{`, so the forms never mix.
 const MAGIC: &[u8; 8] = b"BFTG0001";
-/// Opens the shared form, the only one written now: the same layout, but the first map holds
-/// only the trigrams that contain a non-ASCII character, and a case-sensitive query reads an
-/// all-ASCII trigram from the folded map (see [`Trigrams::locate`]).
+/// Opens the shared form, the only one written now: the same layout, but a plain trigram (see
+/// [`plain`]) in the first map holds only the rows the folded map has and the exact trigram
+/// lacks, and only when there are any (see [`Trigrams::locate`]).
 const MAGIC_SHARED: &[u8; 8] = b"BFTG0002";
 /// The builder's form: two maps (trigram to Roaring bitmap), which [`TrigramFile::to_binary`]
 /// writes as the binary layout described there. The JSON a serde round trip of this gives is
@@ -173,6 +173,11 @@ impl Reader<'_> {
         }
     }
 }
+/// Where one trigram's postings are: those at `keep`, less those at `less`.
+struct Located {
+    keep: (Side, usize),
+    less: Option<(Side, usize)>,
+}
 /// A bitmap's stored array: the direct reader for the exact bytes serde writes, serde for any
 /// other valid JSON (spacing).
 fn parse_bitmap(text: &[u8]) -> Result<RoaringBitmap, ApiError> {
@@ -230,6 +235,15 @@ fn scan_binary(bytes: &[u8]) -> Option<[Keys; 2]> {
     let folded = side()?;
     (at == bytes.len()).then_some([sensitive, folded])
 }
+/// A trigram of ASCII characters with no uppercase letter. Lowercasing a text leaves such a
+/// window as it was, so the folded postings of it hold every row that has it exactly, plus the
+/// rows that have it only cased differently (`Seg`, `SEG`, or the Kelvin sign for `k`). The
+/// case-sensitive map stores just those extra rows, which are few, instead of the exact
+/// postings, which are about the folded ones. Every other trigram (an uppercase letter, or any
+/// non-ASCII character, where folding is not a plain lowercase) is stored exact.
+fn plain(gram: &str) -> bool {
+    gram.is_ascii() && !gram.bytes().any(|b| b.is_ascii_uppercase())
+}
 fn grams(text: &str) -> Vec<String> {
     text.chars()
         .collect::<Vec<_>>()
@@ -260,7 +274,7 @@ struct Filled {
 pub(crate) struct Trigrams {
     /// Whether the stored bitmaps are Roaring's bytes (the binary form) or JSON arrays (legacy).
     binary: bool,
-    /// Whether the case-sensitive map holds only non-ASCII trigrams (`BFTG0002`).
+    /// Whether the case-sensitive map stores plain trigrams as differences (`BFTG0002`).
     shared: bool,
     sides: [Keys; 2],
     origin: Origin,
@@ -447,17 +461,26 @@ impl Trigrams {
         }
         Ok(out)
     }
-    /// Which map holds `gram` for a query in `side`, and its position there. In the shared form
-    /// an all-ASCII trigram is always read from the folded map, lowercased: a text window of
-    /// ASCII characters lowercases to the same window (lowercasing is per character for ASCII,
-    /// and an expanding `İ` only inserts characters between windows), so the folded postings are
-    /// a superset of the exact ones, and every candidate is verified against the original text.
-    fn locate(&self, side: Side, gram: &str) -> Option<(Side, usize)> {
-        if self.shared && side == Side::Sensitive && gram.is_ascii() {
-            let i = self.sides[Side::Folded as usize].find(&gram.to_ascii_lowercase())?;
-            return Some((Side::Folded, i));
+    /// Where `gram`'s postings are for a query in `side`: its key, and in the shared form a
+    /// key whose rows are to be removed from it. A [`plain`] trigram read case-sensitively is
+    /// the folded postings less the stored difference (if any), which is exactly the rows that
+    /// have it: a text window of lowercase ASCII is the same window after lowercasing
+    /// (lowercasing is per character for ASCII, and an expanding `İ` only inserts characters
+    /// between windows), so the folded postings hold every such row.
+    fn locate(&self, side: Side, gram: &str) -> Option<Located> {
+        if self.shared && side == Side::Sensitive && plain(gram) {
+            let i = self.sides[Side::Folded as usize].find(gram)?;
+            return Some(Located {
+                keep: (Side::Folded, i),
+                less: self.sides[Side::Sensitive as usize]
+                    .find(gram)
+                    .map(|j| (Side::Sensitive, j)),
+            });
         }
-        Some((side, self.sides[side as usize].find(gram)?))
+        Some(Located {
+            keep: (side, self.sides[side as usize].find(gram)?),
+            less: None,
+        })
     }
     pub async fn candidates(
         &self,
@@ -470,7 +493,8 @@ impl Trigrams {
         let mut wanted = Vec::new();
         self.compute(f, live, &mut |side, gram| {
             if let Some(at) = self.locate(side, gram) {
-                wanted.push(at);
+                wanted.push(at.keep);
+                wanted.extend(at.less);
             }
             None
         })?;
@@ -478,7 +502,12 @@ impl Trigrams {
         wanted.dedup();
         let got = self.resolve(store, &wanted).await?;
         self.compute(f, live, &mut |side, gram| {
-            got.get(&self.locate(side, gram)?).cloned()
+            let at = self.locate(side, gram)?;
+            let rows = got.get(&at.keep)?;
+            match at.less {
+                Some(less) => Some(Arc::new(&**rows - &**got.get(&less)?)),
+                None => Some(rows.clone()),
+            }
         })
     }
     fn compute(
@@ -549,7 +578,7 @@ impl Trigrams {
 type Postings<'a> = dyn FnMut(Side, &str) -> Option<Arc<RoaringBitmap>> + 'a;
 impl TrigramFile {
     /// The stored bytes: [`MAGIC_SHARED`], then the sensitive map (only the trigrams with a
-    /// non-ASCII character, as [`TrigramFile::build`] makes it) and the folded map, each as
+    /// [`plain`] trigrams as differences, as [`TrigramFile::build`] makes it) and the folded map, each as
     ///
     /// - `n` (u32), the number of trigrams, and `keys_len` (u32), the bytes of all the keys;
     /// - `n` key end offsets (u32 each, into the key blob);
@@ -604,7 +633,7 @@ impl TrigramFile {
         Ok(out)
     }
     /// The index of `docs`' attribute `name`, for writing: the folded map in full, and the
-    /// sensitive map only for trigrams with a non-ASCII character.
+    /// sensitive map with each [`plain`] trigram as the rows it lacks from the folded map.
     pub fn build<D: std::borrow::Borrow<Document>>(docs: &BTreeMap<Id, D>, name: &str) -> Self {
         Self::build_with(docs, name, true)
     }
@@ -635,15 +664,23 @@ impl TrigramFile {
             };
             for s in strings {
                 for gram in grams(s) {
-                    if shared && gram.is_ascii() {
-                        continue;
-                    }
                     out.sensitive.entry(gram).or_default().insert(row as u32);
                 }
                 for gram in grams(&s.to_lowercase()) {
                     out.folded.entry(gram).or_default().insert(row as u32);
                 }
             }
+        }
+        if shared {
+            // A plain trigram keeps only the rows that have it cased differently.
+            let folded = &out.folded;
+            out.sensitive.retain(|gram, rows| {
+                if !plain(gram) {
+                    return true;
+                }
+                *rows = &folded[gram] - &*rows;
+                !rows.is_empty()
+            });
         }
         out
     }
@@ -1105,7 +1142,7 @@ mod tests {
         assert!(nonempty >= 8, "the filters should mostly match something");
     }
     /// The shared form (`BFTG0002`) answers every case-sensitive and case-insensitive pattern
-    /// with a superset of the full form's candidates, and never loses a true match: mixed case,
+    /// with the full form's candidates exactly, so no true match is lost: mixed case,
     /// `İ`, `ß`, Greek final sigma, the Kelvin sign, regex classes, and negated globs.
     #[tokio::test]
     async fn shared_form_never_loses_a_match() {
@@ -1210,10 +1247,7 @@ mod tests {
             let f = Filter::parse(f.clone()).unwrap();
             let a = full.candidates(&store, &f, &live).await.unwrap();
             let b = shared.candidates(&store, &f, &live).await.unwrap();
-            assert!(
-                a.is_subset(&b),
-                "{name}: shared lost candidates of the full form"
-            );
+            assert!(a == b, "{name}: the shared form changed the candidates");
             if name.starts_with("Regex") {
                 for (row, text) in rows.iter().enumerate() {
                     if truth(text) {
@@ -1239,10 +1273,7 @@ mod tests {
             let f = Filter::parse(fuzzy(q, d, sensitive)).unwrap();
             let a = full.candidates(&store, &f, &live).await.unwrap();
             let b = shared.candidates(&store, &f, &live).await.unwrap();
-            assert!(a.is_subset(&b), "fuzzy {q}");
-            if !sensitive {
-                assert!(a == b, "the folded side is unchanged: {q}");
-            }
+            assert!(a == b, "fuzzy {q}: the shared form changed the candidates");
         }
     }
     /// A damaged binary file is refused at open (its framing) or at the first read of the
