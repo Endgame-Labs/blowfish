@@ -930,6 +930,11 @@ pub(crate) fn force_building(on: bool) {
 /// Memory a slab build may use: the budget after the block cache, the decoded cache, the views
 /// resident beside it (a compiled tier), the unindexed limit, and a segment build if one is running, as rows of a slab; `None` below the floor.
 pub(crate) fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
+    slab_rows_after(engine, beside, 0)
+}
+
+/// `slab_rows` with `reserved` bytes already spoken for (a spill that lives in memory).
+fn slab_rows_after(engine: &Engine, beside: bool, reserved: u64) -> Option<usize> {
     let config = &engine.0.config;
     let (cache, _) = engine.0.store.cache_limits();
     let in_flight = if INDEXING.load(Ordering::Acquire) > 0 {
@@ -943,10 +948,53 @@ pub(crate) fn slab_rows(engine: &Engine, beside: bool) -> Option<usize> {
         .saturating_sub(engine.0.read_cache.view_bytes())
         .saturating_sub(config.max_unindexed_bytes)
         .saturating_sub(crate::warm_graph::reserved_bytes())
-        .saturating_sub(in_flight);
+        .saturating_sub(in_flight)
+        .saturating_sub(reserved);
     let available = if beside { available / 2 } else { available };
     let rows = (available / SLAB_ROW_BYTES) as usize;
     (rows >= MIN_SLAB_ROWS).then_some(rows.min(MAX_SLAB_ROWS))
+}
+
+/// `statfs` types whose pages are RAM: tmpfs and ramfs. A spill on one counts against the
+/// cgroup's memory as shared memory, and nothing else in the budget sees it.
+#[cfg(target_os = "linux")]
+fn is_memory_fs(f_type: i64) -> bool {
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    const RAMFS_MAGIC: i64 = 0x8584_58f6;
+    f_type == TMPFS_MAGIC || f_type == RAMFS_MAGIC
+}
+
+/// Whether `path` (or its nearest existing parent) is on a memory-backed file system.
+/// Always false off Linux, where `/tmp` is on disk.
+fn memory_backed(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut at = path;
+        while !at.exists() {
+            let Some(parent) = at.parent() else {
+                return false;
+            };
+            at = parent;
+        }
+        let Ok(c) = std::ffi::CString::new(at.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is a valid NUL-terminated path and `stat` a writable statfs.
+        unsafe { libc::statfs(c.as_ptr(), &mut stat) == 0 && is_memory_fs(stat.f_type as i64) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Memory the spill takes out of the build's budget: all of it when the spill directory is
+/// memory-backed (it lives as long as the build), none when it is on disk.
+fn spill_reserved(memory_backed: bool, spill: u64) -> u64 {
+    if memory_backed { spill } else { 0 }
 }
 
 /// Where the spill file goes: the disk cache's directory when there is one, else the system's
@@ -1278,7 +1326,10 @@ impl Engine {
         }
         // Beside a base build, a delta takes half the memory (the base sized its slabs first).
         let beside = kind == Kind::Delta && BASE_RUNNING.load(Ordering::Acquire);
-        let max_slab_rows = match slab_rows(self, beside) {
+        let scratch = scratch_dir(self);
+        let spill = spill_bytes(&manifest, &target.segments, attr);
+        let reserved = spill_reserved(memory_backed(&scratch), spill);
+        let max_slab_rows = match slab_rows_after(self, beside, reserved) {
             Some(rows) => rows,
             // Foreground `repack` drives its own rebuild even when the background budget is tight
             // (for example, while an index pass runs in the same process).
@@ -1288,8 +1339,7 @@ impl Engine {
                 return Ok(None);
             }
         };
-        let scratch = scratch_dir(self);
-        let need = (spill_bytes(&manifest, &target.segments, attr) as f64 * DISK_MARGIN) as u64;
+        let need = (spill as f64 * DISK_MARGIN) as u64;
         if free_bytes(&scratch).is_none_or(|free| free < need) {
             defer(ns, "disk", None);
             return Ok(None);
@@ -1581,6 +1631,36 @@ pub(crate) fn scopeguard(f: impl FnOnce()) -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmpfs_and_ramfs_are_memory_backed() {
+        assert!(is_memory_fs(0x0102_1994));
+        assert!(is_memory_fs(0x8584_58f6));
+        assert!(!is_memory_fs(0xEF53)); // ext4
+        assert!(!is_memory_fs(0x5846_5342)); // xfs
+    }
+
+    #[test]
+    fn a_memory_backed_spill_comes_out_of_the_budget_and_a_disk_one_does_not() {
+        assert_eq!(spill_reserved(true, 3 << 30), 3 << 30);
+        assert_eq!(spill_reserved(false, 3 << 30), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detection_reads_the_real_file_system() {
+        let disk = tempfile::Builder::new()
+            .prefix("tm1-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        assert!(!memory_backed(&disk.path().join("not/yet/made")));
+        if std::path::Path::new("/dev/shm").is_dir() {
+            assert!(memory_backed(std::path::Path::new(
+                "/dev/shm/blowfish-recluster"
+            )));
+        }
+    }
 
     #[test]
     fn a_build_may_pause_for_at_most_half_its_time() {
