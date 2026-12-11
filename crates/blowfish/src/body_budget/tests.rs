@@ -163,13 +163,154 @@ async fn a_stalled_upload_holds_no_reserve() {
     );
     assert!(poll!(&mut stalled).is_pending());
     assert_eq!(budget.permits.available_permits(), budget.capacity);
+    // Small writes have their own read-ahead pool, so the stalled upload cannot hold them.
     assert_eq!(
-        send_write(&app, "oversized", payload(BUDGET as usize + 1))
+        send_write(&app, "small", payload(128)).await.status(),
+        StatusCode::OK
+    );
+    assert!(poll!(&mut stalled).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_big_upload_gives_up_its_unread_bytes_after_the_lease() {
+    let (app, budget) = server().await;
+    let prefix = Ok::<_, Infallible>(Bytes::from_static(b"{"));
+    let body = Body::from_stream(stream::iter([prefix]).chain(stream::pending()));
+    let mut stalled = pin!(
+        app.clone().oneshot(
+            write("stalled")
+                .header("content-length", BUDGET)
+                .body(body)
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut stalled).is_pending());
+    assert_eq!(budget.large_pool.available_permits(), 0);
+    // A second big write waits at the sender: its body is not polled while the pool is empty.
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = polled.clone();
+    let frames = stream::once(async move {
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, Infallible>(Bytes::from(payload(BUDGET as usize + 1)))
+    });
+    let mut waiting = pin!(
+        app.clone().oneshot(
+            write("waiting")
+                .header("content-length", BUDGET + 1)
+                .body(Body::from_stream(frames))
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut waiting).is_pending());
+    assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    // The stalled sender gives its whole charge back when its lease runs out.
+    let response = timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            r = &mut waiting => r,
+            _ = &mut stalled => unreachable!("the stalled upload never finishes"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.unwrap().status(), StatusCode::OK);
+    assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn read_ahead_bytes_are_returned_once_the_body_holds_its_reserve() {
+    let (app, budget) = server().await;
+    assert_eq!(
+        send_write(&app, "pool", payload(BUDGET as usize + 1))
             .await
             .status(),
         StatusCode::OK
     );
-    assert!(poll!(&mut stalled).is_pending());
+    assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
+    assert_eq!(budget.small_pool.available_permits(), budget.pool_capacity);
+    assert_eq!(budget.permits.available_permits(), budget.capacity);
+}
+
+/// A body fully received while the reserve is busy gives back its read-ahead charge at the end of
+/// its lease, so a new small write is admitted, and it still gets the reserve once it frees up.
+#[tokio::test(start_paused = true)]
+async fn a_body_queued_for_the_reserve_releases_its_charge_at_the_lease() {
+    let (app, budget) = server().await;
+    let busy = hold(&budget, budget.capacity);
+    let mut queued = pin!(
+        app.clone().oneshot(
+            write("queued")
+                .header("content-length", 1000)
+                .body(Body::from(payload(1000)))
+                .unwrap(),
+        )
+    );
+    for _ in 0..5 {
+        assert!(poll!(&mut queued).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(budget.small_pool.available_permits() < budget.pool_capacity);
+    let mut next = pin!(
+        app.clone().oneshot(
+            write("next")
+                .header("content-length", 1000)
+                .body(Body::from(payload(1000)))
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut next).is_pending());
+    tokio::time::sleep(READ_AHEAD_LEASE + Duration::from_secs(1)).await;
+    assert!(poll!(&mut queued).is_pending());
+    assert!(poll!(&mut next).is_pending());
+    assert_eq!(budget.small_pool.available_permits(), budget.pool_capacity);
+    // A third small write is admitted at once.
+    let mut third = pin!(
+        app.clone().oneshot(
+            write("third")
+                .header("content-length", 1000)
+                .body(Body::from(payload(1000)))
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut third).is_pending());
+    assert!(budget.small_pool.available_permits() < budget.pool_capacity);
+    drop(busy);
+    assert_eq!(third.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(queued.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(next.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_body_bigger_than_the_pool_still_makes_progress_and_queued_bodies_wait_unread() {
+    // Four bodies, each bigger than the whole pool, queue behind a held reserve. Only the first
+    // is read: the others are not polled until it hands back its read-ahead bytes.
+    let (app, budget) = server().await;
+    let held = hold(&budget, budget.capacity);
+    let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut requests = Vec::new();
+    for client in 0..4 {
+        let seen = polled.clone();
+        let size = budget.pool_capacity * UNIT * 2;
+        let frames = stream::once(async move {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, Infallible>(Bytes::from(payload(size)))
+        });
+        requests.push(Box::pin(
+            app.clone().oneshot(
+                write(&format!("queued-{client}"))
+                    .header("content-length", size)
+                    .body(Body::from_stream(frames))
+                    .unwrap(),
+            ),
+        ));
+    }
+    let mut all = pin!(join_all(requests));
+    assert!(poll!(&mut all).is_pending());
+    assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(held);
+    for response in timeout(PROGRESS, all).await.unwrap() {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+    assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
@@ -201,6 +342,205 @@ async fn gzip_and_chunked_uploads_wait_for_their_decoded_charge() {
         assert_eq!(waiting.await.unwrap().status(), StatusCode::OK);
         assert_eq!(budget.permits.available_permits(), budget.capacity);
     }
+}
+
+/// Many bodies whose decoded size is not declared (gzip, chunked) cannot read ahead without a
+/// charge: with the write reserve held, the bytes read stay near the pool, not near
+/// the sum of the bodies. Before BB1d, bodies grew uncharged once the pool was full.
+#[tokio::test]
+async fn many_gzip_and_chunked_bodies_read_only_what_the_pool_charges() {
+    const BODIES: usize = 40;
+    const FRAME: usize = 1024;
+    let (app, budget) = server().await;
+    let raw = payload(200 << 10);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::none());
+    encoder.write_all(&raw).unwrap();
+    let gzip = encoder.finish().unwrap();
+    for (name, wire) in [("gzip", Some(gzip.clone())), ("chunked", None)] {
+        let held = hold(&budget, budget.capacity);
+        let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut requests = Vec::new();
+        for client in 0..BODIES {
+            let source = wire.clone().unwrap_or_else(|| raw.clone());
+            let seen = polled.clone();
+            let frames = stream::iter(
+                source
+                    .chunks(FRAME)
+                    .map(Bytes::copy_from_slice)
+                    .collect::<Vec<_>>(),
+            )
+            .map(move |frame| {
+                seen.fetch_add(frame.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, Infallible>(frame)
+            });
+            let mut request = write(&format!("{name}-{client}"));
+            if wire.is_some() {
+                request = request
+                    .header("content-encoding", "gzip")
+                    .header("content-length", source.len());
+            }
+            requests.push(Box::pin(
+                app.clone()
+                    .oneshot(request.body(Body::from_stream(frames)).unwrap()),
+            ));
+        }
+        let mut all = pin!(join_all(requests));
+        for _ in 0..50 {
+            assert!(poll!(&mut all).is_pending());
+            tokio::task::yield_now().await;
+        }
+        // The pool is 16 KiB. A body that outgrows its whole pool continues alone; a lone gzip body
+        // reads at most its own wire size, and chunked bodies read a frame beyond their charge each.
+        let read = polled.load(std::sync::atomic::Ordering::SeqCst);
+        let bound = budget.pool_capacity * UNIT + BODIES * FRAME + raw.len();
+        assert!(
+            read <= bound,
+            "{name}: read {read} bytes, more than the bound {bound}"
+        );
+        assert!(read < BODIES * raw.len() / 4, "{name}: read {read} bytes");
+        drop(held);
+        for response in timeout(Duration::from_secs(40), all).await.unwrap() {
+            assert_eq!(response.unwrap().status(), StatusCode::OK);
+        }
+        assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
+        assert_eq!(budget.small_pool.available_permits(), budget.pool_capacity);
+    }
+}
+
+/// A chunked body that sends one tiny frame every 3 s holds its charge for one lease and no
+/// longer: the pool is whole again after 6 s, and a large write queued behind it proceeds.
+#[tokio::test(start_paused = true)]
+async fn a_slow_chunked_body_returns_the_pool_within_the_lease() {
+    let (app, budget) = server().await;
+    let frames = stream::unfold(0, |sent| async move {
+        if sent >= 10 {
+            return None;
+        }
+        sleep(Duration::from_secs(3)).await;
+        Some((Ok::<_, Infallible>(Bytes::from_static(b" ")), sent + 1))
+    });
+    let slow = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = app
+                .oneshot(write("slow").body(Body::from_stream(frames)).unwrap())
+                .await;
+        }
+    });
+    sleep(Duration::from_secs(1)).await;
+    assert!(budget.large_pool.available_permits() < budget.pool_capacity);
+    let large = tokio::spawn({
+        let app = app.clone();
+        async move {
+            send_write(&app, "large", payload(BUDGET as usize + 1))
+                .await
+                .status()
+        }
+    });
+    let started = TokioInstant::now();
+    assert_eq!(
+        timeout(Duration::from_secs(10), large)
+            .await
+            .unwrap()
+            .unwrap(),
+        StatusCode::OK
+    );
+    assert!(started.elapsed() <= READ_AHEAD_LEASE + Duration::from_secs(1));
+    assert!(!slow.is_finished());
+    assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
+    slow.abort();
+}
+
+/// A body that queues to grow late in its lease keeps its charge until the lease ends, and reads
+/// nothing uncharged before then.
+#[tokio::test(start_paused = true)]
+async fn a_body_waiting_to_grow_keeps_its_charge_until_the_lease_ends() {
+    let (app, budget) = server().await;
+    let held = budget
+        .large_pool
+        .clone()
+        .try_acquire_many_owned(budget.pool_capacity as u32 - 1)
+        .unwrap();
+    let third = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = third.clone();
+    let frames = stream::unfold(0, move |step| {
+        let seen = seen.clone();
+        async move {
+            match step {
+                0 => Some((Ok::<_, Infallible>(Bytes::from_static(b" ")), 1)),
+                1 => {
+                    sleep(Duration::from_secs(4)).await;
+                    Some((Ok(Bytes::from(vec![b' '; 8 * UNIT])), 2))
+                }
+                2 => {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    None
+                }
+                _ => None,
+            }
+        }
+    });
+    let body = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = app
+                .oneshot(write("late").body(Body::from_stream(frames)).unwrap())
+                .await;
+        }
+    });
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        budget.large_pool.available_permits(),
+        0,
+        "the charge is kept"
+    );
+    assert!(
+        !third.load(std::sync::atomic::Ordering::SeqCst),
+        "nothing is read uncharged yet"
+    );
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        budget.large_pool.available_permits(),
+        1,
+        "the lease released the charge"
+    );
+    sleep(Duration::from_secs(1)).await;
+    assert!(third.load(std::sync::atomic::Ordering::SeqCst));
+    drop(held);
+    body.abort();
+}
+
+/// A small gzip body decodes to a few chunks and stays in the small lane, so it never queues
+/// behind big uploads in the large pool.
+#[tokio::test(start_paused = true)]
+async fn a_small_gzip_body_stays_in_the_small_lane() {
+    let (app, budget) = server().await;
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::none());
+    gzip.write_all(&payload(300)).unwrap();
+    gzip.flush().unwrap();
+    let prefix = Ok::<_, Infallible>(Bytes::copy_from_slice(gzip.get_ref()));
+    let body = Body::from_stream(stream::iter([prefix]).chain(stream::pending()));
+    let request = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = app
+                .oneshot(
+                    write("small-gzip")
+                        .header("content-encoding", "gzip")
+                        .header("content-length", "600")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await;
+        }
+    });
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        budget.small_pool.available_permits(),
+        budget.pool_capacity - 1
+    );
+    assert_eq!(budget.large_pool.available_permits(), budget.pool_capacity);
+    request.abort();
 }
 
 #[tokio::test]
@@ -550,5 +890,133 @@ mod queued {
             StatusCode::OK
         );
         assert_eq!(budget.permits.available_permits(), budget.capacity);
+    }
+}
+
+/// HTTP/2 (h2c with prior knowledge): a large upload that sits on the read-ahead pool pauses
+/// its own stream, and a small write on the same connection still completes.
+mod http2 {
+    use super::*;
+    use axum::http::Request as HttpRequest;
+    use h2::client::{self, SendRequest};
+
+    /// Send `data` on a stream, waiting for flow-control capacity as needed.
+    async fn push(stream: &mut h2::SendStream<Bytes>, mut data: Bytes, end: bool) {
+        while !data.is_empty() {
+            stream.reserve_capacity(data.len());
+            let granted = std::future::poll_fn(|cx| stream.poll_capacity(cx))
+                .await
+                .expect("stream open")
+                .unwrap();
+            stream
+                .send_data(data.split_to(granted.min(data.len())), false)
+                .unwrap();
+        }
+        if end {
+            stream.send_data(Bytes::new(), true).unwrap();
+        }
+    }
+
+    async fn start(
+        send: &mut SendRequest<Bytes>,
+        namespace: &str,
+        length: usize,
+    ) -> (h2::client::ResponseFuture, h2::SendStream<Bytes>) {
+        let request = HttpRequest::post(format!("http://localhost/v2/namespaces/{namespace}"))
+            .header("content-type", "application/json")
+            .header("content-length", length)
+            .body(())
+            .unwrap();
+        send.clone().ready().await.unwrap();
+        send.send_request(request, false).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_paused_big_upload_does_not_hold_up_a_small_write_on_the_same_connection() {
+        let (app, budget) = server().await;
+        let (address, stop, serving) = listen(app).await;
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let (mut send, connection) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(connection);
+        let big = 4 * budget.pool_capacity * UNIT;
+
+        // Stream A: a big upload that sends part of its body and then stalls, holding the pool.
+        let (a_response, mut a_stream) = start(&mut send, "a", big).await;
+        let body = Bytes::from(payload(big));
+        push(&mut a_stream, body.slice(..4096), false).await;
+        until(|| budget.large_pool.available_permits() == 0).await;
+
+        // Stream B: a second big upload, sent in full. It queues for the pool and is not read.
+        let (b_response, mut b_stream) = start(&mut send, "b", big).await;
+        let b_body = body.clone();
+        let b_sender = tokio::spawn(async move { push(&mut b_stream, b_body, true).await });
+
+        // Stream C: a small write on the same connection completes while A holds the pool.
+        let (c_response, mut c_stream) = start(&mut send, "c", 128).await;
+        push(&mut c_stream, Bytes::from(payload(128)), true).await;
+        let c = timeout(PROGRESS, c_response)
+            .await
+            .expect("a small write on the same connection must not wait for the pool")
+            .unwrap();
+        assert_eq!(c.status(), StatusCode::OK);
+
+        // B is still waiting for the pool, because A has not finished.
+        let mut b_response = pin!(b_response);
+        assert!(
+            timeout(Duration::from_millis(300), &mut b_response)
+                .await
+                .is_err()
+        );
+
+        // A finishes, gives the pool back, and then B is read and both complete.
+        push(&mut a_stream, body.slice(4096..), true).await;
+        let a = timeout(PROGRESS, a_response).await.unwrap().unwrap();
+        assert_eq!(a.status(), StatusCode::OK);
+        let b = timeout(PROGRESS, b_response).await.unwrap().unwrap();
+        assert_eq!(b.status(), StatusCode::OK);
+        b_sender.await.unwrap();
+        let _ = stop.send(());
+        serving.await.unwrap();
+    }
+
+    /// Several big uploads queue on the pool with their stream windows full. Their unread bytes
+    /// cannot spend the whole connection window, so a small write on the same connection still
+    /// sends its body and completes promptly, well before the stalled holder's lease ends.
+    #[tokio::test]
+    async fn stalled_big_uploads_on_one_connection_do_not_delay_a_small_write() {
+        let (app, budget) = server_with_limit(16 << 20).await;
+        let (address, stop, serving) = listen(app).await;
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let (mut send, connection) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(connection);
+        let big = 8 << 20;
+        let body = Bytes::from(payload(big));
+        let (a_response, mut a_stream) = start(&mut send, "a", big).await;
+        push(&mut a_stream, body.slice(..4096), false).await;
+        until(|| budget.large_pool.available_permits() == 0).await;
+        let mut senders = Vec::new();
+        let mut responses = Vec::new();
+        for name in ["b", "c", "d", "e", "f"] {
+            let (response, mut stream) = start(&mut send, name, big).await;
+            let body = body.clone();
+            senders.push(tokio::spawn(
+                async move { push(&mut stream, body, true).await },
+            ));
+            responses.push(response);
+        }
+        sleep(Duration::from_millis(500)).await;
+        let started = std::time::Instant::now();
+        let (small_response, mut small_stream) = start(&mut send, "small", 128).await;
+        push(&mut small_stream, Bytes::from(payload(128)), true).await;
+        let small = timeout(Duration::from_secs(1), small_response)
+            .await
+            .expect("the small write must not wait for stalled uploads")
+            .unwrap();
+        assert_eq!(small.status(), StatusCode::OK);
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        drop((a_response, a_stream, responses, senders));
+        let _ = stop.send(());
+        serving.abort();
     }
 }

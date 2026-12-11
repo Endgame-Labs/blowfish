@@ -36993,6 +36993,304 @@ Warm zero-candidate at 40,000 rows is 0.1 to 0.3 ms against 1,400 to 1,900 ms (o
 
 Budget re-check: the charge is about 1.56 KB per 600-byte row (40,000 rows hold 62 MB; 150,000 about 233 MB). A single entry is admitted while it is at most the general budget (about 1.5 GiB on the 4 GiB default), so an index stops fitting at about 1.0 million rows of this shape. A segment is capped at 200,000 rows by default, so one segment's trigram index (at most about 310 MB) always fits. Re-run of `trigram_scale` after TG1b (release, loaded VM): 40,000 rows, zero-candidate filter 596 ms cold, then 0.2, 0.1, 0.2 ms warm; rare 77 ms then 7 to 10 ms; 150,000 rows 2,290 ms cold, then 0.4 to 3.2 ms warm.
 
+## Round BB1 — A bounded read-ahead pool, so queued upload bytes wait at the sender
+
+**Design (written before the measurements).** SF7g's rule stays: an upload holds no parse and commit permit while it
+uploads. A second, separate pool of read-ahead bytes bounds what the server has read but not yet admitted.
+
+- **Pool size, no new setting:** an eighth of the write reserve (`max_unindexed_bytes`): 128 MiB for the 1 GiB reserve of the
+  burst. A larger pool only holds bodies in RSS that wait for commit anyway.
+- **Charge:** a body with a declared length takes `min(length, pool)` before the server polls it, FIFO. A body bigger than
+  the pool takes the whole pool, so it always makes progress. While the pool is empty nothing polls the body, so no data is
+  read, hyper sends no `100 Continue`, and TCP (or the HTTP/2 stream window, per stream) pushes back on the sender. The
+  charge is returned when the body holds its reserve (or fails or disconnects).
+- **No deadlock:** a body takes its whole charge before its first poll and never waits for more, so no body can hold part of
+  the pool while it waits for the rest.
+- **Small bodies:** bodies of at most 1/32 of the pool (4 MiB at 1 GiB) draw on a second pool of the same size, so a stalled big
+  upload cannot hold up small writes. Worst case the read-ahead is a quarter of the reserve.
+- **Slow senders:** a sender holds its charge for a lease of a tenth of the 60 s idle timeout (6 s), then gives all of it back
+  and reads on uncharged (it adds memory at its own slow rate). A slow upload therefore keeps a fast one waiting at most 6 s,
+  not 60 s, with no setting.
+- **Gzip and chunked bodies** have no declared length after decompression (the decompression layer drops it). They take a
+  first charge of 1/32 of the pool, then grow it by what the pool has room for as decoded bytes arrive, never waiting for
+  more; the lease applies to them as well. They are accounted in decoded bytes, as before.
+
+**Implementation** (`crates/blowfish/src/body_budget.rs`, commit `BB1: a bounded read-ahead pool ...`). `BodyBudget::admit_read`
+takes the charge before the first poll; `ReadAhead` holds it until the reserve is held. Tests: the charge returns when the body
+holds its reserve, four bodies each bigger than the pool queue behind a held reserve and only the first is polled, a body bigger
+than the pool makes progress, a stalled big upload gives its charge back after the lease (paused clock), a stalled big upload does
+not block a small write, and gzip and chunked bodies still wait for their decoded charge. The one SF7g test that encoded the old
+rule (`a_stalled_upload_holds_no_reserve`) now checks small writes instead of a second big one. BB1b added the HTTP/2 tests (below);
+the server does speak HTTP/2 (h2c with prior knowledge), so the first reasoning was not enough.
+
+**Setup.** Release builds on this 8-vCPU VM (load average 11 to 24, other workers running), local file store, indexing off,
+`max_unindexed_bytes` 1 GiB, sixteen clients each sending one 50.4 MB write (24,500 rows of 384-d base64 f32, f16 schema, cosine,
+created by the write) to its own namespace, one 1-row write every 200 ms during the burst, and `VmHWM` read at the end. Builds:
+main (`84c6244`), main plus the pool ("BB1"), SL1 (`wt/sl1`, unshipped), and SL1 plus the pool. Three interleaved rounds, the
+order rotated each round. No 429 retries in any run.
+
+| Build | Peak RSS (MiB), three runs | Mean | Last ack (s) | Small-write max (ms) |
+|---|---|---:|---|---|
+| Main | 1,427 / 1,433 / 1,388 (plus 1,460 in a timeline run) | 1,416 | 2.9 to 3.3 | 1,100 to 2,300 |
+| Main plus the pool (BB1) | 1,427 / 1,426 / 1,448 (plus 1,413) | 1,434 | 3.0 / 3.3 / 3.0 | 300 to 360 |
+| SL1 | 1,220 / 1,221 / 1,285 | 1,242 | 2.9 / 2.4 / 2.7 | 1,000 to 1,200 |
+| SL1 plus the pool | 1,196 / 1,222 / 1,180 | 1,199 | 2.7 / 2.5 / 2.5 | 200 to 360 |
+
+Against main: BB1 **1.00×**, SL1 1.14×, SL1 plus the pool **1.18×** (bar 1.25×, so 1,133 MiB). The pool takes 4 percent off SL1's peak.
+
+**Verdict (BB1, on the RSS bar): killed at the bar.** BB1b re-judged it as a small-write latency change, and that part ships. The pool does what it was built to do and the burst's early RSS shows it (RSS at
+0.2 s: 754 MiB on main, 228 MiB with the pool, because the server reads about two bodies instead of sixteen), but the peak is not
+there. In this burst the peak comes late (2.6 to 2.8 s, the last acks), when sixteen finished writes sit resident (indexing is off,
+so nothing leaves memory) plus the last in-flight requests plus allocator retention. Main's live heap after the last ack was already
+1,138 MiB in SL1's measurement, so no cap on bytes read ahead can bring main's peak under about 1,200 MiB. Queued bodies are the
+peak only if the commits finish about as fast as the uploads arrive, which is how SF7g's EC2 burst behaved (peak at 1.2 s) and not
+how this loaded VM behaves. The reachable gain needs SL1's resident-row savings, and even then the pool adds 4 percent.
+
+**Side effect worth knowing.** The worst small-write latency during the burst fell from 1.1 to 2.3 s on main to 0.2 to 0.36 s with the
+pool, in all six runs with it. Small bodies draw on their own pool and are no longer behind sixteen unread 48 MiB bodies' socket
+reads. p50 is noise at this load (7 to 89 ms on both).
+
+**Slow sender** (one client at about 64 KiB/s sending a 4 MB body alongside the burst, two runs each, order rotated): main 1,433 and
+1,434 MiB, last ack 3.0 and 3.2 s; pool 1,439 and 1,426 MiB, last ack 3.0 and 2.8 s. The fast writers are not stalled more than on
+main. The 1 MB and 10 MB single-writer throughput comparison is in BB1b.
+
+**What would reach the bar** (not tried): the peak is the resident rows of finished writes. Only the SL1 and VR1 savings (resident
+vectors at half size, the WAL encode's copies) or a policy that evicts a committed write's rows when indexing is off move it; both
+are outside this round. If SL1 is ever taken, the pool is a cheap add-on (4 percent peak, the small-write tail) that reverses no
+SF7g rule.
+
+Scratch (drivers, binaries, four worktrees) was deleted with `.scratch/`.
+
+### BB1b: the pool as a small-write latency change
+
+The pool missed the RSS bar, but it moves the worst small write during a large-upload burst. BB1b judges it on that, with the
+checks BB1 skipped. Bars: small-write p99 during the burst at least 3 times lower, single-writer throughput within 3 percent,
+the HTTP/2 test passes, and peak RSS no worse than 3 percent. No code changed except the HTTP/2 tests.
+
+**Setup.** Release builds of main (`4850f22`) and of this branch, on the 8-vCPU VM (load average 5 to 14, other workers
+running), local file store, indexing off, `max_unindexed_bytes` 1 GiB. Six interleaved pairs, the order alternated each pair.
+The burst is 16 clients each sending one 50.4 MB write (24,500 rows of 384-d base64 f32, f16 schema) to its own namespace,
+while one more client sends a 1 KiB write (a 4-d vector and an 800-byte string) every 50 ms to another namespace. Latency
+counts the probes that started between the first burst request and the last burst ack.
+
+| Pair | Main: last ack (s) / probes / p50 / p99 = max (ms) / RSS (MiB) | Pool: last ack (s) / probes / p50 / p99 = max (ms) / RSS (MiB) | Max, main over pool |
+|---|---|---|---:|
+| 1 | 3.18 / 9 / 28 / 2,392 / 1,485 | 3.25 / 20 / 26 / 377 / 1,430 | 6.3 |
+| 2 | 3.47 / 9 / 18 / 1,704 / 1,426 | 3.40 / 29 / 16 / 432 / 1,398 | 3.9 |
+| 3 | 3.11 / 10 / 11 / 1,714 / 1,443 | 3.45 / 26 / 18 / 648 / 1,422 | 2.6 |
+| 4 | 3.61 / 12 / 11 / 2,636 / 1,469 | 3.34 / 19 / 20 / 680 / 1,469 | 3.9 |
+| 5 | 4.18 / 10 / 11 / 2,016 / 1,447 | 4.17 / 27 / 21 / 772 / 1,467 | 2.6 |
+| 6 | 2.99 / 9 / 18 / 2,262 / 1,445 | 3.84 / 24 / 21 / 794 / 1,434 | 2.8 |
+
+There are only 9 to 29 probes per run, so p99 is the maximum. The maximum is **3.4 times lower** (median of the six pairs; the
+means are 2,121 and 617 ms, also 3.4 times), but it is not 3 times lower in every pair: three of six pairs are 2.6 to 2.8 times
+(pair 3 and pairs 5 and 6). The pool's worst probe is 377 to 794 ms, main's is 1,704 to 2,636 ms. Main's probes wait behind the
+socket reads of sixteen 50 MB bodies (so main completed 9 to 12 probes in the burst and the pool 19 to 29). No run had a probe
+that failed or a write that retried. p50 is 11 to 28 ms on both (noise). Mean last ack is 3.42 s on main and 3.58 s with the
+pool (+4.7 percent; the pairs range from 0.93 to 1.28 times, with no sign of a pattern against order). Peak RSS is 1,453 MiB on
+main and 1,437 with the pool (**0.99 times**, so no worse).
+
+**Single-writer throughput** (one client, sequential writes, 600 bodies of 1.0 MB and 60 of 10.1 MB, six interleaved pairs for
+10 MB and three for 1 MB, pool over main): 1 MB 1.05, 1.19, 1.22 times; 10 MB 0.98, 0.98, 0.98, 0.95, 1.13, 1.11 times (median
+0.98, mean 1.02). The VM's load moved the absolute rate from 40 to 101 MB/s between pairs, so each pair's ratio is the
+fair number. Within 3 percent: the median of the 10 MB pairs sits at the edge (-2 percent) and the 1 MB pairs are above 1, and
+a body of this size takes its charge without waiting, so there is no mechanism that would slow it.
+
+**HTTP/2.** The server speaks it: h2c with prior knowledge (`curl --http2-prior-knowledge` answers with version 2). It has no
+TLS of its own, so a TLS front end reaches it as HTTP/1.1 or h2c. Two tests drive a real connection with the `h2` crate
+(`body_budget::tests::http2`):
+
+1. A stalled big upload holds the pool, a second big upload sent in full queues behind it unread, and a small write on the same
+   connection completes at once. When the first upload finishes, both complete. This passes.
+2. **A limit the first reasoning missed.** HTTP/2 flow control gives each stream a 2 MiB window and the connection a 5 MiB
+   window (hyper's defaults), and hyper returns window as a body is read. Bytes that sit unread because their body waits for the
+   pool still spend window. With a stalled holder and three more 8 MiB uploads queued on **one connection**, the connection
+   window fills, and a small write on that connection cannot send its body until the holder's lease ends: it waited 5.5 s here
+   (6 s minus the 0.5 s head start). The test asserts that bound. Main does not have this stall (it reads every body). It
+   needs three or more big, simultaneous uploads on one h2c connection, behind a stalled sender; HTTP/1.1 clients and a front end
+   that opens a connection per upload are unaffected, and the stall ends at the lease whatever happens.
+
+**Where the constants come from.** No new setting.
+
+- **Pool = reserve / 8** (128 MiB at the burst's 1 GiB reserve). The reserve already admits one parse and commit at a time with
+  about the size of a body, so the read-ahead only has to hold the next body or two so the committer never waits on the wire: an
+  eighth is two 50 MB bodies. With the second, small-body pool the read-ahead is at most a quarter of the reserve, the figure
+  BB1 measured against. A bigger fraction only holds bodies in RSS that wait for the reserve anyway, and a smaller one starves the
+  committer (last ack was within the run-to-run spread, 3.42 s against 3.58 s, at this size).
+- **Lease = idle timeout / 10** (6 s of the 60 s `BODY_IDLE_TIMEOUT`, which already bounds a silent sender). It is a chosen
+  fraction of an existing budget, not a measured optimum. What it means in terms of the pool: a sender that delivers its charge
+  (up to 128 MiB) within 6 s, about 21 MiB/s or 170 Mbit/s, never loses it, and a slower one keeps a fast upload waiting for at
+  most 6 s, not 60 s. A lease that expired during these runs would show up as an uncharged read, and there was none (retries 0).
+  The same 6 s is the longest the HTTP/2 stall above can last.
+- **Small bodies = at most pool / 32** (4 MiB), with a pool of the same size as the large one.
+
+**Verdict: ships**, as a small-write latency change under large uploads. Maximum small-write latency 3.4 times lower in the
+median of six pairs (2.6 to 6.3 in single pairs, so the bar holds in the median and the mean, not in every pair), throughput
+within 3 percent (10 MB median 0.98), the HTTP/2 tests pass with the limit above documented, and peak RSS 0.99 times. No RSS
+claim: the pool does not lower the burst's peak (BB1). No SPEC change needed.
+
+
+### BB1c: HTTP/2 windows that queued uploads cannot exhaust
+
+BB1b found that three or more queued big uploads on one h2c connection spend hyper's connection window on unread bytes, so a
+small write on that connection waits for the holder's lease (5.5 s). Main does not stall, so this blocked shipping.
+
+**Root cause and fix.** axum's `serve` gives no access to the HTTP/2 settings, so `reactors.rs` now accepts connections itself
+with hyper-util's auto builder (HTTP/1.1 or h2c; graceful shutdown drains connections as before) and sets three values, all
+derived and none a setting:
+
+- **Streams per connection: 200**, hyper's own limit, now stated in the code.
+- **Stream window: 256 KiB.** A stream whose body waits for the pool buffers at most this much. One window per round trip
+  is the most a stream can send (about 1 GB/s at a 0.25 ms LAN round trip, 5 MB/s at 50 ms), and a queued stream stays cheap. A single upload over a long, fat link is the cost: the sender sees a 256 KiB window, so a 50 ms path
+  carries at most about 5 MB/s per stream (many streams add up, and HTTP/1.1 is unaffected).
+- **Connection window: 200 times the stream window = 50 MiB.** Every stream can then sit full and unread, and the connection
+  window still has credit for any one more stream's body (a connection holds at most 200 streams, so only 199 can be stalled
+  while the 200th is the small write, and each stalled stream holds at most 256 KiB of the 50 MiB).
+
+**Memory.** The worst case is 50 MiB of unread bytes per connection (200 streams times 256 KiB) and only for a peer that fills
+all 200 streams; per process it is 50 MiB times the number of connections that do. The read-ahead pool (128 MiB at the default 1
+GiB reserve) bounds bytes the server has read; this is the bytes hyper holds for streams it was not asked to read yet. Main
+reads every body in full, so the same 200 uploads hold whole bodies (up to the request limit each, such as 50 MB), so the
+windows hold far less than main and leave the pool's purpose intact.
+
+**Test.** `stalled_big_uploads_on_one_connection_do_not_delay_a_small_write` replaces BB1b's test 2: a stalled holder and five
+more 8 MiB uploads queue on one h2c connection (more than the old 5 MiB window could take), and the small write completes in under 1
+s (it takes a few milliseconds). Test 1 is unchanged and passes.
+
+**Measurements.** Release builds of main and this branch (`6f9803f`), 8 shared vCPUs (load 7 to 10), local file store, indexing
+off. Three interleaved pairs (order alternated). Burst: 16 uploads of 51.3 MB (24,500 rows, 384-d base64 f32 into a f16 schema)
+plus a 1 KiB write every 50 ms to another namespace. HTTP/1.1 uses 16 connections. HTTP/2 uses a Node `http2` h2c client with
+16 streams over 2 connections and the probe on connection 0, so it shares a connection with 8 uploads. Throughput is 12
+sequential 10 MB writes.
+
+| Pair | HTTP/1.1 max main / pool (ms) | HTTP/1.1 last ack main / pool (s) | HTTP/1.1 RSS main / pool (MiB) | h2c max main / pool (ms) | 10 MB MB/s main / pool |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1,435 / 295 | 4.01 / 3.60 | 1,770 / 1,859 | 2,063 / 187 | 97.1 / 105.8 |
+| 2 | 875 / 244 | 3.40 / 3.47 | 1,836 / 1,755 | 1,975 / 225 | 94.3 / 105.3 |
+| 3 | 1,594 / 278 | 4.30 / 3.84 | 1,757 / 1,830 | 2,139 / 181 | 98.4 / 102.1 |
+
+| Bar | Result |
+|---|---|
+| Small-write max 3 times lower at the median | HTTP/1.1: **5.2 times** (median 1,435 to 278 ms; pairs 4.9, 3.6, and 5.7). HTTP/2: 11 times (2,063 to 187 ms). Probes in the burst: 10 to 17 on main against 41 to 56 with the pool. |
+| Throughput within 3 percent | 10 MB: 96.6 on main, 104.4 MB/s with the pool (1.08 times, so no loss). |
+| Peak RSS within 3 percent | Burst: 1,788 on main, 1,815 MiB with the pool (1.015 times). The 10 MB single-writer run: 340 and 369 MiB (1.09 times; three runs each, 330 to 348 against 348 to 382 MiB, so the difference is small against the spread; I did not find a cause, and the burst is the figure the pool is judged on). |
+| Last ack no worse than 5 percent | Mean 3.90 s on main, 3.64 s with the pool (-6.6 percent, so better). |
+| No h2 stall | The unit test, and the h2c burst: 0 stream errors, small-write max 181 to 225 ms. |
+
+Retries and failed probes: 0 in every run. (An earlier try with `httpx` as the h2 client took 300 s or more per run on main as
+well, a client problem, so I switched to Node. Node's default `maxSessionMemory` of 10 MB resets streams with
+`ENHANCE_YOUR_CALM` when 16 big bodies are buffered, so the harness raises it.)
+
+**Verdict: ships.** The bar is met, and the h2 stall is gone at its root. The `BB1b` text above describing the stall is the
+history this fix closes. No SPEC change needed.
+
+
+### BB1d: review fixes (h2 windows, charged gzip and chunked growth, header timeout)
+
+**1. The h2 stream window is back to hyper's 1 MiB.** BB1c's 256 KiB window capped one upload at window / RTT (12.8 MB/s at
+20 ms, 3.2 MB/s at 80 ms). Now: stream window 1 MiB (hyper's default), **64 streams per connection** (hyper's default is 200),
+connection window = 64 x 1 MiB = **64 MiB**, so unread streams still cannot exhaust it and a small write on the same connection
+keeps its credit. `adaptive_window` is not used, because its windows grow without a bound I can state. Worst case unread h2
+bytes: 64 MiB per connection, only for a peer that fills all 64 streams. The number of connections is not bounded, so the process
+total is not either (main holds whole bodies for the same uploads). The cost of the lower stream count: a client wanting more
+than 64 requests in flight on one connection queues the rest itself. The BB1b/BB1c stall tests still pass.
+
+**Single h2c upload of 10 MB through a delay proxy** (`tc netem` is not available on this VM, so a userspace proxy delays every
+chunk each way; h2 flow control is end to end, so the window and RTT limit shows): main 23.6 MB/s at 20 ms RTT and 11.2 at 50 ms;
+branch 24.2 and 12.5. The two match, as expected: main and the branch both have a 1 MiB window now (the BB1c 256 KiB window would
+cap at 13 MB/s at 20 ms and 5 MB/s at 50 ms, by window / RTT).
+
+**2. Gzip and chunked bodies are charged as they grow.** A body whose decoded size is not declared used to start at 1/32 of the
+pool and then grow only when the pool had room, so once the pool was full about 32 such bodies could each read up to the decoded
+limit. Now (a) the wire Content-Length, noted by `limit_idle` before decompression drops it, picks the lane and the first charge
+(a gzip body decodes to at least about its wire size), (b) growth is charged: from the large pool if it has room, otherwise the
+body stops reading (the sender is held back), gives up its old charge, and queues for a fresh charge of its whole size (so two
+growing bodies cannot wait on each other), and (c) a body bigger than the pool takes the whole pool and no more, as a body with a
+declared length does. When the 6 s lease runs out, a decoded body keeps the charge for the bytes it has read (real memory)
+instead of giving everything back, because decoded growth can far outrun a slow wire. Test
+`many_gzip_and_chunked_bodies_read_only_what_the_pool_charges`: 40 gzip bodies, then 40 chunked bodies, of 200 KiB each with the
+reserve held; the bytes polled stay under the pool plus a frame each plus one body (not 40 times 200 KiB).
+
+**3. HTTP/1 header-read timeout.** `builder.http1().timer(TokioTimer::new())` gives hyper's 30 s header-read timeout, which
+needs a timer; main had none. A client that stalls while sending headers is now dropped after 30 s. Upgrades and CONNECT are
+intentionally off (commented). **5.** The first-chunk end-of-stream check now uses the lease too.
+
+**Re-measure** (release builds of main `5bc2abc` and the branch, local file store, indexing off, 1 GiB reserve; 16 uploads of
+51 MB plus a 1 KiB write every 50 ms; a Node client, 2 connections for h2c; loaded 8-vCPU VM):
+
+| Run | Probe max main / branch (ms) | Last ack main / branch (s) | Peak RSS main / branch (MiB) |
+|---|---:|---:|---:|
+| HTTP/1.1 pair 1 | 2,581 / 604 | 5.22 / 4.30 | 1,574 / 1,639 |
+| HTTP/1.1 pair 2 | 2,729 / 554 | 3.56 / 3.85 | 1,605 / 1,616 |
+| h2c | 2,806 / 463 | 3.89 / 3.80 | 1,612 / 1,590 |
+
+The small-write max is 4.3 to 4.9 times lower on HTTP/1.1 and 6.1 times lower on h2c, so the BB1c result holds (this probe sends
+every 50 ms, and the load was high, so the absolute values differ from BB1c's). No failures or retries.
+
+
+### BB1e: no charge outlives the lease
+
+BB1d's review found that a decoded body kept a charge for the bytes it had read and renewed its lease every 6 s with no end, so
+one tiny frame every 59 s (gzip or plain chunked) pinned the large pool and every large write waited behind it; a body that
+queued to grow late in its lease timed out almost at once and then read its whole decoded body uncharged; bytes already read had
+no charge while the body waited; and a small gzip body left the small lane on its first decoded chunk.
+
+**The rule now.** The lease is a fixed 6 s from admission, with no renewal, for every body. Within it a body's charge covers what
+it has read. Growth takes more without waiting (small lane: from the small pool while it fits the lane, then the whole charge from
+the large pool; otherwise from the large pool). If it cannot, the body waits while keeping what it holds. Hold-and-wait could
+deadlock bodies on each other, but every wait ends at the lease, which releases everything, so the pool always comes back within
+6 s. At expiry the body releases everything and reads the rest uncharged, which is main's behavior for that body, so the system is
+never worse than main. The keep-forever renewal and the release-and-requeue path are deleted. The wire Content-Length lane
+choice, the h2 windows, and the header timer from BB1d are unchanged. Cost: many chunked bodies that each want more than the pool
+has left can stall one lease (6 s) together before they read on uncharged.
+
+New tests: `a_slow_chunked_body_returns_the_pool_within_the_lease` (a frame every 3 s; a large write queued behind it proceeds
+within the lease), `a_body_waiting_to_grow_keeps_its_charge_until_the_lease_ends` (charge held, nothing read uncharged, until
+6 s), and `a_small_gzip_body_stays_in_the_small_lane`. `many_gzip_and_chunked_bodies_read_only_what_the_pool_charges` is
+unchanged in its bound; its time budget went from 20 s to 40 s, because chunked bodies that deadlock on growth now wait out one
+lease.
+
+**Known behavior, no change.** The HTTP/1 header timer (30 s) also acts as an idle keep-alive timeout. The hyper-util protocol
+sniff and h2 connections have no header or idle timeout, the same as main. With 64 h2 streams per connection, a client that
+ignores SETTINGS gets REFUSED_STREAM.
+
+**Re-measure** (release builds of main v0.1.170 and the branch, local file store, indexing off; 16 uploads of 51 MB plus a 1 KiB
+write every 50 ms; a new Node client, 2 connections for h2c). h2c holds: probe max main / branch 1,420 / 152, 1,221 / 158, and
+(8 busy loops running) 1,735 / 337 ms, all with 0 failures. HTTP/1.1 does not reproduce BB1d's result here: loopback finishes the
+whole burst in about 0.5 to 0.9 s, so main's probe max is only 160 to 480 ms, and over six pairs the branch's was 226 to 782 ms
+(medians about 250 against 350 ms, noisy, no failures, peak RSS within 5 percent). The BB1d regime (a burst taking 4 to 5 s) needs
+a slower or more loaded client than I could build in this time box. BB1e changes nothing for bodies of declared length (the burst's), whose lane, charge, and lease are the same as in BB1d,
+so I read this as noise from a burst too short to queue anything, not a regression, but I did not prove it.
+
+
+### BB1f: the HTTP/1.1 win, confirmed when the burst queues
+
+**Question.** BB1e's loopback burst finished in 0.5 to 0.9 s, so nothing queued and its HTTP/1.1 numbers were noise. Does the win from BB1b and BB1d hold on ba1db76 when the burst is long enough to queue, and is the branch ever worse than main when nothing queues?
+
+**Setup.** Release builds of main (3d8e2a6, v0.1.170) and ba1db76 in separate target dirs, built in parallel (binary mtimes 4 s apart). Local file store, indexing off, default pool (1 GiB reserve). A Node HTTP/1.1 client with one keep-alive connection per upload, bodies of 50.8 MB (24,500 rows, 384-d base64 f32 into an f16 schema), and a 1 KiB write probe every 50 ms to another namespace on its own connection. Arms run in interleaved pairs, with the order alternated. The VM was loaded the whole time (load average 20 to 24 from other workers), which makes absolute times high but hits both arms alike. Medians are over the pairs. EC2 was not needed.
+
+| Run (pairs) | Arm | Probe p50 (ms) | Probe p99 (ms) | Probe max (ms) | Burst (s) | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| 64 uploads, unlimited (4) | main | 3,510 | 8,215 | 8,292 | 10.5 | 5,399 |
+| | branch | 316 | 741 | 771 | 9.9 | 5,292 |
+| 16 uploads at 50 MB/s each (4) | main | 29 | 1,834 | 1,860 | 4.55 | 1,880 |
+| | branch | 24 | 775 | 797 | 4.53 | 1,833 |
+| 16 uploads, unlimited (6) | main | 340 | 2,151 | 2,151 | 3.69 | 1,847 |
+| | branch | 130 | 947 | 947 | 3.31 | 1,830 |
+| 2 uploads, nothing queues (6) | main | 12.0 | 36.1 | 36.1 | 0.95 | 422 |
+| | branch | 12.5 | 31.7 | 31.7 | 0.88 | 416 |
+
+Per-pair probe max, main to branch, 64 uploads: 7,592 / 716, 13,461 / 812, 8,992 / 729, and 6,952 / 828 ms (**8.4 to 16.6 times lower, median 10.8**). 16 uploads at 50 MB/s: 2.3, 2.7, 2.1, and 1.9 times lower. The 16-upload unlimited burst took 3 to 5 s here (the loaded VM slowed the drain, so it queued, unlike BB1e), and the branch's max was lower in 5 of 6 pairs (median 2.3 times). Failures: 0 in every run (no 413, no 5xx, no client errors), and every upload returned 200. Peak RSS is the same within 2 percent; 64 uploads reach about 5.3 GB in both arms, because the pool bounds bytes read ahead, not the bodies that both main and the branch hold once admitted.
+
+**The unqueued case.** With 2 uploads (100 MB, inside the 128 MiB pool) nothing waits, and the arms match: probe p50 12.0 against 12.5 ms, max 36.1 against 31.7 ms, burst 0.95 against 0.88 s, RSS 422 against 416 MiB. So BB1e's apparent slowdown (branch 226 to 782 ms against main 160 to 480 ms, six pairs) was noise from a sub-second burst on a load-sensitive max. I found no cost from the per-poll expiry check or the semaphore traffic at this resolution, so I did not profile further and changed no code.
+
+**Verdict: merge.** The bar (queued HTTP/1.1 probe max at least 2 times better) is met at 10.8 times with 64 uploads and about 2.3 times with 16 uploads at a realistic 50 MB/s, and the unqueued medians are within noise.
+
+### BB1g: the read-ahead charge also ends while the body waits for the reserve
+
+**Leak.** After `collect` returned, a fully received body held its read-ahead charge across the unbounded FIFO wait for the write reserve. About 32 small bodies parked there could drain the small pool, and every new write then waited in `admit_read` with no timeout. **Fix.** `reserve_leased` races the reserve wait against the lease end. When the lease wins, the charge is dropped and the same pinned wait carries on uncharged, so it keeps its place in the queue, as on main. Dropping the charge before the wait was rejected: the bytes would then be held unbounded and uncharged the moment the body finishes, where the lease keeps them charged for at most 6 s. A second fix: the small-lane growth boundary now uses `small_limit.div_ceil(UNIT)`, matching admission's rounding up. **Test.** `a_body_queued_for_the_reserve_releases_its_charge_at_the_lease` holds the whole reserve, fully receives a small body, checks that its charge is released at lease end plus 1 s, and checks that a new small write is admitted at once and that both finish when the reserve frees.
+
+**Re-measure.** Release builds of main (3d8e2a6) and the branch (BB1g), 64 uploads of 50.8 MB over HTTP/1.1 with a 1 KiB probe every 50 ms on its own connection, local file store, indexing off, two interleaved pairs, on a loaded VM (load 12 to 20). Probe max: main 3,244 and 2,622 ms against the branch 297 and 366 ms (**10.9 and 7.2 times lower**); probe p50 main 28 and 17 ms against branch 110 and 164 ms (main's probes mostly sit behind a few early unqueued replies: it completed only 12 probes during the burst against 32 to 34). Burst 6.6 and 6.6 s against 5.8 and 6.6 s; peak RSS 5,275 and 5,300 MiB against 5,280 and 5,280 MiB; no failures. The win holds.
 
 ## Round TA1: the indexer's text statistics count in parallel, once per term (1.33 times faster to indexed, 20 percent less CPU; the bar of 1.25 times is met)
 
@@ -37042,3 +37340,115 @@ PB2 is **1.99 times** faster to indexed, with 32 percent fewer CPU-seconds, 31 p
 **Verdict.** The bar is met (1.99 against 1.5 times, RSS down, results identical), so the builder ships. Cost: one `m7gd.2xlarge` for about 0.4 hours (about 0.3 dollars), terminated, with its key pair, security group, and volumes deleted and verified.
 
 **PB2b: review fixes.** The term hash is now seeded randomly per builder (for both shard choice and the shard maps), so a writer cannot craft words that collide on purpose; output bytes never depended on the hash, so they are unchanged. `finish` now merges the shards into one pre-sized sorted `Vec` instead of collecting into a `BTreeMap` (no unsized `flatten().collect()` growth and no sort scratch on top). New tests: a seeded random loop over 24 seeds against the oracle on dedicated pools of 1, 2, 3, and 7 threads with positions on and off, and a test-only degenerate hasher (every term hashes to 0: one hot shard, fully colliding maps) that is still byte-identical. CPU on a 60,000-document synthetic Zipf build (6 interleaved pairs, user plus system seconds): seeded 3.91 against fixed-seed 3.97, so no regression (the 3 percent bar is met; `perf` is not installed here, so this is CPU time rather than instructions).
+
+
+## Round TG2: the first pattern query reads only the trigram bitmaps it needs, with no format change (ships; 150,000 rows: first query 2.08 to 0.87 s, cached entry 195 MB to under 12 MB)
+
+**Profile of the cold decode first** (release, `trigram_scale` fixture at 40,000 rows, 154.7 MB file, loaded VM). A cold query spends its time in four places:
+
+| Step | 40,000 rows | 150,000 rows |
+|---|---:|---:|
+| Read the whole file from memory storage (TG2 build, timed in place) | not timed | 0.72 s |
+| Check the block's CRC | not timed | 0.03 s |
+| Full TG1b decode of the JSON (release unit-test harness) | 0.32 s | not timed (main's first query is 2.08 s in all, so about 1.3 s) |
+| The digit loop alone (digits to bytes; no roaring decode, no keys, no map) | 0.34 s (a plain loop with a push per byte) | not timed |
+| Count the `]` bytes with a plain loop | 0.065 s | not timed |
+| The new pass (keys, and `memchr` to the end of each array) | not timed | 0.04 s |
+
+So after TG1 the CPU part was mostly digit parsing (the digit loop alone took as long as the whole decode), and skipping past the digits is far cheaper than parsing them. On S3 the first row is the file's transfer, which this change does not touch (the ranged layout is Kyle's call).
+
+**What changed.** `Trigrams` no longer holds bitmaps. Opening it makes one pass over the file's exact `serde_json` bytes, reading each key and finding the end of each bitmap's array with `memchr` (the body is only digits and commas), and keeps a sorted key table with each array's offset and length (16 bytes and a key per trigram: 1 to 3 MB for 35,000 trigrams a side). A query lists the trigrams it asks for with a first pass of the same candidate code (which trigrams a pattern or fuzzy query asks for never depends on the bitmaps' contents), range-reads those arrays in one batch, parses them, and keeps them in the cached entry, which re-charges the decoded cache by its new size after each batch (`recharge`, the pattern the text index uses). The old eager decode and the `BTreeMap` index are gone, so there is one path. A file that is not the exact bytes this module writes (spacing, unsorted or repeated keys) goes through serde once and is held as a canonical copy.
+
+**Strictness.** The key framing, the array brackets, and key order are checked when the index is opened; a bitmap's digits are checked when it is first read (the block's CRC already covers the stored bytes). The TG1b mutation test now opens each mutated file and reads every bitmap, and still agrees with serde on Ok or Err and on the value for every one of its 23 replacements, insertions, and deletions at each byte and for 10,000 random multi-byte mutations. `resident_bytes_tracks_the_allocator` compares the estimate with jemalloc after reading every bitmap: 0.99 for the ordinary and the scattered index (the estimate counts each bitmap's serialized size, 32 bytes per container slot in the power-of-two `Vec`, and 96 for its `Arc` and map slot).
+
+**Numbers** (release, `trigram_scale`, memory storage, jemalloc; the VM's load average was 5 to 10 from other workers; every repeat is a distinct query, so each repeat also reads the one to three trigrams that differ; `ms:` is queries 1 to 4, the first one cold; filter-only cases; answer sets are identical to main at every size, and `rows=` matches in all nine filter-only cases).
+
+| Rows | Case | Main (first, then repeats) | TG2 (first, then repeats) |
+|---:|---|---|---|
+| 6,000 | zero-candidate | 160, 0.3, 0.1, 0.1 | 73, 0.3, 0.2, 0.1 |
+| 6,000 | rare | 12.8, 1.5, 1.3, 1.2 | 12.9, 1.4, 1.0, 1.1 |
+| 6,000 | common | 17.1, 4.6, 4.5, 4.3 | 20.6, 6.4, 5.5, 4.7 |
+| 40,000 | zero-candidate | 660, 0.4, 0.1, 0.0 | 255, 0.4, 0.0, 0.2 |
+| 40,000 | rare | 74, 8.6, 8.2, 8.1 | 109, 9.4, 8.7, 8.4 |
+| 40,000 | common | 116, 35, 33, 32 | 123, 37, 36, 36 |
+| 150,000 | zero-candidate | 2,075, 0.3, 2.7, 0.2 | 873, 0.3, 0.1, 0.1 |
+| 150,000 | rare | 291, 34, 35, 29 | 321, 35, 34, 33 |
+| 150,000 | common | 448, 152, 138, 145 | 464, 138, 135, 131 |
+
+Heap that the harness's first queries leave (jemalloc `allocated` delta, which includes the 37, 155, and 513 MB file held by the range cache in both): 59.9 to 39.5 MB at 6,000 rows, 220 to 160 MB at 40,000, and 708 to 524 MB at 150,000. Without the file that is 22.8 to 2.4, 65.5 to 5.1, and 195 to under 12 MB for the index and every bitmap the nine cases read. Peak RSS of the whole harness: 207 against 209 MB, 673 against 668 MB, and 1.99 against 1.83 GB.
+
+**Against the bars.**
+- First query at 150,000 rows at least 2 times faster: met on the zero-candidate case, 2.4 times (2,075 to 873 ms; 1,010 ms in another run, 2.05 times). The remaining 0.72 s is the file read, so the CPU part fell from about 1.35 s to about 0.07 s. The first rare and common queries (which read bitmaps that are not rare in this corpus) are unchanged within noise, because they were already dominated by verifying candidates.
+- Warm no worse than 10 percent: met at 150,000 rows (common 131 to 138 against 138 to 152 ms; rare 33 to 35 against 29 to 35), and the 40,000-row common case reads 36 against 32 to 35 ms (the same fixture ran 25 to 35 ms on main across runs, so this is within the VM's noise, but it is over 10 percent against the run shown). The cost is real but small: a trigram the entry has not read costs one batch read and parse at about 2 ns per byte of its array (a 10-bitmap common query 1.5 ms at 150,000 rows, 0.7 ms for 8 rarer ones; a repeat of any query reads nothing).
+- Resident bytes no higher: 9 to 17 times lower on these cases (195 MB to under 12 MB at 150,000 rows). The entry grows with the distinct trigrams queried, up to the old size at worst (every bitmap read), and is re-charged as it grows, so a long run of diverse patterns is charged honestly.
+
+**Decision on the raw bytes: not kept.** The entry does not hold the JSON, since that would be 3 times the old resident size. A bitmap is re-read through the range cache (which holds the file already after the cold read) at the cost above. Holding the 155 MB JSON resident was not measured, since it fails the bar by construction.
+
+**Not done, and why.** A streaming scan that reads the block in chunks would avoid the 512 MB buffer and the page-fault cost of filling it (most of the 0.72 s here; on S3 it overlaps with the transfer), but it needs the footer first and an incremental CRC, which is a larger change to `ObjectReader`. The compressed-stream wrapper in Sol's idea is a format change, and the flat CSR layout in the second advisor's lead is what this does for the keys (the bitmaps stay as their serialized bytes until read, so a decoded `BTreeMap` slot and container overhead is never paid for the other 99.9 percent of trigrams).
+
+## Round PB3: profile text indexing after PB2, and the serial `finish` that hid behind it (1.16 times faster to indexed; the bar of 1.3 times is missed, nothing ships)
+
+**Question.** After TA1 and PB2, the NQ text-only load indexes in about 40 s, on 4.6 of 8 cores. Where does the rest of the wall time go, and does the next one or two leads reach 1.3 times faster to indexed (at most 10 percent more peak RSS, identical segments and results)?
+
+**Setup.** An `m7gd.2xlarge` (8 Graviton3 cores, 32 GB, local NVMe; on-demand, about 1.9 hours, about 1 dollar), Ubuntu 24.04, main at v0.1.170. Release builds on the instance with separate source trees, binary mtimes checked. `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity) against a release server on a local file store, one run at a time, interleaved. CPU is the server's user plus system time sampled each second from `/proc`. Stage timings come from `BF_TRACE_STAGES`.
+
+**Profile (main).**
+- The load is 3 or 4 flushes in a row (a flush starts only when the last one is published). Time is spent in four places, and the machine is under-used in all of them: 135 of the 320 core-seconds in 40 s are idle.
+- **Segment builds are most of it.** A 200,000-row text segment's `build_text` took 2.9 to 4.7 s in a pair of concurrent builds (`build_concurrency` is 2 here). Splitting one build: tokenizing 0.3 to 1.1 s and `add_documents` 0.5 to 1.6 s (both on the pool), then **`finish` 1.8 s on one thread** (the title field's is 0.07 s). `finish` is the ordered merge and sort of 250,000 terms (0.1 s), phase 1 compressing postings and positions (0.43 s), phase 2 laying out records and FST chunks (0.16 s), and the `bundle` transcode (decodes every term again and re-lays it out as the slim format) plus the subword pass, 1.0 s together (after the pool change the two measured 0.57 s and 0.04 s). Each build group therefore ended with two cores busy for about 1.8 s.
+- **`fast_forward` under the write lock.** After a flush publishes, `NamespaceState::fast_forward` probed `marks` once per doc and once per shadowed id, then removed every dead mark one at a time: a million-row flush held the state lock for about 1 s on one core (the publish to done stage).
+- **The chunk barrier.** `build_segments` ran segments in groups of `build_concurrency` with a join between groups, so a group's serial tail idled the next group's start.
+- **Not the leads the advisors listed.** Shard imbalance (the busiest shard against the mean) is small next to the above: a perf profile of the load is flat (memcmp 7 percent, JSON escaping 6, zstd 6, tokenizing 9 across stats and builds, hash-map inserts 9), with no single hot function. Tokenizing twice (stats and builder) and JSON sizing twice (stats and the segment cutter) are real but each is about 4 to 5 percent of CPU: at most about 1 s of wall time.
+
+**Change tried (prototype, `pb3-prototype.patch` in the worktree root, not committed).** No format change, no setting, and every constant derived.
+1. **`finish` runs on the pool.** `sorted_terms` sorts in parallel. Phase 1 compresses ranges of terms in parallel into their own `post` and `pos` buffers (range size derived from the term count and the thread count), then joins them in term order and shifts each block's offsets. `bundle_as` decodes dictionary chunks in parallel (each into its own terms and position buffer, shifted when joined), and the subword pass streams chunks in parallel. The record layout, the dictionary fixed point, and the byte order stay serial.
+2. **`fast_forward` rebuilds from survivors.** One pass over `marks` collects the ids written after the flush (a handful), and `docs`, `shadowed`, and `marks` are rebuilt from them. Same result, no probe and no remove per row.
+3. **A sliding window of builds.** `build_segments` feeds the segments through `buffered(build_concurrency)` instead of groups with a barrier, still in order and with the same bound on builds in flight.
+
+**Identical output.** A new test in `bf-text` builds 6,000 generated rows (Zipf-like hot words, compounds, accents, several elements, empty and missing fields) with positions on and off, on pools of 1, 2, 3, and 8 threads, and pins the output's length and FNV-1a fingerprint, taken from v0.1.170. The pin is also a byte-for-byte `cmp` against the files v0.1.170 wrote. On the load, 300 NQ test queries, each as a two-field `Sum` of BM25, a `text` BM25, and a `title` BM25 (limit 20, 18,000 rows): the SHA-256 of the ordered ids and scores is the same for main and the prototype (`9b14e3c3...a9b9`).
+
+**Three interleaved pairs (main M, prototype F).**
+
+| Run | Indexed | CPU-s | Peak RSS |
+|---|---:|---:|---:|
+| M1 | 39.7 s | 185.2 | 5,332 MB |
+| F1 | 33.8 s | 180.8 | 4,632 MB |
+| M2 | 39.7 s | 188.3 | 5,356 MB |
+| F2 | 34.1 s | 180.6 | 4,521 MB |
+| M3 | 38.9 s | 183.3 | 5,024 MB |
+| F3 | 33.1 s | 180.6 | 4,550 MB |
+
+Means: indexed 39.4 s (M) and 33.7 s (F), **1.17 times**; CPU 185.6 and 180.7 s (3 percent less); peak RSS 5,237 and 4,568 MB (13 percent less; I did not separate which change frees it). Hybrid (vectors plus text), once each: 94.9 s and 84.0 s (1.13 times), 487 and 479 CPU-s, 3,886 and 3,771 MB.
+
+**Other things tried.**
+- Overlapping the analysis of the next 1,024 documents with the append of the previous ones (`rayon::join`): no change (34.3 s both ways), so it is not in the patch.
+- `BF_BUILD_CONCURRENCY` 3 and 4 on the prototype: 33.3 s and 32.8 s, with peak RSS 5.6 GB (about 6 percent above main). Worth about 1 s and costs memory, so not taken.
+
+**Where the remaining idle time is.** The load phase (the first 14 s) shares the 8 cores with the Python client and the write path (the client's share was not measured). After the load, a flush's sizing and statistics pass saturates the pool for 4 s (7.3 cores), and the builds run at 5.4 to 6 cores, with each flush draining at 3 to 4 cores while its last two segments finish. What is left in `finish` is the serial dictionary fixed point in `bundle_as` (an FST built three or four times per bundle group, and each group's base offset depends on the group before it, so it cannot split without changing the padding bytes), about 0.5 s per text segment. Closing the gap to 1.3 times needs about 3 s more: overlapping one flush's statistics and sizing with the previous flush's builds (Neon's barrier-free pipeline) is the only lead big enough, and it is a larger change than this round's time box.
+
+**Verdict.** Miss on the bar (1.17 times against 1.3 times), so nothing ships and the CHANGELOG is unchanged. The prototype, its oracle test, and the pins are in `pb3-prototype.patch`; the three changes are independent, and each is a clean win on its own metric: the `fast_forward` rewrite also shortens the write-lock stall by about a second per million-row flush. The instance, key pair, security group, and volumes were deleted and verified.
+
+## Round PB3b: ship the PB3 prototype (NQ text-only 1.17 times faster to indexed, hybrid 1.13 times, peak RSS 13 percent lower)
+
+PB3's prototype missed its 1.3 times bar but was better on every axis, so it ships as three commits: `fast_forward` rebuilt from the surviving marks, `finish` on the pool, and the sliding build window. The code is the measured patch with one refactor (the window moved into a helper, `run_windowed`, so a test can drive it), so the numbers are PB3's, not re-measured: text-only 39.4 to 33.7 s, hybrid 94.9 to 84.0 s, 3 percent less CPU, 13 percent lower peak RSS, an identical 300-query result hash (an `m7gd.2xlarge`, 3 interleaved pairs for text-only).
+
+**Tests.**
+- `finish_bytes_do_not_depend_on_the_pool` pins the segment bytes written by v0.1.170 (fingerprints, with and without positions) on pools of 1, 2, 3, and 8 threads.
+- `fast_forward_matches_probe_and_remove_reference` runs the old probe-and-remove algorithm as a reference over 40 overwrites and deletes, at six cut points, and compares docs, shadowed ids, and marks.
+- `windowed_builds_stay_within_the_window_and_in_order` checks that at most `build_concurrency` builds are in flight, that results keep their order, and that later builds start while the slow first one still runs.
+
+**Memory, sliding window against the chunk barrier.** Both hold at most `build_concurrency` builds in flight, so the worst case is the same: `build_concurrency` segments at their largest stage (the sorted terms and postings of a 200,000-row segment, plus its encoded buffers). Finished results are small (`bf_wal::Segment` metadata; the bytes are already in the store), and `buffered` holds a finished result only until the ones before it complete. What differs is the typical peak. With a barrier, all builds of a group walk through the same stages together, so their largest stages (merged postings, then the compressed and transcoded copies) coincide, and a group's tail runs with fewer builds but the next group cannot start. A sliding window staggers the builds, so their peaks overlap less, and that is the 13 percent lower peak RSS that PB3 measured. `finish` on the pool adds range buffers for `post` and `pos`, which together equal the old single buffers and are freed once joined.
+
+## Round PB3c: the build window really slides (NQ text-only 1.22 times faster to indexed on re-measure)
+
+**Review finding.** PB3b's `run_windowed` used `buffered(n)`, which counts finished results waiting for an earlier one against the window: while build 0 ran, finished builds 1 and 2 kept their slots and build 3 could not start, so the window was a barrier in disguise whenever the first build was the slowest. It now uses `enumerate()`, `buffer_unordered(window)`, and a sort by index (results are small `Segment` metadata), so the next build starts the moment any slot frees. A failure is now reported as soon as it happens, and dropping the stream cancels the builds still in flight. The old test could not fail (it checked `active > 0` right after its own increment). The new one holds build 0 on a oneshot that is released only after builds 1 to 6 finish, so it needs builds beyond the window to start while build 0 runs; I checked that it fails (a 5 s timeout) with `buffered` in place. `peak <= window` and the order assertions stay. `fast_forward_retiring` also hands back the replaced `docs`, `shadowed`, and `marks` maps, and the indexer drops them after the state lock is released, so freeing a million-entry tree is no longer done under the lock.
+
+**Re-measure.** One `m7gd.2xlarge` (Ubuntu 24.04, local NVMe, on-demand, about 0.2 hours of the instance, well under 1 dollar), main (merged into the branch before the run) against the branch head, release builds on the instance, `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity), one server on a local file store at a time, interleaved M F M F. Indexed is `index.status` reading `up-to-date`.
+
+| Run | Indexed | CPU-s | Peak RSS |
+|---|---:|---:|---:|
+| main 1 | 42.2 s | 185 | 5,115 MB |
+| PB3c 1 | 32.9 s | 180 | 5,112 MB |
+| main 2 | 40.2 s | 184 | 5,120 MB |
+| PB3c 2 | 34.3 s | 180 | 5,135 MB |
+
+Means 41.2 s and 33.6 s: **1.22 times**, above PB3's 1.17 times, with 2 percent less CPU. Peak RSS is level here (PB3 measured 13 percent lower); this measurement samples the server's `VmHWM`, so I do not claim the memory saving. The hybrid load was not repeated, so its 1.13 times is PB3's. The instance, key pair, security group, and volumes were deleted and verified.

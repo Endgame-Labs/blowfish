@@ -204,18 +204,29 @@ pub(super) fn add(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     let header = text_header(&bytes)?.ok_or_else(|| invalid("text header missing"))?;
     let lengths = u64::from_le_bytes(footer[32..40].try_into().unwrap()) as usize;
     let dictionary = u64::from_le_bytes(footer[48..56].try_into().unwrap()) as usize;
-    let mut pairs = Vec::new();
-    for (_, offset, len, crc) in &header.chunks {
-        let blob = checked_slice(&bytes, *offset as usize..*offset as usize + *len as usize)?;
-        verify(blob, *crc)?;
-        let map = SegmentReader::decode_bundle(&Bytes::copy_from_slice(blob), true)?;
-        let mut stream = map.stream();
-        while let Some((term, handle)) = fst::Streamer::next(&mut stream) {
-            if !compound_pairs(term, handle, &mut pairs) {
-                return Err(invalid("dictionary term is not UTF-8"));
-            }
-        }
-    }
+    // Each dictionary chunk streams on its own; `normalize` puts the pairs in their one order.
+    use rayon::prelude::*;
+    let per_chunk: Vec<Vec<(Box<str>, u64)>> = header
+        .chunks
+        .par_iter()
+        .map(
+            |(_, offset, len, crc)| -> io::Result<Vec<(Box<str>, u64)>> {
+                let mut pairs = Vec::new();
+                let blob =
+                    checked_slice(&bytes, *offset as usize..*offset as usize + *len as usize)?;
+                verify(blob, *crc)?;
+                let map = SegmentReader::decode_bundle(&Bytes::copy_from_slice(blob), true)?;
+                let mut stream = map.stream();
+                while let Some((term, handle)) = fst::Streamer::next(&mut stream) {
+                    if !compound_pairs(term, handle, &mut pairs) {
+                        return Err(invalid("dictionary term is not UTF-8"));
+                    }
+                }
+                Ok(pairs)
+            },
+        )
+        .collect::<io::Result<_>>()?;
+    let mut pairs: Vec<(Box<str>, u64)> = per_chunk.into_iter().flatten().collect();
     normalize(&mut pairs);
     let chunks = encode(&pairs)?;
     let mut out =

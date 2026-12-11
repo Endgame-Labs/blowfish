@@ -46,6 +46,75 @@ async fn dispatch(
     }
 }
 
+/// HTTP/2 streams one connection may have open. hyper's default is 200; 64 keeps the connection
+/// window below at a modest 64 MiB while each stream keeps hyper's default window. A client that
+/// wants more requests in flight queues the rest itself, as it already does past any server's limit.
+const H2_MAX_STREAMS: u32 = 64;
+/// HTTP/2 flow-control window of one stream: hyper's default of 1 MiB, so a single upload is not
+/// held to a smaller window per round trip (window / RTT: 1 MiB at 20 ms is 52 MB/s, where the
+/// 256 KiB window of BB1c capped it at 12.8 MB/s). It is also the most that a stream whose body
+/// is not being read (queued on the read-ahead pool) buffers.
+const H2_STREAM_WINDOW: u32 = 1 << 20;
+/// The connection window is every stream's window together. Streams that are not being read can
+/// then never exhaust it, so a small write on the same connection always has credit to send its
+/// body. Worst case, a connection buffers `H2_MAX_STREAMS * H2_STREAM_WINDOW` = 64 MiB of unread
+/// bytes, and only a peer that fills all 64 streams reaches it. The number of connections is not
+/// bounded here, so the total is not either; the bodies main would hold for the same uploads are
+/// whole requests, up to the request limit each. BDP-based `adaptive_window` is not used: it
+/// grows the windows without a bound that this derivation could state.
+const H2_CONNECTION_WINDOW: u32 = H2_MAX_STREAMS * H2_STREAM_WINDOW;
+
+/// Accept connections and serve `app` on each (HTTP/1.1, or HTTP/2 with prior knowledge) until
+/// `shutdown` resolves, then let the connections in flight finish. Dropping the future drops them.
+async fn serve_connections(
+    mut listener: Connections,
+    app: Router,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo, TokioTimer},
+        server::conn::auto::Builder,
+        service::TowerToHyperService,
+    };
+    let (closing, _) = watch::channel(false);
+    let mut connections = tokio::task::JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            (io, _peer) = listener.accept() => {
+                let service = TowerToHyperService::new(app.clone());
+                let mut closing = closing.subscribe();
+                connections.spawn(async move {
+                    let mut builder = Builder::new(TokioExecutor::new());
+                    // Upgrades and the CONNECT protocol are intentionally off: no route uses them.
+                    // The timer gives HTTP/1 hyper's 30 s header-read timeout, so a client that
+                    // stalls while sending headers is dropped.
+                    builder.http1().timer(TokioTimer::new());
+                    builder
+                        .http2()
+                        .max_concurrent_streams(H2_MAX_STREAMS)
+                        .initial_stream_window_size(H2_STREAM_WINDOW)
+                        .initial_connection_window_size(H2_CONNECTION_WINDOW);
+                    let connection = builder.serve_connection(TokioIo::new(io), service);
+                    let mut connection = std::pin::pin!(connection);
+                    tokio::select! {
+                        _ = connection.as_mut() => {}
+                        () = async { let _ = closing.wait_for(|value| *value).await; } => {
+                            connection.as_mut().graceful_shutdown();
+                            let _ = connection.as_mut().await;
+                        }
+                    }
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+    let _ = closing.send(true);
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
 struct Connections {
     incoming: mpsc::Receiver<(std::net::TcpStream, SocketAddr)>,
     address: SocketAddr,
@@ -211,10 +280,13 @@ async fn serve_count(
                 let result = runtime.and_then(|runtime| {
                     let (result, drained) =
                         runtime.block_on(bf_engine::on_query_reactor(io_runtime, async move {
-                            let serving = axum::serve(Connections { incoming, address }, app)
-                                .with_graceful_shutdown(async move {
+                            let serving = serve_connections(
+                                Connections { incoming, address },
+                                app,
+                                async move {
                                     let _ = stopped.wait_for(|value| *value).await;
-                                });
+                                },
+                            );
                             // Past the caller's deadline, drop the connections and their requests
                             // instead of draining them.
                             let result = tokio::select! {
