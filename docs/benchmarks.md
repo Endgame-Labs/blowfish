@@ -37386,6 +37386,40 @@ Heap that the harness's first queries leave (jemalloc `allocated` delta, which i
 
 **Not done, and why.** A streaming scan that reads the block in chunks would avoid the 512 MB buffer and the page-fault cost of filling it (most of the 0.72 s here; on S3 it overlaps with the transfer), but it needs the footer first and an incremental CRC, which is a larger change to `ObjectReader`. The compressed-stream wrapper in Sol's idea is a format change, and the flat CSR layout in the second advisor's lead is what this does for the keys (the bitmaps stay as their serialized bytes until read, so a decoded `BTreeMap` slot and container overhead is never paid for the other 99.9 percent of trigrams).
 
+## Round TB1: the trigram index is binary, so it is 3 times smaller and the first pattern query is 3 times faster (ships; 40,000 and 150,000 rows)
+
+**Question.** The stored trigram index (fuzzy, regex, and glob filters) was the JSON of two maps, with each Roaring bitmap written as an array of decimal numbers. Does a binary layout make it smaller and faster to open, cold and warm?
+
+**Main first (release, `trigram_scale`, memory storage, 600-byte passages; the VM was at load 1 to 2).** The trigram file is 86 percent of a segment's bytes (154.6 of 179.4 MB at 40,000 rows, 512 of 601 MB at 150,000), and opening it is the whole of the first query (first zero-candidate query 229 ms at 40,000 rows and 754 ms at 150,000, against 0.1 ms warm). The "under 5 percent" stop does not apply.
+
+**Format.** The block starts with the magic `BFTG0001` (JSON starts with `{`, so the two never mix). Each of the two maps (sensitive, folded) is: the trigram count and key-blob length (u32 each), the key end offsets (u32 each), the bitmap end offsets (u64 each), the key blob (UTF-8, ascending), and the bitmap blob (Roaring's portable serialization, back to back, in key order). Integers are little-endian. Opening one pass checks the framing (offsets monotonic, keys on character boundaries and strictly ascending, lengths summing to the file's) and notes where each bitmap sits; a query reads and decodes only the bitmaps it asks for, as in TG2, and a bitmap is checked when it is read. The legacy JSON reader is kept for reading only; the writer writes only binary. No setting.
+
+**Format note for the release notes.** New segments write the binary trigram index; segments written by older releases stay readable and are rewritten as compaction and recluster rebuild them. The bucket format marker is **not** bumped, as with text segment format 9: an older release meets the magic where it expects JSON and refuses the file with a corrupt-index error on the first fuzzy, regex, or glob query (it never misreads it). Only those filters on an upgraded segment are affected, so after this release writes to a bucket, do not go back to an older binary.
+
+**Numbers** (3 interleaved runs each; the 40,000-row figures are the median over 9 runs; `first` is the first query of a case, `warm` the median of its three distinct repeats).
+
+| Rows | Measure | Main | TB1 |
+|---:|---|---:|---:|
+| 40,000 | Trigram file | 154.6 MB | 50.8 MB (67.1 percent smaller) |
+| 40,000 | Segment bytes | 179.4 MB | 75.5 MB |
+| 40,000 | First zero-candidate query (opens the index) | 238 ms | 72 ms (3.3 times) |
+| 40,000 | Heap left by the first query (includes the held file) | 159.8 MB | 55.7 MB |
+| 40,000 | Peak RSS of the harness | 679 to 698 MB | 386 to 388 MB |
+| 150,000 | Trigram file | 512.1 MB | 163.5 MB (68.1 percent smaller) |
+| 150,000 | Segment bytes | 601.2 MB | 252.6 MB |
+| 150,000 | First zero-candidate query | 754 ms (702 to 1,071) | 259 ms (191 to 280; 2.9 times) |
+| 150,000 | Peak RSS of the harness | 1.91 to 2.09 GB | 1.145 GB |
+| 150,000 | First rare / common query | 257 / 366 ms | 262 / 328 ms |
+| 150,000 | Warm rare / common (median) | 33.4 / 119.4 ms | 32.6 / 116.4 ms |
+
+On S3 the first query also reads 68 percent fewer bytes (the file is fetched whole), which these memory-storage runs do not show; I did not run an R2 measurement, since the byte count and the transfer-bound first query follow from it.
+
+**Warm, and a control.** At 150,000 rows every warm case is level or faster (-14 to -2 percent). At 40,000 rows the filter-only rare case reads 5.9 to 8.0 ms and the common one 25.7 to 29.4 ms, and the branch build looked 5 to 16 percent slower than the main build. To see whether the format did that, I built the branch with the writer switched back to JSON (the same readers and the same query path) and ran it interleaved with the other two (5 rounds at 40,000 rows): rare 7.6 (main), 8.2 (branch, JSON), and 7.8 (branch, binary) ms; common 30.4, 32.3, and 31.8 ms; BM25 common 11.8, 13.4, and 13.4 ms. The branch's JSON build is as slow as its binary build, so the gap is the build (code layout), not the format: at the same code, binary against JSON is level within noise. Warm queries read the same decoded bitmaps and cost the same.
+
+**Against the bars.** Trigram bytes at least 40 percent smaller: met (67 and 68 percent). Cold first pattern query at least 15 percent faster or warm open at least 25 percent faster: met on the first query that opens the index (3.3 and 2.9 times); the first rare and common queries are dominated by verifying candidates and are level. Nothing slower than 3 percent: warm times match the same-code JSON build within noise, and the main binary is 5 to 10 percent faster on three 40,000-row warm cases for a reason the control shows is not the format, which I could not remove (reported, not hidden).
+
+**Tests.** `binary_and_json_forms_read_the_same` (both forms read to the same bitmaps, empty index, deterministic bytes, binary under half the JSON); `binary_and_json_forms_give_the_same_candidates` (14 glob, iglob, regex, and fuzzy filters over 70,000 rows return identical candidate sets from both forms); `damaged_binary_files_are_refused_without_panicking` (every prefix, a trailing byte, every deleted byte, bit flips at every byte, and 5,000 random multi-byte mutations: no panic, and truncation or deletion always refused); and `resident_bytes_tracks_the_allocator` now runs for both forms. The legacy JSON tests are unchanged.
+
 ## Round PB3: profile text indexing after PB2, and the serial `finish` that hid behind it (1.16 times faster to indexed; the bar of 1.3 times is missed, nothing ships)
 
 **Question.** After TA1 and PB2, the NQ text-only load indexes in about 40 s, on 4.6 of 8 cores. Where does the rest of the wall time go, and does the next one or two leads reach 1.3 times faster to indexed (at most 10 percent more peak RSS, identical segments and results)?
