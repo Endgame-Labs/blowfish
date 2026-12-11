@@ -3563,29 +3563,21 @@ fn scan_eligible_in(
 /// setting at or above IVF's recall on both. Round G46 moved the graph to degree 48, which at 40
 /// holds the recall degree 32 had at 80 within 0.001 on the shipped builds (random masks of 50, 25,
 /// and 12 percent, two builds each: 0.9960 to 0.9990 against 0.9964 to 0.9996; at 30 the 50 percent
-/// mask falls 0.0012 to 0.0018 short). It is the cap of [`walk_rows`], and what [`broad_scan_budget`]
-/// takes as the beam at the walk and scan crossover.
+/// mask falls 0.0012 to 0.0018 short). It is also what [`broad_scan_budget`] takes as the beam at the
+/// walk and scan crossover. Round QF1 tried tying it to the calibrated beam and dropped that: a filtered
+/// walk's recall must not depend on how easily the graph calibrated.
 const WALK_BEAM_PER_ROW: f64 = 40.;
 /// The widest beam of a post-filter walk (40 times `k` 10 at the 1-in-8 share is 3,200).
 const WALK_BEAM_MAX: usize = 8192;
 /// The most rows a post-filter walk is measured for.
 const WALK_MAX_K: usize = 10;
-/// The allowed rows a post-filter walk's beam holds: as many as the unfiltered walk's calibrated
-/// beam, which is the effort that matches IVF's recall, and never more than [`WALK_BEAM_PER_ROW`]
-/// per wanted row. A filtered walk then asks of the graph what an unfiltered one does, so its
-/// answers sit at the same recall. Round QF1 measured NB1 (1,000,000 rows, 1,024 dimensions, a
-/// calibrated beam of 232) at a 50 percent filter: a beam of 464 (232 allowed rows) reads recall@10
-/// 0.993 where the 400 allowed rows of the old rule's 800 read 0.997, at 1.5 times the rate.
-fn walk_rows(k: usize, calibrated: usize) -> f64 {
-    (calibrated as f64).min(WALK_BEAM_PER_ROW * k as f64)
-}
 /// The beam of a post-filter walk for `k` wanted rows when `allowed` of `rows` are allowed, or
 /// `None` when the filter is narrow enough (under 1 in `SCAN_SHARE`) for the code scan to answer.
 fn walk_beam(k: usize, allowed: u64, rows: usize, calibrated: usize) -> Option<usize> {
     if k == 0 || k > WALK_MAX_K || allowed.saturating_mul(SCAN_SHARE as u64) <= rows as u64 {
         return None;
     }
-    let beam = (walk_rows(k, calibrated) * rows as f64 / allowed as f64).ceil() as usize;
+    let beam = (WALK_BEAM_PER_ROW * k as f64 * rows as f64 / allowed as f64).ceil() as usize;
     Some(beam.clamp(calibrated, WALK_BEAM_MAX.max(calibrated)))
 }
 /// Filters up to this share of the graph (1 in 3) get a pilot walk before the real one.
@@ -3599,11 +3591,11 @@ const PILOT_BEAM: usize = 64;
 const SCAN_ROWS_PER_BEAM: f64 = 150.;
 /// The beam a post-filter walk runs after a pilot of [`PILOT_BEAM`] slots found `passes` rows that
 /// pass the filter, or `None` when the code scan is the cheaper answer (`scan_ok` says it can serve).
-/// The walk is sized so its beam holds [`walk_rows`] passing rows: the rule `walk_beam` gives for a
-/// filter spread evenly (a beam of that many rows over the share), applied to the pass rate the
-/// query's own neighborhood shows. A query inside a cluster the filter keeps (a German query under
-/// `lang = de`) passes about every row, so it needs a beam of about `walk_rows`, not
-/// `walk_rows / share`. One outside it passes few, so its beam would be as wide as the cap or wider:
+/// The unfiltered walk is sized so its beam holds [`WALK_BEAM_PER_ROW`] x `k` passing rows: the rule
+/// `walk_beam` gives for a filter spread evenly (a beam of `40 x k / share`), applied to the pass
+/// rate the query's own neighborhood shows. A query inside a cluster the filter keeps (a German
+/// query under `lang = de`) passes about every row, so it needs a beam of about `40 x k`, not
+/// `40 x k / share`. One outside it passes few, so its beam would be as wide as the cap or wider:
 /// the scan costs less, and does not miss.
 fn pilot_beam(
     k: usize,
@@ -3613,7 +3605,7 @@ fn pilot_beam(
     passes: usize,
     scan_ok: bool,
 ) -> Option<usize> {
-    let want = walk_rows(k, calibrated);
+    let want = WALK_BEAM_PER_ROW * k as f64;
     let rate = passes as f64 / PILOT_BEAM as f64;
     let need = if rate > 0. {
         want / rate
