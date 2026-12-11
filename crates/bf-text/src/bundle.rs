@@ -7,15 +7,15 @@ pub(super) const VERSION_BUNDLED: u32 = 5;
 const BUNDLE_TERMS: usize = 128;
 const BUNDLE_BYTES: usize = 32 << 10;
 
-struct Term {
-    text: Vec<u8>,
-    df: u32,
-    blocks: Vec<BlockMeta>,
-    payloads: Vec<Vec<u8>>,
-    compact: bool,
+pub(super) struct Term {
+    pub(super) text: Vec<u8>,
+    pub(super) df: u32,
+    pub(super) blocks: Vec<BlockMeta>,
+    pub(super) payloads: Vec<Vec<u8>>,
+    pub(super) compact: bool,
     /// Format 8: records without checksums (the bundle's covers them), sized for a bundle base of 0.
-    slim: bool,
-    positions: bool,
+    pub(super) slim: bool,
+    pub(super) positions: bool,
 }
 impl Term {
     fn record_size(&self) -> usize {
@@ -245,6 +245,41 @@ fn bundle_as(bytes: Vec<u8>, compressed_positions: bool, output: u32) -> io::Res
         position_data.extend_from_slice(&chunk_positions);
         terms.append(&mut chunk_terms);
     }
+    emit(
+        Parts {
+            terms,
+            position_data,
+            lengths: bytes[lengths..old_dictionary].to_vec(),
+            footer: footer.to_vec(),
+            has_positions,
+        },
+        output,
+    )
+}
+
+/// Everything a bundled segment is laid out from: the terms in order (their payloads, and their
+/// blocks' position offsets relative to `position_data`), the encoded document lengths, and the
+/// footer to patch.
+pub(super) struct Parts {
+    pub(super) terms: Vec<Term>,
+    pub(super) position_data: Vec<u8>,
+    pub(super) lengths: Vec<u8>,
+    pub(super) footer: Vec<u8>,
+    pub(super) has_positions: bool,
+}
+
+/// Lay out `parts` as a segment of format `output`: long postings, then phrase positions, then
+/// the bundles (each with its dictionary and its short terms' records and postings), the
+/// document lengths, the bundle index, and the footer.
+pub(super) fn emit(parts: Parts, output: u32) -> io::Result<Vec<u8>> {
+    let Parts {
+        mut terms,
+        position_data,
+        lengths,
+        footer,
+        has_positions,
+    } = parts;
+    let (output_compact, output_slim) = (output >= VERSION_COMPACT, output >= VERSION_SLIM);
     let mut out = Vec::new();
     for term in &mut terms {
         if term.blocks.len() > SMALL_BLOCKS {
@@ -360,11 +395,11 @@ fn bundle_as(bytes: Vec<u8>, compressed_positions: bool, output: u32) -> io::Res
         out.extend(blob);
     }
     let lengths_offset = out.len() as u64;
-    out.extend_from_slice(&bytes[lengths..old_dictionary]);
+    out.extend_from_slice(&lengths);
     let dictionary_offset = out.len() as u64;
     let index_crc = crc32fast::hash(&index);
     out.extend(index);
-    let mut footer = footer.to_vec();
+    let mut footer = footer;
     footer[8..12].copy_from_slice(&output.to_le_bytes());
     footer[32..40].copy_from_slice(&lengths_offset.to_le_bytes());
     footer[40..48].copy_from_slice(&positions_start.to_le_bytes());

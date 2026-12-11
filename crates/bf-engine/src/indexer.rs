@@ -891,6 +891,27 @@ async fn externalize_text_stats(
     manifest.text_stats = Some(file);
     Ok(())
 }
+/// `adjust` without the text statistics: the rows and logical bytes of `docs`.
+fn adjust_rows<D: std::borrow::Borrow<bf_types::Document>>(
+    stats: &mut NamespaceStats,
+    docs: &BTreeMap<bf_types::Id, D>,
+    add: bool,
+) {
+    use rayon::prelude::*;
+    let docs: Vec<&bf_types::Document> = docs.values().map(std::borrow::Borrow::borrow).collect();
+    let rows = docs.len() as u64;
+    let bytes: u64 = docs
+        .par_iter()
+        .map(|d| json_size(d).expect("document serializes"))
+        .sum();
+    if add {
+        stats.rows += rows;
+        stats.logical_bytes += bytes;
+    } else {
+        stats.rows = stats.rows.saturating_sub(rows);
+        stats.logical_bytes = stats.logical_bytes.saturating_sub(bytes);
+    }
+}
 fn adjust<D: std::borrow::Borrow<bf_types::Document>>(
     stats: &mut NamespaceStats,
     docs: &BTreeMap<bf_types::Id, D>,
@@ -1209,6 +1230,7 @@ impl Engine {
                             seg.wal_end,
                             &Default::default(),
                             &self.0.config,
+                            None,
                         )
                         .await?,
                     );
@@ -1236,6 +1258,7 @@ impl Engine {
                         state.seq,
                         &Default::default(),
                         &self.0.config,
+                        None,
                     )
                     .await?,
                 );
@@ -1343,20 +1366,22 @@ impl Engine {
             // independent: build them at the same time.
             let stats_job = flushing.then(|| {
                 let docs = state.docs_btree();
-                let schema = state.schema.clone();
                 let mut stats = if external {
                     NamespaceStats::default()
                 } else {
                     std::mem::take(&mut manifest.stats)
                 };
                 tokio::task::spawn_blocking(move || {
-                    adjust(&mut stats, &docs, true, &schema);
+                    // The text statistics come from the segment builds' own tokens (`counts`).
+                    adjust_rows(&mut stats, &docs, true);
                     stats
                 })
             });
+            let counts = std::sync::Arc::new(segment::TextCounts::default());
+            let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel::<()>();
             let flush = async {
                 if flushing {
-                    build_segments(
+                    let built = build_segments(
                         store,
                         ns,
                         &state.schema,
@@ -1367,8 +1392,13 @@ impl Engine {
                         state.seq,
                         &Default::default(),
                         &self.0.config,
+                        Some(&counts),
                     )
-                    .await
+                    .await;
+                    if built.is_ok() {
+                        let _ = flushed_tx.send(());
+                    }
+                    built
                 } else {
                     Ok(vec![])
                 }
@@ -1413,6 +1443,7 @@ impl Engine {
                         end,
                         &delegated,
                         &self.0.config,
+                        None,
                     )
                     .await
                 }
@@ -1423,10 +1454,29 @@ impl Engine {
             let removed_text = std::mem::take(&mut removed_stats.text);
             let previous_for_merge = previous_text.clone();
             let text_merge = async {
-                let mut tail_stats = match stats_job {
-                    Some(job) => Some(job.await.map_err(segment::index_error)?),
-                    None => None,
+                // The previous statistics object is read while the flush builds, not after it.
+                let prefetch = async {
+                    match previous_for_merge.as_ref().filter(|_| external) {
+                        Some(previous) => Some(segment::read_whole_uncached(store, previous).await),
+                        None => None,
+                    }
                 };
+                let counted = async {
+                    match stats_job {
+                        Some(job) => {
+                            let mut stats = job.await.map_err(segment::index_error)?;
+                            // The text counts are complete once every flush segment is built.
+                            flushed_rx
+                                .await
+                                .map_err(|_| ApiError::new(500, "flush did not finish"))?;
+                            counts.apply(&mut stats);
+                            Ok::<_, ApiError>(Some(stats))
+                        }
+                        None => Ok(None),
+                    }
+                };
+                let (tail_stats, old) = futures::future::join(counted, prefetch).await;
+                let mut tail_stats = tail_stats?;
                 if !external {
                     return Ok::<_, ApiError>((tail_stats, None));
                 }
@@ -1440,7 +1490,7 @@ impl Engine {
                 let previous = previous_for_merge
                     .as_ref()
                     .expect("external statistics object");
-                let old = segment::read_whole_uncached(store, previous).await?;
+                let old = old.expect("external statistics object")?;
                 let index = previous.stats_index.clone().expect("chunked statistics");
                 let (bytes, index) = tokio::task::spawn_blocking(move || {
                     crate::text::merge_text_stats(&old, &index, &added_text, &removed_text)
@@ -1983,83 +2033,93 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Syn
     end: u64,
     delegated: &std::collections::BTreeSet<String>,
     config: &EngineConfig,
+    counts: Option<&std::sync::Arc<segment::TextCounts>>,
 ) -> Result<Vec<bf_wal::Segment>, ApiError> {
     let bs0 = std::time::Instant::now();
-    let mut batches = vec![];
+    // Each document's JSON size (counted, not built) decides where a segment ends. Sizes are
+    // counted a chunk of documents at a time (a chunk fans out across the pool), and a segment's
+    // build starts the moment its last row is sized: sizing the rest of the flush overlaps with
+    // the builds instead of delaying all of them. The chunk is a sixteenth of a segment, so the
+    // first build starts after about a sixteenth of the sizing and the builds are polled often.
+    let chunk = (config.max_segment_rows / 16).max(1024);
+    let mut remaining = docs.iter();
     let mut batch = BTreeMap::new();
     let mut bytes = 0u64;
-    // Each document's JSON size (counted, not built) decides where a segment ends; counting
-    // is independent per document, so it fans out across the pool.
-    let sizes = segment::parallel(|| {
-        use rayon::prelude::*;
-        docs.values()
-            .collect::<Vec<_>>()
-            .par_iter()
-            .map(|doc| {
-                let doc: &bf_types::Document = (*doc).borrow();
-                json_size(doc)
-            })
-            .collect::<Result<Vec<u64>, ApiError>>()
-    })?;
-    for ((id, doc), size) in docs.iter().zip(sizes) {
-        if !batch.is_empty()
-            && (batch.len() >= config.max_segment_rows.max(1)
-                || bytes.saturating_add(size) > config.max_segment_bytes.max(1))
-        {
-            batches.push(std::mem::take(&mut batch));
-            bytes = 0;
-        }
-        batch.insert(id.clone(), doc.clone());
-        bytes = bytes.saturating_add(size);
-    }
-    if !batch.is_empty() {
-        batches.push(batch);
-    }
-    crate::ann::stage(bs0, "bs batched");
-    // Hand each batch its share of the packed vectors (they cover `docs` in order).
-    let mut batch_vectors: Vec<BTreeMap<String, segment::PackedColumn>> =
-        (0..batches.len()).map(|_| BTreeMap::new()).collect();
-    for (name, column) in &mut vectors {
-        let width = column.dims * column.dtype.width();
-        let mut base = 0u32;
-        for (b, batch) in batches.iter().enumerate() {
-            let rows = batch.len() as u32;
-            let n = column.rows.partition_point(|r| *r < base + rows);
-            let rest_rows = column.rows.split_off(n);
-            let rest_data = column.data.split_off(n * width);
-            let rows_here = std::mem::replace(&mut column.rows, rest_rows)
-                .into_iter()
-                .map(|r| r - base)
-                .collect();
-            let data_here = std::mem::replace(&mut column.data, rest_data);
-            batch_vectors[b].insert(
-                name.clone(),
-                segment::PackedColumn {
-                    dims: column.dims,
-                    dtype: column.dtype,
-                    rows: rows_here,
-                    data: data_here,
-                },
-            );
-            base += rows;
-        }
-    }
-    crate::ann::stage(bs0, "bs vectors split");
-    drop(vectors);
-    // Segments are independent: build a few at once, keeping their order. A window slides over
-    // them (not groups with a barrier between), so the next segment starts its parallel stages
-    // while the previous one is in its serial tail.
-    let builds: Vec<_> = batches
-        .iter()
-        .zip(batch_vectors)
-        .map(|(batch, vectors)| {
-            segment::build_with_delegation(
-                store, ns, schema, metric, batch, vectors, start, end, delegated,
-            )
-        })
-        .collect();
+    let mut base = 0u32;
+    let mut sized_all = false;
     let started = std::time::Instant::now();
-    let out: Vec<bf_wal::Segment> = run_windowed(builds, config.build_concurrency).await?;
+    let feed = || -> Result<Option<Vec<_>>, ApiError> {
+        if sized_all {
+            return Ok(None);
+        }
+        let part: Vec<_> = remaining.by_ref().take(chunk).collect();
+        let sizes = segment::parallel(|| {
+            use rayon::prelude::*;
+            part.par_iter()
+                .map(|(_, doc)| {
+                    let doc: &bf_types::Document = (*doc).borrow();
+                    json_size(doc)
+                })
+                .collect::<Result<Vec<u64>, ApiError>>()
+        })?;
+        let mut cut = Vec::new();
+        let finished = part.len() < chunk;
+        for ((id, doc), size) in part.into_iter().zip(sizes) {
+            if !batch.is_empty()
+                && (batch.len() >= config.max_segment_rows.max(1)
+                    || bytes.saturating_add(size) > config.max_segment_bytes.max(1))
+            {
+                cut.push(std::mem::take(&mut batch));
+                bytes = 0;
+            }
+            batch.insert(id.clone(), doc.clone());
+            bytes = bytes.saturating_add(size);
+        }
+        if finished {
+            sized_all = true;
+            if !batch.is_empty() {
+                cut.push(std::mem::take(&mut batch));
+            }
+        }
+        // Hand each segment its share of the packed vectors (they cover `docs` in order).
+        let builds = cut
+            .into_iter()
+            .map(|batch| {
+                let rows = batch.len() as u32;
+                let mut mine = BTreeMap::new();
+                for (name, column) in &mut vectors {
+                    let width = column.dims * column.dtype.width();
+                    let n = column.rows.partition_point(|r| *r < base + rows);
+                    let rest_rows = column.rows.split_off(n);
+                    let rest_data = column.data.split_off(n * width);
+                    let rows_here = std::mem::replace(&mut column.rows, rest_rows)
+                        .into_iter()
+                        .map(|r| r - base)
+                        .collect();
+                    let data_here = std::mem::replace(&mut column.data, rest_data);
+                    mine.insert(
+                        name.clone(),
+                        segment::PackedColumn {
+                            dims: column.dims,
+                            dtype: column.dtype,
+                            rows: rows_here,
+                            data: data_here,
+                        },
+                    );
+                }
+                base += rows;
+                async move {
+                    segment::build_with_delegation(
+                        store, ns, schema, metric, &batch, mine, start, end, delegated, counts,
+                    )
+                    .await
+                }
+            })
+            .collect();
+        Ok(Some(builds))
+    };
+    let out: Vec<bf_wal::Segment> = run_windowed(feed, config.build_concurrency).await?;
+    crate::ann::stage(bs0, "bs done");
     let rows: u32 = out.iter().map(|s| s.row_count).sum();
     metrics::counter!("blowfish_segment_build_millis_total")
         .increment((started.elapsed().as_secs_f64() * 1000.0) as u64);
@@ -2067,22 +2127,53 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Syn
     Ok(out)
 }
 
-/// Run `builds` with at most `window` in flight, keeping the order of results. As one finishes
-/// the next starts, even while an earlier, slower build is still running: the stream is
-/// unordered (`buffered` would count finished results waiting on an earlier one against the
-/// window), and results are sorted by index afterwards. Results are small, and at most `window`
-/// builds hold memory. A failure is reported as soon as it happens, and dropping the rest of
-/// the stream cancels the builds still in flight.
+/// Run builds with at most `window` in flight, keeping the order of results. `feed` produces the
+/// next builds (a short, blocking step, such as sizing a chunk of documents) and returns `None`
+/// when there are no more. Between feeds, finished builds are collected so the in-flight ones keep
+/// making progress. As one finishes the next starts, even while an earlier, slower build is
+/// still running: the set is unordered (`buffered` would count finished results waiting on an
+/// earlier one against the window), and results are sorted by index afterwards. Results are
+/// small, and at most `window` builds hold memory. A failure is reported as soon as it happens,
+/// and dropping the rest cancels the builds still in flight.
 async fn run_windowed<T, E, F: std::future::Future<Output = Result<T, E>>>(
-    builds: Vec<F>,
+    mut feed: impl FnMut() -> Result<Option<Vec<F>>, E>,
     window: usize,
 ) -> Result<Vec<T>, E> {
-    use futures::{StreamExt, TryStreamExt};
-    let mut out: Vec<(usize, T)> = futures::stream::iter(builds.into_iter().enumerate())
-        .map(|(i, f)| async move { f.await.map(|v| (i, v)) })
-        .buffer_unordered(window.max(1))
-        .try_collect()
-        .await?;
+    use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+    let window = window.max(1);
+    let mut queue = std::collections::VecDeque::new();
+    let mut running = FuturesUnordered::new();
+    let mut out: Vec<(usize, T)> = Vec::new();
+    let (mut next, mut fed) = (0usize, false);
+    loop {
+        if !fed {
+            match feed()? {
+                Some(builds) => {
+                    for f in builds {
+                        queue.push_back((next, f));
+                        next += 1;
+                    }
+                }
+                None => fed = true,
+            }
+        }
+        while running.len() < window {
+            let Some((i, f)) = queue.pop_front() else {
+                break;
+            };
+            running.push(async move { f.await.map(|v| (i, v)) });
+        }
+        if fed {
+            if running.is_empty() {
+                break;
+            }
+            out.push(running.next().await.expect("a build is running")?);
+        } else {
+            while let Some(Some(done)) = running.next().now_or_never() {
+                out.push(done?);
+            }
+        }
+    }
     out.sort_by_key(|(i, _)| *i);
     Ok(out.into_iter().map(|(_, v)| v).collect())
 }
@@ -2140,15 +2231,49 @@ mod tests {
                 r
             })
             .collect();
-        let (out, ()) = tokio::join!(run_windowed(counted, 3), releaser);
+        let mut once = Some(counted);
+        let (out, ()) = tokio::join!(run_windowed(|| Ok(once.take()), 3), releaser);
         assert_eq!(out.unwrap(), (0..12).collect::<Vec<_>>());
         assert!(peak.load(Ordering::SeqCst) <= 3, "peak {:?}", peak);
         assert_eq!(peak.load(Ordering::SeqCst), 3);
-        assert!(
-            run_windowed(vec![async { Err::<u8, _>("x") }], 0)
-                .await
-                .is_err()
-        );
+        let mut once = Some(vec![async { Err::<u8, _>("x") }]);
+        assert!(run_windowed(|| Ok(once.take()), 0).await.is_err());
+    }
+
+    /// Builds start while the feed is still producing: build 0 finishes only after the feed has
+    /// been called five more times, so a driver that fed everything before starting would hang.
+    /// Results keep their order.
+    #[tokio::test]
+    async fn builds_start_while_the_feed_is_still_sizing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let feeds = AtomicUsize::new(0);
+        let feeds = &feeds;
+        let mut next = 0usize;
+        let out = run_windowed(
+            || {
+                let calls = feeds.fetch_add(1, Ordering::SeqCst);
+                // Each call is a blocking step, as sizing a chunk is.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                if calls >= 8 {
+                    return Ok::<_, ()>(None);
+                }
+                let i = next;
+                next += 1;
+                Ok(Some(vec![async move {
+                    if i == 0 {
+                        let start = std::time::Instant::now();
+                        while feeds.load(Ordering::SeqCst) < 6 {
+                            assert!(start.elapsed().as_secs() < 5, "the feed never advanced");
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    Ok::<usize, ()>(i)
+                }]))
+            },
+            2,
+        )
+        .await;
+        assert_eq!(out.unwrap(), (0..8).collect::<Vec<_>>());
     }
 
     use super::*;

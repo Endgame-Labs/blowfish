@@ -446,16 +446,19 @@ impl NamespaceState {
             .collect();
         let docs = std::mem::take(&mut self.docs);
         let shadowed = std::mem::take(&mut self.shadowed);
-        self.docs = survivors
+        let new_docs = survivors
             .iter()
             .filter_map(|(id, _)| docs.get(id).map(|doc| (id.clone(), doc.clone())))
             .collect();
-        self.shadowed = survivors
+        let new_shadowed = survivors
             .iter()
             .filter(|(id, _)| shadowed.contains(id))
             .map(|(id, _)| id.clone())
             .collect();
-        let marks = std::mem::replace(&mut self.marks, survivors.into_iter().collect());
+        let new_marks = survivors.iter().cloned().collect();
+        self.docs = new_docs;
+        self.shadowed = new_shadowed;
+        let marks = std::mem::replace(&mut self.marks, new_marks);
         self.entries.retain(|e| e.seq > through);
         self.tail_bytes = self.entries.iter().map(|e| e.bytes).sum();
         self.tail_since = self.entries.first().map(|e| e.at);
@@ -521,6 +524,8 @@ struct Handle {
     /// The object key of the WAL slot after the last one a query probed, kept while the
     /// namespace's sequence does not move, so a probe formats and validates it once per write.
     wal_next: std::sync::Mutex<Option<(u64, Arc<str>)>>,
+    /// The tail's logical bytes as of the last metadata call (see [`snapshot::TailBytes`]).
+    tail_json: snapshot::TailBytes,
 }
 impl Handle {
     /// The key of WAL slot `seq`, as [`Wal::key`] names it.
@@ -929,6 +934,7 @@ impl Engine {
             backlog: std::sync::atomic::AtomicBool::new(false),
             wal_probe: wal_probe::WalProbe::default(),
             wal_next: std::sync::Mutex::new(None),
+            tail_json: snapshot::TailBytes::default(),
         });
         handles.insert(ns.into(), handle.clone());
         let context = read_cache::ReadContext::new(self.0.read_cache.clone());
@@ -1913,9 +1919,10 @@ impl Engine {
         let (s, _) = self
             .snapshot_hinted(ns, &Consistency::Strong, None, true)
             .await?;
+        let handle = self.handle(ns).await?;
         let totals = read_cache::scope(
             read_cache::ReadContext::new(self.0.read_cache.clone()),
-            snapshot::statistics(&self.0.store, &s),
+            snapshot::statistics(&self.0.store, &s, Some(&handle.tail_json)),
         )
         .await?;
         let mut metadata = json!({"schema":s.schema,"approx_logical_bytes":totals.logical_bytes,"approx_row_count":totals.rows,"created_at":s.created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),"updated_at":s.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),"last_write_at":s.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),"encryption":{"mode":"default"},"index":{"status":"up-to-date"}});
