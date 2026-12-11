@@ -927,8 +927,9 @@ impl DecodedCache {
     /// Change the charge of the cached value `ptr` (the address `Arc::as_ptr` gave when it was
     /// admitted) under `key` to `bytes`, evicting the least recently used other entries if the
     /// total now exceeds the budget. Does nothing if the key holds a different value or none, and
-    /// leaves the charge alone if `bytes` alone cannot fit.
-    pub(crate) fn recharge<T: Any + Send + Sync>(&self, key: &str, ptr: usize, bytes: u64) {
+    /// leaves the charge alone if `bytes` alone cannot fit. Returns whether the new charge was
+    /// taken: a caller whose value grows keeps the growth only when it is.
+    pub(crate) fn recharge<T: Any + Send + Sync>(&self, key: &str, ptr: usize, bytes: u64) -> bool {
         let key = (TypeId::of::<T>(), self.key(key));
         let mut retired = Vec::new();
         let mut entries = self.entries.lock().expect("decoded cache lock");
@@ -938,13 +939,13 @@ impl DecodedCache {
                 .get(&key)
                 .is_none_or(|entry| Arc::as_ptr(&entry.value) as *const () as usize != ptr)
         {
-            return;
+            return false;
         }
         let key = entries.record_use(key);
         let used = entries.clock;
         let cap = self.general_cap();
         if bytes > cap {
-            return;
+            return false;
         }
         let entry = entries.values.get_mut(&key).expect("present cache entry");
         let old = std::mem::replace(&mut entry.bytes, bytes);
@@ -954,6 +955,7 @@ impl DecodedCache {
         let dropped = self.pressure(&mut entries, denied);
         drop(entries);
         drop((retired, dropped));
+        true
     }
     /// Reserve room for a complete view of `bytes` (a version of `family`, to be installed under
     /// `key`) before building it, or `None` when it would not be kept. It is kept when it fits
@@ -1615,7 +1617,7 @@ mod tests {
         // Shrinking releases the charge; a charge that cannot fit at all is ignored.
         cache.recharge::<u64>("grown", ptr, 40);
         assert_eq!(cache.entries.lock().unwrap().bytes, 40);
-        cache.recharge::<u64>("grown", ptr, budget + 1);
+        assert!(!cache.recharge::<u64>("grown", ptr, budget + 1));
         assert_eq!(cache.entries.lock().unwrap().bytes, 40);
         drop(old);
     }

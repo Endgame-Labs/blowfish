@@ -207,7 +207,7 @@ pub(crate) struct Trigrams {
     base: u64,
     filled: Mutex<Filled>,
     /// Tells the decoded cache the new total when bitmaps are added.
-    charge: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
+    charge: OnceLock<Box<dyn Fn(u64) -> bool + Send + Sync>>,
 }
 /// Heap bytes one decoded bitmap holds: its serialized size, 32 bytes per roaring `Container`
 /// in its `Vec` (which grows by doubling from four, so a quarter of the slots can be empty; the
@@ -260,8 +260,10 @@ impl Trigrams {
             charge: OnceLock::new(),
         })
     }
-    /// Report the resident size to `charge` whenever bitmaps are added.
-    pub fn charge_with(&self, charge: Box<dyn Fn(u64) + Send + Sync>) {
+    /// Ask `charge` to accept the new resident size before bitmaps are added. When it refuses
+    /// (the total cannot fit the cache), the bitmaps are used for that query and not kept, so
+    /// the entry never holds more than it is charged for.
+    pub fn charge_with(&self, charge: Box<dyn Fn(u64) -> bool + Send + Sync>) {
         let _ = self.charge.set(charge);
     }
     /// Heap bytes the index holds now: the key tables, a held copy of the JSON if any, and the
@@ -315,18 +317,26 @@ impl Trigrams {
         for (want, text) in missing.into_iter().zip(&texts) {
             added.push((want, Arc::new(parse_bitmap(text)?)));
         }
-        let total = {
-            let mut filled = self.filled.lock().expect("trigram lock");
-            for (want, bitmap) in added {
-                if filled.bitmaps.insert(want, bitmap.clone()).is_none() {
-                    filled.bytes += bitmap_bytes(&bitmap);
-                }
-                got.insert(want, bitmap);
+        // The charge is made under the lock, so two fills report in the order they land.
+        let mut filled = self.filled.lock().expect("trigram lock");
+        let mut fresh = 0;
+        for (want, bitmap) in &added {
+            if !filled.bitmaps.contains_key(want) {
+                fresh += bitmap_bytes(bitmap);
             }
-            self.base + filled.bytes
+        }
+        let keep = match self.charge.get() {
+            Some(charge) if fresh > 0 => charge(self.base + filled.bytes + fresh),
+            _ => true,
         };
-        if let Some(charge) = self.charge.get() {
-            charge(total);
+        for (want, bitmap) in added {
+            if keep && !filled.bitmaps.contains_key(&want) {
+                filled.bitmaps.insert(want, bitmap.clone());
+            }
+            got.insert(want, bitmap);
+        }
+        if keep {
+            filled.bytes += fresh;
         }
         Ok(got)
     }
@@ -845,7 +855,10 @@ mod tests {
         .unwrap();
         let charged = Arc::new(Mutex::new(Vec::new()));
         let log = charged.clone();
-        index.charge_with(Box::new(move |bytes| log.lock().unwrap().push(bytes)));
+        index.charge_with(Box::new(move |bytes| {
+            log.lock().unwrap().push(bytes);
+            true
+        }));
         let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
             url: "memory://".into(),
             ..Default::default()
@@ -866,6 +879,37 @@ mod tests {
         index.candidates(&store, &f, &live).await.unwrap();
         assert_eq!(index.resident_bytes(), after);
         assert_eq!(charged.lock().unwrap().len(), 1);
+    }
+    /// When the cache refuses a bigger charge, new bitmaps serve their query and are not kept,
+    /// so the entry never holds more than it was charged for, and answers stay right.
+    #[tokio::test]
+    async fn refused_charges_leave_bitmaps_uncached() {
+        let docs = docs_of(
+            ["alpha beta gamma", "alphabet soup", "gamma rays", "delta"]
+                .into_iter()
+                .map(String::from),
+        );
+        let index = Trigrams::open(
+            &serde_json::to_vec(&TrigramFile::build(&docs, "s")).unwrap(),
+            None,
+        )
+        .unwrap();
+        let limit = index.resident_bytes();
+        index.charge_with(Box::new(move |bytes| bytes <= limit));
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let live: RoaringBitmap = (0..4).collect();
+        let f = Filter::parse(json!(["s", "Glob", "*alpha*"])).unwrap();
+        for _ in 0..2 {
+            let rows = index.candidates(&store, &f, &live).await.unwrap();
+            assert_eq!(rows.iter().collect::<Vec<_>>(), [0, 1]);
+            assert_eq!(index.resident_bytes(), limit);
+            assert!(index.filled.lock().unwrap().bitmaps.is_empty());
+        }
     }
     /// `resident_bytes` stays within 0.9 to 1.5 times the heap the index really holds with every
     /// bitmap read (and a copy of the JSON, as `open` without a file keeps), for an ordinary index and for rare trigrams scattered over many 65,536-row containers.

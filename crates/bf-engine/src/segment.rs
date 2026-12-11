@@ -283,7 +283,9 @@ fn charge_memo(
         let (key, ptr) = (key.to_owned(), Arc::as_ptr(&index) as usize);
         index.set_memo_charge(
             limit,
-            Arc::new(move |memo| cache.recharge::<bf_text::SegmentReader>(&key, ptr, base + memo)),
+            Arc::new(move |memo| {
+                cache.recharge::<bf_text::SegmentReader>(&key, ptr, base + memo);
+            }),
         );
     }
     index
@@ -686,9 +688,13 @@ async fn trigram_index(
     let resident = index.resident_bytes();
     let index = read_cache::insert(&file.key, resident, index);
     if let Some(cache) = read_cache::context().map(|c| c.cache) {
+        // Weak: the cache holds the entry, which holds this callback.
+        let cache = Arc::downgrade(&cache);
         let (key, ptr) = (file.key.clone(), Arc::as_ptr(&index) as usize);
         index.charge_with(Box::new(move |bytes| {
-            cache.recharge::<Trigrams>(&key, ptr, bytes)
+            cache
+                .upgrade()
+                .is_some_and(|cache| cache.recharge::<Trigrams>(&key, ptr, bytes))
         }));
     }
     Ok(index)
