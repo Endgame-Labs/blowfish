@@ -1831,7 +1831,10 @@ fn bulk_wait(state: &NamespaceState, config: &EngineConfig, tail_age: Duration) 
                 >= config.bulk_load_rows_per_sec)
         && state.shadowed.len() < config.bulk_flush_rows
         && tail_age < config.bulk_flush_age
-        && state.tail_bytes < config.bulk_flush_bytes.min(config.max_unindexed_bytes)
+        && state.tail_bytes
+            < config
+                .bulk_flush_bytes
+                .min(crate::drain::tail_limit(config.max_unindexed_bytes, state.tail_bytes) / 4 * 3)
         && Utc::now()
             .signed_duration_since(state.updated_at)
             .to_std()

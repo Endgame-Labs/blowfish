@@ -196,6 +196,22 @@ pub fn stats() -> Option<Stats> {
     imp::stats()
 }
 
+/// Bytes the allocator has handed out right now (`allocated`), read at most every 100 ms: cheap
+/// enough to consult on every write. `None` where the allocator keeps no statistics.
+pub fn allocated_bytes() -> Option<u64> {
+    static AT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static VALUE: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    let at = AT_MS.load(Ordering::Acquire);
+    if at != u64::MAX && now.saturating_sub(at) < 100 {
+        return Some(VALUE.load(Ordering::Relaxed));
+    }
+    let allocated = stats()?.allocated;
+    VALUE.store(allocated, Ordering::Relaxed);
+    AT_MS.store(now, Ordering::Release);
+    Some(allocated)
+}
+
 /// Mirror the statistics into the `metrics` gauges `blowfish_alloc_bytes{kind}`.
 pub fn publish_gauges() {
     if let Some(s) = stats() {

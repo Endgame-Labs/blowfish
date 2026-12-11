@@ -50,6 +50,41 @@ pub(crate) fn record(bytes: u64, elapsed: Duration) {
     };
 }
 
+/// The process may use this share of its memory limit before writers wait: the rest is for the
+/// allocator's fragmentation, a segment build that starts after the check, and the page cache.
+const CEILING_PERCENT: u64 = 85;
+/// Bytes of memory one logical byte of unindexed tail costs while it waits for its flush: the
+/// resident rows and their analysis, plus the snapshot and build working set of the pass that
+/// flushes them. Measured on a 10 GiB cgroup (FM2): a tail capped at 1.25 GiB logical grew the
+/// process by 4.3 GiB, 3.4 times, and a margin of one byte in a thousand is not needed.
+const TAIL_AMPLIFICATION: u64 = 4;
+
+/// The unindexed-tail limit writers are held to: `max_unindexed`, lowered when the process is
+/// close to its memory limit. A tail of `tail_bytes` may grow by what the room under the ceiling
+/// holds at [`TAIL_AMPLIFICATION`]. It never drops below an eighth of `max_unindexed` (so a
+/// process full of caches still makes progress and the indexer has a tail to flush), and it is
+/// `max_unindexed` whenever the allocator keeps no statistics. Every user of the limit (the
+/// 429, the pacing, and the flush trigger) reads this one function.
+pub(crate) fn tail_limit(max_unindexed: u64, tail_bytes: u64) -> u64 {
+    let Some(used) = bf_alloc::allocated_bytes() else {
+        return max_unindexed;
+    };
+    limit_at(
+        max_unindexed,
+        tail_bytes,
+        used,
+        bf_alloc::memory_limit_bytes(),
+    )
+}
+
+fn limit_at(max_unindexed: u64, tail_bytes: u64, used: u64, memory_limit: u64) -> u64 {
+    let ceiling = memory_limit / 100 * CEILING_PERCENT;
+    let room = ceiling.saturating_sub(used);
+    tail_bytes
+        .saturating_add(room / TAIL_AMPLIFICATION)
+        .clamp(max_unindexed / 8, max_unindexed)
+}
+
 /// Retry delay for a write rejected with `tail_bytes` unindexed: the time the indexer needs to
 /// clear that backlog at its recent rate, clamped to 0.5 to 30 s (1 s before any measurement).
 pub(crate) fn retry_after_ms(ns: &str, tail_bytes: u64) -> u64 {
@@ -111,6 +146,22 @@ fn estimate(tail_bytes: u64, rate: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tail_limit_follows_the_room_under_the_ceiling() {
+        const M: u64 = 1 << 20;
+        // A 10,000 MiB limit has an 8,500 MiB ceiling; the configured tail limit is 1,280 MiB.
+        let (max, mem) = (1280 * M, 10_000 * M);
+        // Plenty of room: the configured limit.
+        assert_eq!(limit_at(max, 0, 2_000 * M, mem), max);
+        // 6,500 MiB used leaves 2,000 MiB, which holds 500 MiB more tail.
+        assert_eq!(limit_at(max, 100 * M, 6_500 * M, mem), 600 * M);
+        // At the ceiling the limit is the tail itself (writers are refused), never below the floor.
+        assert_eq!(limit_at(max, 400 * M, 9_000 * M, mem), 400 * M);
+        assert_eq!(limit_at(max, 0, 9_000 * M, mem), max / 8);
+        // The limit never exceeds the configured one.
+        assert_eq!(limit_at(max, 1280 * M, 0, mem), max);
+    }
+
     #[test]
     fn estimates_are_clamped() {
         assert_eq!(estimate(100, 0.0), 1_000);

@@ -2150,7 +2150,7 @@ async fn commit_sync(
                 }
             }
         }
-        if current.tail_bytes >= config.max_unindexed_bytes {
+        if current.tail_bytes >= drain::tail_limit(config.max_unindexed_bytes, current.tail_bytes) {
             let retry_ms = drain::retry_after_ms(wal.namespace(), current.tail_bytes);
             backpressure.record(current.created_at, retry_ms);
             break Err(
@@ -2761,20 +2761,16 @@ async fn commit_worker(
             .iter()
             .map(|p| request_document_bytes(&p.request) as u64)
             .sum();
-        let pace = drain::pace_ms(
-            group_bytes,
-            current.tail_bytes,
-            config.max_unindexed_bytes / 2,
-            config.max_unindexed_bytes,
-        );
-        if pace > 0 && current.tail_bytes < config.max_unindexed_bytes {
+        let limit = drain::tail_limit(config.max_unindexed_bytes, current.tail_bytes);
+        let pace = drain::pace_ms(group_bytes, current.tail_bytes, limit / 2, limit);
+        if pace > 0 && current.tail_bytes < limit {
             drop(current);
             let stage = Instant::now();
             tokio::time::sleep(std::time::Duration::from_millis(pace)).await;
             record_stage("pace", stage);
             current = state.lock().await;
         }
-        if current.tail_bytes >= config.max_unindexed_bytes {
+        if current.tail_bytes >= drain::tail_limit(config.max_unindexed_bytes, current.tail_bytes) {
             let retry_ms = drain::retry_after_ms(wal.namespace(), current.tail_bytes);
             backpressure.record(current.created_at, retry_ms);
             let e = ApiError::new(429, "unindexed WAL exceeds backpressure limit")
