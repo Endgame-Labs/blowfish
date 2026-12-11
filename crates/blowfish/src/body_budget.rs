@@ -73,7 +73,7 @@ pub(crate) struct BodyBudget {
 }
 
 /// The read-ahead bytes one body holds from the moment the server starts polling it until it
-/// holds its reserve. The charge never outlives the lease: a fixed `READ_AHEAD_LEASE` from
+/// holds its reserve (the wait for the reserve included). The charge never outlives the lease: a fixed `READ_AHEAD_LEASE` from
 /// admission, with no renewal, after which the body gives back everything and reads the rest
 /// uncharged, exactly as on main.
 ///
@@ -140,7 +140,7 @@ impl ReadAhead {
             return;
         }
         let in_small = Arc::ptr_eq(&self.pool, &budget.small_pool);
-        if in_small && need > budget.small_limit / UNIT {
+        if in_small && need > budget.small_limit.div_ceil(UNIT) {
             let large = budget.large_pool.clone();
             match self.acquire(&large, need).await {
                 Some(permit) => {
@@ -247,7 +247,7 @@ impl BodyBudget {
         let (bytes, capacity) = self.collect(body, exact, &mut ahead).await?;
         let received = ReceiveTime(start.elapsed());
         let reservation = self
-            .reserve(shape::working_set(&bytes, capacity, legacy))
+            .reserve_leased(shape::working_set(&bytes, capacity, legacy), &mut ahead)
             .await;
         drop(ahead);
         Ok((bytes, received, reservation))
@@ -294,6 +294,21 @@ impl BodyBudget {
         }
         let capacity = bytes.capacity();
         Ok((Bytes::from(bytes), capacity))
+    }
+
+    /// Wait for the reserve while holding the read-ahead charge, but only until the lease ends.
+    /// When the lease wins, the charge is released and the same queued wait carries on uncharged,
+    /// keeping its place in the FIFO queue.
+    async fn reserve_leased(&self, bytes: usize, ahead: &mut ReadAhead) -> Reservation {
+        let wait = self.reserve(bytes);
+        tokio::pin!(wait);
+        if ahead.permit.is_some() {
+            tokio::select! {
+                reservation = &mut wait => return reservation,
+                () = tokio::time::sleep_until(ahead.lease_ends) => ahead.expire(),
+            }
+        }
+        wait.await
     }
 
     async fn reserve(&self, bytes: usize) -> Reservation {

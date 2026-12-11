@@ -230,6 +230,55 @@ async fn read_ahead_bytes_are_returned_once_the_body_holds_its_reserve() {
     assert_eq!(budget.permits.available_permits(), budget.capacity);
 }
 
+/// A body fully received while the reserve is busy gives back its read-ahead charge at the end of
+/// its lease, so a new small write is admitted, and it still gets the reserve once it frees up.
+#[tokio::test(start_paused = true)]
+async fn a_body_queued_for_the_reserve_releases_its_charge_at_the_lease() {
+    let (app, budget) = server().await;
+    let busy = hold(&budget, budget.capacity);
+    let mut queued = pin!(
+        app.clone().oneshot(
+            write("queued")
+                .header("content-length", 1000)
+                .body(Body::from(payload(1000)))
+                .unwrap(),
+        )
+    );
+    for _ in 0..5 {
+        assert!(poll!(&mut queued).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(budget.small_pool.available_permits() < budget.pool_capacity);
+    let mut next = pin!(
+        app.clone().oneshot(
+            write("next")
+                .header("content-length", 1000)
+                .body(Body::from(payload(1000)))
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut next).is_pending());
+    tokio::time::sleep(READ_AHEAD_LEASE + Duration::from_secs(1)).await;
+    assert!(poll!(&mut queued).is_pending());
+    assert!(poll!(&mut next).is_pending());
+    assert_eq!(budget.small_pool.available_permits(), budget.pool_capacity);
+    // A third small write is admitted at once.
+    let mut third = pin!(
+        app.clone().oneshot(
+            write("third")
+                .header("content-length", 1000)
+                .body(Body::from(payload(1000)))
+                .unwrap(),
+        )
+    );
+    assert!(poll!(&mut third).is_pending());
+    assert!(budget.small_pool.available_permits() < budget.pool_capacity);
+    drop(busy);
+    assert_eq!(third.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(queued.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(next.await.unwrap().status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn a_body_bigger_than_the_pool_still_makes_progress_and_queued_bodies_wait_unread() {
     // Four bodies, each bigger than the whole pool, queue behind a held reserve. Only the first
