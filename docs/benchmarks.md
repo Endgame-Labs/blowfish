@@ -37867,3 +37867,31 @@ not made, since no change ships.
   i8mm or BF16 blocked GEMM shortens the 36 s of leaf assignment (CPU), not memory.
 - **Measure the baseline first.** Any next change to this peak needs a paired design that fixes the plateau (for example, quiet the
   queries at the recluster's start) or many more runs, because the plateau varies by 1 GiB between identical runs.
+
+## Round LW1: warm-starting the merge recluster's centers (kill at the profile gate, nothing ships)
+
+**Verdict: stop early.** Training is about 11 to 19 percent of the merge recluster at the target scale, and a warm start
+cannot remove all of it, so it cannot reach the 15 percent bar reliably. I built nothing and ran no instance.
+
+**The profile.** Round RP1 already split one merge recluster (1M NQ rows plus 600,000 appended, 1.6M rows, 32 reused coarse
+cells, `m7gd.2xlarge`) into stages on the code this branch starts from (RP1 changed nothing that ships). The training stages are
+the only ones a warm start touches:
+
+| Stage | Seconds | Share of 70 to 114 s |
+|---|---:|---:|
+| `coarse_kmeans` | 0 (a merge reuses the base's 32 cells) | 0 |
+| `leaf_kmeans` (7,982 leaves, 8 iterations, on a `k * LEAF_SAMPLES` sample per cell) | 13 | 11 to 19 percent |
+| Everything else: copy 8, coarse assignment 3, leaf assignment 36, refine and reassign 24, slabs 10 to 13, install 3 to 4 | 57 to 101 | 81 to 89 percent |
+
+**Why a warm start falls short of 15 percent.**
+- It can only act on `leaf_kmeans`. Seeding from the old leaves and stopping at convergence would cut 8 iterations to about 2,
+  which saves about 75 percent of 13 s, or about 10 s: 9 to 14 percent of the recluster, under the bar even at RP1's fastest run.
+- The big stages are the leaf assignment (36 s) and the refine and reassign pass (24 s). Both are assignment passes over all
+  1.6M rows against all leaves, and neither depends on how the centers were seeded.
+- The sample is already small (the k-means runs over a sample per cell, not the rows), so there is little training left to trim.
+
+**Where the time is.** The cheaper wins are in assignment, as RP1 noted: cell-selective merge-on-write (touch fewer cells,
+cutting the 36 s and 24 s) and a faster blocked GEMM kernel (i8mm or BF16) for the leaf assignment. A later round can profile
+those; I did not.
+
+No code, SPEC, or CHANGELOG change.
