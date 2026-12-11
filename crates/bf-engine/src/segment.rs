@@ -844,10 +844,18 @@ async fn id_filter(store: &Storage, segment: &Segment) -> Result<Option<Arc<IdFi
 /// Build documents and filter dictionaries in sorted global-ID order.
 /// Tokenize in parallel (bounded chunks keep memory flat), then feed the builder a chunk at a time
 /// in row order (it groups and appends on the same pool).
-fn build_text(
+/// A text file's bytes, metadata length, and header; and, when `counted`, what the file adds to
+/// its field's corpus statistics (see [`bf_text::SegmentBuilder::finish_counted`]).
+type BuiltText = (
+    (Vec<u8>, u64, Option<bf_wal::TextHeaderRef>),
+    Option<bf_text::FieldCounts>,
+);
+
+pub(crate) fn build_text(
     values: Vec<Option<Value>>,
     params: bf_text::FtsParams,
-) -> Result<(Vec<u8>, u64, Option<bf_wal::TextHeaderRef>), ApiError> {
+    counted: bool,
+) -> Result<BuiltText, ApiError> {
     use rayon::prelude::*;
     let mut builder = bf_text::SegmentBuilder::with_tokenizer(true, params.tokenizer);
     for chunk in values.chunks(1024) {
@@ -857,7 +865,56 @@ fn build_text(
             .collect();
         builder.add_documents(&tokens).map_err(index_error)?;
     }
-    text_file_parts(builder.finish().map_err(index_error)?)
+    if counted {
+        let (bytes, counts) = builder.finish_counted().map_err(index_error)?;
+        Ok((text_file_parts(bytes)?, Some(counts)))
+    } else {
+        Ok((
+            text_file_parts(builder.finish().map_err(index_error)?)?,
+            None,
+        ))
+    }
+}
+
+/// The text counts of the segments of one flush, gathered as their builds finish, so the
+/// flush's corpus statistics come from the tokens the builds already made.
+#[derive(Default)]
+pub(crate) struct TextCounts(std::sync::Mutex<BTreeMap<String, Vec<bf_text::FieldCounts>>>);
+
+impl TextCounts {
+    pub(crate) fn add(&self, field: &str, counts: bf_text::FieldCounts) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(field.to_string())
+            .or_default()
+            .push(counts);
+    }
+
+    /// Add the gathered counts to `stats`, as counting the same documents there would: a field
+    /// with no document adds nothing, and each term's count is summed over the segments.
+    pub(crate) fn apply(&self, stats: &mut bf_wal::NamespaceStats) {
+        use rayon::prelude::*;
+        let gathered = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for (name, parts) in gathered {
+            let documents: u64 = parts.iter().map(|p| p.documents).sum();
+            if documents == 0 {
+                continue;
+            }
+            let field = stats.text.entry(name).or_default();
+            field.documents += documents;
+            field.total_length += parts.iter().map(|p| p.total_length).sum::<u64>();
+            let mut terms: Vec<(String, u64)> = parts
+                .into_iter()
+                .flat_map(|p| p.terms)
+                .map(|(term, n)| (term, u64::from(n)))
+                .collect();
+            terms.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (term, n) in terms {
+                *field.document_frequencies.entry(term).or_default() += n;
+            }
+        }
+    }
 }
 
 fn text_file_parts(
@@ -937,9 +994,10 @@ pub(crate) async fn upgrade_text(
             })
             .collect();
         drop(documents);
-        tokio::task::spawn_blocking(move || build_text(values, params))
+        tokio::task::spawn_blocking(move || build_text(values, params, false))
             .await
             .map_err(index_error)??
+            .0
     };
     // The caller repeats this until no text object is pending. A result that still counts as pending
     // would be uploaded again on every turn, inside one pass that publishes nothing, so refuse it.
@@ -1170,12 +1228,14 @@ pub(crate) async fn build_with<D: std::borrow::Borrow<Document>>(
         start,
         end,
         &Default::default(),
+        None,
     )
     .await
 }
 
 /// The same segment build, with fully tier-owned vector attributes delegated through lineage.
-/// Document shape and filter values remain intact; no replacement ANN index is created.
+/// Document shape and filter values remain intact; no replacement ANN index is created. With
+/// `counts`, each text file's corpus-statistics counts are added there as its build finishes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     store: &Storage,
@@ -1187,6 +1247,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     start: u64,
     end: u64,
     delegated: &std::collections::BTreeSet<String>,
+    counts: Option<&std::sync::Arc<TextCounts>>,
 ) -> Result<Segment, ApiError> {
     let row_count =
         u32::try_from(docs.len()).map_err(|_| ApiError::bad("segment exceeds u32 rows"))?;
@@ -1242,7 +1303,8 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
                 .iter()
                 .map(|row| row.get(name).filter(|v| !v.is_null()).cloned())
                 .collect();
-            let job = tokio::task::spawn_blocking(move || build_text(values, params));
+            let counted = counts.is_some();
+            let job = tokio::task::spawn_blocking(move || build_text(values, params, counted));
             fts_jobs.push((name.clone(), column, job));
         }
     }
@@ -1343,8 +1405,12 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     }
     for (name, column, job) in fts_jobs {
         let (store, prefix, sid) = (store.clone(), prefix.clone(), id.clone());
+        let counts = counts.cloned();
         uploads.push(Box::pin(async move {
-            let (bytes, metadata_len, header) = job.await.map_err(index_error)??;
+            let ((bytes, metadata_len, header), field) = job.await.map_err(index_error)??;
+            if let (Some(sink), Some(field)) = (&counts, field) {
+                sink.add(&name, field);
+            }
             crate::ann::task_stage(t0, "seg fts job joined", &sid);
             let mut file = put_file(
                 &store,

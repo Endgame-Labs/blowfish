@@ -57,7 +57,7 @@ type Delta = BTreeMap<String, FieldDelta>;
 const ADJUST_CHUNK: usize = 256;
 
 /// Add a batch of documents to (or remove them from) the field statistics. Each document is
-/// tokenized once, on the rayon pool; every task counts into its own local map, the maps merge
+/// tokenized once, on the rayon pool; every worker counts into its own local map, the maps merge
 /// pairwise, and the namespace's ordered map is touched once per distinct term rather than once
 /// per token. The result is exactly what applying the documents one at a time gives: the counts
 /// are sums, and saturating at zero (removal) commutes with summing.
@@ -74,31 +74,35 @@ pub(crate) fn adjust_batch(
     if fields.is_empty() || docs.is_empty() {
         return;
     }
+    // Each worker folds its chunks into one delta, so the merge below joins a handful of maps
+    // (one per worker), not one per chunk of documents.
     let delta = docs
         .par_chunks(ADJUST_CHUNK)
-        .map(|chunk| {
-            let mut delta = Delta::new();
-            let mut terms: Vec<String> = Vec::new();
-            for doc in chunk {
-                for (name, params) in &fields {
-                    let Some(value) = doc.get(*name).filter(|v| !v.is_null()) else {
-                        continue;
-                    };
-                    let tokens = tokens(value, params);
-                    let field = delta.entry((*name).clone()).or_default();
-                    field.documents += 1;
-                    field.total_length += tokens.len().max(1) as u64;
-                    terms.clear();
-                    terms.extend(tokens.into_iter().map(|t| t.text));
-                    terms.sort_unstable();
-                    terms.dedup();
-                    for term in terms.drain(..) {
-                        *field.terms.entry(term).or_default() += 1;
+        .fold(
+            || (Delta::new(), Vec::<String>::new()),
+            |(mut delta, mut terms), chunk| {
+                for doc in chunk {
+                    for (name, params) in &fields {
+                        let Some(value) = doc.get(*name).filter(|v| !v.is_null()) else {
+                            continue;
+                        };
+                        let tokens = tokens(value, params);
+                        let field = delta.entry((*name).clone()).or_default();
+                        field.documents += 1;
+                        field.total_length += tokens.len().max(1) as u64;
+                        terms.clear();
+                        terms.extend(tokens.into_iter().map(|t| t.text));
+                        terms.sort_unstable();
+                        terms.dedup();
+                        for term in terms.drain(..) {
+                            *field.terms.entry(term).or_default() += 1;
+                        }
                     }
                 }
-            }
-            delta
-        })
+                (delta, terms)
+            },
+        )
+        .map(|(delta, _)| delta)
         .reduce(Delta::new, |mut a, b| {
             for (name, field) in b {
                 a.entry(name).or_default().merge(field);
@@ -966,6 +970,99 @@ mod tests {
             adjust_batch(&mut got, &refs[range], &schema, add);
             assert!(same(&want, &got), "add={add}");
         }
+    }
+    /// The corpus statistics a flush takes from its segment builds' tokens are the statistics a
+    /// separate tokenizing pass over the same documents makes: through several segments, with
+    /// missing, null, empty, array, and non-string values and a field no document has.
+    #[test]
+    fn statistics_from_segment_builds_match_a_tokenizing_pass() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "title":{"type":"string","full_text_search":true},
+            "tags":{"type":"[]string","full_text_search":true},
+            "body":{"type":"string","full_text_search":{"stemming":true}},
+            "absent":{"type":"string","full_text_search":true},
+            "n":{"type":"uint"}
+        }))
+        .unwrap();
+        let words = [
+            "red",
+            "fox",
+            "jumps",
+            "over",
+            "the",
+            "lazy",
+            "dog",
+            "Foxes",
+            "running",
+            "dogs",
+            "a",
+            "x1",
+            "café",
+            "Zebra",
+            "well-known",
+            "e-mail",
+        ];
+        let mut seed = 11u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let sentence = |n: usize, next: &mut dyn FnMut() -> usize| {
+            (0..n)
+                .map(|_| words[next() % words.len()])
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let docs: Vec<Document> = (0..1500)
+            .map(|i| {
+                let mut v = serde_json::json!({"n": i});
+                if i % 13 == 0 {
+                    v["title"] = serde_json::json!(42);
+                } else if i % 7 != 0 {
+                    v["title"] = sentence(next() % 6, &mut next).into();
+                }
+                if i % 5 == 0 {
+                    v["tags"] = serde_json::json!([sentence(2, &mut next), sentence(0, &mut next)]);
+                }
+                if i % 11 == 0 {
+                    v["body"] = serde_json::Value::Null;
+                } else if i % 3 == 0 {
+                    v["body"] = sentence(next() % 30, &mut next).into();
+                }
+                serde_json::from_value(v).unwrap()
+            })
+            .collect();
+        let mut want = NamespaceStats::default();
+        for doc in &docs {
+            adjust_reference(&mut want, doc, &schema, true);
+        }
+        let counts = crate::segment::TextCounts::default();
+        let mut rest = &docs[..];
+        for size in [400, 1, 599, 500] {
+            let (part, tail) = rest.split_at(size);
+            rest = tail;
+            for (name, config) in &schema {
+                let Some(params) = config.text_config() else {
+                    continue;
+                };
+                let values = part
+                    .iter()
+                    .map(|d| d.get(name).filter(|v| !v.is_null()).cloned())
+                    .collect();
+                let (_, field) = crate::segment::build_text(values, params, true).unwrap();
+                counts.add(name, field.unwrap());
+            }
+        }
+        let mut got = NamespaceStats::default();
+        counts.apply(&mut got);
+        assert!(same(&want, &got));
+        assert!(!got.text["title"].document_frequencies.is_empty());
+        assert!(
+            !got.text.contains_key("absent"),
+            "a field with no documents adds nothing"
+        );
     }
     #[tokio::test]
     async fn immutable_corpus_statistics_are_shared_between_queries() {

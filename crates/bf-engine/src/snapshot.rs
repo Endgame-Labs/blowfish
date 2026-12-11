@@ -1864,17 +1864,54 @@ async fn for_writes_inner(
     })
 }
 
-/// Exact row and logical-byte totals without materializing unaffected segment rows.
+/// The logical bytes of a namespace's tail documents, remembered for the tail it was counted on.
+///
+/// Counting them serializes every tail document, and a client waiting for indexing polls
+/// metadata about as often as the tail's owner would like to build segments: one core went to
+/// recounting an unchanged tail on every poll (a tenth of the NQ text load's CPU). The count is
+/// reused while the tail map is the very same one (`ptr_eq`: any write, publication, or catch-up
+/// produces another root), so it can never be stale. The remembered map pins the tail it
+/// counted, so an index pass forgets it ([`TailBytes::clear`]) once it has published.
+#[derive(Default)]
+pub(crate) struct TailBytes(std::sync::Mutex<Option<(TailDocs, u64)>>);
+type TailDocs = imbl::OrdMap<bf_types::Id, std::sync::Arc<Document>>;
+
+impl TailBytes {
+    fn bytes(&self, docs: &TailDocs) -> u64 {
+        let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((counted, bytes)) = lock().as_ref()
+            && counted.ptr_eq(docs)
+        {
+            return *bytes;
+        }
+        let bytes = docs
+            .values()
+            .map(|d| crate::indexer::json_size(&**d).expect("document serializes"))
+            .sum();
+        *lock() = Some((docs.clone(), bytes));
+        bytes
+    }
+
+    /// Forget the remembered tail (it may hold documents a publication has just retired).
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Exact row and logical-byte totals without materializing unaffected segment rows. `tail`
+/// remembers the tail's byte count between calls (metadata polling); `None` counts afresh.
 pub(crate) async fn statistics(
     store: &Storage,
     state: &NamespaceState,
+    tail: Option<&TailBytes>,
 ) -> Result<bf_wal::NamespaceStats, ApiError> {
-    crate::vector_locator::scope(state, statistics_inner(store, state)).await
+    crate::vector_locator::scope(state, statistics_inner(store, state, tail)).await
 }
 
 async fn statistics_inner(
     store: &Storage,
     state: &NamespaceState,
+    tail: Option<&TailBytes>,
 ) -> Result<bf_wal::NamespaceStats, ApiError> {
     let mut stats = (*state.stats).clone();
     if !state.shadowed.is_empty() {
@@ -1887,11 +1924,14 @@ async fn statistics_inner(
         }
     }
     stats.rows += state.docs.len() as u64;
-    stats.logical_bytes += state
-        .docs
-        .values()
-        .map(|d| serde_json::to_vec(&**d).expect("document serializes").len() as u64)
-        .sum::<u64>();
+    stats.logical_bytes += match tail {
+        Some(tail) => tail.bytes(&state.docs),
+        None => state
+            .docs
+            .values()
+            .map(|d| crate::indexer::json_size(&**d).expect("document serializes"))
+            .sum::<u64>(),
+    };
     Ok(stats)
 }
 
