@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.176] - 2026-12-11
+
 ### Changed
 
 - The trigram index behind fuzzy, regex, and glob filters is stored in binary, so it is 67 to 68 percent smaller (154.6 to 50.8 MB at 40,000 passages of 600 bytes, 512 to 163.5 MB at 150,000) and the first such query on a segment is 2.9 to 3.3 times faster (229 to 72 ms at 40,000 rows, 754 to 259 ms at 150,000), with the harness's peak RSS 43 to 45 percent lower. The file was the JSON of two maps with every Roaring bitmap written as decimal numbers; it is now a sorted key table with offsets and each bitmap in Roaring's portable serialization, read lazily and in one object as before. Warm queries and answers are unchanged (the same candidates from both forms on 14 pattern filters). New segments are written in binary, and segments written by older releases stay readable until compaction or recluster rewrites them. No setting. **Format note:** the bucket format marker does not change, but v0.1.175 and older cannot read a binary trigram index (they refuse it with a corrupt-index error on the first fuzzy, regex, or glob query), so after this release writes to a bucket, do not go back to an older binary. Round TB1 in [docs/benchmarks.md](docs/benchmarks.md).
@@ -1293,7 +1295,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.175...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.176...HEAD
+[0.1.176]: https://github.com/endgame-labs/blowfish/compare/v0.1.175...v0.1.176
 [0.1.175]: https://github.com/endgame-labs/blowfish/compare/v0.1.174...v0.1.175
 [0.1.174]: https://github.com/endgame-labs/blowfish/compare/v0.1.173...v0.1.174
 [0.1.173]: https://github.com/endgame-labs/blowfish/compare/v0.1.172...v0.1.173
