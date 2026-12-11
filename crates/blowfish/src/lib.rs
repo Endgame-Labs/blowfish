@@ -662,11 +662,15 @@ async fn charge_write_body(
             .get(header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok()?.parse().ok())
     };
+    let wire = parts
+        .extensions
+        .get::<body_budget::WireLength>()
+        .map(|length| length.0);
     let legacy = parts
         .extensions
         .get::<MatchedPath>()
         .is_some_and(|path| path.as_str() == "/v1/namespaces/{ns}");
-    let (bytes, received, reservation) = match budget.receive(body, exact, legacy).await {
+    let (bytes, received, reservation) = match budget.receive(body, exact, wire, legacy).await {
         Ok(received) => received,
         Err(error) => {
             let mut response = error.into_response();
