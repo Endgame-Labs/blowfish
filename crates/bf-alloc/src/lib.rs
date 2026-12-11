@@ -196,6 +196,60 @@ pub fn stats() -> Option<Stats> {
     imp::stats()
 }
 
+/// Memory the kernel will not take back from this process under pressure, read at most every
+/// 100 ms (cheap enough to consult on every write): the cgroup's anonymous pages plus its
+/// shared-memory pages (a memory-backed temporary directory counts), which is what the
+/// out-of-memory killer weighs. Page cache is left out, since reclaim frees it. The cgroup is
+/// read only when it has a limit of its own, a number at or below the host's RAM: a cgroup with
+/// `memory.max = max` also holds every other process on the host, whose memory says nothing
+/// about this one. Otherwise it is the allocator's `allocated` bytes, and `None` where that is
+/// not available either.
+pub fn committed_bytes() -> Option<u64> {
+    static AT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static VALUE: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    let at = AT_MS.load(Ordering::Acquire);
+    if at != u64::MAX && now.saturating_sub(at) < 100 {
+        return Some(VALUE.load(Ordering::Relaxed));
+    }
+    let used = cgroup_unreclaimable_bytes().or_else(|| stats().map(|s| s.allocated))?;
+    VALUE.store(used, Ordering::Relaxed);
+    AT_MS.store(now, Ordering::Release);
+    Some(used)
+}
+
+/// Whether a cgroup with this `memory.max` (`None` for `max` or unreadable) bounds this process
+/// alone, so its `memory.stat` is the process's own accounting.
+fn cgroup_is_limited(limit: Option<u64>, host: u64) -> bool {
+    limit.is_some_and(|l| l <= host)
+}
+
+fn cgroup_unreclaimable_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        static LIMITED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let limited = *LIMITED.get_or_init(|| {
+            cgroup_is_limited(
+                cgroup_limit_bytes(),
+                host_memory_bytes().unwrap_or(u64::MAX),
+            )
+        });
+        if !limited {
+            return None;
+        }
+        let stat = cgroup_file("memory.stat")?;
+        let field = |name: &str| {
+            stat.lines().find_map(|l| {
+                let (k, v) = l.split_once(' ')?;
+                (k == name).then(|| v.trim().parse::<u64>().ok())?
+            })
+        };
+        Some(field("anon")?.saturating_add(field("shmem").unwrap_or(0)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// Mirror the statistics into the `metrics` gauges `blowfish_alloc_bytes{kind}`.
 pub fn publish_gauges() {
     if let Some(s) = stats() {
@@ -342,22 +396,51 @@ fn host_memory_bytes() -> Option<u64> {
     Some(kb.saturating_mul(1024))
 }
 
+/// This process's cgroup (v2) directory, read once.
+fn own_cgroup_dir() -> Option<&'static str> {
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+        Some(format!("/sys/fs/cgroup{}", path.trim_end()))
+    })
+    .as_deref()
+}
+
+/// A cgroup file's contents: this process's cgroup's, else the root cgroup's.
+fn cgroup_file(name: &str) -> Option<String> {
+    own_cgroup_dir()
+        .and_then(|dir| std::fs::read_to_string(format!("{dir}/{name}")).ok())
+        .or_else(|| std::fs::read_to_string(format!("/sys/fs/cgroup/{name}")).ok())
+}
+
 fn cgroup_limit_bytes() -> Option<u64> {
-    let own = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("0::").map(str::to_string))
-        })
-        .and_then(|path| {
-            std::fs::read_to_string(format!("/sys/fs/cgroup{}/memory.max", path.trim_end())).ok()
-        });
-    own.or_else(|| std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    cgroup_file("memory.max").and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 #[cfg(test)]
 mod memory_tests {
+    /// With jemalloc's statistics or a cgroup, the committed figure exists and is not absurd.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn committed_bytes_counts_live_memory() {
+        let held = vec![1u8; 64 << 20];
+        let used = super::committed_bytes().expect("linux reads memory.stat or the allocator");
+        assert!(used >= 1 << 20, "{used}");
+        assert!(used < (1 << 44), "{used}");
+        std::hint::black_box(&held);
+    }
+
+    /// A cgroup is this process's own accounting only with a numeric limit at or below host RAM.
+    #[test]
+    fn shared_cgroup_is_not_the_process() {
+        let host = 32 << 30;
+        assert!(super::cgroup_is_limited(Some(10 << 30), host));
+        assert!(super::cgroup_is_limited(Some(host), host));
+        assert!(!super::cgroup_is_limited(None, host), "memory.max = max");
+        assert!(!super::cgroup_is_limited(Some(host + 1), host));
+    }
+
     #[test]
     fn memory_limit_reads_the_host() {
         let limit = super::memory_limit_bytes();

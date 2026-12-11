@@ -112,8 +112,9 @@ memory limit (host RAM, or the cgroup limit when lower):
 | Unindexed WAL tail (write backpressure) | limit / 8, 128 MiB to 2 GB | `engine.max_unindexed_bytes`, `--max-unindexed-bytes`, `BLOWFISH_MAX_UNINDEXED_BYTES`, `BF_MAX_UNINDEXED_BYTES` |
 | Block cache in memory | limit / 4, up to 8 GiB | `storage.cache.memory_bytes`, `--cache-memory-bytes`, `BLOWFISH_CACHE_MEMORY_BYTES` |
 | In-flight namespace writes | A separate reserve sized by `max_unindexed_bytes`, based on decoded input and estimated parsing and commit memory | none |
-| Where writes start to be paced to the indexer's drain rate (each commit group waits up to 2 s as the tail fills toward the limit) | half of `max_unindexed_bytes` | none |
-| Tail bytes at which a bulk load flushes | three quarters of `max_unindexed_bytes` | `BF_BULK_FLUSH_BYTES` |
+| Memory headroom for the tail | The tails of all namespaces together may grow by a quarter of the room under 80 percent of the memory limit. The memory counted is the cgroup's anonymous plus shared memory when the cgroup has its own numeric `memory.max` at or below host RAM, otherwise the allocator's live bytes (a shared cgroup with `max` counts every process on the host, so it is not used). Never below an eighth of `max_unindexed_bytes` (split among the namespaces with a tail), never above it | none |
+| Where writes start to be paced to the indexer's drain rate (each commit group waits up to 2 s as the tail fills toward the limit) | half of the tail limit (the headroom limit above, at most `max_unindexed_bytes`) | none |
+| Tail bytes at which a bulk load flushes | `BF_BULK_FLUSH_BYTES`, or three quarters of the tail limit (the headroom limit above) when that is smaller | `BF_BULK_FLUSH_BYTES` |
 | Segments a bulk load accumulates before compaction runs while writes arrive | 1,024 | `BF_DEFER_COMPACTION_SEGMENTS` |
 | Rows in a built or compacted segment | limit / 80,000, 25,000 to 200,000 | `BF_MAX_SEGMENT_ROWS` |
 | Rows accumulated before a bulk flush | the smaller of 100,000 and the segment cap | `BF_BULK_FLUSH_ROWS` |
@@ -137,7 +138,7 @@ buffer, decoded values, expanded column entries, and transient commit memory. A 
 working set exceeds the reserve takes it exclusively when it reaches the front of the queue. Each write
 holds its share through durable commit. Unindexed WAL backpressure can still return HTTP 429.
 
-`blowfish serve` reads every `BF_*` engine variable above, plus `BF_INDEX_BYTES`, `BF_MAX_SEGMENT_BYTES`, `BF_BULK_FLUSH_AGE_MS`, `BF_WAL_PIPELINE`, `BF_RETENTION_SECS`, `BF_ANN_RERANK`, and `BF_EXACT_FETCH`. CLI flags and TOML keys take precedence over them. `BF_BULK_FLUSH_BYTES` follows `max_unindexed_bytes` (three quarters of it) unless set explicitly.
+`blowfish serve` reads every `BF_*` engine variable above, plus `BF_INDEX_BYTES`, `BF_MAX_SEGMENT_BYTES`, `BF_BULK_FLUSH_AGE_MS`, `BF_WAL_PIPELINE`, `BF_RETENTION_SECS`, `BF_ANN_RERANK`, and `BF_EXACT_FETCH`. CLI flags and TOML keys take precedence over them. `BF_BULK_FLUSH_BYTES` follows the tail limit (three quarters of it, so `max_unindexed_bytes` or less under memory pressure) unless set explicitly.
 
 Memory detection: every memory-sized default, the block cache included, reads one limit: the smaller of host RAM and the process's own cgroup (`/proc/self/cgroup` -> `/sys/fs/cgroup<path>/memory.max`, then `/sys/fs/cgroup/memory.max`). On macOS host RAM comes from `hw.memsize`. When nothing can be read it assumes 4 GiB.
 

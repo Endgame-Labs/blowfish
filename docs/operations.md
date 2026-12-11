@@ -603,7 +603,12 @@ on, and there is no setting to turn it off. The design is `docs/design/auto-recl
   and the unindexed limit), at 12 KB per row of a slab, and defers when fewer than 50,000 rows fit. Its spill file
   (every row's vector at stored precision: about 2 KB a row at 1,024 dimensions in f16) goes in the disk cache's
   directory, or the system's temporary directory without one, and the build defers unless 1.1 times its size is
-  free. Each build owns `blowfish-recluster/process-<pid>-<uuid>/` there (`blowfish-warm-graph/` for warm
+  free. When that directory is memory-backed (`tmpfs` or `ramfs`, as `/tmp` is on Amazon Linux 2023), the spill is
+  RAM that the cgroup counts as shared memory and no write limit sees, so the build subtracts its whole size from
+  the memory budget before sizing slabs (and defers under "memory" when too little is left). To keep memory for
+  slabs, set `storage.cache.disk_dir` or point `TMPDIR` at a disk. On macOS and on any disk-backed directory nothing
+  changes. The foreground repack and the warm graph's spill directory do not write a spill (repack holds one slab
+  at a time, inside `slab_rows`). Each build owns `blowfish-recluster/process-<pid>-<uuid>/` there (`blowfish-warm-graph/` for warm
   graphs), holding a locked `owner.lock`. The directory is removed when the build ends, is cancelled, or
   panics. After a kill, OOM, or crash the OS drops the lock, and the next build or engine startup deletes the
   directory; a live process's directory is never touched, even when two processes share the cache directory.
