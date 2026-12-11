@@ -54,16 +54,17 @@ async fn main() {
     let t0 = Instant::now();
     e.index_namespace("ns", true).await.unwrap();
     eprintln!("indexed {n} rows in {:?}", t0.elapsed());
-    for f in e
-        .storage()
-        .list("ns/ns/segments/")
-        .await
-        .unwrap()
-        .iter()
-        .filter(|f| f.key.contains("trigram."))
-    {
+    let files = e.storage().list("ns/ns/segments/").await.unwrap();
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let mut tri = 0;
+    for f in files.iter().filter(|f| f.key.contains("trigram.")) {
         eprintln!("trigram file {} size {}", f.key, f.size);
+        tri += f.size;
     }
+    eprintln!(
+        "segment bytes {total}, trigram bytes {tri} ({:.1} percent)",
+        100.0 * tri as f64 / total as f64
+    );
     let params = json!({"max_edit_distance":[{"min_query_chars":3,"distance":0},{"min_query_chars":6,"distance":1}],"case_sensitive":false});
     let before = live();
     let cases = [

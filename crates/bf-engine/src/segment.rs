@@ -607,8 +607,16 @@ pub(crate) async fn put_value<T: Serialize>(
     key: String,
     value: &T,
 ) -> Result<SegmentFile, ApiError> {
+    put_value_bytes(store, key, &encode(value)?).await
+}
+/// [`put_value`] for bytes the caller has already encoded.
+pub(crate) async fn put_value_bytes(
+    store: &Storage,
+    key: String,
+    value: &[u8],
+) -> Result<SegmentFile, ApiError> {
     let mut body = vec![];
-    let b = block(&mut body, &encode(value)?);
+    let b = block(&mut body, value);
     let dir = Directory {
         columns: BTreeMap::from([(
             "value".into(),
@@ -1377,10 +1385,10 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
         if config.fuzzy == Some(true) || config.regex == Some(true) || config.glob == Some(true) {
             files.insert(
                 format!("trigram:{name}"),
-                put_value(
+                put_value_bytes(
                     store,
                     format!("{prefix}/trigram.{column}.bfx"),
-                    &crate::pattern::TrigramFile::build(docs, name),
+                    &crate::pattern::TrigramFile::build(docs, name).to_binary()?,
                 )
                 .await?,
             );
