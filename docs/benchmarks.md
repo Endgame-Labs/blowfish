@@ -37596,3 +37596,26 @@ Change 3 alone did nothing here, and I keep it because the first build now start
 **Still left.** The tail flush and the 0.3 to 1.3 s between passes (the 250 ms tick and the bulk-load wait), about 1.2 s of idle cores while a flush's last segments finish, and the load phase sharing the 8 cores with the Python client.
 
 The instance, key pair, and security group were deleted, and no volume tagged `Project=blowfish` remains.
+
+## Round TM1: a recluster spill in tmpfs counts against the slab memory budget
+
+On Amazon Linux 2023 `/tmp` is a tmpfs, and with no disk cache directory the recluster spill goes there: 1M rows of 1,024-d f16 is about 2 GiB of shared memory that the slab sizing did not count. The build now detects `tmpfs` and `ramfs` (`statfs`) on its spill directory and subtracts the spill size from the memory it sizes slabs from. The foreground repack (one slab at a time, sized by `slab_rows`) and the warm graph (its directory is only swept) write no spill, so they are unchanged.
+
+**Method.** One `m7gd.2xlarge` (Amazon Linux 2023, 8 vCPU, 32 GiB, 1 x 441 GB NVMe), FM1's `bench/fm1/drive.py write` at 1,000,000 NQ rows (hybrid queries running, then 240 s of settling), the server in a `systemd-run --user --scope` with `MemoryMax` and swap off, a fresh store on NVMe for each run. Release builds of main (v0.1.173, d0656220) and the branch. "default" is the stock `/tmp` (tmpfs); "disk" is `TMPDIR` on the NVMe. FM2 was not on main yet, so it is not an arm.
+
+| Arm | Limit | Slab rows | Recluster s | Peak cgroup MiB | VmHWM MiB | OOM kills |
+|---|---|---|---|---|---|---|
+| branch, default `/tmp` | 10 GiB | 388,573 | 30.5, 32.0 | 10,240 | 8,909, 8,864 | 0 |
+| branch, disk `TMPDIR` | 10 GiB | 559,240 | 29.9, 32.8 | 10,240 | 8,916, 8,997 | 0 |
+| main, default `/tmp` | 10 GiB | 559,240 | 31.0, 31.5 | 10,240 | 8,978, 8,957 | 0 |
+| main, default `/tmp` | 8 GiB | 447,392 | 31.8 | 8,192 | 7,841 | 0 |
+| branch, default `/tmp` | 8 GiB | 276,725 | 32.1 | 8,192 | 8,055 | 0 |
+| branch, disk `TMPDIR` | 8 GiB | 447,392 | 32.2 | 8,192 | 7,809 | 0 |
+| main, default `/tmp` | 6 GiB | 335,544 | 31.3 | 6,150 | 7,192 | 0 |
+| branch, default `/tmp` | 6 GiB | 164,877 | 31.5 | 6,145 | 7,189 | 0 |
+
+(The 10 GiB arms ran twice, the others once. `memory.peak` sits at the limit in every arm because the cgroup also counts reclaimable page cache, so it cannot show the spill; VmHWM includes mapped file pages.)
+
+**Result.** The branch's default-`/tmp` recluster takes 31.3 s on average against 31.3 s for the disk `TMPDIR` arm (the bar was 15 percent), and nothing was OOM-killed. The slab size drops by the spill's share exactly where the spill is in RAM (388,573 rows against 559,240 at 10 GiB) and is unchanged on disk. **Not reproduced:** main with the default `/tmp` was not killed at 10, 8, or 6 GiB on this load, so these runs show the accounting and its cost (none, in time), not a prevented kill. FM2's kill needed its own load shape, and the spill is one of several shared-memory users there. Unit tests cover the detection (`TMPFS_MAGIC`, `RAMFS_MAGIC`, and a real `statfs` on `/dev/shm` and on a disk path) and the reservation.
+
+About 1.2 instance-hours; the instance, key pair, and security group were deleted.
