@@ -2044,30 +2044,79 @@ async fn build_segments<D: std::borrow::Borrow<bf_types::Document> + Clone + Syn
     }
     crate::ann::stage(bs0, "bs vectors split");
     drop(vectors);
-    // Segments are independent: build a few at once, keeping their order.
-    let mut out = Vec::with_capacity(batches.len());
-    let mut batch_vectors = batch_vectors.into_iter();
-    for group in batches.chunks(config.build_concurrency.max(1)) {
-        let mut builds = Vec::with_capacity(group.len());
-        for batch in group {
-            let vectors = batch_vectors.next().unwrap_or_default();
-            builds.push(segment::build_with_delegation(
+    // Segments are independent: build a few at once, keeping their order. A window slides over
+    // them (not groups with a barrier between), so the next segment starts its parallel stages
+    // while the previous one is in its serial tail.
+    let builds: Vec<_> = batches
+        .iter()
+        .zip(batch_vectors)
+        .map(|(batch, vectors)| {
+            segment::build_with_delegation(
                 store, ns, schema, metric, batch, vectors, start, end, delegated,
-            ));
-        }
-        let started = std::time::Instant::now();
-        let built = futures::future::try_join_all(builds).await?;
-        let rows: u32 = built.iter().map(|s| s.row_count).sum();
-        metrics::counter!("blowfish_segment_build_millis_total")
-            .increment((started.elapsed().as_secs_f64() * 1000.0) as u64);
-        metrics::counter!("blowfish_segment_build_rows_total").increment(rows as u64);
-        out.extend(built);
-    }
+            )
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let out: Vec<bf_wal::Segment> = run_windowed(builds, config.build_concurrency).await?;
+    let rows: u32 = out.iter().map(|s| s.row_count).sum();
+    metrics::counter!("blowfish_segment_build_millis_total")
+        .increment((started.elapsed().as_secs_f64() * 1000.0) as u64);
+    metrics::counter!("blowfish_segment_build_rows_total").increment(rows as u64);
     Ok(out)
+}
+
+/// Run `builds` with at most `window` in flight, keeping their order. As one finishes the next
+/// starts (no barrier between groups); a finished result waits only for the ones before it, and
+/// results are small, so the worst case of memory is still `window` builds, the same as groups.
+async fn run_windowed<T, E, F: std::future::Future<Output = Result<T, E>>>(
+    builds: Vec<F>,
+    window: usize,
+) -> Result<Vec<T>, E> {
+    use futures::{StreamExt, TryStreamExt};
+    futures::stream::iter(builds)
+        .buffered(window.max(1))
+        .try_collect()
+        .await
 }
 
 #[cfg(test)]
 mod tests {
+    /// The window never holds more than `window` builds in flight, keeps the order of results,
+    /// and starts the next build as soon as one finishes (the slowest first build does not
+    /// hold the rest back).
+    #[tokio::test]
+    async fn windowed_builds_stay_within_the_window_and_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let started_while_first_runs = AtomicUsize::new(0);
+        let (active, peak, early) = (&active, &peak, &started_while_first_runs);
+        let builds: Vec<_> = (0..12usize)
+            .map(|i| async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                if i > 0 && i < 8 && active.load(Ordering::SeqCst) > 0 {
+                    early.fetch_add(1, Ordering::SeqCst);
+                }
+                let ms = if i == 0 { 60 } else { 1 + (i as u64 % 3) };
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok::<usize, ()>(i)
+            })
+            .collect();
+        let out = run_windowed(builds, 3).await.unwrap();
+        assert_eq!(out, (0..12).collect::<Vec<_>>());
+        assert!(peak.load(Ordering::SeqCst) <= 3, "peak {:?}", peak);
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        // With a barrier, builds 3..8 could not start before build 0 finished.
+        assert!(early.load(Ordering::SeqCst) >= 7);
+        assert!(
+            run_windowed(vec![async { Err::<u8, _>("x") }], 0)
+                .await
+                .is_err()
+        );
+    }
+
     use super::*;
 
     fn names(n: usize) -> Vec<String> {

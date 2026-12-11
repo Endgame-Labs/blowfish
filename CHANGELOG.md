@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- Text indexing is 1.17 times faster to indexed on the NQ text-only load (39.4 to 33.7 s on an `m7gd.2xlarge`) and 1.13 times on the hybrid load (94.9 to 84.0 s), with 3 percent less CPU, 13 percent lower peak RSS, and an identical 300-query result hash. Three changes: a text segment's `finish` (term compression, dictionary transcoding, and the term sort) runs on the thread pool instead of one thread, with byte-identical segment bytes whatever the pool size; segment builds run in a sliding window of `build_concurrency` instead of groups with a barrier, so the next segment starts while the previous one is in its serial tail; and publishing a checkpoint rebuilds the in-memory overlay from the few ids written after it instead of probing and removing every indexed id, which shortens the write-lock stall by about a second per million-row flush. No format change, no setting. Round PB3b in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.170] - 2026-12-10
 
 ### Fixed
