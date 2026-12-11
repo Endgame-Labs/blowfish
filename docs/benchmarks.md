@@ -37743,7 +37743,7 @@ ceiling, divided by 4, so a full tail's flush fits under the ceiling. `m7gd.2xla
   2.3 GiB at 10 GiB. A full reservation of that therefore leaves about 0.5 GiB of tail on a 5.9 GiB base.
 - The unreserved admission (the tail plus a quarter of the room, as FM2 shipped it) ran 2 of 2 at 10 GiB with no OOM, at 15,190 and
   13,730 rows/s, **mean 80 percent of main's 20 GiB rate, below the 85 percent bar** (FM2 measured 94.5 percent on another instance;
-  the pre-append RSS here was 5.4 to 5.9 GiB, which leaves a different room). The margin under the cgroup limit is 0.9 to 1.1 GiB at
-  `VmHWM`, **not larger than FM2's 1.2 to 1.7 GiB**: the post-load recluster sets it.
+  the pre-append RSS here was 5.4 to 5.9 GiB, which leaves a different room). The margin under the cgroup limit is 1.3 to 1.4 GiB at
+  `VmHWM` (reserved: 1.3 to 1.7), **inside FM2's 1.2 to 1.7 GiB, not larger**: the post-load recluster sets it.
 - At 20 GiB the limit is not engaged (room 8.5 GiB over 4 exceeds the cap) and the rate is +5.1 percent against main (bar: within 5).
 - BM25 results are identical to main's in all runs. About 0.8 instance-hours; everything deleted.
