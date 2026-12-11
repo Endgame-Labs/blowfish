@@ -3473,23 +3473,26 @@ impl Drop for ScratchLoan<'_> {
         }
     }
 }
-/// Rows kept by SQ8 distance for the exact rerank of a filtered scan, for `k` wanted rows.
-fn scan_shortlist(k: usize) -> usize {
-    (k * 3).max(30)
+/// Rows kept by SQ8 distance for the exact rerank of a filtered scan or walk, for `k` wanted rows: one and a
+/// half times `k`, the shortlist Round G8 found no recall beyond (see [`plan`]), and no fewer than
+/// that for the largest page the walk serves. Round QF1 measured NB1 (1,000,000 rows, 1,024
+/// dimensions) at 15 against the 30 it was: recall@10 identical to four places (0.9998 on `bucket < 50`,
+/// 1.0000 on `bucket < 10`, 0.9984 on `lang = de`), and the exact rerank (a cache lookup, a read,
+/// and a checksum per row) fell by half.
+fn filtered_shortlist(k: usize) -> usize {
+    (k * 3).div_ceil(2).max(WALK_MAX_K * 3 / 2)
 }
-/// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan, beyond 100 per wanted row.
-/// Round G15 measured full NQ (2.68M rows): for `k` 10 a screen of 5,000 rows keeps recall@10 at
-/// 1.000 for filters from 0.5 to 20 percent of the rows, where 1,000 to 2,000 lose 0.002 to 0.003.
-/// Round F3 measured NB1 (1M rows, 1,024 dimensions) at 1,000 (a screen of 2,000 at `k` 10): recall@10
-/// 0.9998 to 1.000 on `bucket < 50`, `bucket < 10`, and `lang = de and bucket < 50` (1.000 at 5,000), and
-/// 0.998 to 0.999 on `lang = de` (0.999). The rescore was a quarter of a 5 percent scan's CPU at 5,000
-/// (perf), and 1,000 is 1.2 to 1.4 times the q/s on the three 1 to 5 percent filters (1,686 to 2,175
-/// on `bucket < 50`, 2,574 to 3,749 on `bucket < 10`). 500 gained a further 10 percent for the same recall
-/// there, but G15's NQ loss starts at 2,000 screened rows, so the screen stays at 2,000 for `k` 10.
-const SCAN_SCREEN_BASE: usize = 1000;
+/// Rows the one-bit screen keeps for the SQ8 rescore of a filtered scan: 100 per wanted row, and no
+/// fewer than for the largest page the walk serves. Round G15 measured full NQ (2.68M rows): for
+/// `k` 10 a screen of 5,000 rows keeps recall@10 at 1.000 for filters from 0.5 to 20 percent of the
+/// rows, and 1,000 to 2,000 lose 0.002 to 0.003. Round F3 measured NB1 at 2,000: 0.9998 to 1.000.
+/// Round QF1 measured NB1 at 1,000 (the 1,000 base of the earlier rule gone, 100 rows per wanted
+/// row left): recall@10 0.9994 on `bucket < 50` and 0.9998 on `bucket < 10` (from 0.9998 and 1.0000),
+/// and the SQ8 rescore of 1,000 fewer rows is a tenth of a 5 percent scan's cycles.
 fn scan_screen(k: usize) -> usize {
-    SCAN_SCREEN_BASE + 100 * k
+    SCAN_SCREEN_PER_ROW * k.max(WALK_MAX_K)
 }
+const SCAN_SCREEN_PER_ROW: usize = 100;
 /// The most allowed rows a filtered query scans, as a share of the graph's rows (1 in
 /// `SCAN_SHARE`, 12.5%). The scan screens each allowed row's 128-byte one-bit code, rescores the
 /// best few thousand with SQ8, and reranks the best few exactly. While few queries are in flight
@@ -3554,25 +3557,35 @@ fn scan_eligible_in(
                 && allowed.len().saturating_mul(SCAN_FALLBACK_SHARE as u64) <= e.graph.len() as u64
         })
 }
-/// The beam of a post-filter walk is this many times `k / share`, where `share` is the allowed rows'
-/// share of the graph. Round G27 measured full NQ at degree 32 and `k` 10: 40 gives recall@10 0.988
-/// (50 percent filter) and 0.993 (20 percent) against IVF's 0.983 and 0.994, and 80 gives 0.993 and
-/// 0.995, so 80 was the first setting at or above IVF's recall on both. Round G46 moved the graph to
-/// degree 48, which at 40 holds the recall degree 32 had at 80 within 0.001 on the shipped builds
-/// (random masks of 50, 25, and 12 percent, two builds each: 0.9960 to 0.9990 against 0.9964 to
-/// 0.9996; at 30 the 50 percent mask falls 0.0012 to 0.0018 short) at 1.7 to 2.3 times the rate.
+/// The most allowed rows a post-filter walk's beam is asked to hold, per wanted row. Round G27
+/// measured full NQ at degree 32 and `k` 10: 40 gives recall@10 0.988 (50 percent filter) and 0.993
+/// (20 percent) against IVF's 0.983 and 0.994, and 80 gives 0.993 and 0.995, so 80 was the first
+/// setting at or above IVF's recall on both. Round G46 moved the graph to degree 48, which at 40
+/// holds the recall degree 32 had at 80 within 0.001 on the shipped builds (random masks of 50, 25,
+/// and 12 percent, two builds each: 0.9960 to 0.9990 against 0.9964 to 0.9996; at 30 the 50 percent
+/// mask falls 0.0012 to 0.0018 short). It is the cap of [`walk_rows`], and what [`broad_scan_budget`]
+/// takes as the beam at the walk and scan crossover.
 const WALK_BEAM_PER_ROW: f64 = 40.;
 /// The widest beam of a post-filter walk (40 times `k` 10 at the 1-in-8 share is 3,200).
 const WALK_BEAM_MAX: usize = 8192;
 /// The most rows a post-filter walk is measured for.
 const WALK_MAX_K: usize = 10;
+/// The allowed rows a post-filter walk's beam holds: as many as the unfiltered walk's calibrated
+/// beam, which is the effort that matches IVF's recall, and never more than [`WALK_BEAM_PER_ROW`]
+/// per wanted row. A filtered walk then asks of the graph what an unfiltered one does, so its
+/// answers sit at the same recall. Round QF1 measured NB1 (1,000,000 rows, 1,024 dimensions, a
+/// calibrated beam of 232) at a 50 percent filter: a beam of 464 (232 allowed rows) reads recall@10
+/// 0.993 where the 400 allowed rows of the old rule's 800 read 0.997, at 1.5 times the rate.
+fn walk_rows(k: usize, calibrated: usize) -> f64 {
+    (calibrated as f64).min(WALK_BEAM_PER_ROW * k as f64)
+}
 /// The beam of a post-filter walk for `k` wanted rows when `allowed` of `rows` are allowed, or
 /// `None` when the filter is narrow enough (under 1 in `SCAN_SHARE`) for the code scan to answer.
 fn walk_beam(k: usize, allowed: u64, rows: usize, calibrated: usize) -> Option<usize> {
     if k == 0 || k > WALK_MAX_K || allowed.saturating_mul(SCAN_SHARE as u64) <= rows as u64 {
         return None;
     }
-    let beam = (WALK_BEAM_PER_ROW * k as f64 * rows as f64 / allowed as f64).ceil() as usize;
+    let beam = (walk_rows(k, calibrated) * rows as f64 / allowed as f64).ceil() as usize;
     Some(beam.clamp(calibrated, WALK_BEAM_MAX.max(calibrated)))
 }
 /// Filters up to this share of the graph (1 in 3) get a pilot walk before the real one.
@@ -3586,11 +3599,11 @@ const PILOT_BEAM: usize = 64;
 const SCAN_ROWS_PER_BEAM: f64 = 150.;
 /// The beam a post-filter walk runs after a pilot of [`PILOT_BEAM`] slots found `passes` rows that
 /// pass the filter, or `None` when the code scan is the cheaper answer (`scan_ok` says it can serve).
-/// The unfiltered walk is sized so its beam holds [`WALK_BEAM_PER_ROW`] x `k` passing rows: the rule
-/// `walk_beam` gives for a filter spread evenly (a beam of `40 x k / share`), applied to the pass
-/// rate the query's own neighborhood shows. A query inside a cluster the filter keeps (a German
-/// query under `lang = de`) passes about every row, so it needs a beam of about `40 x k`, not
-/// `40 x k / share`. One outside it passes few, so its beam would be as wide as the cap or wider:
+/// The walk is sized so its beam holds [`walk_rows`] passing rows: the rule `walk_beam` gives for a
+/// filter spread evenly (a beam of that many rows over the share), applied to the pass rate the
+/// query's own neighborhood shows. A query inside a cluster the filter keeps (a German query under
+/// `lang = de`) passes about every row, so it needs a beam of about `walk_rows`, not
+/// `walk_rows / share`. One outside it passes few, so its beam would be as wide as the cap or wider:
 /// the scan costs less, and does not miss.
 fn pilot_beam(
     k: usize,
@@ -3600,7 +3613,7 @@ fn pilot_beam(
     passes: usize,
     scan_ok: bool,
 ) -> Option<usize> {
-    let want = WALK_BEAM_PER_ROW * k as f64;
+    let want = walk_rows(k, calibrated);
     let rate = passes as f64 / PILOT_BEAM as f64;
     let need = if rate > 0. {
         want / rate
@@ -4029,7 +4042,7 @@ async fn ranked_rows_inner(
     let (hits, evaluations) = match (search, mask) {
         (GraphSearch::Scan, Some(allowed)) => {
             let parallel = crate::fan_out();
-            let (count, keep) = (scan_shortlist(k), scan_screen(k));
+            let (count, keep) = (filtered_shortlist(k), scan_screen(k));
             match entry.scan_mask(allowed) {
                 Some(mask) => entry
                     .graph
@@ -4040,7 +4053,10 @@ async fn ranked_rows_inner(
         }
         (GraphSearch::Scan, None) => return Ok(None),
         (GraphSearch::Walk(ef) | GraphSearch::FilteredWalk(ef), _) => {
-            let (beam, shortlist) = plan(k, ef);
+            let (beam, mut shortlist) = plan(k, ef);
+            if matches!(search, GraphSearch::FilteredWalk(_)) {
+                shortlist = shortlist.min(filtered_shortlist(k));
+            }
             let scratch = loan.scratch.as_mut().unwrap();
             let (hits, evaluations) = entry
                 .graph

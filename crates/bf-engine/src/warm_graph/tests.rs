@@ -2849,22 +2849,29 @@ async fn typed_ids_path_serves_a_staged_engine_byte_identically() {
     }
 }
 
-// Round G27: the post-filter walk's beam widens with the filter's narrowness and leaves narrow
-// filters to the code scan.
+// Round G27 and Round QF1: the post-filter walk's beam holds as many allowed rows as the calibrated
+// unfiltered beam (never more than 40 per wanted row), so it widens with the filter's narrowness, and
+// narrow filters are left to the code scan.
 #[test]
 fn walk_beam_widens_with_the_filter_and_leaves_narrow_filters_to_the_scan() {
     let rows = 1_000_000;
     // Narrower than 1 in 8 (and exactly 1 in 8): the scan answers.
-    assert_eq!(walk_beam(10, 125_000, rows, 100), None);
-    assert_eq!(walk_beam(10, 50_000, rows, 100), None);
-    // 50 percent: 40 * 10 / 0.5; 20 percent: 40 * 10 / 0.2.
-    assert_eq!(walk_beam(10, 500_000, rows, 100), Some(800));
-    assert_eq!(walk_beam(10, 200_000, rows, 100), Some(2_000));
-    // Everything allowed still uses at least the calibrated beam.
+    assert_eq!(walk_beam(10, 125_000, rows, 232), None);
+    assert_eq!(walk_beam(10, 50_000, rows, 232), None);
+    // 50 percent: 232 allowed rows over one half; 20 percent: over one fifth.
+    assert_eq!(walk_beam(10, 500_000, rows, 232), Some(464));
+    assert_eq!(walk_beam(10, 200_000, rows, 232), Some(1_160));
+    // A graph whose calibrated beam is wider than 40 rows per wanted row holds the old rule's 400
+    // allowed rows: 800 at 50 percent, 2,000 at 20.
+    assert_eq!(walk_beam(10, 500_000, rows, 1_000), Some(1_000));
+    assert_eq!(walk_beam(10, 500_000, rows, 400), Some(800));
+    assert_eq!(walk_beam(10, 200_000, rows, 500), Some(2_000));
+    // Everything allowed still uses at least the calibrated beam, and so does a small page.
     assert_eq!(walk_beam(1, 1_000_000, rows, 100), Some(100));
+    assert_eq!(walk_beam(1, 500_000, rows, 232), Some(232));
     // Larger pages and empty requests are not measured.
-    assert_eq!(walk_beam(11, 500_000, rows, 100), None);
-    assert_eq!(walk_beam(0, 500_000, rows, 100), None);
+    assert_eq!(walk_beam(11, 500_000, rows, 232), None);
+    assert_eq!(walk_beam(0, 500_000, rows, 232), None);
 }
 
 // Round F3: each tier's vector stage is metered on its own. The record carries the tier's own CPU
@@ -2902,24 +2909,30 @@ async fn a_tiers_vector_stage_is_metered_on_its_own() {
     assert_eq!(total.load(Ordering::Relaxed), 10_000_000);
 }
 
-// Round F3: a pilot of 64 rows sizes the beam of a broad filter's walk from the pass rate near the
-// query, and hands the query to the code scan when the walk would cost more.
+// Round F3 and Round QF1: a pilot of 64 rows sizes the beam of a broad filter's walk from the pass
+// rate near the query, and hands the query to the code scan when the walk would cost more.
 #[test]
 fn the_pilot_sizes_the_beam_from_the_local_pass_rate_or_hands_off_to_the_scan() {
-    let (allowed, calibrated, full) = (200_000, 64, 2_000);
-    // A query inside the kept cluster (every pilot row passes): 40 x 10 rows in the beam.
+    let (allowed, calibrated, full) = (200_000, 232, 1_160);
+    // A query inside the kept cluster (every pilot row passes): the calibrated 232 rows in the beam.
     assert_eq!(
         pilot_beam(10, allowed, calibrated, full, 64, true),
-        Some(400)
+        Some(232)
     );
-    // Most pass (48 of 64): 400 / 0.75.
+    // Most pass (48 of 64): 232 / 0.75.
     assert_eq!(
         pilot_beam(10, allowed, calibrated, full, 48, true),
-        Some(534)
+        Some(310)
     );
-    // The filter's overall rate (13 of 64 is 20 percent) is the old beam of 2,000.
-    assert_eq!(pilot_beam(10, allowed, calibrated, full, 13, true), None);
-    // A query the filter does not keep (none pass): scan, or when the scan cannot serve, the old walk.
+    // The filter's overall rate (13 of 64 is 20 percent) is near the full beam of 1,160, and a walk
+    // that wide still costs less than scanning the 200,000 allowed rows.
+    assert_eq!(
+        pilot_beam(10, allowed, calibrated, full, 13, true),
+        Some(1_143)
+    );
+    // Fewer pass than the filter's own rate: the walk would cost more than the scan.
+    assert_eq!(pilot_beam(10, allowed, calibrated, full, 3, true), None);
+    // A query the filter does not keep (none pass): scan, or when the scan cannot serve, the full walk.
     assert_eq!(pilot_beam(10, allowed, calibrated, full, 0, true), None);
     assert_eq!(
         pilot_beam(10, allowed, calibrated, full, 0, false),
