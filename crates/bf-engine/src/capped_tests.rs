@@ -468,3 +468,90 @@ async fn resident_prefix_matches_wal_replay_across_mutations_and_caps() {
         "only {compared} resident prefixes were compared"
     );
 }
+
+/// A flush through the indexer (overwrite and delete in the flushed batch) leaves the manifest's
+/// text statistics equal to the per-document oracle over the live documents.
+#[tokio::test]
+async fn indexer_flush_statistics_match_the_per_document_oracle() {
+    let engine = engine(store().await, 2048);
+    let words = [
+        "red", "fox", "jumps", "lazy", "dog", "Foxes", "running", "a",
+    ];
+    let text = |i: usize| {
+        (0..1 + i % 5)
+            .map(|k| words[(i * 3 + k * 5) % words.len()])
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let rows: Vec<Value> = (0..120)
+        .map(|i| json!({"id": i, "text": text(i), "n": i}))
+        .collect();
+    write(
+        &engine,
+        "o",
+        json!({"schema":{"text":{"type":"string","full_text_search":true}},"upsert_rows":rows}),
+    )
+    .await;
+    engine.index_namespace("o", true).await.unwrap();
+    let overwrites: Vec<Value> = (0..20)
+        .map(|i| json!({"id": i * 2, "text": text(i + 1000), "n": i}))
+        .chain([json!({"id": 500, "text": "brand new fox"})])
+        .collect();
+    write(
+        &engine,
+        "o",
+        json!({"upsert_rows":overwrites,"deletes":[1, 3, 5, 99]}),
+    )
+    .await;
+    engine.index_namespace("o", true).await.unwrap();
+    let (state, _) = engine.snapshot("o", &Consistency::Strong).await.unwrap();
+    assert!(state.docs.is_empty(), "the flush covered the whole tail");
+    let schema = state.schema.clone();
+    let mut want = bf_wal::NamespaceStats::default();
+    for i in 0..120usize {
+        let live = ![1, 3, 5, 99].contains(&i);
+        let doc: bf_types::Document = if i < 40 && i % 2 == 0 {
+            serde_json::from_value(json!({"text": text(i / 2 + 1000)})).unwrap()
+        } else {
+            serde_json::from_value(json!({"text": text(i)})).unwrap()
+        };
+        if live {
+            text::tests::adjust_reference(&mut want, &doc, &schema, true);
+        }
+    }
+    let extra: bf_types::Document =
+        serde_json::from_value(json!({"text": "brand new fox"})).unwrap();
+    text::tests::adjust_reference(&mut want, &extra, &schema, true);
+    let got = text::full_stats(&engine.0.store, &state).await.unwrap();
+    assert!(!got.text.is_empty());
+    assert_eq!(
+        serde_json::to_string(&got.text).unwrap(),
+        serde_json::to_string(&want.text).unwrap()
+    );
+    assert_eq!(state.stats.rows, 117);
+}
+
+/// Metadata's tail-byte cache keeps no reference to the tail: its documents are freed as soon as
+/// the snapshot is, and an index pass changes the key.
+#[tokio::test]
+async fn tail_byte_cache_holds_no_tail_reference() {
+    let engine = engine(store().await, 2048);
+    write(
+        &engine,
+        "t",
+        json!({"upsert_rows":[{"id":1,"v":"a"},{"id":2,"v":"b"}]}),
+    )
+    .await;
+    let (s, _) = engine.snapshot("t", &Consistency::Strong).await.unwrap();
+    let doc = s.docs.values().next().unwrap().clone();
+    drop(s);
+    let before = Arc::strong_count(&doc);
+    engine.metadata("t").await.unwrap();
+    let handle = engine.handle("t").await.unwrap();
+    let key = handle.tail_json.cached_key().expect("counted");
+    // The resident state holds one reference; the cache adds none.
+    assert_eq!(Arc::strong_count(&doc), before);
+    engine.index_namespace("t", true).await.unwrap();
+    engine.metadata("t").await.unwrap();
+    assert_ne!(handle.tail_json.cached_key(), Some(key));
+}

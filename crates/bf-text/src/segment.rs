@@ -85,6 +85,7 @@ const SMALL_BLOCKS: usize = 32;
 /// Upper bound of one compressed posting block.
 const MAX_BLOCK_BYTES: usize = 1026;
 /// Terms per dictionary chunk (version 3).
+#[cfg(any(test, feature = "legacy-fixtures"))]
 const CHUNK_TERMS: usize = 2048;
 /// Decoded dictionary chunks kept per reader before the memo is reset.
 const MEMO_CHUNKS: usize = 512;
@@ -574,6 +575,22 @@ impl RangeRead for MemoryRangeRead {
     }
 }
 
+/// What one segment adds to a text field's corpus statistics (see [`SegmentBuilder::finish_counted`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FieldCounts {
+    /// Rows with a value for the field.
+    pub documents: u64,
+    /// The sum of those rows' lengths in tokens (at least one each).
+    pub total_length: u64,
+    /// Every term and the number of rows it occurs in, in term order.
+    pub terms: Vec<(String, u32)>,
+}
+
+/// A term, its blocks' metadata, and (when built directly) their final payloads.
+type TermBlocks<'a> = (&'a str, Vec<BlockMeta>, Vec<Vec<u8>>);
+/// The compressed postings, the phrase positions, and the terms of `compress_terms`.
+type Compressed<'a> = (Vec<u8>, Vec<u8>, Vec<TermBlocks<'a>>);
+
 #[derive(Clone, Debug)]
 struct BlockMeta {
     first: u32,
@@ -922,10 +939,208 @@ impl SegmentBuilder {
         self.lengths.push(0);
         Ok(row)
     }
+    /// Phase 1 of `finish`: compress every term's blocks. `post` holds the blocks of all terms in
+    /// order and `pos` the phrase positions; block offsets are relative until a layout places
+    /// them. With `direct`, `post` stays empty and each block's final payload is returned beside
+    /// its term instead (and its `size` and `crc` describe that payload).
+    fn compress_terms<'a>(
+        &self,
+        sorted: &'a [(String, TermPostings)],
+        compressed_positions: bool,
+        direct: bool,
+    ) -> io::Result<Compressed<'a>> {
+        // Phase 1: compress every term's blocks. `post` holds the blocks of all terms in order and
+        // `pos` the phrase positions; block offsets are relative until phase 2 places them.
+        // Terms are independent, so ranges of them compress in parallel into their own buffers,
+        // and the buffers join in term order with their blocks' offsets shifted: the same bytes
+        // as one serial pass, whatever the range size.
+        use rayon::prelude::*;
+        let (has_positions, lengths) = (self.positions, &self.lengths);
+        let range = sorted
+            .len()
+            .div_ceil(rayon::current_num_threads().max(1) * 8)
+            .max(256);
+        let parts: Vec<Compressed> = sorted
+            .par_chunks(range)
+            .map(|part| -> io::Result<Compressed> {
+                let packer = BitPacker4x::new();
+                let mut post: Vec<u8> = Vec::new();
+                let mut pos: Vec<u8> = Vec::new();
+                let mut terms: Vec<TermBlocks> = Vec::with_capacity(part.len());
+                for (term, postings) in part {
+                    let mut blocks = Vec::new();
+                    let mut payloads = Vec::new();
+                    for first in (0..postings.rows.len()).step_by(BLOCK) {
+                        let last = (first + BLOCK).min(postings.rows.len());
+                        let rows = &postings.rows[first..last];
+                        let mut deltas = [0; BLOCK];
+                        let mut frequencies = [0; BLOCK];
+                        let mut previous = rows[0];
+                        for (i, row) in rows.iter().enumerate() {
+                            deltas[i] = row - previous;
+                            previous = *row;
+                            frequencies[i] = postings.of(first + i).len() as u32;
+                        }
+                        let doc_bits = packer.num_bits(&deltas);
+                        let tf_bits = packer.num_bits(&frequencies);
+                        let mut compressed = vec![0; 2 + BLOCK * 8];
+                        compressed[0] = doc_bits;
+                        compressed[1] = tf_bits;
+                        let n = packer.compress(&deltas, &mut compressed[2..], doc_bits);
+                        let m = packer.compress(&frequencies, &mut compressed[2 + n..], tf_bits);
+                        compressed.truncate(2 + n + m);
+                        // Direct: keep each block's final payload (a short block's postings
+                        // take the compact tail encoding) instead of laying `post` out.
+                        let payload = direct.then(|| {
+                            if rows.len() < BLOCK {
+                                let postings: Vec<(u32, u32)> = rows
+                                    .iter()
+                                    .zip(&frequencies)
+                                    .map(|(&row, &tf)| (row, tf))
+                                    .collect();
+                                compact::encode_tail(&postings)
+                            } else {
+                                compressed.clone()
+                            }
+                        });
+                        let offset = post.len() as u64;
+                        if payload.is_none() {
+                            post.extend_from_slice(&compressed);
+                        }
+                        let positions_offset = pos.len() as u64;
+                        if has_positions {
+                            if compressed_positions {
+                                positions::encode((first..last).map(|i| postings.of(i)), &mut pos);
+                            } else {
+                                for i in first..last {
+                                    for &(element, position) in postings.of(i) {
+                                        put32(&mut pos, element);
+                                        put32(&mut pos, position);
+                                    }
+                                }
+                            }
+                        }
+                        let positions_size = pos.len() as u64 - positions_offset;
+                        let positions_crc = crc32fast::hash(&pos[positions_offset as usize..]);
+                        let block = BlockMeta {
+                            first: rows[0],
+                            last: *rows.last().unwrap(),
+                            count: rows.len() as u32,
+                            max_tf: *frequencies.iter().max().unwrap(),
+                            min_length: rows
+                                .iter()
+                                .map(|row| lengths[*row as usize])
+                                .min()
+                                .unwrap(),
+                            offset,
+                            size: payload.as_ref().unwrap_or(&compressed).len() as u32,
+                            crc: crc32fast::hash(payload.as_ref().unwrap_or(&compressed)),
+                            positions: positions_offset,
+                            positions_size: u32::try_from(positions_size)
+                                .map_err(|_| input("positions block too large"))?,
+                            positions_crc,
+                        };
+                        blocks.push(block);
+                        payloads.extend(payload);
+                    }
+                    terms.push((term.as_str(), blocks, payloads));
+                }
+                Ok((post, pos, terms))
+            })
+            .collect::<io::Result<_>>()?;
+        let mut post: Vec<u8> = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+        let mut pos: Vec<u8> = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+        let mut terms: Vec<TermBlocks> = Vec::with_capacity(sorted.len());
+        for (part_post, part_pos, mut part_terms) in parts {
+            let (post_base, pos_base) = (post.len() as u64, pos.len() as u64);
+            for (_, blocks, _) in &mut part_terms {
+                for block in blocks {
+                    block.offset += post_base;
+                    block.positions += pos_base;
+                }
+            }
+            post.extend_from_slice(&part_post);
+            pos.extend_from_slice(&part_pos);
+            terms.append(&mut part_terms);
+        }
+        Ok((post, pos, terms))
+    }
     /// Produce immutable dictionary-bundled bytes. Older segments remain readable
     /// during automatic upgrades. No other crate's serialization is embedded.
     pub fn finish(self) -> io::Result<Vec<u8>> {
-        bundle::bundle(self.finish_colocated_impl(true)?, true)
+        self.finish_inner(false).map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::finish`], also returning what the segment adds to the field's corpus statistics:
+    /// its documents (rows with a value), their total length, and each term's document count.
+    /// These are exactly the counts a separate pass over the same tokens would make, so the
+    /// caller need not tokenize every document a second time.
+    pub fn finish_counted(self) -> io::Result<(Vec<u8>, FieldCounts)> {
+        let (bytes, counts) = self.finish_inner(true)?;
+        Ok((bytes, counts.expect("counts were requested")))
+    }
+
+    fn finish_inner(mut self, counted: bool) -> io::Result<(Vec<u8>, Option<FieldCounts>)> {
+        // One pass: the compressed blocks go straight into the bundled layout. (The builder's
+        // intermediate colocated layout, which `bundle::bundle` once decoded, verified, and laid
+        // out again, is now only what upgrades and migration fixtures read.)
+        let sorted = self.sorted_terms();
+        let counts = counted.then(|| {
+            use rayon::prelude::*;
+            FieldCounts {
+                documents: self.lengths.iter().filter(|&&n| n > 0).count() as u64,
+                total_length: self.lengths.iter().map(|&n| u64::from(n)).sum(),
+                terms: sorted
+                    .par_iter()
+                    .map(|(term, postings)| (term.clone(), postings.rows.len() as u32))
+                    .collect(),
+            }
+        });
+        let (_, position_data, compressed) = self.compress_terms(&sorted, true, true)?;
+        let mut terms = Vec::with_capacity(compressed.len());
+        for (term, blocks, payloads) in compressed {
+            let df: u64 = blocks.iter().map(|b| u64::from(b.count)).sum();
+            if df > DF_MASK {
+                return Err(input("text segment too large"));
+            }
+            terms.push(bundle::Term {
+                text: term.as_bytes().to_vec(),
+                df: df as u32,
+                blocks,
+                payloads,
+                compact: true,
+                slim: true,
+                positions: self.positions,
+            });
+        }
+        let mut lengths = Vec::new();
+        encode_lengths(&self.lengths, &mut lengths);
+        let mut footer = Vec::with_capacity(FOOTER);
+        footer.extend_from_slice(MAGIC);
+        put32(&mut footer, VERSION_COLOCATED);
+        put32(&mut footer, u32::from(self.positions));
+        put32(&mut footer, self.lengths.len() as u32);
+        put32(&mut footer, self.tokenizer as u32);
+        put64(&mut footer, self.lengths.iter().map(|&n| n as u64).sum());
+        // The offsets, the bundle index's checksum, and the footer's own are set by the layout.
+        for _ in 0..3 {
+            put64(&mut footer, 0);
+        }
+        for crc in [crc32fast::hash(&lengths), 0, 0, 0] {
+            put32(&mut footer, crc);
+        }
+        debug_assert_eq!(footer.len(), FOOTER);
+        let bytes = subword::add(bundle::emit(
+            bundle::Parts {
+                terms,
+                position_data,
+                lengths,
+                footer,
+                has_positions: self.positions,
+            },
+            VERSION_SLIM,
+        )?)?;
+        Ok((bytes, counts))
     }
 
     /// Produce format-4 bytes solely for migration tests and measurements.
@@ -963,117 +1178,23 @@ impl SegmentBuilder {
         bundle::format_six(self.finish_colocated_impl(true)?)
     }
 
+    #[cfg(any(test, feature = "legacy-fixtures"))]
     fn finish_colocated_impl(mut self, compressed_positions: bool) -> io::Result<Vec<u8>> {
         let sorted = self.sorted_terms();
-        // Phase 1: compress every term's blocks. `post` holds the blocks of all terms in order and
-        // `pos` the phrase positions; block offsets are relative until phase 2 places them.
-        // Terms are independent, so ranges of them compress in parallel into their own buffers,
-        // and the buffers join in term order with their blocks' offsets shifted: the same bytes
-        // as one serial pass, whatever the range size.
-        use rayon::prelude::*;
-        let (has_positions, lengths) = (self.positions, &self.lengths);
-        let range = sorted
-            .len()
-            .div_ceil(rayon::current_num_threads().max(1) * 8)
-            .max(256);
-        type Compressed<'a> = (Vec<u8>, Vec<u8>, Vec<(&'a str, Vec<BlockMeta>)>);
-        let parts: Vec<Compressed> = sorted
-            .par_chunks(range)
-            .map(|part| -> io::Result<Compressed> {
-                let packer = BitPacker4x::new();
-                let mut post: Vec<u8> = Vec::new();
-                let mut pos: Vec<u8> = Vec::new();
-                let mut terms: Vec<(&str, Vec<BlockMeta>)> = Vec::with_capacity(part.len());
-                for (term, postings) in part {
-                    let mut blocks = Vec::new();
-                    for first in (0..postings.rows.len()).step_by(BLOCK) {
-                        let last = (first + BLOCK).min(postings.rows.len());
-                        let rows = &postings.rows[first..last];
-                        let mut deltas = [0; BLOCK];
-                        let mut frequencies = [0; BLOCK];
-                        let mut previous = rows[0];
-                        for (i, row) in rows.iter().enumerate() {
-                            deltas[i] = row - previous;
-                            previous = *row;
-                            frequencies[i] = postings.of(first + i).len() as u32;
-                        }
-                        let doc_bits = packer.num_bits(&deltas);
-                        let tf_bits = packer.num_bits(&frequencies);
-                        let mut compressed = vec![0; 2 + BLOCK * 8];
-                        compressed[0] = doc_bits;
-                        compressed[1] = tf_bits;
-                        let n = packer.compress(&deltas, &mut compressed[2..], doc_bits);
-                        let m = packer.compress(&frequencies, &mut compressed[2 + n..], tf_bits);
-                        compressed.truncate(2 + n + m);
-                        let offset = post.len() as u64;
-                        post.extend_from_slice(&compressed);
-                        let positions_offset = pos.len() as u64;
-                        if has_positions {
-                            if compressed_positions {
-                                positions::encode((first..last).map(|i| postings.of(i)), &mut pos);
-                            } else {
-                                for i in first..last {
-                                    for &(element, position) in postings.of(i) {
-                                        put32(&mut pos, element);
-                                        put32(&mut pos, position);
-                                    }
-                                }
-                            }
-                        }
-                        let positions_size = pos.len() as u64 - positions_offset;
-                        let positions_crc = crc32fast::hash(&pos[positions_offset as usize..]);
-                        blocks.push(BlockMeta {
-                            first: rows[0],
-                            last: *rows.last().unwrap(),
-                            count: rows.len() as u32,
-                            max_tf: *frequencies.iter().max().unwrap(),
-                            min_length: rows
-                                .iter()
-                                .map(|row| lengths[*row as usize])
-                                .min()
-                                .unwrap(),
-                            offset,
-                            size: compressed.len() as u32,
-                            crc: crc32fast::hash(&compressed),
-                            positions: positions_offset,
-                            positions_size: u32::try_from(positions_size)
-                                .map_err(|_| input("positions block too large"))?,
-                            positions_crc,
-                        });
-                    }
-                    terms.push((term.as_str(), blocks));
-                }
-                Ok((post, pos, terms))
-            })
-            .collect::<io::Result<_>>()?;
-        let mut post: Vec<u8> = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
-        let mut pos: Vec<u8> = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
-        let mut terms: Vec<(&str, Vec<BlockMeta>)> = Vec::with_capacity(sorted.len());
-        for (part_post, part_pos, mut part_terms) in parts {
-            let (post_base, pos_base) = (post.len() as u64, pos.len() as u64);
-            for (_, blocks) in &mut part_terms {
-                for block in blocks {
-                    block.offset += post_base;
-                    block.positions += pos_base;
-                }
-            }
-            post.extend_from_slice(&part_post);
-            pos.extend_from_slice(&part_pos);
-            terms.append(&mut part_terms);
-        }
+        let (post, pos, terms) = self.compress_terms(&sorted, compressed_positions, false)?;
         // Phase 2: each term's record sits immediately before its blocks, so one read returns a
         // short term's record and postings together. Phrase positions follow all postings.
         let record_size = |blocks: usize| RECORD_HEADER + BLOCK_META * blocks + 4;
         let postings_len = post.len() as u64
             + terms
                 .iter()
-                .map(|(_, b)| record_size(b.len()) as u64)
+                .map(|(_, b, _)| record_size(b.len()) as u64)
                 .sum::<u64>();
         let mut bytes = Vec::with_capacity(postings_len as usize + pos.len());
         let mut chunk_terms: Vec<(&str, u64)> = Vec::new();
         let mut chunk_data: Vec<(String, Vec<u8>)> = Vec::new();
         let mut cursor = 0usize;
-        for (term, mut blocks) in terms {
+        for (term, mut blocks, _) in terms {
             let record_offset = bytes.len() as u64;
             let df: u64 = blocks.iter().map(|b| b.count as u64).sum();
             if df > DF_MASK || record_offset >> (64 - DF_BITS) != 0 {
@@ -1200,6 +1321,7 @@ fn decode_lengths(data: &[u8], docs: usize) -> io::Result<Vec<u32>> {
     Ok(out)
 }
 
+#[cfg(any(test, feature = "legacy-fixtures"))]
 fn build_chunk(terms: &[(&str, u64)]) -> io::Result<(String, Vec<u8>)> {
     let mut builder = fst::MapBuilder::memory();
     for (term, handle) in terms {
@@ -6533,6 +6655,34 @@ mod finish_pins {
             seen, PINNED,
             "finish no longer writes the bytes v0.1.170 wrote"
         );
+    }
+
+    /// The one-pass `finish` writes the very bytes the two-step path (the builder's colocated
+    /// layout, then `bundle::bundle`'s decode and re-layout) wrote, for segments of one row, of a
+    /// partial block, of many blocks, and with terms long enough to sit outside their bundles.
+    #[test]
+    fn one_pass_finish_matches_the_colocated_then_bundled_path() {
+        for rows in [1usize, 2, 130, 3_000, 12_000] {
+            let docs = corpus(rows);
+            for positions in [true, false] {
+                let build = || {
+                    let mut builder = SegmentBuilder::new(positions);
+                    for batch in docs.chunks(300) {
+                        builder.add_documents(batch).unwrap();
+                    }
+                    builder
+                };
+                let two_step =
+                    bundle::bundle(build().finish_colocated_impl(true).unwrap(), true).unwrap();
+                let one_pass = build().finish().unwrap();
+                assert_eq!(
+                    fingerprint(&one_pass),
+                    fingerprint(&two_step),
+                    "{rows} rows, positions {positions}"
+                );
+                assert!(one_pass == two_step, "{rows} rows, positions {positions}");
+            }
+        }
     }
 
     const PINNED: [(u64, usize); 2] = [

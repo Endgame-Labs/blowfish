@@ -2,6 +2,12 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-11
+
+- **v0.1.173: text indexing 1.33 times faster with a third less CPU (PB4).** On the NQ text-only load, time to indexed fell from 33.1 to 24.9 s, CPU from 181 to 120 core-seconds, and peak RSS by 12 percent (three interleaved pairs on an `m7gd.2xlarge`); hybrid indexing is 1.16 times faster. A flush takes its text statistics from its own segment builds instead of tokenizing every document a second time, a text segment's `finish` writes the bundled layout in one pass, builds start while later documents are still being sized, and namespace metadata reuses the tail's byte count while the tail is unchanged. Segments and BM25 results are identical. Text indexing on this load is now 4.3 times faster than at v0.1.169.
+
+- **v0.1.172: peak memory 17.5 percent lower while appending and querying (FM1).** An unindexed tail row's cached BM25 analysis is one sorted term string with an offset-and-count table instead of a tree of owned strings (about 8 bytes per term plus the term, from about 130). On a warm 1M NQ namespace appending 600,000 rows under 4 hybrid clients, peak RSS fell from 15.6 to 12.8 GiB (three interleaved pairs on an `m7gd.2xlarge`), appends ran 8 percent faster, query p99 halved, and BM25 results are identical.
+
 ## 2026-12-10
 
 - **v0.1.171: Google Cloud Storage, an experimental Postgres catalog, small writes 7 to 11 times faster during upload bursts, text indexing 1.22 times faster, and a fix for a weight-sweep hang.** `gs://` buckets work natively (PR #5), and an opt-in Postgres metadata catalog serves multi-writer deployments (PR #6). A bounded read-ahead pool keeps queued uploads at the sender, so a 1 KiB write during 64 concurrent 50 MB uploads waits about 0.3 s instead of 3 s (BB1 through BB1g), with HTTP/2 windows that unread streams cannot stall and a 30 s HTTP/1.1 header and idle timeout. NQ text-only indexing went 41.2 to 33.6 s (parallel `finish`, `fast_forward` from survivors outside the write lock, a sliding build window; PB3). The first fuzzy, regex, or glob query on a large segment decodes only the trigrams it needs (2.4 times faster at 150K rows, cached entry 195 MB to under 12 MB; TG2). A multi-query weight sweep over one BM25 clause no longer hangs.

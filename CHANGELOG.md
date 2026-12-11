@@ -4,6 +4,21 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.173] - 2026-12-11
+
+### Changed
+
+- Text indexing is 1.33 times faster to indexed on the NQ text-only load (33.1 to 24.9 s on an `m7gd.2xlarge`, three interleaved pairs), with 34 percent fewer CPU-seconds (182 to 120), 12 percent lower peak RSS, and an identical 300-query result hash, row count, and logical byte count. The hybrid load is 1.16 times faster (86.8 to 75.0 s, one run each). Five changes, none of which changes a format or adds a setting:
+  - A flush takes its text statistics from the counts its segment builds return (each term's document count, the field's documents, and its total length), instead of tokenizing every document a second time (an oracle test checks them against the per-document function, through several segments and with missing, null, empty, array, and non-string values).
+  - A text segment's `finish` writes the final bundled layout in one pass. It used to build an intermediate layout, then decode, verify, and lay it out again, which was about a tenth of all CPU. The segment bytes are the ones v0.1.170 wrote (pinned), and a test compares the new path with the old one on segments of 1 to 12,000 rows, with and without positions.
+  - `build_segments` sizes documents a chunk at a time and starts each segment's build as soon as its last row is sized, instead of sizing the whole flush first (2.4 to 3.0 s of one-sided work per large flush).
+  - Namespace metadata reuses the tail's logical-byte count while the tail has not changed, instead of serializing every tail document on each call. A client that polls `metadata` to wait for indexing used to cost the server a core while it indexed.
+  - The statistics merge folds per worker instead of per chunk of documents, and the merge reads the previous statistics object while the flush is still running.
+
+  Round PB4 in [docs/benchmarks.md](docs/benchmarks.md).
+
+## [0.1.172] - 2026-12-11
+
 ### Changed
 
 - Writers wait for memory headroom. The unindexed-tail limit is the configured `max_unindexed_bytes`, lowered when the process is within reach of its memory limit: the tail may grow by a quarter of the room between the cgroup's anonymous plus shared memory and 80 percent of the memory limit (never below an eighth of the configured limit). The 429, the pacing, and the flush trigger all read it, so an append burst is paced, then refused with `Retry-After`, instead of OOM-killed. A warm 1M-row NQ namespace that takes 600,000 more rows with four hybrid clients, in a 10 GiB cgroup, was OOM-killed twice in three runs on main and now runs 3 of 3 with peak RSS 8.5 to 8.8 GiB at 94.5 percent of main's 20 GiB append rate; at 20 GiB the rate is within 1.6 percent and the limit does not engage. No new settings. A recluster spill into a memory-backed temporary directory (a tmpfs `/tmp`) still counts against the cgroup: see the limits in the docs.
@@ -1258,7 +1273,9 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.171...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.173...HEAD
+[0.1.173]: https://github.com/endgame-labs/blowfish/compare/v0.1.172...v0.1.173
+[0.1.172]: https://github.com/endgame-labs/blowfish/compare/v0.1.171...v0.1.172
 [0.1.171]: https://github.com/endgame-labs/blowfish/compare/v0.1.170...v0.1.171
 [0.1.170]: https://github.com/endgame-labs/blowfish/compare/v0.1.169...v0.1.170
 [0.1.169]: https://github.com/endgame-labs/blowfish/compare/v0.1.168...v0.1.169

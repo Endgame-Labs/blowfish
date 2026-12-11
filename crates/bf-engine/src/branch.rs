@@ -118,7 +118,9 @@ impl Engine {
                 crate::catch_up(&wal, &mut current, &self.0.store).await?;
                 continue;
             }
-            let rows = snapshot::statistics(&self.0.store, &state).await?.rows as usize;
+            let rows = snapshot::statistics(&self.0.store, &state, None)
+                .await?
+                .rows as usize;
             return Ok(Source {
                 state,
                 rows,
