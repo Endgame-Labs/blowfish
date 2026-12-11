@@ -37452,3 +37452,58 @@ PB3's prototype missed its 1.3 times bar but was better on every axis, so it shi
 | PB3c 2 | 34.3 s | 180 | 5,135 MB |
 
 Means 41.2 s and 33.6 s: **1.22 times**, above PB3's 1.17 times, with 2 percent less CPU. Peak RSS is level here (PB3 measured 13 percent lower); this measurement samples the server's `VmHWM`, so I do not claim the memory saving. The hybrid load was not repeated, so its 1.13 times is PB3's. The instance, key pair, security group, and volumes were deleted and verified.
+
+## Round PB4: the next ingest bite after PB3 (NQ text-only 1.33 times faster to indexed, hybrid 1.16 times, 34 percent fewer CPU-seconds)
+
+**Question.** With PB3c's windowed builds and parallel `finish` on main, NQ text-only indexes in about 33 s on 8 cores. Where does the rest go, and do the next one or two leads reach 1.2 times faster to indexed, with at most 10 percent more peak RSS and identical segments and results?
+
+**Setup.** One `m7gd.2xlarge` (8 Graviton3 cores, 30 GB, local NVMe; on-demand, about 1.7 hours, about 1 dollar), Ubuntu 24.04, release builds on the instance with separate source trees and checked binary mtimes. `bench/h5/load_text.py` (2,681,468 rows, title and text BM25, popularity) against a release server on a local file store, one server at a time, interleaved. "Indexed" is `GET /v1/namespaces/nq/metadata` reading `up-to-date`, polled every 0.5 s (the same as PB3). CPU and peak RSS are sampled from `/proc` every second. Stage times are the `BF_TRACE_STAGES` lines.
+
+**Profile of main.**
+- The load is three or four flushes in a row (flush 1 about 3 s, flush 2 about 8 s, flush 3 about 12 s, and a short tail flush), and 8 cores average about 5.7 busy during the builds.
+- **Sizing came before every build.** A flush sized every document (JSON, counted) and cut all its segments before the first build started: 0.5, 2.4, and 3.0 s, while the statistics job tokenized the same documents on the same pool.
+- **The statistics job tokenized every document a second time** (tokens, a per-document sort and dedup of strings, a hash map per chunk of 256 documents, and one merge per chunk), 3.5 to 4.2 s of wall time per large flush on the whole pool, and about a third of the CPU the load used after the write path.
+- **The `bundle` transcode** (decode every term, verify checksums, rebuild FSTs, lay everything out again) was about 11 percent of CPU samples, and the part of each segment build that stayed on few cores.
+- **Metadata polling cost a core.** `metadata` serialized every tail document to count its logical bytes (24 percent of CPU samples in a perf profile). Polling every 5 s instead of every 0.5 s was worth about 2 s (34.2 s against 32.0 and 31.8 s), so the poll that waits for indexing was slowing indexing.
+- `fast_forward_retiring` still took about 1.2 s under the write lock after flush 2 (rebuilding three maps from a million survivors, one after the other). A 1.3 s idle gap before flush 3 is the bulk-load wait (`tail_waits`), a policy, so I left it.
+
+**Changes.** No format change, no setting, no constant.
+1. **Statistics from the builds** (`finish_counted`). A text segment's builder already holds every term's document count, the rows with a value, and the total length, so a flush gets the field's statistics from its segments' builds. The statistics job now counts only rows and bytes. A test compares the result with the per-document oracle through four segments, with missing, null, empty, array, and non-string values and a field no document has.
+2. **One-pass `finish`.** Phase 1 (compress blocks) now keeps each block's final payload (the compact tail encoding for a short block) and hands the terms to `bundle::emit`, which is the old layout code split out of `bundle_as`. The colocated layout and the decode survive only for upgrades and migration fixtures. The v0.1.170 byte pins hold, and a new test compares the one-pass bytes with the two-step bytes for 1, 2, 130, 3,000, and 12,000 rows, with and without positions.
+3. **Builds start while sizing continues.** `build_segments` sizes a chunk (a sixteenth of a segment) at a time, cuts segments with the same rule, and starts each build when its segment is cut. `run_windowed` takes a feed and polls the running builds between chunks. Two new tests check that builds start before the feed ends and that order and the window bound still hold.
+4. **Cached tail bytes.** `metadata` keeps the tail's byte count against the tail map it counted (`ptr_eq`, so any write, publication, or catch-up recounts), and an index pass forgets it after publishing.
+5. **Folded statistics merge, parallel overlay rebuild.** `adjust_batch` folds per worker, and `fast_forward_retiring` rebuilds the three maps with `rayon::join`.
+
+**Identical results.** The 300 NQ test queries, each a two-field `Sum` of BM25 on `title` and `text` (limit 20), hash to the same digest on main and PB4 (`1b6e4ac20971901b`), and the row count (2,681,468) and `approx_logical_bytes` (1,462,279,325) match. The flush boundaries differ from run to run with timing, so segments are compared by the pins and tests above, not file by file.
+
+**Three interleaved pairs (main M, PB4 F), NQ text-only.**
+
+| Run | Indexed | CPU-s | Peak RSS |
+|---|---:|---:|---:|
+| M1 | 34.0 s | 179 | 5,157 MB |
+| F1 | 25.2 s | 118 | 4,322 MB |
+| M2 | 32.1 s | 177 | 5,146 MB |
+| F2 | 23.9 s | 116 | 4,875 MB |
+| M3 | 33.1 s | 188 | 5,065 MB |
+| F3 | 25.6 s | 125 | 4,274 MB |
+
+Means: indexed 33.1 and 24.9 s, **1.33 times**; CPU 181 and 120 s (34 percent less); peak RSS 5,123 and 4,490 MB (12 percent lower). Hybrid (vectors plus text), once each: 86.8 and 75.0 s (1.16 times), 478 and 416 CPU-s, 3,643 and 3,604 MB.
+
+**Where it came from** (one or two runs each at 0.5 s polling, so about 1 s of noise in each row; main ran 31.7 to 34.2 s in nine runs):
+
+| Build | Indexed |
+|---|---:|
+| main | about 33 s |
+| builds start while sizing | 32.1 and 33.3 s (no change: the flush is CPU-bound, so the overlap fills no idle core) |
+| and cached tail bytes | 32.4 and 32.8 s |
+| and one-pass `finish` | 31.3 and 28.7 s |
+| and folded merge, parallel overlay rebuild | 28.9 and 28.5 s |
+| and statistics from the builds | 25.2, 23.9, and 25.6 s |
+
+Change 3 alone did nothing here, and I keep it because the first build now starts after one chunk of sizing instead of after all of it, and it is what lets the build window stay full once the statistics pass is gone. Change 4 mostly matters for a client that polls `metadata` while the server indexes (this harness does, every 0.5 s); a harness that polls every 5 s would not see it.
+
+**Leads not taken.** Overlapping one flush's sizing with the previous flush's builds: sizing is now chunked inside a flush, and the gap between flushes is policy. Block-streaming multipart uploads: uploads were not on the critical path in these runs. Retaining postings for byte-identical text: not measured, and the load has no repeated rows. A shared token stream and a SIMD tokenizer: the second tokenization pass is gone, so the remaining one is the builder's own. `BF_BUILD_CONCURRENCY=3` still gains about 0.8 s on 8 cores, but each build holds a whole segment (about 30 KB a row with 1,024-dimension vectors), so I did not change the derived default.
+
+**Still left.** The tail flush and the 0.3 to 1.3 s between passes (the 250 ms tick and the bulk-load wait), about 1.2 s of idle cores while a flush's last segments finish, and the load phase sharing the 8 cores with the Python client.
+
+The instance, key pair, and security group were deleted, and no volume tagged `Project=blowfish` remains.
