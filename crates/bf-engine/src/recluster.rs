@@ -413,31 +413,6 @@ impl Engine {
                 bf_vector::prepare_vector(&crate::vector_locator::decode(dtype, buf), metric)
             }
         };
-        // Asks the kernel to start reading a row's page now, so a batch's random reads overlap
-        // each other instead of waiting one at a time (a spill the page cache cannot hold is
-        // read at one device round trip per row).
-        let warm_row = {
-            let spill = spill.clone();
-            let spill_offsets = spill_offsets.clone();
-            move |g: u32| {
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::fd::AsRawFd;
-                    // SAFETY: the descriptor is open for the file's life, and the call only
-                    // advises; a failure leaves the ordinary read to fetch the page.
-                    unsafe {
-                        libc::posix_fadvise(
-                            spill.as_raw_fd(),
-                            (u64::from(spill_offsets[g as usize]) * width as u64) as libc::off_t,
-                            width as libc::off_t,
-                            libc::POSIX_FADV_WILLNEED,
-                        );
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = (&spill, &spill_offsets, g);
-            }
-        };
         let reused = match &target.coarse {
             Some((file, rows)) => {
                 Some((read_coarse(store, file, dims).await?, file.clone(), *rows))
@@ -534,18 +509,14 @@ impl Engine {
             opts.cluster_rows
         };
         let jobs: Vec<SlabJob> = {
-            let (present, read_row, warm_row) =
-                (present.clone(), read_row.clone(), warm_row.clone());
+            let (present, read_row) = (present.clone(), read_row.clone());
             // A delta's few rows go in as few slabs as memory allows.
             let pack = target.kind == Kind::Delta;
             let stop = self.0.stop.clone();
             on_pool(move || {
                 let jobs = assign_leaves(
                     &present,
-                    &RowSource {
-                        read: &read_row,
-                        warm: &warm_row,
-                    },
+                    &read_row,
                     &coarse,
                     cell_rows,
                     cluster_rows,
@@ -907,22 +878,6 @@ struct SlabJob {
     assignment: Vec<usize>,
 }
 
-/// How a build reads vectors from the spill: one row's vector, and a hint to the kernel that rows
-/// are wanted soon (see `Phase`'s batches), so a batch's random reads overlap each other.
-struct RowSource<'a> {
-    read: &'a (dyn Fn(u32, &mut Vec<u8>) -> Vec<f32> + Sync),
-    warm: &'a (dyn Fn(u32) + Sync),
-}
-
-/// A source with no read-ahead hint, for tests.
-#[cfg(test)]
-fn no_warm<'a>(read: &'a (dyn Fn(u32, &mut Vec<u8>) -> Vec<f32> + Sync)) -> RowSource<'a> {
-    RowSource {
-        read,
-        warm: &|_| {},
-    }
-}
-
 /// A cell's leaf groups: their centers, and each group's leaves (global leaf numbers).
 type LeafGroups = (Vec<Vec<f32>>, Vec<Vec<u32>>);
 
@@ -1111,16 +1066,12 @@ fn leaf_neighbors(
 /// in cache. `leaf_of` is updated in place.
 fn reassign_nearby(
     present: &[u32],
-    source: &RowSource,
+    read_row: &(dyn Fn(u32, &mut Vec<u8>) -> Vec<f32> + Sync),
     leaves: &[Vec<f32>],
     neighbors: &[Vec<u32>],
     leaf_of: &mut [u32],
     stopping: &(dyn Fn() -> bool + Sync),
 ) -> Option<usize> {
-    let RowSource {
-        read: read_row,
-        warm,
-    } = *source;
     let mut by_leaf: Vec<Vec<u32>> = vec![Vec::new(); leaves.len()];
     for (p, l) in leaf_of.iter().enumerate() {
         by_leaf[*l as usize].push(p as u32);
@@ -1140,7 +1091,6 @@ fn reassign_nearby(
         if stopping() {
             return None;
         }
-        rows.iter().for_each(|p| warm(present[*p as usize]));
         let vectors: Vec<Vec<f32>> = rows
             .iter()
             .map(|p| read_row(present[*p as usize], buf))
@@ -1180,17 +1130,13 @@ fn reassign_nearby(
 
 fn assign_leaves(
     present: &[u32],
-    source: &RowSource,
+    read_row: &(dyn Fn(u32, &mut Vec<u8>) -> Vec<f32> + Sync),
     coarse: &[Vec<f32>],
     cell_rows: Vec<Vec<u32>>,
     cluster_rows: usize,
     max: usize,
     stopping: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<SlabJob>> {
-    let RowSource {
-        read: read_row,
-        warm,
-    } = *source;
     #[cfg(test)]
     experiment::capture(present, read_row, coarse, &cell_rows, cluster_rows, max);
     let distance = bf_vector::squared_distance;
@@ -1221,14 +1167,8 @@ fn assign_leaves(
             }
             picks.truncate(n);
             let sample: Vec<Vec<f32>> = picks
-                .par_chunks(ROW_LARGE)
-                .map_init(Vec::new, |buf, chunk| {
-                    chunk.iter().for_each(|g| warm(*g));
-                    chunk.iter().map(|g| read_row(*g, buf)).collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .flatten()
+                .par_iter()
+                .map_init(Vec::new, |buf, g| read_row(*g, buf))
                 .collect();
             let refs: Vec<&[f32]> = sample.iter().map(|v| v.as_slice()).collect();
             // Leaves are grouped under about sqrt(k) centers for the assignment below. A large
@@ -1408,7 +1348,6 @@ fn assign_leaves(
                         return None;
                     }
                     let cells = near_cells_cache.get();
-                    rows.iter().for_each(|g| warm(*g));
                     Some(
                         rows.iter()
                             .enumerate()
@@ -1431,7 +1370,6 @@ fn assign_leaves(
                     if stopping() {
                         return None;
                     }
-                    rows.iter().for_each(|g| warm(*g));
                     Some(
                         rows.iter()
                             .map(|g| nearest(&read_row(*g, buf), None).0)
@@ -1565,7 +1503,6 @@ fn assign_leaves(
             (false, _) => elastic::Phase::new(order.len(), ROW_BATCH, ROW_LARGE),
         };
         let ordered = phase.map_chunks(&order, Vec::new, |buf, _, batch| {
-            batch.iter().for_each(|i| warm(present[*i as usize]));
             let blocks: Vec<_> = batch
                 .chunks(ASSIGN_BLOCK)
                 .map(|block| route(buf, block))
@@ -1677,7 +1614,6 @@ fn assign_leaves(
                     return old.clone();
                 }
                 let mut sum = vec![0f64; dims];
-                rows.iter().for_each(|g| warm(*g));
                 for g in rows {
                     for (s, x) in sum.iter_mut().zip(read_row(*g, buf)) {
                         *s += f64::from(x);
@@ -1695,7 +1631,7 @@ fn assign_leaves(
         let lists = leaf_neighbors(&leaves, coarse, &ranges, REASSIGN_NEIGHBORS);
         drop(stage);
         let _stage = Stage::new("leaf_reassignment");
-        let moved = reassign_nearby(present, source, &leaves, &lists, &mut leaf_of, stopping)?;
+        let moved = reassign_nearby(present, read_row, &leaves, &lists, &mut leaf_of, stopping)?;
         tracing::info!(
             moved,
             rows = present.len(),
@@ -2133,27 +2069,14 @@ mod second_pass_tests {
         let read = |g: u32, _: &mut Vec<u8>| rows[g as usize].clone();
         let neighbors = vec![vec![0, 1], vec![1, 0], vec![2, 1]];
         let mut leaf_of = vec![0, 0, 0];
-        let moved = reassign_nearby(
-            &present,
-            &no_warm(&read),
-            &leaves,
-            &neighbors,
-            &mut leaf_of,
-            &|| false,
-        )
+        let moved = reassign_nearby(&present, &read, &leaves, &neighbors, &mut leaf_of, &|| {
+            false
+        })
         .unwrap();
         assert_eq!(moved, 1);
         assert_eq!(leaf_of, vec![0, 1, 0]);
         assert!(
-            reassign_nearby(
-                &present,
-                &no_warm(&read),
-                &leaves,
-                &neighbors,
-                &mut leaf_of,
-                &|| true
-            )
-            .is_none()
+            reassign_nearby(&present, &read, &leaves, &neighbors, &mut leaf_of, &|| true).is_none()
         );
     }
 }
@@ -2229,7 +2152,7 @@ mod helper_tests {
         }
         assign_leaves(
             &present,
-            &no_warm(&read),
+            &read,
             &centers,
             cells,
             cluster_rows,
@@ -2283,14 +2206,10 @@ mod helper_tests {
             let mut leaf_of: Vec<u32> = (0..vectors.len())
                 .map(|i| (i % leaves.len()) as u32)
                 .collect();
-            let moved = reassign_nearby(
-                &present,
-                &no_warm(&read),
-                &leaves,
-                &neighbors,
-                &mut leaf_of,
-                &|| false,
-            );
+            let moved =
+                reassign_nearby(&present, &read, &leaves, &neighbors, &mut leaf_of, &|| {
+                    false
+                });
             (moved, leaf_of)
         });
     }
@@ -2315,7 +2234,7 @@ mod helper_tests {
                 let (slot, _isolated) = elastic::tests::isolate(spare + 8);
                 let moved = reassign_nearby(
                     &present,
-                    &no_warm(&read),
+                    &read,
                     &leaves,
                     &neighbors,
                     &mut leaf_of,
