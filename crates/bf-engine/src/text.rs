@@ -866,11 +866,16 @@ fn adjust_summary(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The per-document function the batched update replaced, kept as the oracle.
-    fn adjust_reference(stats: &mut NamespaceStats, doc: &Document, schema: &Schema, add: bool) {
+    pub(crate) fn adjust_reference(
+        stats: &mut NamespaceStats,
+        doc: &Document,
+        schema: &Schema,
+        add: bool,
+    ) {
         for (name, cfg) in schema {
             let Some(params) = cfg.text_config() else {
                 continue;

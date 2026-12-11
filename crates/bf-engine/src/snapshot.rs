@@ -1869,32 +1869,41 @@ async fn for_writes_inner(
 /// Counting them serializes every tail document, and a client waiting for indexing polls
 /// metadata about as often as the tail's owner would like to build segments: one core went to
 /// recounting an unchanged tail on every poll (a tenth of the NQ text load's CPU). The count is
-/// reused while the tail map is the very same one (`ptr_eq`: any write, publication, or catch-up
-/// produces another root), so it can never be stale. The remembered map pins the tail it
-/// counted, so an index pass forgets it ([`TailBytes::clear`]) once it has published.
+/// reused while the tail's identity (`TailKey`: creation time, WAL sequence, checkpoint, and
+/// row count; every write, publication, and catch-up changes one of them) is unchanged. Only the
+/// key and the byte count are stored, never the map, so a retired tail is freed as soon as its
+/// last snapshot goes.
 #[derive(Default)]
-pub(crate) struct TailBytes(std::sync::Mutex<Option<(TailDocs, u64)>>);
-type TailDocs = imbl::OrdMap<bf_types::Id, std::sync::Arc<Document>>;
+pub(crate) struct TailBytes(std::sync::Mutex<Option<(TailKey, u64)>>);
+type TailKey = (chrono::DateTime<chrono::Utc>, u64, u64, u64, usize);
 
 impl TailBytes {
-    fn bytes(&self, docs: &TailDocs) -> u64 {
+    fn bytes(&self, state: &NamespaceState) -> u64 {
         let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (
+            state.created_at,
+            state.seq,
+            state.indexed_through,
+            state.manifest_seq,
+            state.docs.len(),
+        );
         if let Some((counted, bytes)) = lock().as_ref()
-            && counted.ptr_eq(docs)
+            && *counted == key
         {
             return *bytes;
         }
-        let bytes = docs
+        let bytes = state
+            .docs
             .values()
             .map(|d| crate::indexer::json_size(&**d).expect("document serializes"))
             .sum();
-        *lock() = Some((docs.clone(), bytes));
+        *lock() = Some((key, bytes));
         bytes
     }
 
-    /// Forget the remembered tail (it may hold documents a publication has just retired).
-    pub(crate) fn clear(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(test)]
+    pub(crate) fn cached_key(&self) -> Option<TailKey> {
+        self.0.lock().unwrap().as_ref().map(|(k, _)| *k)
     }
 }
 
@@ -1925,7 +1934,7 @@ async fn statistics_inner(
     }
     stats.rows += state.docs.len() as u64;
     stats.logical_bytes += match tail {
-        Some(tail) => tail.bytes(&state.docs),
+        Some(tail) => tail.bytes(state),
         None => state
             .docs
             .values()

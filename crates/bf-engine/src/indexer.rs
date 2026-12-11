@@ -902,7 +902,7 @@ fn adjust_rows<D: std::borrow::Borrow<bf_types::Document>>(
     let rows = docs.len() as u64;
     let bytes: u64 = docs
         .par_iter()
-        .map(|d| serde_json::to_vec(d).expect("document serializes").len() as u64)
+        .map(|d| json_size(d).expect("document serializes"))
         .sum();
     if add {
         stats.rows += rows;
@@ -1454,18 +1454,29 @@ impl Engine {
             let removed_text = std::mem::take(&mut removed_stats.text);
             let previous_for_merge = previous_text.clone();
             let text_merge = async {
-                let mut tail_stats = match stats_job {
-                    Some(job) => {
-                        let mut stats = job.await.map_err(segment::index_error)?;
-                        // The text counts are complete once every flush segment is built.
-                        flushed_rx
-                            .await
-                            .map_err(|_| ApiError::new(500, "flush did not finish"))?;
-                        counts.apply(&mut stats);
-                        Some(stats)
+                // The previous statistics object is read while the flush builds, not after it.
+                let prefetch = async {
+                    match previous_for_merge.as_ref().filter(|_| external) {
+                        Some(previous) => Some(segment::read_whole_uncached(store, previous).await),
+                        None => None,
                     }
-                    None => None,
                 };
+                let counted = async {
+                    match stats_job {
+                        Some(job) => {
+                            let mut stats = job.await.map_err(segment::index_error)?;
+                            // The text counts are complete once every flush segment is built.
+                            flushed_rx
+                                .await
+                                .map_err(|_| ApiError::new(500, "flush did not finish"))?;
+                            counts.apply(&mut stats);
+                            Ok::<_, ApiError>(Some(stats))
+                        }
+                        None => Ok(None),
+                    }
+                };
+                let (tail_stats, old) = futures::future::join(counted, prefetch).await;
+                let mut tail_stats = tail_stats?;
                 if !external {
                     return Ok::<_, ApiError>((tail_stats, None));
                 }
@@ -1479,7 +1490,7 @@ impl Engine {
                 let previous = previous_for_merge
                     .as_ref()
                     .expect("external statistics object");
-                let old = segment::read_whole_uncached(store, previous).await?;
+                let old = old.expect("external statistics object")?;
                 let index = previous.stats_index.clone().expect("chunked statistics");
                 let (bytes, index) = tokio::task::spawn_blocking(move || {
                     crate::text::merge_text_stats(&old, &index, &added_text, &removed_text)
@@ -1656,7 +1667,6 @@ impl Engine {
         }
         drop(current);
         drop(retired);
-        handle.tail_json.clear();
         self.retire_capped_view(&wal, &handle.state.load());
         crate::ann::stage(t0, "idx done");
         Ok(true)

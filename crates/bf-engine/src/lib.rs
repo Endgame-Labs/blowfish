@@ -446,27 +446,16 @@ impl NamespaceState {
             .collect();
         let docs = std::mem::take(&mut self.docs);
         let shadowed = std::mem::take(&mut self.shadowed);
-        // The three maps are independent, so they rebuild side by side.
-        let (new_docs, (new_shadowed, new_marks)) = rayon::join(
-            || {
-                survivors
-                    .iter()
-                    .filter_map(|(id, _)| docs.get(id).map(|doc| (id.clone(), doc.clone())))
-                    .collect()
-            },
-            || {
-                rayon::join(
-                    || {
-                        survivors
-                            .iter()
-                            .filter(|(id, _)| shadowed.contains(id))
-                            .map(|(id, _)| id.clone())
-                            .collect()
-                    },
-                    || survivors.iter().cloned().collect(),
-                )
-            },
-        );
+        let new_docs = survivors
+            .iter()
+            .filter_map(|(id, _)| docs.get(id).map(|doc| (id.clone(), doc.clone())))
+            .collect();
+        let new_shadowed = survivors
+            .iter()
+            .filter(|(id, _)| shadowed.contains(id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let new_marks = survivors.iter().cloned().collect();
         self.docs = new_docs;
         self.shadowed = new_shadowed;
         let marks = std::mem::replace(&mut self.marks, new_marks);
