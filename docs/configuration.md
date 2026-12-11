@@ -112,6 +112,7 @@ memory limit (host RAM, or the cgroup limit when lower):
 | Unindexed WAL tail (write backpressure) | limit / 8, 128 MiB to 2 GB | `engine.max_unindexed_bytes`, `--max-unindexed-bytes`, `BLOWFISH_MAX_UNINDEXED_BYTES`, `BF_MAX_UNINDEXED_BYTES` |
 | Block cache in memory | limit / 4, up to 8 GiB | `storage.cache.memory_bytes`, `--cache-memory-bytes`, `BLOWFISH_CACHE_MEMORY_BYTES` |
 | In-flight namespace writes | A separate reserve sized by `max_unindexed_bytes`, based on decoded input and estimated parsing and commit memory | none |
+| Memory headroom for the tail | The tail limit is lowered to the tail plus a quarter of the room under 80 percent of the memory limit (cgroup anonymous plus shared memory counts as used), never below an eighth of `max_unindexed_bytes` | none |
 | Where writes start to be paced to the indexer's drain rate (each commit group waits up to 2 s as the tail fills toward the limit) | half of `max_unindexed_bytes` | none |
 | Tail bytes at which a bulk load flushes | three quarters of `max_unindexed_bytes` | `BF_BULK_FLUSH_BYTES` |
 | Segments a bulk load accumulates before compaction runs while writes arrive | 1,024 | `BF_DEFER_COMPACTION_SEGMENTS` |

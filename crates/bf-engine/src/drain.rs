@@ -52,7 +52,7 @@ pub(crate) fn record(bytes: u64, elapsed: Duration) {
 
 /// The process may use this share of its memory limit before writers wait: the rest is for the
 /// allocator's fragmentation, a segment build that starts after the check, and the page cache.
-const CEILING_PERCENT: u64 = 85;
+const CEILING_PERCENT: u64 = 80;
 /// Bytes of memory one logical byte of unindexed tail costs while it waits for its flush: the
 /// resident rows and their analysis, plus the snapshot and build working set of the pass that
 /// flushes them. Measured on a 10 GiB cgroup (FM2): a tail capped at 1.25 GiB logical grew the
@@ -66,7 +66,7 @@ const TAIL_AMPLIFICATION: u64 = 4;
 /// `max_unindexed` whenever the allocator keeps no statistics. Every user of the limit (the
 /// 429, the pacing, and the flush trigger) reads this one function.
 pub(crate) fn tail_limit(max_unindexed: u64, tail_bytes: u64) -> u64 {
-    let Some(used) = bf_alloc::allocated_bytes() else {
+    let Some(used) = bf_alloc::committed_bytes() else {
         return max_unindexed;
     };
     limit_at(
@@ -149,12 +149,12 @@ mod tests {
     #[test]
     fn tail_limit_follows_the_room_under_the_ceiling() {
         const M: u64 = 1 << 20;
-        // A 10,000 MiB limit has an 8,500 MiB ceiling; the configured tail limit is 1,280 MiB.
+        // A 10,000 MiB limit has an 8,000 MiB ceiling; the configured tail limit is 1,280 MiB.
         let (max, mem) = (1280 * M, 10_000 * M);
         // Plenty of room: the configured limit.
         assert_eq!(limit_at(max, 0, 2_000 * M, mem), max);
-        // 6,500 MiB used leaves 2,000 MiB, which holds 500 MiB more tail.
-        assert_eq!(limit_at(max, 100 * M, 6_500 * M, mem), 600 * M);
+        // 6,000 MiB used leaves 2,000 MiB, which holds 500 MiB more tail.
+        assert_eq!(limit_at(max, 100 * M, 6_000 * M, mem), 600 * M);
         // At the ceiling the limit is the tail itself (writers are refused), never below the floor.
         assert_eq!(limit_at(max, 400 * M, 9_000 * M, mem), 400 * M);
         assert_eq!(limit_at(max, 0, 9_000 * M, mem), max / 8);

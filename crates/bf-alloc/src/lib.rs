@@ -196,9 +196,12 @@ pub fn stats() -> Option<Stats> {
     imp::stats()
 }
 
-/// Bytes the allocator has handed out right now (`allocated`), read at most every 100 ms: cheap
-/// enough to consult on every write. `None` where the allocator keeps no statistics.
-pub fn allocated_bytes() -> Option<u64> {
+/// Memory the kernel will not take back from this process under pressure, read at most every
+/// 100 ms (cheap enough to consult on every write): the cgroup's anonymous pages plus its
+/// shared-memory pages (a memory-backed temporary directory counts), which is what the
+/// out-of-memory killer weighs. Page cache is left out, since reclaim frees it. Without a cgroup
+/// it is the allocator's `allocated` bytes, and `None` where neither is available.
+pub fn committed_bytes() -> Option<u64> {
     static AT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
     static VALUE: AtomicU64 = AtomicU64::new(0);
     let now = now_ms();
@@ -206,10 +209,26 @@ pub fn allocated_bytes() -> Option<u64> {
     if at != u64::MAX && now.saturating_sub(at) < 100 {
         return Some(VALUE.load(Ordering::Relaxed));
     }
-    let allocated = stats()?.allocated;
-    VALUE.store(allocated, Ordering::Relaxed);
+    let used = cgroup_unreclaimable_bytes().or_else(|| stats().map(|s| s.allocated))?;
+    VALUE.store(used, Ordering::Relaxed);
     AT_MS.store(now, Ordering::Release);
-    Some(allocated)
+    Some(used)
+}
+
+fn cgroup_unreclaimable_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("{}/memory.stat", own_cgroup_dir()?)).ok()?;
+        let field = |name: &str| {
+            stat.lines().find_map(|l| {
+                let (k, v) = l.split_once(' ')?;
+                (k == name).then(|| v.trim().parse::<u64>().ok())?
+            })
+        };
+        Some(field("anon")?.saturating_add(field("shmem").unwrap_or(0)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// Mirror the statistics into the `metrics` gauges `blowfish_alloc_bytes{kind}`.
@@ -358,22 +377,33 @@ fn host_memory_bytes() -> Option<u64> {
     Some(kb.saturating_mul(1024))
 }
 
+/// This process's cgroup (v2) directory.
+fn own_cgroup_dir() -> Option<String> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    Some(format!("/sys/fs/cgroup{}", path.trim_end()))
+}
+
 fn cgroup_limit_bytes() -> Option<u64> {
-    let own = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("0::").map(str::to_string))
-        })
-        .and_then(|path| {
-            std::fs::read_to_string(format!("/sys/fs/cgroup{}/memory.max", path.trim_end())).ok()
-        });
+    let own =
+        own_cgroup_dir().and_then(|dir| std::fs::read_to_string(format!("{dir}/memory.max")).ok());
     own.or_else(|| std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 #[cfg(test)]
 mod memory_tests {
+    /// With jemalloc's statistics or a cgroup, the committed figure exists and is not absurd.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn committed_bytes_counts_live_memory() {
+        let held = vec![1u8; 64 << 20];
+        let used = super::committed_bytes().expect("linux reads memory.stat or the allocator");
+        assert!(used >= 1 << 20, "{used}");
+        assert!(used < (1 << 44), "{used}");
+        std::hint::black_box(&held);
+    }
+
     #[test]
     fn memory_limit_reads_the_host() {
         let limit = super::memory_limit_bytes();
