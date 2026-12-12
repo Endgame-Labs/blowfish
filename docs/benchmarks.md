@@ -38757,6 +38757,16 @@ are byte-identical to main's again. Tests: the norm limit itself (rows of 1e16 p
 at an offset of 100,000 being refused.
 
 
+## Round WG1c: far tiers keep their own frame, and a refused stitch is not retried
+
+Follow-ups to Round WG1b.
+
+- **Per-tier refusal.** WG1b refused the whole stitch when one delta's codes would coarsen more than 2 times in the hub's frame, so one far delta un-stitched every delta. Now only that delta is set apart. It keeps its own codes, and its re-coded copy in the hub's frame is used only to find its bridges and one-bit codes, then dropped. The walk codes the query in that delta's frame as well. A frame scores `d/2 - |q - c|/2` (half the squared distance, less half the query's squared distance to the frame's center), so the walk adds `|q - c|/2` back for every tier and compares true half squared distances. Shifting by the difference of two frames' constants was tried first, and it failed on a tier 100,000 units away: the sums sat near 1e11, where f32 cannot tell the near tier's rows apart (1 of 86 own rows found). With the constants added back, the same test finds at least 95 percent of both the near tier's rows and the far tier's. When no delta keeps its own frame, scores are unchanged.
+- **Refusals are remembered.** A stitch that fails for a reason that will not change (different rotations, a row past the norm limit in the hub's frame) is stored per member set (the hub and delta entries, held weakly), logged once at info, counted in `blowfish_warm_graph_stitch_refused_total`, and never rebuilt. A cancelled build is not a refusal and is retried.
+- **Peak estimate.** The re-coding wrote a `(Vec<i8>, f32, f32, f32)` per row and kept `ratios` and the final codes beside it. It now writes into the final flat arrays, and the estimate adds only the per-row ratio (4 bytes) and one f64 row per thread. `tests/graph_peak.rs` measures a Euclidean stitch at 256 dimensions: retained 1.15 MB against 2.37 MB reserved, peak 1.17 MB against a modeled 1.35 MB, which is within the test's 0.8 bound.
+- **Rotation guard.** `Codes` carries its rotation seed (`ROTATION_SEED`, 42), and re-coding refuses graphs whose seeds differ.
+- **Round WG1d: a cancellation latch.** The parallel workers skipped rows while `cancelled()` was true and left zeros, and the final check read the flag again; the engine's flag includes `overcommitted()`, which can fall back, so a stitch with zero rows could be installed. A latch (`Latch`, first `true` wins) now sets in the workers and the final check reads it, in the re-coding, `binary::mean`, `Bits::with_mean`, and the bridge loop. A test cancels once, at one poll, across the whole stitch (every poll of a 40-point sample, including the last three), and at each site directly; all err as interrupted. Also: `schedule` checks the refusal memo before it spawns; an own-frame tier's query rotation is built once per stitch; the size-limit refusal fires only for a tier that is not coarse enough to keep its own frame (the own-frame branch is tested first), and the docs say so; and the refusal tests now check what they say (reordered set is the same plan, a replaced member is not, a hard failure is remembered and counted once, a cancelled one is not). The advisor lead (the SQ8 row's own norm in the Euclidean walk) was skipped.
+
 ## Round TW3: faster tail scoring, and the analysis charge corrected (ships: about 3 times a tail query, 1.5 times live p50)
 
 **Verdict: ships.** After TW2 a 300,000-row-tail BM25 query was 330 to 410 ms. Profiling it (`BF_TRACE_STAGES=1` on TW1's `tw1_ceiling`) put the tail in three places:
@@ -38833,6 +38843,46 @@ Every case is under the 3 percent stop line, so I made no code change. The conte
 
 Neon's second half: segment sizing does not serialize to measure. The only serialize-to-count path is `adjust` in `indexer.rs`, which sums `serde_json::to_vec(doc).len()` into `logical_bytes`. Deriving that length without serializing would have to match serde's float and escape formatting byte for byte, so it is not the simple change the brief asked for, and I left it.
 
+
+## Round TW4: share the tail gather per snapshot (ships: about 2 times a static tail query, 1.5 times live p50)
+
+**Verdict: ships.** After TW3, `gather` was 44 to 50 ms of a 100 to 110 ms query on a 300,000-row tail: every query walked `state.docs` and looked each row up in the analysis cache (a hash of the pointer and the configuration string, an `Arc` clone, and a clock-cache touch per row) to build `PreparedTail`, though the tail changes only on writes.
+
+**Design (the smallest that removes it).** `TailTextStats` keeps, beside TW2's counts, the last prepared tail and the row map it was made from (`prepared`):
+- Same snapshot (`OrdMap::ptr_eq`): the query gets the shared `Arc<PreparedTail>` and gathers nothing.
+- Another snapshot: `Analyzer::extend` diffs the two maps (`imbl` skips shared nodes) and builds the new row vector from the old one. Appends past the old last id copy the vector and analyze only the new rows; any other change merges the old vector with the diff in id order. Only added and replaced rows are analyzed (the cache already holds them, since TW2's sync analyzed the same rows). More changes than rows, a new schema, or no base: gather from scratch.
+- Nothing waits (TW2b's rule): the lock is held to copy two handles out and to put the result back, never while analyzing. Two queries on different snapshots each build their own, and the later one's is kept. A drain (`clear`) and an epoch bump keep a stale build from being put back; writes that outnumber the rows drop it, as they drop TW2's index.
+- Memory: the rows are `Weak<Analysis>` (8 bytes a row, 2.4 MB for 300,000), so the analysis cache alone decides what stays resident and what is charged. An evicted analysis leaves a dead entry, and the reader falls back to the cache (and so to analyzing the row) exactly as before. The retained row map shares its nodes with the live one. The Neon lead (1,024-row chunks) was not needed: copying the vector is a few milliseconds.
+- Not done: the scoring loop still collects `state.docs.iter()` per query (a serial walk). It is the next candidate if this one matters.
+
+**Scores.** The prepared tail holds the same rows in the same places as a gathered one: `an_extended_tail_matches_a_gathered_one` runs 200 rounds of appends, mid-map inserts, replaces, and deletes and checks every position by pointer; `a_large_tail_scored_in_chunks_matches_reference` and the randomized reference tests pass unchanged.
+
+### Results (release, local, `memory://`, shared 8-vCPU VM at load average 12 to 19; base is main at `d51f82a0`; alternating pairs)
+
+Static 300,000-row tail (`tw1_ceiling`, four terms), whole query:
+
+| Pair | One reader, base / branch ms | Four readers, per batch, base / branch ms |
+|---|---:|---:|
+| 1 | 142 / 67 | 636 / 247 |
+| 2 | 134 / 77 | 568 / 272 |
+| 3 | 110 / 62 | 415 / 201 |
+| 4 | 101 / 46 | 425 / 209 |
+
+Medians: one reader 122 to 65 ms (**1.9 times**; bar 1.25), four readers 496 to 228 ms (**2.2 times**).
+
+Live (`tw2_live`, 150,000 rows preloaded, 20 s of 1,000-row appends, 4 BM25 clients), five pairs (the branch served more queries and appended more rows in the same 20 s, so its RSS is for a slightly larger tail):
+
+| Pair | p50 / p90 ms, base | p50 / p90 ms, branch | Peak RSS MB, base | branch |
+|---|---|---|---:|---:|
+| 1 | 200 / 380 | 133 / 335 | 1,166 | 1,191 |
+| 2 | 193 / 373 | 128 / 346 | 1,130 | 1,196 |
+| 3 | 247 / 432 | 191 / 443 | 1,088 | 1,092 |
+| 4 | 202 / 367 | 124 / 320 | 1,117 | 1,162 |
+| 5 | 205 / 368 | 134 / 375 | 1,099 | 1,151 |
+
+Medians: p50 202 to 133 ms (**1.5 times**; bar: not worse), p90 373 to 346 ms, peak RSS 1,117 to 1,162 MB (+4 percent; bar 5, with 4 to 10 percent more rows appended on the branch).
+
+Unbounded thrash (a cache with no room): the shared rows are dead, so each query analyzes each row once in scoring, as it did once in `gather` before; no worse.
 ## Round PD1: a glob or regex over a filterable string is matched once per distinct value, and trigrams are built from integer keys (ships; 200,000 rows, and 40,000 passages)
 
 **Question.** A filterable string attribute already has a value dictionary in `filter.bfx` (each distinct value and a bitmap of its rows). Can a glob or regex run once per distinct value and union those bitmaps, instead of verifying every candidate row's text, with the same rows? And can the trigram builder stop allocating a `String` per window?

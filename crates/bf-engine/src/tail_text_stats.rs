@@ -56,6 +56,15 @@ struct Slot {
     /// Bumped by [`TailTextStats::clear`], so a sync that began before a drain does not put its
     /// stale index back.
     epoch: u64,
+    /// The prepared tail of the latest snapshot a query asked about, for the next to extend.
+    rows: Option<Rows>,
+}
+
+/// A prepared tail and the row map it was made from.
+#[derive(Clone)]
+struct Rows {
+    docs: imbl::OrdMap<Id, Arc<Document>>,
+    tail: Arc<PreparedTail>,
 }
 
 impl Slot {
@@ -187,12 +196,51 @@ impl TailTextStats {
         {
             slot.index = None;
         }
+        if slot
+            .rows
+            .as_ref()
+            .is_some_and(|rows| seen > rows.docs.len() as u64)
+        {
+            slot.rows = None;
+        }
+    }
+
+    /// The prepared tail of `docs`: shared as it is when the last query asked about this very
+    /// snapshot, extended by diff from the last one's otherwise, and gathered from scratch only
+    /// when there is nothing to extend. Nothing waits: the lock is held to copy two handles out
+    /// and to put the result back, never while analyzing, so two queries on different snapshots
+    /// each build their own (the later one's is kept) rather than queue.
+    pub(crate) fn prepared(
+        &self,
+        analyzer: &Analyzer,
+        docs: &imbl::OrdMap<Id, Arc<Document>>,
+    ) -> Arc<PreparedTail> {
+        let (base, epoch) = {
+            let slot = self.slot();
+            (slot.rows.clone(), slot.epoch)
+        };
+        let tail = match base {
+            Some(base) if base.docs.ptr_eq(docs) && base.tail.key() == analyzer.key() => {
+                return base.tail;
+            }
+            Some(base) => Arc::new(analyzer.extend(&base.tail, &base.docs, docs)),
+            None => Arc::new(analyzer.gather(docs)),
+        };
+        let mut slot = self.slot();
+        if slot.epoch == epoch {
+            slot.rows = Some(Rows {
+                docs: docs.clone(),
+                tail: tail.clone(),
+            });
+        }
+        tail
     }
 
     /// Forget the counted tail (a publication has drained it), including one a sync has out.
     pub(crate) fn clear(&self) {
         let mut slot = self.slot();
         slot.index = None;
+        slot.rows = None;
         slot.epoch += 1;
     }
 
@@ -217,7 +265,7 @@ impl TailTextStats {
             self.writes.store(0, Ordering::Relaxed);
             if slot.building {
                 drop(slot);
-                walk(rows, terms, stats);
+                walk(analyzer, docs, rows, terms, stats);
                 return;
             }
             slot.building = true;
@@ -265,8 +313,15 @@ impl Drop for Building<'_> {
 
 /// The counts of `rows` for `terms` alone, by walking every row (what each query did before the
 /// index existed).
-fn walk(rows: &PreparedTail, terms: &QueryTerms, stats: &mut NamespaceStats) {
-    for analysis in rows.rows.iter() {
+fn walk(
+    analyzer: &Analyzer,
+    docs: &imbl::OrdMap<Id, Arc<Document>>,
+    rows: &PreparedTail,
+    terms: &QueryTerms,
+    stats: &mut NamespaceStats,
+) {
+    for (index, doc) in docs.values().enumerate() {
+        let analysis = rows.get(index, doc).unwrap_or_else(|| analyzer.tail(doc));
         for (name, document) in &analysis.fields {
             let field = stats.text.entry(name.clone()).or_default();
             field.documents += 1;
@@ -726,7 +781,11 @@ mod tests {
         }
         let analyzer = Analyzer::new(&schema);
         let prepared = analyzer.gather(&docs);
-        let analysis: u64 = prepared.rows.iter().map(|a| a.bytes()).sum();
+        let analysis: u64 = analyzer
+            .analyze_all(&docs.values().collect::<Vec<_>>())
+            .iter()
+            .map(|a| a.bytes())
+            .sum();
         let slot = TailTextStats::default();
         let mut stats = NamespaceStats::default();
         let started = std::time::Instant::now();

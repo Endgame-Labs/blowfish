@@ -14,13 +14,14 @@ pub(super) fn mean(
 ) -> crate::Result<Vec<f32>> {
     let dims = codes.dims;
     let n = codes.scales.len();
+    let latch = super::Latch::new();
     let sums = codes
         .values
         .par_chunks(dims * 4096)
         .zip(codes.scales.par_chunks(4096))
         .map(|(rows, scales)| {
             let mut sum = vec![0f64; dims];
-            if cancelled() {
+            if latch.poll(cancelled) {
                 return sum;
             }
             for (row, &scale) in rows.chunks_exact(dims).zip(scales) {
@@ -37,7 +38,7 @@ pub(super) fn mean(
                 a
             },
         );
-    super::check(cancelled)?;
+    latch.check(cancelled)?;
     Ok(sums.iter().map(|s| (s / n as f64) as f32).collect())
 }
 
@@ -121,6 +122,7 @@ impl Bits {
         let dims = codes.dims;
         let per = dims.div_ceil(64);
         let n = codes.scales.len();
+        let latch = super::Latch::new();
         let mut words = vec![0u64; n * per];
         super::quant::advise_huge(words.as_ptr(), words.len());
         words
@@ -128,7 +130,7 @@ impl Bits {
             .zip(codes.values.par_chunks(dims))
             .zip(codes.scales.par_iter())
             .for_each(|((out, row), &scale)| {
-                if cancelled() {
+                if latch.poll(cancelled) {
                     return;
                 }
                 for (i, (&x, &m)) in row.iter().zip(mean).enumerate() {
@@ -137,7 +139,7 @@ impl Bits {
                     }
                 }
             });
-        super::check(cancelled)?;
+        latch.check(cancelled)?;
         let center = if codes.euclidean() {
             mean.to_vec()
         } else {
@@ -374,6 +376,7 @@ mod tests {
             scales: Vec::new(),
             energy: Vec::new(),
             center: Vec::new(),
+            rotation_seed: super::super::quant::ROTATION_SEED,
             dot: super::super::quant::dot_kernel(),
         };
         for row in &rows {
