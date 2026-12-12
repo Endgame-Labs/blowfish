@@ -39214,7 +39214,7 @@ results. Not measured: cold S3 (the bound above is counted in round trips on a d
 | 4-bit affine (520) | 0.9735 | 0.9837 | 0.9874 | 0.9908 | 0.9934 | 0.9962 |
 | Top-256 sparse (388) | 0.9572 | 0.9681 | 0.9725 | 0.9795 | 0.9836 | 0.9857 |
 
-Evaluations a query are the same to within 1 percent in every arm (for example 2,054 SQ8, 2,056 symmetric, 2,057 affine at `ef` 80). On 192 easier queries the top-384 sparse arm trailed SQ8 by 0.005 to 0.02 until `ef` 240. **4-bit passes on NQ**: 0.0000 to 0.0017 either way at every `ef`, so the same `ef` serves. Clipping the scale at 3 standard deviations changed nothing worth a knob. **Sparse fails on NQ**: 0.014 to 0.018 behind at every `ef` from 40 to 160, and 0.0105 behind at 240, a plateau, so no `ef` within 1.2 times recovers it.
+Evaluations a query are the same to within 1 percent in every arm (for example 2,054 SQ8, 2,056 symmetric, 2,057 affine at `ef` 80). **4-bit passes on NQ**: 0.0000 to 0.0017 either way at every `ef`, so the same `ef` serves. Clipping the scale at 3 standard deviations changed nothing worth a knob. **Sparse fails on NQ**: 0.010 to 0.015 behind at every `ef` from 40 to 240, a plateau, so no `ef` within 1.2 times recovers it.
 
 **SIFT1M, recall@10 by `ef`.**
 
