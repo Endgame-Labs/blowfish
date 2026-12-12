@@ -39195,3 +39195,43 @@ mixed integer and string IDs (writes are refused), so the mixed-ID guard in the 
 **Local numbers after IE1b** (same 200,000-row probe, release, cold ms / requests / warm ms): glob 1 in 10 10.6 / 25 / 1.4; regex 1 in
 10 8.0 / 25 / 0.5; glob 1 in 10,000 8.8 / 43 / 0.8; regex 1 in 10,000 12.7 / 43 / 0.6; absent 2.9 to 6.1 / 11 / 0.2. They hold the IE1
 results. Not measured: cold S3 (the bound above is counted in round trips on a delayed store instead).
+
+## Round Q4C: 4-bit and magnitude-sparse graph codes (kill: 4-bit matches SQ8 on 1,024-d NQ but loses 0.004 to 0.04 recall on 128-d SIFT, and SIFT's graph cannot shrink 35 percent by its codes at all; nothing ships)
+
+**Question.** The warm graph's walk is memory-bound (IL1), and SQ4 showed the SQ8 codes' best 20 rows already hold the exact top 10. So can the codes shrink to 4 bits a coordinate (512 B a row at 1,024-d), or to each row's top 256 rotated coordinates by magnitude (a 128 B bitmask, 256 B of values, and a scale: about 388 B), with recall unchanged after the exact rerank? The bar was graph memory at least 35 percent smaller, with recall within 0.002 at an `ef` at most 1.2 times today's, on both NQ and SIFT.
+
+**Method (offline, this VM, release build; the harness was a temporary ignored test in `bf-vector` and is not kept).** The production graph is built unchanged (`HotGraphBuilder`, SQ8 scoring in the build, 8 threads), then walked with `Scratch::search_with` and each scorer in turn: the same graph, entry rule, beam, and rerank pool (the best 30 by code score, exact rerank, top 10). A scorer changes only how a row is scored against the SQ8-coded query, so this isolates the walk. A graph that is also built with the candidate codes is not measured, because no scorer reached the bar. A check against the production `candidates_with_norms` gave the same recall as the SQ8 arm (0.9858 against 0.9859 at `ef` 80 on 1,000 NQ queries).
+
+- **NQ 500K** (the first 499,999 finite rows of the v0.1.19 fixture, 1,024-d cosine f16, 1,000 queries, exact top 10 over those rows), and **SIFT1M** (128-d Euclidean f32, all 1,000,000 rows, 200 queries).
+- 4-bit arms: symmetric with the scale at the row's largest magnitude (`q4 sym maxabs`), symmetric with the scale clipped at 3, 2.5, or 2 standard deviations, and affine (16 levels between the row's minimum and maximum, a per-row scale and offset). Sparse arms: the top 128, 256, or 384 of 1,024 coordinates by magnitude (an eighth, a quarter, and three eighths of the row), values coded at the kept maximum.
+
+**NQ 500K, recall@10 by `ef` (1,000 queries; with 10,000 answers a gap of 0.002 is 20 of them, so differences under about 0.003 are noise).**
+
+| Codes (bytes a row, codes only) | ef 40 | 60 | 80 | 120 | 160 | 240 |
+|---|---:|---:|---:|---:|---:|---:|
+| SQ8 (1,028) | 0.9725 | 0.9815 | 0.9858 | 0.9913 | 0.9940 | 0.9962 |
+| 4-bit symmetric (520) | 0.9708 | 0.9801 | 0.9865 | 0.9906 | 0.9925 | 0.9962 |
+| 4-bit affine (520) | 0.9735 | 0.9837 | 0.9874 | 0.9908 | 0.9934 | 0.9962 |
+| Top-256 sparse (388) | 0.9572 | 0.9681 | 0.9725 | 0.9795 | 0.9836 | 0.9857 |
+
+Evaluations a query are the same to within 1 percent in every arm (for example 2,054 SQ8, 2,056 symmetric, 2,057 affine at `ef` 80). On 192 easier queries the top-384 sparse arm trailed SQ8 by 0.005 to 0.02 until `ef` 240. **4-bit passes on NQ**: 0.0000 to 0.0017 either way at every `ef`, so the same `ef` serves. Clipping the scale at 3 standard deviations changed nothing worth a knob. **Sparse fails on NQ**: 0.014 to 0.018 behind at every `ef` from 40 to 160, and 0.0105 behind at 240, a plateau, so no `ef` within 1.2 times recovers it.
+
+**SIFT1M, recall@10 by `ef`.**
+
+| Codes (bytes a row) | ef 120 | 240 | 480 |
+|---|---:|---:|---:|
+| SQ8 (132), rerank pool 30 | 0.9625 | 0.9860 | 0.9955 |
+| 4-bit affine (72), pool 30 | 0.9260 | 0.9475 | 0.9555 |
+| 4-bit symmetric (72), pool 30 | 0.8905 | 0.9165 | 0.9245 |
+| SQ8 (132), pool 100 | 0.9585 | 0.9865 | 0.9955 |
+| 4-bit affine (72), pool 100 | 0.9540 | 0.9820 | 0.9915 |
+
+**4-bit fails on SIFT.** With the rerank pool of 30, recall plateaus at 0.9555 (affine) or 0.9245 (symmetric): at 128 coordinates the 16 levels leave the true neighbors outside the best 30 however long the walk runs. Widening the pool to 100 (3.3 times the exact rerank reads per query) brings it to 0.9915, still 0.004 under SQ8 at `ef` 480 and 0.0045 under at `ef` 240 (0.9820 against 0.9865), so the bar of 0.002 at 1.2 times `ef` is missed even then. Sparse at 128-d (top 16, 32, or 48 coordinates) reaches only 0.14, 0.46, and 0.71, as expected (the stated candidate is a high-dimensional one).
+
+**The memory bar cannot be met on SIFT by any code format.** Measured resident graph bytes a row (`resident_bytes`, this build): **1,369 on NQ** and **365 on SIFT**. On NQ, 4-bit saves 512 B a row: 857 B, **37.4 percent smaller**, so the bar is met there. On SIFT the codes are 128 of 365 B, so 4-bit saves 64 B (301 B, **17.5 percent**), and even free codes would save only 35.1 percent. The rest is adjacency (192 B), the one-bit codes (16 B), the row and node tables, and the norm and energy.
+
+**Scoring cost (not measured; counted from the kernels).** The SQ8 walk does 64 `SDOT`s and 128 vector loads for a 1,024-d row. A 4-bit row needs per 32 coordinates one load of the row, a shift, and two arithmetic shifts to sign-extend the two nibbles, then two `SDOT`s against two query loads: about 8 instructions for 32 coordinates, 256 for the row, 1.3 times SQ8's 192 but over half the bytes, the trade that a memory-bound walk (IPC 0.75 to 0.9) would take. Sparse needs a gather of the query at 256 positions a row, which NEON has no instruction for, so it was never going to be faster, and its recall already fails. These counts would only matter had the format survived.
+
+**Verdict: killed.** Neither candidate keeps recall within 0.002 at an `ef` at most 1.2 times today's on both datasets. Sparse fails on both. 4-bit passes on 1,024-d NQ (and shrinks its graph 37.4 percent) but fails on 128-d SIFT (recall 0.0045 to 0.04 lower, and the 35 percent graph bar is out of reach there for any code format). One way per thing rules out a 4-bit format used only above some width. Nothing in the tree changes, no setting is added, and no SPEC change is needed.
+
+**Left for Kyle.** A width-dependent format (4-bit codes when the padded dimension is at least 512, say, and SQ8 below) would take 37 percent off NQ-shaped graphs at equal recall by this measurement. It adds a second code path to the build, the walk, the stitched frames (WG1b, WG1c), the one-bit screen, and the reservation, and the throughput gain is unmeasured: no server, local, or EC2 run was made, because the format failed the bar before that step. If a high-dimensional-only win is worth two paths, say so and I will build it. Not tried: a graph built with 4-bit scoring, products with a per-block scale (SQ4 found block scales cut the error by 18 to 32 percent), and 5 or 6 bits for low dimensions.
