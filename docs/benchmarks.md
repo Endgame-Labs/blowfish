@@ -38818,3 +38818,17 @@ The 150,000-row run was cut short by the time box; the 40,000-row figures settle
 Cost: building the trigram file for 40,000 passages of about 3,000 distinct words took 8.6 to 9.3 s with the change and 8.7 to 10.2 s without (shared VM, noisy), and 9,398,315 bytes against 9,642,134. Optimizing every bitmap, short ones included, added about 20 percent to the build (11.1 to 13.5 s), which is why the 16-row floor exists and gives the same bytes. `trigram_scale` at 20,000 rows gives the same instructions per query on every query shape with and without the change (for example common filter 98 against 98 million, fold-iglob 203 against 203 million).
 
 Reading: a test (`run_containers_read_back`) writes run-optimized and run-free files from id-ordered rows and decodes both through the current reader to equal maps. The reader code is untouched, so v0.1.177 and v0.1.178 read the new files as they are.
+
+## Round ZC1: reusing zstd contexts (no change shipped: context churn is under 1 percent)
+
+Question: does creating a zstd compression or decompression context per 256-row block (`zstd::bulk::compress` and `decompress` in `segment.rs`) cost enough to justify thread-local `Compressor` and `Decompressor` objects? The new example `crates/bf-engine/examples/zc1_ctx.rs` compresses and decompresses about 40,000 rows of generated Zipf-distributed JSON text (level 3, 256 rows a block), one-shot against one reused context, and counts user-space instructions with the Linux PMU counter. Output bytes were asserted identical in every run.
+
+| Row size | Block (raw) | Compress, instructions saved | Decompress, instructions saved |
+|---|---|---|---|
+| 100 words (NQ-like passage) | 176 KB | 0.02 percent | 0.03 percent |
+| 8 words | 15 KB | 0.14 percent | 0.40 percent |
+| 1 word (extreme) | 2 KB | 0.84 percent | 1.26 percent |
+
+Every case is under the 3 percent stop line, so I made no code change. The context is allocated once per block, and a block's compression or decompression work dwarfs it. Wall-time deltas at the small sizes (a millisecond total, one pass) were noise, not a signal. The other `zstd::` call sites are the WAL (one call per write batch, not per block) and tests or examples, so none is hot enough to matter either.
+
+Neon's second half: segment sizing does not serialize to measure. The only serialize-to-count path is `adjust` in `indexer.rs`, which sums `serde_json::to_vec(doc).len()` into `logical_bytes`. Deriving that length without serializing would have to match serde's float and escape formatting byte for byte, so it is not the simple change the brief asked for, and I left it.
