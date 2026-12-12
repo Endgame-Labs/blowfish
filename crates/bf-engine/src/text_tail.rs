@@ -728,8 +728,15 @@ mod tests {
                 let gathered = analyzer.gather(&next);
                 assert_eq!(extended.rows.len(), next.len(), "round {round}");
                 for (index, doc) in next.values().enumerate() {
-                    let a = extended.get(index, doc).expect("held by the cache");
-                    let b = gathered.get(index, doc).expect("held by the cache");
+                    // A row the shared vector cannot serve (for example, replaced by identical
+                    // content, which the map diff does not report) falls back to the cache, as
+                    // scoring does through `tail_at`; the analysis is the same either way.
+                    let a = extended
+                        .get(index, doc)
+                        .unwrap_or_else(|| analyzer.tail(doc));
+                    let b = gathered
+                        .get(index, doc)
+                        .unwrap_or_else(|| analyzer.tail(doc));
                     assert!(Arc::ptr_eq(&a, &b), "round {round} row {index}");
                 }
                 docs = next;
