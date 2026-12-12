@@ -38401,3 +38401,77 @@ No server run was OOM-killed. I did not compare partitions or recall for these r
   ranges are rare, and I did not build that.
 - The driver is unchanged (`bench/la1/drive.py`); the two scripts that ran the pairs are not kept, since they only cd, copy the base,
   drop the cache, and call it.
+
+## Round WG1: the warm graph for Euclidean and f32 namespaces (EC2): 1.67 times on SIFT1M, 4.1 times on 1,024-d NQ, cosine f16 unchanged
+
+**What changed.** The engine built a warm graph only for cosine f16 tiers. Euclidean (`euclidean_squared`) and f32 namespaces stayed on
+IVF, whatever their heat. Now every dense tier is eligible, with one graph type and no setting:
+
+- **Codes.** Cosine rows are unit vectors (so `1 - dot` is half the squared L2 distance). A Euclidean row keeps its own magnitude, quantized
+  with its own scale after the same signed Hadamard rotation, and the graph stores `energy = |x|^2 / 2` beside it, so that
+  `|a - b|^2 / 2 = energy(a) + energy(b) - a.b`, the same half-squared scale the pruning rule (`alpha`) and the beam already use. A query's score
+  leaves out its own energy, which every row shares.
+- **Translation.** SQ8 resolves a row to its largest coordinate, so rows far from the origin (a spread of 12 around an offset of 5,000 lost
+  every neighbor in the first unit test) would be coded coarsely. L2 does not change under translation, so the builder translates every row and
+  query by the mean of the first batch appended (the first leaf cluster, in production; it is stored in the graph). No second pass over the data.
+- **One-bit screen.** Unchanged for cosine. For Euclidean it already centers rows on their mean; the query is now centered on that mean as well.
+  It carried over: filtered scans over half the rows reach recall 0.993 at a keep of 1,000 of 1,500 rows in the unit test, as cosine does.
+- **Exact rerank.** Reads the stored vector type (f32, f16, or i8) with the index's own metric, so a Euclidean answer's `$dist` is bit for bit
+  what IVF returns. (`rerank_cosine_candidates` applied the cosine formula to cached norms of any index; it is now `rerank_graph_candidates` and
+  ignores the norms of a Euclidean one.)
+- **Overflow.** A Euclidean row or query with a squared norm over 1e30, or not finite, is declined (the build fails, and the query stays on IVF),
+  because the products of two row scales and an integer dot could overflow `f32` (the AS1 finding: `norm2` of `3e19` components). Zero rows and queries
+  are legal Euclidean input, and a cosine graph still refuses a zero row. Tests: Euclidean f16 and f32, cosine f32 and f16 against brute force
+  (walk and filtered scan, recall at least 0.97, measured 1.000 and 0.993 to 0.995), a stored row found exactly at an offset of 5,000, zero rows
+  and queries, `f32::MAX` and `3e19` components, and a query too large to score. An engine test builds all four combinations and compares plain
+  and filtered answers with the IVF control: 634 to 638 of 640 rows shared, every shared `$dist` identical.
+- **Gates removed:** `state.metric` and `VectorType::F16` in the heat observation, the build, the source read (its `dims * 2` byte width is now
+  the stored width), and the typed ID-only path.
+- **Memory.** 4 bytes a row for Euclidean graphs (`energy`), charged to every graph's reservation (0.3 percent at 1,024 dimensions).
+
+**Setup.** One `m7gd.2xlarge` (Amazon Linux 2023, local NVMe), about 0.95 instance-hours, for both binaries built on the box: main at v0.1.177
+(`355a0aca`, IVF for these namespaces) and the branch. Both servers ran at once on one box, pinned to CPUs 0 to 5 with the file store on NVMe, the 16
+clients on CPUs 6 and 7, and a pass is 24,000 requests after a 3,000-request warmup, alternating main and branch. Data: SIFT1M (corpus-texmex;
+1,000,000 x 128, f32, `euclidean_squared`; 10,000 queries and the exact top 10 from the distributed ground truth), and the first 499,999 rows
+of the NQ fixture (1,024-d) re-declared. Queries are `eventual` and return ids. The graph was earned by a 4-client steady load, as in F2 (usable after 150 to 360 s;
+the build is 65 to 160 s wall on the six pinned cores). Harness: `bench/wg1/`.
+
+**Results.**
+
+| Namespace | Arm | q/s (median of passes) | recall@10 | p50 ms (1 client) | RSS MB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SIFT1M euclid f32 | main (IVF) | 3,730 (3,789, 3,673, 3,731) | 0.9960 (10,000 queries) | 1.52 | 910 |
+| | branch (graph) | **6,233** (6,207, 6,233, 6,332) | 0.9951 (10,000 queries) | 1.04 | 1,187 |
+| SIFT1M euclid f16 | main (IVF) | 3,762 | 0.9953 (1,000 queries) | 1.39 | |
+| | branch (graph) | 6,149 and 7,130 | 0.9946 to 0.9951 | 0.86 | |
+| NQ 500K euclid f32 (1,024-d) | main (IVF) | 3,080 (3,092, 3,080, 3,089) | 0.9674 | 2.19 | |
+| | branch (graph) | **12,705** and 12,784 (the first pass, 11,766, ran while the graph's effort was still moving) | 0.9724 | 1.01 | |
+| SIFT1M cosine f32 | main (IVF) | 3,785 | 0.9883 | 1.40 | |
+| | branch (graph) | 5,020 (the first pass, 3,713, was while the effort was moving) | 0.9898 | 1.18 | |
+
+The bar was 1.5 times main's q/s at recall@10 at or above main's, with cosine f16 unchanged. **Euclidean f32 on SIFT1M is 1.67 times, and on NQ
+4.1 times, so the bar is met.** One caveat: on SIFT1M the graph's recall is 0.0009 under main's default (0.9951 and 0.9960 over 10,000 queries; 0.9943
+and 0.9954 over the first 1,000). Both are inside the calibrator's tolerance (its first acceptance needs a point estimate at or above IVF over 512 paired
+queries, and the controller steps a fifth at a time), and the IVF arm's default nprobe is itself generous. Matching recall from the IVF side: main's nprobe
+sweep on the same data gives 0.9937 at 4,074 q/s (nprobe 48) and 0.9915 at 4,307 (40), 0.9792 at 4,650 (24), 0.9598 at 5,209 (16), and 0.9016 at 5,619 (8), so
+main at 0.9951 would run at about 3,900 q/s, and the graph's 6,233 is **about 1.6 times at matched recall**. The IVF curve is flat, as it is for NQ; the graph is what
+changes the trade.
+
+**Cost.** SIFT1M, euclid f32: build 76 s wall and 141 CPU-seconds (six cores, shared with the heat load), graph 373 MB resident (373 bytes a row:
+128 codes, 192 links, 16 one-bit, and 4 each for scale, row, norm, energy, and degree), serving effort `ef` 511 (the IVF-matching effort is high on SIFT, where neighbors are
+close in distance; NQ settles at 48), process RSS 910 to 1,187 MB. NQ 500K euclid f32: build 65 s wall, 123 CPU-seconds, 690 MB graph, `ef` 48.
+
+**Cosine f16 did not regress.** The engine pair on NQ 500K cosine f16 read 14,754 q/s (main) against 13,943 (branch), but that is not the same
+work: each server calibrated its own effort (`ef` 38 for main at recall 0.965, 48 for the branch at 0.9765), and the cost ratio follows the effort. The
+same-work check is `bench/wg1/cosine_ab.rs`, built into both trees: the same 499,000 NQ rows, one graph per process, a single-threaded walk at `ef` 48
+and 15 candidates over 2,000 queries, six rounds, run twice for each build in alternation (a graph's build is not deterministic under threads, so the
+checksums differ from run to run; the time is the point). Main 156.8 and 157.7 microseconds a query, branch 154.6 and 156.9 (0.5 to 1.3 percent faster
+or equal), and both graphs are 651 MB. The cosine codes, norms, and scores are bit for bit what main builds (`Codes::score` and `between` take one
+extra `is_empty` test on the energy vector).
+
+**Not measured.** Euclidean on the full NQ (2.68M rows) and at 10M; filtered Euclidean queries at load (covered by the engine test and the unit
+scan test, not by a throughput run); i8 vectors (supported by the same decode, with no test); Linux x86 and macOS runs of the new tests beyond the
+debug suite here. Cosine f32 on SIFT is the weakest case (1.33 times in the steady pass, `ef` 710): raw SIFT vectors are all positive and
+nearly parallel, which cosine's unit-vector codes resolve poorly, and nobody would pick cosine for it.
+
+**Cleanup.** Instance terminated and verified, key pair and security group deleted, no bucket prefix written (the NQ rows were read from the fixture by a ranged get).

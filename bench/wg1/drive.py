@@ -137,7 +137,8 @@ def main():
     p.add_argument("--total", type=int, default=24000); p.add_argument("--clients", type=int, default=16)
     p.add_argument("--cpus", default="6,7"); p.add_argument("--tag", default=""); p.add_argument("--pid", type=int)
     p.add_argument("--minutes", type=float, default=20)
-    p.add_argument("cmd", choices=["load", "heat", "measure", "status"])
+    p.add_argument("--recall-queries", type=int, default=1000)
+    p.add_argument("cmd", choices=["load", "heat", "measure", "status", "recall"])
     a = p.parse_args()
     cpus = {int(x) for x in a.cpus.split(",") if x}
     if a.cmd == "load":
@@ -167,7 +168,9 @@ def main():
         stop.set()
         return print("usable" if ready_at else "never usable", round(time.monotonic() - t0))
     os.sched_setaffinity(0, cpus)
-    rec = recall(a, q, truth)
+    if a.cmd == "recall":
+        return print(json.dumps({"tag": a.tag, "queries": a.recall_queries, "recall10": recall(a, q, truth, a.recall_queries)}))
+    rec = recall(a, q, truth, a.recall_queries)
     qps(a, q, 3000, a.clients, cpus)
     qs = [qps(a, q, a.total, a.clients, cpus) for _ in range(a.passes)]
     h, lat = Http(a.url), []
@@ -175,7 +178,7 @@ def main():
         t = time.monotonic(); h.call("POST", f"/v2/namespaces/{a.namespace}/query", qbody(q[j % len(q)], a.namespace))
         lat.append((time.monotonic() - t) * 1000)
     st = status(a)
-    row = {"tag": a.tag, "recall10": rec, "recall10_after": recall(a, q, truth), "qps": qs, "qps_median": statistics.median(qs),
+    row = {"tag": a.tag, "recall10": rec, "recall10_after": recall(a, q, truth, a.recall_queries), "qps": qs, "qps_median": statistics.median(qs),
            "p50_ms": round(float(np.percentile(lat, 50)), 2), "p99_ms": round(float(np.percentile(lat, 99)), 2),
            "answered": st.get("answered"), "graphs": len(st.get("graphs", [])),
            "rss_mb": rss_mb(a.pid) if a.pid else None}
