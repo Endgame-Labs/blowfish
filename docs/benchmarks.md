@@ -38818,3 +38818,44 @@ The 150,000-row run was cut short by the time box; the 40,000-row figures settle
 Cost: building the trigram file for 40,000 passages of about 3,000 distinct words took 8.6 to 9.3 s with the change and 8.7 to 10.2 s without (shared VM, noisy), and 9,398,315 bytes against 9,642,134. Optimizing every bitmap, short ones included, added about 20 percent to the build (11.1 to 13.5 s), which is why the 16-row floor exists and gives the same bytes. `trigram_scale` at 20,000 rows gives the same instructions per query on every query shape with and without the change (for example common filter 98 against 98 million, fold-iglob 203 against 203 million).
 
 Reading: a test (`run_containers_read_back`) writes run-optimized and run-free files from id-ordered rows and decodes both through the current reader to equal maps. The reader code is untouched, so v0.1.177 and v0.1.178 read the new files as they are.
+
+
+## Round TW4: share the tail gather per snapshot (ships: about 2 times a static tail query, 1.5 times live p50)
+
+**Verdict: ships.** After TW3, `gather` was 44 to 50 ms of a 100 to 110 ms query on a 300,000-row tail: every query walked `state.docs` and looked each row up in the analysis cache (a hash of the pointer and the configuration string, an `Arc` clone, and a clock-cache touch per row) to build `PreparedTail`, though the tail changes only on writes.
+
+**Design (the smallest that removes it).** `TailTextStats` keeps, beside TW2's counts, the last prepared tail and the row map it was made from (`prepared`):
+- Same snapshot (`OrdMap::ptr_eq`): the query gets the shared `Arc<PreparedTail>` and gathers nothing.
+- Another snapshot: `Analyzer::extend` diffs the two maps (`imbl` skips shared nodes) and builds the new row vector from the old one. Appends past the old last id copy the vector and analyze only the new rows; any other change merges the old vector with the diff in id order. Only added and replaced rows are analyzed (the cache already holds them, since TW2's sync analyzed the same rows). More changes than rows, a new schema, or no base: gather from scratch.
+- Nothing waits (TW2b's rule): the lock is held to copy two handles out and to put the result back, never while analyzing. Two queries on different snapshots each build their own, and the later one's is kept. A drain (`clear`) and an epoch bump keep a stale build from being put back; writes that outnumber the rows drop it, as they drop TW2's index.
+- Memory: the rows are `Weak<Analysis>` (8 bytes a row, 2.4 MB for 300,000), so the analysis cache alone decides what stays resident and what is charged. An evicted analysis leaves a dead entry, and the reader falls back to the cache (and so to analyzing the row) exactly as before. The retained row map shares its nodes with the live one. The Neon lead (1,024-row chunks) was not needed: copying the vector is a few milliseconds.
+- Not done: the scoring loop still collects `state.docs.iter()` per query (a serial walk). It is the next candidate if this one matters.
+
+**Scores.** The prepared tail holds the same rows in the same places as a gathered one: `an_extended_tail_matches_a_gathered_one` runs 200 rounds of appends, mid-map inserts, replaces, and deletes and checks every position by pointer; `a_large_tail_scored_in_chunks_matches_reference` and the randomized reference tests pass unchanged.
+
+### Results (release, local, `memory://`, shared 8-vCPU VM at load average 12 to 19; base is main at `d51f82a0`; alternating pairs)
+
+Static 300,000-row tail (`tw1_ceiling`, four terms), whole query:
+
+| Pair | One reader, base / branch ms | Four readers, per batch, base / branch ms |
+|---|---:|---:|
+| 1 | 142 / 67 | 636 / 247 |
+| 2 | 134 / 77 | 568 / 272 |
+| 3 | 110 / 62 | 415 / 201 |
+| 4 | 101 / 46 | 425 / 209 |
+
+Medians: one reader 122 to 65 ms (**1.9 times**; bar 1.25), four readers 496 to 228 ms (**2.2 times**).
+
+Live (`tw2_live`, 150,000 rows preloaded, 20 s of 1,000-row appends, 4 BM25 clients), five pairs (the branch served more queries and appended more rows in the same 20 s, so its RSS is for a slightly larger tail):
+
+| Pair | p50 / p90 ms, base | p50 / p90 ms, branch | Peak RSS MB, base | branch |
+|---|---|---|---:|---:|
+| 1 | 200 / 380 | 133 / 335 | 1,166 | 1,191 |
+| 2 | 193 / 373 | 128 / 346 | 1,130 | 1,196 |
+| 3 | 247 / 432 | 191 / 443 | 1,088 | 1,092 |
+| 4 | 202 / 367 | 124 / 320 | 1,117 | 1,162 |
+| 5 | 205 / 368 | 134 / 375 | 1,099 | 1,151 |
+
+Medians: p50 202 to 133 ms (**1.5 times**; bar: not worse), p90 373 to 346 ms, peak RSS 1,117 to 1,162 MB (+4 percent; bar 5, with 4 to 10 percent more rows appended on the branch).
+
+Unbounded thrash (a cache with no room): the shared rows are dead, so each query analyzes each row once in scoring, as it did once in `gather` before; no worse.
