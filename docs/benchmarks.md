@@ -38997,3 +38997,42 @@ Pairs are two alternating passes (A then B, then B then A). Varying the prefetch
 **Why, as far as measured.** The walk already puts a whole hop's one-bit rows (about 45 neighbors) and the next three SQ8 rows in flight before it uses them, so the core's outstanding-miss capacity is mostly in use inside one walk. More walks add dependent-chain overlap that the core was not short of. The remaining 3 times between an in-cache and a 1M-row walk is likely line-fill and TLB throughput on about 16,000 cache lines per query (1,024-d rows are 16 lines each), not the latency of a chain. What would still change it, untried: fewer lines per query (the one-bit rows and SQ8 rows read from a smaller or more local layout, such as a 512-d prefix screen), not a better schedule. I did not take hardware counters on Graviton (no `perf` on the host), so the bound is inferred from the scaling, not counted.
 
 **Cost.** One m7gd.2xlarge on-demand for about 25 minutes (under $0.50), terminated, with its security group and key pair deleted; no instances or volumes tagged `Project=blowfish` remain.
+
+## Round KA1: exact pruning (Hamerly, Elkan, annulus) in recluster assignment prunes nothing on NQ (killed at the measure step, no code)
+
+Idea (Neon, 12-12): skip most row-to-centroid distances in assignment with exact k-means bounds, keeping identical assignments.
+
+**What the code does.** Leaf assignment has no pass structure for Hamerly to exploit. Pass 1 (`assign_leaves`) is one scoring of each row
+against fixed centers, already shortlisted to the 12 nearest leaf groups among the 4 nearest coarse cells (about 641 leaves a row), on the
+screened BF16 matrix path with exact verification. Pass 2 (`reassign_nearby`) scores a row against its leaf's 80 nearest leaves once.
+Centers do not move between a row's two scorings except by refinement, so per-row bounds carried across passes have one drift step to
+survive. Earlier rounds measured exactly that: RR4's global bound certified 614 rows, RR11's local drift bound certified 0.10% of pass 2's rows
+(its stop bar was 30%), and W15's Hamerly simulation skipped about 1% of rows per k-means iteration (at most 5%). Assignment is not
+under 20% of recluster time (LA1: about 28 of 71 s on a cached spill), so the profile gate does not stop the round; the bounds do.
+
+**The remaining idea, a static annulus or Elkan test inside pass 1, measured offline in its best case.** The first 99,999 finite NQ rows
+(1,024-d f16, normalized, from the v0.1.19 fixture's `data/corpus.f16`), 500 centers from 8 Lloyd steps over a 16,000-row sample (the
+size of one coarse cell's leaves), 20,000 query rows, true Euclidean (chord) distances. The best case gives the test the row's exact
+nearest distance `d1` up front, which a real implementation would only reach after scoring it. A center is excluded when it provably cannot
+beat `d1`.
+
+| Quantity | Value |
+| --- | ---: |
+| Median `d1` / median distance to all centers | 0.796 / 1.050 |
+| Median gap between the nearest and second-nearest center | 0.051 |
+| Centers excluded by Elkan's test (`d(c, c1) >= 2 d1`) | **0.0%** |
+| Centers excluded by an annulus test, 1 anchor | 0.2% |
+| 4 anchors | 0.8% |
+| 16 anchors | 3.3% |
+| 64 anchors | 13.1% |
+
+Each anchor costs one extra distance per row, so 64 anchors spend 64 distances to skip 65 of 500 (13.1%) in the best case: a net of about
+zero before the cost of gathering the surviving centers out of the packed matrix blocks, which would also give up the matrix kernel's
+cache-resident batching (LA1 measured the matrix path as already faster than the four-row kernel at small group sizes). The bounds cannot
+work because a unit vector's distance to its nearest and its 500th-nearest centers are within about 0.25 of each other in 1,024
+dimensions, and the triangle inequality only separates points whose anchor distances differ by more than `d1` (0.8).
+
+**Verdict: killed.** The bar was 1.3 times less assignment CPU with identical assignments; the best case here skips 0 to 13% of centers
+at a cost that cancels it. No engine code was written, so nothing changes in the tree and no SPEC change is needed. Not tried: lower-dimensional
+data (the bounds would skip more at 64 to 128 dimensions, but blowfish's recluster targets high-dimensional embeddings), and no EC2 was
+used. The scratch script ran on this VM in under a minute and its data are deleted.
