@@ -38269,3 +38269,30 @@ not evidence on its own.
 
 If the hint is wanted for the large-scale case: merge `wt/la1-warm` (one commit, `bf-engine` only, `RowSource` carries the read and the
 hint, no setting). It needs the CHANGELOG and a measurement on a 10M spill first.
+
+## Round TW1: share the prepared unindexed tail across BM25 readers (kill at the ceiling test: 12 percent of a query, at most 1.14 times, nothing ships)
+
+**Verdict: stopped at step 1.** The hypothesis was that each query's `Analyzer::gather` (the per-tail-row lookup map from row identity to its cached
+`DocumentTerms` analysis) costs about 16 ms of a roughly 50 ms hybrid query, so one `Arc`-shared map per tail snapshot would give about 1.3 times with
+four readers. The brief's stop rule was a preparation share under 15 percent or a ceiling under 1.2 times. Both hold, so I built nothing.
+
+**Measurement.** Local, release build, `memory://` store, 300,000 unindexed rows of 90 Zipf-ish tokens each (about 65 distinct terms, like NQ passages)
+on top of a 400-row indexed checkpoint. The text-terms cache was sized to hold the whole tail, so `gather` only looks rows up and never re-tokenizes
+(an undersized cache made `gather` look like 55 percent of a query, which is the FM1 eviction problem, not this one). The driver is the ignored test
+`text_tail::tests::tw1_ceiling` (`TW1_TAIL_ROWS=300000 cargo test --release -p bf-engine --lib -- --ignored tw1_ceiling --nocapture`).
+One BM25 query with four terms, medians:
+
+| Readers | Full query | `gather` (the lookup map) | Share | Ceiling if `gather` were free |
+|---|---:|---:|---:|---:|
+| 1 | 598 to 987 ms (noisy VM) | 77 to 118 ms | 12 percent | 1.13 times |
+| 4 at once, per batch of four | 2,685 ms | 333 ms | 12.4 percent | 1.14 times |
+
+`gather` already fans out over the query pool, so four readers do not make it relatively more expensive, and the ceiling does not grow with contention.
+
+**Where the rest of a tail query goes (BM25, 300,000 rows):** tail scoring is about 360 to 420 ms, and the tail-stats pass about 480 ms, of which `gather`
+is 80 to 120 ms. The other roughly 360 ms is `adjust_summary` (`text.rs`), which for every tail row does a binary search per query term
+to adjust the corpus statistics. That depends on the query's terms, so it cannot be shared the way the lookup map can.
+
+**Lead not taken.** A per-tail-snapshot term-to-document-frequency index (built once per `TailKey`, queried per term in O(log n)) would replace both the
+`adjust_summary` pass and part of the scoring loop's per-row work. It is a bigger design than this round's one-map hypothesis (it has to stay exact across
+upserts and deletes in the tail, and it costs memory against the tail accounting), so it needs its own round and its own ceiling test.
