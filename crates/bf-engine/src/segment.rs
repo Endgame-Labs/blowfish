@@ -2914,6 +2914,14 @@ pub fn pattern_paths() -> [u64; 3] {
         .each_ref()
         .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
+/// Waves of candidate verification the id-ordered path has run, per segment, since the process
+/// began. Read by tests through [`pattern_waves`] to bound the sequential reads of a rare pattern.
+static PATTERN_WAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many verification waves [`ordered_pattern_rows`] has run: see [`PATTERN_WAVES`].
+#[doc(hidden)]
+pub fn pattern_waves() -> u64 {
+    PATTERN_WAVES.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// A filterable attribute's value dictionary in one segment, which a glob or regex predicate can
 /// match once per distinct value instead of once per candidate row.
 ///
@@ -3044,6 +3052,58 @@ struct Rental {
     spent: std::sync::atomic::AtomicU64,
     bought: std::sync::atomic::AtomicBool,
 }
+/// The shared `verify-spend` rental of one dictionary, as `dictionary_cheaper` keeps it, for a
+/// caller that verifies candidates in several steps: each step reports the block bytes it will
+/// decode, and the rental says when they add up to the dictionary's cost, which is when to buy.
+struct VerifyRental {
+    shared: Option<Arc<Rental>>,
+    /// Spent by this query alone, used when nothing is remembered between queries.
+    local: std::cell::Cell<u64>,
+    cost: u64,
+}
+impl VerifyRental {
+    fn open(dict: &PatternDictionary) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let key = format!("verify-spend:{}:{}", dict.reader.file.key, dict.attribute);
+        let shared = read_cache::shared(&key, Rental::default);
+        if let Some(spend) = &shared
+            && spend.bought.swap(false, Relaxed)
+        {
+            // Bought, and gone: the dictionary was evicted. Start the rental over.
+            spend.spent.store(0, Relaxed);
+        }
+        Self {
+            shared,
+            local: std::cell::Cell::new(0),
+            cost: dict.bytes,
+        }
+    }
+    /// The bytes still to spend before the dictionary is cheaper.
+    fn remaining(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let spent = match &self.shared {
+            Some(s) => s.spent.load(Relaxed),
+            None => self.local.get(),
+        };
+        self.cost.saturating_sub(spent)
+    }
+    /// Record a step that decodes `bytes` (counted up to `remaining`); true when the dictionary
+    /// is now the cheaper choice, which is remembered as bought.
+    fn spend(&self, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if bytes >= self.remaining() {
+            if let Some(s) = &self.shared {
+                s.bought.store(true, Relaxed);
+            }
+            return true;
+        }
+        match &self.shared {
+            Some(s) => s.spent.fetch_add(bytes, Relaxed),
+            None => self.local.replace(self.local.get() + bytes),
+        };
+        false
+    }
+}
 /// Whether a pattern predicate over `live` rows should match the segment's value dictionary
 /// without opening its trigram index at all. Before the index is open, the query can see two
 /// prices: opening the index reads all `index.size` bytes, once, and then serves every query from
@@ -3108,7 +3168,6 @@ async fn dictionary_cheaper(
     dict: &PatternDictionary,
     candidates: &RoaringBitmap,
 ) -> Result<bool, ApiError> {
-    use std::sync::atomic::Ordering::Relaxed;
     if candidates.is_empty() {
         return Ok(false);
     }
@@ -3121,28 +3180,26 @@ async fn dictionary_cheaper(
     let Some(col) = docs_column(store, segment, &dict.attribute).await? else {
         return Ok(false);
     };
-    let key = format!("verify-spend:{}:{}", dict.reader.file.key, dict.attribute);
-    let Some(spend) = read_cache::shared(&key, Rental::default) else {
-        // Nothing is remembered between queries: one query's own candidates decide.
-        return Ok(verify_bytes(&col, candidates, dict.bytes)? >= dict.bytes);
-    };
-    if spend.bought.swap(false, Relaxed) {
-        // Bought, and gone: the dictionary was evicted. Start the rental over.
-        spend.spent.store(0, Relaxed);
-    }
-    let remaining = dict.bytes.saturating_sub(spend.spent.load(Relaxed));
-    let bytes = verify_bytes(&col, candidates, remaining)?;
-    if bytes >= remaining {
-        spend.bought.store(true, Relaxed);
-        return Ok(true);
-    }
-    spend.spent.fetch_add(bytes, Relaxed);
-    Ok(false)
+    let rental = VerifyRental::open(dict);
+    Ok(rental.spend(verify_bytes(&col, candidates, rental.remaining())?))
+}
+/// Whether `f` is a plain glob, case-insensitive glob, or regex over one attribute: the shapes
+/// [`ordered_pattern_rows`] serves.
+pub(crate) fn is_ordered_pattern(f: &Filter) -> bool {
+    matches!(
+        f,
+        Filter::Compare {
+            op: bf_types::FilterOp::Regex | bf_types::FilterOp::Glob | bf_types::FilterOp::IGlob,
+            ..
+        }
+    )
 }
 /// The first rows, in ID order, that a glob or regex predicate keeps, found without evaluating the
 /// predicate across the whole segment: the trigram index narrows the rows, and the survivors'
-/// stored text is verified one wave of 256-row blocks at a time (1, 2, 4, ... blocks, so a query
-/// that needs many waves still takes a handful of round trips) until `k` rows match.
+/// stored text is verified in at most three sequential waves of 256-row blocks until `k` rows
+/// match: one block, then enough blocks (by the first wave's hit rate, doubled) to finish, then
+/// every candidate left. A rare pattern therefore costs two round trips more than verifying all
+/// its candidates in one round, the old path.
 ///
 /// `live` holds the rows the query may return (live and not shadowed by the WAL tail). The answer
 /// holds every match in the waves read, at least the `k` first in ID order (`desc` reverses it)
@@ -3150,10 +3207,11 @@ async fn dictionary_cheaper(
 /// not served here (not a plain glob or regex, no trigram index, or the full result is already
 /// cached), and the caller evaluates the predicate in full.
 ///
-/// A dictionary the existing rule would rent or buy is still used, so no shape pays more than
-/// before: the index is not opened when the rental says to scan the dictionary, and verification
-/// that spends as many block bytes as the dictionary costs gives up and matches the dictionary
-/// against the candidates (at most twice the cost of choosing it at once).
+/// The dictionary rules are the full path's: the index is not opened when the rental says to
+/// scan the dictionary, a resident dictionary is compared in matcher runs first, and each wave's
+/// block bytes go to the same `verify-spend` counter as [`dictionary_cheaper`]'s, so the waves
+/// and the full path share one rental. When it reaches the dictionary's cost, the dictionary is
+/// matched against the candidates (at most twice the cost of choosing it at once).
 pub(crate) async fn ordered_pattern_rows(
     store: &Storage,
     segment: &Segment,
@@ -3163,14 +3221,10 @@ pub(crate) async fn ordered_pattern_rows(
     desc: bool,
     k: usize,
 ) -> Result<Option<RoaringBitmap>, ApiError> {
-    let Filter::Compare { attribute, op, .. } = f else {
+    let Filter::Compare { attribute, .. } = f else {
         return Ok(None);
     };
-    if !matches!(
-        op,
-        bf_types::FilterOp::Regex | bf_types::FilterOp::Glob | bf_types::FilterOp::IGlob
-    ) || k == 0
-    {
+    if !is_ordered_pattern(f) || k == 0 {
         return Ok(None);
     }
     let Some(file) = segment.files.get(&format!("trigram:{attribute}")) else {
@@ -3191,12 +3245,26 @@ pub(crate) async fn ordered_pattern_rows(
     if candidates.is_empty() {
         return Ok(Some(candidates));
     }
+    // The dictionary and its rental, exactly as `dictionary_cheaper` has them: a resident
+    // dictionary is compared in matcher runs, one that cannot be held is never bought, and the
+    // rest is ski rental on the shared `verify-spend` counter, which these waves feed.
+    let mut rental = None;
+    let mut column = None;
+    if let Some(dict) = &dict {
+        if let Some(values) = dict.resident() {
+            if values.len() as u64 <= candidates.len() {
+                PATTERN_PATHS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Some(dict.rows(f, schema, &candidates).await?));
+            }
+        } else if dict.holdable() {
+            column = docs_column(store, segment, attribute).await?;
+            if column.is_some() {
+                rental = Some(VerifyRental::open(dict));
+            }
+        }
+    }
     PATTERN_PATHS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ids = ids(store, segment).await?;
-    let column = match &dict {
-        Some(_) => docs_column(store, segment, attribute).await?,
-        None => None,
-    };
     let columns = std::collections::BTreeSet::from([attribute.clone()]);
     let mut out = RoaringBitmap::new();
     let mut rows: Box<dyn Iterator<Item = u32> + Send> = if desc {
@@ -3204,8 +3272,8 @@ pub(crate) async fn ordered_pattern_rows(
     } else {
         Box::new(candidates.iter())
     };
-    let (mut wave, mut spent) = (1usize, 0u64);
     let mut pending = rows.next();
+    let (mut wave, mut blocks_done, mut round) = (1usize, 0usize, 0usize);
     while pending.is_some() {
         // Take `wave` blocks of candidates.
         let mut selected = RoaringBitmap::new();
@@ -3222,13 +3290,15 @@ pub(crate) async fn ordered_pattern_rows(
             selected.insert(row);
             pending = rows.next();
         }
-        if let (Some(dict), Some(col)) = (&dict, &column) {
-            spent = spent.saturating_add(verify_bytes(col, &selected, dict.bytes)?);
-            if spent >= dict.bytes && dict.holdable() && out.len() < k as u64 {
-                // Verifying cost what the dictionary does: match it against the candidates.
-                PATTERN_PATHS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(Some(dict.rows(f, schema, &candidates).await?));
-            }
+        blocks_done += blocks;
+        PATTERN_WAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let (Some(dict), Some(col), Some(rental)) = (&dict, &column, &rental)
+            && out.len() < k as u64
+            && rental.spend(verify_bytes(col, &selected, rental.remaining())?)
+        {
+            // Verifying cost what the dictionary does: match it against the candidates.
+            PATTERN_PATHS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some(dict.rows(f, schema, &candidates).await?));
         }
         let docs = projected_documents(store, segment, &selected, Some(&columns)).await?;
         for row in &selected {
@@ -3239,7 +3309,19 @@ pub(crate) async fn ordered_pattern_rows(
         if out.len() >= k as u64 {
             break;
         }
-        wave *= 2;
+        round += 1;
+        wave = if round == 1 {
+            // Size the second wave from the first one's hit rate, twice over so it usually
+            // finishes the job. No hit at all means a rare pattern: read the rest at once.
+            match (k as u64 - out.len()).checked_mul(2 * blocks_done as u64) {
+                Some(n) if !out.is_empty() => (n.div_ceil(out.len()) as usize).max(2),
+                _ => usize::MAX,
+            }
+        } else {
+            // Three sequential reads at most (one block, a sized wave, the rest): a rare pattern
+            // costs two round trips more than verifying every candidate at once, the old path.
+            usize::MAX
+        };
     }
     Ok(Some(out))
 }

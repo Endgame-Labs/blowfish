@@ -439,7 +439,9 @@ async fn scan<'q>(
     let columns = scan_columns(&state.schema, q);
     let ordered = id_order(q);
     let k = q.total().unwrap_or(10000) + q.offset;
-    for seg in &state.segments {
+    // Each segment's rows are found at once, so the round trips of one segment's waves overlap
+    // those of the others.
+    let allowed = futures::future::try_join_all(state.segments.iter().map(|seg| async move {
         // A segment's rows are in ID order, so its first `k` rows in the requested direction hold
         // every row it can contribute to the answer. Mixed integer and string IDs order by type
         // (integers first) in a segment but by their JSON value in the answer, so those segments
@@ -449,7 +451,9 @@ async fn scan<'q>(
             _ => None,
         };
         let mut allowed = None;
-        if let (Some(desc), Some(f)) = (desc, q.filters.as_ref()) {
+        if let (Some(desc), Some(f)) = (desc, q.filters.as_ref())
+            && segment::is_ordered_pattern(f)
+        {
             filter::validate(f, &state.schema, false)?;
             let base = snapshot::allowed(store, state, seg, None).await?;
             allowed =
@@ -459,11 +463,14 @@ async fn scan<'q>(
             Some(rows) => rows,
             None => snapshot::allowed(store, state, seg, q.filters.as_ref()).await?,
         };
-        let allowed = match desc {
+        Ok::<_, ApiError>(match desc {
             Some(true) => allowed.iter().rev().take(k).collect(),
             Some(false) => allowed.iter().take(k).collect(),
             None => allowed,
-        };
+        })
+    }))
+    .await?;
+    for (seg, allowed) in state.segments.iter().zip(allowed) {
         crate::ann::stage(std::time::Instant::now(), "scan_allowed_done");
         let mut rows = allowed.iter().peekable();
         while let Some(first) = rows.peek().copied() {

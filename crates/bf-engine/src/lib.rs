@@ -22,7 +22,7 @@ mod pattern;
 mod plan;
 mod read_cache;
 mod segment;
-pub use segment::pattern_paths;
+pub use segment::{pattern_paths, pattern_waves};
 mod snapshot;
 mod sparse;
 mod statistics;
