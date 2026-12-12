@@ -1669,16 +1669,21 @@ impl Cache {
                     } else {
                         MAX_K
                     }
-                || vector.iter().all(|x| *x == 0.)
-                || state.metric != DistanceMetric::CosineDistance
+                || !HotGraph::accepts_query(
+                    state.metric == DistanceMetric::EuclideanSquared,
+                    vector,
+                )
             {
                 break 'eligible None;
             }
-            let Some((_, VectorType::F16)) =
-                state.schema.get(attribute).and_then(segment::dense_type)
-            else {
+            if state
+                .schema
+                .get(attribute)
+                .and_then(segment::dense_type)
+                .is_none()
+            {
                 break 'eligible None;
-            };
+            }
             state.ann_tiers.get(attribute).map(|sets| (attribute, sets))
         };
         // One lock for the whole query: prune, then record the heat of each tier. The keys are
@@ -2876,9 +2881,11 @@ async fn read_source(
     attribute: &str,
     dims: usize,
     count: usize,
+    (metric, vector_type): (bf_vector::Metric, VectorType),
     cancel: &HotCancellation,
 ) -> Result<Source, ApiError> {
-    let mut builder = HotGraphBuilder::new(dims, count).map_err(segment::index_error)?;
+    let mut builder = HotGraphBuilder::for_source(dims, count, metric, vector_type)
+        .map_err(segment::index_error)?;
     let mut sources = Vec::new();
     let mut locations = Vec::with_capacity(count);
     for (slab_id, slab) in set.slabs.iter().enumerate() {
@@ -2900,9 +2907,7 @@ async fn read_source(
         )
         .await
         .map_err(segment::index_error)?;
-        if source.vector_type() != VectorType::F16
-            || source.dims() != dims
-            || source.metric() != bf_vector::Metric::CosineDistance
+        if source.vector_type() != vector_type || source.dims() != dims || source.metric() != metric
         {
             return Err(ApiError::new(
                 503,
@@ -2919,13 +2924,13 @@ async fn read_source(
             .map(|cluster| source.cluster_rows(cluster))
             .max()
             .unwrap_or(0);
-        if widest.saturating_mul(dims * 2) > 64 << 20 {
+        if widest.saturating_mul(dims * vector_type.width()) > 64 << 20 {
             return Err(ApiError::new(
                 503,
                 "warm graph source unavailable or cancelled",
             ));
         }
-        let window = (SOURCE_READ_BYTES / widest.saturating_mul(dims * 2).max(1))
+        let window = (SOURCE_READ_BYTES / widest.saturating_mul(dims * vector_type.width()).max(1))
             .clamp(1, SOURCE_READ_AHEAD);
         let mut reads = futures::stream::iter(0..clusters)
             .map(|cluster| source.read_cluster_rows(cluster))
@@ -3128,7 +3133,6 @@ impl Engine {
             return Ok(None);
         };
         if manifest.deleted
-            || manifest.distance_metric != DistanceMetric::CosineDistance
             || !manifest
                 .ann_tiers
                 .get(attribute)
@@ -3136,10 +3140,14 @@ impl Engine {
         {
             return Ok(None);
         }
-        let Some((dims, VectorType::F16)) =
+        let Some((dims, vector_type)) =
             manifest.schema.get(attribute).and_then(segment::dense_type)
         else {
             return Ok(None);
+        };
+        let metric = match manifest.distance_metric {
+            DistanceMetric::CosineDistance => bf_vector::Metric::CosineDistance,
+            DistanceMetric::EuclideanSquared => bf_vector::Metric::EuclideanSquared,
         };
         let Some(count) = set
             .slabs
@@ -3217,7 +3225,15 @@ impl Engine {
                 let _busy = bf_alloc::busy();
                 let source_started = thread_cpu();
                 let source_wall_started = Instant::now();
-                let source = read_source(&engine, &source_set, &source_attribute, dims, count, &c);
+                let source = read_source(
+                    &engine,
+                    &source_set,
+                    &source_attribute,
+                    dims,
+                    count,
+                    (metric, vector_type),
+                    &c,
+                );
                 let Source { builder, sources, locations } = {
                     let _counted = crate::query_worker::BlockingGuard::new();
                     runtime.block_on(async {
@@ -3911,7 +3927,7 @@ pub(crate) async fn search(
         || k > MAX_K
         || entry.graph.len() < k
         || vector.len() != entry.graph.dims()
-        || vector.iter().all(|x| *x == 0.)
+        || !HotGraph::accepts_query(entry.graph.euclidean(), vector)
     {
         return Ok(None);
     }
@@ -4108,7 +4124,7 @@ async fn ranked_rows_inner(
             let prepared = &prepared;
             async move {
                 entry.sources[slab]
-                    .rerank_cosine_candidates(prepared, k, locations)
+                    .rerank_graph_candidates(prepared, k, locations)
                     .await
                     .map_err(segment::index_error)
             }
@@ -4371,7 +4387,7 @@ async fn typed_rows(
         || k > MAX_K
         || entry.graph.len() < k
         || vector.len() != entry.graph.dims()
-        || vector.iter().all(|x| *x == 0.)
+        || !HotGraph::accepts_query(entry.graph.euclidean(), vector)
         || !mask_eligible_in(cache, namespace, state, attribute, set, mask, k)
     {
         return None;

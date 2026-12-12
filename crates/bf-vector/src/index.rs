@@ -1299,19 +1299,18 @@ impl<R: RangeRead> Index<R> {
         self.rerank_with_norms(query, k, locations, recorder, None, &[])
             .await
     }
-    /// Exact cosine rerank with norms from the same immutable source rows. Validates the
-    /// query shape, stored checksums, and finite values just like [`Self::rerank_candidates`].
-    /// Passing a norm for a different vector violates this method's caller contract.
-    pub async fn rerank_cosine_candidates(
+    /// Exact rerank of warm-graph candidates, with the norms of the same immutable source rows.
+    /// A cosine index uses the cached norms (and reads f16 rows without a decode buffer); a
+    /// Euclidean index ignores them and measures the stored values. Validates the query shape,
+    /// stored checksums, and finite values just like [`Self::rerank_candidates`]. Passing a norm
+    /// for a different vector violates this method's caller contract.
+    pub async fn rerank_graph_candidates(
         &self,
         query: &crate::CosineQuery<'_>,
         k: usize,
         mut candidates: Vec<(usize, usize, crate::CosineNorm)>,
     ) -> Result<Vec<(u32, f32)>> {
         validate(query.vector(), self.dims())?;
-        if self.metric() != Metric::CosineDistance {
-            return Err(bad("cached cosine norms require cosine distance"));
-        }
         candidates.sort_unstable_by_key(|c| (c.0, c.1));
         let locations = candidates.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>();
         // Match the public rerank's bounds validation before reading any candidate metadata.
@@ -1337,6 +1336,8 @@ impl<R: RangeRead> Index<R> {
         prepared: Option<&crate::CosineQuery<'_>>,
         norms: &[(usize, usize, crate::CosineNorm)],
     ) -> Result<Vec<(u32, f32)>> {
+        // Cached norms are cosine's: a Euclidean index measures the stored values.
+        let prepared = prepared.filter(|_| self.metric() == Metric::CosineDistance);
         locations.sort_unstable();
         locations.dedup();
         let width = self.dims() * self.vector_type().width();

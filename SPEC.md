@@ -104,7 +104,7 @@ log entry in the same commit.
 - **No persisted row-level graph indexes** (HNSW, DiskANN, and similar over rows in the bucket). The peak-jumping research
   ruled them out for a cold, object-storage-first engine: their random hops each cost an object-store round trip. A graph
   over leaf centers, held with the paged directory, is allowed (decision 26; `docs/design/graph-index.md`).
-- **Automatic warm graphs** (round G4, decision 29): for hot, immutable cosine-f16 tiers, the engine builds an SQ8 Vamana
+- **Automatic warm graphs** (round G4, decision 29; every dense metric and type since rounds WG1 and WG1b, decision 36): for hot, immutable tiers, the engine builds an SQ8 Vamana
   graph over rows in RAM, on background workers that rest whenever the foreground needs their cores (round SF8), when measured heat pays for it, and serves unfiltered ANN from it only after
   paired recall checks against IVF pick a serving effort. It is never written to the bucket and never causes an object
   read during traversal; restart, eviction, or refusal falls back to IVF. There is no setting
@@ -306,3 +306,9 @@ S3 until the run is cleaned up.
     commits for multi-writer deployments (`docs/design/postgres-catalog.md`). Object-storage-only mode remains the
     default with zero database dependency; when `storage.catalog_url` is configured, metadata keys route to Postgres
     and data objects stay in the bucket.
+36. 2026-12-12: The warm graph serves every dense metric and stored type (cosine and Euclidean; f16, f32, and i8),
+    not only cosine f16 (rounds WG1 and WG1b). A Euclidean row keeps its magnitude in the SQ8 codes plus a stored
+    half squared norm, and rows and queries are translated by one centre per graph. Stitched tiers are re-coded in
+    the hub's frame when the stitch is built, and a tier whose codes would coarsen more than 2 times keeps its own
+    walk. Rows the codes cannot hold (squared norm over 1e30, or non-finite) stay on IVF. Still one graph type and no
+    setting.

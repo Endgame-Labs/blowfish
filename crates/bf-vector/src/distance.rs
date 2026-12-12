@@ -88,6 +88,10 @@ impl Metric {
 #[derive(Clone, Copy, Debug)]
 pub struct CosineNorm(f32);
 impl CosineNorm {
+    /// The squared norm itself (infinite when the vector's squares overflow `f32`).
+    pub fn squared(self) -> f32 {
+        self.0
+    }
     /// Validate a vector and compute its squared norm without changing its stored values.
     pub fn new(vector: &[f32]) -> Result<Self> {
         validate(vector, vector.len())?;

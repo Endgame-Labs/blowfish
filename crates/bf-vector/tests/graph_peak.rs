@@ -123,7 +123,7 @@ fn stitch_reservation_covers_the_measured_build_peak_and_retained_bytes() {
         .unwrap();
     let peak = PEAK.load(Ordering::Relaxed) - base;
     let retained = LIVE.load(Ordering::Relaxed) - base;
-    let (kept, ceiling) = Stitch::reservation(hub.len(), delta.len(), dims, 0, 2);
+    let (kept, ceiling) = Stitch::reservation(hub.len(), delta.len(), dims, false, 0, 2);
     eprintln!(
         "stitch: retained {retained} (resident {}), peak {peak}, reserved {kept} / {ceiling}",
         stitch.resident_bytes()

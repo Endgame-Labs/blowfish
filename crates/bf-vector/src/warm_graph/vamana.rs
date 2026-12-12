@@ -189,8 +189,9 @@ const MARGIN_DIVISOR: u64 = 16;
 /// together) is the other candidate; the larger of the two is the peak.
 pub(super) fn peak_bytes_per_row(padded: u64) -> Option<u64> {
     let lock = std::mem::size_of::<RwLock<Neighbors>>() as u64;
-    // Codes (`padded` bytes) and scale (4), tier row (4), and norm (4).
-    let base = padded.checked_add(4 + 4 + 4)?;
+    // Codes (`padded` bytes) and scale (4), tier row (4), norm (4), and the half squared norm a
+    // Euclidean graph keeps (4; charged to every graph, which is a 0.3% surcharge on a cosine one).
+    let base = padded.checked_add(4 + 4 + 4 + 4)?;
     let building = base
         .checked_add(lock)?
         .checked_add(padded.div_ceil(8).next_multiple_of(8))?
@@ -205,9 +206,10 @@ pub(super) fn peak_bytes_per_row(padded: u64) -> Option<u64> {
 }
 /// Bytes per row that the finished graph retains, as `HotGraph::resident_bytes` counts them.
 fn retained_bytes_per_row(padded: u64) -> Option<u64> {
-    // Codes, scale, tier row, norm, flat links and degree, and the resident one-bit codes.
+    // Codes, scale, tier row, norm, half squared norm, flat links and degree, and the resident
+    // one-bit codes.
     padded
-        .checked_add(4 + 4 + 4 + LINKS as u64 * 4 + 1)?
+        .checked_add(4 + 4 + 4 + 4 + LINKS as u64 * 4 + 1)?
         .checked_add(padded.div_ceil(8).next_multiple_of(8))
 }
 /// Reservation for building and then serving a graph: the construction peak with a stated 1/16
@@ -616,6 +618,8 @@ mod tests {
             dims,
             values: Vec::new(),
             scales: Vec::new(),
+            energy: Vec::new(),
+            center: Vec::new(),
             dot: super::super::quant::dot_kernel(),
         };
         // Angles in the first plane, in degrees: 0 is the center, 1 the nearest pick, 2 lies behind
@@ -654,6 +658,8 @@ mod tests {
             dims,
             values: Vec::new(),
             scales: Vec::new(),
+            energy: Vec::new(),
+            center: Vec::new(),
             dot: super::super::quant::dot_kernel(),
         };
         for id in 0..n {

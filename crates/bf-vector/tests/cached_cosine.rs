@@ -58,7 +58,7 @@ async fn cached_norm_rerank_preserves_order_bits_checksums_and_bounds() {
                 .await
                 .unwrap();
             let got = index
-                .rerank_cosine_candidates(&prepared, 30, candidates.clone())
+                .rerank_graph_candidates(&prepared, 30, candidates.clone())
                 .await
                 .unwrap();
             assert_eq!(
@@ -72,13 +72,13 @@ async fn cached_norm_rerank_preserves_order_bits_checksums_and_bounds() {
             );
             assert!(
                 index
-                    .rerank_cosine_candidates(&prepared, 10, vec![(usize::MAX, 0, candidates[0].2)])
+                    .rerank_graph_candidates(&prepared, 10, vec![(usize::MAX, 0, candidates[0].2)])
                     .await
                     .is_err()
             );
             assert!(
                 index
-                    .rerank_cosine_candidates(&prepared, 10, vec![(0, usize::MAX, candidates[0].2)])
+                    .rerank_graph_candidates(&prepared, 10, vec![(0, usize::MAX, candidates[0].2)])
                     .await
                     .is_err()
             );
@@ -95,7 +95,7 @@ async fn cached_norm_rerank_preserves_order_bits_checksums_and_bounds() {
         let query = CosineQuery::new(&vectors[0].1).unwrap();
         let norm = CosineNorm::new(&vectors.iter().find(|v| v.0 == rows[0]).unwrap().1).unwrap();
         assert!(
-            bad.rerank_cosine_candidates(&query, 1, vec![(0, 0, norm)])
+            bad.rerank_graph_candidates(&query, 1, vec![(0, 0, norm)])
                 .await
                 .is_err()
         );
