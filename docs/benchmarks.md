@@ -39104,6 +39104,98 @@ at a cost that cancels it. No engine code was written, so nothing changes in the
 data (the bounds would skip more at 64 to 128 dimensions, but blowfish's recluster targets high-dimensional embeddings), and no EC2 was
 used. The scratch script ran on this VM in under a minute and its data are deleted.
 
+## Round IE1: an `id`-ordered query with a pattern filter stops early (shipped)
+
+**Question.** Does `rank_by ["id","asc"], limit 10` with a glob or regex filter read only as much as it needs, cold and warm?
+
+**Answer before the change: no, and neither did the unfiltered query.** `streaming::scan` took each segment's whole allowed set (the
+filter evaluated over every row: the trigram candidates, then every candidate's text verified), read every allowed row's columns in
+256-row blocks, and kept the best ten. Measured on 200,000 rows (`name` unique per row, one in ten contains `-foo-`, one in 10,000
+contains `-bar-`, none contains `-qux-`; one segment, local files, a fresh engine for each cold pass; `examples/ie1_probe.rs`):
+
+| Query (`id asc`, limit 10) | Cold ms | Cold requests | Cold bytes | Warm ms |
+| --- | ---: | ---: | ---: | ---: |
+| no filter | 131 | 2,357 | 3.08 MB | 92 |
+| glob, 1 in 10 | 75 | 827 | 8.56 MB | 12.5 |
+| regex, 1 in 10 | 72 | 827 | 8.56 MB | 13.1 |
+| glob, 1 in 10,000 | 12 | 42 | 5.75 MB | 0.4 |
+| glob or regex, absent | 8 | 14 | 5.63 MB | 0.2 |
+
+**Change.** Two parts, no format change and no setting:
+
+1. A query ordered by `id` alone (single key, no per-group limit) keeps only the first `limit + offset` rows of each segment's
+   allowed set, in the order asked. Row order is ID order (the ID list is validated strictly ascending), the allowed set already
+   excludes dead and tail-shadowed rows, and every global winner is among its own segment's first `k`. A segment whose IDs mix
+   integers and strings is read in full, because its row order (integers first) is not the answer's value order. The WAL tail is
+   still scanned in memory.
+2. For a plain `Glob`, `IGlob`, or `Regex` filter with a trigram index, `segment::ordered_pattern_rows` replaces the whole-segment
+   verification: candidates from the trigram index (scoped to the allowed rows) are verified in ID order until `k` rows match, in
+   at most three sequential waves (see "Round IE1b" below). `NotGlob`, fuzzy, and compound filters (`And`, `Or`) keep the old path (and still get part 1). A result
+   already in the predicate cache is used as it is.
+
+**Dictionary interplay (PD1).** The same rental decides first: when it says to match the value dictionary instead of opening the
+trigram index, the dictionary result is used (and the first `k` rows taken). Once the index is open, verification that has spent as
+many block bytes as the dictionary costs gives up and matches the dictionary against the candidates, as `dictionary_cheaper` would
+have; so the worst case is at most about twice the cost of choosing the dictionary at once, and with no dictionary it is the old
+full verification (every candidate block, now in at most log2(blocks) sequential waves instead of one).
+
+**After (same data, same binary otherwise):**
+
+| Query (`id asc`, limit 10) | Cold ms | Cold requests | Cold bytes | Warm ms |
+| --- | ---: | ---: | ---: | ---: |
+| no filter | 6.0 | 16 | 0.26 MB | 0.8 |
+| glob, 1 in 10 | 10.8 | 26 | 5.74 MB | 0.7 |
+| regex, 1 in 10 | 7.3 | 25 | 5.74 MB | 0.5 |
+| glob, 1 in 10,000 | 8.7 | 46 | 5.74 MB | 0.5 |
+| glob or regex, absent | 2.0 to 2.3 | 10 to 11 | 4.34 MB | 0.2 |
+
+Common matches: 7 to 10 times faster cold and 18 to 26 times faster warm; bytes fall 1.5 times, but 5.6 MB of the remaining 5.7 is
+the trigram index itself (one object, opened whole), so the bytes the rows cost fall from 2.9 MB to about 0.1 MB. The bar was 3 times
+fewer bytes or 2 times faster: met on time. Rare and absent matches: no regression (the same or fewer bytes, within noise on time).
+Not measured: cold S3 (local files only, so the extra waves' round trips are not priced; the worst case is a rare pattern whose
+trigram candidates are mostly false positives, which costs up to log2(candidate blocks) sequential rounds where the old path made
+one parallel round, capped by the dictionary rule above where a dictionary exists).
+
+**Not done.** The trigram index is opened whole (5.6 MB here) even when the answer needs a few posting lists: reading only the
+needed lists is the next saving for this shape.
+
+**Tests.** `tests/id_order_pattern.rs`: seeded random namespaces (checkpoint segments from five write rounds, two more rounds left
+in the tail, replacements and deletes between them; integer and string IDs), 10 filters (common, rare, absent glob, `IGlob`, regex,
+match-all, `And`, `NotGlob`) times both directions times five limit and offset pairs, cold and warm engine, each compared with
+`query_exhaustive`. Breaking `take(k)` or the descending iteration makes them fail.
+
+### Round IE1b: bound the waves
+
+The coordinator's review of IE1 found two cost problems, both fixed with no format change and no setting.
+
+1. **The waves skipped the PD1b rental.** Each query started its spend at zero, never fed the shared `verify-spend:` counter, and
+   never marked the dictionary bought, so repeated id-ordered queries each paid up to a dictionary's worth of block bytes without
+   ever buying it. Now `VerifyRental` (the counter, its `bought` flag, and its restart on eviction) is one piece of code used by
+   `dictionary_cheaper` and by the waves. A resident dictionary is compared first, in matcher runs against candidates, as in the
+   full path; a dictionary the cache cannot hold is never bought; every wave's block bytes go to the shared counter, and the wave
+   that reaches the dictionary's cost matches the dictionary against the candidates.
+2. **Sequential waves.** Doubling waves took about log2(candidate blocks) + 1 sequential reads on a rare pattern with false-positive
+   candidates (about 12 on a 1,000,000-row segment, against 1 before). Now there are at most three: one block; then a wave sized
+   from the first one's hit rate (blocks needed = twice the matches still missing times blocks read per match, at least two), or the
+   whole rest when the first block held no match; then every candidate left, in one parallel round. The bound is a budget, not a
+   tuned constant: the old path made one round, and a rare pattern may now make that round plus two (the first block and the sized
+   wave), which is what the brief allowed. A common pattern still ends in its first wave. Segments overlap too: every segment's rows
+   are found at once (`try_join_all`, as the other multi-segment paths do), instead of one segment after another.
+3. `ordered_pattern_rows` is called only for plain `Glob`, `IGlob`, and `Regex`; other filters no longer pay a second shadow lookup
+   for the unfiltered base.
+
+**Tests.** `tests/id_order_waves.rs`: a store whose reads each take 20 ms counts sequential round trips (the same depth rule as
+`sum_round_overlap.rs`). A 6,000-row segment where every row is a trigram candidate and ten match: waves at most 3 (a wave counter,
+`pattern_waves`), round trips deep within 2 of the full path. A mutation that sizes every wave at one block makes it fail (24 waves,
+13 deep against 3). A second test queries repeatedly on one engine and checks the dictionary is bought and then answers without
+verifying. `tests/id_order_pattern.rs` now also asserts the namespace has at least two segments and that IDs were written twice
+(replacements in newer segments), runs UUID IDs, and runs the full path first so the predicate cache is warm. A namespace cannot hold
+mixed integer and string IDs (writes are refused), so the mixed-ID guard in the scan has no end-to-end test.
+
+**Local numbers after IE1b** (same 200,000-row probe, release, cold ms / requests / warm ms): glob 1 in 10 10.6 / 25 / 1.4; regex 1 in
+10 8.0 / 25 / 0.5; glob 1 in 10,000 8.8 / 43 / 0.8; regex 1 in 10,000 12.7 / 43 / 0.6; absent 2.9 to 6.1 / 11 / 0.2. They hold the IE1
+results. Not measured: cold S3 (the bound above is counted in round trips on a delayed store instead).
+
 ## Round TR1: a cold pattern query reads the trigram index's keys and the bitmaps it needs, not the file (ships; 150,000 rows of text: an absent pattern reads 125 MB less, 16 times fewer bytes)
 
 **What the trace found first.** Round TG2's ranged read applied to the bitmaps only. `trigram_index` still did `reader.read(0..file.size)` to open the index, so a cold glob, regex, or fuzzy query fetched the whole file (in the JSON era and after TB1's binary form), and TG2 and TB1 both note that ("the file is fetched whole"). IE1's 5.6 MB of a 5.7 MB cold id-ordered query is exactly this: 10 segments of about 450 KB.
