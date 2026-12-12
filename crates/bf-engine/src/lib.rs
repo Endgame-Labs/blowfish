@@ -22,6 +22,7 @@ mod pattern;
 mod plan;
 mod read_cache;
 mod segment;
+pub use segment::pattern_paths;
 mod snapshot;
 mod sparse;
 mod statistics;
