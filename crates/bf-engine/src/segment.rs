@@ -2856,11 +2856,271 @@ async fn dictionary(
     if !keep {
         return Ok(Arc::new(value));
     }
-    Ok(read_cache::insert(
-        &key,
-        col.blocks[0].length.saturating_mul(32),
-        value,
-    ))
+    let charge = decoded_bytes(&value);
+    Ok(read_cache::insert(&key, charge, value))
+}
+/// The heap and inline bytes a decoded dictionary holds, from the layout of what it allocates: a
+/// `(Value, RoaringBitmap)` pair per distinct value, the value's strings and arrays, and each
+/// bitmap's serialized size (its containers are about that).
+fn decoded_bytes(values: &[(Value, RoaringBitmap)]) -> u64 {
+    fn heap(value: &Value) -> usize {
+        match value {
+            Value::String(s) => s.capacity(),
+            Value::Array(items) => {
+                items.capacity() * size_of::<Value>() + items.iter().map(heap).sum::<usize>()
+            }
+            Value::Object(map) => map
+                .iter()
+                .map(|(k, v)| k.capacity() + size_of::<Value>() + heap(v))
+                .sum(),
+            _ => 0,
+        }
+    }
+    let inline = size_of_val(values);
+    let held: usize = values
+        .iter()
+        .map(|(value, rows)| heap(value) + rows.serialized_size())
+        .sum();
+    (inline + held) as u64
+}
+/// How many glob and regex predicates each path has answered, per segment, since the process
+/// began: the dictionary before the trigram index opened, the dictionary after it, and
+/// verification of the index's candidates. Read by tests through [`pattern_paths`], so a test can
+/// assert which path ran instead of inferring it from the answer, which is the same on all three.
+static PATTERN_PATHS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// `[dictionary without the index, dictionary after the index, verified candidates]`: see
+/// [`PATTERN_PATHS`].
+#[doc(hidden)]
+pub fn pattern_paths() -> [u64; 3] {
+    PATTERN_PATHS
+        .each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+/// A filterable attribute's value dictionary in one segment, which a glob or regex predicate can
+/// match once per distinct value instead of once per candidate row.
+///
+/// One unit prices every choice below: **bytes of JSON decoded**. The dictionary's block is stored
+/// raw, so it costs its stored length; a docs block is zstd-compressed, so it costs its
+/// uncompressed length (what verifying a row decodes). Only the trigram index is priced in bytes
+/// read, because that is all it costs to open. A dictionary already decoded costs no bytes, and is
+/// priced in matcher runs against matcher runs instead.
+struct PatternDictionary {
+    reader: ObjectReader,
+    column: Column,
+    attribute: String,
+    /// What the dictionary costs to read and decode (its block's stored bytes).
+    bytes: u64,
+}
+/// Decoded bytes an entry takes at most, per stored byte, for the decision to buy a dictionary
+/// before it is read. A decoded entry is a 56-byte pair plus its string and bitmap; the shortest
+/// stored entry (`["",[0]],`) is 9 bytes, so no stored byte decodes to more than 8. Measured
+/// (round PD1b), 200,000-row dictionaries decode to 0.4 to 2.5 times their stored size. The charge
+/// a decoded dictionary actually takes is its measured size ([`decoded_bytes`]).
+const DECODED_PER_STORED: u64 = 8;
+impl PatternDictionary {
+    fn key(&self) -> String {
+        format!("{}:{}", self.reader.file.key, self.attribute)
+    }
+    /// The decoded dictionary when the cache already holds it. A look: it does not refresh the
+    /// entry, because a decision must not keep alive what it only asks about.
+    fn resident(&self) -> Option<Arc<Vec<(Value, RoaringBitmap)>>> {
+        read_cache::peek(&self.key())
+    }
+    /// Whether the cache would keep this dictionary once decoded. One it would refuse (or evict
+    /// at once) is read and decoded again by every query that wants it, so it is never bought.
+    fn holdable(&self) -> bool {
+        read_cache::can_hold(self.bytes.saturating_mul(DECODED_PER_STORED))
+    }
+    /// Rows holding a value that passes the pattern `f` (or, for a negated pattern, that fails
+    /// it) among those of `scope`, matching each distinct value once. A row's value is its whole
+    /// attribute, so a row of several strings is in the bitmap of its one array, which passes
+    /// when any string does, as in [`filter::matches`]. Rows with no value are `Null`'s.
+    async fn rows(
+        &self,
+        f: &Filter,
+        schema: &Schema,
+        scope: &RoaringBitmap,
+    ) -> Result<RoaringBitmap, ApiError> {
+        let values = dictionary(&self.reader, &self.column, &self.attribute, true).await?;
+        let mut out = RoaringBitmap::new();
+        for (value, rows) in values.iter() {
+            let passes = match filter::pattern_matches_value(f, value) {
+                Some(passes) => passes?,
+                None => {
+                    let doc = Document::from_iter([(self.attribute.clone(), value.clone())]);
+                    filter::matches(f, Some(&doc), None, schema)?
+                }
+            };
+            if passes {
+                out |= rows;
+            }
+        }
+        Ok(out & scope)
+    }
+}
+/// The segment's dictionary for `attribute`, when the attribute is filterable and has one.
+async fn pattern_dictionary(
+    store: &Storage,
+    segment: &Segment,
+    schema: &Schema,
+    attribute: &str,
+) -> Result<Option<PatternDictionary>, ApiError> {
+    if schema.get(attribute).and_then(|cfg| cfg.filterable) != Some(true) {
+        return Ok(None);
+    }
+    let Some(file) = segment.files.get("filters") else {
+        return Ok(None);
+    };
+    let reader = ObjectReader::new(store, file);
+    let dir = directory(&reader).await?;
+    let Some(column) = dir.columns.get(attribute) else {
+        return Ok(None);
+    };
+    let Some(bytes) = column.blocks.first().map(|b| b.length) else {
+        return Ok(None);
+    };
+    Ok(Some(PatternDictionary {
+        column: column.clone(),
+        reader,
+        attribute: attribute.to_owned(),
+        bytes,
+    }))
+}
+/// Bytes of JSON that verifying the rows `rows` decodes: their docs blocks, each once, at their
+/// uncompressed length. Stops counting at `limit`, which is all a comparison needs.
+fn verify_bytes(col: &Column, rows: &RoaringBitmap, limit: u64) -> Result<u64, ApiError> {
+    let (mut bytes, mut iter) = (0u64, rows.iter());
+    while let Some(row) = iter.next() {
+        let block = row as usize / BLOCK_ROWS;
+        let b = col.blocks.get(block).ok_or_else(corrupt)?;
+        bytes += b.uncompressed_length.map_or(b.length, |n| n as u64);
+        if bytes >= limit {
+            break;
+        }
+        // The rest of this block is the same bytes.
+        match u32::try_from((block + 1) * BLOCK_ROWS) {
+            Ok(next) => iter.advance_to(next),
+            Err(_) => break,
+        }
+    }
+    Ok(bytes)
+}
+/// The docs column of `attribute`, which verifying rows reads.
+async fn docs_column(
+    store: &Storage,
+    segment: &Segment,
+    attribute: &str,
+) -> Result<Option<Column>, ApiError> {
+    let Some(docs) = segment.files.get("docs") else {
+        return Ok(None);
+    };
+    let dir = directory(&ObjectReader::new(store, docs)).await?;
+    Ok(dir.columns.get(attribute).cloned())
+}
+/// Bytes scanned or verified that a bought dictionary would have saved, kept in the decoded
+/// cache (a cold cache starts it again at zero). `bought` is set when the counter paid for a
+/// dictionary, so a later query that finds none resident knows it was evicted (or refused), and
+/// starts the rental again instead of buying it at the first candidate block.
+#[derive(Default)]
+struct Rental {
+    spent: std::sync::atomic::AtomicU64,
+    bought: std::sync::atomic::AtomicBool,
+}
+/// Whether a pattern predicate over `live` rows should match the segment's value dictionary
+/// without opening its trigram index at all. Before the index is open, the query can see two
+/// prices: opening the index reads all `index.size` bytes, once, and then serves every query from
+/// memory; the dictionary reads its own bytes once, but every query then scans them. That is ski
+/// rental: scan the dictionary while the bytes scanned in total stay under the index's size, then
+/// open the index, which never pays more than twice the better choice and needs no tuned
+/// constant. Around that:
+/// - An open index is not rented against: [`dictionary_cheaper`] decides with its candidates.
+/// - Verifying every live row decodes `verify_bytes(live)`; a dictionary that costs more than that
+///   is never cheaper, so a narrow `live` (an `And` that narrowed it first) goes to the index.
+/// - A dictionary already decoded costs no bytes: matcher runs decide, one per distinct value
+///   against one per live row.
+/// - With no counter that outlives the query (no cache, or a disk warm), nothing is remembered, so
+///   the two reads are compared directly: the dictionary when it is the smaller.
+async fn rent_dictionary(
+    store: &Storage,
+    segment: &Segment,
+    index: &SegmentFile,
+    dict: &PatternDictionary,
+    live: &RoaringBitmap,
+) -> Result<bool, ApiError> {
+    // Looking, not reading: the query that uses the index records its own hit.
+    if read_cache::peek::<crate::pattern::Trigrams>(&index.key).is_some() {
+        return Ok(false);
+    }
+    if let Some(values) = dict.resident() {
+        return Ok(values.len() as u64 <= live.len());
+    }
+    if let Some(col) = docs_column(store, segment, &dict.attribute).await?
+        && verify_bytes(&col, live, dict.bytes)? < dict.bytes
+    {
+        return Ok(false);
+    }
+    let Some(rent) = read_cache::shared(&format!("dictionary-rent:{}", index.key), Rental::default)
+    else {
+        return Ok(dict.bytes <= index.size);
+    };
+    let spent = rent.spent.load(std::sync::atomic::Ordering::Relaxed);
+    if spent.saturating_add(dict.bytes) > index.size {
+        return Ok(false);
+    }
+    rent.spent
+        .fetch_add(dict.bytes, std::sync::atomic::Ordering::Relaxed);
+    Ok(true)
+}
+/// Whether, with the trigram index open and `candidates` its rows, matching the dictionary is
+/// cheaper than verifying those rows' stored text. Verifying reads and decodes the docs blocks
+/// the candidates sit in, every query; the dictionary reads and decodes its own block once, and
+/// then the cache has it. A dictionary already decoded costs no read, so it is compared in
+/// matcher runs: one per distinct value against one per candidate. One not yet decoded is ski
+/// rental in bytes of JSON decoded: verify while all the block bytes decoded that way (this
+/// query's and the earlier ones') stay under the dictionary's size, then decode it, which never
+/// pays more than twice the better choice. A first query whose candidates alone span more block
+/// bytes than the dictionary decodes it at once.
+///
+/// The rental restarts whenever a bought dictionary is not resident later (evicted, or the cache
+/// refused it), so the two-times bound holds across evictions. A dictionary the cache could not
+/// hold is never bought.
+async fn dictionary_cheaper(
+    store: &Storage,
+    segment: &Segment,
+    dict: &PatternDictionary,
+    candidates: &RoaringBitmap,
+) -> Result<bool, ApiError> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    if let Some(values) = dict.resident() {
+        return Ok(values.len() as u64 <= candidates.len());
+    }
+    if !dict.holdable() {
+        return Ok(false);
+    }
+    let Some(col) = docs_column(store, segment, &dict.attribute).await? else {
+        return Ok(false);
+    };
+    let key = format!("verify-spend:{}:{}", dict.reader.file.key, dict.attribute);
+    let Some(spend) = read_cache::shared(&key, Rental::default) else {
+        // Nothing is remembered between queries: one query's own candidates decide.
+        return Ok(verify_bytes(&col, candidates, dict.bytes)? >= dict.bytes);
+    };
+    if spend.bought.swap(false, Relaxed) {
+        // Bought, and gone: the dictionary was evicted. Start the rental over.
+        spend.spent.store(0, Relaxed);
+    }
+    let remaining = dict.bytes.saturating_sub(spend.spent.load(Relaxed));
+    let bytes = verify_bytes(&col, candidates, remaining)?;
+    if bytes >= remaining {
+        spend.bought.store(true, Relaxed);
+        return Ok(true);
+    }
+    spend.spent.fetch_add(bytes, Relaxed);
+    Ok(false)
 }
 pub(crate) fn filter_rows<'a>(
     store: &'a Storage,
@@ -2935,8 +3195,36 @@ pub(crate) fn filter_rows<'a>(
                         | bf_types::FilterOp::NotIGlob
                 ) && let Some(file) = segment.files.get(&format!("trigram:{attribute}"))
                 {
+                    // A glob or regex over a filterable attribute can be matched once per
+                    // distinct value instead of once per row (fuzzy cannot: it has no dictionary).
+                    let dict = if *op == bf_types::FilterOp::Fuzzy {
+                        None
+                    } else {
+                        pattern_dictionary(store, segment, schema, attribute).await?
+                    };
+                    if let Some(dict) = &dict
+                        && rent_dictionary(store, segment, file, dict, live).await?
+                    {
+                        PATTERN_PATHS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return dict.rows(f, schema, live).await;
+                    }
                     let index = trigram_index(store, file).await?;
                     let candidates = index.candidates(store, f, live).await?;
+                    if let Some(dict) = &dict
+                        && dictionary_cheaper(store, segment, dict, &candidates).await?
+                    {
+                        // A negated pattern passes the rows the positive one does not match, which
+                        // the candidates (a superset of the positive matches) do not bound.
+                        let negated = matches!(
+                            op,
+                            bf_types::FilterOp::NotGlob | bf_types::FilterOp::NotIGlob
+                        );
+                        PATTERN_PATHS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return dict
+                            .rows(f, schema, if negated { live } else { &candidates })
+                            .await;
+                    }
+                    PATTERN_PATHS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let columns = std::collections::BTreeSet::from([attribute.clone()]);
                     let docs =
                         projected_documents(store, segment, &candidates, Some(&columns)).await?;
