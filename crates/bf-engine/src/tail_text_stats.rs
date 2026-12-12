@@ -244,7 +244,7 @@ mod tests {
         let words = [
             "red", "fox", "blue", "a", "prefix", "été", "zz", "w1", "w2", "w3",
         ];
-        let mut text = |rnd: &mut dyn FnMut() -> u64| {
+        let text = |rnd: &mut dyn FnMut() -> u64| {
             (0..rnd() % 9)
                 .map(|_| words[(rnd() % words.len() as u64) as usize])
                 .collect::<Vec<_>>()
@@ -256,7 +256,7 @@ mod tests {
             1 => doc["text"] = json!(null),
             _ => doc["text"] = json!(text(rnd)),
         }
-        if rnd() % 2 == 0 {
+        if rnd().is_multiple_of(2) {
             doc["other"] = json!([text(rnd), text(rnd)]);
         }
         Arc::new(serde_json::from_value(doc).unwrap())

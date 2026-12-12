@@ -38401,3 +38401,60 @@ No server run was OOM-killed. I did not compare partitions or recall for these r
   ranges are rare, and I did not build that.
 - The driver is unchanged (`bench/la1/drive.py`); the two scripts that ran the pairs are not kept, since they only cd, copy the base,
   drop the cache, and call it.
+
+## Round TW2: the tail's BM25 statistics kept per namespace (ships: 1.8 times a tail query, 1.7 times live p50)
+
+**Verdict: ships.** TW1 found that `adjust_summary` (the per-row, per-term walk that folds the unindexed tail into the corpus statistics) was about 360 ms of
+a 600 to 990 ms BM25 query on a 300,000-row tail. The tail's counts depend only on the tail, so the namespace now keeps them
+(`crates/bf-engine/src/tail_text_stats.rs`): per text field, the document count, the total length, and a term-to-document-frequency map over the whole tail.
+
+**How.** The index remembers the row map it counted (an `imbl` map that shares structure with the live one). A query diffs its own tail against it,
+which skips shared nodes and so visits only the changes, and applies them as signed deltas: replaced and deleted rows subtract their analysis, new and
+replaced rows add theirs. When the changes outnumber the tail's rows (a publication drained it, the schema changed) it rebuilds from the current rows,
+with the analysis and the tally fanned out over the query pool. One index per namespace sits in `NamespaceState` next to `tail_identity`, so every
+snapshot shares it, and it is updated under its lock: concurrent queries build it once (no herd) and later ones find only a small diff. A query reads its
+terms from the map in O(terms). Counts are integers, so scores are bit-identical. `gather` still runs for scoring (see the ceiling below).
+
+**Retired promptly.** The index holds the previous tail's row map only until the next sync. `apply_owned` counts the rows each write touches, and once
+they outnumber the tail's rows the index drops itself (the sync would rebuild anyway), and a publication clears it. A test asserts the old rows are released.
+**Memory.** The map has one entry per distinct term in the tail, which is no more than the resident per-row analysis the tail already pays for (inside
+`drain::TAIL_AMPLIFICATION`), and it shrinks with the tail (a test asserts a drained tail leaves nothing). Peak RSS at equal appended rows is unchanged in the median.
+
+**Tests.** `tail_text_stats::tests`: a randomized tail (400 steps of inserts, replaces, deletes, drains, with older snapshots replayed out of order) matches a
+fresh tokenize-and-count oracle on documents, total length, and every query term's document frequency, for a text field and an array field with nulls and
+empty strings; a second test checks the release of the old rows. The existing `serialized_snapshots_match_reference_across_writes_deletes_and_publications` and the shadow test
+compare whole query results with the reference.
+
+### Results (local release build, `memory://`, 8-vCPU shared VM; main is the TW1 merge `555322f5`)
+
+Static tail, TW1's driver (`TW1_TAIL_ROWS=300000`, four terms, 90-token rows):
+
+| | Main | Branch | Ratio |
+|---|---:|---:|---:|
+| One reader, full query | 676, 687 ms | 362, 382 ms | 1.8 times |
+| Four readers, per batch of four | 2,679, 2,579 ms | 1,569, 1,640 ms | 1.65 times |
+
+Live: `text_tail::tests::tw2_live` (ignored driver): 150,000 rows preloaded, then 40,000 rows appended in 1,000-row batches every 100 ms (or as fast as writes
+commit) while 4 clients run the same BM25 query against fresh strong snapshots. Three alternating pairs:
+
+| Run | p50 / p90 ms, main | p50 / p90 ms, branch | Wall for the 40,000 appends, main | branch | Peak RSS MB, main | branch |
+|---|---|---|---:|---:|---:|---:|
+| 1 | 646 / 812 | 313 / 461 | 15.8 s | 13.4 s | 863 | 950 |
+| 2 | 425 / 615 | 244 / 346 | 16.1 s | 9.1 s | 851 | 859 |
+| 3 | 394 / 624 | 241 / 318 | 14.0 s | 9.4 s | 856 | 860 |
+
+Medians: p50 425 to 244 ms (**1.74 times**; bar 1.15), appends 15.8 to 9.4 s (faster, bar: within 5 percent), peak RSS 856 to 860 MB (within 1 percent; run 1's branch peak,
+950 MB, is the one outlier, and the other four runs of each arm agree). The first live attempt with a fixed time instead of fixed rows also showed the branch appending 1.6 times as many
+rows in the same 20 s, which made its tail larger and its RSS look 13 percent higher: compare at equal rows.
+
+`perf stat` is not usable on this VM (no kernel perf tools), so the brief's instructions-per-query measure was not taken; user CPU for the whole run fell the same way as the wall clock
+(for example 54 s to 37 s of user time in pair 2 for the same appended rows and about the same query count). I did not run the EC2 wall-clock pass: the local gain is far outside the noise.
+
+### Ceiling for a per-snapshot posting map (measured, not built)
+
+`text_tail::tests::tw2_posting` (ignored; `TW2_TAIL_ROWS=300000`), release, the same 300,000 rows of 90 tokens and four query terms. Scoring every row's cached terms takes
+**250 ms**; scoring only the rows that hold a query term (30 percent of rows) takes **75 ms**, so a posting map would save about 175 ms of scoring (3.3 times on that part), and a build
+over the four terms alone costs 231 ms once. But a map over every term holds one entry per (term, row): **26.6 million entries at 300,000 rows, about 202 MB at 8 bytes each** before the map's own
+overhead, which is 23 percent of the 860 MB peak of the live runs above and four times the brief's 5 percent RSS bar, and it would have to be maintained row by row as the tail takes writes. I did not build it.
+The gain is real only where few rows hold the query terms (rare terms, many distinct ones); the synthetic Zipf-ish corpus has 30 percent hit rows, and a passage corpus with common query words has more.
+A later round could keep postings only for terms that are rare in the tail (a frequent term's rows are most of the tail anyway), which bounds the map, and needs its own ceiling test on real queries.

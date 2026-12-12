@@ -701,6 +701,87 @@ mod tests {
         );
     }
 
+    /// Ceiling for a per-snapshot term-to-rows posting map: score only the rows that hold a
+    /// query term, against scoring every row (`TW2_TAIL_ROWS=300000`, `--ignored tw2_posting`).
+    #[tokio::test]
+    #[ignore = "timing run"]
+    async fn tw2_posting() {
+        let rows: u64 = std::env::var("TW2_TAIL_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300_000);
+        let schema: Schema =
+            serde_json::from_value(json!({"text":{"type":"string","full_text_search":true}}))
+                .unwrap();
+        let cfg = schema["text"].text_config().unwrap();
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let docs: Vec<Arc<Document>> = (0..rows)
+            .map(|id| {
+                let text = (0..90)
+                    .map(|_| format!("w{}", (rnd() % 4000).min(rnd() % 4000) * 5))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Arc::new(serde_json::from_value(json!({"id":id,"text":text})).unwrap())
+            })
+            .collect();
+        let analyzer = Analyzer::new(&schema);
+        let refs: Vec<_> = docs.iter().collect();
+        let analyses = analyzer.analyze_all(&refs);
+        let query = bf_text::Query::new(text::tokens(&json!("w5 w100 w2000 w15"), &cfg), false);
+        let stats = bf_text::CorpusStats {
+            total_docs: rows,
+            average_doc_length: 90.0,
+            ..Default::default()
+        };
+        let scorer = bf_text::PreparedQuery::new(&query, &stats, &cfg);
+        let t = std::time::Instant::now();
+        let mut hits = 0usize;
+        let mut sum = 0.0f64;
+        for a in &analyses {
+            let score = a
+                .fields
+                .get("text")
+                .map_or(0.0, |terms| scorer.score(terms));
+            hits += usize::from(score > 0.0);
+            sum += f64::from(score);
+        }
+        let all_ms = t.elapsed().as_secs_f64() * 1e3;
+        // The map: query term to the rows holding it (built here for the four terms only; a real
+        // map would hold every term, one entry per (term, row)).
+        let t = std::time::Instant::now();
+        let mut postings: std::collections::BTreeSet<usize> = Default::default();
+        let mut entries = 0usize;
+        for (i, a) in analyses.iter().enumerate() {
+            let terms = &a.fields["text"];
+            entries += terms.terms().count();
+            if ["w5", "w100", "w2000", "w15"]
+                .iter()
+                .any(|t| terms.frequency(t) > 0)
+            {
+                postings.insert(i);
+            }
+        }
+        let build_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        let mut sum2 = 0.0f64;
+        for &i in &postings {
+            sum2 += f64::from(scorer.score(&analyses[i].fields["text"]));
+        }
+        let some_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "TW2POSTING rows={rows} hit_rows={hits} ({:.1} percent) score_all_ms={all_ms:.1} score_posting_rows_ms={some_ms:.1} full_map_entries={entries} (x8 bytes = {} MB) build_ms={build_ms:.1} same={}",
+            hits as f64 * 100.0 / rows as f64,
+            (entries * 8) >> 20,
+            sum == sum2
+        );
+    }
+
     #[tokio::test]
     async fn queries_never_copy_the_tail() {
         let (engine, store, config) = tail_namespace(3000).await;
