@@ -317,31 +317,15 @@ pub(crate) fn matches(
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| scalar(v, &operand, *op))),
                 Glob | NotGlob | IGlob | NotIGlob => {
-                    let glob = globset::GlobBuilder::new(
-                        operand
-                            .as_str()
-                            .ok_or_else(|| ApiError::bad("Glob requires a string"))?,
-                    )
-                    .case_insensitive(matches!(op, IGlob | NotIGlob))
-                    .build()
-                    .map_err(|_| ApiError::bad("invalid glob pattern"))?
-                    .compile_matcher();
-                    let found = strings(actual).iter().any(|s| glob.is_match(s));
+                    let found =
+                        glob_matches(operand.as_str(), matches!(op, IGlob | NotIGlob), actual)?;
                     if matches!(op, NotGlob | NotIGlob) {
                         !found
                     } else {
                         found
                     }
                 }
-                Regex => {
-                    let regex = regex::Regex::new(
-                        operand
-                            .as_str()
-                            .ok_or_else(|| ApiError::bad("Regex requires a string"))?,
-                    )
-                    .map_err(|_| ApiError::bad("invalid regex"))?;
-                    strings(actual).iter().any(|s| regex.is_match(s))
-                }
+                Regex => regex_matches(operand.as_str(), actual)?,
                 ContainsAllTokens | ContainsAnyToken | ContainsTokenSequence => {
                     let config = cfg
                         .and_then(AttributeSchema::text_config)
@@ -373,6 +357,67 @@ pub(crate) fn matches(
             })
         }
     }
+}
+thread_local! {
+    static GLOB: std::cell::RefCell<Option<((bool, String), globset::GlobMatcher)>> =
+        const { std::cell::RefCell::new(None) };
+    static REGEX: std::cell::RefCell<Option<(String, regex::Regex)>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Whether any string of `actual` matches the glob. Kept out of line so that adding or changing a
+/// matcher does not change how the hot arms of [`matches`] compile.
+#[inline(never)]
+fn glob_matches(
+    pattern: Option<&str>,
+    insensitive: bool,
+    actual: &Value,
+) -> Result<bool, ApiError> {
+    let pattern = pattern.ok_or_else(|| ApiError::bad("Glob requires a string"))?;
+    with_matcher(
+        &GLOB,
+        |(i, p)| *i == insensitive && p == pattern,
+        || {
+            let glob = globset::GlobBuilder::new(pattern)
+                .case_insensitive(insensitive)
+                .build()
+                .map_err(|_| ApiError::bad("invalid glob pattern"))?
+                .compile_matcher();
+            Ok(((insensitive, pattern.to_owned()), glob))
+        },
+        |glob| strings(actual).iter().any(|s| glob.is_match(s)),
+    )
+}
+/// Whether any string of `actual` matches the regular expression.
+#[inline(never)]
+fn regex_matches(pattern: Option<&str>, actual: &Value) -> Result<bool, ApiError> {
+    let pattern = pattern.ok_or_else(|| ApiError::bad("Regex requires a string"))?;
+    with_matcher(
+        &REGEX,
+        |p| p == pattern,
+        || {
+            let regex = regex::Regex::new(pattern).map_err(|_| ApiError::bad("invalid regex"))?;
+            Ok((pattern.to_owned(), regex))
+        },
+        |regex| strings(actual).iter().any(|s| regex.is_match(s)),
+    )
+}
+/// Runs `use_it` with the matcher in `slot` when `same` accepts its key, else with one `build`
+/// makes (and keeps). A filter checks one row at a time and compiling a glob or a regex costs far
+/// more than matching one passage, so rebuilding it for every row made verifying a candidate set
+/// cost the same per row however short the text.
+fn with_matcher<K, M, R>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<(K, M)>>>,
+    same: impl Fn(&K) -> bool,
+    build: impl FnOnce() -> Result<(K, M), ApiError>,
+    use_it: impl FnOnce(&M) -> R,
+) -> Result<R, ApiError> {
+    slot.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if !slot.as_ref().is_some_and(|(k, _)| same(k)) {
+            *slot = Some(build()?);
+        }
+        Ok(use_it(&slot.as_ref().expect("filled above").1))
+    })
 }
 /// Runs `f` with the fuzzy query prepared from `params` and `query`. A filter checks
 /// one row at a time, so the last preparation is kept per thread and reused while the
