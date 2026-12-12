@@ -1022,7 +1022,11 @@ mod tests {
             sensitive: file.sensitive.clone(),
             folded: file.folded.clone(),
         };
-        for b in plain.sensitive.values_mut().chain(plain.folded.values_mut()) {
+        for b in plain
+            .sensitive
+            .values_mut()
+            .chain(plain.folded.values_mut())
+        {
             b.remove_run_compression();
         }
         assert!(plain.to_binary().unwrap().len() > bytes.len() * 2);
