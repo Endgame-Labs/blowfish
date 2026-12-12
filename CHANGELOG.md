@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.178] - 2026-12-11
+
 ### Changed
 
 - Glob and regex filters verify each candidate row against a matcher compiled once, not once per row. A case-insensitive glob over every row of a 40,000-row segment takes 0.11 s instead of 9.4 to 12.2 s (96.9 G to 0.4 G instructions), a case-sensitive glob 2.6 ms instead of 310, and a regex 3.5 ms instead of 38 (warm), and the first glob or regex query on a cold segment is 1.6 to 2.3 times faster. The rows and errors are the same (Round PV1 in [docs/benchmarks.md](docs/benchmarks.md), which also reports that verifying a small candidate set directly instead of opening the trigram index was 1.5 to 8.8 times faster cold in memory but level on S3, so it was not kept).
@@ -1306,7 +1308,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.178...HEAD
+[0.1.178]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...v0.1.178
 [0.1.177]: https://github.com/endgame-labs/blowfish/compare/v0.1.176...v0.1.177
 [0.1.176]: https://github.com/endgame-labs/blowfish/compare/v0.1.175...v0.1.176
 [0.1.175]: https://github.com/endgame-labs/blowfish/compare/v0.1.174...v0.1.175
