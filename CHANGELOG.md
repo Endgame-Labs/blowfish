@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- The trigram index is 41 percent smaller again (50.8 to 30.0 MB at 40,000 passages of 600 bytes, 163.6 to 97.2 MB at 150,000; a segment is 28 percent smaller at 40,000 rows and 26 percent at 150,000), with the harness's peak RSS 13 to 16 percent lower and the heap left by the first query 38 percent lower. The two case modes now share one map: a lowercase trigram's case-sensitive rows are the folded map's rows less a stored difference (the few rows that have it only as `Seg` or `SEG`), and only trigrams with an uppercase letter or a non-ASCII character are stored exact. Candidates are identical to before (a test asserts it for case-sensitive and case-insensitive fuzzy, glob, and regex filters, including `İ`, `ß`, and Greek final sigma), and every query costs the same instructions, within 1 percent. New segments write `BFTG0002`; older segments stay readable and are rewritten as compaction and recluster rebuild them. No setting. **Format note:** as with the binary index in v0.1.176, the bucket format marker does not change, but v0.1.176 and older cannot read this one (it refuses it with a corrupt-index error on the first fuzzy, regex, or glob query), so after this release writes to a bucket, do not go back to an older binary. Round TB2 in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.176] - 2026-12-11
 
 ### Changed

@@ -1242,14 +1242,11 @@ mod tests {
             "abc",
             "zzz",
         ];
-        let mut filters: Vec<(String, serde_json::Value, Box<dyn Fn(&str) -> bool>)> = vec![];
+        // Each filter, and the regex that decides its true matches (a glob has none here).
+        let mut filters: Vec<(String, serde_json::Value, Option<regex::Regex>)> = vec![];
         for r in regexes {
             let re = regex::Regex::new(r).unwrap();
-            filters.push((
-                format!("Regex {r}"),
-                json!(["s", "Regex", r]),
-                Box::new(move |t| re.is_match(t)),
-            ));
+            filters.push((format!("Regex {r}"), json!(["s", "Regex", r]), Some(re)));
         }
         for g in [
             "*Hello*",
@@ -1261,7 +1258,7 @@ mod tests {
             "*Row1?*",
         ] {
             for op in ["Glob", "IGlob", "NotGlob", "NotIGlob"] {
-                filters.push((format!("{op} {g}"), json!(["s", op, g]), Box::new(|_| true)));
+                filters.push((format!("{op} {g}"), json!(["s", op, g]), None));
             }
         }
         let mut exact_checked = 0;
@@ -1270,9 +1267,9 @@ mod tests {
             let a = full.candidates(&store, &f, &live).await.unwrap();
             let b = shared.candidates(&store, &f, &live).await.unwrap();
             assert!(a == b, "{name}: the shared form changed the candidates");
-            if name.starts_with("Regex") {
+            if let Some(re) = truth {
                 for (row, text) in rows.iter().enumerate() {
-                    if truth(text) {
+                    if re.is_match(text) {
                         assert!(b.contains(row as u32), "{name}: lost match {text:?}");
                         exact_checked += 1;
                     }

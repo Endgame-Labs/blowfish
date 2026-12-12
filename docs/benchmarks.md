@@ -37420,6 +37420,52 @@ On S3 the first query also reads 68 percent fewer bytes (the file is fetched who
 
 **Tests.** `binary_and_json_forms_read_the_same` (both forms read to the same bitmaps, empty index, deterministic bytes, binary under half the JSON); `binary_and_json_forms_give_the_same_candidates` (14 glob, iglob, regex, and fuzzy filters over 70,000 rows return identical candidate sets from both forms); `damaged_binary_files_are_refused_without_panicking` (every prefix, a trailing byte, every deleted byte, bit flips at every byte, and 5,000 random multi-byte mutations: no panic, and truncation or deletion always refused); and `resident_bytes_tracks_the_allocator` now runs for both forms. The legacy JSON tests are unchanged.
 
+## Round TB2: one folded trigram map serves both case modes (ships; 40,000 and 150,000 rows)
+
+**Question.** After TB1 the trigram file is still about two thirds of a segment, because it holds two maps: the exact (case-sensitive) trigrams and the lowercased ones. Can the two share postings, with identical results for case-sensitive queries?
+
+**First attempts (not shipped).**
+- *Folded map only, for every ASCII trigram* (Sol's idea). A case-sensitive query reads the folded postings, a superset, and every candidate is verified anyway. The trigram file was 51 percent smaller at 40,000 rows, but case-sensitive fuzzy queries were 2 times slower warm (11 to 15 ms to 30 ms), because `Seg` and `seg` share postings and the candidate sets grow.
+- *The same, keeping exact postings for trigrams that contain an uppercase letter.* 45 percent smaller, but regex and glob queries on lowercase literals were 8 to 10 percent slower warm for the same reason.
+
+**What ships.** Format `BFTG0002`, the same layout as `BFTG0001` with a different first map. A *plain* trigram (all ASCII, no uppercase letter) is not stored exact in the first map. Its exact rows are the folded map's rows for it, less a stored difference: the rows that have it only cased differently (`Seg`, `SEG`, or the Kelvin sign for `k`), written only when there are any. Every other trigram (an uppercase letter or any non-ASCII character, where folding is not a plain lowercase) is stored exact, as before. The reason it is exact: an ASCII window of lowercase letters in the text is the same window after lowercasing (lowercasing is per character for ASCII, and an expanding `İ` only inserts characters between windows), so the folded rows are a superset of the exact rows, and the stored difference removes the rest. A query applies the difference to the rows it still holds (never to a whole posting), so it allocates no more than before. The case-insensitive side is unchanged. Readers still read `BFTG0001` and the legacy JSON; the writer writes only `BFTG0002`. No setting.
+
+**Format note for the release notes.** As with TB1, the bucket format marker is not bumped. A release that cannot read `BFTG0002` (v0.1.176 and older) refuses it with a corrupt-index error on the first fuzzy, regex, or glob query, so after this release writes to a bucket, do not go back to an older binary. Segments written by older releases stay readable and are rewritten as compaction and recluster rebuild them.
+
+**Method.** `examples/trigram_scale.rs` (release, memory storage, 600-byte passages), main with TB1 against this branch, 3 interleaved runs each. The example now also times case-sensitive pattern filters (fuzzy, two regexes, a glob) and the case-insensitive ones (`IGlob`, `(?i)` regex), each repeat distinct so the filter cache never answers. The VM was at load 6 to 22 the whole time (other workers' gates; no quiet window was possible), where wall time and even CPU time swing by 20 to 90 percent on queries the change does not touch. So the example counts **user instructions per query** (`perf_event_open`, inherited by every thread), which repeat to about 1 percent here. It is the measure the bars are judged on; the wall times are in the table for the first query only, as a cross-check.
+
+| Rows | Measure | Main (TB1) | TB2 |
+|---:|---|---:|---:|
+| 40,000 | Trigram file | 50.84 MB | 29.99 MB (41.0 percent smaller) |
+| 40,000 | Segment bytes | 75.57 MB | 54.74 MB |
+| 40,000 | Heap left by the first query | 55.8 MB | 34.4 MB |
+| 40,000 | Peak RSS of the harness | 387 MB | 337 MB |
+| 40,000 | First zero-candidate query (instructions, wall) | 35.7 M, 72 ms | 29.2 M, 57 ms |
+| 150,000 | Trigram file | 163.56 MB | 97.22 MB (40.6 percent smaller) |
+| 150,000 | Segment bytes | 252.67 MB | 186.33 MB |
+| 150,000 | Heap left by the first query | 174.4 MB | 107.5 MB |
+| 150,000 | Peak RSS of the harness | 1,146 MB | 967 MB |
+| 150,000 | First zero-candidate query (instructions, wall) | 90.5 M, 230 ms | 78.0 M, 126 ms |
+
+Warm and first-query **instructions per query** (median of the 9 warm samples, p50 and p90), main against TB2. Every case is within 1 percent of main, except where noted.
+
+| Case | 40,000 rows, warm p50 / p90 (M) | 150,000 rows, warm p50 / p90 (M) |
+|---|---:|---:|
+| case-sensitive fuzzy `Segmentation` | 78.5 / 78.9 against 78.4 / 78.6 | 305.8 / 308.0 against 305.4 / 307.2 |
+| case-sensitive regex, rare | 338.6 / 347.7 against 338.6 / 339.1 | 1,252.8 / 1,253.9 against 1,253.2 / 1,254.3 |
+| case-sensitive regex, common | 47.8 / 47.8 against 47.9 / 47.9 | 173.7 / 174.2 against 174.0 / 174.4 |
+| case-sensitive glob `*Segment*` | 2,549 / 2,686 against 2,549 / 2,550 | 9,264 / 9,265 against 9,263 / 9,265 |
+| `IGlob` and `(?i)` regex (folded side; these verify every row, so 96.8 and 93.6 G at 40,000 rows, 363 and 349 G at 150,000) | within 0.01 percent | within 0.01 percent |
+| fuzzy filter, rare and common | 52.9 / 54.3 against 53.2 / 54.6; 196.5 / 205.5 against 196.4 / 206.5 | 206.2 / 210.2 against 206.4 / 210.2; 744 / 774 against 742 / 775 |
+
+The candidate sets are identical to the full form's (a test asserts equality, not a superset), so the verified rows, and the work done verifying them, cannot change. The extra work is one more key lookup per plain trigram, which shows as under 0.2 percent of a query.
+
+**Wall time.** Wall times are in the logs but are not the evidence: at load 6 to 22, the same binary's p90 moved by up to 250 percent between runs, and TB2 also shows slower walls than main at 150,000 rows (warm p50 +3 to +21 percent) while executing the same instructions, which is the scheduler and cache pressure of the other workers, not the code. A quiet-machine wall-time run (EC2, or a window on this VM) would confirm it; I did not run one.
+
+**Against the bars.** Trigram bytes at least 25 percent smaller: met (41.0 and 40.6 percent). Case-sensitive warm p90 no more than 5 percent slower: met on instructions (-0.4 to +0.2 percent on four case-sensitive cases at both sizes; not confirmed in wall time, see above). Nothing else slower than 3 percent: met on instructions (every case within 1 percent; the first query is 14 to 18 percent fewer instructions).
+
+**Tests.** `shared_form_never_loses_a_match` builds both forms over mixed case, `İ`, `ß`, Greek final sigma, the Kelvin sign, accented capitals, and 200 rows, and asserts the same candidates for 29 regexes (checking every true match is a candidate), 28 glob filters (`Glob`, `IGlob`, `NotGlob`, `NotIGlob`), and 9 fuzzy filters in both case modes. The TB1 tests now write `BFTG0001` explicitly (they cover the old reader), and they and the damage tests pass unchanged.
+
 ## Round PB3: profile text indexing after PB2, and the serial `finish` that hid behind it (1.16 times faster to indexed; the bar of 1.3 times is missed, nothing ships)
 
 **Question.** After TA1 and PB2, the NQ text-only load indexes in about 40 s, on 4.6 of 8 cores. Where does the rest of the wall time go, and does the next one or two leads reach 1.3 times faster to indexed (at most 10 percent more peak RSS, identical segments and results)?
