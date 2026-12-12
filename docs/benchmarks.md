@@ -38998,6 +38998,43 @@ Pairs are two alternating passes (A then B, then B then A). Varying the prefetch
 
 **Cost.** One m7gd.2xlarge on-demand for about 25 minutes (under $0.50), terminated, with its security group and key pair deleted; no instances or volumes tagged `Project=blowfish` remain.
 
+## Round TW5: keep the shared tail healthy (ships: 1.9 times under cache pressure; one-pass term lookup killed)
+
+**Verdict.** The repair ships; the one-pass term lookup does not. TW4's shared `PreparedTail` held `Weak` rows, so an evicted analysis left a dead slot that every later query paid for with a cache lookup (and, when the cache lacked the row, an analysis that it also admitted, evicting rows the tail held alive). Nothing ever put a fresh `Weak` back. Same-content replaces were worse: `imbl`'s diff compares values, so an upsert of identical content yields no diff item, and the old row's slot kept a pointer that no longer matched.
+
+**Design.**
+- Readers count their misses on the shared tail (a relaxed atomic add, on the miss path only). Nothing else changes for a reader that hits; no lock and no slot write, so readers never wait.
+- A miss no longer admits the row to the analysis cache. A reader takes the cache's answer if it has one, and analyzes for itself otherwise. Admitting it evicted a row some slot held alive, so a cache with room for half of the rows made every row miss on every query.
+- When the misses since the slots were last good reach 1/128 of the rows (the walk's cost in analyses: 59 ns a slot against 6.4 microseconds to analyze a 120-word row, measured in release on 50,000 rows, 1 to 109; the analyses of dead rows pay back within one more query, so only the walk needs paying for), the next `TailTextStats::prepared` builds a repaired copy: it checks every slot against its row (dead or stale), analyzes and admits only those rows, and shares the rest. The copy is stored like an extended tail; readers of the old one are untouched. `extend` carries the miss count forward, since it copies dead slots forward.
+- A repair that does not stick backs off, and the backoff is bounded. It admits the dead rows in stages, the first one wait's worth of rows and each later one twice the last, and stops at the first stage in which fewer than half of the rows stuck (counted net of the good slots the stage evicted; a stuck row pays back its analysis within two queries). A cache holding a tenth of the tail therefore stops after about a tenth, not after analyzing every dead row. A futile repair doubles the next wait, for at most 7 doublings, where the wait equals the rows: a tail that never holds costs a probe of 1/128 of the rows per as many misses as it has rows (under 1 percent of the analyses the readers pay), and keeps retrying, so a repair after the pressure lifts sticks and clears the backoff.
+- A repair that would only be undone is cut short. Each repair records how many slots were good right after it; if more than half of those have died again by the next repair (something else keeps evicting this tail's analyses, as when the benchmark gathers the whole tail between queries), the next repair counts as futile and admits its first stage alone, and its survival says at the repair after that whether the pressure is gone. Without this, the bounded backoff made that benchmark's reader pay a full 800 ms repair every second query (one reader 1.3 to 2.0 s, against 0.5 s).
+- One repair runs per tail. `prepared()` claims the installed tail before repairing; a query that finds the claim taken reads as it is. A repair installs only over the tail it started from (a later snapshot's install, or another repair's, is kept), and analyses are admitted with a get-or-insert, so two analyses of one row never retire each other's.
+- Dead-slot overhead: a dead slot keeps the `Arc` allocation (48 bytes) and its 8-byte slot, up to 16.8 MB at 300,000 rows, noted beside `TAIL_AMPLIFICATION` (2.7 percent of the 4 times it allows).
+
+**Tests** (debug): repair of a fully evicted tail and of 30 identical replaces; the miss counter drives one repair through `prepared`; a repair the cache cannot hold backs off at 8 times each level and still serves right rows; 24 rounds of shrink to 3 rows, drain to nothing, and mid-map churn, at cache budgets of 64 MB, 16 KB, and 0, with every slot checked against the cache's analysis; a schema change; six tasks extending and clearing concurrently under a tiny cache. The TW4 randomized test and the reference tests pass unchanged.
+
+Round TW5b measured (release, `TW5_PRESSURE=1`, VM load 5 to 7 in three runs): one reader 636, 435, 480 ms and four readers 2,313, 2,060, 1,727 ms per batch, against 520 to 550 and 1,570 to 1,950 for the TW5 commit at load 7 and an original base of 714 and 2,895: the numbers hold within noise.
+
+Round TW5b tests: misses under a tenth-of-the-tail cache drive a repair through `prepared()` that serves at least 95 percent of the rows once the cache has room; a repair stops after a tenth of the rows when that is all the cache holds; the claim keeps a second query from repairing, and eight queries at once leave a live tail; the backoff doubles to its bound and clears when pressure lifts.
+
+### Results (release, local, `memory://`, shared 8-vCPU VM at load average 5 to 12; base is main at `054f9570`; alternating pairs)
+
+Static 300,000-row tail (`tw1_ceiling`, four terms) with an analysis cache holding half of the tail's analyses (`TW5_PRESSURE=1`, 749 MB of analyses, 375 MB of cache), four pairs:
+
+| Readers | Base ms (median of four) | Branch ms | Ratio |
+|---|---:|---:|---:|
+| 1 | 714 (674 to 731) | 380 (358 to 445) | **1.9 times** (bar 1.3) |
+| 4, per batch | 2,895 (2,750 to 3,023) | 1,487 (1,477 to 1,702) | **1.95 times** |
+
+Without pressure (cache holds everything), three pairs: one reader 60 to 55 ms, four readers 242 to 238 ms per batch (level; the gather timing in the same test is noise at this scale).
+
+Live (`tw2_live`, 150,000 rows preloaded, 20 s of 1,000-row appends, 4 clients, no pressure), five pairs: p50 base 175.6, 156.5, 139.8, 126.3, 184.8 ms (median 156.5); branch 157.1, 112.0, 140.2, 130.1, 198.4 (median 140.2); p90 median 365 to 357 ms. Peak RSS median 1,130 to 1,160 MB (+2.6 percent; bar 5). Scores are identical: nothing about scoring changed, and the tests above compare every slot's analysis.
+
+### One pass over a row's terms for all query terms (killed)
+
+`DocumentTerms::frequency` binary-searches each query term separately. I tried a forward pass in `PreparedQuery::score` (each search starts where the previous term ended, since the query terms come from a sorted map; the additions kept the query's order, so the score was bit-identical, and a test compared it with the reference scorer). On 100,000 rows of 90 tokens drawn from the benchmark's 4,000-word skew, four terms, `perf stat` over the whole run gave 14.05 G instructions against 14.09 G (0.3 percent fewer, and the build of the rows is most of both), and 5 timed rounds were level within noise (23.8 against 23.4 ms and 48.3 against 47.6 ms per 100,000 rows). A row's few dozen terms make each search about six comparisons, and what the scorer waits for is the memory of the term bytes, which a forward pass does not touch less. Reverted; nothing ships from it.
+
+
 ## Round SQ4: block scales for the warm graph's SQ8 codes do not pay (kill: the codes already order the rows perfectly at 20 candidates; nothing ships)
 
 **Hypothesis.** One SQ8 scale per row lets one large rotated coordinate set the precision for all of them, so giving each block of a row its own scale (1, 2, 4, 8, and up to 32 blocks) should cut the quantization error, put the walk's ordering nearer to exact, and let the calibrator pick a smaller `ef`.

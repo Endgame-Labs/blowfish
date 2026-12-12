@@ -209,7 +209,7 @@ impl TailTextStats {
     /// snapshot, extended by diff from the last one's otherwise, and gathered from scratch only
     /// when there is nothing to extend. Nothing waits: the lock is held to copy two handles out
     /// and to put the result back, never while analyzing, so two queries on different snapshots
-    /// each build their own (the later one's is kept) rather than queue.
+    /// each build their own (the first to finish is kept, and the other's is dropped) rather than queue.
     pub(crate) fn prepared(
         &self,
         analyzer: &Analyzer,
@@ -219,20 +219,46 @@ impl TailTextStats {
             let slot = self.slot();
             (slot.rows.clone(), slot.epoch)
         };
-        let tail = match base {
+        let mut tail = match &base {
             Some(base) if base.docs.ptr_eq(docs) && base.tail.key() == analyzer.key() => {
-                return base.tail;
+                if !base.tail.wants_repair() {
+                    return base.tail.clone();
+                }
+                base.tail.clone()
             }
             Some(base) => Arc::new(analyzer.extend(&base.tail, &base.docs, docs)),
             None => Arc::new(analyzer.gather(docs)),
         };
+        // Dead slots (evicted analyses) and stale ones (a same-content replace) only ever cost
+        // the readers; once they have paid for it, make the slots good for everyone after. One
+        // repair at a time per installed tail: a query that finds one under way reads as it is,
+        // and the copies it would have made would only replace each other's analyses.
+        let unchanged = |slot: &Slot| match (&slot.rows, &base) {
+            (None, None) => true,
+            (Some(now), Some(then)) => Arc::ptr_eq(&now.tail, &then.tail),
+            _ => false,
+        };
+        let claim = base
+            .as_ref()
+            .filter(|_| tail.wants_repair())
+            .and_then(|base| base.tail.claim())
+            // A repair that finished since this query read the slot has made its own copy good.
+            .filter(|_| unchanged(&self.slot()));
+        if claim.is_some() {
+            tail = Arc::new(analyzer.repair(&tail, docs));
+        }
         let mut slot = self.slot();
-        if slot.epoch == epoch {
+        // Install over what this query started from, and nothing newer: a repair is a full pass,
+        // and by its end another query may have installed a later snapshot (or this one's own
+        // repair), which this copy must not replace. The epoch alone sees only a drain.
+        if slot.epoch == epoch && unchanged(&slot) {
             slot.rows = Some(Rows {
                 docs: docs.clone(),
                 tail: tail.clone(),
             });
         }
+        drop(slot);
+        drop(claim);
         tail
     }
 
@@ -321,7 +347,7 @@ fn walk(
     stats: &mut NamespaceStats,
 ) {
     for (index, doc) in docs.values().enumerate() {
-        let analysis = rows.get(index, doc).unwrap_or_else(|| analyzer.tail(doc));
+        let analysis = analyzer.tail_in(rows, index, doc);
         for (name, document) in &analysis.fields {
             let field = stats.text.entry(name.clone()).or_default();
             field.documents += 1;
