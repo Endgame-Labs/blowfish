@@ -39092,8 +39092,8 @@ contains `-bar-`, none contains `-qux-`; one segment, local files, a fresh engin
    integers and strings is read in full, because its row order (integers first) is not the answer's value order. The WAL tail is
    still scanned in memory.
 2. For a plain `Glob`, `IGlob`, or `Regex` filter with a trigram index, `segment::ordered_pattern_rows` replaces the whole-segment
-   verification: candidates from the trigram index (scoped to the allowed rows) are verified in waves of 1, 2, 4, ... blocks in ID
-   order until `k` rows match. `NotGlob`, fuzzy, and compound filters (`And`, `Or`) keep the old path (and still get part 1). A result
+   verification: candidates from the trigram index (scoped to the allowed rows) are verified in ID order until `k` rows match, in
+   at most three sequential waves (see "Round IE1b" below). `NotGlob`, fuzzy, and compound filters (`And`, `Or`) keep the old path (and still get part 1). A result
    already in the predicate cache is used as it is.
 
 **Dictionary interplay (PD1).** The same rental decides first: when it says to match the value dictionary instead of opening the
@@ -39126,3 +39126,35 @@ needed lists is the next saving for this shape.
 in the tail, replacements and deletes between them; integer and string IDs), 10 filters (common, rare, absent glob, `IGlob`, regex,
 match-all, `And`, `NotGlob`) times both directions times five limit and offset pairs, cold and warm engine, each compared with
 `query_exhaustive`. Breaking `take(k)` or the descending iteration makes them fail.
+
+### Round IE1b: bound the waves
+
+The coordinator's review of IE1 found two cost problems, both fixed with no format change and no setting.
+
+1. **The waves skipped the PD1b rental.** Each query started its spend at zero, never fed the shared `verify-spend:` counter, and
+   never marked the dictionary bought, so repeated id-ordered queries each paid up to a dictionary's worth of block bytes without
+   ever buying it. Now `VerifyRental` (the counter, its `bought` flag, and its restart on eviction) is one piece of code used by
+   `dictionary_cheaper` and by the waves. A resident dictionary is compared first, in matcher runs against candidates, as in the
+   full path; a dictionary the cache cannot hold is never bought; every wave's block bytes go to the shared counter, and the wave
+   that reaches the dictionary's cost matches the dictionary against the candidates.
+2. **Sequential waves.** Doubling waves took about log2(candidate blocks) + 1 sequential reads on a rare pattern with false-positive
+   candidates (about 12 on a 1,000,000-row segment, against 1 before). Now there are at most three: one block; then a wave sized
+   from the first one's hit rate (blocks needed = twice the matches still missing times blocks read per match, at least two), or the
+   whole rest when the first block held no match; then every candidate left, in one parallel round. The bound is a budget, not a
+   tuned constant: the old path made one round, and a rare pattern may now make that round plus two (the first block and the sized
+   wave), which is what the brief allowed. A common pattern still ends in its first wave. Segments overlap too: every segment's rows
+   are found at once (`try_join_all`, as the other multi-segment paths do), instead of one segment after another.
+3. `ordered_pattern_rows` is called only for plain `Glob`, `IGlob`, and `Regex`; other filters no longer pay a second shadow lookup
+   for the unfiltered base.
+
+**Tests.** `tests/id_order_waves.rs`: a store whose reads each take 20 ms counts sequential round trips (the same depth rule as
+`sum_round_overlap.rs`). A 6,000-row segment where every row is a trigram candidate and ten match: waves at most 3 (a wave counter,
+`pattern_waves`), round trips deep within 2 of the full path. A mutation that sizes every wave at one block makes it fail (24 waves,
+13 deep against 3). A second test queries repeatedly on one engine and checks the dictionary is bought and then answers without
+verifying. `tests/id_order_pattern.rs` now also asserts the namespace has at least two segments and that IDs were written twice
+(replacements in newer segments), runs UUID IDs, and runs the full path first so the predicate cache is warm. A namespace cannot hold
+mixed integer and string IDs (writes are refused), so the mixed-ID guard in the scan has no end-to-end test.
+
+**Local numbers after IE1b** (same 200,000-row probe, release, cold ms / requests / warm ms): glob 1 in 10 10.6 / 25 / 1.4; regex 1 in
+10 8.0 / 25 / 0.5; glob 1 in 10,000 8.8 / 43 / 0.8; regex 1 in 10,000 12.7 / 43 / 0.6; absent 2.9 to 6.1 / 11 / 0.2. They hold the IE1
+results. Not measured: cold S3 (the bound above is counted in round trips on a delayed store instead).
