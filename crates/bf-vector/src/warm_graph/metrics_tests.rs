@@ -479,3 +479,77 @@ fn graphs_with_different_rotations_are_not_stitched() {
     let error = Stitch::new(&[&hub, &delta], &|| false).err().unwrap();
     assert!(error.to_string().contains("rotations"), "{error}");
 }
+
+/// A `cancelled` that says true on exactly one call (the `target`th, counting from 0) and false
+/// before and after, like memory pressure that passes. Also counts every call.
+struct Blip {
+    calls: std::sync::atomic::AtomicUsize,
+    target: usize,
+}
+impl Blip {
+    fn new(target: usize) -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            target,
+        }
+    }
+    fn say(&self) -> bool {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == self.target
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+fn is_interrupted<T>(r: crate::Result<T>) -> bool {
+    matches!(r, Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+}
+
+/// Round WG1d: a build that skipped any row because `cancelled` said true once is an error, even
+/// when `cancelled` is false again by the final check (memory pressure that passes). Every site
+/// that skips rows is covered: the mean, the one-bit codes, the re-coding, and the bridge loop.
+#[test]
+fn a_briefly_cancelled_build_is_an_error_at_every_skipping_site() {
+    let dims = 32;
+    let hub = build(
+        &dataset(1200, dims, 0.),
+        Metric::EuclideanSquared,
+        VectorType::F32,
+    );
+    let delta = build(
+        &dataset(300, dims, 2.),
+        Metric::EuclideanSquared,
+        VectorType::F32,
+    );
+    // The mean and the one-bit codes, directly.
+    let blip = Blip::new(0);
+    assert!(is_interrupted(binary::mean(&hub.codes, &|| blip.say())));
+    let mean = binary::mean(&hub.codes, &|| false).unwrap();
+    let blip = Blip::new(0);
+    assert!(is_interrupted(binary::Bits::with_mean(
+        &hub.codes,
+        &mean,
+        &|| blip.say()
+    )));
+    // The re-coding: the first poll is a worker's.
+    let blip = Blip::new(0);
+    assert!(is_interrupted(delta.codes.reframed(
+        &hub.codes,
+        hub.dims,
+        &|| blip.say()
+    )));
+    // The whole stitch: one blip at any poll, from the first block to the last row's, is an error,
+    // so the bridge loop's skipped rows never install.
+    let count = Blip::new(usize::MAX);
+    Stitch::new(&[&hub, &delta], &|| count.say()).unwrap();
+    let total = count.calls();
+    assert!(total > 300, "{total} polls");
+    let mut targets: Vec<usize> = (0..total).step_by((total / 40).max(1)).collect();
+    targets.extend([total - 3, total - 2, total - 1]);
+    for target in targets {
+        let blip = Blip::new(target);
+        assert!(
+            is_interrupted(Stitch::new(&[&hub, &delta], &|| blip.say())),
+            "a blip at poll {target} of {total} was installed"
+        );
+    }
+}

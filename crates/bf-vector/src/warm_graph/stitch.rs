@@ -18,7 +18,7 @@ use super::{
     navigation::{MAX_LINKS, Scratch, Screen},
     quant,
 };
-use crate::{CosineNorm, Error, Result, RoaringBitmap};
+use crate::{CosineNorm, Error, Result, RoaringBitmap, rabitq::RaBitQ};
 use rayon::prelude::*;
 use std::sync::{Arc, Weak};
 
@@ -59,6 +59,9 @@ pub struct Stitch {
     /// their frame too, and adds the difference of the two frames' constant to their scores.
     /// Their bridges were found with codes in the hub's frame, dropped after.
     own_frame: Vec<bool>,
+    /// The rotation every own-frame tier's query is coded with (the tiers share the hub's seed and
+    /// width), built once with the stitch instead of per query. `None` when no tier keeps its frame.
+    rotation: Option<Arc<RaBitQ>>,
     /// The codes of the graphs this stitch was built over (the hub's first), held weakly: the
     /// identity of everything the bridges derive from, except the hub's links, which the hub's
     /// identity covers.
@@ -118,6 +121,7 @@ impl Stitch {
             tail: self.tail.clone(),
             frames: self.frames.clone(),
             own_frame: self.own_frame.clone(),
+            rotation: self.rotation.clone(),
             up_off: self.up_off.clone(),
             up: self.up.clone(),
             down: self.down.clone(),
@@ -129,8 +133,11 @@ impl Stitch {
     /// A Euclidean delta whose rows the hub's coordinate frame would code more than
     /// `MAX_REFRAME_COARSENING` times coarser keeps its own frame (and its own walk's resolution);
     /// the rest share the hub's. Fails (`InvalidInput`) for graphs that cannot be joined at all:
-    /// other rotations, rows beyond the Euclidean norm limit in the hub's frame, or no match in
-    /// dimensions; a cancelled build is an `Io` error of kind `Interrupted`.
+    /// other rotations, or no match in dimensions; or, rarely, a delta that is not coarsened
+    /// enough to keep its own frame yet has a row past the Euclidean norm limit in the hub's frame
+    /// (a delta that would be coarsened that much is kept in its own frame first, which is safe).
+    /// A cancelled build, even one cancelled only briefly while rows were skipped, is an `Io`
+    /// error of kind `Interrupted`, never an installed stitch.
     pub fn new(
         graphs: &[&HotGraph],
         cancelled: &(impl Fn() -> bool + Sync),
@@ -205,10 +212,12 @@ impl Stitch {
             next += delta.len() as u32;
         }
         let dims = hub.codes.dims;
+        let any_own = own_frame.iter().any(|&own| own);
         let delta_nodes = total - hub.len();
         // Each delta node walks the hub with its own code as the query.
         let mut down = vec![u32::MAX; delta_nodes * bridges];
         let mut at = 0usize;
+        let latch = super::Latch::new();
         for (delta, frame) in deltas.iter().zip(&frames) {
             let delta_codes = frame.as_deref().unwrap_or(&delta.codes);
             let part = &mut down[at * bridges..(at + delta.len()) * bridges];
@@ -216,7 +225,7 @@ impl Stitch {
             part.par_chunks_mut(bridges).enumerate().for_each_init(
                 || Scratch::new(hub.len()),
                 |scratch, (d, out)| {
-                    if cancelled() {
+                    if latch.poll(cancelled) {
                         return;
                     }
                     let code = &delta_codes.values[d * dims..(d + 1) * dims];
@@ -246,7 +255,7 @@ impl Stitch {
             );
             at += delta.len();
         }
-        super::check(cancelled)?;
+        latch.check(cancelled)?;
         // The hub's links back, in a compressed layout: count (capped), then fill in node order.
         let mut up_off = vec![0u32; hub.len() + 1];
         for &b in down.iter().filter(|b| **b != u32::MAX) {
@@ -288,6 +297,11 @@ impl Stitch {
                 starts,
                 tail: Some(Arc::new(tail)),
                 frames,
+                rotation: if any_own {
+                    Some(Arc::new(hub.codes.rotation(dims)?))
+                } else {
+                    None
+                },
                 own_frame,
                 up_off: Arc::new(up_off),
                 up: Arc::new(up),
@@ -445,7 +459,11 @@ impl Stitch {
                 if !own {
                     return Ok(None);
                 }
-                let (code, scale) = quant::encode(&g.codes.rotated_query(query)?);
+                let rotation = self
+                    .rotation
+                    .as_ref()
+                    .ok_or_else(|| Error::InvalidInput("stitch lacks its rotation".into()))?;
+                let (code, scale) = quant::encode(&g.codes.rotated_with(rotation, query));
                 Ok(Some((code, scale, half_norm(&g.codes.center) as f32)))
             })
             .collect::<Result<_>>()?;

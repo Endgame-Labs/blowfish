@@ -36,6 +36,42 @@ fn scan_chunk(allowed: usize, threads: usize) -> usize {
     allowed.div_ceil(threads.max(1) * 2).max(MIN_SCAN_CHUNK)
 }
 
+/// Remembers the first `true` a parallel worker saw from `cancelled`. A flag that can flip back
+/// (memory pressure that passes) must not let a build that skipped rows look complete, so the
+/// final check reads the latch, not the closure.
+pub(crate) struct Latch(std::sync::atomic::AtomicBool);
+impl Latch {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+    /// Polls `cancelled`, latching a `true`. Workers skip their row when this returns true.
+    pub(crate) fn poll(&self, cancelled: &impl Fn() -> bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.0.load(Relaxed) {
+            return true;
+        }
+        if cancelled() {
+            self.0.store(true, Relaxed);
+            return true;
+        }
+        false
+    }
+    /// An `Interrupted` error when any worker skipped work, or `cancelled` says so now.
+    pub(crate) fn check(&self, cancelled: &(impl Fn() -> bool + Sync)) -> Result<()> {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(interrupted());
+        }
+        check(cancelled)
+    }
+}
+
+fn interrupted() -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "graph construction cancelled",
+    ))
+}
+
 fn check(cancelled: &(impl Fn() -> bool + Sync)) -> Result<()> {
     if cancelled() {
         Err(Error::Io(std::io::Error::new(

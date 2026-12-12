@@ -131,6 +131,24 @@ fn refuse(ordered: &Ordered) {
         .unwrap_or_else(|e| e.into_inner())
         .push(ordered.iter().map(|(_, e)| Arc::downgrade(e)).collect());
 }
+/// A failed stitch build: remembered and counted when the graphs cannot be joined at all, and
+/// forgotten when it was only cancelled (a cancelled build is retried; this is not that).
+fn record_failure(ordered: &Ordered, error: &bf_vector::Error) {
+    if matches!(error, bf_vector::Error::Io(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+        return;
+    }
+    refuse(ordered);
+    metrics::counter!("blowfish_warm_graph_stitch_refused_total").increment(1);
+    tracing::info!(
+        tiers = ordered.len(),
+        %error,
+        "warm graph tiers cannot be stitched; each tier keeps its own walk"
+    );
+}
+#[cfg(test)]
+pub(super) fn record_failure_for_test(ordered: &Ordered, error: &bf_vector::Error) {
+    record_failure(ordered, error)
+}
 #[cfg(test)]
 pub(super) fn refused_for_test(ordered: &Ordered) -> bool {
     refused(ordered)
@@ -208,18 +226,11 @@ pub(super) async fn ensure(
     let (stitch, stats) = match built {
         Ok(Ok(built)) => built,
         // The graphs cannot be joined (a cancelled build is retried; this is not that).
-        Ok(Err(error)) if !matches!(&error, bf_vector::Error::Io(e) if e.kind() == std::io::ErrorKind::Interrupted) =>
-        {
-            refuse(ordered);
-            metrics::counter!("blowfish_warm_graph_stitch_refused_total").increment(1);
-            tracing::info!(
-                tiers = ordered.len(),
-                %error,
-                "warm graph tiers cannot be stitched; each tier keeps its own walk"
-            );
+        Ok(Err(error)) => {
+            record_failure(ordered, &error);
             return false;
         }
-        _ => return false,
+        Err(_) => return false,
     };
     let total: usize = ordered.iter().map(|(_, e)| e.graph.len()).sum();
     let scratch = workers as u64 * Stitch::scratch_bytes(total);
@@ -769,7 +780,7 @@ pub(super) async fn prepare(
 /// failed attempt waits before the next).
 pub(super) fn schedule(engine: &Engine, ns: &str, entries: Vec<Arc<Entry>>) {
     let ordered = ordered(entries);
-    if ordered.len() < 2 || find(&ordered).is_some() {
+    if ordered.len() < 2 || find(&ordered).is_some() || refused(&ordered) {
         return;
     }
     let cache = &engine.0.hot_graph;

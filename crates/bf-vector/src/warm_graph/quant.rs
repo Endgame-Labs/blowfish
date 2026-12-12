@@ -264,12 +264,20 @@ impl Codes {
     /// The query as the codes see it: rotated, and unit length for a cosine graph only.
     pub fn rotated_query(&self, q: &[f32]) -> crate::Result<Vec<f64>> {
         let rotation = RaBitQ::new(q.len(), self.rotation_seed)?;
-        Ok(if self.euclidean() {
+        Ok(self.rotated_with(&rotation, q))
+    }
+    /// The rotation these codes use for `dims`-wide vectors, to share across queries.
+    pub fn rotation(&self, dims: usize) -> crate::Result<RaBitQ> {
+        RaBitQ::new(dims, self.rotation_seed)
+    }
+    /// [`Self::rotated_query`] with a rotation already built by [`Self::rotation`].
+    pub fn rotated_with(&self, rotation: &RaBitQ, q: &[f32]) -> Vec<f64> {
+        if self.euclidean() {
             let moved: Vec<f32> = q.iter().zip(&self.center).map(|(x, c)| x - c).collect();
             rotation.rotate(&moved)
         } else {
             rotation.rotate(&super::vectors::normalized(q))
-        })
+        }
     }
     /// These rows in the coordinate frame of the graph `hub` instead of their own (Euclidean graphs
     /// only): `None` when the frames are the same already (a cosine graph, or equal centers). A
@@ -319,6 +327,7 @@ impl Codes {
         };
         // The ratio of each row's new scale to its old one, for the median.
         let mut ratios = vec![0f32; rows];
+        let latch = super::Latch::new();
         codes
             .values
             .par_chunks_mut(width)
@@ -329,7 +338,7 @@ impl Codes {
             .for_each_init(
                 || vec![0f64; width],
                 |y, ((((out, (new_scale, new_energy)), ratio), row), (&scale, &energy))| {
-                    if cancelled() {
+                    if latch.poll(cancelled) {
                         return;
                     }
                     let mut dot = 0f64;
@@ -344,7 +353,7 @@ impl Codes {
                     *ratio = *new_scale / scale.max(f32::MIN_POSITIVE);
                 },
             );
-        super::check(cancelled)?;
+        latch.check(cancelled)?;
         let mid = ratios.len() / 2;
         let coarsening = if ratios.is_empty() {
             1.
