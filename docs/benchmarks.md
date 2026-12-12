@@ -39296,3 +39296,29 @@ Evaluations a query are the same to within 1 percent in every arm (for example 2
 - The resident graph is 37.4 percent smaller at both sizes, as Q4C counted. Process RSS follows it while the exact f16 vectors (not a graph cost, and the same in both arms) dominate a serving process: serving RSS falls 15 percent here.
 
 **What this does not show.** One host type (Graviton 3, where the kernels were written for `SDOT`), one dataset shape (1,024-d NQ cosine), 16 clients on 8 vCPUs in one process with in-memory exact vectors (not a server with its cache and rerank reads), a single-tier graph, and a coarse spatial order. It does not cover SIFT-shaped (128-d) graphs, which Q4C showed 4-bit cannot serve at equal recall, nor a stitched or Euclidean 4-bit graph, whose frames would need their own recoding (`reframed` re-encodes at the hub's scale, and its coarsening limit was tuned for SQ8). Cost: one `m7gd.2xlarge` on demand for about 0.6 hours.
+
+## Round ZR1: the flush reuses the tail's cached analyses (stopped at the check; nothing built)
+
+**Question.** When a flush builds a `.bft` text segment from tail rows whose analyses sit in the analysis cache
+(`text_tail::Analysis`, a `DocumentTerms` per field), can it take term counts and lengths from there instead of tokenizing and
+stemming again?
+
+**Answer: not with the current format, so the round stopped at the brief's check.**
+
+- `segment::build_text` (the only production path, called by the flush at `segment.rs` 1005 and 1315 and by the stats rebuild in
+  `text.rs`) always calls `SegmentBuilder::with_tokenizer(true, ...)`. Every `.bft` stores the phrase-position stream, whatever the
+  field's settings: there is no positions-off FTS option in the API or schema, and nothing in the engine builds with `false`.
+- `DocumentTerms` keeps only sorted `(term, count)` pairs and the token length. It has no `(element, position)` per occurrence, and
+  the builder needs those for every posting (`entry.positions.extend(...)`), so the bytes cannot be reproduced from a cached
+  analysis. The brief's own rule applies: if `Analysis` lacks positions and the format needs them, stop.
+- The lead's premise (a field with `positions: false`) describes a mode the engine does not have. PB4's 1.33 times came from removing a
+  duplicate pass that did have all the information.
+
+**Not measured.** The tokenize-and-stem share of flush CPU (the brief's 15 percent gate) was not profiled, since the blocker makes it
+moot.
+
+**If revisited.** Two ways, both larger than this round: (a) cache positions in `Analysis` (about 8 bytes per token on top of a
+structure that today costs about 8 bytes per distinct term, which would blow the tail cache budget several times over and cut
+the rows it holds); or (b) add a positions-off segment format for fields that never serve phrase queries, which is a format and
+schema decision for Kyle (phrase queries and `ContainsAllTokens`-style filters would then need a fallback). Neither fits "tiny,
+localized, zero extra RSS".
