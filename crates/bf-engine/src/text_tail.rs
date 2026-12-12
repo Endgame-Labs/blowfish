@@ -454,6 +454,107 @@ mod tests {
         .collect()
     }
 
+    /// `TW1_TAIL_ROWS=300000 cargo test --release -p bf-engine -- --ignored tw1_ceiling --nocapture`
+    #[tokio::test]
+    #[ignore = "timing run"]
+    async fn tw1_ceiling() {
+        let rows: u64 = std::env::var("TW1_TAIL_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300_000);
+        let store = Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            max_segment_rows: 200,
+            ..Default::default()
+        };
+        let engine = Engine::with_config(store.clone(), config.clone());
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let text = |r: &mut dyn FnMut() -> u64| {
+            (0..90)
+                .map(|_| {
+                    let a = r() % 4000;
+                    let b = r() % 4000;
+                    format!("w{}", a.min(b) * 5)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        engine.write("t", serde_json::from_value(json!({"schema":{"text":{"type":"string","full_text_search":true}},
+            "upsert_rows":(0..400u64).map(|id|json!({"id":id,"text":text(&mut rnd)})).collect::<Vec<_>>()})).unwrap()).await.unwrap();
+        engine.index_namespace("t", true).await.unwrap();
+        for start in (400..400 + rows).step_by(5000) {
+            let end = (start + 5000).min(400 + rows);
+            engine.write("t", serde_json::from_value(json!({"upsert_rows":(start..end).map(|id|json!({"id":id,"text":text(&mut rnd)})).collect::<Vec<_>>()})).unwrap()).await.unwrap();
+        }
+        let (state, _) = engine.snapshot("t", &Consistency::Strong).await.unwrap();
+        let ctx =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(16 << 30, 2)));
+        read_cache::scope(ctx, async {
+            let req: QueryRequest = serde_json::from_value(
+                json!({"rank_by":["text","BM25","w5 w100 w2000 w15"],"top_k":10}),
+            )
+            .unwrap();
+            for _ in 0..3 {
+                indexed::execute(&store, &state, &req, &config, false)
+                    .await
+                    .unwrap();
+            }
+            let mut full = vec![];
+            let mut gather = vec![];
+            for _ in 0..9 {
+                let t = std::time::Instant::now();
+                indexed::execute(&store, &state, &req, &config, false)
+                    .await
+                    .unwrap();
+                full.push(t.elapsed().as_secs_f64() * 1e3);
+                let analyzer = Analyzer::new(&state.schema);
+                let t = std::time::Instant::now();
+                let p = analyzer.gather(&state.docs);
+                gather.push(t.elapsed().as_secs_f64() * 1e3);
+                std::hint::black_box(p);
+            }
+            full.sort_by(|a, b| a.total_cmp(b));
+            gather.sort_by(|a, b| a.total_cmp(b));
+            let t = std::time::Instant::now();
+            for _ in 0..3 {
+                let rs = futures::future::join_all(
+                    (0..4).map(|_| indexed::execute(&store, &state, &req, &config, false)),
+                )
+                .await;
+                assert!(rs.iter().all(|r| r.is_ok()));
+            }
+            let full4 = t.elapsed().as_secs_f64() * 1e3 / 3.0;
+            let t = std::time::Instant::now();
+            for _ in 0..3 {
+                futures::future::join_all((0..4).map(|_| async {
+                    let a = Analyzer::new(&state.schema);
+                    std::hint::black_box(a.gather(&state.docs));
+                }))
+                .await;
+            }
+            let gather4 = t.elapsed().as_secs_f64() * 1e3 / 3.0;
+            println!("TW1 four-at-once full_ms={full4:.1} gather_ms={gather4:.1}");
+            println!(
+                "TW1 rows={rows} full_ms={:.1} gather_ms={:.1}",
+                full[4], gather[4]
+            );
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn queries_never_copy_the_tail() {
         let (engine, store, config) = tail_namespace(3000).await;
