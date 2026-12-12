@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.181] - 2026-12-12
+
 ### Changed
 
 - A glob or regex filter over a filterable string attribute is matched once per distinct value of the segment's value dictionary, and the rows of the values that pass are the answer, instead of verifying every trigram candidate's text. The same rows (arrays pass when any string does, missing values and negations as before). Over 200,000 rows with 10 or 1,000 distinct values, a warm case-insensitive glob runs 25 to 45 times fewer instructions (1,085 M to 43 M at 1,000 distinct), a warm regex 7 to 15 times fewer, and a case-sensitive glob 1.7 to 1.9 times fewer; the first query is 2.3 to 29 times faster in memory storage. At 100,000 distinct values the choice stays with the trigram index (level, +2 percent instructions). The choice is per segment from bytes the code already knows (ski rental between the dictionary and the trigram index, then between the dictionary and the candidates' docs blocks), with no new setting. No cold S3 win was measured: the first query's 5 to 9 s floor is shared by both paths. The choice corrects itself: a glob narrowed by an `And` to a few rows verifies them instead of matching every distinct value; a dictionary the cache cannot hold is never bought, and one evicted after it was bought restarts its rental (so the cost stays under twice the better choice); one unit (bytes of JSON decoded) prices both sides; a decoded dictionary is charged its measured size, not 32 times its stored bytes; and the trigram builder's two 8 MiB tables are counted as foreground memory. At 100,000 distinct values the dictionary is now bought after a few queries and then runs a case-insensitive glob 3.5 to 14 times fewer instructions.
@@ -1330,7 +1332,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.180...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.181...HEAD
+[0.1.181]: https://github.com/endgame-labs/blowfish/compare/v0.1.180...v0.1.181
 [0.1.180]: https://github.com/endgame-labs/blowfish/compare/v0.1.179...v0.1.180
 [0.1.179]: https://github.com/endgame-labs/blowfish/compare/v0.1.178...v0.1.179
 [0.1.178]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...v0.1.178
