@@ -7547,7 +7547,12 @@ async fn the_graph_serves_euclidean_and_f32_namespaces_like_the_ivf_control() {
         let key = Key::new("hot", &state, "vector", set);
         // Ordinary queries earn heat for every metric and stored type (they once counted for
         // cosine f16 alone), and the typed ID-only path takes them too.
-        query(&e, "hot", json!({"rank_by":["vector","ANN",vectors[1]],"top_k":10})).await;
+        query(
+            &e,
+            "hot",
+            json!({"rank_by":["vector","ANN",vectors[1]],"top_k":10}),
+        )
+        .await;
         assert!(
             e.0.hot_graph.entries.lock().unwrap().contains_key(&key),
             "{metric} {kind}: a query left no heat"

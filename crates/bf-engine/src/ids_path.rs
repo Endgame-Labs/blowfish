@@ -20,8 +20,8 @@
 //! blocks the general path shares. Any winner that comes from the unindexed tail declines.
 use crate::{Engine, NamespaceState, lineage, query_worker, storage_error, warm_graph};
 use bf_types::{
-    ApiError, Consistency, Filter, Id, IdRef, IncludeAttributes, QueryPerformance,
-    QueryRequest, RankBy,
+    ApiError, Consistency, Filter, Id, IdRef, IncludeAttributes, QueryPerformance, QueryRequest,
+    RankBy,
 };
 use std::{
     sync::{Arc, atomic::Ordering},

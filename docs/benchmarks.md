@@ -38506,8 +38506,8 @@ sweep on the same data gives 0.9937 at 4,074 q/s (nprobe 48) and 0.9915 at 4,307
 main at 0.9951 would run at about 3,900 q/s, and the graph's 6,233 is **about 1.6 times at matched recall**. The IVF curve is flat, as it is for NQ; the graph is what
 changes the trade.
 
-**Cost.** SIFT1M, euclid f32: build 76 s wall and 141 CPU-seconds (six cores, shared with the heat load), graph 373 MB resident (373 bytes a row:
-128 codes, 192 links, 16 one-bit, and 4 each for scale, row, norm, energy, and degree), serving effort `ef` 511 (the IVF-matching effort is high on SIFT, where neighbors are
+**Cost.** SIFT1M, euclid f32: build 76 s wall and 141 CPU-seconds (six cores, shared with the heat load), graph 373 MB resident (373 bytes a row, counting the ID table),
+serving effort `ef` 511 (the IVF-matching effort is high on SIFT, where neighbors are
 close in distance; NQ settles at 48), process RSS 910 to 1,187 MB. NQ 500K euclid f32: build 65 s wall, 123 CPU-seconds, 690 MB graph, `ef` 48.
 
 **Cosine f16 did not regress.** The engine pair on NQ 500K cosine f16 read 14,754 q/s (main) against 13,943 (branch), but that is not the same
