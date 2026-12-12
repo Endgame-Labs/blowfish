@@ -444,11 +444,10 @@ async fn side_header(
     guess: u64,
 ) -> Result<Bytes, ApiError> {
     let read = |from: u64, to: u64| async move {
-        let mut got = reader
-            .read_batch_exact(vec![base + from..base + to], 0, u64::MAX)
+        reader
+            .read_exact(base + from..base + to)
             .await
-            .map_err(crate::segment::index_error)?;
-        got.pop().ok_or_else(crate::segment::corrupt)
+            .map_err(crate::segment::index_error)
     };
     let mut have = if (at as usize) < head.len() {
         head.slice(at as usize..)

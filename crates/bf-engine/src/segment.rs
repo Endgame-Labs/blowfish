@@ -144,6 +144,17 @@ impl ObjectReader {
             .await
             .map_err(io::Error::other)
     }
+    /// One range, read exactly and cached whole (see [`Self::read_batch_exact`]): a header or a
+    /// footer whose size is known, where a block read would fetch the bytes around it.
+    pub async fn read_exact(&self, range: Range<u64>) -> io::Result<Bytes> {
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        let mut got = self
+            .read_batch_exact(std::iter::once(range).collect(), 0, u64::MAX)
+            .await?;
+        got.pop().ok_or_else(|| io::Error::other("empty read"))
+    }
     /// Read small ranges scattered over the object (document column blocks) through small cache
     /// blocks, so a miss fetches `BF_SPARSE_BLOCK_BYTES` (default 16 KiB) instead of a full
     /// block, and the cache holds those blocks without the megabyte around each one.
@@ -693,11 +704,11 @@ pub(crate) async fn trigram_index(
     // are read together, then each side's header, then only the bitmaps a query needs: a cold
     // open reads the keys, not the file.
     let (tail_bytes, head) = tokio::join!(
-        reader.read_batch_exact(vec![tail..file.size], 0, u64::MAX),
-        reader.read_batch_exact(vec![0..head_len], 0, u64::MAX)
+        reader.read_exact(tail..file.size),
+        reader.read_exact(0..head_len)
     );
-    let tail_bytes = tail_bytes.map_err(index_error)?.pop().ok_or_else(corrupt)?;
-    let head = head.map_err(index_error)?.pop().unwrap_or_default();
+    let tail_bytes = tail_bytes.map_err(index_error)?;
+    let head = head.map_err(index_error)?;
     let dir = decode_directory(&reader, &tail_bytes, tail)?;
     let b = dir
         .columns
