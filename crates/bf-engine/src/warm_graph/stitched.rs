@@ -362,7 +362,7 @@ pub(super) async fn ranked(
             let plan_index = ordered[member].0;
             async move {
                 entry.sources[slab]
-                    .rerank_cosine_candidates(prepared, k, locations)
+                    .rerank_graph_candidates(prepared, k, locations)
                     .await
                     .map(|rows| {
                         rows.into_iter()
@@ -441,7 +441,7 @@ pub(super) fn plan_for(
         || k > MAX_K
         || total < k
         || vector.len() != hub.graph.dims()
-        || vector.iter().all(|x| *x == 0.)
+        || !HotGraph::accepts_query(hub.graph.euclidean(), vector)
     {
         return None;
     }

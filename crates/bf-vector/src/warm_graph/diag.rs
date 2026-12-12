@@ -63,8 +63,7 @@ impl HotGraph {
         scratch: &mut HotScratch,
         mut exact: Option<&mut dyn FnMut(u32) -> f32>,
     ) -> Result<DiagWalk> {
-        let q = vectors::normalized(query);
-        let rotated = rabitq::RaBitQ::new(q.len(), 42)?.rotate(&q);
+        let rotated = self.codes.rotated_query(query)?;
         let (code, scale) = quant::encode(&rotated);
         let signs = self.bits.query(&rotated);
         let screen = navigation::Screen::new(&self.bits, &signs);

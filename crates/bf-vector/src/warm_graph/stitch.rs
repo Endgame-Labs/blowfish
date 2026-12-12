@@ -15,7 +15,7 @@
 use super::{
     HotGraph, HotScratch, binary,
     navigation::{MAX_LINKS, Scratch, Screen},
-    quant, rabitq, vectors,
+    quant,
 };
 use crate::{CosineNorm, Error, Result, RoaringBitmap};
 use rayon::prelude::*;
@@ -307,12 +307,11 @@ impl Stitch {
                 "stitch does not match its graphs".into(),
             ));
         }
-        crate::distance::validate(query, hub.dims)?;
-        if ef == 0 || count == 0 || query.iter().all(|x| *x == 0.) {
+        hub.validate_query(query)?;
+        if ef == 0 || count == 0 {
             return Err(Error::InvalidInput("unsupported graph query shape".into()));
         }
-        let q = vectors::normalized(query);
-        let rotated = rabitq::RaBitQ::new(q.len(), 42)?.rotate(&q);
+        let rotated = hub.codes.rotated_query(query)?;
         let (code, scale) = quant::encode(&rotated);
         let signs = hub.bits.query(&rotated);
         let nb = hub.len() as u32;

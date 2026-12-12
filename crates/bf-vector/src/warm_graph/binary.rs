@@ -96,6 +96,10 @@ unsafe fn hamming_neon(a: &[u64], b: &[u64]) -> u16 {
 pub(super) struct Bits {
     words: Vec<u64>,
     per: usize,
+    /// The mean the rows were centered on, when queries are centered on it too (a Euclidean graph:
+    /// the distance to a query depends on where the query lies against the mean, where a cosine
+    /// query's direction does not).
+    center: Vec<f32>,
 }
 impl Bits {
     /// Sign codes for every row of `codes`, centered on the mean of the dequantized rows.
@@ -134,7 +138,12 @@ impl Bits {
                 }
             });
         super::check(cancelled)?;
-        Ok(Self { words, per })
+        let center = if codes.euclidean() {
+            mean.to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(Self { words, per, center })
     }
     /// Sign bits of a rotated query, in the layout of a row. The rows were centered on their
     /// mean, and a query's dot product with the mean is the same for every row, so the query is
@@ -142,7 +151,8 @@ impl Bits {
     pub(super) fn query(&self, rotated: &[f64]) -> Vec<u64> {
         let mut out = vec![0u64; self.per];
         for (i, x) in rotated.iter().enumerate().take(self.per * 64) {
-            if *x > 0. {
+            let x = *x - self.center.get(i).map_or(0., |m| f64::from(*m));
+            if x > 0. {
                 out[i / 64] |= 1 << (i % 64);
             }
         }
@@ -153,6 +163,7 @@ impl Bits {
         Self {
             words: Vec::new(),
             per: self.per,
+            center: self.center.clone(),
         }
     }
     /// Add the rows of `other` after this one's.
@@ -165,7 +176,11 @@ impl Bits {
     }
     #[cfg(test)]
     pub(super) fn from_words(words: Vec<u64>, per: usize) -> Self {
-        Self { words, per }
+        Self {
+            words,
+            per,
+            center: Vec::new(),
+        }
     }
     pub(super) fn row(&self, id: u32) -> &[u64] {
         let start = id as usize * self.per;
@@ -183,6 +198,7 @@ impl Bits {
         Self {
             words,
             per: self.per,
+            center: self.center.clone(),
         }
     }
     pub(super) fn packed_distances(
@@ -356,6 +372,8 @@ mod tests {
             dims,
             values: Vec::new(),
             scales: Vec::new(),
+            energy: Vec::new(),
+            center: Vec::new(),
             dot: super::super::quant::dot_kernel(),
         };
         for row in &rows {

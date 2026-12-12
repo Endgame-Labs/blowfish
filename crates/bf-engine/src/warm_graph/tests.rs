@@ -7458,3 +7458,150 @@ fn the_warm_up_stops_for_a_newer_snapshot_or_a_replay_and_no_holder_keeps_nothin
     kept.holders = 2;
     assert!(kept.warm_up_done(&stamp(2)));
 }
+
+/// Round WG1: a ready graph serves Euclidean and f32 namespaces, and answers (plain and filtered)
+/// like the IVF control: the first ten rows exactly, with the same `$dist` bits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_graph_serves_euclidean_and_f32_namespaces_like_the_ivf_control() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    for (metric, kind) in [
+        ("euclidean_squared", "f16"),
+        ("euclidean_squared", "f32"),
+        ("cosine_distance", "f32"),
+        ("cosine_distance", "f16"),
+    ] {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.scratch")
+            .join(format!("wg1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+        let store = Storage::open(&StorageConfig {
+            url: "memory://".into(),
+            cache: CacheConfig {
+                memory_bytes: 32 << 20,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.,
+            decoded_cache_bytes: 64 << 20,
+            ..Default::default()
+        };
+        let e = Engine::with_config(store.clone(), config.clone());
+        let control = Engine::with_config(store.clone(), config);
+        let mut seed = 19u64;
+        let mut vectors = (0..2500)
+            .map(|_| {
+                (0..16)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        // A common offset: Euclidean data is rarely centered on the origin
+                        // (cosine data that all points one way would be a different test).
+                        (seed >> 40) as f32 / 16777216. * 2.
+                            + if metric == "euclidean_squared" {
+                                3.
+                            } else {
+                                -1.
+                            }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        // A zero row is a legal Euclidean row (and the only one a cosine graph cannot hold).
+        if metric == "euclidean_squared" {
+            vectors[40] = vec![0.; 16];
+        }
+        let rows = vectors
+            .iter()
+            .enumerate()
+            .map(|(id, v)| json!({"id":id,"vector":v,"group":id%3}))
+            .collect::<Vec<_>>();
+        e.write(
+            "hot",
+            serde_json::from_value::<WriteRequest>(json!({"distance_metric":metric,
+                "schema":{"vector":{"type":format!("[16]{kind}"),"ann":true}},"upsert_rows":rows}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        e.index_namespace("hot", true).await.unwrap();
+        let opts = ReclusterOptions {
+            attribute: "vector".into(),
+            cells: 2,
+            cluster_rows: 32,
+            max_slab_rows: 5000,
+            scratch: root.clone(),
+        };
+        e.run_recluster_job("hot", &opts).await.unwrap();
+        let (state, _) = e
+            .snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+        let set = &state.ann_tiers["vector"][0];
+        let key = Key::new("hot", &state, "vector", set);
+        let entry = admitted_entry(&e, set).await;
+        assert_eq!(entry.graph.len(), 2500, "{metric} {kind}");
+        assert_eq!(entry.graph.euclidean(), metric == "euclidean_squared");
+        let held = Arc::new(entry);
+        let mut heat = Heat::new(Instant::now());
+        heat.rate = 100.;
+        heat.ivf_seconds = 1.;
+        heat.ready = Some(held.clone());
+        e.0.hot_graph.entries.lock().unwrap().insert(key, heat);
+        {
+            let mut calibration = held.calibration.lock().unwrap();
+            calibration.quality = effort::Effort::new();
+            calibration.usable = true;
+        }
+        let (mut shared, mut total) = (0, 0);
+        for i in (0..2500).step_by(83).chain([40]) {
+            for filters in [None, Some(json!(["group", "Eq", 1]))] {
+                let mut body = json!({"rank_by":["vector","ANN",vectors[i]],"top_k":10});
+                if let Some(f) = &filters {
+                    body["filters"] = f.clone();
+                }
+                let want = query(&control, "hot", body.clone()).await;
+                let got = query(&e, "hot", body).await;
+                let (want, got) = (want.as_array().unwrap(), got.as_array().unwrap());
+                assert_eq!(want.len(), got.len(), "{metric} {kind} q{i}");
+                for row in got {
+                    // Both answers measure the stored values with one function: same bits.
+                    if let Some(same) = want.iter().find(|w| w["id"] == row["id"]) {
+                        assert_eq!(
+                            same["$dist"].as_f64().map(f64::to_bits),
+                            row["$dist"].as_f64().map(f64::to_bits)
+                        );
+                        shared += 1;
+                    }
+                }
+                total += want.len();
+            }
+        }
+        eprintln!("{metric} {kind}: graph shares {shared} of {total} rows with the IVF control");
+        assert!(
+            shared * 100 >= total * 96,
+            "{metric} {kind}: {shared} of {total}"
+        );
+        let zero = json!({"rank_by":["vector","ANN",vec![0.0f32; 16]],"top_k":5});
+        if metric == "euclidean_squared" {
+            near_rows(
+                &query(&control, "hot", zero.clone()).await,
+                &query(&e, "hot", zero).await,
+            );
+        }
+        assert!(
+            e.0.hot_graph.answers.load(Ordering::Relaxed) > 0,
+            "{metric} {kind}: the graph never answered"
+        );
+        e.delete_namespace("hot").await.unwrap();
+        drop(held);
+        assert!(e.shutdown(Duration::from_secs(5)).await);
+        assert!(control.shutdown(Duration::from_secs(5)).await);
+    }
+}

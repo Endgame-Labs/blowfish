@@ -42,8 +42,7 @@ impl HotGraph {
         scratch: &mut HotScratch,
         mut exact: impl FnMut(u32) -> f32,
     ) -> Result<(Vec<(f32, u32)>, ShallowStats)> {
-        let q = vectors::normalized(query);
-        let rotated = rabitq::RaBitQ::new(q.len(), 42)?.rotate(&q);
+        let rotated = self.codes.rotated_query(query)?;
         let (code, scale) = quant::encode(&rotated);
         let signs = self.bits.query(&rotated);
         let screen = navigation::Screen::new(&self.bits, &signs);

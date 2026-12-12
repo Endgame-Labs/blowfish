@@ -1,4 +1,4 @@
-//! Disposable, bounded-memory row graphs for warm immutable cosine-f16 tiers.
+//! Disposable, bounded-memory row graphs for warm immutable tiers of any dense metric and type.
 //!
 //! Source rows fill the final code arrays directly. Construction retains global SQ8
 //! and fixed-capacity adjacency, without a full f16 corpus or spatial partitions. Nothing here
@@ -109,6 +109,7 @@ impl HotGraph {
             + self.entries.capacity() * 4
             + self.codes.values.capacity()
             + self.codes.scales.capacity() * 4
+            + self.codes.energy.capacity() * 4
             + self.norms.capacity() * 4
             + self.nodes.capacity() * 4
             + self.bits.bytes()) as u64
@@ -147,6 +148,30 @@ impl HotGraph {
     /// Number of source rows still eligible in the supplied tier mask.
     pub fn live_count(&self, mask: &RoaringBitmap) -> usize {
         self.rows.iter().filter(|row| mask.contains(**row)).count()
+    }
+    /// Whether this graph ranks by Euclidean distance (and not cosine).
+    pub fn euclidean(&self) -> bool {
+        self.codes.euclidean()
+    }
+    /// Whether `query` is one this graph can answer: finite, and not all zero for a cosine graph
+    /// (which has no direction for it) or beyond [`builder::EUCLIDEAN_NORM2_MAX`] for a Euclidean
+    /// one (whose scores would overflow).
+    pub fn accepts_query(euclidean: bool, query: &[f32]) -> bool {
+        if query.iter().any(|x| !x.is_finite()) {
+            return false;
+        }
+        if euclidean {
+            query.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() <= builder::EUCLIDEAN_NORM2_MAX
+        } else {
+            query.iter().any(|x| *x != 0.)
+        }
+    }
+    pub(crate) fn validate_query(&self, query: &[f32]) -> Result<()> {
+        crate::distance::validate(query, self.dims)?;
+        if !Self::accepts_query(self.euclidean(), query) {
+            return Err(Error::InvalidInput("unsupported graph query shape".into()));
+        }
+        Ok(())
     }
     /// Whether [`Self::scan`] can serve this graph (its tier row numbers are dense enough).
     pub fn can_scan(&self) -> bool {
@@ -232,8 +257,8 @@ impl HotGraph {
         self.scan_nodes(query, count, keep, &rows.nodes, Some(rows), parallel)
     }
     fn validate_scan(&self, query: &[f32], count: usize) -> Result<()> {
-        crate::distance::validate(query, self.dims)?;
-        if count == 0 || self.nodes.is_empty() || query.iter().all(|x| *x == 0.) {
+        self.validate_query(query)?;
+        if count == 0 || self.nodes.is_empty() {
             return Err(Error::InvalidInput("unsupported graph query shape".into()));
         }
         Ok(())
@@ -267,7 +292,7 @@ impl HotGraph {
         prepared: Option<&HotScanRows>,
         chunk: usize,
     ) -> Result<(Vec<(u32, crate::CosineNorm)>, usize)> {
-        let rotated = rabitq::RaBitQ::new(query.len(), 42)?.rotate(&vectors::normalized(query));
+        let rotated = self.codes.rotated_query(query)?;
         let (code, scale) = quant::encode(&rotated);
         let scanned = ids.len();
         let keep = keep.max(count);
@@ -458,8 +483,7 @@ impl HotGraph {
             return Ok((seeds, screened));
         };
         let entry = self.nodes[seed as usize];
-        let normalized = vectors::normalized(query);
-        let rotated = rabitq::RaBitQ::new(self.dims, 42)?.rotate(&normalized);
+        let rotated = self.codes.rotated_query(query)?;
         let (code, scale) = quant::encode(&rotated);
         let signs = self.bits.query(&rotated);
         let mut remaining = ef;
@@ -512,6 +536,8 @@ impl HotCancellation {
     }
 }
 
+#[cfg(test)]
+mod metrics_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

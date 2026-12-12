@@ -5,6 +5,14 @@ pub struct Codes {
     pub dims: usize,
     pub values: Vec<i8>,
     pub scales: Vec<f32>,
+    /// Half the squared norm of each original row, for a Euclidean graph; empty for a cosine one
+    /// (whose rows are unit vectors, so the term is a constant). A Euclidean row is quantized at
+    /// its own magnitude, and `|a - b|^2 / 2 = energy(a) + energy(b) - a.b`.
+    pub energy: Vec<f32>,
+    /// The point a Euclidean graph's rows and queries are translated by before they are coded
+    /// (distances do not change, but the codes' resolution follows the spread around the point,
+    /// not the distance from the origin); empty for a cosine graph.
+    pub center: Vec<f32>,
     pub dot: fn(&[i8], &[i8]) -> i32,
 }
 /// The exact integer dot product of two equal-length `i8` slices of at most 4,096 elements (so no
@@ -200,30 +208,54 @@ impl Codes {
             *o = self.between(a, id);
         }
     }
-    /// `between` from the integer dot product of the rows.
-    #[cfg(target_arch = "aarch64")]
+    /// The distance between rows `a` and `b` from the integer dot product of their codes: half the
+    /// squared L2 distance in both metrics (`1 - dot` for unit rows, and the rows' half squared
+    /// norms less their dot for a Euclidean graph), so pruning compares one scale.
     fn distance_of(&self, a: u32, b: u32, dot: i32) -> f32 {
-        (1. - dot as f32 * self.scales[a as usize] * self.scales[b as usize]).max(0.)
+        let dot = dot as f32 * self.scales[a as usize] * self.scales[b as usize];
+        if self.energy.is_empty() {
+            (1. - dot).max(0.)
+        } else {
+            (self.energy[a as usize] + self.energy[b as usize] - dot).max(0.)
+        }
     }
     pub fn between(&self, a: u32, b: u32) -> f32 {
-        let a = a as usize;
-        let b = b as usize;
-        (1. - (self.dot)(
-            &self.values[a * self.dims..(a + 1) * self.dims],
-            &self.values[b * self.dims..(b + 1) * self.dims],
-        ) as f32
-            * self.scales[a]
-            * self.scales[b])
-            .max(0.)
+        let (x, y) = (a as usize, b as usize);
+        let dot = (self.dot)(
+            &self.values[x * self.dims..(x + 1) * self.dims],
+            &self.values[y * self.dims..(y + 1) * self.dims],
+        );
+        self.distance_of(a, b, dot)
+    }
+    /// Whether this graph ranks by Euclidean distance (and not by cosine).
+    pub fn euclidean(&self) -> bool {
+        !self.energy.is_empty()
+    }
+    /// The query as the codes see it: rotated, and unit length for a cosine graph only.
+    pub fn rotated_query(&self, q: &[f32]) -> crate::Result<Vec<f64>> {
+        let rotation = RaBitQ::new(q.len(), 42)?;
+        Ok(if self.euclidean() {
+            let moved: Vec<f32> = q.iter().zip(&self.center).map(|(x, c)| x - c).collect();
+            rotation.rotate(&moved)
+        } else {
+            rotation.rotate(&super::vectors::normalized(q))
+        })
     }
     pub fn prepare(&self, q: &[f32]) -> (Vec<i8>, f32) {
-        encode(&RaBitQ::new(q.len(), 42).unwrap().rotate(q))
+        encode(&self.rotated_query(q).unwrap())
     }
+    /// The score of row `id` against a prepared query, ordered like its distance. A Euclidean score
+    /// leaves out the query's own half squared norm, which every row shares.
     pub fn score(&self, q: &[i8], scale: f32, id: u32) -> f32 {
         let start = id as usize * self.dims;
-        1. - (self.dot)(q, &self.values[start..start + self.dims]) as f32
+        let dot = (self.dot)(q, &self.values[start..start + self.dims]) as f32
             * scale
-            * self.scales[id as usize]
+            * self.scales[id as usize];
+        if self.energy.is_empty() {
+            1. - dot
+        } else {
+            self.energy[id as usize] - dot
+        }
     }
 }
 #[cfg(test)]
@@ -242,6 +274,8 @@ mod tests {
             dims,
             values,
             scales: vec![s],
+            energy: Vec::new(),
+            center: Vec::new(),
             dot: dot_kernel(),
         };
         let (code, s) = c.prepare(&q);
@@ -266,6 +300,8 @@ mod tests {
                 dims,
                 values,
                 scales: (0..rows).map(|r| 0.001 + r as f32 * 0.0007).collect(),
+                energy: Vec::new(),
+                center: Vec::new(),
                 dot: dot_kernel(),
             };
             let ids: Vec<u32> = (0..rows as u32).rev().collect();
