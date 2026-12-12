@@ -29,7 +29,7 @@ fn word(x: &mut u64, distinct: u64) -> String {
     *x ^= *x << 17;
     let k = *x % distinct;
     let case = ["Alpha", "alpha", "BETA", "beta", "Gamma", "gamma"][(k % 6) as usize];
-    format!("{case}-{k}-{}", if k % 3 == 0 { "ünï" } else { "x" })
+    format!("{case}-{k}-{}", if k.is_multiple_of(3) { "ünï" } else { "x" })
 }
 
 /// Rows over `distinct` values: scalar strings, arrays of strings, nulls, and missing values.
