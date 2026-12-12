@@ -954,14 +954,19 @@ fn production_priority_is_applied_without_waiting_for_idle_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unsupported_metric_and_precision_keep_identical_ivf_answers() {
+async fn rows_a_graph_cannot_hold_keep_identical_ivf_answers() {
     let _exclusive = ADMISSION_GATE.write().await;
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.scratch")
         .join(format!("g4-unsupported-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let _cleanup = Cleanup(root.clone());
-    for (metric, precision) in [("euclidean_squared", "f16"), ("cosine_distance", "f32")] {
+    // Round WG1: every metric and type has a graph now, so what declines is a row it cannot hold: a
+    // Euclidean row whose squares overflow `f32` (a huge finite f32 vector), and a cosine zero row.
+    for (metric, precision, odd) in [
+        ("euclidean_squared", "f32", vec![3.0e19f32, 1., 1., 1.]),
+        ("cosine_distance", "f32", vec![0.; 4]),
+    ] {
         let store = Storage::open(&StorageConfig {
             url: "memory://".into(),
             ..Default::default()
@@ -976,9 +981,10 @@ async fn unsupported_metric_and_precision_keep_identical_ivf_answers() {
         };
         let engine = Engine::with_config(store.clone(), config.clone());
         let control = Engine::with_config(store, config);
-        let vectors = (0..200)
+        let mut vectors = (0..200)
             .map(|i| vec![1., i as f32 / 200., (i % 7) as f32 / 7., -0.5])
             .collect::<Vec<_>>();
+        vectors[150] = odd;
         engine.write("hot", serde_json::from_value(json!({"distance_metric":metric,"schema":{"vector":{"type":format!("[4]{precision}"),"ann":true}},"upsert_rows":vectors.iter().enumerate().map(|(i,v)| json!({"id":i,"vector":v})).collect::<Vec<_>>()})).unwrap()).await.unwrap();
         engine.index_namespace("hot", true).await.unwrap();
         engine
@@ -1010,8 +1016,8 @@ async fn unsupported_metric_and_precision_keep_identical_ivf_answers() {
                     None,
                 )
                 .await
-                .unwrap()
-                .is_none()
+                .map_or(true, |entry| entry.is_none()),
+            "{metric}: a row the graph cannot hold must keep the tier on IVF"
         );
         for i in [0, 17, 113] {
             let request = json!({"rank_by":["vector","ANN",vectors[i]],"top_k":10,"include_attributes":false});
