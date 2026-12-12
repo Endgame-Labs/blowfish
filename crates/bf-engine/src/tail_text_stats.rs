@@ -24,8 +24,8 @@
 //!
 //! The index holds one df entry per distinct term in the tail. On 300,000 NQ passages that is
 //! 316,282 terms and 13.9 MB (44 bytes a term, 46 bytes a row), 9.1 percent of the tail's 153.6 MB
-//! of logical bytes (the figure `drain::tail_limit` counts) but 1.6 percent of the 863 MB the
-//! rows' analyses account for, and within the headroom `drain::TAIL_AMPLIFICATION` keeps (a
+//! of logical bytes (the figure `drain::tail_limit` counts) but about 1.6 percent of what the
+//! rows' analyses account for (863 MB, charged before Round TW3 corrected it), and within the headroom `drain::TAIL_AMPLIFICATION` keeps (a
 //! measured 3.4 times, counted as 4). It retains the previous tail's row map only until the next
 //! sync, and drops itself once writes since the last sync outnumber the tail's rows
 //! ([`TailTextStats::note_writes`]), so a flushed or churned tail is not kept alive by an idle
@@ -266,7 +266,7 @@ impl Drop for Building<'_> {
 /// The counts of `rows` for `terms` alone, by walking every row (what each query did before the
 /// index existed).
 fn walk(rows: &PreparedTail, terms: &QueryTerms, stats: &mut NamespaceStats) {
-    for analysis in rows.rows.values() {
+    for analysis in rows.rows.iter() {
         for (name, document) in &analysis.fields {
             let field = stats.text.entry(name.clone()).or_default();
             field.documents += 1;
@@ -726,7 +726,7 @@ mod tests {
         }
         let analyzer = Analyzer::new(&schema);
         let prepared = analyzer.gather(&docs);
-        let analysis: u64 = prepared.rows.values().map(|a| a.bytes()).sum();
+        let analysis: u64 = prepared.rows.iter().map(|a| a.bytes()).sum();
         let slot = TailTextStats::default();
         let mut stats = NamespaceStats::default();
         let started = std::time::Instant::now();

@@ -38756,3 +38756,47 @@ are byte-identical to main's again. Tests: the norm limit itself (rows of 1e16 p
 1e30 limit; rows just under it are served), i8 recall for both metrics, the stitched family above (fails with 0.05 to 0.19 without the re-code), and a tier
 at an offset of 100,000 being refused.
 
+
+## Round TW3: faster tail scoring, and the analysis charge corrected (ships: about 3 times a tail query, 1.5 times live p50)
+
+**Verdict: ships.** After TW2 a 300,000-row-tail BM25 query was 330 to 410 ms. Profiling it (`BF_TRACE_STAGES=1` on TW1's `tw1_ceiling`) put the tail in three places:
+
+| Part of one query (300,000 rows, release, loaded VM) | Before | After |
+|---|---:|---:|
+| Whole tail stage (`bm25 tail total`): scoring on one thread (195 to 385 ms) plus a row lookup in a `BTreeMap` keyed by pointer (29 to 36 ms) | 246 to 445 ms | 46 to 61 ms (parallel, a vector read by position) |
+| `gather`: analyze every row, then build that map | 68 to 111 ms | 45 ms |
+| Whole query | 328 to 482 ms | 107 to 117 ms |
+
+**What the leads came to.**
+1. *Compact postings:* not built. The scoring loop was slow because it was serial and chased four pointers per row (the analysis, the map node, the entry table, the term text), not because of its binary searches, and fanning it out removed most of it with no new structure and no memory. A posting map's 200 MB cost (TW2) would still have to be paid for a smaller extra gain; its ceiling is now below the 46 to 61 ms of the whole tail stage.
+2. *`Analysis::bytes()`:* the charge was phantom by about a third. A test (`analysis_charge_tracks_the_allocator`, 20,000 rows of 90 tokens, this thread's jemalloc counters) measured 2,265 bytes a row held and 3,398 charged. The 1,536 constant stood in for the `Arc`, the retired row's allocation its `Weak` keeps, the map's node, and the cache entry, and the shared configuration string (about 100 bytes) was charged once a row though it is one `Arc<str>` for all of them. The charge is now derived from the sizes of those allocations and jemalloc's size classes: 2,525 charged against 2,249 held (1.12 times; the rest is `DocumentTerms::resident_bytes`, which rounds each buffer up by a quarter). `drain::tail_limit` does not read it (it reads the process's committed bytes), so no writer was throttled by it; the effect is the analysis cache's capacity, which holds about 1.3 times as many rows at the same budget.
+3. *`PreparedTail`'s map:* replaced by a `Vec` in the row map's order. `Analyzer::tail_at(index, doc)` takes the prepared analysis at that position when its `Weak` points at that very row, and otherwise asks the cache, so a query on a snapshot that differs from the prepared one is still correct.
+4. *Direct term lookup per row:* not needed after 1 to 3; the whole tail stage is 46 to 61 ms.
+
+**Scores.** Each chunk keeps its own `k` best rows, and the chunks' winners go into the global heap under the same total order (score, then id), so the answer does not depend on the split. `a_large_tail_scored_in_chunks_matches_reference` runs a 6,000-row tail (past the 4,096-row fan-out threshold) with replaces and deletes between queries, plain and `Sum` ranks, with and without a filter and a computed attribute, against the reference engine, at a cache budget of zero and of 16 MiB. The suite (562 library tests in release before the new ones) passes.
+
+### Results (release, local, `memory://`, shared 8-vCPU VM at load average 7 to 11; base is main at `50c61244`, which includes TW2; alternating pairs)
+
+Static 300,000-row tail (`tw1_ceiling`, four terms):
+
+| Pair | One reader, base / branch ms | Four readers, per batch, base / branch ms |
+|---|---:|---:|
+| 1 | 328 / 113 | 1,366 / 468 |
+| 2 | 330 / 108 | 1,432 / 440 |
+| 3 | 482 / 117 | 1,783 / 448 |
+
+Medians: one reader 330 to 113 ms (**2.9 times**; bar 1.3), four readers 1,432 to 448 ms (**3.2 times**).
+
+Live (`tw2_live`, 150,000 rows preloaded, 40,000 appended in 1,000-row batches, 4 BM25 clients, equal rows), five pairs:
+
+| Pair | p50 / p90 ms, base | p50 / p90 ms, branch | Peak RSS MB, base | branch |
+|---|---|---|---:|---:|
+| 1 | 249 / 414 | 194 / 350 | 867 | 839 |
+| 2 | 296 / 425 | 399 / 745 | 913 | 832 |
+| 3 | 329 / 512 | 324 / 519 | 864 | 849 |
+| 4 | 302 / 495 | 199 / 329 | 998 | 839 |
+| 5 | 280 / 461 | 196 / 398 | 907 | 869 |
+
+Medians: p50 296 to 199 ms (**1.5 times**; bar 1.15), peak RSS 907 to 839 MB (7 percent lower; bar: within 5 percent). Pair 2's branch run landed in a busy minute; a live run is noisy at this load, and the median of five is the figure. I did not run the EC2 pass: the static gain is far outside the noise, and `perf stat` is not available on this VM.
+
+**Left.** `gather` (45 ms) is now the largest piece of a static tail query. It could be shared per snapshot or kept per namespace like TW2's counts; its ceiling is at most 1.6 times on a static tail, and it needs the same care about memory, so it is a candidate for a later round.

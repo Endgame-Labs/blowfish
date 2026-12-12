@@ -517,6 +517,15 @@ impl Ord for HitKey {
         (if self.descending { cmp.reverse() } else { cmp }).then(self.id.cmp(&other.id))
     }
 }
+/// What one chunk of the unindexed tail contributes to a BM25 query.
+#[derive(Default)]
+struct TailPart {
+    /// The chunk's best rows, when only the top `k` are kept.
+    best: BinaryHeap<HitKey>,
+    /// Every row's score per clause, when all of them are kept: (clause, id, score).
+    scores: Vec<(usize, Id, f64)>,
+    docs: Vec<(Id, std::sync::Arc<Document>)>,
+}
 /// Offer one exact score without cloning the ID of a noncompetitive row.
 pub(crate) fn offer(
     heap: &mut BinaryHeap<HitKey>,
@@ -2340,8 +2349,6 @@ async fn prepare_scalar(
         return Ok(out);
     }
     let tail_started = std::time::Instant::now();
-    let mut token_time = std::time::Duration::ZERO;
-    let mut score_time = std::time::Duration::ZERO;
     let analyzer = crate::text_tail::Analyzer::new(&state.schema);
     let prepared_queries: Vec<_> = clauses
         .iter()
@@ -2392,46 +2399,76 @@ async fn prepare_scalar(
             offer(&mut best, id, *score, true, k);
         }
     }
-    for (id, doc) in &state.docs {
-        if !q
-            .filters
-            .as_ref()
-            .map(|f| filter::matches(f, Some(doc), None, &state.schema))
-            .transpose()?
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        let before = crate::ann::trace_stages().then(std::time::Instant::now);
-        let summary = (!scorers.is_empty()).then(|| analyzer.tail(doc));
-        if let Some(before) = before {
-            token_time += before.elapsed();
-        }
-        let before = crate::ann::trace_stages().then(std::time::Instant::now);
-        for (attribute, key, scorer) in &scorers {
-            let score = summary
+    // Scoring walks every tail row, so it fans out over the query pool like the analysis does.
+    // Each chunk keeps its own k best (the heap's order is total, ties broken by id), and the
+    // chunks' winners are offered to the global heap, so the result does not depend on the split.
+    let rows: Vec<(&Id, &std::sync::Arc<Document>)> = state.docs.iter().collect();
+    let score_chunk = |first: usize,
+                       chunk: &[(&Id, &std::sync::Arc<Document>)]|
+     -> Result<TailPart, ApiError> {
+        let mut part = TailPart::default();
+        for (offset, &(id, doc)) in chunk.iter().enumerate() {
+            if !q
+                .filters
                 .as_ref()
-                .expect("text clause")
-                .fields
-                .get(**attribute)
-                .map_or(0.0, |terms| scorer.score(terms)) as f64;
-            if top_key.is_some() {
-                if score > 0.0 {
-                    offer(&mut best, id, score, true, k);
+                .map(|f| filter::matches(f, Some(doc), None, &state.schema))
+                .transpose()?
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let summary = (!scorers.is_empty()).then(|| analyzer.tail_at(first + offset, doc));
+            for (index, (attribute, _, scorer)) in scorers.iter().enumerate() {
+                let score = summary
+                    .as_ref()
+                    .expect("text clause")
+                    .fields
+                    .get(**attribute)
+                    .map_or(0.0, |terms| scorer.score(terms)) as f64;
+                if top_key.is_some() {
+                    if score > 0.0 {
+                        offer(&mut part.best, id, score, true, k);
+                    }
+                } else {
+                    part.scores.push((index, id.clone(), score));
                 }
-            } else {
-                out.scores
-                    .entry((*key).clone())
-                    .or_default()
-                    .insert(id.clone(), score);
+            }
+            if all {
+                part.docs.push((id.clone(), doc.clone()));
             }
         }
-        if let Some(before) = before {
-            score_time += before.elapsed();
+        Ok(part)
+    };
+    // Fan out once serial scoring costs milliseconds. Round TW3 measured 0.65 to 1.3 us a row on
+    // one thread (195 to 385 ms over 300,000 rows), so 4,096 rows is 3 to 5 ms, two orders of
+    // magnitude above a pool dispatch, while tails under it (a few milliseconds at most) stay on
+    // the calling thread.
+    let parts: Vec<TailPart> = if rows.len() >= 4096 && crate::fan_out() {
+        // Capture the pool explicitly: async reads can resume on an I/O worker, and global
+        // Rayon would spend CPU the query pool's budget does not cover.
+        let pool = crate::query_worker::workers();
+        let chunks = pool.current_num_threads().saturating_sub(1).max(1);
+        let size = rows.len().div_ceil(chunks);
+        pool.install(|| {
+            rows.par_chunks(size)
+                .enumerate()
+                .map(|(n, chunk)| score_chunk(n * size, chunk))
+                .collect::<Result<_, _>>()
+        })?
+    } else {
+        vec![score_chunk(0, &rows)?]
+    };
+    for part in parts {
+        for hit in part.best {
+            offer(&mut best, &hit.id, hit.score, true, k);
         }
-        if all {
-            out.docs.insert(id.clone(), doc.clone());
+        for (index, id, score) in part.scores {
+            out.scores
+                .entry(scorers[index].1.clone())
+                .or_default()
+                .insert(id, score);
         }
+        out.docs.extend(part.docs);
     }
     if let Some(key) = top_key {
         let scores: BTreeMap<_, _> = best.into_iter().map(|hit| (hit.id, hit.score)).collect();
@@ -2452,10 +2489,6 @@ async fn prepare_scalar(
         crate::ann::stage(started, "bm25 sum lists+hydrate");
     }
     crate::ann::stage(tail_started, "bm25 tail total");
-    if crate::ann::trace_stages() {
-        eprintln!("STAGE bm25 tail tokenization {} us", token_time.as_micros());
-        eprintln!("STAGE bm25 tail scoring {} us", score_time.as_micros());
-    }
     crate::sparse::tail_scores(q.rank_by.as_ref(), &state.docs, &mut out);
     crate::pattern::tail_scores(q.rank_by.as_ref(), &state.docs, &mut out)?;
     Ok(out)
