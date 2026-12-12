@@ -39103,3 +39103,44 @@ dimensions, and the triangle inequality only separates points whose anchor dista
 at a cost that cancels it. No engine code was written, so nothing changes in the tree and no SPEC change is needed. Not tried: lower-dimensional
 data (the bounds would skip more at 64 to 128 dimensions, but blowfish's recluster targets high-dimensional embeddings), and no EC2 was
 used. The scratch script ran on this VM in under a minute and its data are deleted.
+
+## Round TR1: a cold pattern query reads the trigram index's keys and the bitmaps it needs, not the file (ships; 150,000 rows of text: an absent pattern reads 125 MB less, 16 times fewer bytes)
+
+**What the trace found first.** Round TG2's ranged read applied to the bitmaps only. `trigram_index` still did `reader.read(0..file.size)` to open the index, so a cold glob, regex, or fuzzy query fetched the whole file (in the JSON era and after TB1's binary form), and TG2 and TB1 both note that ("the file is fetched whole"). IE1's 5.6 MB of a 5.7 MB cold id-ordered query is exactly this: 10 segments of about 450 KB.
+
+**What changed (no format change, no setting).** The first read is the directory (exactly `metadata_len` bytes, not the 64 KiB the other readers guess) and the start of the block, together. The block's start is a thirty-second of the file, between 64 KiB and 1 MiB (the headers are about 16 bytes a trigram: 264 KB of 19 MB for the first map and 412 KB for the second on 600-byte passages; 18.5 KB of 450 KB on 25-byte names). The two maps are laid out one after the other (keys and each bitmap's end, then the bitmaps), so the second map's header starts where the first map's bitmaps end, which the first header says. A second read gets the second header (twice the first's size as the guess, which holds it when the maps are the usual sizes) and the rest of a header that was longer than the guess, and nothing else is read until a query asks for bitmaps. Those are read as exact ranges merged when at most 64 KiB apart (the vector scans' gap rule, up to 2 MiB a read), and cached whole, not as 1 MiB blocks. A file that is legacy JSON, or a small file, reads whole as before. The warm path (the cached entry, the bitmaps it holds, and its charge) is untouched.
+
+**Not checked on this path: the block's CRC** (it covers bytes the query does not read). The framing is checked when the headers are scanned (offsets monotonic, keys ascending and on character boundaries, the two maps ending at the block's end), and each bitmap is checked when it is parsed, as TG2 already did.
+
+**Correctness.** `cold_open_reads_keys_and_needed_bitmaps_only` builds four files (5 tiny documents; 3,000 documents of a 18-character alphabet whose headers fit the first read; 4,000 of a 62-character alphabet whose headers (about 2.5 MB of 6.2 MB) do not; 20,000 of a 6-character alphabet whose bitmaps are most of the file) and compares `candidates` of the cold ranged index with the whole-file reader's on 62 randomized patterns each (a literal glob, a case-insensitive glob, a regex alternation, an anchored regex, and a negated glob, all with TB2's shared folded form, and absent patterns), then a legacy JSON block. It also asserts that opening reads less than the file for the three larger shapes (under a quarter of it for the one with small headers) and that twelve patterns' bitmaps read less than the file.
+
+**Numbers: S3** (us-west-2 bucket, a temp prefix deleted after; the client is this VM, so each round trip is long and the VM's load was 5 to 7; each row is the median and the minimum of 3 to 5 cold runs, each a fresh engine, the baseline and the branch interleaved; the corpus is `--text`, passages of about 600 bytes from `docs/*.md`, 20,000 rows a segment; a query is `rank_by id asc, limit 10` with the filter; bytes and requests are the query's whole backend traffic).
+
+| Rows | Pattern | Bytes before | Bytes after | Times fewer | First query before (median, min) | after (median, min) |
+|---:|---|---:|---:|---:|---:|---:|
+| 40,000 | absent glob | 38.7 MB | 2.95 MB | 13 | 1,367, 1,147 ms | 1,923, 616 ms |
+| 40,000 | rare glob | 39.6 MB | 3.99 MB | 9.9 | 1,666, 1,546 ms | 1,505, 1,278 ms |
+| 40,000 | rare regex alternation | 39.6 MB | 3.99 MB | 9.9 | 1,734, 1,379 ms | 1,811, 1,315 ms |
+| 40,000 | common glob | 51.0 MB | 15.3 MB | 3.3 | 7,038, 4,994 ms | 5,306, 1,734 ms |
+| 40,000 | case-insensitive glob | 50.9 MB | 15.2 MB | 3.3 | 6,902, 2,300 ms | 5,527, 1,517 ms |
+| 150,000 | absent glob | 124.8 MB | 7.9 MB | 15.9 | 3,231, 2,854 ms | 4,906, 1,328 ms |
+| 150,000 | rare glob | 128.0 MB | 11.4 MB | 11.3 | 4,388, 3,908 ms | 3,538, 3,105 ms |
+| 150,000 | rare regex alternation | 128.0 MB | 11.4 MB | 11.3 | 14,616, 12,650 ms | 7,342, 3,601 ms |
+| 150,000 | common glob | 170.6 MB | 53.8 MB | 3.2 | 6,352, 5,935 ms | 5,048, 4,514 ms |
+| 150,000 | case-insensitive glob | 170.5 MB | 53.5 MB | 3.2 | 13,305, 5,330 ms | 4,976, 4,503 ms |
+| 200,000 | absent glob | 142.9 MB | 5.9 MB | 24.3 | 5,304, 5,081 ms | 2,623, 2,463 ms |
+| 200,000 | rare glob | 146.7 MB | 9.9 MB | 14.9 | 11,954, 8,741 ms | 3,091, 3,019 ms |
+| 200,000 | rare regex alternation | 146.7 MB | 9.9 MB | 14.9 | 15,056, 9,932 ms | 2,900, 2,789 ms |
+| 200,000 | common glob | 203.3 MB | 66.4 MB | 3.1 | 16,504, 7,422 ms | 11,445, 11,091 ms |
+| 200,000 | case-insensitive glob | 203.2 MB | 66.2 MB | 3.1 | 22,173, 14,012 ms | 10,559, 6,692 ms |
+
+The no-filter query reads the same 12.8, 46.8, and 61.1 MB before and after. A pattern that matches many rows still verifies them (the "common" rows), and those bytes and that time are the verification, so the trigram saving there is a fixed 100 to 140 MB and the ratio is about 3. Cold times on this link varied by up to 3 times between runs of the same binary (the 40,000-row "after" median for the absent glob, 1,923 ms, has a minimum of 616 ms), so read the minimums and the 200,000-row medians (the quietest run) over the others.
+
+**Numbers: a corpus of short names** (IE1's `user-0000123-foo-4567`; 20,000 rows a segment, 450 KB a trigram file, so a file is mostly bitmaps and the keys are 4 percent of it). Local files (no latency; bytes and requests are the whole query's): the absent glob reads 1.27, 4.48, and 5.63 MB before and 0.49, 1.61, and 1.74 MB after at 40,000, 150,000, and 200,000 rows (2.6, 2.8, and 3.2 times); a rare pattern 1.30, 4.57, and 5.75 MB before and 0.52, 1.70, and 1.85 after. On S3 at 40,000 rows the absent glob reads 1.70 MB before and 0.93 after (1.8 times), with first-query medians of 504 ms before and 457 ms after (level, with 11 and 13 requests): a small file is cheaper to read whole than in three round trips, so the head floor (64 KiB, a request's worth of bytes) keeps this case near break-even and the remaining bytes are not the trigram index's (the filter file, the ID filter, and the live set).
+
+**Against the bars.**
+- At least 3 times fewer bytes: met on text at every size for absent, rare, and alternation patterns (9.9 to 24 times) and for common patterns (3.1 to 3.3 times, where verification is most of the bytes), and met on short names only at 200,000 rows (3.2 times; 2.6 and 2.8 times below that, where most of the bytes are not the trigram index's).
+- At least 1.5 times faster first cold query: met at 200,000 rows on text (absent 2.0, rare 3.9, alternation 5.2, case-insensitive 2.1 times by median; common 1.44), and at 150,000 on the minimums for the absent glob (2.1) and the alternation (3.5); not met at 40,000 rows (the medians are level, 0.7 to 1.3 times) or for short names, where a file is small enough that a round trip costs what its transfer does.
+- No warm regression: no code on the warm path changed (the cached entry, its held bitmaps, and its charge), and the harness's warm repeats on the same engine read 1 request and 0 bytes both before and after; local warm times were 0.1 to 9 ms in both builds (200,000 rows: 9.1, 0.8, 0.2, 1.2, and 0.7 ms before; 5.2, 0.5, 0.3, 0.5, and 0.8 ms after), within the loaded VM's noise.
+
+**What is left.** The cold path is now 3 sequential reads (the directory and the head; the second header; the bitmaps), against 1 for the whole-file read. A shorter chain needs the second header's position without reading the first, which the manifest could record (a format change: not done).
