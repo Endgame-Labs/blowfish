@@ -710,6 +710,14 @@ impl TrigramFile {
                 !rows.is_empty()
             });
         }
+        // Rows in id order give long runs of consecutive rows: store those as run containers
+        // (part of Roaring's portable format, so every reader decodes them as before).
+        for bitmap in out.sensitive.values_mut().chain(out.folded.values_mut()) {
+            // A short bitmap has no run worth a container (a run costs 4 bytes, a value 2).
+            if bitmap.len() >= 16 {
+                bitmap.optimize();
+            }
+        }
         out
     }
 }
@@ -1002,6 +1010,30 @@ mod tests {
             .concat()
             .into_iter()
             .collect()
+    }
+    /// Run containers are in Roaring's portable format: a file with them reads back to the same
+    /// maps through the ordinary reader, and is smaller than the same maps without runs.
+    #[test]
+    fn run_containers_read_back() {
+        let docs = docs_of((0..5000).map(|i| format!("Category-{} user{}", i / 500, i)));
+        let file = TrigramFile::build(&docs, "s");
+        let bytes = file.to_binary().unwrap();
+        let mut plain = TrigramFile {
+            sensitive: file.sensitive.clone(),
+            folded: file.folded.clone(),
+        };
+        for b in plain
+            .sensitive
+            .values_mut()
+            .chain(plain.folded.values_mut())
+        {
+            b.remove_run_compression();
+        }
+        assert!(plain.to_binary().unwrap().len() > bytes.len() * 2);
+        for (a, b) in [(&file, &bytes), (&plain, &plain.to_binary().unwrap())] {
+            let read = Trigrams::open(b, None).unwrap().entries().unwrap();
+            assert_eq!(read, maps(a));
+        }
     }
     fn docs_of(texts: impl Iterator<Item = String>) -> BTreeMap<Id, Document> {
         texts

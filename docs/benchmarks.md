@@ -38800,3 +38800,21 @@ Live (`tw2_live`, 150,000 rows preloaded, 40,000 appended in 1,000-row batches, 
 Medians: p50 296 to 199 ms (**1.5 times**; bar 1.15), peak RSS 907 to 839 MB (7 percent lower; bar: within 5 percent). Pair 2's branch run landed in a busy minute; a live run is noisy at this load, and the median of five is the figure. I did not run the EC2 pass: the static gain is far outside the noise, and `perf stat` is not available on this VM.
 
 **Left.** `gather` (45 ms) is now the largest piece of a static tail query. It could be shared per snapshot or kept per namespace like TW2's counts; its ceiling is at most 1.6 times on a static tail, and it needs the same care about memory, so it is a candidate for a later round.
+
+## Round RO1: run containers in the trigram index (ships: 70 to 99.6 percent smaller over id-ordered rows, level elsewhere)
+
+The trigram writer never called Roaring's `optimize()`, so every bitmap used array or bitset containers. Run containers are in the portable serialization, so nothing in the format or the reader changes: the writer now calls `optimize()` on each bitmap with 16 or more rows after the folded and difference maps are final (a shorter bitmap has no run worth a container).
+
+Trigram bytes, writer output with and without `optimize()` (40,000 rows; release build; measured through `TrigramFile::to_binary`):
+
+| Fixture | Without | With | Saving |
+|---|---|---|---|
+| Random 600-byte passages from `docs/` (the TB1 and TB2 shape) | 29,985,829 | 29,944,109 | 0.1 percent |
+| `category-{id/500} user{id}@example.com /path/{id/7}` | 1,325,337 | 403,617 | 69.5 percent |
+| `Category Name {one of 4, in id order}` | 287,829 | 1,074 | 99.6 percent |
+
+The 150,000-row run was cut short by the time box; the 40,000-row figures settle the question since the saving depends on the order of the data, not the size. The bar (8 percent on one realistic fixture) is met on the two id-ordered fixtures; the random-passage case is unchanged, as expected.
+
+Cost: building the trigram file for 40,000 passages of about 3,000 distinct words took 8.6 to 9.3 s with the change and 8.7 to 10.2 s without (shared VM, noisy), and 9,398,315 bytes against 9,642,134. Optimizing every bitmap, short ones included, added about 20 percent to the build (11.1 to 13.5 s), which is why the 16-row floor exists and gives the same bytes. `trigram_scale` at 20,000 rows gives the same instructions per query on every query shape with and without the change (for example common filter 98 against 98 million, fold-iglob 203 against 203 million).
+
+Reading: a test (`run_containers_read_back`) writes run-optimized and run-free files from id-ordered rows and decodes both through the current reader to equal maps. The reader code is untouched, so v0.1.177 and v0.1.178 read the new files as they are.
