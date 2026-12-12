@@ -8,6 +8,9 @@ static COUNTER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 /// Opens a user-space instruction counter for this process and every thread it starts later
 /// (Linux only; `-1` when the kernel refuses). Instructions per query repeat to about 1 percent
 /// on a loaded machine, where wall and CPU time do not.
+#[cfg(not(target_os = "linux"))]
+fn open_counter() {}
+#[cfg(target_os = "linux")]
 fn open_counter() {
     let mut attr = [0u8; 128];
     attr[4..8].copy_from_slice(&128u32.to_ne_bytes()); // size
