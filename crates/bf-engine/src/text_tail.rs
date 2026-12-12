@@ -341,33 +341,38 @@ mod tests {
                     .unwrap()
                     .get()
         };
-        let cache = Arc::new(read_cache::DecodedCache::new(1 << 32, 1));
-        let rows = 20_000u64;
-        let docs: Vec<Arc<Document>> = (0..rows)
-            .map(|id| {
-                let text: Vec<String> = (0..90)
-                    .map(|_| {
-                        let (a, b) = (next() % 4000, next() % 4000);
-                        word(a.min(b))
-                    })
-                    .collect();
-                Arc::new(serde_json::from_value(json!({"id":id,"text":text.join(" ")})).unwrap())
+        // Two fills of the cache's table: 20,000 rows sit near 61 percent of 32,768 buckets and
+        // 14,000 near 85 percent, so the charge holds across the table's growth, not at one size.
+        for rows in [14_000u64, 20_000] {
+            let cache = Arc::new(read_cache::DecodedCache::new(1 << 32, 1));
+            let docs: Vec<Arc<Document>> = (0..rows)
+                .map(|id| {
+                    let text: Vec<String> = (0..90)
+                        .map(|_| {
+                            let (a, b) = (next() % 4000, next() % 4000);
+                            word(a.min(b))
+                        })
+                        .collect();
+                    Arc::new(
+                        serde_json::from_value(json!({"id":id,"text":text.join(" ")})).unwrap(),
+                    )
+                })
+                .collect();
+            read_cache::scope(read_cache::ReadContext::new(cache.clone()), async {
+                let analyzer = Analyzer::new(&schema);
+                let before = net();
+                let held: Vec<_> = docs.iter().map(|doc| analyzer.tail(doc)).collect();
+                let real = (net() - before) as f64 / rows as f64;
+                let charged = cache.text_terms.resident_bytes() as f64 / rows as f64;
+                println!("analysis bytes per row: real {real:.0}, charged {charged:.0}");
+                assert!(held.len() == rows as usize);
+                assert!(
+                    (0.9..=1.15).contains(&(charged / real)),
+                    "charged {charged:.0} against real {real:.0} bytes a row at {rows} rows"
+                );
             })
-            .collect();
-        read_cache::scope(read_cache::ReadContext::new(cache.clone()), async {
-            let analyzer = Analyzer::new(&schema);
-            let before = net();
-            let held: Vec<_> = docs.iter().map(|doc| analyzer.tail(doc)).collect();
-            let real = (net() - before) as f64 / rows as f64;
-            let charged = cache.text_terms.resident_bytes() as f64 / rows as f64;
-            println!("analysis bytes per row: real {real:.0}, charged {charged:.0}");
-            assert!(held.len() == rows as usize);
-            assert!(
-                (0.9..=1.15).contains(&(charged / real)),
-                "charged {charged:.0} against real {real:.0} bytes a row"
-            );
-        })
-        .await;
+            .await;
+        }
     }
 
     #[tokio::test]

@@ -2439,6 +2439,10 @@ async fn prepare_scalar(
         }
         Ok(part)
     };
+    // Fan out once serial scoring costs milliseconds. Round TW3 measured 0.65 to 1.3 us a row on
+    // one thread (195 to 385 ms over 300,000 rows), so 4,096 rows is 3 to 5 ms, two orders of
+    // magnitude above a pool dispatch, while tails under it (a few milliseconds at most) stay on
+    // the calling thread.
     let parts: Vec<TailPart> = if rows.len() >= 4096 && crate::fan_out() {
         // Capture the pool explicitly: async reads can resume on an I/O worker, and global
         // Rayon would spend CPU the query pool's budget does not cover.
