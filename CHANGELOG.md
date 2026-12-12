@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.178] - 2026-12-11
+
 ### Changed
 
 - A stitched walk over a Euclidean hub and its delta tiers now scores every tier in one coordinate frame. Each Euclidean graph translates its rows by the mean of the first cluster it read, so a delta's codes were in another frame than the hub's, and one query scored against both mixed them: with tiers about a spread apart, recall@10 of the new rows fell to 0.05 to 0.19 (one graph over the same rows: 0.83 to 0.96). The stitch now re-codes each delta's rows in the hub's frame when it is built (a derived copy, about the size of the delta's codes, charged to the stitch's reservation), so the walk, the bridges, and the one-bit screen all compare like with like, and the recall of the new rows matches one graph over the same rows within 0.01. A tier whose rows would code more than 2 times coarser in the hub's frame (its data lie far from the hub's) is not stitched and keeps its own walk. On SIFT1M with 900,000 rows indexed and 100,000 appended, recall@10 of the new rows is 0.9985 (0.9947 before), at the same speed (9,515 against 9,005 q/s, within the VM's noise). Cosine is unchanged, and the cosine entry point is no longer normalized a second time, so its codes are again byte-identical to main's. Round WG1b in [docs/benchmarks.md](docs/benchmarks.md).
@@ -1308,7 +1310,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.178...HEAD
+[0.1.178]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...v0.1.178
 [0.1.177]: https://github.com/endgame-labs/blowfish/compare/v0.1.176...v0.1.177
 [0.1.176]: https://github.com/endgame-labs/blowfish/compare/v0.1.175...v0.1.176
 [0.1.175]: https://github.com/endgame-labs/blowfish/compare/v0.1.174...v0.1.175
