@@ -97,12 +97,15 @@ impl Analyzer {
         value
     }
 
-    /// Analyze each WAL row once for statistics and ranking. Capture the cache
-    /// before entering Rayon: task-local read contexts do not follow CPU jobs.
-    pub fn gather(&self, docs: &imbl::OrdMap<bf_types::Id, Arc<Document>>) -> PreparedTail {
-        let docs: Vec<_> = docs.values().collect();
-        let analyze = |doc: &&Arc<Document>| (Arc::as_ptr(doc) as usize, self.tail(doc));
-        let rows = if docs.len() >= 512 && crate::fan_out() {
+    /// The analysis configuration's identity: statistics built under another one do not apply.
+    pub(crate) fn key(&self) -> &Arc<str> {
+        &self.key
+    }
+
+    /// Analyze `docs` (cached by allocation), fanning out like [`Self::gather`].
+    pub(crate) fn analyze_all(&self, docs: &[&Arc<Document>]) -> Vec<Arc<Analysis>> {
+        let analyze = |doc: &&Arc<Document>| self.tail(doc);
+        if docs.len() >= 512 && crate::fan_out() {
             // Async posting reads can resume on an I/O worker. Retain the query
             // pool's CPU budget instead of silently switching to global Rayon.
             let pool = crate::query_worker::workers();
@@ -116,10 +119,21 @@ impl Analyzer {
             rows.into_iter().flatten().collect()
         } else {
             docs.iter().map(analyze).collect()
-        };
+        }
+    }
+
+    /// Analyze each WAL row once for statistics and ranking. Capture the cache
+    /// before entering Rayon: task-local read contexts do not follow CPU jobs.
+    pub fn gather(&self, docs: &imbl::OrdMap<bf_types::Id, Arc<Document>>) -> PreparedTail {
+        let docs: Vec<_> = docs.values().collect();
+        let analyses = self.analyze_all(&docs);
         PreparedTail {
             key: self.key.clone(),
-            rows,
+            rows: docs
+                .iter()
+                .map(|doc| Arc::as_ptr(doc) as usize)
+                .zip(analyses)
+                .collect(),
         }
     }
 }
@@ -553,6 +567,219 @@ mod tests {
             );
         })
         .await;
+    }
+
+    /// Appends at a fixed rate while four clients run BM25, on a preloaded tail:
+    /// `TW2_PRELOAD=150000 TW2_SECS=20 cargo test --release -p bf-engine --lib -- --ignored tw2_live --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "timing run"]
+    async fn tw2_live() {
+        let env = |k: &str, d: u64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let (preload, secs, clients) = (
+            env("TW2_PRELOAD", 150_000),
+            env("TW2_SECS", 20),
+            env("TW2_CLIENTS", 4),
+        );
+        let store = Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = EngineConfig {
+            indexing: false,
+            recall_sample_rate: 0.0,
+            max_segment_rows: 200,
+            ..Default::default()
+        };
+        let engine = Engine::with_config(store.clone(), config.clone());
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut text = move || {
+            (0..90)
+                .map(|_| {
+                    let a = rnd() % 4000;
+                    let b = rnd() % 4000;
+                    format!("w{}", a.min(b) * 5)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        engine
+            .write(
+                "t",
+                serde_json::from_value(
+                    json!({"schema":{"text":{"type":"string","full_text_search":true}},
+            "upsert_rows":(0..400u64).map(|id|json!({"id":id,"text":text()})).collect::<Vec<_>>()}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        engine.index_namespace("t", true).await.unwrap();
+        for start in (400..400 + preload).step_by(5000) {
+            let end = (start + 5000).min(400 + preload);
+            engine.write("t", serde_json::from_value(json!({"upsert_rows":(start..end).map(|id|json!({"id":id,"text":text()})).collect::<Vec<_>>()})).unwrap()).await.unwrap();
+        }
+        let ctx =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(16 << 30, 2)));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let req: QueryRequest = serde_json::from_value(
+            json!({"rank_by":["text","BM25","w5 w100 w2000 w15"],"top_k":10}),
+        )
+        .unwrap();
+        let mut readers = vec![];
+        for _ in 0..clients {
+            let (engine, store, config, ctx, stop, req) = (
+                engine.clone(),
+                store.clone(),
+                config.clone(),
+                ctx.clone(),
+                stop.clone(),
+                req.clone(),
+            );
+            readers.push(tokio::spawn(async move {
+                let mut times = vec![];
+                let mut first = None;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    let (state, _) = engine.snapshot("t", &Consistency::Strong).await.unwrap();
+                    let r = read_cache::scope(
+                        ctx.clone(),
+                        indexed::execute(&store, &state, &req, &config, false),
+                    )
+                    .await
+                    .unwrap();
+                    times.push(t.elapsed().as_secs_f64() * 1e3);
+                    first.get_or_insert_with(|| serde_json::to_string(&r.result).unwrap());
+                }
+                times
+            }));
+        }
+        let started = std::time::Instant::now();
+        let mut appended = 0u64;
+        let mut next = 400 + preload;
+        let limit = env("TW2_ROWS", u64::MAX);
+        while started.elapsed().as_secs() < secs && appended < limit {
+            let tick = std::time::Instant::now();
+            engine.write("t", serde_json::from_value(json!({"upsert_rows":(next..next + 1000).map(|id|json!({"id":id,"text":text()})).collect::<Vec<_>>()})).unwrap()).await.unwrap();
+            next += 1000;
+            appended += 1000;
+            if let Some(left) = std::time::Duration::from_millis(100).checked_sub(tick.elapsed()) {
+                tokio::time::sleep(left).await;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut all = vec![];
+        for r in readers {
+            all.extend(r.await.unwrap());
+        }
+        all.sort_by(|a, b| a.total_cmp(b));
+        let hwm = std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("VmHWM"))
+            .unwrap()
+            .to_owned();
+        println!(
+            "TW2LIVE wall_s={:.1} queries={} p50_ms={:.1} p90_ms={:.1} appended_rows={appended} {}",
+            started.elapsed().as_secs_f64(),
+            all.len(),
+            all[all.len() / 2],
+            all[all.len() * 9 / 10],
+            hwm.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+    }
+
+    /// Ceiling for a per-snapshot term-to-rows posting map: score only the rows that hold a
+    /// query term, against scoring every row (`TW2_TAIL_ROWS=300000`, `--ignored tw2_posting`).
+    #[tokio::test]
+    #[ignore = "timing run"]
+    async fn tw2_posting() {
+        let rows: u64 = std::env::var("TW2_TAIL_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300_000);
+        let schema: Schema =
+            serde_json::from_value(json!({"text":{"type":"string","full_text_search":true}}))
+                .unwrap();
+        let cfg = schema["text"].text_config().unwrap();
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let docs: Vec<Arc<Document>> = (0..rows)
+            .map(|id| {
+                let text = (0..90)
+                    .map(|_| format!("w{}", (rnd() % 4000).min(rnd() % 4000) * 5))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Arc::new(serde_json::from_value(json!({"id":id,"text":text})).unwrap())
+            })
+            .collect();
+        let analyzer = Analyzer::new(&schema);
+        let refs: Vec<_> = docs.iter().collect();
+        let analyses = analyzer.analyze_all(&refs);
+        let query = bf_text::Query::new(text::tokens(&json!("w5 w100 w2000 w15"), &cfg), false);
+        let stats = bf_text::CorpusStats {
+            total_docs: rows,
+            average_doc_length: 90.0,
+            ..Default::default()
+        };
+        let scorer = bf_text::PreparedQuery::new(&query, &stats, &cfg);
+        let t = std::time::Instant::now();
+        let mut hits = 0usize;
+        let mut sum = 0.0f64;
+        for a in &analyses {
+            let score = a
+                .fields
+                .get("text")
+                .map_or(0.0, |terms| scorer.score(terms));
+            hits += usize::from(score > 0.0);
+            sum += f64::from(score);
+        }
+        let all_ms = t.elapsed().as_secs_f64() * 1e3;
+        // The map: query term to the rows holding it (built here for the four terms only; a real
+        // map would hold every term, one entry per (term, row)).
+        let t = std::time::Instant::now();
+        let mut postings: std::collections::BTreeSet<usize> = Default::default();
+        let mut entries = 0usize;
+        for (i, a) in analyses.iter().enumerate() {
+            let terms = &a.fields["text"];
+            entries += terms.terms().count();
+            if ["w5", "w100", "w2000", "w15"]
+                .iter()
+                .any(|t| terms.frequency(t) > 0)
+            {
+                postings.insert(i);
+            }
+        }
+        let build_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        let mut sum2 = 0.0f64;
+        for &i in &postings {
+            sum2 += f64::from(scorer.score(&analyses[i].fields["text"]));
+        }
+        let some_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "TW2POSTING rows={rows} hit_rows={hits} ({:.1} percent) score_all_ms={all_ms:.1} score_posting_rows_ms={some_ms:.1} full_map_entries={entries} (x8 bytes = {} MB) build_ms={build_ms:.1} same={}",
+            hits as f64 * 100.0 / rows as f64,
+            (entries * 8) >> 20,
+            sum == sum2
+        );
     }
 
     #[tokio::test]

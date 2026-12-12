@@ -64,7 +64,9 @@ const CEILING_PERCENT: u64 = 80;
 /// and is flushed: the resident rows and their analysis, plus the snapshot and build working
 /// set of the pass. Measured twice on an `m7gd.2xlarge`: 3.4 times (FM2, a 1.25 GiB tail growing
 /// the process by 4.3 GiB; FM2b, a 20 GiB cgroup growing 4.9 GiB against 2.3 GiB at a 0.5 GiB
-/// tail), rounded up to 4.
+/// tail), rounded up to 4. The per-namespace BM25 document-frequency map (`tail_text_stats`)
+/// adds about 0.09 logical bytes per tail byte on NQ passages (13.9 MB on 153.6 MB), so 3.4 grows
+/// to about 3.5, inside the rounding.
 const TAIL_AMPLIFICATION: u64 = 4;
 /// Tails reported by namespaces that have not written or flushed for this long are forgotten.
 const TAIL_TTL: Duration = Duration::from_secs(60);

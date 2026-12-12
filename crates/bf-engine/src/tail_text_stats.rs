@@ -1,0 +1,758 @@
+//! BM25 statistics of the unindexed tail, kept between queries instead of recounted by each one.
+//!
+//! A query needs the tail's document count, total length, and document frequency of its few
+//! terms, per text field. Walking every tail row and binary-searching each query term in it cost
+//! rows times terms per query (about 360 ms of a 600 to 990 ms query on a 300,000-row tail). The
+//! counts depend only on the tail, so this keeps them: per field, the document count, the total
+//! length, and a term-to-document-frequency map over the whole tail. A query looks up its terms.
+//!
+//! The index remembers the tail it counted (a structurally shared clone of the row map). The
+//! next query diffs its own tail against that one, which visits only what changed (`imbl` skips
+//! shared nodes), and applies the changes as signed deltas: replaced and deleted rows subtract
+//! their old analysis, new and replaced rows add theirs. The counts are integers, so the result is
+//! exactly what a fresh walk gives. When the changes outnumber the tail's rows (a publication
+//! drained it, or the schema changed), the index is rebuilt from the current rows instead.
+//!
+//! One index per namespace, shared by all its snapshots through [`crate::NamespaceState`]. A
+//! sync takes the index out of its slot, counts with no lock held, and puts it back, so the
+//! lock never spans parallel work: counting runs on the query pool, and a pool thread that joins
+//! its pieces may run another queued query on the same thread, which would lock the same mutex
+//! again. A query that finds a sync under way does not wait (that sync's thread could be waiting
+//! on this very one): it walks the gathered tail rows for its own terms, which is what every
+//! query did before the index. Writes use `try_lock` and skip on contention. A poisoned lock
+//! resets the slot, since a panic may have left counts half-applied.
+//!
+//! The index holds one df entry per distinct term in the tail. On 300,000 NQ passages that is
+//! 316,282 terms and 13.9 MB (44 bytes a term, 46 bytes a row), 9.1 percent of the tail's 153.6 MB
+//! of logical bytes (the figure `drain::tail_limit` counts) but 1.6 percent of the 863 MB the
+//! rows' analyses account for, and within the headroom `drain::TAIL_AMPLIFICATION` keeps (a
+//! measured 3.4 times, counted as 4). It retains the previous tail's row map only until the next
+//! sync, and drops itself once writes since the last sync outnumber the tail's rows
+//! ([`TailTextStats::note_writes`]), so a flushed or churned tail is not kept alive by an idle
+//! index.
+use crate::text::QueryTerms;
+use crate::text_tail::{Analysis, Analyzer, PreparedTail};
+use bf_types::{Document, Id};
+use bf_wal::NamespaceStats;
+use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Default)]
+pub(crate) struct TailTextStats {
+    slot: Mutex<Slot>,
+    writes: AtomicU64,
+}
+
+/// What the lock guards. The index is taken out while a sync counts, so the lock is never held
+/// across the (parallel) counting.
+#[derive(Default)]
+struct Slot {
+    index: Option<Index>,
+    /// A sync has the index out.
+    building: bool,
+    /// Bumped by [`TailTextStats::clear`], so a sync that began before a drain does not put its
+    /// stale index back.
+    epoch: u64,
+}
+
+impl Slot {
+    /// Forget everything after a poisoned lock. The epoch still moves forward, so a sync that
+    /// began before the reset can never match a later epoch and put back its index.
+    fn reset(&mut self) {
+        *self = Slot {
+            epoch: self.epoch + 1,
+            ..Slot::default()
+        };
+    }
+}
+
+struct Index {
+    key: Arc<str>,
+    docs: imbl::OrdMap<Id, Arc<Document>>,
+    fields: HashMap<String, Field>,
+}
+
+#[derive(Default)]
+struct Field {
+    documents: u64,
+    total_length: u64,
+    document_frequencies: HashMap<Box<str>, u64>,
+}
+
+impl Field {
+    fn add_row(&mut self, terms: &bf_text::DocumentTerms) {
+        self.documents += 1;
+        self.total_length += u64::from(terms.len().max(1));
+        for (term, _) in terms.terms() {
+            match self.document_frequencies.get_mut(term) {
+                Some(count) => *count += 1,
+                None => {
+                    self.document_frequencies.insert(term.into(), 1);
+                }
+            }
+        }
+    }
+    fn merge(&mut self, other: Field) {
+        self.documents += other.documents;
+        self.total_length += other.total_length;
+        for (term, count) in other.document_frequencies {
+            *self.document_frequencies.entry(term).or_default() += count;
+        }
+    }
+    fn subtract(&mut self, other: Field) {
+        self.documents = self.documents.saturating_sub(other.documents);
+        self.total_length = self.total_length.saturating_sub(other.total_length);
+        for (term, count) in other.document_frequencies {
+            if let Some(have) = self.document_frequencies.get_mut(&term) {
+                *have = have.saturating_sub(count);
+                if *have == 0 {
+                    self.document_frequencies.remove(&term);
+                }
+            }
+        }
+    }
+}
+
+/// The counts of a set of row analyses, per field.
+fn tally(rows: &[Arc<Analysis>]) -> HashMap<String, Field> {
+    let mut fields: HashMap<String, Field> = HashMap::new();
+    for row in rows {
+        for (name, terms) in &row.fields {
+            match fields.get_mut(name) {
+                Some(field) => field.add_row(terms),
+                None => fields.entry(name.clone()).or_default().add_row(terms),
+            }
+        }
+    }
+    fields
+}
+
+/// [`tally`], with large sets counted in parallel chunks on the query pool and merged.
+fn tally_parallel(rows: &[Arc<Analysis>]) -> HashMap<String, Field> {
+    use rayon::prelude::*;
+    if rows.len() < 4096 || !crate::fan_out() {
+        return tally(rows);
+    }
+    let pool = crate::query_worker::workers();
+    let chunks = pool.current_num_threads().saturating_sub(1).max(1);
+    let parts: Vec<_> = pool.install(|| {
+        rows.par_chunks(rows.len().div_ceil(chunks))
+            .map(tally)
+            .collect()
+    });
+    let mut total: HashMap<String, Field> = HashMap::new();
+    for part in parts {
+        for (name, field) in part {
+            total.entry(name).or_default().merge(field);
+        }
+    }
+    total
+}
+
+impl TailTextStats {
+    /// Lock the slot for a short, non-blocking section. A poisoned lock means a panic left the
+    /// index half-updated, so forget it (the next sync rebuilds) instead of trusting it.
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.reset();
+            self.slot.clear_poison();
+            guard
+        })
+    }
+
+    /// Note `rows` upserts and deletes applied to the namespace. Once they outnumber the rows
+    /// the index counted, the next sync would rebuild anyway, so drop the index (and the old row
+    /// map it holds) now. A write never waits: if the slot is busy, the next sync catches up.
+    pub(crate) fn note_writes(&self, rows: usize) {
+        let seen = self.writes.fetch_add(rows as u64, Ordering::Relaxed) + rows as u64;
+        let mut slot = match self.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                // Reset in place: locking again while this guard lives would deadlock.
+                let mut slot = poisoned.into_inner();
+                slot.reset();
+                self.slot.clear_poison();
+                slot
+            }
+        };
+        if slot
+            .index
+            .as_ref()
+            .is_some_and(|index| seen > index.docs.len() as u64)
+        {
+            slot.index = None;
+        }
+    }
+
+    /// Forget the counted tail (a publication has drained it), including one a sync has out.
+    pub(crate) fn clear(&self) {
+        let mut slot = self.slot();
+        slot.index = None;
+        slot.epoch += 1;
+    }
+
+    /// Add the tail's document count, total length, and the document frequency of each term in
+    /// `terms` to `stats`. `rows` are the analyses of `docs`, as gathered by the caller.
+    ///
+    /// The lock is held only to take the index out and to put it back, never while counting, so
+    /// the parallel counting (which may run other queued queries on this thread while it joins)
+    /// can never find the lock held by its own thread. A caller that finds a sync under way
+    /// does not wait for it (it could be waiting for work on this very thread): it walks `rows`
+    /// for just its own terms, the pre-index cost, and leaves the index alone.
+    pub(crate) fn adjust(
+        &self,
+        analyzer: &Analyzer,
+        docs: &imbl::OrdMap<Id, Arc<Document>>,
+        rows: &PreparedTail,
+        terms: &QueryTerms,
+        stats: &mut NamespaceStats,
+    ) {
+        let (taken, epoch) = {
+            let mut slot = self.slot();
+            self.writes.store(0, Ordering::Relaxed);
+            if slot.building {
+                drop(slot);
+                walk(rows, terms, stats);
+                return;
+            }
+            slot.building = true;
+            (slot.index.take(), slot.epoch)
+        };
+        // Clears `building` even if counting panics (the index is then simply gone).
+        let _building = Building(self);
+        let mut index = match taken {
+            Some(index) if index.key == *analyzer.key() => index,
+            _ => Index {
+                key: analyzer.key().clone(),
+                docs: Default::default(),
+                fields: HashMap::new(),
+            },
+        };
+        index.sync(analyzer, docs);
+        index.add_to(terms, stats);
+        let mut slot = self.slot();
+        if slot.epoch == epoch {
+            slot.index = Some(index);
+        }
+    }
+
+    #[cfg(test)]
+    fn resident_terms(&self) -> usize {
+        let slot = self.slot();
+        slot.index.as_ref().map_or(0, |index| {
+            index
+                .fields
+                .values()
+                .map(|f| f.document_frequencies.len())
+                .sum()
+        })
+    }
+}
+
+/// Resets [`Slot::building`] when a sync ends, normally or by unwinding.
+struct Building<'a>(&'a TailTextStats);
+
+impl Drop for Building<'_> {
+    fn drop(&mut self) {
+        self.0.slot().building = false;
+    }
+}
+
+/// The counts of `rows` for `terms` alone, by walking every row (what each query did before the
+/// index existed).
+fn walk(rows: &PreparedTail, terms: &QueryTerms, stats: &mut NamespaceStats) {
+    for analysis in rows.rows.values() {
+        for (name, document) in &analysis.fields {
+            let field = stats.text.entry(name.clone()).or_default();
+            field.documents += 1;
+            field.total_length += u64::from(document.len().max(1));
+            for term in terms.get(name).into_iter().flatten() {
+                if document.frequency(term) > 0 {
+                    *field.document_frequencies.entry(term.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+}
+
+impl Index {
+    fn add_to(&self, terms: &QueryTerms, stats: &mut NamespaceStats) {
+        for (name, field) in &self.fields {
+            if field.documents == 0 {
+                continue;
+            }
+            let out = stats.text.entry(name.clone()).or_default();
+            out.documents += field.documents;
+            out.total_length += field.total_length;
+            for term in terms.get(name).into_iter().flatten() {
+                if let Some(count) = field.document_frequencies.get(term.as_str()) {
+                    *out.document_frequencies.entry(term.clone()).or_default() += count;
+                }
+            }
+        }
+    }
+
+    fn sync(&mut self, analyzer: &Analyzer, docs: &imbl::OrdMap<Id, Arc<Document>>) {
+        let mut old: Vec<&Arc<Document>> = Vec::new();
+        let mut new: Vec<&Arc<Document>> = Vec::new();
+        for item in self.docs.diff(docs) {
+            match item {
+                imbl::ordmap::DiffItem::Add(_, doc) => new.push(doc),
+                imbl::ordmap::DiffItem::Remove(_, doc) => old.push(doc),
+                imbl::ordmap::DiffItem::Update { old: o, new: n } => {
+                    old.push(o.1);
+                    new.push(n.1);
+                }
+            }
+        }
+        if old.len() + new.len() > docs.len() {
+            // Cheaper, and the only way to drop what a drained tail left behind.
+            self.fields.clear();
+            old.clear();
+            new = docs.values().collect();
+        }
+        if !old.is_empty() {
+            let rows = analyzer.analyze_all(&old);
+            for (name, field) in tally_parallel(&rows) {
+                if let Some(have) = self.fields.get_mut(&name) {
+                    have.subtract(field);
+                }
+            }
+            self.fields.retain(|_, field| field.documents > 0);
+        }
+        if !new.is_empty() {
+            let rows = analyzer.analyze_all(&new);
+            for (name, field) in tally_parallel(&rows) {
+                self.fields.entry(name).or_default().merge(field);
+            }
+        }
+        self.docs = docs.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bf_types::Schema;
+    use serde_json::json;
+
+    fn schema() -> Schema {
+        serde_json::from_value(json!({
+            "text":{"type":"string","full_text_search":true},
+            "other":{"type":"[]string","full_text_search":true}
+        }))
+        .unwrap()
+    }
+
+    fn row(rnd: &mut impl FnMut() -> u64, id: u64) -> Arc<Document> {
+        let words = [
+            "red", "fox", "blue", "a", "prefix", "été", "zz", "w1", "w2", "w3",
+        ];
+        let text = |rnd: &mut dyn FnMut() -> u64| {
+            (0..rnd() % 9)
+                .map(|_| words[(rnd() % words.len() as u64) as usize])
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut doc = json!({"id": id});
+        match rnd() % 4 {
+            0 => {}
+            1 => doc["text"] = json!(null),
+            _ => doc["text"] = json!(text(rnd)),
+        }
+        if rnd().is_multiple_of(2) {
+            doc["other"] = json!([text(rnd), text(rnd)]);
+        }
+        Arc::new(serde_json::from_value(doc).unwrap())
+    }
+
+    /// The pre-index walk: tokenize every row and count it, as `adjust_reference` does.
+    fn oracle(schema: &Schema, docs: &imbl::OrdMap<Id, Arc<Document>>) -> NamespaceStats {
+        let mut stats = NamespaceStats::default();
+        for doc in docs.values() {
+            crate::text::tests::adjust_reference(&mut stats, doc, schema, true);
+        }
+        stats
+    }
+
+    fn via_index(
+        slot: &TailTextStats,
+        schema: &Schema,
+        docs: &imbl::OrdMap<Id, Arc<Document>>,
+        terms: &QueryTerms,
+    ) -> NamespaceStats {
+        let mut stats = NamespaceStats::default();
+        let analyzer = Analyzer::new(schema);
+        slot.adjust(&analyzer, docs, &analyzer.gather(docs), terms, &mut stats);
+        stats
+    }
+
+    /// The two statistics agree on every field's documents, total length, and each term's df.
+    fn same_counts(want: &NamespaceStats, got: &NamespaceStats, terms: &QueryTerms, at: &str) {
+        for name in ["text", "other"] {
+            let w = want.text.get(name).cloned().unwrap_or_default();
+            let g = got.text.get(name).cloned().unwrap_or_default();
+            assert_eq!(
+                (w.documents, w.total_length),
+                (g.documents, g.total_length),
+                "{name} {at}"
+            );
+            for term in &terms[name] {
+                assert_eq!(
+                    w.document_frequencies.get(term).copied().unwrap_or(0),
+                    g.document_frequencies.get(term).copied().unwrap_or(0),
+                    "{name}.{term} {at}"
+                );
+            }
+        }
+    }
+
+    /// Randomized inserts, replaces, and deletes (with drains between): the kept index gives
+    /// exactly the counts of a fresh walk, for snapshots taken in order and out of order.
+    #[test]
+    fn index_matches_a_fresh_walk_across_inserts_replaces_deletes_and_drains() {
+        let schema = schema();
+        let mut x: u64 = 0x9E3779B97F4A7C15;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let terms: QueryTerms = [
+            (
+                "text".to_owned(),
+                ["red", "fox", "été", "missing"].map(String::from).into(),
+            ),
+            ("other".to_owned(), ["blue", "w1"].map(String::from).into()),
+        ]
+        .into();
+        let slot = TailTextStats::default();
+        let mut docs: imbl::OrdMap<Id, Arc<Document>> = Default::default();
+        let mut history = vec![];
+        for step in 0..400u64 {
+            for _ in 0..rnd() % 40 {
+                let id = rnd() % 300;
+                match rnd() % 5 {
+                    0 => {
+                        docs.remove(&Id::Uint(id));
+                    }
+                    _ => {
+                        docs.insert(Id::Uint(id), row(&mut rnd, id));
+                    }
+                }
+            }
+            if step % 97 == 96 {
+                docs = docs
+                    .iter()
+                    .filter(|_| rnd() % 4 == 0)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+            }
+            if step % 7 == 0 {
+                history.push(docs.clone());
+            }
+            let want = oracle(&schema, &docs);
+            let got = via_index(&slot, &schema, &docs, &terms);
+            same_counts(&want, &got, &terms, &format!("step {step}"));
+            if step % 50 == 49 {
+                // An older snapshot (an eventual read racing a newer one) is counted exactly too.
+                let old = &history[(rnd() % history.len() as u64) as usize];
+                let want = oracle(&schema, old);
+                let got = via_index(&slot, &schema, old, &terms);
+                same_counts(&want, &got, &terms, &format!("old snapshot at step {step}"));
+            }
+        }
+        // The vocabulary kept is the tail's: a drained tail leaves nothing.
+        assert!(slot.resident_terms() > 0);
+        via_index(&slot, &schema, &Default::default(), &terms);
+        assert_eq!(slot.resident_terms(), 0);
+    }
+
+    /// Writes beyond the tail's size release the old row map instead of keeping it alive.
+    #[test]
+    fn churn_since_the_last_sync_drops_the_index() {
+        let schema = schema();
+        let slot = TailTextStats::default();
+        let doc =
+            Arc::new(serde_json::from_value::<Document>(json!({"id":1,"text":"red"})).unwrap());
+        let mut docs: imbl::OrdMap<Id, Arc<Document>> =
+            [(Id::Uint(1), doc.clone())].into_iter().collect();
+        via_index(&slot, &schema, &docs, &QueryTerms::new());
+        drop(std::mem::take(&mut docs));
+        assert_eq!(
+            Arc::strong_count(&doc),
+            2,
+            "the index holds the tail it counted"
+        );
+        slot.note_writes(1);
+        assert_eq!(
+            Arc::strong_count(&doc),
+            2,
+            "one write is within the tail's size"
+        );
+        slot.note_writes(1);
+        assert_eq!(
+            Arc::strong_count(&doc),
+            1,
+            "the index let go of the old tail"
+        );
+    }
+
+    /// A panic that poisons the lock leaves no half-applied index behind: the next call
+    /// rebuilds and counts exactly.
+    #[test]
+    fn a_poisoned_lock_resets_the_index() {
+        let schema = schema();
+        let slot = Arc::new(TailTextStats::default());
+        let mut rnd = {
+            let mut x = 12345u64;
+            move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            }
+        };
+        let docs: imbl::OrdMap<Id, Arc<Document>> = (0..50)
+            .map(|id| (Id::Uint(id), row(&mut rnd, id)))
+            .collect();
+        let terms: QueryTerms = [
+            ("text".to_owned(), ["red", "fox"].map(String::from).into()),
+            ("other".to_owned(), ["blue"].map(String::from).into()),
+        ]
+        .into();
+        via_index(&slot, &schema, &docs, &terms);
+        assert!(slot.resident_terms() > 0);
+        let held = slot.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = held.slot.lock().unwrap();
+            // A half-applied update: counts that no tail has.
+            guard.index.as_mut().unwrap().fields.clear();
+            panic!("poison");
+        })
+        .join();
+        assert!(slot.slot.is_poisoned());
+        slot.note_writes(1);
+        let got = via_index(&slot, &schema, &docs, &terms);
+        same_counts(&oracle(&schema, &docs), &got, &terms, "after poison");
+        assert!(!slot.slot.is_poisoned());
+        assert!(slot.resident_terms() > 0);
+    }
+
+    /// A reader that finds a sync under way (`building`) neither waits for it nor touches the
+    /// index: it walks the rows for its own terms and gets exactly the fresh walk's counts. The
+    /// old locking made such a reader wait on the mutex, which deadlocked when the sync's own
+    /// thread was the reader.
+    #[test]
+    fn a_reader_during_a_sync_walks_without_waiting() {
+        let schema = schema();
+        let slot = TailTextStats::default();
+        let mut rnd = {
+            let mut x = 777u64;
+            move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            }
+        };
+        let docs: imbl::OrdMap<Id, Arc<Document>> = (0..300)
+            .map(|id| (Id::Uint(id), row(&mut rnd, id)))
+            .collect();
+        let terms: QueryTerms = [
+            (
+                "text".to_owned(),
+                ["red", "fox", "été"].map(String::from).into(),
+            ),
+            ("other".to_owned(), ["blue", "w2"].map(String::from).into()),
+        ]
+        .into();
+        slot.slot().building = true;
+        let got = via_index(&slot, &schema, &docs, &terms);
+        same_counts(&oracle(&schema, &docs), &got, &terms, "fallback walk");
+        let after = slot.slot();
+        assert!(
+            after.building,
+            "the reader left the other sync's flag alone"
+        );
+        assert!(after.index.is_none(), "the reader did not install an index");
+    }
+
+    /// A poison reset moves the epoch forward, so a sync from before it cannot put back a
+    /// stale index even after later drains.
+    #[test]
+    fn a_poison_reset_moves_the_epoch_forward() {
+        let mut slot = Slot {
+            epoch: 3,
+            ..Slot::default()
+        };
+        slot.reset();
+        assert_eq!(slot.epoch, 4);
+    }
+
+    /// A panic in the middle of counting leaves `building` clear, so the index recovers.
+    #[test]
+    fn a_panicking_sync_does_not_wedge_the_slot() {
+        let slot = TailTextStats::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slot.slot().building = true;
+            let _building = Building(&slot);
+            panic!("counting failed");
+        }));
+        assert!(!slot.slot().building);
+    }
+
+    /// Readers and writers on one namespace, on the real query pool, with tails big enough that
+    /// counting fans out (5,000 rows or more). Counting used to run under the index's mutex, so
+    /// a worker that joined by stealing another query hung on it. Every call must finish, with
+    /// exact counts.
+    #[test]
+    fn concurrent_readers_and_writers_on_the_query_pool_finish_and_count_exactly() {
+        use std::sync::atomic::AtomicUsize;
+        let schema = schema();
+        let analyzer = Arc::new(Analyzer::new(&schema));
+        let slot = Arc::new(TailTextStats::default());
+        let terms: Arc<QueryTerms> = Arc::new(
+            [
+                ("text".to_owned(), ["red", "fox"].map(String::from).into()),
+                ("other".to_owned(), ["blue"].map(String::from).into()),
+            ]
+            .into(),
+        );
+        let mut rnd = {
+            let mut x = 0xDEADBEEFu64;
+            move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            }
+        };
+        // Snapshots of a growing, churning tail: 5,000 rows, then rounds of 1,000 more.
+        let mut docs: imbl::OrdMap<Id, Arc<Document>> = (0..5_000)
+            .map(|id| (Id::Uint(id), row(&mut rnd, id)))
+            .collect();
+        let mut snapshots = vec![];
+        for round in 0..6u64 {
+            for id in 0..1_000 {
+                let id = 5_000 + round * 1_000 + id;
+                docs.insert(Id::Uint(id), row(&mut rnd, id));
+            }
+            for id in (0..200).map(|k| k * 7 + round) {
+                docs.insert(Id::Uint(id), row(&mut rnd, id));
+            }
+            snapshots.push(Arc::new(docs.clone()));
+        }
+        let wants: Vec<_> = snapshots.iter().map(|d| oracle(&schema, d)).collect();
+        let wants = Arc::new(wants);
+        let snapshots = Arc::new(snapshots);
+        let done = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pool = crate::query_worker::workers();
+        let jobs = pool.current_num_threads() * 6;
+        for job in 0..jobs {
+            let (slot, analyzer, terms, snapshots, wants, done, tx) = (
+                slot.clone(),
+                analyzer.clone(),
+                terms.clone(),
+                snapshots.clone(),
+                wants.clone(),
+                done.clone(),
+                tx.clone(),
+            );
+            // Queued like a query future: a worker runs it inline from `spawn_fifo`.
+            pool.spawn_fifo(move || {
+                let which = job % snapshots.len();
+                let docs = &snapshots[which];
+                let mut stats = NamespaceStats::default();
+                slot.note_writes(1);
+                slot.adjust(&analyzer, docs, &analyzer.gather(docs), &terms, &mut stats);
+                same_counts(&wants[which], &stats, &terms, &format!("job {job}"));
+                done.fetch_add(1, Ordering::Relaxed);
+                tx.send(()).unwrap();
+            });
+        }
+        drop(tx);
+        // A writer thread hammering note_writes while the readers run.
+        let writer = {
+            let slot = slot.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                while done.load(Ordering::Relaxed) < jobs {
+                    slot.note_writes(1);
+                    std::thread::yield_now();
+                }
+            })
+        };
+        for n in 0..jobs {
+            rx.recv_timeout(std::time::Duration::from_secs(120))
+                .unwrap_or_else(|_| panic!("deadlock: only {n} of {jobs} finished"));
+        }
+        writer.join().unwrap();
+    }
+
+    /// Memory of the kept df map on a real-vocabulary tail (the NQ passages, one JSON string per
+    /// line in `TW2B_TEXTS`, first `TW2B_ROWS`, default 300,000):
+    /// `TW2B_TEXTS=.scratch/nq/texts.jsonl cargo test --release -p bf-engine --lib -- --ignored tw2b_memory --nocapture`.
+    #[test]
+    #[ignore = "measurement driver"]
+    fn tw2b_memory() {
+        let path = std::env::var("TW2B_TEXTS").expect("TW2B_TEXTS");
+        let rows: usize = std::env::var("TW2B_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300_000);
+        let schema: Schema =
+            serde_json::from_value(json!({"text":{"type":"string","full_text_search":true}}))
+                .unwrap();
+        let mut docs: imbl::OrdMap<Id, Arc<Document>> = Default::default();
+        let mut raw = 0u64;
+        for (id, line) in std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .take(rows)
+            .enumerate()
+        {
+            let text: String = serde_json::from_str(line).unwrap();
+            raw += text.len() as u64 + 8;
+            let doc = serde_json::from_value(json!({"id": id, "text": text})).unwrap();
+            docs.insert(Id::Uint(id as u64), Arc::new(doc));
+        }
+        let analyzer = Analyzer::new(&schema);
+        let prepared = analyzer.gather(&docs);
+        let analysis: u64 = prepared.rows.values().map(|a| a.bytes()).sum();
+        let slot = TailTextStats::default();
+        let mut stats = NamespaceStats::default();
+        let started = std::time::Instant::now();
+        slot.adjust(&analyzer, &docs, &prepared, &QueryTerms::new(), &mut stats);
+        let built = started.elapsed();
+        let guard = slot.slot();
+        let index = guard.index.as_ref().unwrap();
+        let (mut entries, mut capacity, mut term_bytes) = (0u64, 0u64, 0u64);
+        for field in index.fields.values() {
+            entries += field.document_frequencies.len() as u64;
+            capacity += field.document_frequencies.capacity() as u64;
+            // The map's slot holds a Box<str> (16 bytes) and a u64, plus one control byte.
+            term_bytes += field
+                .document_frequencies
+                .keys()
+                .map(|k| k.len() as u64)
+                .sum::<u64>();
+        }
+        let map = capacity * (16 + 8 + 1) + term_bytes;
+        println!(
+            "rows {rows}: raw tail {raw} B, accounted analysis {analysis} B ({:.0} B/row); df map: {entries} terms, capacity {capacity}, {map} B ({:.1} B/term, {:.1} B/row) = {:.1}% of raw tail, {:.1}% of analysis; first sync {built:?}",
+            analysis as f64 / rows as f64,
+            map as f64 / entries as f64,
+            map as f64 / rows as f64,
+            map as f64 / raw as f64 * 100.0,
+            map as f64 / analysis as f64 * 100.0,
+        );
+    }
+}
