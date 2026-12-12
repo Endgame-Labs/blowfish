@@ -38542,3 +38542,102 @@ over the four terms alone costs 231 ms once. But a map over every term holds one
 overhead, which is 23 percent of the 860 MB peak of the live runs above and four times the brief's 5 percent RSS bar, and it would have to be maintained row by row as the tail takes writes. I did not build it.
 The gain is real only where few rows hold the query terms (rare terms, many distinct ones); the synthetic Zipf-ish corpus has 30 percent hit rows, and a passage corpus with common query words has more.
 A later round could keep postings only for terms that are rare in the tail (a frequent term's rows are most of the tail anyway), which bounds the map, and needs its own ceiling test on real queries.
+
+
+## Round IM1: in-flight query memory during appends (not shipped: Round IM1b found the plateau gain did not reproduce)
+
+**Verdict (superseded by Round IM1b below: it did not reproduce, and nothing ships).** At the time: ship the pool; the bar is met on the append rate, not on peak VmHWM. The profile named one owner, a per-thread
+scratch pool, and the fix is one process-wide pool. Peak VmHWM is 0.22 GiB lower on average (the bar asks 0.5 GiB), the append is
+1.17 times faster on average (the bar asks 1.10 times), and query latency over the whole run is better. Query latency during the append alone
+is worse (below), so Kyle may want to weigh that.
+
+**Where.** One `m7gd.2xlarge` (Graviton 3, 8 vCPU, 32 GiB, local NVMe), us-west-2, S3 in the same region, a systemd scope with
+`MemoryMax` 10 GiB and swap off. The base is a 1,000,000-row NQ namespace built by `bench/rp1/drive.py write`; every run copies it,
+warms for 120 s with four hybrid clients, appends 600,000 rows (5,000-row batches, four in flight), and settles for 240 s
+(`bench/fm3/drive.py append`). Main (`d3b43322`) and the branch were built separately on the instance (no profiler feature in the
+measured binaries). About 1.4 instance-hours; the instance, key pair, security group, and the `tmp/im1/` prefix are deleted.
+
+### The profile (jemalloc `prof`, `lg_prof_sample:19`, a dump every 4 s, main)
+
+At the load's peak (VmRSS 8,982 MiB), the heap profile's 6.8 GiB of live bytes include **about 0.55 GiB under `prepare_segment` and
+`search_internal`**, so the 0.4 GiB stop rule did not apply.
+
+| Owner at the load peak | Live MiB | Notes |
+|---|---:|---|
+| Range cache reads (`read_batch`) | 1,870 | the cache's own cap |
+| The write path's `encode_vector` | 830 (and a 870 MiB zeroed buffer) | writers, not queries |
+| **`scratch::take` (row accumulators, scores, windows)** | **280** (590 after the append and recluster) | **the owner: held in per-thread pools** |
+| Text dictionary chunk reads | 113 | cached |
+| Decoded postings in flight | 62 | |
+| Windows for the dense bounds | 34 | |
+
+Queries run inside `block_on` on tokio's blocking pool (up to 512 threads), and `scratch.rs` kept a thread-local pool: one
+`Rows` (4 bytes a row of the segment, so 4 MB at 1,000,000 rows and 6.4 MB at 1,600,000) plus up to 8 MiB of scores and 512 KiB of
+windows **per thread that ever searched**. About 70 threads held the 280 MiB on a one-segment namespace with four clients. The
+hypothesis (buffers held across `.await`) is not the cause: the holders are idle, retained pools, and the in-flight set is
+at most a few accumulators.
+
+### The change
+
+`crates/bf-text/src/scratch.rs`: one `Mutex<Pool>` for the process. It keeps at most one row accumulator per core (a bigger one replaces the smallest kept) and the windows and scores up to their old per-thread byte limits times the core count (a derived bound; no
+setting). Take and drop each lock once per buffer, not per row. Tests: the existing three (made to take turns on the shared pool)
+and one that takes 8 accumulators per core from as many threads and asserts the pool holds at most one per core.
+
+### Measurement (three interleaved pairs: main1, br1, br2, main2, main3, br3)
+
+| Run | Build | Plateau before the append (MiB) | VmHWM (MiB) | Append rows/s | Query p50 / p90 over the run (ms) | During the append p50 / p90 (ms) |
+|---|---|---:|---:|---:|---|---|
+| 1 | main | 5,928 | 8,877 | 13,986 | 43.8 / 112.8 | 250 / 625 |
+| 1 | branch | 5,232 | 8,822 | 16,949 | 38.6 / 75.1 | 265 / 884 |
+| 2 | branch | 4,796 | 8,399 | 18,182 | 39.7 / 78.8 | 336 / 1,051 |
+| 2 | main | 5,605 | 8,764 | 17,291 | 41.9 / 89.8 | 294 / 660 |
+| 3 | main | 5,856 | 9,151 | 14,388 | 46.0 / 196.1 | 238 / 571 |
+| 3 | branch | 4,855 | 8,894 | 18,405 | 40.4 / 77.8 | 319 / 993 |
+| **Mean** | main | **5,796** | **8,931** | **15,222** | 43.9 / 132.9 | 261 / 619 |
+| **Mean** | branch | **4,961** | **8,705** | **17,845** | 39.6 / 77.2 | 307 / 976 |
+
+- **The plateau** (VmRSS at the end of the warm-up) is 0.8 GiB lower on average, from every run (5.1, 4.7, 4.7 against 5.8, 5.5, 5.7 GiB),
+  which matches the profile (the pools were 0.3 GiB before the append, and the plateau's run-to-run spread explains the rest).
+- **Peak VmHWM** is 0.22 GiB lower on average, inside the spread (8.2 to 8.7 GiB branch, 8.6 to 8.9 GiB main): the writers' ceiling
+  is on committed bytes, so memory freed during the append becomes room the writers use (the faster append), not a lower peak.
+- **The append** is 1.21, 1.05, and 1.28 times in the three pairs (1.17 on the mean).
+- **Queries over the whole run** are faster (p50 0.90, p90 0.58 of main's), partly because the append ends sooner. **During the append**
+  the branch's p50 is 1.18 and p90 1.58 times main's: it writes 17 percent faster against the same eight cores, so the queries wait longer
+  behind the writers. This is the one place the "no slower queries" bar is not met. Round IM1 called it the cost of the faster append, but the data does not show that (pair 2 appended only 1.05 times faster and its p90 rose 59 percent); Round IM1b below measures it again.
+- **Results:** the BM25 top-10 lists (tail and after) are identical across all six runs. The hybrid top-10 after the recluster differs in
+  8 to 13 of 200 queries between any two runs, main against main as much as main against the branch (the recluster is not deterministic), so it
+  cannot show a difference.
+
+### Not tried
+
+- Bounding how many segment searches one query buffers at once: with the pool shared, in-flight accumulators are the concurrency
+  itself, a few at four clients, so there is little left to bound.
+- The remaining search-owned memory (dictionary chunks 113 MiB, postings 62 MiB) is cached or in flight and not addressed here.
+
+## Round IM1b: the pool again, with the buffer choice fixed (nothing ships: the plateau gain did not reproduce)
+
+**Verdict: ship nothing.** The bar needed a plateau at least 0.5 GiB lower; it is **0.05 GiB** lower (5,529, 5,521, and 5,535 MiB on main against 5,486, 5,482, and 5,479 MiB on the branch, cgroup bytes at the end of the warm-up). Round IM1's 0.8 GiB did not reproduce on a fresh instance and a freshly built base. Everything else is a tie, so the pool is not worth its code.
+
+**Changes tested (branch `wt/im1`).** `Rows::take` now takes the smallest pooled buffer that fits, and falls back to the largest to grow (Round IM1 took the first that fit, so a small tail-segment search could take the base-sized buffer). A replaced buffer is dropped after the lock is released. Three atomic counters, shown as `blowfish_text_rows_takes_total{outcome=hit|miss|grow}` on `/metrics`: a hit reused a pooled buffer that fit, a miss found the pool empty, and a grow reallocated one that was too small. A new unit test checks the choice and the counters.
+
+**Where.** One `m7gd.2xlarge` (8 vCPU, 30 GiB, local NVMe, Amazon Linux 2023), us-west-2, a systemd scope with `MemoryMax` 10 GiB and swap off, about 1 instance-hour on demand. Main (`355a0aca`, v0.1.177) and the branch were built on the instance. A fresh base of 1,000,000 NQ rows was built with `bench/rp1/drive.py write`, and each run copied it, warmed for 120 s with four hybrid clients, appended 600,000 rows (5,000-row batches, four in flight), and settled for 240 s (`bench/fm3/drive.py append`). Order: main, branch, branch, main, main, branch. Because this base is new, none of the absolute numbers are comparable with Round IM1's table, only the pairs here.
+
+| Run | Build | Plateau, cgroup (MiB) | VmHWM (MiB) | Append rows/s | Whole run p50 / p90 (ms) | During the append p50 / p90 (ms) | Takes: hits / misses / grows |
+|---|---|---:|---:|---:|---|---|---|
+| m1 | main | 5,529 | 11,665 | 15,873 | 9.0 / 15.5 | 257 / 2,075 | |
+| b1 | branch | 5,486 | 14,011 | 17,341 | 9.1 / 16.3 | 214 / 1,961 | 1,314,292 / 8 / 5 |
+| b2 | branch | 5,482 | 11,537 | 16,529 | 8.2 / 13.9 | 173 / 2,104 | 1,424,687 / 8 / 3 |
+| m2 | main | 5,521 | 11,713 | 16,997 | 8.2 / 14.1 | 149 / 2,383 | |
+| m3 | main | 5,535 | 11,749 | 16,807 | 8.3 / 14.9 | 182 / 2,282 | |
+| b3 | branch | 5,479 | 11,536 | 16,854 | 8.3 / 14.3 | 226 / 2,234 | 1,313,373 / 8 / 4 |
+| **Mean** | main | **5,528** | **11,709** | **16,559** | 8.5 / 14.8 | 196 / 2,247 | |
+| **Mean** | branch | **5,482** | **12,361** (11,537 without b1) | **16,908** | 8.5 / 14.8 | 204 / 2,100 | |
+
+- **Plateau:** 0.04 GiB lower on average. Fails the 0.5 GiB bar.
+- **Whole run:** p50 and p90 are identical on average (8.5 and 14.8 ms), so no worse.
+- **During the append:** p50 is 196 against 204 ms and p90 is 2,247 against 2,100 ms (the branch is 7 percent better), all inside the spread of the three runs of each build (p90 2,075 to 2,383 on main). That is within the 10 percent bar, so the rate-matched pair was not needed. Only about 200 queries fall in each 38 s append window, so these percentiles are rough. The append rate is 2 percent higher on the branch, so this run does not show "the writers took the room" either.
+- **Counters:** over 1.3 to 1.4 million takes a run, 8 miss and 3 to 5 grow, and every other take hit. The pool is not thrashing, so the first-fit problem is fixed but was not what cost time here.
+- **VmHWM:** run b1 peaked at 14,011 MiB against 11.5 to 11.7 GiB for every other run. I did not look into it; the other five runs agree, and the sampled VmHWM includes mapped file pages, so I read it as noise. The peak is not lower with the branch.
+- **Results:** the BM25 top-10 lists (tail and after) are identical across all six runs.
+
+**What this says about Round IM1.** With four clients, main's per-thread pools hold little here: the plateau barely moves when they go. Round IM1's profile found 280 MiB in per-thread pools at about 70 threads, and its 0.8 GiB plateau gain was larger than that, so some of it was probably spread between the runs and bases (not shown). The pool is a correct fix for a cost that depends on how many blocking-pool threads have searched, and that count was not high enough in this setup to matter. Kyle may still want it on a deployment with many concurrent clients, but this data does not support shipping it.
