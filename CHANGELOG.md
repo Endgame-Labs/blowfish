@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A trigram index stores each bitmap with run containers where those are smaller. Over rows in id order (an ordered category, sequential ids, or paths and emails that count up) the trigram bytes fall by 70 to 99.6 percent (40,000 rows: 1.33 MB to 0.40 MB for counting ids and paths, 288 KB to 1 KB for a four-value column); random passages shrink 0.1 percent, so nothing else changes. Run containers are part of Roaring's portable format, so the file format is the same and every earlier reader opens these files unchanged (a test decodes them through the ordinary reader). Build time and instructions per query are level (40,000-row build 8.6 to 9.3 s against 8.7 to 10.2 s before; the 20,000-row query harness gives the same instructions to within 1 percent). No setting. Round RO1 in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.178] - 2026-12-11
 
 ### Changed
