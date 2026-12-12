@@ -358,6 +358,28 @@ pub(crate) fn matches(
         }
     }
 }
+/// Whether one stored value passes a glob, case-insensitive glob, regex, or a negation of one:
+/// what [`matches`] answers for a row holding exactly `value` in the attribute (a missing or null
+/// value is `Null`, an array matches when any of its strings does). `None` for any other filter,
+/// or an operand that is not a plain string, which only [`matches`] knows how to answer.
+pub(crate) fn pattern_matches_value(f: &Filter, value: &Value) -> Option<Result<bool, ApiError>> {
+    let Filter::Compare {
+        op, value: operand, ..
+    } = f
+    else {
+        return None;
+    };
+    let pattern = operand.as_str()?;
+    use FilterOp::*;
+    Some(match op {
+        Glob | NotGlob | IGlob | NotIGlob => {
+            glob_matches(Some(pattern), matches!(op, IGlob | NotIGlob), value)
+                .map(|found| found != matches!(op, NotGlob | NotIGlob))
+        }
+        Regex => regex_matches(Some(pattern), value),
+        _ => return None,
+    })
+}
 thread_local! {
     static GLOB: std::cell::RefCell<Option<((bool, String), globset::GlobMatcher)>> =
         const { std::cell::RefCell::new(None) };

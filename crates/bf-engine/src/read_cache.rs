@@ -719,6 +719,13 @@ impl DecodedCache {
         entry.used = used;
         entry.value.clone().downcast().ok()
     }
+    /// Like [`Self::get`], but a look: it neither refreshes the entry's place in the LRU nor
+    /// counts as a use, for a decision that must not keep what it asks about alive.
+    pub(crate) fn peek<T: Any + Send + Sync>(&self, key: &str) -> Option<Arc<T>> {
+        let key = (TypeId::of::<T>(), self.key(key));
+        let entries = self.entries.lock().expect("decoded cache lock");
+        entries.values.get(&key)?.value.clone().downcast().ok()
+    }
     /// What the general LRU may hold now: at most its own share, after charged views take their
     /// room. The general LRU and the view pool share one allowance of `view_budget` bytes,
     /// so a compiled tier and a hot set of text readers cannot both claim a small cgroup (a
@@ -1403,6 +1410,32 @@ pub(crate) fn get<T: Any + Send + Sync>(key: &str, logical_bytes: u64) -> Option
     let value = context.cache.get(key)?;
     context.stats.record_memory_hit(logical_bytes);
     Some(value)
+}
+/// A look at a cached value that does not refresh its place in the LRU (see [`DecodedCache::peek`]).
+pub(crate) fn peek<T: Any + Send + Sync>(key: &str) -> Option<Arc<T>> {
+    context()?.cache.peek(key)
+}
+/// Whether an entry of `bytes` would be admitted to the general LRU now: there is a cache that
+/// keeps entries (not a disk warm), and the entry fits what the cache may hold.
+pub(crate) fn can_hold(bytes: u64) -> bool {
+    context().is_some_and(|c| !c.warm_disk && bytes <= c.cache.general_cap())
+}
+/// A small counter shared by every query that asks for `key`, or `None` when none can be shared
+/// (no cache, a disk warm, or a cache that refused it): a counter that each query got fresh would
+/// stay at zero, so a caller must decide without one.
+pub(crate) fn shared<T: Any + Send + Sync>(key: &str, make: impl FnOnce() -> T) -> Option<Arc<T>> {
+    let context = context()?;
+    if context.warm_disk {
+        return None;
+    }
+    if let Some(found) = context.cache.get(key) {
+        return Some(found);
+    }
+    let made = context.cache.install(key, 64, Arc::new(make()), true);
+    context
+        .cache
+        .peek::<T>(key)
+        .filter(|held| Arc::ptr_eq(held, &made))
 }
 pub(crate) fn insert<T: Any + Send + Sync>(key: &str, bytes: u64, value: T) -> Arc<T> {
     let value = Arc::new(value);

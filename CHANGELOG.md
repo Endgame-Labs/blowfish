@@ -8,6 +8,13 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - The shared BM25 tail stays fast when the analysis cache is under pressure. An evicted analysis used to leave its slot in the shared tail dead for good (and an upsert of identical content left a stale one), so every later query paid a cache lookup per dead row, and a row the cache lacked was analyzed and admitted again, evicting rows the tail held alive. Readers now count their misses and analyze a missing row for themselves without admitting it, and once the misses have paid for it the tail is rebuilt with those slots made good (one repair runs at a time per tail, it admits in stages and stops at the first the cache does not hold, and a repair that does not stick, because the cache has no room, doubles the wait for the next up to a bound, so it recovers when the pressure lifts). With the cache holding half of a 300,000-row tail's analyses, one reader runs **1.9 times faster** (714 to 380 ms) and four readers 1.95 times (2.9 to 1.5 s per batch); with no pressure and in live appends it is level (live peak RSS +2.6 percent), with identical scores. No setting. A one-pass lookup of all query terms in a row was measured and did not pay. Round TW5 in [docs/benchmarks.md](docs/benchmarks.md).
 
+## [0.1.181] - 2026-12-12
+
+### Changed
+
+- A glob or regex filter over a filterable string attribute is matched once per distinct value of the segment's value dictionary, and the rows of the values that pass are the answer, instead of verifying every trigram candidate's text. The same rows (arrays pass when any string does, missing values and negations as before). Over 200,000 rows with 10 or 1,000 distinct values, a warm case-insensitive glob runs 25 to 45 times fewer instructions (1,085 M to 43 M at 1,000 distinct), a warm regex 7 to 15 times fewer, and a case-sensitive glob 1.7 to 1.9 times fewer; the first query is 2.3 to 29 times faster in memory storage. At 100,000 distinct values the choice stays with the trigram index (level, +2 percent instructions). The choice is per segment from bytes the code already knows (ski rental between the dictionary and the trigram index, then between the dictionary and the candidates' docs blocks), with no new setting. No cold S3 win was measured: the first query's 5 to 9 s floor is shared by both paths. The choice corrects itself: a glob narrowed by an `And` to a few rows verifies them instead of matching every distinct value; a dictionary the cache cannot hold is never bought, and one evicted after it was bought restarts its rental (so the cost stays under twice the better choice); one unit (bytes of JSON decoded) prices both sides; a decoded dictionary is charged its measured size, not 32 times its stored bytes; and the trigram builder's two 8 MiB tables are counted as foreground memory. At 100,000 distinct values the dictionary is now bought after a few queries and then runs a case-insensitive glob 3.5 to 14 times fewer instructions.
+- Building a trigram index uses an integer key for ASCII windows (a direct table, with the exact and lowercase keys rolled in one pass) instead of a `String` per window. The bytes written are identical. A 40,000-passage build takes 3.8 to 5.1 times less time (27.8 to 5.5 s and 31.2 to 8.2 s in two runs on a loaded VM), at up to 16 MiB of tables per active build.
+
 ## [0.1.180] - 2026-12-12
 
 ### Changed
@@ -1329,7 +1336,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.180...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.181...HEAD
+[0.1.181]: https://github.com/endgame-labs/blowfish/compare/v0.1.180...v0.1.181
 [0.1.180]: https://github.com/endgame-labs/blowfish/compare/v0.1.179...v0.1.180
 [0.1.179]: https://github.com/endgame-labs/blowfish/compare/v0.1.178...v0.1.179
 [0.1.178]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...v0.1.178

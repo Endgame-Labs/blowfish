@@ -251,6 +251,105 @@ fn grams(text: &str) -> Vec<String> {
         .map(|w| w.iter().collect())
         .collect()
 }
+/// Trigram to rows, built without a `String` per window. A window of three ASCII characters is
+/// a 21-bit key (7 bits a character) into a direct table; the table and each distinct trigram's
+/// bitmap exist once, and the `String` is made once per distinct trigram, at [`Self::finish`].
+/// A window with any other character (the Unicode path) is a `String` key, as before.
+#[derive(Default)]
+struct Accumulator {
+    /// `1 +` the index into `ascii` of an ASCII trigram's key, or 0. Allocated zeroed on the first
+    /// ASCII window, and counted in full as foreground memory (see [`SLOT_BYTES`]) until the
+    /// accumulator drops: the allocator may hand back dirty pages that it then zeroes, so a
+    /// small input is not assumed to touch few of them.
+    slot: Vec<u32>,
+    /// Each distinct ASCII trigram: its key, the last row added (so a row repeating it inserts
+    /// once), and its rows.
+    ascii: Vec<(u32, u32, RoaringBitmap)>,
+    other: BTreeMap<String, RoaringBitmap>,
+}
+const ASCII_KEYS: usize = 1 << 21;
+/// What one accumulator's direct table holds (8 MiB); a trigram build has two.
+const SLOT_BYTES: i64 = (ASCII_KEYS * size_of::<u32>()) as i64;
+impl Drop for Accumulator {
+    fn drop(&mut self) {
+        if !self.slot.is_empty() {
+            crate::warm_graph::charge_foreground(-SLOT_BYTES);
+        }
+    }
+}
+impl Accumulator {
+    /// Records `row` under a three-character ASCII window with key `key`.
+    fn ascii_window(&mut self, key: u32, row: u32) {
+        if self.slot.is_empty() {
+            crate::warm_graph::charge_foreground(SLOT_BYTES);
+            self.slot = vec![0; ASCII_KEYS];
+        }
+        let slot = &mut self.slot[key as usize];
+        if *slot == 0 {
+            self.ascii.push((key, u32::MAX, RoaringBitmap::new()));
+            *slot = self.ascii.len() as u32;
+        }
+        let entry = &mut self.ascii[*slot as usize - 1];
+        if entry.1 != row {
+            entry.1 = row;
+            entry.2.insert(row);
+        }
+    }
+    /// Adds every window of `text` (any characters) for `row`. Rows arrive in ascending order.
+    fn add(&mut self, text: &str, row: u32) {
+        let mut last = ['\0'; 3];
+        for (i, c) in text.chars().enumerate() {
+            last = [last[1], last[2], c];
+            if i < 2 {
+                continue;
+            }
+            if last.iter().all(char::is_ascii) {
+                let key = last.iter().fold(0u32, |k, &c| (k << 7) | c as u32);
+                self.ascii_window(key, row);
+            } else {
+                self.other
+                    .entry(last.iter().collect())
+                    .or_default()
+                    .insert(row);
+            }
+        }
+    }
+    /// Adds `text`'s windows to `exact`, and those of its lowercase to `folded`. For ASCII text
+    /// that is one pass, folding each byte as it rolls in; any other text is two.
+    fn add_both(exact: &mut Self, folded: &mut Self, text: &str, row: u32) {
+        if !text.is_ascii() {
+            exact.add(text, row);
+            folded.add(&text.to_lowercase(), row);
+            return;
+        }
+        let (mut k, mut kf) = (0u32, 0u32);
+        for (i, b) in text.bytes().enumerate() {
+            k = ((k << 7) | u32::from(b)) & (ASCII_KEYS as u32 - 1);
+            kf = ((kf << 7) | u32::from(b.to_ascii_lowercase())) & (ASCII_KEYS as u32 - 1);
+            if i >= 2 {
+                exact.ascii_window(k, row);
+                folded.ascii_window(kf, row);
+            }
+        }
+    }
+    /// The trigrams as the sorted map the file is written from.
+    fn finish(mut self) -> BTreeMap<String, RoaringBitmap> {
+        // The table is not needed to write the map: release it (and its charge) first.
+        if !self.slot.is_empty() {
+            self.slot = Vec::new();
+            crate::warm_graph::charge_foreground(-SLOT_BYTES);
+        }
+        let mut out = std::mem::take(&mut self.other);
+        for (key, _, rows) in std::mem::take(&mut self.ascii) {
+            let gram = [(key >> 14) & 127, (key >> 7) & 127, key & 127]
+                .map(|c| char::from(c as u8))
+                .iter()
+                .collect();
+            out.insert(gram, rows);
+        }
+        out
+    }
+}
 /// Where the stored JSON can be read again: the segment file (a range read, through the range
 /// cache) or, for an index built from other bytes, a held copy.
 enum Origin {
@@ -664,7 +763,9 @@ impl TrigramFile {
     fn build_full<D: std::borrow::Borrow<Document>>(docs: &BTreeMap<Id, D>, name: &str) -> Self {
         Self::build_with(docs, name, false)
     }
-    fn build_with<D: std::borrow::Borrow<Document>>(
+    /// [`Self::build`] as it was before the integer-keyed accumulator: a `String` per window.
+    #[cfg(test)]
+    fn build_reference<D: std::borrow::Borrow<Document>>(
         docs: &BTreeMap<Id, D>,
         name: &str,
         shared: bool,
@@ -693,6 +794,41 @@ impl TrigramFile {
                 }
             }
         }
+        out.settle(shared)
+    }
+    fn build_with<D: std::borrow::Borrow<Document>>(
+        docs: &BTreeMap<Id, D>,
+        name: &str,
+        shared: bool,
+    ) -> Self {
+        let mut out = Self::default();
+        let (mut sensitive, mut folded) = (Accumulator::default(), Accumulator::default());
+        for (row, doc) in docs.values().enumerate() {
+            let Some(value) = doc.borrow().get(name) else {
+                continue;
+            };
+            let strings: Vec<_> = if let Some(s) = value.as_str() {
+                vec![s]
+            } else {
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .collect()
+            };
+            for s in strings {
+                Accumulator::add_both(&mut sensitive, &mut folded, s, row as u32);
+            }
+        }
+        out.sensitive = sensitive.finish();
+        out.folded = folded.finish();
+        out.settle(shared)
+    }
+    /// Turns the two full maps into what is written: with `shared`, each plain trigram of the
+    /// case-sensitive map as the rows it lacks from the folded map; and run containers.
+    fn settle(mut self, shared: bool) -> Self {
+        let out = &mut self;
         if shared {
             // A plain trigram keeps only the rows that have it cased differently.
             let folded = &out.folded;
@@ -718,7 +854,7 @@ impl TrigramFile {
                 bitmap.optimize();
             }
         }
-        out
+        self
     }
 }
 /// New index flags must be rebuilt before a query can rely on them.
@@ -1129,6 +1265,102 @@ mod tests {
             _ => "xyz".into(),
         }));
         docs_of(texts.into_iter())
+    }
+    /// The integer-keyed builder writes the same bytes as the `String`-per-window one, for
+    /// ASCII, mixed-case, Unicode (including characters whose lowercase changes length), short
+    /// and empty strings, repeated windows in a row, and array attributes.
+    #[test]
+    fn integer_keyed_build_writes_the_same_bytes() {
+        let texts = [
+            "The quick brown Fox jumps over the lazy dog; THE QUICK brown fox.",
+            "aaaaaaaaaa aaaa",
+            "ab",
+            "",
+            "ÄÖÜ straße İstanbul ǅ Kelvin K and k, naïve café — 日本語のテキスト",
+            "mixed ASCII then ünï then ASCII Again",
+            "\u{0}\u{7f}abc\u{7f}\u{0}",
+            "Seg SEG seg sEg",
+        ];
+        let mut docs = BTreeMap::new();
+        let mut at = 0u64;
+        for round in 0..40usize {
+            for (i, t) in texts.iter().enumerate() {
+                let value = match (round + i) % 5 {
+                    0 => json!([t, texts[(i + 1) % texts.len()]]),
+                    1 => json!(null),
+                    2 => json!(7),
+                    _ => json!(t),
+                };
+                let mut doc = Document::new();
+                doc.insert("s".into(), value);
+                if (round + i) % 11 == 0 {
+                    doc.remove("s");
+                }
+                docs.insert(Id::Uint(at), doc);
+                at += 1;
+            }
+        }
+        for docs in [docs, mixed_docs()] {
+            let new = TrigramFile::build(&docs, "s");
+            assert!(!new.folded.is_empty());
+            assert!(
+                new.to_binary().unwrap()
+                    == TrigramFile::build_reference(&docs, "s", true)
+                        .to_binary()
+                        .unwrap()
+            );
+            assert!(
+                TrigramFile::build_full(&docs, "s").to_binary_v1().unwrap()
+                    == TrigramFile::build_reference(&docs, "s", false)
+                        .to_binary_v1()
+                        .unwrap()
+            );
+        }
+    }
+    /// Build time of the integer-keyed accumulator against the `String`-per-window one, at 40,000
+    /// passages of about 600 bytes (Round TB1's fixture). Run with
+    /// `cargo test --release -p bf-engine --lib trigram_build_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn trigram_build_speed() {
+        let mut text = String::new();
+        for e in std::fs::read_dir("../../docs").unwrap().flatten() {
+            if e.path().extension().is_some_and(|x| x == "md") {
+                text.push_str(&std::fs::read_to_string(e.path()).unwrap());
+            }
+        }
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let passages = (0..40_000).map(|_| {
+            let mut s = String::new();
+            while s.len() < 600 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                s.push_str(words[(seed % words.len() as u64) as usize]);
+                s.push(' ');
+            }
+            s
+        });
+        let docs = docs_of(passages);
+        let time = |f: &dyn Fn() -> TrigramFile| {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let file = f();
+                best = best.min(t.elapsed().as_secs_f64());
+                drop(file);
+            }
+            best
+        };
+        for _ in 0..2 {
+            let old = time(&|| TrigramFile::build_reference(&docs, "s", true));
+            let new = time(&|| TrigramFile::build(&docs, "s"));
+            eprintln!(
+                "TRIGRAM BUILD 40,000 passages: reference {old:.3} s, integer keys {new:.3} s ({:.2} times)",
+                old / new
+            );
+        }
     }
     /// Both stored forms read to the same bitmaps, and a binary file is a fraction of the JSON.
     #[test]

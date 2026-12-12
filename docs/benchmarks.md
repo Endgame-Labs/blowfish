@@ -38883,6 +38883,59 @@ Live (`tw2_live`, 150,000 rows preloaded, 20 s of 1,000-row appends, 4 BM25 clie
 Medians: p50 202 to 133 ms (**1.5 times**; bar: not worse), p90 373 to 346 ms, peak RSS 1,117 to 1,162 MB (+4 percent; bar 5, with 4 to 10 percent more rows appended on the branch).
 
 Unbounded thrash (a cache with no room): the shared rows are dead, so each query analyzes each row once in scoring, as it did once in `gather` before; no worse.
+## Round PD1: a glob or regex over a filterable string is matched once per distinct value, and trigrams are built from integer keys (ships; 200,000 rows, and 40,000 passages)
+
+**Question.** A filterable string attribute already has a value dictionary in `filter.bfx` (each distinct value and a bitmap of its rows). Can a glob or regex run once per distinct value and union those bitmaps, instead of verifying every candidate row's text, with the same rows? And can the trigram builder stop allocating a `String` per window?
+
+**Part 1: the dictionary path.** In `filter_rows`, a `Glob`, `IGlob`, `NotGlob`, `NotIGlob`, or `Regex` on an attribute that is filterable and has a trigram index now chooses, per segment, between the old path (trigram candidates, then verify each candidate's text) and the dictionary (match each distinct value once with the cached matcher, union the rows of the values that pass). Fuzzy keeps the old path (a fuzzy query has no per-value meaning here). The rows are the same by construction: a dictionary entry is a row's whole attribute value, so an array passes when any string does (the same `filter::matches` semantics), a missing or null value is `Null` (a negated pattern passes it, as before), and a negated pattern is the passing values' rows over `live`, not over the candidates, which only bound the positive matches. The choice uses only costs the code already knows, with no new constant:
+
+- **Index not open yet: ski rental on bytes.** Opening the trigram index reads all of its bytes once. The dictionary reads its own bytes once, but every query scans them. So a query scans the dictionary while the bytes scanned in total stay under the index's size, and then opens the index (never more than twice the better choice). A cached index is never rented against.
+- **Index open: compare with the candidates.** If the dictionary is already decoded, it is used when its distinct values number no more than the candidates (matcher runs against matcher runs). If not, it is ski rental again: verify while all the docs-block bytes the candidates sit in (this query's and earlier ones') stay under the dictionary's size, then decode the dictionary. No candidates means the index path.
+- **Why high cardinality stays level.** A high-cardinality column's dictionary is as big as its text, so it is never cheaper than the candidates' blocks by these rules.
+
+**Method.** `examples/pd1_dictionary.rs` (release; 200,000 rows; `t` is filterable, `u` holds the same values and is not, so `u` is the old path in the same binary; values `user-<k>-North|south|East|WEST` over 10, 1,000, or 100,000 distinct `k`). Per case: 3 cold trials (drop every cache, run a cheap `id = 5` query to open the namespace, time the first pattern query), then 8 distinct patterns warm. Memory storage, on the shared VM (load 2 to 4), so wall times are noisy and instructions (user, `perf_event_open`) are the steady measure. Warm figures are the mean of the last 6 of 8 patterns (the first two include the one-time dictionary decode).
+
+| Distinct values | Pattern | Cold first query, `u` → `t` (ms, median of 3) | Warm ms | Warm instructions (M) |
+|---:|---|---:|---:|---:|
+| 10 | glob | 15.6 → 6.7 | 29.5 → 9.9 | 81 → 44 (1.9 times) |
+| 10 | iglob | 451 → 15.4 (29 times) | 347 → 5.8 (60 times) | 1,070 → 24 (45 times) |
+| 10 | regex | 383 → 168 (2.3 times) | 209 → 13.3 (16 times) | 673 → 45 (15 times) |
+| 1,000 | glob | 176 → 185 | 46 → 35 | 139 → 81 (1.7 times) |
+| 1,000 | iglob | 423 → 176 (2.4 times) | 419 → 8.0 (52 times) | 1,085 → 43 (25 times) |
+| 1,000 | regex | 369 → 115 (3.2 times) | 214 → 18.4 (12 times) | 601 → 82 (7.4 times) |
+| 100,000 | glob | 126 → 144 | 44 → 42 | 139.5 → 139.8 |
+| 100,000 | iglob | 446 → 493 | 373 → 419 | 1,073 → 1,094 (+2 percent) |
+| 100,000 | regex | 324 → 233 | 172 → 165 | 605 → 612 |
+
+(The NotGlob rows are level at every size, 1,160 M instructions both ways: the cost is the query's own work on a result that keeps three quarters of the rows, not the filter.) Segment bytes: at 1,000 distinct, `filter.bfx` 13.7 MB (of which the `t` dictionary is a small part; the `id` column is most), each trigram file 2.7 MB, docs 3.5 MB; the dictionary path reads the dictionary block once and no trigram object and no docs blocks. No segment bytes change: nothing is written differently.
+
+**S3 (us-west-2 temp prefix from this VM, deleted and checked empty).** Not resolved. A cold first pattern query took 5 to 9 s in both arms (and 0.3 to 1.5 s on some repeated trials, which I cannot explain: `drop_caches` does not clear the local disk cache every time), a floor shared by `t` and `u` that hides a difference of 100 to 500 ms; the medians of 3 are within that noise for every case. The warm S3 numbers match memory (instructions 25 to 45 times lower for iglob at 10 and 1,000 distinct; wall about 40 ms in both arms, a per-query floor). I did not measure a cold S3 win and do not claim one; the dictionary path reads one block where the index path reads a 1.5 to 3.5 MB index, then the docs directory, docs blocks, and ids in dependent round trips, so the direction is the one PV1 predicted, but an `m7gd` run would be needed to measure it.
+
+**Against the bar.** At least 3 times faster on a low-cardinality column: met, warm and cold, for regex (7 to 16 times warm, 2.3 to 3.2 times cold) and case-insensitive glob (25 to 60 times warm; 2.4 to 29 times cold). A case-sensitive glob gains 1.7 to 1.9 times in instructions only, because its literals let the trigram index prune to almost nothing already. No regression at high cardinality: 100,000 distinct is level in instructions (+2 percent on iglob, within load noise in milliseconds).
+
+**Tests.** `tests/pd1_dictionary_patterns.rs`: a filterable attribute and an identical unfilterable one (the old path) are asked every glob, iglob, negated, and regex question, alone and under an `And`, cold, warm, and cold again, over 10, 400, and 100,000 distinct values with scalars, arrays (including empty), nulls, missing values, non-ASCII, and mixed case; the row sets must be equal.
+
+**Part 2: integer trigram keys.** `TrigramFile::build` made a `String` per three-character window, twice (exact and lowercased), and looked each up in a `BTreeMap<String, _>`. It now uses an `Accumulator`: an ASCII window is a 21-bit key (7 bits a character) into a direct table of 2 M `u32` slots (8 MiB per map, 16 MiB per active build, allocated zeroed and lazily on the first ASCII window, so tiny inputs touch few pages), with each distinct trigram's bitmap and last row kept so a row repeating a trigram inserts once. ASCII text is one pass that rolls both the exact and the lowercase key (no lowercased copy). A window with any non-ASCII character takes the old `String` key (Unicode text lowercases first, as before). The `String` for a key is made once per distinct trigram, at the end. The bytes written are identical: `integer_keyed_build_writes_the_same_bytes` builds both ways over ASCII, mixed case, Unicode (including characters whose lowercase changes length), short and empty strings, repeats, nulls, numbers, missing values, arrays, and the 70,000-row mixed fixture, and compares `to_binary` and `to_binary_v1`.
+
+Timing (`trigram_build_speed`, an ignored test: 40,000 passages of about 600 bytes, release, best of 5, the VM at load 2 to 4, run twice): the `String` builder took 27.8 s and 31.2 s, the integer one 5.5 s and 8.2 s, **5.1 and 3.8 times faster** (the bar was 15 percent). The reference's absolute times are higher than RO1's 8.6 to 9.3 s because that figure had a different word mix and a quieter machine; the ratio is the result.
+
+**Round PD1b: the choice corrects itself.** The first version's choice had four holes, each closed without a new setting:
+
+- **One unit.** Every comparison between the dictionary and verifying rows is in bytes of JSON decoded: a dictionary block is stored raw (its stored length), and a docs block is zstd-compressed, so it counts at its uncompressed length. (Before, the two were different units.) The trigram index is priced in bytes read, which is all opening it costs. A dictionary that is already decoded costs no bytes, so it is compared in matcher runs: one per distinct value against one per live row (or candidate).
+- **A narrow `live` verifies rows.** Before opening the index, `rent_dictionary` now takes the rows still live. When decoding every live row's docs block costs fewer bytes than the dictionary, the dictionary can never be cheaper, so the query goes to the index and verifies (`["And", [["id","Eq",5], ["t","Glob","*x*"]]]` is back to 0.5 M instructions, level with the old path, instead of matching every distinct value). A resident dictionary is used only when it has no more values than there are live rows.
+- **Never buy what the cache cannot hold, and restart the rental on eviction.** A dictionary was charged at 32 bytes per stored byte, but it decodes to 0.4 to 2.5 times its stored size (measured on the 200,000-row fixtures at 10, 400, and 100,000 distinct values: stored 17.5 to 81 KB, decoded 6.7 to 201 KB), so it now takes its measured size (`decoded_bytes`: the pair, the strings, and each bitmap's serialized size) and leaves the cache room for the trigram index. Before decoding, a dictionary is bought only when 8 times its stored bytes (the bound: a 56-byte decoded pair against a 9-byte shortest entry) fit what the cache admits. A purchase sets a flag on the spend counter; a later query that finds the dictionary not resident (evicted, or refused) sees the flag and restarts the rental at zero, so the 2-times bound holds across evictions instead of re-buying the dictionary at the first candidate block.
+- **No counter, no memory.** When no counter can outlive the query (no cache, or a disk warm), the choice compares the two reads directly instead of reading a counter that is always zero. The looks that decide use a `peek` that does not refresh the LRU.
+
+Part 2's two 8 MiB direct tables (16 MiB per active trigram build) are now counted as foreground memory while they exist, and released when the build finishes with them; the "untouched pages" claim is dropped, because an allocator may hand back dirty pages and zero them.
+
+Measured again on the same example (200,000 rows, release, instructions in millions, warm; `t` is the dictionary-capable column, `u` the old path in the same binary): at 10 distinct, glob 130 against 245 on a new pattern (0.5 on a repeat), iglob 2.2 against 1,050, regex 1.5 to 130 against 640 to 770; at 1,000 distinct, glob 80 against 140, iglob 3 against 1,050, regex 81 against 610. At 100,000 distinct the dictionary is bought after a few queries (one decode of 0.8 to 1.0 G, about twice what verifying costs: the bound) and then pays back: iglob 74 to 290 against 1,030, regex 285 against 605, glob level (140 against 140). An `id Eq` `And` a glob is 0.5 against 0.5 at every size. Answers are identical.
+
+`tests/pd1_dictionary_patterns.rs` adds deleted rows and superseded rows (checked in the WAL tail and after indexing), an `And` narrowed to one row, a dictionary the cache cannot hold, and a process-wide path counter (`bf_engine::pattern_paths`) that the tests assert on, so the path is asserted rather than inferred from an answer that is the same on every path. Not tested: eviction of a bought dictionary while its counter survives (the counter and the dictionary sit in one LRU, so it takes memory pressure that the tests do not build); the restart is a branch on the flag.
+
+**Lessons.**
+- **`RoaringBitmap::is_disjoint` is slow.** My first dictionary scan skipped values whose rows missed the scope with `is_disjoint`; it cost 11 ms a query over 1,000 values (the matching itself took 90 microseconds), and made the dictionary path slower than verifying. Matching every value and intersecting the union with the scope once is far cheaper.
+- **Medians over a run that includes first-time work mislead.** The first dictionary use decodes it (70 M instructions at 10 distinct); an 8-query median mixed that with steady state. Steady state is the last six.
+
 
 ## Round TS1: seeding the BM25 threshold from a conjunction pass (kill: a perfect seed would give 1.3 to 1.5 times server CPU, but a conjunction has `k` documents in almost no query that would use it; nothing ships)
 
@@ -38981,3 +39034,72 @@ Live (`tw2_live`, 150,000 rows preloaded, 20 s of 1,000-row appends, 4 clients, 
 
 `DocumentTerms::frequency` binary-searches each query term separately. I tried a forward pass in `PreparedQuery::score` (each search starts where the previous term ended, since the query terms come from a sorted map; the additions kept the query's order, so the score was bit-identical, and a test compared it with the reference scorer). On 100,000 rows of 90 tokens drawn from the benchmark's 4,000-word skew, four terms, `perf stat` over the whole run gave 14.05 G instructions against 14.09 G (0.3 percent fewer, and the build of the rows is most of both), and 5 timed rounds were level within noise (23.8 against 23.4 ms and 48.3 against 47.6 ms per 100,000 rows). A row's few dozen terms make each search about six comparisons, and what the scorer waits for is the memory of the term bytes, which a forward pass does not touch less. Reverted; nothing ships from it.
 
+
+## Round SQ4: block scales for the warm graph's SQ8 codes do not pay (kill: the codes already order the rows perfectly at 20 candidates; nothing ships)
+
+**Hypothesis.** One SQ8 scale per row lets one large rotated coordinate set the precision for all of them, so giving each block of a row its own scale (1, 2, 4, 8, and up to 32 blocks) should cut the quantization error, put the walk's ordering nearer to exact, and let the calibrator pick a smaller `ef`.
+
+**Method (offline, this VM, no server; the harness was a temporary ignored test in `bf-vector` and is not kept).** The production rotation (signed Hadamard, seed 42) and the production row coding (Euclidean rows translated by the mean; cosine rows unit length; each block coded at `max |x| / 127`, the same as `encode`), with the query coded the same way. A row's score is the sum over blocks of the integer block dot times both blocks' scales; a Euclidean score adds the exact half squared norm. Every row is scored against 150 to 200 queries, and the score is compared with the exact score. Blocks of 128 coordinates and wider divide the row evenly in both datasets; the block count is the only knob.
+
+- **SIFT1M** (128-d Euclidean, all 1,000,000 rows, 200 queries), and **NQ** (1,024-d cosine, the first 500,000 rows of the f16 fixture, 150 queries, exact top 10 computed over those rows).
+- Reported: the RMS error of the score divided by the spread of the scores over the rows, and the share of the exact top 10 found in the codes' best K rows, for K from 10 to 160.
+
+**Results.**
+
+| Dataset | Blocks (width) | Score error / spread | Top 10 in best 10 | Best 20, 40, 80, or 160 |
+|---|---|---:|---:|---:|
+| SIFT1M | 1 (128) | 0.00244 | 0.9705 | 1.0000 |
+| SIFT1M | 2 (64) | 0.00218 | 0.9745 | 1.0000 |
+| SIFT1M | 4 (32) | 0.00192 | 0.9785 | 1.0000 |
+| SIFT1M | 8 (16) | 0.00166 | 0.9815 | 1.0000 |
+| NQ 500K | 1 (1,024) | 0.01225 | 0.9767 | 1.0000 |
+| NQ 500K | 2 (512) | 0.01145 | 0.9767 | 1.0000 |
+| NQ 500K | 4 (256) | 0.01084 | 0.9760 | 1.0000 |
+| NQ 500K | 8 (128) | 0.01003 | 0.9773 | 1.0000 |
+| NQ 500K | 16 (64) | 0.00924 | 0.9793 | 1.0000 |
+| NQ 500K | 32 (32) | 0.00834 | 0.9840 | 1.0000 |
+
+**Verdict.** The hypothesis is half right: blocks do cut the error, by 32 percent at 8 blocks on SIFT and 18 percent at 8 blocks on NQ (32 percent at 32 blocks), a bit less than on SIFT as the rotation spreads 1,024-d rows well. But it buys no recall that the serving path can use. With one scale per row, the codes' best 20 rows already hold all of the exact top 10 in every query on both datasets, and the walk always keeps at least that many candidates (the calibrated `ef` is far above 20: 511 on SIFT) and reranks them exactly. The only gain is inside the top 10 itself (up to +0.011 on SIFT at 8 blocks, +0.007 on NQ at 32 blocks), which the exact rerank reorders anyway. The bar for continuing was a recall gain of 0.003 at fixed `ef`; the gain at any list of 20 or more is 0.000 on both datasets, so I stopped before touching the codes, the stitched frame, the one-bit screen, or the calibrator. A block-scaled score would also cost more per row (one integer dot and one multiply per block, where the walk now does one `SDOT` pass and one multiply) and add scales to each row's memory, against nothing to win.
+
+**What this says about the walk's recall.** The `ef` the calibrator needs is set by the graph's connectivity (how many hops reach the true neighbors), not by the codes' precision: exhaustive ordering with 8-bit codes is already exact at 20 candidates. Better codes cannot lower `ef`; only a better graph (degree, pruning, entry points) can.
+
+**Caveat.** This measures the codes' ordering over all rows, not a walk with noisy scores steering it. A walk meets the noise only through which neighbors it expands, and at a code error of 0.2 to 1.2 percent of the score spread (and a gain of 0.000 at 20 candidates) I judged the walk-level gain too small to be worth building a block-scaled graph to measure. Not run on EC2: nothing needed a measurement host.
+
+## Round KA1: exact pruning (Hamerly, Elkan, annulus) in recluster assignment prunes nothing on NQ (killed at the measure step, no code)
+
+Idea (Neon, 12-12): skip most row-to-centroid distances in assignment with exact k-means bounds, keeping identical assignments.
+
+**What the code does.** Leaf assignment has no pass structure for Hamerly to exploit. Pass 1 (`assign_leaves`) is one scoring of each row
+against fixed centers, already shortlisted to the 12 nearest leaf groups among the 4 nearest coarse cells (about 641 leaves a row), on the
+screened BF16 matrix path with exact verification. Pass 2 (`reassign_nearby`) scores a row against its leaf's 80 nearest leaves once.
+Centers do not move between a row's two scorings except by refinement, so per-row bounds carried across passes have one drift step to
+survive. Earlier rounds measured exactly that: RR4's global bound certified 614 rows, RR11's local drift bound certified 0.10% of pass 2's rows
+(its stop bar was 30%), and W15's Hamerly simulation skipped about 1% of rows per k-means iteration (at most 5%). Assignment is not
+under 20% of recluster time (LA1: about 28 of 71 s on a cached spill), so the profile gate does not stop the round; the bounds do.
+
+**The remaining idea, a static annulus or Elkan test inside pass 1, measured offline in its best case.** The first 99,999 finite NQ rows
+(1,024-d f16, normalized, from the v0.1.19 fixture's `data/corpus.f16`), 500 centers from 8 Lloyd steps over a 16,000-row sample (the
+size of one coarse cell's leaves), 20,000 query rows, true Euclidean (chord) distances. The best case gives the test the row's exact
+nearest distance `d1` up front, which a real implementation would only reach after scoring it. A center is excluded when it provably cannot
+beat `d1`.
+
+| Quantity | Value |
+| --- | ---: |
+| Median `d1` / median distance to all centers | 0.796 / 1.050 |
+| Median gap between the nearest and second-nearest center | 0.051 |
+| Centers excluded by Elkan's test (`d(c, c1) >= 2 d1`) | **0.0%** |
+| Centers excluded by an annulus test, 1 anchor | 0.2% |
+| 4 anchors | 0.8% |
+| 16 anchors | 3.3% |
+| 64 anchors | 13.1% |
+
+Each anchor costs one extra distance per row, so 64 anchors spend 64 distances to skip 65 of 500 (13.1%) in the best case: a net of about
+zero before the cost of gathering the surviving centers out of the packed matrix blocks, which would also give up the matrix kernel's
+cache-resident batching (LA1 measured the matrix path as already faster than the four-row kernel at small group sizes). The bounds cannot
+work because a unit vector's distance to its nearest and its 500th-nearest centers are within about 0.25 of each other in 1,024
+dimensions, and the triangle inequality only separates points whose anchor distances differ by more than `d1` (0.8).
+
+**Verdict: killed.** The bar was 1.3 times less assignment CPU with identical assignments; the best case here skips 0 to 13% of centers
+at a cost that cancels it. No engine code was written, so nothing changes in the tree and no SPEC change is needed. Not tried: lower-dimensional
+data (the bounds would skip more at 64 to 128 dimensions, but blowfish's recluster targets high-dimensional embeddings), and no EC2 was
+used. The scratch script ran on this VM in under a minute and its data are deleted.
