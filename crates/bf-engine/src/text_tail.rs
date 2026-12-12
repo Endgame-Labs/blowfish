@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -96,16 +96,52 @@ pub(crate) struct PreparedTail {
     /// dead slots forward). Readers only add to it, on the miss path; see [`Self::wants_repair`].
     misses: AtomicU64,
     /// How many repairs in a row left most of what they analyzed evicted again (the cache has no
-    /// room for these rows), so that the next one waits for 8 times the misses.
+    /// room for these rows); each doubles the wait for the next, up to [`MAX_BACKOFF`] doublings.
     futile: u32,
+    /// How many slots were good right after the repair that made this tail (0 for a tail made
+    /// any other way), to tell at the next repair whether that one lasted.
+    stuck: usize,
+    /// A repair of this tail is under way (see [`Self::claim`]).
+    repairing: AtomicBool,
+}
+
+/// What a repair costs, in analyses of one row (the unit a reader's miss costs): walking a slot
+/// (an upgrade and a pointer comparison, 59 ns on a 50,000-row tail) against analyzing a row
+/// (6.4 microseconds for a 120-word passage), measured in release, is 1 to 109. A repair is
+/// worth its walk once the misses reach that fraction of the rows; 1 to 128 is the power of two
+/// just under, so it errs toward repairing a little early (a repair that finds little to do costs
+/// only that walk).
+const WALK_PER_ANALYSIS: u64 = 128;
+
+/// The most doublings of the wait after futile repairs. A futile repair costs its probe, a
+/// `1 / WALK_PER_ANALYSIS` fraction of the rows analyzed for nothing; at 7 doublings the wait
+/// equals the rows, so a tail that never holds costs at most that probe per as many misses as it
+/// has rows, under 1 percent of the analyses its readers already pay, and it can never stop
+/// retrying: the repair that finds room (pressure lifted) sticks, and resets the backoff.
+const MAX_BACKOFF: u32 = 7;
+
+/// Releases a repair's claim when it ends, normally or by unwinding.
+pub(crate) struct Claim<'a>(&'a PreparedTail);
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.repairing.store(false, Ordering::Release);
+    }
 }
 impl PreparedTail {
-    fn new(key: Arc<str>, rows: Vec<Weak<Analysis>>, misses: u64, futile: u32) -> Self {
+    fn new(
+        key: Arc<str>,
+        rows: Vec<Weak<Analysis>>,
+        misses: u64,
+        futile: u32,
+        stuck: usize,
+    ) -> Self {
         Self {
             key,
             rows,
             misses: AtomicU64::new(misses),
             futile,
+            stuck,
+            repairing: AtomicBool::new(false),
         }
     }
     pub(crate) fn key(&self) -> &Arc<str> {
@@ -119,16 +155,25 @@ impl PreparedTail {
         self.misses.load(Ordering::Relaxed)
     }
     /// Whether the misses since the slots were last made good have paid for making them good
-    /// again (a ski-rental rule). A repair walks every row once: a serial map walk and an
-    /// upgrade per slot, about one thirty-second of what a query spends on a row it must look
-    /// up in the cache, so it is worth it once the misses reach that fraction of the rows.
+    /// again (a ski-rental rule). A repair walks every row once and analyzes the dead ones. The
+    /// analyses pay for themselves within one more query (each dead row costs a reader one
+    /// analysis per query, and a repair one, once), so only the walk needs paying for: the misses
+    /// must reach [`WALK_PER_ANALYSIS`]'s fraction of the rows.
     ///
-    /// A repair that did not stick (the cache cannot hold these rows, so each one just analyzed
-    /// is evicted again) multiplies the wait for the next by 8, so a tail the cache cannot hold pays for
-    /// a vanishing number of them instead of one a query.
+    /// Each futile repair (the cache has no room for these rows) doubles the wait, up to
+    /// [`MAX_BACKOFF`] doublings.
     pub(crate) fn wants_repair(&self) -> bool {
-        let wait = (self.rows.len() as u64 / 32).max(1);
-        self.misses() >= wait.saturating_mul(1u64 << (3 * self.futile).min(40))
+        let wait = (self.rows.len() as u64 / WALK_PER_ANALYSIS).max(1);
+        self.misses() >= wait << self.futile.min(MAX_BACKOFF)
+    }
+    /// Take the right to repair this tail: `None` when a repair is already under way (the caller
+    /// keeps reading as it is). Two repairs of one snapshot would analyze the same rows, and a
+    /// duplicate does no good: whoever installs last decides what the slots hold.
+    pub(crate) fn claim(&self) -> Option<Claim<'_>> {
+        self.repairing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Claim(self))
     }
     /// The slots whose analysis has been evicted. A dead slot still keeps its allocation (the
     /// `ArcInner` of an [`Analysis`]: 48 bytes, 56 with the slot, or 16.8 MB at 300,000 rows; see
@@ -218,10 +263,12 @@ impl Analyzer {
             return value;
         }
         let value = Arc::new(self.analyze(doc, Some(Arc::downgrade(doc))));
-        if let Some(cache) = &self.cache {
-            cache.insert(key, value.clone());
+        match &self.cache {
+            // Another thread may have admitted this row meanwhile: keep its analysis, so a slot
+            // that holds it is not retired by ours.
+            Some(cache) => cache.get_or_insert(key, value),
+            None => value,
         }
-        value
     }
 
     /// The analysis configuration's identity: statistics built under another one do not apply.
@@ -257,6 +304,7 @@ impl Analyzer {
         PreparedTail::new(
             self.key.clone(),
             analyses.iter().map(Arc::downgrade).collect(),
+            0,
             0,
             0,
         )
@@ -301,17 +349,39 @@ impl Analyzer {
             }
         };
         let before = docs.len() - at.len();
-        // A probe of one wait's worth of rows first: if the cache cannot hold even half of those,
-        // the rest would be analyzed for nothing (a pass over every dead row, as dear as a query).
-        let probe = (docs.len() / 32).max(1).min(at.len());
-        admit(&mut rows, 0, probe);
-        let mut sticks = good(&rows, probe).saturating_sub(before) * 2 >= probe;
-        if sticks {
-            admit(&mut rows, probe, at.len());
-            sticks = good(&rows, at.len()).saturating_sub(before) * 2 >= at.len();
+        // Admit in stages, each twice the size of the last, starting with one wait's worth of
+        // rows, and stop at the first stage the cache does not keep. A stage "sticks" when at least
+        // half of its rows are good afterwards (net of the good slots it evicted): each such
+        // row pays back its analysis within two queries. A cache that holds a tenth of the tail
+        // thus stops after about a tenth of it (the stage it overflows, at most twice that), not
+        // after analyzing every dead row, which a fixed small probe could not tell apart.
+        //
+        // A repair that did not last (more than half of the slots the last repair left good have
+        // died again, as when other readers of the cache keep evicting this tail's analyses)
+        // would only be undone: it counts as futile, and admits its first stage alone, a sample
+        // that is cheap and whose survival at the next repair says whether the pressure is gone.
+        let lasted = base.stuck == 0 || before * 2 >= base.stuck;
+        let mut from = 0;
+        let mut size = (docs.len() / WALK_PER_ANALYSIS as usize).max(1);
+        let mut good_now = before;
+        let mut sticks = lasted;
+        while from < at.len() {
+            let to = (from + size).min(at.len());
+            admit(&mut rows, from, to);
+            let good_after = good(&rows, to);
+            if good_after.saturating_sub(good_now) * 2 < to - from {
+                sticks = false;
+                break;
+            }
+            good_now = good_after;
+            from = to;
+            size *= 2;
+            if !lasted {
+                break;
+            }
         }
         let futile = if sticks { 0 } else { base.futile + 1 };
-        PreparedTail::new(self.key.clone(), rows, 0, futile)
+        PreparedTail::new(self.key.clone(), rows, 0, futile, good_now)
     }
 
     /// The prepared tail of `docs`, made from `base` (the prepared tail of `base_docs`) by
@@ -386,7 +456,13 @@ impl Analyzer {
         for (position, analysis) in at.into_iter().zip(self.analyze_all(&fresh)) {
             rows[position] = Arc::downgrade(&analysis);
         }
-        PreparedTail::new(self.key.clone(), rows, base.misses(), base.futile)
+        PreparedTail::new(
+            self.key.clone(),
+            rows,
+            base.misses(),
+            base.futile,
+            base.stuck,
+        )
     }
 }
 
@@ -646,6 +722,7 @@ mod tests {
                 let prepared = Arc::new(PreparedTail::new(
                     analyzer.key().clone(),
                     held.iter().map(Arc::downgrade).collect(),
+                    0,
                     0,
                     0,
                 ));
@@ -957,7 +1034,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repair_the_cache_cannot_hold_backs_off() {
+    async fn a_repair_the_cache_cannot_hold_backs_off_by_doubling_to_a_bound() {
         let schema = text_schema("text");
         let docs = rows_of("text", 0..640);
         // No room at all: what a repair analyzes is gone again at once.
@@ -970,8 +1047,8 @@ mod tests {
                 for level in 1..=3u32 {
                     tail = analyzer.repair(&tail, &docs);
                     assert_eq!(tail.futile, level);
-                    // The wait grows 8-fold each time: 20 misses, then 160, then 1,280.
-                    let wait = 20u64 << (3 * level);
+                    // The wait doubles each time: 5 misses, then 10, 20, and so on.
+                    let wait = 5u64 << level;
                     for _ in 0..wait - 1 {
                         tail.note_miss();
                     }
@@ -979,12 +1056,221 @@ mod tests {
                     tail.note_miss();
                     assert!(tail.wants_repair(), "level {level}");
                 }
+                // The wait stops doubling at the number of rows: a cache that never holds them
+                // is probed once per that many misses, forever.
+                let hopeless =
+                    PreparedTail::new(analyzer.key().clone(), tail.rows.clone(), 0, 50, 0);
+                for _ in 0..639 {
+                    hopeless.note_miss();
+                }
+                assert!(!hopeless.wants_repair());
+                hopeless.note_miss();
+                assert!(hopeless.wants_repair());
                 // Misses do not store anything, and the readers still get the right rows.
                 for (index, doc) in docs.values().enumerate().take(50) {
                     assert!(analyzer.tail_in(&tail, index, doc).is_of(doc));
                 }
             },
         )
+        .await;
+    }
+
+    /// A tail of `docs` made while the cache held `fit` rows' analyses, installed in `slot`, so
+    /// that most of its slots are dead once the analyses go.
+    async fn pressured_tail(
+        slot: &crate::tail_text_stats::TailTextStats,
+        schema: &Schema,
+        docs: &imbl::OrdMap<bf_types::Id, Arc<Document>>,
+        budget: u64,
+    ) -> Arc<PreparedTail> {
+        read_cache::scope(
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(budget, 2))),
+            async { slot.prepared(&Analyzer::new(schema), docs) },
+        )
+        .await
+    }
+    /// Read every row of `docs` through `tail` as a query would, from a context holding it.
+    async fn read_all(
+        context: &read_cache::ReadContext,
+        tail: &Arc<PreparedTail>,
+        schema: &Schema,
+        docs: &imbl::OrdMap<bf_types::Id, Arc<Document>>,
+    ) {
+        let mut scoped = context.clone();
+        scoped.text_tail = Some(tail.clone());
+        read_cache::scope(scoped, async {
+            let reader = Analyzer::new(schema);
+            for (index, doc) in docs.values().enumerate() {
+                assert!(reader.tail_at(index, doc).is_of(doc));
+            }
+        })
+        .await;
+    }
+    /// A cache budget whose text-count share (an eighth) holds about `rows` analyses of `docs`.
+    fn room_for(
+        schema: &Schema,
+        docs: &imbl::OrdMap<bf_types::Id, Arc<Document>>,
+        rows: usize,
+    ) -> u64 {
+        let one = Analyzer::new(schema)
+            .analyze(docs.values().next().unwrap(), None)
+            .bytes();
+        one * rows as u64 * 8
+    }
+    fn live(tail: &PreparedTail) -> usize {
+        tail.rows.len() - tail.dead()
+    }
+
+    #[tokio::test]
+    async fn misses_under_a_tiny_budget_drive_a_repair_that_serves_most_rows() {
+        let schema = text_schema("text");
+        let docs = rows_of("text", 0..3_000);
+        let slot = crate::tail_text_stats::TailTextStats::default();
+        // The cache holds about a tenth of the tail's analyses while it is gathered.
+        let tail = pressured_tail(&slot, &schema, &docs, room_for(&schema, &docs, 300)).await;
+        assert!(live(&tail) < 600, "{} live", live(&tail));
+        // Pressure lifts: a roomy cache, and a query that reads every row misses on the dead ones.
+        let context =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(1 << 26, 2)));
+        assert!(!tail.wants_repair());
+        read_all(&context, &tail, &schema, &docs).await;
+        assert!(tail.misses() >= 2_400 && tail.wants_repair());
+        let repaired = read_cache::scope(context.clone(), async {
+            slot.prepared(&Analyzer::new(&schema), &docs)
+        })
+        .await;
+        assert!(!Arc::ptr_eq(&tail, &repaired));
+        assert!(live(&repaired) >= 2_850, "{} live", live(&repaired));
+        assert_eq!(repaired.misses(), 0);
+        assert_eq!(repaired.futile, 0);
+        // And it is the installed one: the next query shares it, and reads without a miss.
+        read_all(&context, &repaired, &schema, &docs).await;
+        assert_eq!(repaired.misses(), 0);
+        let again = read_cache::scope(context, async {
+            slot.prepared(&Analyzer::new(&schema), &docs.clone())
+        })
+        .await;
+        assert!(Arc::ptr_eq(&repaired, &again));
+    }
+
+    #[tokio::test]
+    async fn a_repair_stops_at_the_stage_the_cache_overflows() {
+        let schema = text_schema("text");
+        let docs = rows_of("text", 0..3_000);
+        // Room for a tenth of the tail.
+        let budget = room_for(&schema, &docs, 300);
+        read_cache::scope(
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(budget, 2))),
+            async {
+                let analyzer = Analyzer::new(&schema);
+                let dead = PreparedTail::new(
+                    analyzer.key().clone(),
+                    std::iter::repeat_with(Weak::new).take(docs.len()).collect(),
+                    0,
+                    0,
+                    0,
+                );
+                let repaired = analyzer.repair(&dead, &docs);
+                // Futile, and it did not analyze and drop all 3,000 rows to find out: the held
+                // rows are a tenth plus the stage that overflowed, far from every row.
+                assert_eq!(repaired.futile, 1);
+                assert!(live(&repaired) <= 600, "{} live", live(&repaired));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_backoff_recovers_when_pressure_lifts() {
+        let schema = text_schema("text");
+        let docs = rows_of("text", 0..640);
+        let slot = crate::tail_text_stats::TailTextStats::default();
+        // No room: every repair is futile, and the wait doubles up to its bound.
+        let tail = pressured_tail(&slot, &schema, &docs, 0).await;
+        let mut tail = tail;
+        let tiny = read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(0, 2)));
+        for level in 1..=4u32 {
+            let wait = 5u64 << (level - 1);
+            while tail.misses() < wait {
+                tail.note_miss();
+            }
+            assert!(tail.wants_repair(), "level {level}");
+            tail = read_cache::scope(tiny.clone(), async {
+                slot.prepared(&Analyzer::new(&schema), &docs)
+            })
+            .await;
+            assert_eq!(tail.futile, level);
+            assert!(!tail.wants_repair());
+        }
+        // Pressure lifts. The wait is 80 misses by now, and no query had to be fast to get here:
+        // the next repair on a roomy cache sticks and clears the backoff.
+        let roomy =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(1 << 26, 2)));
+        for _ in 0..(5u64 << 4) {
+            tail.note_miss();
+        }
+        let healed = read_cache::scope(roomy.clone(), async {
+            slot.prepared(&Analyzer::new(&schema), &docs)
+        })
+        .await;
+        assert_eq!(healed.futile, 0);
+        assert_eq!(healed.dead(), 0);
+        assert!(!healed.wants_repair());
+        drop(roomy);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_repair_runs_at_a_time_and_the_installed_tail_is_live() {
+        let schema = text_schema("text");
+        let docs = rows_of("text", 0..1_000);
+        let slot = Arc::new(crate::tail_text_stats::TailTextStats::default());
+        let tail = pressured_tail(&slot, &schema, &docs, 0).await;
+        let context =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(1 << 26, 2)));
+        read_all(&context, &tail, &schema, &docs).await;
+        assert!(tail.wants_repair());
+        // A repair under way: a query that finds the claim taken reads the tail as it is.
+        let claim = tail.claim().expect("free");
+        assert!(tail.claim().is_none());
+        let skipped = read_cache::scope(context.clone(), async {
+            slot.prepared(&Analyzer::new(&schema), &docs)
+        })
+        .await;
+        assert!(Arc::ptr_eq(&tail, &skipped));
+        drop(claim);
+        // Many queries at once on the one snapshot: the tail they leave behind is live.
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (slot, docs, schema, context) =
+                    (slot.clone(), docs.clone(), schema.clone(), context.clone());
+                tokio::spawn(async move {
+                    read_cache::scope(context, async {
+                        slot.prepared(&Analyzer::new(&schema), &docs)
+                    })
+                    .await
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let installed = read_cache::scope(context.clone(), async {
+            slot.prepared(&Analyzer::new(&schema), &docs)
+        })
+        .await;
+        assert!(!Arc::ptr_eq(&tail, &installed));
+        assert_eq!(installed.dead(), 0, "{} dead", installed.dead());
+        assert!(!installed.wants_repair());
+        // Two analyses of one row racing keep the first one admitted: nothing handed out is retired.
+        read_cache::scope(context, async {
+            let analyzer = Analyzer::new(&schema);
+            let values: Vec<&Arc<Document>> = docs.values().collect();
+            let first = analyzer.analyze_all(&values);
+            let second = analyzer.analyze_all(&values);
+            for (x, y) in first.iter().zip(&second) {
+                assert!(Arc::ptr_eq(x, y));
+            }
+        })
         .await;
     }
 

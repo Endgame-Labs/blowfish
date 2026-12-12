@@ -286,6 +286,20 @@ impl<V: Clone, K: Clone + std::hash::Hash + Eq> ClockCache<V, K> {
         drop(shard);
         drop(retired);
     }
+    /// Admit `value` unless the key is held already, and return what the cache holds for it (the
+    /// existing value when there is one, so nothing already handed out is retired). A value the
+    /// cache has no room for (too big, or a stale fence) is returned unadmitted.
+    pub fn get_or_insert(&self, key: K, value: V) -> V {
+        let mut shard = self.shard(&key).lock().expect("clock cache lock");
+        if let Some((held, _, hot)) = shard.map.get_mut(&key) {
+            *hot = true;
+            return held.clone();
+        }
+        let retired = self.insert_locked(&mut shard, key, value.clone());
+        drop(shard);
+        drop(retired);
+        value
+    }
     /// Initialize a missing immutable value once, under its shard lock. Initializers must
     /// be short, and must not call this cache recursively. Retired values drop after unlock.
     pub fn get_or_try_insert<E>(
