@@ -58,6 +58,17 @@ struct Slot {
     epoch: u64,
 }
 
+impl Slot {
+    /// Forget everything after a poisoned lock. The epoch still moves forward, so a sync that
+    /// began before the reset can never match a later epoch and put back its index.
+    fn reset(&mut self) {
+        *self = Slot {
+            epoch: self.epoch + 1,
+            ..Slot::default()
+        };
+    }
+}
+
 struct Index {
     key: Arc<str>,
     docs: imbl::OrdMap<Id, Arc<Document>>,
@@ -147,7 +158,7 @@ impl TailTextStats {
     fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(|poisoned| {
             let mut guard = poisoned.into_inner();
-            *guard = Slot::default();
+            guard.reset();
             self.slot.clear_poison();
             guard
         })
@@ -164,7 +175,7 @@ impl TailTextStats {
             Err(std::sync::TryLockError::Poisoned(poisoned)) => {
                 // Reset in place: locking again while this guard lives would deadlock.
                 let mut slot = poisoned.into_inner();
-                *slot = Slot::default();
+                slot.reset();
                 self.slot.clear_poison();
                 slot
             }
@@ -532,6 +543,57 @@ mod tests {
         same_counts(&oracle(&schema, &docs), &got, &terms, "after poison");
         assert!(!slot.slot.is_poisoned());
         assert!(slot.resident_terms() > 0);
+    }
+
+    /// A reader that finds a sync under way (`building`) neither waits for it nor touches the
+    /// index: it walks the rows for its own terms and gets exactly the fresh walk's counts. The
+    /// old locking made such a reader wait on the mutex, which deadlocked when the sync's own
+    /// thread was the reader.
+    #[test]
+    fn a_reader_during_a_sync_walks_without_waiting() {
+        let schema = schema();
+        let slot = TailTextStats::default();
+        let mut rnd = {
+            let mut x = 777u64;
+            move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            }
+        };
+        let docs: imbl::OrdMap<Id, Arc<Document>> = (0..300)
+            .map(|id| (Id::Uint(id), row(&mut rnd, id)))
+            .collect();
+        let terms: QueryTerms = [
+            (
+                "text".to_owned(),
+                ["red", "fox", "été"].map(String::from).into(),
+            ),
+            ("other".to_owned(), ["blue", "w2"].map(String::from).into()),
+        ]
+        .into();
+        slot.slot().building = true;
+        let got = via_index(&slot, &schema, &docs, &terms);
+        same_counts(&oracle(&schema, &docs), &got, &terms, "fallback walk");
+        let after = slot.slot();
+        assert!(
+            after.building,
+            "the reader left the other sync's flag alone"
+        );
+        assert!(after.index.is_none(), "the reader did not install an index");
+    }
+
+    /// A poison reset moves the epoch forward, so a sync from before it cannot put back a
+    /// stale index even after later drains.
+    #[test]
+    fn a_poison_reset_moves_the_epoch_forward() {
+        let mut slot = Slot {
+            epoch: 3,
+            ..Slot::default()
+        };
+        slot.reset();
+        assert_eq!(slot.epoch, 4);
     }
 
     /// A panic in the middle of counting leaves `building` clear, so the index recovers.
