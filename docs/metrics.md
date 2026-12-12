@@ -27,6 +27,7 @@ by namespace, object key, token, or raw URL.
 | `blowfish_segment_build_millis_total` | Counter | None | Cumulative wall time in milliseconds spent building segments |
 | `blowfish_segment_build_rows_total` | Counter | None | Total rows built into immutable segments |
 | `blowfish_ann_recall` | Histogram | None | Sampled overlap between ANN and exhaustive results (at most one comparison per `BF_RECALL_SAMPLE_INTERVAL_MS`, none in the first interval after startup) |
+| `blowfish_warm_graph_stitch_refused_total` | Counter | None | Warm-graph tier sets whose stitch cannot be built (graphs under different rotations, or rows past the Euclidean norm limit in the hub's frame); each set is counted once and not retried |
 | `blowfish_recluster_running` | Gauge | None | 1 while an automatic recluster build or slab repack runs in this process |
 | `blowfish_recluster_builds_total` | Counter | `outcome` | Finished recluster builds: `installed`, `discarded` (the segments it covered changed before it could be installed), or `failed` |
 | `blowfish_recluster_build_seconds` | Histogram | None | Time from a build's start until its tier was installed or discarded |

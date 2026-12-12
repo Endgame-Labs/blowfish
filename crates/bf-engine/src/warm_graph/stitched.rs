@@ -106,6 +106,39 @@ pub(super) fn find(ordered: &Ordered) -> Option<Arc<Stitched>> {
     slot.retain(|s| !s.stale());
     slot.iter().find(|s| s.matches(ordered)).cloned()
 }
+/// Whether a stitch of exactly these entries was refused for good (see [`refuse`]).
+fn refused(ordered: &Ordered) -> bool {
+    let mut slot = ordered[0]
+        .1
+        .stitch_refused
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slot.retain(|set| set.iter().all(|m| m.strong_count() > 0));
+    slot.iter().any(|set| {
+        set.len() == ordered.len()
+            && set
+                .iter()
+                .zip(ordered)
+                .all(|(weak, (_, entry))| std::sync::Weak::as_ptr(weak) == Arc::as_ptr(entry))
+    })
+}
+/// Remember that a stitch of these entries is refused: the same set is never built again.
+fn refuse(ordered: &Ordered) {
+    ordered[0]
+        .1
+        .stitch_refused
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(ordered.iter().map(|(_, e)| Arc::downgrade(e)).collect());
+}
+#[cfg(test)]
+pub(super) fn refused_for_test(ordered: &Ordered) -> bool {
+    refused(ordered)
+}
+#[cfg(test)]
+pub(super) fn refuse_for_test(ordered: &Ordered) {
+    refuse(ordered)
+}
 /// What a stitch of `ordered` is charged: `(retained, peak)` (see [`Stitch::reservation`]).
 fn reservation(ordered: &Ordered, workers: usize, threads: usize) -> (u64, u64) {
     let hub = ordered[0].1.graph.len();
@@ -143,6 +176,9 @@ pub(super) async fn ensure(
     if find(ordered).is_some() {
         return true;
     }
+    if refused(ordered) {
+        return false;
+    }
     let workers = engine.0.config.query_concurrency.max(1);
     let threads = stitch_pool().current_num_threads();
     let (_, peak) = reservation(ordered, workers, threads);
@@ -169,8 +205,21 @@ pub(super) async fn ensure(
         })
     })
     .await;
-    let Ok(Ok((stitch, stats))) = built else {
-        return false;
+    let (stitch, stats) = match built {
+        Ok(Ok(built)) => built,
+        // The graphs cannot be joined (a cancelled build is retried; this is not that).
+        Ok(Err(error)) if !matches!(&error, bf_vector::Error::Io(e) if e.kind() == std::io::ErrorKind::Interrupted) =>
+        {
+            refuse(ordered);
+            metrics::counter!("blowfish_warm_graph_stitch_refused_total").increment(1);
+            tracing::info!(
+                tiers = ordered.len(),
+                %error,
+                "warm graph tiers cannot be stitched; each tier keeps its own walk"
+            );
+            return false;
+        }
+        _ => return false,
     };
     let total: usize = ordered.iter().map(|(_, e)| e.graph.len()).sum();
     let scratch = workers as u64 * Stitch::scratch_bytes(total);
@@ -196,6 +245,8 @@ pub(super) async fn ensure(
         seconds = started.elapsed().as_secs_f64(),
         down_links = stats.down_links,
         up_links = stats.up_links,
+        own_frame_tiers = stats.own_frame_deltas,
+        max_coarsening = stats.max_coarsening,
         reserved_bytes = actual,
         "warm graph tiers stitched"
     );

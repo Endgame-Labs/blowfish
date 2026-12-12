@@ -374,6 +374,7 @@ mod tests {
             scales: Vec::new(),
             energy: Vec::new(),
             center: Vec::new(),
+            rotation_seed: super::super::quant::ROTATION_SEED,
             dot: super::super::quant::dot_kernel(),
         };
         for row in &rows {

@@ -464,6 +464,9 @@ struct Entry {
     /// G50). Derived: it goes with this entry, and one for each live plan it serves in
     /// (at most two), and a stale one is dropped when it is found, swept, or trimmed.
     stitched: Mutex<Vec<Arc<stitched::Stitched>>>,
+    /// Member sets (the hub first) whose stitch was refused for good, so they are never retried:
+    /// weak, so a replaced member makes its set stale and it goes.
+    stitch_refused: Mutex<Vec<Vec<std::sync::Weak<Entry>>>>,
 }
 
 /// Prepared nodes and optional packed sign codes for one filter mask's filtered scan.
@@ -528,6 +531,7 @@ impl Entry {
             ids_extra,
             pending_cost: Mutex::default(),
             stitched: Mutex::new(Vec::new()),
+            stitch_refused: Mutex::new(Vec::new()),
         }
     }
 

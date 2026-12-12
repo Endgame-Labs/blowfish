@@ -143,3 +143,68 @@ fn stitch_reservation_covers_the_measured_build_peak_and_retained_bytes() {
         "the reservation ({modeled}) is far above the measured peak ({peak})"
     );
 }
+
+/// A Euclidean stitch re-codes the delta's rows in the hub's frame: its retained bytes and build
+/// peak are measured against the reservation too (the delta's center differs, and its rows stay
+/// within the coarsening limit, so they are kept in the hub's frame).
+#[test]
+fn euclidean_stitch_reservation_covers_the_measured_build_peak_and_retained_bytes() {
+    use bf_vector::warm_graph::Stitch;
+    use bf_vector::{Metric, VectorType};
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let dims = 256usize;
+    let build = |n: usize, seed: u64, shift: f32| {
+        let mut builder =
+            HotGraphBuilder::for_source(dims, n, Metric::EuclideanSquared, VectorType::F32)
+                .unwrap();
+        let mut state = seed;
+        for start in (0..n).step_by(1000) {
+            let count = 1000.min(n - start);
+            let rows = (start..start + count).map(|r| r as u32).collect::<Vec<_>>();
+            let packed = (0..count * dims)
+                .flat_map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    ((state % 2001) as f32 / 1000. - 1. + shift).to_le_bytes()
+                })
+                .collect::<Vec<_>>();
+            builder.append(&rows, &packed, &|| false).unwrap();
+        }
+        builder.finish(&|| false).unwrap()
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let (hub, delta) = (build(20_000, 99, 0.), build(2_000, 7, 0.25));
+    let base = LIVE.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let (stitch, stats) = pool
+        .install(|| Stitch::new(&[&hub, &delta], &|| false))
+        .unwrap();
+    let peak = PEAK.load(Ordering::Relaxed) - base;
+    let retained = LIVE.load(Ordering::Relaxed) - base;
+    assert_eq!(
+        stats.own_frame_deltas, 0,
+        "the delta is meant to share the frame"
+    );
+    let (kept, ceiling) = Stitch::reservation(hub.len(), delta.len(), dims, true, 0, 2);
+    eprintln!(
+        "euclidean stitch: retained {retained} (resident {}), peak {peak}, reserved {kept} / {ceiling}",
+        stitch.resident_bytes()
+    );
+    assert!(
+        retained as u64 <= stitch.resident_bytes() + 4096 * 4,
+        "resident_bytes undercounts what the stitch holds"
+    );
+    assert!(
+        retained as u64 <= kept && peak as u64 <= ceiling,
+        "the reservation undercounts the stitch"
+    );
+    let modeled = ceiling as f64 - (1 << 20) as f64 * 17. / 16.;
+    assert!(
+        peak as f64 >= modeled * 0.8,
+        "the reservation ({modeled}) is far above the measured peak ({peak})"
+    );
+}

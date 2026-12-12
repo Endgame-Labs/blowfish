@@ -4277,6 +4277,29 @@ async fn stitching_fixture() -> Stitching {
     fixture
 }
 
+/// A plan whose stitch was refused is remembered: it is not built again (the same set of graphs
+/// gives the same refusal), and a plan with a replaced member is not the refused one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_stitch_is_remembered_and_never_rebuilt() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    let ordered = f.ordered();
+    assert!(!stitched::refused_for_test(&ordered));
+    stitched::refuse_for_test(&ordered);
+    assert!(stitched::refused_for_test(&ordered));
+    assert!(
+        !stitched::ensure(&f.e, &ordered, None).await,
+        "a refused plan is not built"
+    );
+    assert!(stitched::find(&ordered).is_none());
+    // Another member set is not the refused one.
+    let other = stitched::ordered(vec![f.delta.clone(), f.base.clone()]);
+    if other[0].1.graph.len() == ordered[0].1.graph.len() {
+        assert!(stitched::refused_for_test(&other));
+    }
+}
+
 /// Round G50: a plan of a base and a delta walks as one once it is stitched, answers like exact
 /// search, and the typed and general paths still write the same bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

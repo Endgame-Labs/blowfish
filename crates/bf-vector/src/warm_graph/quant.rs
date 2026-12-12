@@ -3,10 +3,23 @@ use super::rabitq::RaBitQ;
 use numkong::Dot;
 use rayon::prelude::*;
 /// How many times coarser (the median row's SQ8 scale) a tier's codes may become in the hub's
-/// frame before the tier is not stitched. Round WG1b, 48-d clustered rows: median ratio 1.1 to 1.3
+/// frame before the tier keeps its own frame in a stitch. Round WG1b, 48-d clustered rows: median ratio 1.1 to 1.3
 /// kept recall@10 within 0.025 of the tier's own graph (0.95 against 0.976), 2.0 within 0.06, and
-/// 3.5 lost 0.15 (0.83), the same as one graph over the rows, so such a tier keeps its own walk.
+/// 3.5 lost 0.15 (0.83), the same as one graph over the rows. A tier past the limit is not
+/// re-coded for scoring: it keeps its own codes and frame, and the stitched walk codes the query in
+/// that frame too (the codes in the hub's frame only find its bridges).
 pub(super) const MAX_REFRAME_COARSENING: f32 = 2.;
+/// The rotation every graph's codes use today (the seed of `RaBitQ`): codes of two graphs are only
+/// comparable, or translatable into one another's frame, when their rotations are the same.
+pub(super) const ROTATION_SEED: u64 = 42;
+/// A graph's rows coded in another graph's frame (see [`Codes::reframed`]).
+pub(super) struct Reframed {
+    pub codes: Codes,
+    /// How many times coarser (the median row's SQ8 scale) the rows became.
+    pub coarsening: f32,
+    /// Whether every row's squared norm is finite and within the Euclidean limit in the new frame.
+    pub in_range: bool,
+}
 pub struct Codes {
     pub dims: usize,
     pub values: Vec<i8>,
@@ -19,6 +32,8 @@ pub struct Codes {
     /// (distances do not change, but the codes' resolution follows the spread around the point,
     /// not the distance from the origin); empty for a cosine graph.
     pub center: Vec<f32>,
+    /// The seed of the rotation the rows were coded under (see [`ROTATION_SEED`]).
+    pub rotation_seed: u64,
     pub dot: fn(&[i8], &[i8]) -> i32,
 }
 /// The exact integer dot product of two equal-length `i8` slices of at most 4,096 elements (so no
@@ -125,6 +140,15 @@ pub(super) fn encode(row: &[f64]) -> (Vec<i8>, f32) {
             .collect(),
         scale as f32,
     )
+}
+/// [`encode`] into a slice of the same length, without allocating; returns the scale.
+pub(super) fn encode_into(row: &[f64], out: &mut [i8]) -> f32 {
+    let scale = row.iter().map(|x| x.abs()).fold(0f64, f64::max) / 127.;
+    let scale = scale.max(f64::MIN_POSITIVE);
+    for (o, x) in out.iter_mut().zip(row) {
+        *o = (x / scale).round().clamp(-127., 127.) as i8;
+    }
+    scale as f32
 }
 /// A nonfaulting L1 hint for the cache line holding `address`. It never dereferences a value.
 pub(super) fn prefetch_line(address: *const u8) {
@@ -239,7 +263,7 @@ impl Codes {
     }
     /// The query as the codes see it: rotated, and unit length for a cosine graph only.
     pub fn rotated_query(&self, q: &[f32]) -> crate::Result<Vec<f64>> {
-        let rotation = RaBitQ::new(q.len(), 42)?;
+        let rotation = RaBitQ::new(q.len(), self.rotation_seed)?;
         Ok(if self.euclidean() {
             let moved: Vec<f32> = q.iter().zip(&self.center).map(|(x, c)| x - c).collect();
             rotation.rotate(&moved)
@@ -247,85 +271,100 @@ impl Codes {
             rotation.rotate(&super::vectors::normalized(q))
         })
     }
-    /// These rows in the coordinate frame of a graph translated by `hub_center` instead of their
-    /// own (Euclidean graphs only): `None` when the frames are the same already (a cosine graph, or
-    /// equal centers). A stitched walk scores every tier against one query, so every tier's codes
-    /// must be in the hub's frame. Rotation is linear and the same for the same width, so a row's
-    /// code in the new frame is the old dequantized row plus the rotated shift of the centers,
-    /// coded again at its own scale; the half squared norm follows from the exact old one. Refuses
-    /// (`Err`) when the new frame would code the rows much more coarsely than their own did (the
-    /// median row's scale grows more than [`MAX_REFRAME_COARSENING`] times: tiers whose data lie far
-    /// from the hub's center keep their own walks), or when a squared norm leaves the f32 range.
-    pub(super) fn reframed(&self, hub_center: &[f32], dims: usize) -> crate::Result<Option<Codes>> {
-        if !self.euclidean() || self.center == hub_center {
+    /// These rows in the coordinate frame of the graph `hub` instead of their own (Euclidean graphs
+    /// only): `None` when the frames are the same already (a cosine graph, or equal centers). A
+    /// stitched walk scores every tier against one query, so a tier's codes must be in the hub's
+    /// frame, or be scored with the query in their own (see `Stitch`). Rotation is linear and the
+    /// same for the same width, so a row's code in the new frame is the old dequantized row plus
+    /// the rotated shift of the centers, coded again at its own scale; the half squared norm
+    /// follows from the exact old one. Refuses (`Err`) when the two graphs do not share one
+    /// rotation (the shift is only meaningful in one rotated space), and stops early with the
+    /// cancellation error when `cancelled` says so. Whether the new frame is good enough is the
+    /// caller's call: see [`Reframed`].
+    pub(super) fn reframed(
+        &self,
+        hub: &Codes,
+        dims: usize,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> crate::Result<Option<Reframed>> {
+        if !self.euclidean() || self.center == hub.center {
             return Ok(None);
         }
-        if hub_center.len() != self.center.len() {
+        if hub.center.len() != self.center.len() {
             return Err(crate::Error::InvalidInput("graphs do not match".into()));
+        }
+        if hub.rotation_seed != self.rotation_seed {
+            return Err(crate::Error::InvalidInput(
+                "graphs use different rotations".into(),
+            ));
         }
         let shift: Vec<f32> = self
             .center
             .iter()
-            .zip(hub_center)
+            .zip(&hub.center)
             .map(|(d, h)| d - h)
             .collect();
-        let shift = RaBitQ::new(dims, 42)?.rotate(&shift);
+        let shift = RaBitQ::new(dims, self.rotation_seed)?.rotate(&shift);
         let shift2: f64 = shift.iter().map(|x| x * x).sum();
         let width = self.dims;
-        let moved: Vec<(Vec<i8>, f32, f32, f32)> = self
-            .values
-            .par_chunks(width)
-            .zip(self.scales.par_iter().zip(self.energy.par_iter()))
-            .map(|(row, (&scale, &energy))| {
-                let (mut dot, mut y) = (0f64, vec![0f64; width]);
-                for ((out, &q), &s) in y.iter_mut().zip(row).zip(&shift) {
-                    let x = f64::from(q) * f64::from(scale);
-                    dot += x * s;
-                    *out = x + s;
-                }
-                let (values, new_scale) = encode(&y);
-                let norm2 = 2. * f64::from(energy) + 2. * dot + shift2;
-                (values, new_scale, (0.5 * norm2.max(0.)) as f32, scale)
-            })
-            .collect();
-        let mut ratios: Vec<f32> = moved
-            .iter()
-            .map(|m| m.1 / m.3.max(f32::MIN_POSITIVE))
-            .collect();
-        let mid = ratios.len() / 2;
-        if !ratios.is_empty()
-            && (ratios
-                .select_nth_unstable_by(mid, f32::total_cmp)
-                .1
-                .is_nan()
-                || ratios[mid] > MAX_REFRAME_COARSENING)
-        {
-            return Err(crate::Error::InvalidInput(
-                "tier lies too far from the hub's center to share its frame".into(),
-            ));
-        }
-        if moved
-            .iter()
-            .any(|m| !m.2.is_finite() || f64::from(m.2) * 2. > super::builder::EUCLIDEAN_NORM2_MAX)
-        {
-            return Err(crate::Error::InvalidInput(
-                "row too large to share the hub's frame".into(),
-            ));
-        }
+        let rows = self.scales.len();
         let mut codes = Codes {
             dims: width,
-            values: Vec::with_capacity(moved.len() * width),
-            scales: Vec::with_capacity(moved.len()),
-            energy: Vec::with_capacity(moved.len()),
-            center: hub_center.to_vec(),
+            values: vec![0; rows * width],
+            scales: vec![0.; rows],
+            energy: vec![0.; rows],
+            center: hub.center.clone(),
+            rotation_seed: hub.rotation_seed,
             dot: self.dot,
         };
-        for (values, scale, energy, _) in moved {
-            codes.values.extend(values);
-            codes.scales.push(scale);
-            codes.energy.push(energy);
-        }
-        Ok(Some(codes))
+        // The ratio of each row's new scale to its old one, for the median.
+        let mut ratios = vec![0f32; rows];
+        codes
+            .values
+            .par_chunks_mut(width)
+            .zip(codes.scales.par_iter_mut().zip(codes.energy.par_iter_mut()))
+            .zip(ratios.par_iter_mut())
+            .zip(self.values.par_chunks(width))
+            .zip(self.scales.par_iter().zip(self.energy.par_iter()))
+            .for_each_init(
+                || vec![0f64; width],
+                |y, ((((out, (new_scale, new_energy)), ratio), row), (&scale, &energy))| {
+                    if cancelled() {
+                        return;
+                    }
+                    let mut dot = 0f64;
+                    for ((v, &q), &s) in y.iter_mut().zip(row).zip(&shift) {
+                        let x = f64::from(q) * f64::from(scale);
+                        dot += x * s;
+                        *v = x + s;
+                    }
+                    *new_scale = encode_into(y, out);
+                    let norm2 = 2. * f64::from(energy) + 2. * dot + shift2;
+                    *new_energy = (0.5 * norm2.max(0.)) as f32;
+                    *ratio = *new_scale / scale.max(f32::MIN_POSITIVE);
+                },
+            );
+        super::check(cancelled)?;
+        let mid = ratios.len() / 2;
+        let coarsening = if ratios.is_empty() {
+            1.
+        } else {
+            let median = *ratios.select_nth_unstable_by(mid, f32::total_cmp).1;
+            if median.is_nan() {
+                f32::INFINITY
+            } else {
+                median
+            }
+        };
+        let in_range = codes
+            .energy
+            .iter()
+            .all(|e| e.is_finite() && f64::from(*e) * 2. <= super::builder::EUCLIDEAN_NORM2_MAX);
+        Ok(Some(Reframed {
+            codes,
+            coarsening,
+            in_range,
+        }))
     }
     /// A query's codes for the first-pass entry search: a Euclidean query is translated, and a
     /// cosine one is as given (the caller's row is already a unit vector).
@@ -334,7 +373,7 @@ impl Codes {
             encode(&self.rotated_query(q).unwrap())
         } else {
             // A cosine graph's rows and entry point are unit vectors already.
-            encode(&RaBitQ::new(q.len(), 42).unwrap().rotate(q))
+            encode(&RaBitQ::new(q.len(), self.rotation_seed).unwrap().rotate(q))
         }
     }
     /// The score of row `id` against a prepared query, ordered like its distance. A Euclidean score
@@ -369,6 +408,7 @@ mod tests {
             scales: vec![s],
             energy: Vec::new(),
             center: Vec::new(),
+            rotation_seed: ROTATION_SEED,
             dot: dot_kernel(),
         };
         let (code, s) = c.prepare(&q);
@@ -395,6 +435,7 @@ mod tests {
                 scales: (0..rows).map(|r| 0.001 + r as f32 * 0.0007).collect(),
                 energy: Vec::new(),
                 center: Vec::new(),
+                rotation_seed: ROTATION_SEED,
                 dot: dot_kernel(),
             };
             let ids: Vec<u32> = (0..rows as u32).rev().collect();

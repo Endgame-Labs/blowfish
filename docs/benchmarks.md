@@ -38756,3 +38756,12 @@ are byte-identical to main's again. Tests: the norm limit itself (rows of 1e16 p
 1e30 limit; rows just under it are served), i8 recall for both metrics, the stitched family above (fails with 0.05 to 0.19 without the re-code), and a tier
 at an offset of 100,000 being refused.
 
+
+## Round WG1c: far tiers keep their own frame, and a refused stitch is not retried
+
+Follow-ups to Round WG1b.
+
+- **Per-tier refusal.** WG1b refused the whole stitch when one delta's codes would coarsen more than 2 times in the hub's frame, so one far delta un-stitched every delta. Now only that delta is set apart. It keeps its own codes, and its re-coded copy in the hub's frame is used only to find its bridges and one-bit codes, then dropped. The walk codes the query in that delta's frame as well. A frame scores `d/2 - |q - c|/2` (half the squared distance, less half the query's squared distance to the frame's center), so the walk adds `|q - c|/2` back for every tier and compares true half squared distances. Shifting by the difference of two frames' constants was tried first, and it failed on a tier 100,000 units away: the sums sat near 1e11, where f32 cannot tell the near tier's rows apart (1 of 86 own rows found). With the constants added back, the same test finds at least 95 percent of both the near tier's rows and the far tier's. When no delta keeps its own frame, scores are unchanged.
+- **Refusals are remembered.** A stitch that fails for a reason that will not change (different rotations, a row past the norm limit in the hub's frame) is stored per member set (the hub and delta entries, held weakly), logged once at info, counted in `blowfish_warm_graph_stitch_refused_total`, and never rebuilt. A cancelled build is not a refusal and is retried.
+- **Peak estimate.** The re-coding wrote a `(Vec<i8>, f32, f32, f32)` per row and kept `ratios` and the final codes beside it. It now writes into the final flat arrays, and the estimate adds only the per-row ratio (4 bytes) and one f64 row per thread. `tests/graph_peak.rs` measures a Euclidean stitch at 256 dimensions: retained 1.15 MB against 2.37 MB reserved, peak 1.17 MB against a modeled 1.35 MB, which is within the test's 0.8 bound.
+- **Rotation guard.** `Codes` carries its rotation seed (`ROTATION_SEED`, 42), and re-coding refuses graphs whose seeds differ.
