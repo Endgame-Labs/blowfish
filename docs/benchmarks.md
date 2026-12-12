@@ -38935,3 +38935,65 @@ Measured again on the same example (200,000 rows, release, instructions in milli
 **Lessons.**
 - **`RoaringBitmap::is_disjoint` is slow.** My first dictionary scan skipped values whose rows missed the scope with `is_disjoint`; it cost 11 ms a query over 1,000 values (the matching itself took 90 microseconds), and made the dictionary path slower than verifying. Matching every value and intersecting the union with the scope once is far cheaper.
 - **Medians over a run that includes first-time work mislead.** The first dictionary use decodes it (70 M instructions at 10 distinct); an 8-query median mixed that with steady state. Steady state is the last six.
+
+
+## Round TS1: seeding the BM25 threshold from a conjunction pass (kill: a perfect seed would give 1.3 to 1.5 times server CPU, but a conjunction has `k` documents in almost no query that would use it; nothing ships)
+
+**Question (Neon).** Intersect the rarest terms' postings first, score those few documents exactly, and start the OR pass with that `k`th score as its floor. Does a high starting threshold make block-max skip enough to give 1.2 times on multi-term warm queries?
+
+**Setup.** The 1M MS MARCO fixture (`tmp/msmarco-1m-v021/`, 100 queries of `bench/scale/data/bm25-msmarco.json`, plain `text` BM25) served read-only from a local copy by a release build of main (v0.1.179), indexing off. Measured at `k` 10 and 100. A temporary patch (not kept) read a floor from a file when a query's `Floors` was created, which let a driver start the same query with any floor.
+
+**Step 1: the ceiling, using the true final `k`th score as the seed.** This is the best any seed can do (a real seed is at most the final `k`th score, and the pass that finds it costs time). Results were identical in every pair.
+
+| `k` | server instructions per query, plain | with the oracle floor | server cycles per query, plain | with the oracle floor |
+|---:|---:|---:|---:|---:|
+| 10 | 9.7 M | 6.6 M (1.46 times fewer) | 14.3 M | 10.8 M (1.3 times fewer) |
+
+Client p50 over HTTP (60 queries, 5 alternating pairs each, so it includes about 1 ms of request overhead): `k` 10, 2.28 to 1.98 ms (1.15 times); `k` 100, 3.82 to 3.28 ms (1.16 times). By query length at `k` 10, summed time ratios: 2 to 4 terms 1.00 to 1.05, 5 terms 1.32, 6 or more terms 1.43; at `k` 100: 4 terms 1.31, 6 or more 1.53. So the ramp-up is about 30 percent of the server's instructions (the profile gate of 15 percent passes), and nearly all of it is in the long queries.
+
+**Step 2: can a conjunction produce the seed?** For each query, a `ContainsAllTokens` filter on the same text with the same BM25 rank gives the top `k` of the documents holding every term, which is exactly what the AND pass would score. In the first 200 queries at `k` 10:
+
+| Query terms | Queries where the AND has at least `k` documents |
+|---:|---:|
+| 4 | 9 percent (a seed equal to the final `k`th score) |
+| 5 | 0 percent |
+| 6 | 0 percent |
+| 7 or more | 0 percent |
+
+At `k` 100, none of the 4-term or longer queries reach `k`. MS MARCO queries are questions, so most of their terms are common words and a document rarely holds all of them. The queries that do have `k` AND documents are the short ones, and those gain nothing from a perfect seed (1.00 to 1.05 times): the existing window order already raises the floor in the first few windows there. The 5-term and longer queries that would gain have an empty AND. A seed from "most terms" is a different search (it is roughly what descending window bounds already do), and I did not build it.
+
+**Verdict.** Killed at the profile and counting steps against the bar of 1.2 times p50 on multi-term queries: the ceiling is 1.15 times at p50 even with an impossible seed, and the real seed exists for about 2 percent of the multi-term queries. No code ships; the temporary patch is reverted. Not measured: BEIR NQ text (its queries are similar natural-language questions, so I expect the same), and cold. What would still pay: the ceiling says a faster floor ramp is worth up to 1.3 to 1.5 times CPU on 5-term and longer queries, so a different seed (the best few windows' exact top-`k` scored before the bounds pass finishes) is the next thing to try, not a conjunction.
+
+## Round IL1: interleaving several warm graph walks on one core does not pay (kill: 1.00 times at 1, 8, and 16 threads, identical results; nothing ships)
+
+**Question (Neon).** A walk is a chain of dependent random reads (adjacency, then visited word, then one-bit rows, then SQ8 rows). If one core advances 4 to 8 walks in turn, issuing a prefetch and switching to another walk instead of waiting (AMAC), do the stalls overlap, for at least 1.25 times throughput at 16 clients?
+
+**Measure first.** NQ 1,024-d cosine f16, ef 80, 30 candidates, 570 to 670 scores per query. The shared VM has no huge pages and a scalar x86 popcount, so its numbers only gate the idea. `perf stat -p` on the timed pass of an in-process loop over `candidates_with_norms` (200,000 rows):
+
+| Threads | Instructions per cycle |
+|---:|---:|
+| 1 | 0.73 to 0.80 |
+| 8 | 0.81 to 0.89 |
+
+The same walk on 8,000 rows (in cache) ran at 1.71 instructions per cycle and 7,000 q/s, against 1,900 to 2,400 q/s at 200,000 rows. On the m7gd.2xlarge (Graviton3, madvise huge pages, 1 thread, main's walk): 10,000 rows 10,768 q/s, 100,000 rows 5,519, 1,000,000 rows 3,657. So a walk is memory-bound by about 3 times, and there was room to win.
+
+**Prototype.** The walk became an explicit state machine (`Scratch::begin`, `step`, `run`, over a `Source` trait for the graph reads and scoring): select (prefetch the expanded node's adjacency and the likely next one's), adjacency (prefetch the visited words), visit (dedupe, prefetch the one-bit rows), Hamming (screen, prefetch the first rows), and score in chunks of `ahead` candidates (prefetch the next chunk), yielding after each. `HotGraph::walk` returned a resumable walk, and a driver advanced B walks round-robin, refilling a slot when its walk finished. Every walk keeps its own scratch, so each walk's scores, visits, and beam changes are the same sequence as before: the candidate digest over all 1,000-odd queries was identical between the single walk and every B tried (a check in the harness each run).
+
+**Results (identical digests in every run).**
+
+| Host | Threads | B=1 (the step walk) | B=2 | B=4 | B=8 | Main's closure walk |
+|---|---:|---:|---:|---:|---:|---:|
+| m7gd.2xlarge, 1M rows | 1 | 3,390 / 3,263 q/s | 3,343 / 3,450 | 3,340 / 3,331 | 3,192 / 3,178 | 3,538 / 3,601 |
+| m7gd.2xlarge, 1M rows | 8 | 26,001 / 26,260 | | 25,963 / 26,014 | | |
+| m7gd.2xlarge, 1M rows | 16 | 26,528 / 26,090 | | 26,615 / 26,767 | | 29,006 / 28,474 |
+| shared VM, 200K rows | 1 | about 2,400 | 2,130 | 2,000 to 2,250 | 1,700 to 2,000 | 2,650 |
+| shared VM, 200K rows | 8 | 21,200 to 22,900 | | 21,400 to 22,000 | | |
+| shared VM, 200K rows | 16 | 23,800 to 24,300 | | | 19,100 to 19,500 | |
+
+Pairs are two alternating passes (A then B, then B then A). Varying the prefetch chunk (3, 8, and 64 candidates) on the VM changed nothing beyond noise.
+
+**Verdict.** Interleaving gives 1.00 times at every thread count on Graviton3 (the host that matters), and the state machine itself costs about 8 percent against main's closure walk at 16 threads (26.5K against 28.7K q/s), so it is also slower as a replacement. Killed against the bar of 1.25 times; the low-concurrency latency check was moot because B=1 and B=4 are the same speed. Nothing ships and the prototype is reverted.
+
+**Why, as far as measured.** The walk already puts a whole hop's one-bit rows (about 45 neighbors) and the next three SQ8 rows in flight before it uses them, so the core's outstanding-miss capacity is mostly in use inside one walk. More walks add dependent-chain overlap that the core was not short of. The remaining 3 times between an in-cache and a 1M-row walk is likely line-fill and TLB throughput on about 16,000 cache lines per query (1,024-d rows are 16 lines each), not the latency of a chain. What would still change it, untried: fewer lines per query (the one-bit rows and SQ8 rows read from a smaller or more local layout, such as a 512-d prefix screen), not a better schedule. I did not take hardware counters on Graviton (no `perf` on the host), so the bound is inferred from the scaling, not counted.
+
+**Cost.** One m7gd.2xlarge on-demand for about 25 minutes (under $0.50), terminated, with its security group and key pair deleted; no instances or volumes tagged `Project=blowfish` remain.
