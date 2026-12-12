@@ -114,6 +114,7 @@ fn reservation(ordered: &Ordered, workers: usize, threads: usize) -> (u64, u64) 
         hub,
         total - hub,
         ordered[0].1.graph.dims(),
+        ordered[0].1.graph.euclidean(),
         workers,
         threads,
     )

@@ -234,3 +234,176 @@ fn huge_finite_components_never_overflow_into_nan() {
             .is_ok()
     );
 }
+
+#[test]
+fn the_norm_limit_itself_is_the_edge_between_declined_and_served_rows() {
+    // 1e16 per component is finite in f32 (the squared norm, 8e32, fits), and still over the
+    // 1e30 limit: the limit is what declines it, not an overflow.
+    let over = vec![vec![1.0e16f32; 8]];
+    assert!(over[0].iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() < f64::from(f32::MAX));
+    let mut b =
+        HotGraphBuilder::for_source(8, 1, Metric::EuclideanSquared, VectorType::F32).unwrap();
+    assert!(
+        b.append(&[0], &pack(&over, VectorType::F32), &|| false)
+            .is_err()
+    );
+    assert!(!HotGraph::accepts_query(true, &over[0]));
+    // Just under it (8 * 9e28 = 7.2e29) is served, and so is its query.
+    let under = vec![vec![3.0e14f32; 8]];
+    assert!(HotGraph::accepts_query(true, &under[0]));
+    let mut b =
+        HotGraphBuilder::for_source(8, 1, Metric::EuclideanSquared, VectorType::F32).unwrap();
+    assert!(
+        b.append(&[0], &pack(&under, VectorType::F32), &|| false)
+            .is_ok()
+    );
+}
+
+#[test]
+fn i8_rows_match_brute_force_for_both_metrics() {
+    let (n, dims) = (2000, 48);
+    for (metric, offset) in [
+        (Metric::EuclideanSquared, 40.),
+        (Metric::CosineDistance, 10.),
+    ] {
+        let whole = |rows: Vec<Vec<f32>>| -> Vec<Vec<f32>> {
+            rows.into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .map(|x| x.round().clamp(-127., 127.))
+                        .collect()
+                })
+                .collect()
+        };
+        let rows = whole(dataset(n, dims, offset));
+        let queries = whole(dataset(50, dims, offset))
+            .into_iter()
+            .map(|mut q| {
+                q[0] += 2.;
+                q
+            })
+            .collect::<Vec<_>>();
+        let graph = build(&rows, metric, VectorType::I8);
+        let (walk, scan) = recall(&graph, metric, VectorType::I8, &rows, &queries);
+        println!("{metric:?} i8: walk {walk:.4}, filtered scan {scan:.4}");
+        assert!(walk >= 0.97, "{metric:?} i8 walk recall {walk}");
+        assert!(scan >= 0.97, "{metric:?} i8 scan recall {scan}");
+    }
+}
+
+/// A stitched Euclidean family finds the new rows of its delta tiers as well as one graph over
+/// the same rows does, however far apart the tiers' own centers lie (each tier is translated by
+/// the first cluster it saw, and one walk must compare them all in one frame).
+#[test]
+fn stitched_euclidean_tiers_at_distant_offsets_recall_like_one_graph() {
+    // Offsets of 10 and -6 (about a spread of the data): far enough that each tier's center is
+    // its own, near enough that one frame still codes every tier well.
+    let off = 10.;
+    use super::Stitch;
+    let dims = 48;
+    let tiers: Vec<(Vec<Vec<f32>>, f32)> = vec![
+        (dataset(2500, dims, 0.), 0.),
+        (dataset(1200, dims, off), off),
+        (dataset(800, dims, -off * 0.6), -off * 0.6),
+    ];
+    // Distinct vectors per tier: perturb each tier's rows so none repeats another's.
+    let tiers: Vec<Vec<Vec<f32>>> = tiers
+        .into_iter()
+        .enumerate()
+        .map(|(t, (rows, _))| {
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    r.into_iter()
+                        .enumerate()
+                        .map(|(d, x)| x + ((i * 31 + d * 7 + t * 13) % 17) as f32 * 0.25)
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    let id = |t: usize, i: usize| (t * 100_000 + i) as u32;
+    let build_ids = |rows: &[Vec<f32>], ids: Vec<u32>| {
+        let mut b = HotGraphBuilder::for_source(
+            dims,
+            rows.len(),
+            Metric::EuclideanSquared,
+            VectorType::F32,
+        )
+        .unwrap();
+        b.append(&ids, &pack(rows, VectorType::F32), &|| false)
+            .unwrap();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| b.finish(&|| false))
+            .unwrap()
+    };
+    let graphs: Vec<HotGraph> = tiers
+        .iter()
+        .enumerate()
+        .map(|(t, rows)| build_ids(rows, (0..rows.len()).map(|i| id(t, i)).collect()))
+        .collect();
+    let all_rows: Vec<Vec<f32>> = tiers.iter().flatten().cloned().collect();
+    let all_ids: Vec<u32> = tiers
+        .iter()
+        .enumerate()
+        .flat_map(|(t, rows)| (0..rows.len()).map(move |i| id(t, i)))
+        .collect();
+    let single = build_ids(&all_rows, all_ids.clone());
+    let refs: Vec<&HotGraph> = graphs.iter().collect();
+    let (stitch, _) = Stitch::new(&refs, &|| false).unwrap();
+    let live = vec![None; refs.len()];
+    let mut stitch_scratch = stitch.scratch(&refs);
+    let mut single_scratch = single.scratch();
+    let (mut a, mut b, mut total, mut own) = (0, 0, 0, 0);
+    let mut single_scratch2 = graphs[1].scratch();
+    for t in 1..tiers.len() {
+        for i in (0..tiers[t].len()).step_by(tiers[t].len() / 40) {
+            let mut q = tiers[t][i].clone();
+            q[0] += 1.5;
+            let mut all: Vec<(f32, u32)> = all_rows
+                .iter()
+                .zip(&all_ids)
+                .map(|(r, id)| (Metric::EuclideanSquared.distance(&q, r).unwrap(), *id))
+                .collect();
+            all.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let truth: Vec<u32> = all.iter().take(10).map(|x| x.1).collect();
+            let (hits, _) = stitch
+                .candidates_with_norms(&refs, &q, 200, 10, &live, &mut stitch_scratch)
+                .unwrap();
+            a += hits.iter().filter(|h| truth.contains(&h.1)).count();
+            let (hits, _) = graphs[t]
+                .candidates(&q, 200, 10, None, &mut single_scratch2)
+                .unwrap();
+            own += hits.iter().filter(|h| truth.contains(h)).count();
+            let (hits, _) = single
+                .candidates(&q, 200, 10, None, &mut single_scratch)
+                .unwrap();
+            b += hits.iter().filter(|h| truth.contains(h)).count();
+            total += 10;
+        }
+    }
+    let (stitched, one) = (a as f64 / total as f64, b as f64 / total as f64);
+    println!(
+        "stitched {stitched:.4}, single graph {one:.4}, own tiers {:.4}",
+        own as f64 / total as f64
+    );
+    assert!(one >= 0.9, "the reference graph itself: {one}");
+    assert!(
+        stitched >= one - 0.01,
+        "stitched recall {stitched} against one graph's {one}"
+    );
+}
+
+#[test]
+fn a_tier_too_far_to_share_the_hubs_frame_is_not_stitched() {
+    use super::Stitch;
+    let dims = 32;
+    let hub_rows = dataset(1500, dims, 0.);
+    let far_rows = dataset(600, dims, 100_000.);
+    let hub = build(&hub_rows, Metric::EuclideanSquared, VectorType::F32);
+    let far = build(&far_rows, Metric::EuclideanSquared, VectorType::F32);
+    assert!(Stitch::new(&[&hub, &far], &|| false).is_err());
+}

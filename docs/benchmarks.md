@@ -38715,3 +38715,44 @@ debug suite here. Cosine f32 on SIFT is the weakest case (1.33 times in the stea
 nearly parallel, which cosine's unit-vector codes resolve poorly, and nobody would pick cosine for it.
 
 **Cleanup.** Instance terminated and verified, key pair and security group deleted, no bucket prefix written (the NQ rows were read from the fixture by a ranged get).
+
+## Round WG1b: one coordinate frame for stitched Euclidean graphs
+
+**The bug.** A Euclidean graph translates its rows and queries by the mean of the first cluster it reads, so each tier has its own center. The stitched
+walk scored a delta's rows with codes in the delta's frame against a query translated by the hub's center, built its bridges by walking the hub with a
+delta code, and screened with one-bit codes centered on the hub's mean. The error `(c_d - c_h) . (r - c_d)` differs by row, so scores did not compare
+across tiers. 48-d clustered rows, three tiers (hub 2,500 rows, deltas 1,200 and 800 rows at offsets 10 and -6, about a spread of the data), recall@10
+of the delta rows against brute force over every row:
+
+| Tier offsets | One graph over all rows | Each tier's own graph | Stitched before | Stitched after (median re-code ratio) |
+| --- | ---: | ---: | ---: | ---: |
+| 10 and -6 | 0.959 | 0.976 | 0.189 | 0.951 (1.1 to 1.3) |
+| 20 and -12 | 0.939 | 0.976 | 0.121 | 0.919 (1.4 to 2.0) |
+| 40 and -24 | 0.829 | 0.976 | 0.050 | 0.826 (2.2 to 3.5) |
+
+**The choice.** The stitch re-codes each delta's rows in the hub's frame when it is built (a derived, disposable copy: the delta's graph and codes are
+untouched), not the delta at build time, because tiers are built at different times and a hub can be replaced after a delta was built on its center.
+A delta's codes plus the rotated difference of the two centers (the rotation is linear, and the same for the same width) are coded again at the
+row's own scale, and the half squared norm follows from the exact old one. Rows in the hub's frame can be coded coarser than in their own, and the
+table shows the price: at a median scale ratio of 2, recall is 0.06 under the tier's own graph, and at 3.5 it is 0.15 under, exactly what one graph
+over the rows gets. So a tier whose median ratio is over 2 is not stitched (`Stitch::new` returns an error, and the plan keeps one walk per tier).
+Cosine has no center and is untouched.
+
+**SIFT1M, 900,000 rows indexed and 100,000 appended** (this VM, 8 threads at a load average of 9 to 11, so q/s is noisy to about 5 percent; shortlist
+of 30 per walk reranked exactly, beam 200; 9,824 truth rows in 10,000 queries come from the appended rows; harness `crates/bf-vector/examples/wg1b_stitch.rs`):
+
+| | recall@10, appended rows | recall@10, all | q/s |
+| --- | ---: | ---: | ---: |
+| Two walks (reference) | 0.9995 and 0.9992 | 0.9832 and 0.9827 | 5,816 to 6,306 |
+| Stitched, before | 0.9947 | 0.9849 | 9,005 to 9,020 |
+| Stitched, after | 0.9985 | 0.9845 | 8,005 to 9,515 |
+
+SIFT's first clusters are alike, so the mismatch cost only 0.005 here; the collapse needs tiers whose first clusters lie far apart. The median re-code
+ratio was under 2, so the tier was stitched. The single-tier path does not call the new code (a cosine or single-graph build is unchanged), and the
+two-walk rows show the same q/s before and after.
+
+**Also in this round.** The cosine entry point is no longer normalized a second time (`Codes::prepare` only translates a Euclidean query), so cosine codes
+are byte-identical to main's again. Tests: the norm limit itself (rows of 1e16 per component, squared norm 8e32 and finite in f32, are declined by the
+1e30 limit; rows just under it are served), i8 recall for both metrics, the stitched family above (fails with 0.05 to 0.19 without the re-code), and a tier
+at an offset of 100,000 being refused.
+

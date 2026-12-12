@@ -4,7 +4,8 @@
 //! nearest hub (base) nodes, and each of those hub nodes links back to it, up to a cap. One beam
 //! then walks the union (node ids `0..nb` are the hub's, then each delta's in turn), scores each
 //! node with its own tier's SQ8 codes (a row's code and scale are its own, so scores compare
-//! across tiers), and screens with one-bit codes centered on the hub's mean (the deltas' are
+//! across tiers; a Euclidean delta's codes are translated into the hub's frame first, see
+//! `frames`), and screens with one-bit codes centered on the hub's mean (the deltas' are
 //! recomputed on it and kept in one tail array; the hub's are never copied). Dead rows (shadowed
 //! by a later write, or deleted) stay traversable and are dropped from the shortlist at query
 //! time, so a write after the stitch needs no rebuild.
@@ -47,6 +48,11 @@ pub struct Stitch {
     /// Links from each delta node (all deltas in node order) to hub nodes, `bridges` each.
     down: Arc<Vec<u32>>,
     bridges: usize,
+    /// For a Euclidean stitch, each delta's rows coded in the hub's frame (translated by the hub's
+    /// center, not the delta's own), so one query is comparable with every tier: `None` for a delta
+    /// already in that frame and for every cosine delta. Derived from the delta's codes, so
+    /// [`Self::reuse`] shares it; a delta that would lose too much resolution there is not stitched.
+    frames: Vec<Option<Arc<quant::Codes>>>,
     /// The codes of the graphs this stitch was built over (the hub's first), held weakly: the
     /// identity of everything the bridges derive from, except the hub's links, which the hub's
     /// identity covers.
@@ -99,6 +105,7 @@ impl Stitch {
         Some(Self {
             starts: self.starts.clone(),
             tail: self.tail.clone(),
+            frames: self.frames.clone(),
             up_off: self.up_off.clone(),
             up: self.up.clone(),
             down: self.down.clone(),
@@ -107,6 +114,7 @@ impl Stitch {
         })
     }
     /// Join `graphs[1..]` to `graphs[0]`, the hub. `cancelled` is polled between blocks of work.
+    /// Fails for a Euclidean delta that cannot share the hub's coordinate frame (see `Codes::reframed`).
     pub fn new(
         graphs: &[&HotGraph],
         cancelled: &(impl Fn() -> bool + Sync),
@@ -141,11 +149,19 @@ impl Stitch {
         let nb = hub.len() as u32;
         let bridges = bridges.min(hub.len());
         let mean = binary::mean(&hub.codes, cancelled)?;
+        let frames = deltas
+            .iter()
+            .map(|d| {
+                super::check(cancelled)?;
+                Ok(d.codes.reframed(&hub.codes.center, hub.dims)?.map(Arc::new))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut tail = hub.bits.empty_like();
         let mut starts = Vec::with_capacity(deltas.len());
         let mut next = nb;
-        for delta in deltas {
-            tail.append(&binary::Bits::with_mean(&delta.codes, &mean, cancelled)?);
+        for (delta, frame) in deltas.iter().zip(&frames) {
+            let codes = frame.as_deref().unwrap_or(&delta.codes);
+            tail.append(&binary::Bits::with_mean(codes, &mean, cancelled)?);
             starts.push(next);
             next += delta.len() as u32;
         }
@@ -154,7 +170,8 @@ impl Stitch {
         // Each delta node walks the hub with its own code as the query.
         let mut down = vec![u32::MAX; delta_nodes * bridges];
         let mut at = 0usize;
-        for delta in deltas {
+        for (delta, frame) in deltas.iter().zip(&frames) {
+            let delta_codes = frame.as_deref().unwrap_or(&delta.codes);
             let part = &mut down[at * bridges..(at + delta.len()) * bridges];
             let tail = &tail;
             part.par_chunks_mut(bridges).enumerate().for_each_init(
@@ -163,8 +180,8 @@ impl Stitch {
                     if cancelled() {
                         return;
                     }
-                    let code = &delta.codes.values[d * dims..(d + 1) * dims];
-                    let scale = delta.codes.scales[d];
+                    let code = &delta_codes.values[d * dims..(d + 1) * dims];
+                    let scale = delta_codes.scales[d];
                     let signs = tail.row((at + d) as u32).to_vec();
                     let screen = Screen::new(&hub.bits, &signs);
                     let entry = hub
@@ -226,6 +243,7 @@ impl Stitch {
             Self {
                 starts,
                 tail: Some(Arc::new(tail)),
+                frames,
                 up_off: Arc::new(up_off),
                 up: Arc::new(up),
                 down: Arc::new(down),
@@ -242,19 +260,37 @@ impl Stitch {
     /// Bytes this stitch retains: the bridges and the deltas' one-bit codes.
     pub fn resident_bytes(&self) -> u64 {
         (self.tail.as_ref().map_or(0, |t| t.bytes())
+            + self
+                .frames
+                .iter()
+                .flatten()
+                .map(|c| c.values.capacity() + 4 * (c.scales.capacity() + c.energy.capacity()))
+                .sum::<usize>()
             + 4 * (self.starts.capacity()
                 + self.up_off.capacity()
                 + self.up.capacity()
                 + self.down.capacity())) as u64
     }
+    /// Bytes a Euclidean stitch holds for the deltas' codes in the hub's frame (the padded codes, a
+    /// scale, and a half squared norm a row); a cosine stitch holds none.
+    fn frame_bytes(delta: usize, dims: usize, euclidean: bool) -> usize {
+        if euclidean {
+            delta * (dims.next_power_of_two() + 8)
+        } else {
+            0
+        }
+    }
     /// Bytes [`Self::new`] retains for a hub of `hub` nodes and deltas of `delta` nodes in all, of
-    /// `dims` coordinates (the bridges and the deltas' one-bit codes, not the walk scratch).
-    pub fn estimate_bytes(hub: usize, delta: usize, dims: usize) -> u64 {
+    /// `dims` coordinates (the bridges, the deltas' one-bit codes, and for a Euclidean stitch the
+    /// deltas' codes in the hub's frame; not the walk scratch).
+    pub fn estimate_bytes(hub: usize, delta: usize, dims: usize, euclidean: bool) -> u64 {
         let bridges = BRIDGES.min(hub);
         let bits = dims.div_ceil(64) * 8;
         // Each hub node keeps at most UP_CAP links, and there are at most as many as bridges.
         let up = (delta * bridges).min(hub * UP_CAP);
-        (delta * bits + 4 * ((hub + 1) + up + delta * bridges + 8)) as u64
+        (delta * bits
+            + Self::frame_bytes(delta, dims, euclidean)
+            + 4 * ((hub + 1) + up + delta * bridges + 8)) as u64
     }
     /// What a stitch is charged: `(retained, peak)` bytes, each with the graph reservations' stated
     /// margin. Retained is the stitch and `workers` walk scratch arrays over the union; the peak
@@ -263,13 +299,18 @@ impl Stitch {
         hub: usize,
         delta: usize,
         dims: usize,
+        euclidean: bool,
         workers: usize,
         threads: usize,
     ) -> (u64, u64) {
-        let retained = Self::estimate_bytes(hub, delta, dims)
+        let retained = Self::estimate_bytes(hub, delta, dims, euclidean)
             + workers as u64 * Self::scratch_bytes(hub + delta)
             + (1 << 20);
-        let peak = retained + hub as u64 + threads as u64 * Self::scratch_bytes(hub);
+        // Re-framing holds the new codes twice for a moment (as computed, then joined).
+        let peak = retained
+            + hub as u64
+            + threads as u64 * Self::scratch_bytes(hub)
+            + Self::frame_bytes(delta, dims, euclidean) as u64;
         (HotGraph::with_margin(retained), HotGraph::with_margin(peak))
     }
     /// Reusable visitation state for a walk over `graphs`.
@@ -279,6 +320,13 @@ impl Stitch {
     /// Bytes of the visitation state a walk over `nodes` nodes retains.
     pub fn scratch_bytes(nodes: usize) -> u64 {
         (nodes.div_ceil(32) * 8) as u64
+    }
+    /// The codes the walk scores tier `t` with: its own, or in the hub's frame.
+    fn codes_of<'a>(&'a self, graphs: &'a [&HotGraph], t: usize) -> &'a quant::Codes {
+        match t.checked_sub(1).and_then(|d| self.frames[d].as_deref()) {
+            Some(frame) => frame,
+            None => &graphs[t].codes,
+        }
     }
     /// The tier of a node.
     fn tier_of(&self, nb: u32, id: u32) -> usize {
@@ -324,7 +372,8 @@ impl Stitch {
                 hub.codes.score(&code, scale, id)
             } else {
                 let t = self.tier_of(nb, id);
-                graphs[t].codes.score(&code, scale, id - self.starts[t - 1])
+                self.codes_of(graphs, t)
+                    .score(&code, scale, id - self.starts[t - 1])
             }
         };
         let mut entries = 0;
@@ -384,7 +433,7 @@ impl Stitch {
                     hub.codes.prefetch(id)
                 } else {
                     let t = self.tier_of(nb, id);
-                    graphs[t].codes.prefetch(id - self.starts[t - 1])
+                    self.codes_of(graphs, t).prefetch(id - self.starts[t - 1])
                 }
             },
             |_| {},
@@ -581,7 +630,7 @@ mod tests {
         let (base_rows, delta_rows) = (base_rows(), delta_rows());
         let (base, delta) = (graph(&base_rows, DIMS), graph(&delta_rows, DIMS));
         let stitch = stitched(&base, &[&delta]);
-        let estimate = Stitch::estimate_bytes(base.len(), delta.len(), DIMS);
+        let estimate = Stitch::estimate_bytes(base.len(), delta.len(), DIMS, false);
         assert!(
             stitch.resident_bytes() <= estimate,
             "{} > {estimate}",
