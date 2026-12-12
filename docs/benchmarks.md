@@ -38911,6 +38911,40 @@ At `k` 100, none of the 4-term or longer queries reach `k`. MS MARCO queries are
 
 **Verdict.** Killed at the profile and counting steps against the bar of 1.2 times p50 on multi-term queries: the ceiling is 1.15 times at p50 even with an impossible seed, and the real seed exists for about 2 percent of the multi-term queries. No code ships; the temporary patch is reverted. Not measured: BEIR NQ text (its queries are similar natural-language questions, so I expect the same), and cold. What would still pay: the ceiling says a faster floor ramp is worth up to 1.3 to 1.5 times CPU on 5-term and longer queries, so a different seed (the best few windows' exact top-`k` scored before the bounds pass finishes) is the next thing to try, not a conjunction.
 
+## Round IL1: interleaving several warm graph walks on one core does not pay (kill: 1.00 times at 1, 8, and 16 threads, identical results; nothing ships)
+
+**Question (Neon).** A walk is a chain of dependent random reads (adjacency, then visited word, then one-bit rows, then SQ8 rows). If one core advances 4 to 8 walks in turn, issuing a prefetch and switching to another walk instead of waiting (AMAC), do the stalls overlap, for at least 1.25 times throughput at 16 clients?
+
+**Measure first.** NQ 1,024-d cosine f16, ef 80, 30 candidates, 570 to 670 scores per query. The shared VM has no huge pages and a scalar x86 popcount, so its numbers only gate the idea. `perf stat -p` on the timed pass of an in-process loop over `candidates_with_norms` (200,000 rows):
+
+| Threads | Instructions per cycle |
+|---:|---:|
+| 1 | 0.73 to 0.80 |
+| 8 | 0.81 to 0.89 |
+
+The same walk on 8,000 rows (in cache) ran at 1.71 instructions per cycle and 7,000 q/s, against 1,900 to 2,400 q/s at 200,000 rows. On the m7gd.2xlarge (Graviton3, madvise huge pages, 1 thread, main's walk): 10,000 rows 10,768 q/s, 100,000 rows 5,519, 1,000,000 rows 3,657. So a walk is memory-bound by about 3 times, and there was room to win.
+
+**Prototype.** The walk became an explicit state machine (`Scratch::begin`, `step`, `run`, over a `Source` trait for the graph reads and scoring): select (prefetch the expanded node's adjacency and the likely next one's), adjacency (prefetch the visited words), visit (dedupe, prefetch the one-bit rows), Hamming (screen, prefetch the first rows), and score in chunks of `ahead` candidates (prefetch the next chunk), yielding after each. `HotGraph::walk` returned a resumable walk, and a driver advanced B walks round-robin, refilling a slot when its walk finished. Every walk keeps its own scratch, so each walk's scores, visits, and beam changes are the same sequence as before: the candidate digest over all 1,000-odd queries was identical between the single walk and every B tried (a check in the harness each run).
+
+**Results (identical digests in every run).**
+
+| Host | Threads | B=1 (the step walk) | B=2 | B=4 | B=8 | Main's closure walk |
+|---|---:|---:|---:|---:|---:|---:|
+| m7gd.2xlarge, 1M rows | 1 | 3,390 / 3,263 q/s | 3,343 / 3,450 | 3,340 / 3,331 | 3,192 / 3,178 | 3,538 / 3,601 |
+| m7gd.2xlarge, 1M rows | 8 | 26,001 / 26,260 | | 25,963 / 26,014 | | |
+| m7gd.2xlarge, 1M rows | 16 | 26,528 / 26,090 | | 26,615 / 26,767 | | 29,006 / 28,474 |
+| shared VM, 200K rows | 1 | about 2,400 | 2,130 | 2,000 to 2,250 | 1,700 to 2,000 | 2,650 |
+| shared VM, 200K rows | 8 | 21,200 to 22,900 | | 21,400 to 22,000 | | |
+| shared VM, 200K rows | 16 | 23,800 to 24,300 | | | 19,100 to 19,500 | |
+
+Pairs are two alternating passes (A then B, then B then A). Varying the prefetch chunk (3, 8, and 64 candidates) on the VM changed nothing beyond noise.
+
+**Verdict.** Interleaving gives 1.00 times at every thread count on Graviton3 (the host that matters), and the state machine itself costs about 8 percent against main's closure walk at 16 threads (26.5K against 28.7K q/s), so it is also slower as a replacement. Killed against the bar of 1.25 times; the low-concurrency latency check was moot because B=1 and B=4 are the same speed. Nothing ships and the prototype is reverted.
+
+**Why, as far as measured.** The walk already puts a whole hop's one-bit rows (about 45 neighbors) and the next three SQ8 rows in flight before it uses them, so the core's outstanding-miss capacity is mostly in use inside one walk. More walks add dependent-chain overlap that the core was not short of. The remaining 3 times between an in-cache and a 1M-row walk is likely line-fill and TLB throughput on about 16,000 cache lines per query (1,024-d rows are 16 lines each), not the latency of a chain. What would still change it, untried: fewer lines per query (the one-bit rows and SQ8 rows read from a smaller or more local layout, such as a 512-d prefix screen), not a better schedule. I did not take hardware counters on Graviton (no `perf` on the host), so the bound is inferred from the scaling, not counted.
+
+**Cost.** One m7gd.2xlarge on-demand for about 25 minutes (under $0.50), terminated, with its security group and key pair deleted; no instances or volumes tagged `Project=blowfish` remain.
+
 ## Round TW5: keep the shared tail healthy (ships: 1.9 times under cache pressure; one-pass term lookup killed)
 
 **Verdict.** The repair ships; the one-pass term lookup does not. TW4's shared `PreparedTail` held `Weak` rows, so an evicted analysis left a dead slot that every later query paid for with a cache lookup (and, when the cache lacked the row, an analysis that it also admitted, evicting rows the tail held alive). Nothing ever put a fresh `Weak` back. Same-content replaces were worse: `imbl`'s diff compares values, so an upsert of identical content yields no diff item, and the old row's slot kept a pointer that no longer matched.
@@ -38940,3 +38974,4 @@ Live (`tw2_live`, 150,000 rows preloaded, 20 s of 1,000-row appends, 4 clients, 
 ### One pass over a row's terms for all query terms (killed)
 
 `DocumentTerms::frequency` binary-searches each query term separately. I tried a forward pass in `PreparedQuery::score` (each search starts where the previous term ended, since the query terms come from a sorted map; the additions kept the query's order, so the score was bit-identical, and a test compared it with the reference scorer). On 100,000 rows of 90 tokens drawn from the benchmark's 4,000-word skew, four terms, `perf stat` over the whole run gave 14.05 G instructions against 14.09 G (0.3 percent fewer, and the build of the rows is most of both), and 5 timed rounds were level within noise (23.8 against 23.4 ms and 48.3 against 47.6 ms per 100,000 rows). A row's few dozen terms make each search about six comparisons, and what the scorer waits for is the memory of the term bytes, which a forward pass does not touch less. Reverted; nothing ships from it.
+
