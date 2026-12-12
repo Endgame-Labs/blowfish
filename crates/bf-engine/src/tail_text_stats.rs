@@ -219,13 +219,21 @@ impl TailTextStats {
             let slot = self.slot();
             (slot.rows.clone(), slot.epoch)
         };
-        let tail = match base {
+        let mut tail = match base {
             Some(base) if base.docs.ptr_eq(docs) && base.tail.key() == analyzer.key() => {
-                return base.tail;
+                if !base.tail.wants_repair() {
+                    return base.tail;
+                }
+                base.tail
             }
             Some(base) => Arc::new(analyzer.extend(&base.tail, &base.docs, docs)),
             None => Arc::new(analyzer.gather(docs)),
         };
+        // Dead slots (evicted analyses) and stale ones (a same-content replace) only ever cost
+        // the readers; once they have paid for it, make the slots good for everyone after.
+        if tail.wants_repair() {
+            tail = Arc::new(analyzer.repair(&tail, docs));
+        }
         let mut slot = self.slot();
         if slot.epoch == epoch {
             slot.rows = Some(Rows {
@@ -321,7 +329,7 @@ fn walk(
     stats: &mut NamespaceStats,
 ) {
     for (index, doc) in docs.values().enumerate() {
-        let analysis = rows.get(index, doc).unwrap_or_else(|| analyzer.tail(doc));
+        let analysis = analyzer.tail_in(rows, index, doc);
         for (name, document) in &analysis.fields {
             let field = stats.text.entry(name.clone()).or_default();
             field.documents += 1;

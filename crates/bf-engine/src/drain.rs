@@ -67,6 +67,10 @@ const CEILING_PERCENT: u64 = 80;
 /// tail), rounded up to 4. The per-namespace BM25 document-frequency map (`tail_text_stats`)
 /// adds about 0.09 logical bytes per tail byte on NQ passages (13.9 MB on 153.6 MB), so 3.4 grows
 /// to about 3.5, inside the rounding.
+/// The shared prepared tail (`text_tail::PreparedTail`) adds 8 bytes a row for its slot, and 48 more
+/// for the allocation a slot keeps after its analysis is evicted (the `Arc` header and the struct):
+/// at most 56 bytes a row, or 16.8 MB at 300,000 rows (0.11 logical bytes per tail byte on NQ
+/// passages, 2.7 percent of the 4 times allowed). Repairs bound it by making dead slots good again.
 const TAIL_AMPLIFICATION: u64 = 4;
 /// Tails reported by namespaces that have not written or flushed for this long are forgotten.
 const TAIL_TTL: Duration = Duration::from_secs(60);

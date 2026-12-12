@@ -38910,3 +38910,33 @@ Client p50 over HTTP (60 queries, 5 alternating pairs each, so it includes about
 At `k` 100, none of the 4-term or longer queries reach `k`. MS MARCO queries are questions, so most of their terms are common words and a document rarely holds all of them. The queries that do have `k` AND documents are the short ones, and those gain nothing from a perfect seed (1.00 to 1.05 times): the existing window order already raises the floor in the first few windows there. The 5-term and longer queries that would gain have an empty AND. A seed from "most terms" is a different search (it is roughly what descending window bounds already do), and I did not build it.
 
 **Verdict.** Killed at the profile and counting steps against the bar of 1.2 times p50 on multi-term queries: the ceiling is 1.15 times at p50 even with an impossible seed, and the real seed exists for about 2 percent of the multi-term queries. No code ships; the temporary patch is reverted. Not measured: BEIR NQ text (its queries are similar natural-language questions, so I expect the same), and cold. What would still pay: the ceiling says a faster floor ramp is worth up to 1.3 to 1.5 times CPU on 5-term and longer queries, so a different seed (the best few windows' exact top-`k` scored before the bounds pass finishes) is the next thing to try, not a conjunction.
+
+## Round TW5: keep the shared tail healthy (ships: 1.9 times under cache pressure; one-pass term lookup killed)
+
+**Verdict.** The repair ships; the one-pass term lookup does not. TW4's shared `PreparedTail` held `Weak` rows, so an evicted analysis left a dead slot that every later query paid for with a cache lookup (and, when the cache lacked the row, an analysis that it also admitted, evicting rows the tail held alive). Nothing ever put a fresh `Weak` back. Same-content replaces were worse: `imbl`'s diff compares values, so an upsert of identical content yields no diff item, and the old row's slot kept a pointer that no longer matched.
+
+**Design.**
+- Readers count their misses on the shared tail (a relaxed atomic add, on the miss path only). Nothing else changes for a reader that hits; no lock and no slot write, so readers never wait.
+- A miss no longer admits the row to the analysis cache. A reader takes the cache's answer if it has one, and analyzes for itself otherwise. Admitting it evicted a row some slot held alive, so a cache with room for half of the rows made every row miss on every query.
+- When the misses since the slots were last good reach a thirty-second of the rows (the cost of a repair, one serial walk with a pointer check per row, against a cache lookup per miss), the next `TailTextStats::prepared` builds a repaired copy: it checks every slot against its row (dead or stale), analyzes and admits only those rows, and shares the rest. The copy is stored like an extended tail; readers of the old one are untouched. `extend` carries the miss count forward, since it copies dead slots forward.
+- A repair that does not stick backs off. It first admits a probe of one wait's worth of rows and judges it by how many more slots are good afterwards (the cache may have evicted good ones to make room); if fewer than half of the probe stuck, it stops, and the next repair waits 8 times as many misses. A tail the cache cannot hold pays for a vanishing number of repairs. Constants derive from the row count (`len / 32`, probe equal to one wait, half, 8 times); no setting.
+- Dead-slot overhead: a dead slot keeps the `Arc` allocation (48 bytes) and its 8-byte slot, up to 16.8 MB at 300,000 rows, noted beside `TAIL_AMPLIFICATION` (2.7 percent of the 4 times it allows).
+
+**Tests** (debug): repair of a fully evicted tail and of 30 identical replaces; the miss counter drives one repair through `prepared`; a repair the cache cannot hold backs off at 8 times each level and still serves right rows; 24 rounds of shrink to 3 rows, drain to nothing, and mid-map churn, at cache budgets of 64 MB, 16 KB, and 0, with every slot checked against the cache's analysis; a schema change; six tasks extending and clearing concurrently under a tiny cache. The TW4 randomized test and the reference tests pass unchanged.
+
+### Results (release, local, `memory://`, shared 8-vCPU VM at load average 5 to 12; base is main at `054f9570`; alternating pairs)
+
+Static 300,000-row tail (`tw1_ceiling`, four terms) with an analysis cache holding half of the tail's analyses (`TW5_PRESSURE=1`, 749 MB of analyses, 375 MB of cache), four pairs:
+
+| Readers | Base ms (median of four) | Branch ms | Ratio |
+|---|---:|---:|---:|
+| 1 | 714 (674 to 731) | 380 (358 to 445) | **1.9 times** (bar 1.3) |
+| 4, per batch | 2,895 (2,750 to 3,023) | 1,487 (1,477 to 1,702) | **1.95 times** |
+
+Without pressure (cache holds everything), three pairs: one reader 60 to 55 ms, four readers 242 to 238 ms per batch (level; the gather timing in the same test is noise at this scale).
+
+Live (`tw2_live`, 150,000 rows preloaded, 20 s of 1,000-row appends, 4 clients, no pressure), five pairs: p50 base 175.6, 156.5, 139.8, 126.3, 184.8 ms (median 156.5); branch 157.1, 112.0, 140.2, 130.1, 198.4 (median 140.2); p90 median 365 to 357 ms. Peak RSS median 1,130 to 1,160 MB (+2.6 percent; bar 5). Scores are identical: nothing about scoring changed, and the tests above compare every slot's analysis.
+
+### One pass over a row's terms for all query terms (killed)
+
+`DocumentTerms::frequency` binary-searches each query term separately. I tried a forward pass in `PreparedQuery::score` (each search starts where the previous term ended, since the query terms come from a sorted map; the additions kept the query's order, so the score was bit-identical, and a test compared it with the reference scorer). On 100,000 rows of 90 tokens drawn from the benchmark's 4,000-word skew, four terms, `perf stat` over the whole run gave 14.05 G instructions against 14.09 G (0.3 percent fewer, and the build of the rows is most of both), and 5 timed rounds were level within noise (23.8 against 23.4 ms and 48.3 against 47.6 ms per 100,000 rows). A row's few dozen terms make each search about six comparisons, and what the scorer waits for is the memory of the term bytes, which a forward pass does not touch less. Reverted; nothing ships from it.
