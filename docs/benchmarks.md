@@ -38997,3 +38997,33 @@ Pairs are two alternating passes (A then B, then B then A). Varying the prefetch
 **Why, as far as measured.** The walk already puts a whole hop's one-bit rows (about 45 neighbors) and the next three SQ8 rows in flight before it uses them, so the core's outstanding-miss capacity is mostly in use inside one walk. More walks add dependent-chain overlap that the core was not short of. The remaining 3 times between an in-cache and a 1M-row walk is likely line-fill and TLB throughput on about 16,000 cache lines per query (1,024-d rows are 16 lines each), not the latency of a chain. What would still change it, untried: fewer lines per query (the one-bit rows and SQ8 rows read from a smaller or more local layout, such as a 512-d prefix screen), not a better schedule. I did not take hardware counters on Graviton (no `perf` on the host), so the bound is inferred from the scaling, not counted.
 
 **Cost.** One m7gd.2xlarge on-demand for about 25 minutes (under $0.50), terminated, with its security group and key pair deleted; no instances or volumes tagged `Project=blowfish` remain.
+
+## Round SQ4: block scales for the warm graph's SQ8 codes do not pay (kill: the codes already order the rows perfectly at 20 candidates; nothing ships)
+
+**Hypothesis.** One SQ8 scale per row lets one large rotated coordinate set the precision for all of them, so giving each block of a row its own scale (1, 2, 4, 8, and up to 32 blocks) should cut the quantization error, put the walk's ordering nearer to exact, and let the calibrator pick a smaller `ef`.
+
+**Method (offline, this VM, no server; the harness was a temporary ignored test in `bf-vector` and is not kept).** The production rotation (signed Hadamard, seed 42) and the production row coding (Euclidean rows translated by the mean; cosine rows unit length; each block coded at `max |x| / 127`, the same as `encode`), with the query coded the same way. A row's score is the sum over blocks of the integer block dot times both blocks' scales; a Euclidean score adds the exact half squared norm. Every row is scored against 150 to 200 queries, and the score is compared with the exact score. Blocks of 128 coordinates and wider divide the row evenly in both datasets; the block count is the only knob.
+
+- **SIFT1M** (128-d Euclidean, all 1,000,000 rows, 200 queries), and **NQ** (1,024-d cosine, the first 500,000 rows of the f16 fixture, 150 queries, exact top 10 computed over those rows).
+- Reported: the RMS error of the score divided by the spread of the scores over the rows, and the share of the exact top 10 found in the codes' best K rows, for K from 10 to 160.
+
+**Results.**
+
+| Dataset | Blocks (width) | Score error / spread | Top 10 in best 10 | Best 20, 40, 80, or 160 |
+|---|---|---:|---:|---:|
+| SIFT1M | 1 (128) | 0.00244 | 0.9705 | 1.0000 |
+| SIFT1M | 2 (64) | 0.00218 | 0.9745 | 1.0000 |
+| SIFT1M | 4 (32) | 0.00192 | 0.9785 | 1.0000 |
+| SIFT1M | 8 (16) | 0.00166 | 0.9815 | 1.0000 |
+| NQ 500K | 1 (1,024) | 0.01225 | 0.9767 | 1.0000 |
+| NQ 500K | 2 (512) | 0.01145 | 0.9767 | 1.0000 |
+| NQ 500K | 4 (256) | 0.01084 | 0.9760 | 1.0000 |
+| NQ 500K | 8 (128) | 0.01003 | 0.9773 | 1.0000 |
+| NQ 500K | 16 (64) | 0.00924 | 0.9793 | 1.0000 |
+| NQ 500K | 32 (32) | 0.00834 | 0.9840 | 1.0000 |
+
+**Verdict.** The hypothesis is half right: blocks do cut the error, by 32 percent at 8 blocks on SIFT and 18 percent at 8 blocks on NQ (32 percent at 32 blocks), a bit less than on SIFT as the rotation spreads 1,024-d rows well. But it buys no recall that the serving path can use. With one scale per row, the codes' best 20 rows already hold all of the exact top 10 in every query on both datasets, and the walk always keeps at least that many candidates (the calibrated `ef` is far above 20: 511 on SIFT) and reranks them exactly. The only gain is inside the top 10 itself (up to +0.011 on SIFT at 8 blocks, +0.007 on NQ at 32 blocks), which the exact rerank reorders anyway. The bar for continuing was a recall gain of 0.003 at fixed `ef`; the gain at any list of 20 or more is 0.000 on both datasets, so I stopped before touching the codes, the stitched frame, the one-bit screen, or the calibrator. A block-scaled score would also cost more per row (one integer dot and one multiply per block, where the walk now does one `SDOT` pass and one multiply) and add scales to each row's memory, against nothing to win.
+
+**What this says about the walk's recall.** The `ef` the calibrator needs is set by the graph's connectivity (how many hops reach the true neighbors), not by the codes' precision: exhaustive ordering with 8-bit codes is already exact at 20 candidates. Better codes cannot lower `ef`; only a better graph (degree, pruning, entry points) can.
+
+**Caveat.** This measures the codes' ordering over all rows, not a walk with noisy scores steering it. A walk meets the noise only through which neighbors it expands, and at a code error of 0.2 to 1.2 percent of the score spread (and a gain of 0.000 at 20 candidates) I judged the walk-level gain too small to be worth building a block-scaled graph to measure. Not run on EC2: nothing needed a measurement host.
