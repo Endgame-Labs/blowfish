@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A stitched Euclidean walk now treats each far tier on its own instead of giving up on all of them. A delta whose rows the hub's frame would code more than 2 times coarser keeps its own codes at full resolution, and the walk codes the query in that frame too and adds each frame's half squared distance to the center back, so every tier is on the scale of the true half squared distance; the other deltas share the hub's frame as before (before, one far delta un-stitched every delta). A stitch that cannot be built at all (graphs under different rotations, or rows past the norm limit in the hub's frame) is remembered per member set, logged once at info, counted in `blowfish_warm_graph_stitch_refused_total`, and never retried (before, it was rebuilt every 20 s, re-reserving memory and re-coding every row, only to fail the same way). The re-coding writes straight into its final arrays, with no allocation per row, and the memory estimate for its peak now matches a measured Euclidean build (a new test). Re-coding refuses graphs whose rotation seeds differ, so a future per-graph seed cannot corrupt scores silently, and it stops when the build is cancelled. Cosine, and Euclidean tiers that share the hub's frame, are unchanged. No setting. Round WG1c in [docs/benchmarks.md](docs/benchmarks.md).
+- A stitch or one-bit build that was cancelled for a moment can no longer be installed with skipped rows. The build workers skipped rows while the cancel flag was up, and the final check read the flag again, so memory pressure that passed in between let a stitch with zero rows through (a zero row scores as if on the hub's centre, and zero ratios pulled a far tier into the hub's frame). The first cancel is now latched, in the re-coding, the mean, the one-bit codes, and the bridge loop, and the build errs as interrupted and is retried. A refused tier set is also checked before `schedule` spawns a task for it, the query rotation of an own-frame tier is built once per stitch instead of per query, and the refusal tests now check what their comments say. Round WG1d.
+
 ## [0.1.179] - 2026-12-12
 
 ### Changed

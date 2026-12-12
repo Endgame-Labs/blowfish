@@ -4277,6 +4277,136 @@ async fn stitching_fixture() -> Stitching {
     fixture
 }
 
+/// A plan whose stitch was refused is remembered: it is not built again (the same set of graphs
+/// gives the same refusal), and a plan with a replaced member is not the refused one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_stitch_is_remembered_and_never_rebuilt() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    hold_stitching(&f.e);
+    let ordered = f.ordered();
+    assert!(!stitched::refused_for_test(&ordered));
+    stitched::refuse_for_test(&ordered);
+    assert!(stitched::refused_for_test(&ordered));
+    assert!(
+        !stitched::ensure(&f.e, &ordered, None).await,
+        "a refused plan is not built"
+    );
+    assert!(stitched::find(&ordered).is_none());
+    // The same set in another order is the same plan: `ordered` sorts by size (the hub first).
+    let other = stitched::ordered(vec![f.delta.clone(), f.base.clone()]);
+    assert!(stitched::refused_for_test(&other));
+}
+
+/// A plan with a replaced member is not the refused one, and `schedule` spawns nothing for a
+/// refused plan (it would take the stitching lock every retry for nothing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_member_no_longer_matches_a_refusal_and_schedule_skips_it() {
+    let _exclusive = ADMISSION_GATE.write().await;
+    let f = stitching_fixture().await;
+    let ordered = f.ordered();
+    stitched::refuse_for_test(&ordered);
+    let (state, _) =
+        f.e.snapshot("hot", &bf_types::Consistency::Strong)
+            .await
+            .unwrap();
+    let replacement = Arc::new(admitted_entry(&f.e, &state.ann_tiers["vector"][1]).await);
+    let replaced = stitched::ordered(vec![f.base.clone(), replacement]);
+    assert!(!stitched::refused_for_test(&replaced));
+    // A refused plan leaves no retry mark: nothing was spawned.
+    stitched::schedule(&f.e, "hot", vec![f.base.clone(), f.delta.clone()]);
+    assert!(
+        f.e.0
+            .hot_graph
+            .stitch_next
+            .lock()
+            .unwrap()
+            .get("hot")
+            .is_none()
+    );
+}
+
+/// A hard failure is remembered and counted once; a cancelled build is neither.
+#[test]
+fn only_a_hard_stitch_failure_is_remembered_and_counted() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct Count(Arc<AtomicU64>);
+    impl metrics::CounterFn for Count {
+        fn increment(&self, n: u64) {
+            self.0.fetch_add(n, Ordering::Relaxed);
+        }
+        fn absolute(&self, n: u64) {
+            self.0.store(n, Ordering::Relaxed);
+        }
+    }
+    struct Rec(Arc<AtomicU64>);
+    impl metrics::Recorder for Rec {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            if key.name() == "blowfish_warm_graph_stitch_refused_total" {
+                metrics::Counter::from_arc(Arc::new(Count(self.0.clone())))
+            } else {
+                metrics::Counter::noop()
+            }
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let f = rt.block_on(async {
+        let _exclusive = ADMISSION_GATE.write().await;
+        stitching_fixture().await
+    });
+    let ordered = f.ordered();
+    let count = Arc::new(AtomicU64::new(0));
+    metrics::with_local_recorder(&Rec(count.clone()), || {
+        let interrupted = bf_vector::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "cancelled",
+        ));
+        stitched::record_failure_for_test(&ordered, &interrupted);
+        assert!(!stitched::refused_for_test(&ordered));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let hard = bf_vector::Error::InvalidInput("graphs do not match".into());
+        stitched::record_failure_for_test(&ordered, &hard);
+        assert!(stitched::refused_for_test(&ordered));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    });
+    rt.block_on(cleanup_stitching(f));
+}
+
 /// Round G50: a plan of a base and a delta walks as one once it is stitched, answers like exact
 /// search, and the typed and general paths still write the same bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

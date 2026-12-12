@@ -18,7 +18,7 @@ use super::{
     navigation::{MAX_LINKS, Scratch, Screen},
     quant,
 };
-use crate::{CosineNorm, Error, Result, RoaringBitmap};
+use crate::{CosineNorm, Error, Result, RoaringBitmap, rabitq::RaBitQ};
 use rayon::prelude::*;
 use std::sync::{Arc, Weak};
 
@@ -51,8 +51,17 @@ pub struct Stitch {
     /// For a Euclidean stitch, each delta's rows coded in the hub's frame (translated by the hub's
     /// center, not the delta's own), so one query is comparable with every tier: `None` for a delta
     /// already in that frame and for every cosine delta. Derived from the delta's codes, so
-    /// [`Self::reuse`] shares it; a delta that would lose too much resolution there is not stitched.
+    /// [`Self::reuse`] shares it; a delta that would lose too much resolution there is `None` here and
+    /// listed in `own_frame`.
     frames: Vec<Option<Arc<quant::Codes>>>,
+    /// For a Euclidean stitch, the deltas that keep their own frame (and their own codes' full
+    /// resolution) because the hub's would code them too coarsely: the walk codes the query in
+    /// their frame too, and adds the difference of the two frames' constant to their scores.
+    /// Their bridges were found with codes in the hub's frame, dropped after.
+    own_frame: Vec<bool>,
+    /// The rotation every own-frame tier's query is coded with (the tiers share the hub's seed and
+    /// width), built once with the stitch instead of per query. `None` when no tier keeps its frame.
+    rotation: Option<Arc<RaBitQ>>,
     /// The codes of the graphs this stitch was built over (the hub's first), held weakly: the
     /// identity of everything the bridges derive from, except the hub's links, which the hub's
     /// identity covers.
@@ -68,6 +77,11 @@ pub struct StitchStats {
     pub up_links: usize,
     /// Wall seconds the build took.
     pub seconds: f64,
+    /// Euclidean deltas that keep their own frame, scored with a second query code, because the
+    /// hub's frame would code them more than `MAX_REFRAME_COARSENING` times coarser.
+    pub own_frame_deltas: usize,
+    /// The largest median coarsening a delta's rows met in the hub's frame (1 when none moved).
+    pub max_coarsening: f32,
 }
 
 impl Stitch {
@@ -106,6 +120,8 @@ impl Stitch {
             starts: self.starts.clone(),
             tail: self.tail.clone(),
             frames: self.frames.clone(),
+            own_frame: self.own_frame.clone(),
+            rotation: self.rotation.clone(),
             up_off: self.up_off.clone(),
             up: self.up.clone(),
             down: self.down.clone(),
@@ -114,7 +130,14 @@ impl Stitch {
         })
     }
     /// Join `graphs[1..]` to `graphs[0]`, the hub. `cancelled` is polled between blocks of work.
-    /// Fails for a Euclidean delta that cannot share the hub's coordinate frame (see `Codes::reframed`).
+    /// A Euclidean delta whose rows the hub's coordinate frame would code more than
+    /// `MAX_REFRAME_COARSENING` times coarser keeps its own frame (and its own walk's resolution);
+    /// the rest share the hub's. Fails (`InvalidInput`) for graphs that cannot be joined at all:
+    /// other rotations, or no match in dimensions; or, rarely, a delta that is not coarsened
+    /// enough to keep its own frame yet has a row past the Euclidean norm limit in the hub's frame
+    /// (a delta that would be coarsened that much is kept in its own frame first, which is safe).
+    /// A cancelled build, even one cancelled only briefly while rows were skipped, is an `Io`
+    /// error of kind `Interrupted`, never an installed stitch.
     pub fn new(
         graphs: &[&HotGraph],
         cancelled: &(impl Fn() -> bool + Sync),
@@ -149,13 +172,36 @@ impl Stitch {
         let nb = hub.len() as u32;
         let bridges = bridges.min(hub.len());
         let mean = binary::mean(&hub.codes, cancelled)?;
-        let frames = deltas
-            .iter()
-            .map(|d| {
-                super::check(cancelled)?;
-                Ok(d.codes.reframed(&hub.codes.center, hub.dims)?.map(Arc::new))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut stats = StitchStats {
+            max_coarsening: 1.,
+            ..StitchStats::default()
+        };
+        // `frames` holds each delta's rows in the hub's frame while the bridges are made; a delta
+        // that keeps its own frame has them only until then.
+        let mut own_frame = Vec::with_capacity(deltas.len());
+        let mut frames = Vec::with_capacity(deltas.len());
+        for d in deltas {
+            super::check(cancelled)?;
+            let (frame, own) = match d.codes.reframed(&hub.codes, hub.dims, cancelled)? {
+                None => (None, false),
+                Some(r) if r.coarsening > quant::MAX_REFRAME_COARSENING => {
+                    stats.max_coarsening = stats.max_coarsening.max(r.coarsening);
+                    stats.own_frame_deltas += 1;
+                    (Some(Arc::new(r.codes)), true)
+                }
+                Some(r) if !r.in_range => {
+                    return Err(Error::InvalidInput(
+                        "row too large to share the hub's frame".into(),
+                    ));
+                }
+                Some(r) => {
+                    stats.max_coarsening = stats.max_coarsening.max(r.coarsening);
+                    (Some(Arc::new(r.codes)), false)
+                }
+            };
+            frames.push(frame);
+            own_frame.push(own);
+        }
         let mut tail = hub.bits.empty_like();
         let mut starts = Vec::with_capacity(deltas.len());
         let mut next = nb;
@@ -166,10 +212,12 @@ impl Stitch {
             next += delta.len() as u32;
         }
         let dims = hub.codes.dims;
+        let any_own = own_frame.iter().any(|&own| own);
         let delta_nodes = total - hub.len();
         // Each delta node walks the hub with its own code as the query.
         let mut down = vec![u32::MAX; delta_nodes * bridges];
         let mut at = 0usize;
+        let latch = super::Latch::new();
         for (delta, frame) in deltas.iter().zip(&frames) {
             let delta_codes = frame.as_deref().unwrap_or(&delta.codes);
             let part = &mut down[at * bridges..(at + delta.len()) * bridges];
@@ -177,7 +225,7 @@ impl Stitch {
             part.par_chunks_mut(bridges).enumerate().for_each_init(
                 || Scratch::new(hub.len()),
                 |scratch, (d, out)| {
-                    if cancelled() {
+                    if latch.poll(cancelled) {
                         return;
                     }
                     let code = &delta_codes.values[d * dims..(d + 1) * dims];
@@ -207,7 +255,7 @@ impl Stitch {
             );
             at += delta.len();
         }
-        super::check(cancelled)?;
+        latch.check(cancelled)?;
         // The hub's links back, in a compressed layout: count (capped), then fill in node order.
         let mut up_off = vec![0u32; hub.len() + 1];
         for &b in down.iter().filter(|b| **b != u32::MAX) {
@@ -219,7 +267,6 @@ impl Stitch {
         }
         let mut up = vec![0u32; up_off[hub.len()] as usize];
         let mut filled = vec![0u8; hub.len()];
-        let mut stats = StitchStats::default();
         // A hub node keeps `up_cap` links back, so the delta nodes compete for them. Each delta node's
         // nearest hub neighbor is placed before anyone's second, and so on, so no delta node is left
         // without a way in because its row came late in the tier (a tier's new rows follow its rewrites).
@@ -239,11 +286,23 @@ impl Stitch {
         }
         stats.up_links = up.len();
         stats.seconds = started.elapsed().as_secs_f64();
+        // A delta that keeps its own frame needs no copy of its rows in the hub's.
+        for (frame, own) in frames.iter_mut().zip(&own_frame) {
+            if *own {
+                *frame = None;
+            }
+        }
         Ok((
             Self {
                 starts,
                 tail: Some(Arc::new(tail)),
                 frames,
+                rotation: if any_own {
+                    Some(Arc::new(hub.codes.rotation(dims)?))
+                } else {
+                    None
+                },
+                own_frame,
                 up_off: Arc::new(up_off),
                 up: Arc::new(up),
                 down: Arc::new(down),
@@ -306,11 +365,15 @@ impl Stitch {
         let retained = Self::estimate_bytes(hub, delta, dims, euclidean)
             + workers as u64 * Self::scratch_bytes(hub + delta)
             + (1 << 20);
-        // Re-framing holds the new codes twice for a moment (as computed, then joined).
-        let peak = retained
-            + hub as u64
-            + threads as u64 * Self::scratch_bytes(hub)
-            + Self::frame_bytes(delta, dims, euclidean) as u64;
+        // Re-framing writes the new codes straight into their final arrays (counted in `retained`,
+        // though a delta that keeps its own frame drops its copy afterward), and holds one f32 a
+        // row for the median's selection and one f64 row per thread.
+        let reframing = if euclidean {
+            (4 * delta + threads * 8 * dims.next_power_of_two()) as u64
+        } else {
+            0
+        };
+        let peak = retained + hub as u64 + threads as u64 * Self::scratch_bytes(hub) + reframing;
         (HotGraph::with_margin(retained), HotGraph::with_margin(peak))
     }
     /// Reusable visitation state for a walk over `graphs`.
@@ -367,13 +430,53 @@ impl Stitch {
             Some(tail) => Screen::new(&hub.bits, &signs).with_tail(tail, nb),
             None => Screen::new(&hub.bits, &signs),
         };
+        // A delta that keeps its own frame is scored with the query coded in that frame. A frame's
+        // score is `d/2 - |q - c|/2` (half the squared distance, less half the query's squared
+        // distance to the frame's center, the same for every row of the frame), so adding that
+        // constant back puts every tier on the scale of the true half squared distance. (Shifting
+        // by the difference of constants only would leave the sums at the size of the farthest
+        // frame's, and f32 could no longer tell the rows of a near tier apart.) With no delta of
+        // its own frame, scores stay as the hub's codes give them.
+        let any_own = self.own_frame.iter().any(|&own| own);
+        let half_norm = |center: &[f32]| {
+            query
+                .iter()
+                .zip(center)
+                .map(|(q, c)| (f64::from(*q) - f64::from(*c)).powi(2))
+                .sum::<f64>()
+                / 2.
+        };
+        let hub_shift = if any_own {
+            half_norm(&hub.codes.center) as f32
+        } else {
+            0.
+        };
+        let own: Vec<Option<(Vec<i8>, f32, f32)>> = self
+            .own_frame
+            .iter()
+            .zip(&graphs[1..])
+            .map(|(&own, g)| {
+                if !own {
+                    return Ok(None);
+                }
+                let rotation = self
+                    .rotation
+                    .as_ref()
+                    .ok_or_else(|| Error::InvalidInput("stitch lacks its rotation".into()))?;
+                let (code, scale) = quant::encode(&g.codes.rotated_with(rotation, query));
+                Ok(Some((code, scale, half_norm(&g.codes.center) as f32)))
+            })
+            .collect::<Result<_>>()?;
         let score = |id: u32| {
             if id < nb {
-                hub.codes.score(&code, scale, id)
+                hub.codes.score(&code, scale, id) + hub_shift
             } else {
                 let t = self.tier_of(nb, id);
-                self.codes_of(graphs, t)
-                    .score(&code, scale, id - self.starts[t - 1])
+                let row = id - self.starts[t - 1];
+                match &own[t - 1] {
+                    Some((code, scale, shift)) => graphs[t].codes.score(code, *scale, row) + shift,
+                    None => self.codes_of(graphs, t).score(&code, scale, row) + hub_shift,
+                }
             }
         };
         let mut entries = 0;

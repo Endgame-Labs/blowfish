@@ -620,6 +620,7 @@ mod tests {
             scales: Vec::new(),
             energy: Vec::new(),
             center: Vec::new(),
+            rotation_seed: super::super::quant::ROTATION_SEED,
             dot: super::super::quant::dot_kernel(),
         };
         // Angles in the first plane, in degrees: 0 is the center, 1 the nearest pick, 2 lies behind
@@ -660,6 +661,7 @@ mod tests {
             scales: Vec::new(),
             energy: Vec::new(),
             center: Vec::new(),
+            rotation_seed: super::super::quant::ROTATION_SEED,
             dot: super::super::quant::dot_kernel(),
         };
         for id in 0..n {

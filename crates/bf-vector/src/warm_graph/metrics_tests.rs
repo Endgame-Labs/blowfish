@@ -237,10 +237,12 @@ fn huge_finite_components_never_overflow_into_nan() {
 
 #[test]
 fn the_norm_limit_itself_is_the_edge_between_declined_and_served_rows() {
-    // 1e16 per component is finite in f32 (the squared norm, 8e32, fits), and still over the
-    // 1e30 limit: the limit is what declines it, not an overflow.
-    let over = vec![vec![1.0e16f32; 8]];
-    assert!(over[0].iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() < f64::from(f32::MAX));
+    // Eight components of c have a squared norm of 8c^2: 3.6e14 gives 1.04e30, just over the 1e30
+    // limit, and 3.5e14 gives 9.8e29, just under it. Both are finite in f32, so the limit is what
+    // declines the first, not an overflow.
+    let (over, under) = (vec![vec![3.6e14f32; 8]], vec![vec![3.5e14f32; 8]]);
+    let norm2 = |r: &[f32]| r.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
+    assert!(norm2(&over[0]) > 1e30 && norm2(&under[0]) < 1e30);
     let mut b =
         HotGraphBuilder::for_source(8, 1, Metric::EuclideanSquared, VectorType::F32).unwrap();
     assert!(
@@ -248,8 +250,7 @@ fn the_norm_limit_itself_is_the_edge_between_declined_and_served_rows() {
             .is_err()
     );
     assert!(!HotGraph::accepts_query(true, &over[0]));
-    // Just under it (8 * 9e28 = 7.2e29) is served, and so is its query.
-    let under = vec![vec![3.0e14f32; 8]];
+    // Just under it is served, and so is its query.
     assert!(HotGraph::accepts_query(true, &under[0]));
     let mut b =
         HotGraphBuilder::for_source(8, 1, Metric::EuclideanSquared, VectorType::F32).unwrap();
@@ -397,13 +398,158 @@ fn stitched_euclidean_tiers_at_distant_offsets_recall_like_one_graph() {
     );
 }
 
+/// One tier far from the hub's center keeps its own frame and still answers, while a near tier
+/// shares the hub's frame; the far one's own rows come back from the stitched walk exactly.
 #[test]
-fn a_tier_too_far_to_share_the_hubs_frame_is_not_stitched() {
+fn a_far_tier_keeps_its_own_frame_and_the_near_tier_still_stitches() {
     use super::Stitch;
     let dims = 32;
     let hub_rows = dataset(1500, dims, 0.);
-    let far_rows = dataset(600, dims, 100_000.);
+    let near_rows: Vec<Vec<f32>> = dataset(500, dims, 3.)
+        .into_iter()
+        .map(|r| r.into_iter().map(|x| x + 0.37).collect())
+        .collect();
+    let far_rows: Vec<Vec<f32>> = dataset(600, dims, 100_000.)
+        .into_iter()
+        .map(|r| r.into_iter().map(|x| x + 0.11).collect())
+        .collect();
     let hub = build(&hub_rows, Metric::EuclideanSquared, VectorType::F32);
+    let near = build(&near_rows, Metric::EuclideanSquared, VectorType::F32);
     let far = build(&far_rows, Metric::EuclideanSquared, VectorType::F32);
-    assert!(Stitch::new(&[&hub, &far], &|| false).is_err());
+    // The coarsening itself is what says no: the far tier's median row would be coded far coarser.
+    let moved = |g: &HotGraph| {
+        g.codes
+            .reframed(&hub.codes, dims, &|| false)
+            .unwrap()
+            .expect("different centers")
+    };
+    let (f, n) = (moved(&far), moved(&near));
+    assert!(
+        f.coarsening > quant::MAX_REFRAME_COARSENING,
+        "{}",
+        f.coarsening
+    );
+    assert!(
+        n.coarsening <= quant::MAX_REFRAME_COARSENING,
+        "{}",
+        n.coarsening
+    );
+    assert!(n.in_range);
+    let graphs = [&hub, &near, &far];
+    let (stitch, stats) = Stitch::new(&graphs, &|| false).unwrap();
+    assert_eq!((stitch.deltas(), stats.own_frame_deltas), (2, 1));
+    assert!(stats.max_coarsening > quant::MAX_REFRAME_COARSENING);
+    // Only the near tier's rows are kept in the hub's frame.
+    assert!(stitch.resident_bytes() > 0);
+    let live = vec![None; graphs.len()];
+    let mut scratch = stitch.scratch(&graphs);
+    for (t, rows) in [(1usize, &near_rows), (2, &far_rows)] {
+        let mut found = 0;
+        for i in (0..rows.len()).step_by(7) {
+            let (hits, _) = stitch
+                .candidates_with_norms(&graphs, &rows[i], 100, 3, &live, &mut scratch)
+                .unwrap();
+            found += usize::from(
+                hits.first()
+                    .is_some_and(|h| h.0 == t && h.1 == i as u32 * 2 + 1),
+            );
+        }
+        let probes = rows.len().div_ceil(7);
+        assert!(found * 100 >= probes * 95, "tier {t}: {found} of {probes}");
+    }
+}
+
+/// Graphs coded under different rotations cannot share a frame: the stitch refuses them.
+#[test]
+fn graphs_with_different_rotations_are_not_stitched() {
+    use super::Stitch;
+    let dims = 32;
+    let hub = build(
+        &dataset(800, dims, 0.),
+        Metric::EuclideanSquared,
+        VectorType::F32,
+    );
+    let mut delta = build(
+        &dataset(300, dims, 2.),
+        Metric::EuclideanSquared,
+        VectorType::F32,
+    );
+    assert!(Stitch::new(&[&hub, &delta], &|| false).is_ok());
+    Arc::get_mut(&mut delta.codes).unwrap().rotation_seed += 1;
+    let error = Stitch::new(&[&hub, &delta], &|| false).err().unwrap();
+    assert!(error.to_string().contains("rotations"), "{error}");
+}
+
+/// A `cancelled` that says true on exactly one call (the `target`th, counting from 0) and false
+/// before and after, like memory pressure that passes. Also counts every call.
+struct Blip {
+    calls: std::sync::atomic::AtomicUsize,
+    target: usize,
+}
+impl Blip {
+    fn new(target: usize) -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            target,
+        }
+    }
+    fn say(&self) -> bool {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == self.target
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+fn is_interrupted<T>(r: crate::Result<T>) -> bool {
+    matches!(r, Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+}
+
+/// Round WG1d: a build that skipped any row because `cancelled` said true once is an error, even
+/// when `cancelled` is false again by the final check (memory pressure that passes). Every site
+/// that skips rows is covered: the mean, the one-bit codes, the re-coding, and the bridge loop.
+#[test]
+fn a_briefly_cancelled_build_is_an_error_at_every_skipping_site() {
+    let dims = 32;
+    let hub = build(
+        &dataset(1200, dims, 0.),
+        Metric::EuclideanSquared,
+        VectorType::F32,
+    );
+    let delta = build(
+        &dataset(300, dims, 2.),
+        Metric::EuclideanSquared,
+        VectorType::F32,
+    );
+    // The mean and the one-bit codes, directly.
+    let blip = Blip::new(0);
+    assert!(is_interrupted(binary::mean(&hub.codes, &|| blip.say())));
+    let mean = binary::mean(&hub.codes, &|| false).unwrap();
+    let blip = Blip::new(0);
+    assert!(is_interrupted(binary::Bits::with_mean(
+        &hub.codes,
+        &mean,
+        &|| blip.say()
+    )));
+    // The re-coding: the first poll is a worker's.
+    let blip = Blip::new(0);
+    assert!(is_interrupted(delta.codes.reframed(
+        &hub.codes,
+        hub.dims,
+        &|| blip.say()
+    )));
+    // The whole stitch: one blip at any poll, from the first block to the last row's, is an error,
+    // so the bridge loop's skipped rows never install.
+    let count = Blip::new(usize::MAX);
+    Stitch::new(&[&hub, &delta], &|| count.say()).unwrap();
+    let total = count.calls();
+    assert!(total > 300, "{total} polls");
+    let mut targets: Vec<usize> = (0..total).step_by((total / 40).max(1)).collect();
+    targets.extend([total - 3, total - 2, total - 1]);
+    for target in targets {
+        let blip = Blip::new(target);
+        assert!(
+            is_interrupted(Stitch::new(&[&hub, &delta], &|| blip.say())),
+            "a blip at poll {target} of {total} was installed"
+        );
+    }
 }
