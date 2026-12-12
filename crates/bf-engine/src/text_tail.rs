@@ -17,17 +17,55 @@ pub(crate) enum Key {
 pub(crate) struct Analysis {
     // Reserving the allocation identity prevents address reuse after a WAL row retires.
     _source: Option<Weak<Document>>,
-    key_bytes: usize,
     pub fields: BTreeMap<String, DocumentTerms>,
 }
+/// The size jemalloc gives a request of `n` bytes: multiples of 16 up to 128, then four classes
+/// to each doubling.
+fn size_class(n: usize) -> usize {
+    if n <= 128 {
+        return n.div_ceil(16).max(1) * 16;
+    }
+    let step = 1usize << (usize::BITS - (n - 1).leading_zeros() - 3);
+    n.div_ceil(step) * step
+}
 impl Analysis {
+    /// Whether this is the analysis of `doc`'s allocation.
+    pub(crate) fn is_of(&self, doc: &Arc<Document>) -> bool {
+        self._source
+            .as_ref()
+            .is_some_and(|source| std::ptr::eq(source.as_ptr(), Arc::as_ptr(doc)))
+    }
+    /// The heap one cached analysis holds, derived from the layout of what it allocates (and
+    /// checked against the allocator by `analysis_charge_tracks_the_allocator`):
+    /// - the `Arc` of the analysis, and the retired row's allocation its `Weak` keeps alive;
+    /// - the map's node: a header and room for 11 names and values, one more node per 11 fields;
+    /// - each field's name and term data (the value itself lives in the node);
+    /// - the cache's entry: a slot in its hash map (at most half full after growth) with a
+    ///   control byte, and a slot in its ring (a deque that doubles).
+    ///
+    /// The key's configuration string is one `Arc<str>` shared by every row, so it is not charged.
     pub(crate) fn bytes(&self) -> u64 {
-        1536 + self.key_bytes as u64
-            + self
-                .fields
-                .iter()
-                .map(|(name, terms)| name.capacity() as u64 + 128 + terms.resident_bytes())
-                .sum::<u64>()
+        const NODE_CAPACITY: usize = 11;
+        const NODE_HEADER: usize = 16;
+        let arc = |size: usize| size_class(2 * size_of::<usize>() + size);
+        let node = size_class(
+            NODE_HEADER + NODE_CAPACITY * (size_of::<String>() + size_of::<DocumentTerms>()),
+        );
+        let slot = size_of::<(Key, (Arc<Analysis>, u64, bool))>() + 1;
+        let entry = 2 * slot + 2 * size_of::<Key>();
+        let fields: usize = self
+            .fields
+            .iter()
+            .map(|(name, terms)| {
+                size_class(name.capacity()) + terms.resident_bytes() as usize
+                    - size_of::<DocumentTerms>()
+            })
+            .sum();
+        (arc(size_of::<Self>())
+            + arc(size_of::<Document>())
+            + self.fields.len().div_ceil(NODE_CAPACITY).max(1) * node
+            + fields
+            + entry) as u64
     }
 }
 pub(crate) struct Analyzer {
@@ -41,7 +79,9 @@ pub(crate) struct Analyzer {
 /// allocation identity, and the full analysis key prevents cross-schema reuse.
 pub(crate) struct PreparedTail {
     key: Arc<str>,
-    pub rows: BTreeMap<usize, Arc<Analysis>>,
+    /// The analyses of the snapshot's rows, in the row map's (identifier) order. A query that
+    /// walks the same snapshot reads row `i` at position `i`: no lookup, and no map to build.
+    pub rows: Vec<Arc<Analysis>>,
 }
 impl Analyzer {
     pub fn new(schema: &Schema) -> Self {
@@ -66,7 +106,6 @@ impl Analyzer {
     fn analyze(&self, doc: &Document, source: Option<Weak<Document>>) -> Analysis {
         Analysis {
             _source: source,
-            key_bytes: self.key.len(),
             fields: self
                 .fields
                 .iter()
@@ -78,14 +117,15 @@ impl Analyzer {
                 .collect(),
         }
     }
-    pub fn tail(&self, doc: &Arc<Document>) -> Arc<Analysis> {
-        if let Some(value) = self
-            .prepared
-            .as_ref()
-            .and_then(|tail| tail.rows.get(&(Arc::as_ptr(doc) as usize)))
-        {
-            return value.clone();
+    /// The analysis of the row at position `index` of the snapshot's row map. The prepared tail
+    /// answers when it holds this very row there (a pointer comparison); otherwise the cache does.
+    pub fn tail_at(&self, index: usize, doc: &Arc<Document>) -> Arc<Analysis> {
+        match self.prepared.as_ref().and_then(|tail| tail.rows.get(index)) {
+            Some(value) if value.is_of(doc) => value.clone(),
+            _ => self.tail(doc),
         }
+    }
+    pub fn tail(&self, doc: &Arc<Document>) -> Arc<Analysis> {
         let key = Key::Tail(Arc::as_ptr(doc) as usize, self.key.clone());
         if let Some(value) = self.cache.as_ref().and_then(|cache| cache.get(&key)) {
             return value;
@@ -129,11 +169,7 @@ impl Analyzer {
         let analyses = self.analyze_all(&docs);
         PreparedTail {
             key: self.key.clone(),
-            rows: docs
-                .iter()
-                .map(|doc| Arc::as_ptr(doc) as usize)
-                .zip(analyses)
-                .collect(),
+            rows: analyses,
         }
     }
 }
@@ -273,6 +309,67 @@ mod tests {
         .await;
     }
 
+    /// The per-row charge against the heap really held: one analysis per row of about 90 tokens
+    /// (about 65 distinct terms of 3 to 8 letters, like a passage), held in the real cache. This
+    /// thread's own allocator counters are read, because other tests allocate at the same time.
+    #[tokio::test]
+    async fn analysis_charge_tracks_the_allocator() {
+        let schema: Schema =
+            serde_json::from_value(json!({"text":{"type":"string","full_text_search":true}}))
+                .unwrap();
+        let word = |n: u64| -> String {
+            (0..3 + n % 6)
+                .map(|i| {
+                    let h = n
+                        .wrapping_mul(8)
+                        .wrapping_add(i)
+                        .wrapping_mul(0x9e3779b97f4a7c15);
+                    (b'a' + ((h >> 40) % 26) as u8) as char
+                })
+                .collect()
+        };
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let net = || {
+            tikv_jemalloc_ctl::thread::allocatedp::read().unwrap().get()
+                - tikv_jemalloc_ctl::thread::deallocatedp::read()
+                    .unwrap()
+                    .get()
+        };
+        let cache = Arc::new(read_cache::DecodedCache::new(1 << 32, 1));
+        let rows = 20_000u64;
+        let docs: Vec<Arc<Document>> = (0..rows)
+            .map(|id| {
+                let text: Vec<String> = (0..90)
+                    .map(|_| {
+                        let (a, b) = (next() % 4000, next() % 4000);
+                        word(a.min(b))
+                    })
+                    .collect();
+                Arc::new(serde_json::from_value(json!({"id":id,"text":text.join(" ")})).unwrap())
+            })
+            .collect();
+        read_cache::scope(read_cache::ReadContext::new(cache.clone()), async {
+            let analyzer = Analyzer::new(&schema);
+            let before = net();
+            let held: Vec<_> = docs.iter().map(|doc| analyzer.tail(doc)).collect();
+            let real = (net() - before) as f64 / rows as f64;
+            let charged = cache.text_terms.resident_bytes() as f64 / rows as f64;
+            println!("analysis bytes per row: real {real:.0}, charged {charged:.0}");
+            assert!(held.len() == rows as usize);
+            assert!(
+                (0.9..=1.15).contains(&(charged / real)),
+                "charged {charged:.0} against real {real:.0} bytes a row"
+            );
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn text_count_cache_evicts_and_honors_a_zero_budget() {
         let schema: Schema =
@@ -326,15 +423,15 @@ mod tests {
                 let prepared = Arc::new(analyzer.gather(&docs));
                 assert_eq!(prepared.rows.len(), docs.len());
                 let original = docs[&bf_types::Id::Uint(0)].clone();
-                let summary = prepared.rows[&(Arc::as_ptr(&original) as usize)].clone();
+                let summary = prepared.rows[0].clone();
                 let mut scoped = context;
                 scoped.text_tail = Some(prepared);
                 read_cache::scope(scoped, async {
                     let analyzer = Analyzer::new(&schema);
-                    assert!(Arc::ptr_eq(&summary, &analyzer.tail(&original)));
+                    assert!(Arc::ptr_eq(&summary, &analyzer.tail_at(0, &original)));
                     Arc::make_mut(docs.get_mut(&bf_types::Id::Uint(0)).unwrap())
                         .insert("text".into(), json!("green"));
-                    let replacement = analyzer.tail(&docs[&bf_types::Id::Uint(0)]);
+                    let replacement = analyzer.tail_at(0, &docs[&bf_types::Id::Uint(0)]);
                     assert_eq!(replacement.fields["text"].frequency("green"), 1);
                     assert_eq!(replacement.fields["text"].frequency("fox"), 0);
                     let changed: Schema = serde_json::from_value(json!({
@@ -892,6 +989,84 @@ mod tests {
                     if step%3==2 {engine.index_namespace("tail",true).await.unwrap();}
                 }
             }).await;
+        }
+    }
+
+    /// A tail past the fan-out threshold (4,096 rows) is scored in parallel chunks, with rows that
+    /// replace, delete, and move the later rows' positions between queries: every answer equals
+    /// the reference's, for the top-k path and for the keep-every-score path.
+    #[tokio::test]
+    async fn a_large_tail_scored_in_chunks_matches_reference() {
+        for budget in [0, 1 << 24] {
+            let store = Storage::open(&bf_storage::StorageConfig {
+                url: "memory://".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let config = EngineConfig {
+                indexing: false,
+                decoded_cache_bytes: budget,
+                recall_sample_rate: 0.0,
+                ..Default::default()
+            };
+            let engine = Engine::with_config(store.clone(), config.clone());
+            let row = |id: u64| json!({"id":id,"group":id%3,"text":format!("red fox blue term{} term{} {}",id%13,id%97,if id.is_multiple_of(5) {"fox fox"} else {"cat"}),"other":["red", format!("t{}", id%7)]});
+            let initial = json!({"schema":{"text":{"type":"string","full_text_search":true},"other":{"type":"[]string","full_text_search":true}},"upsert_rows":(0..60).map(row).collect::<Vec<_>>()});
+            engine
+                .write("big", serde_json::from_value(initial).unwrap())
+                .await
+                .unwrap();
+            engine.index_namespace("big", true).await.unwrap();
+            engine
+                .write(
+                    "big",
+                    serde_json::from_value(
+                        json!({"upsert_rows":(60..6060).map(row).collect::<Vec<_>>()}),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let context =
+                read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(budget, 1)));
+            read_cache::scope(context, async {
+                for step in 0..3u64 {
+                    let body = json!({"upsert_rows":[{"id":step*7,"group":1,"text":format!("red blue update{step}"),"other":["fox"]},row(7000+step)],"deletes":[step*11+3, 100+step]});
+                    engine
+                        .write("big", serde_json::from_value(body).unwrap())
+                        .await
+                        .unwrap();
+                    let (state, _) = engine
+                        .snapshot("big", &Consistency::Strong)
+                        .await
+                        .unwrap();
+                    let mut reference = snapshot::materialize(&store, &state).await.unwrap();
+                    text::reference_stats(&mut reference);
+                    for raw in [
+                        json!(["text","BM25","red fox cat"]),
+                        json!(["Sum",[["text","BM25","blue"],["other","BM25","fox"]]]),
+                    ] {
+                        for filter in [None, Some(json!(["group","Eq",1]))] {
+                            let mut body = json!({"rank_by":raw,"top_k":25,"include_attributes":["id"],"compute_attributes":{"blue_score":["text","BM25","blue term3"]}});
+                            if let Some(filter) = filter {
+                                body["filters"] = filter;
+                            }
+                            let request: QueryRequest = serde_json::from_value(body).unwrap();
+                            let expected = query::execute(&reference, &request).unwrap();
+                            let actual = indexed::execute(&store, &state, &request, &config, false)
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                serde_json::to_value(actual.result).unwrap(),
+                                serde_json::to_value(&expected.result).unwrap(),
+                                "budget={budget} step={step}"
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
         }
     }
 }
