@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A glob or regex filter over a filterable string attribute is matched once per distinct value of the segment's value dictionary, and the rows of the values that pass are the answer, instead of verifying every trigram candidate's text. The same rows (arrays pass when any string does, missing values and negations as before). Over 200,000 rows with 10 or 1,000 distinct values, a warm case-insensitive glob runs 25 to 45 times fewer instructions (1,085 M to 43 M at 1,000 distinct), a warm regex 7 to 15 times fewer, and a case-sensitive glob 1.7 to 1.9 times fewer; the first query is 2.3 to 29 times faster in memory storage. At 100,000 distinct values the choice stays with the trigram index (level, +2 percent instructions). The choice is per segment from bytes the code already knows (ski rental between the dictionary and the trigram index, then between the dictionary and the candidates' docs blocks), with no new setting. No cold S3 win was measured: the first query's 5 to 9 s floor is shared by both paths.
+- Building a trigram index uses an integer key for ASCII windows (a direct table, with the exact and lowercase keys rolled in one pass) instead of a `String` per window. The bytes written are identical. A 40,000-passage build takes 3.8 to 5.1 times less time (27.8 to 5.5 s and 31.2 to 8.2 s in two runs on a loaded VM), at up to 16 MiB of tables per active build.
+
 ## [0.1.179] - 2026-12-12
 
 ### Changed
