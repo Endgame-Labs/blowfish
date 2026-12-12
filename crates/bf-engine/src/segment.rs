@@ -144,6 +144,17 @@ impl ObjectReader {
             .await
             .map_err(io::Error::other)
     }
+    /// One range, read exactly and cached whole (see [`Self::read_batch_exact`]): a header or a
+    /// footer whose size is known, where a block read would fetch the bytes around it.
+    pub async fn read_exact(&self, range: Range<u64>) -> io::Result<Bytes> {
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        let mut got = self
+            .read_batch_exact(std::iter::once(range).collect(), 0, u64::MAX)
+            .await?;
+        got.pop().ok_or_else(|| io::Error::other("empty read"))
+    }
     /// Read small ranges scattered over the object (document column blocks) through small cache
     /// blocks, so a miss fetches `BF_SPARSE_BLOCK_BYTES` (default 16 KiB) instead of a full
     /// block, and the cache holds those blocks without the megabyte around each one.
@@ -671,7 +682,7 @@ pub(crate) async fn get_value_weighed<T: Send + Sync + 'static>(
 
 /// A segment's trigram index: one pass over the file notes where each bitmap sits, and a query
 /// reads the few bitmaps it needs, which the cached entry keeps and charges as they arrive.
-async fn trigram_index(
+pub(crate) async fn trigram_index(
     store: &Storage,
     file: &SegmentFile,
 ) -> Result<Arc<crate::pattern::Trigrams>, ApiError> {
@@ -679,20 +690,48 @@ async fn trigram_index(
     if let Some(index) = read_cache::get::<Trigrams>(&file.key, file.size) {
         return Ok(index);
     }
-    let mut reader = ObjectReader::new(store, file);
-    let bytes = reader.read(0..file.size).await.map_err(index_error)?;
-    let dir = decode_directory(&reader, &bytes, 0)?;
-    reader.prefetched = Some((0, bytes));
+    let reader = ObjectReader::new(store, file);
+    // The directory and footer are `metadata_len` bytes; a manifest that lacks it gets the guess
+    // the other index readers use.
+    let meta = if file.metadata_len >= FOOTER as u64 {
+        file.metadata_len
+    } else {
+        65536
+    };
+    let tail = file.size.saturating_sub(meta);
+    let head_len = crate::pattern::head_guess(file.size).min(tail);
+    // The directory (the tail) and the start of the block (the stored value begins the file)
+    // are read together, then each side's header, then only the bitmaps a query needs: a cold
+    // open reads the keys, not the file.
+    let (tail_bytes, head) = tokio::join!(
+        reader.read_exact(tail..file.size),
+        reader.read_exact(0..head_len)
+    );
+    let tail_bytes = tail_bytes.map_err(index_error)?;
+    let head = head.map_err(index_error)?;
+    let dir = decode_directory(&reader, &tail_bytes, tail)?;
     let b = dir
         .columns
         .get("value")
         .and_then(|c| c.blocks.first())
         .ok_or_else(corrupt)?;
-    let data = read_block(&reader, b).await?;
-    let (file_ref, offset) = (file.clone(), b.offset);
-    let index =
-        crate::ann_dir::on_worker(async move { Trigrams::open(&data, Some((file_ref, offset))) })
-            .await?;
+    let ranged = if b.offset == 0 && b.length >= head_len {
+        crate::pattern::Trigrams::open_ranged(file, &reader, b.offset, b.length, head).await?
+    } else {
+        None
+    };
+    let index = match ranged {
+        Some(index) => index,
+        None => {
+            // Legacy JSON, or a layout this did not expect: read the block whole, as before.
+            let data = read_block(&reader, b).await?;
+            let (file_ref, offset) = (file.clone(), b.offset);
+            crate::ann_dir::on_worker(
+                async move { Trigrams::open(&data, Some((file_ref, offset))) },
+            )
+            .await?
+        }
+    };
     let resident = index.resident_bytes();
     let index = read_cache::insert(&file.key, resident, index);
     if let Some(cache) = read_cache::context().map(|c| c.cache) {

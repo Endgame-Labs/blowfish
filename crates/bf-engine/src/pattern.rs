@@ -9,10 +9,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Opens the first binary form: two full maps, one per case mode. The legacy JSON form starts
 /// with `{`, so the forms never mix.
 const MAGIC: &[u8; 8] = b"BFTG0001";
-/// Opens the shared form, the only one written now: the same layout, but a plain trigram (see
-/// [`plain`]) in the first map holds only the rows the folded map has and the exact trigram
-/// lacks, and only when there are any (see [`Trigrams::locate`]).
+/// Opens the shared form: the same layout, but a plain trigram (see [`plain`]) in the first map
+/// holds only the rows the folded map has and the exact trigram lacks, and only when there are
+/// any (see [`Trigrams::locate`]).
 const MAGIC_SHARED: &[u8; 8] = b"BFTG0002";
+/// Opens the checked form, the only one written now: the shared form with a CRC-32 after each
+/// bitmap (inside its range, so reading the bitmap reads its CRC) and one over each side's header
+/// (the magic, counts, tables, and key blob), so a ranged read,
+/// which skips the block's own CRC, still verifies every byte it uses. Files of the older forms
+/// are read whole (the block CRC checks them) until compaction rewrites them.
+const MAGIC_CHECKED: &[u8; 8] = b"BFTG0003";
 /// The builder's form: two maps (trigram to Roaring bitmap), which [`TrigramFile::to_binary`]
 /// writes as the binary layout described there. The JSON a serde round trip of this gives is
 /// the legacy stored form, which [`Trigrams`] still reads. A query never holds one; it holds a
@@ -191,6 +197,17 @@ fn parse_bitmap(text: &[u8]) -> Result<RoaringBitmap, ApiError> {
 fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
+/// The bitmap bytes of a stored range of the checked form (the bitmap, then its CRC-32), once
+/// the CRC holds.
+fn crc_checked(stored: &[u8]) -> Result<&[u8], ApiError> {
+    let (bitmap, crc) = stored
+        .split_last_chunk::<4>()
+        .ok_or_else(crate::segment::corrupt)?;
+    if crc32fast::hash(bitmap) != u32::from_le_bytes(*crc) {
+        return Err(crate::segment::corrupt());
+    }
+    Ok(bitmap)
+}
 /// A bitmap's stored bytes in the binary form: Roaring's portable serialization, all of it.
 fn parse_binary_bitmap(bytes: &[u8]) -> Result<RoaringBitmap, ApiError> {
     let mut rest = bytes;
@@ -199,41 +216,83 @@ fn parse_binary_bitmap(bytes: &[u8]) -> Result<RoaringBitmap, ApiError> {
         _ => Err(crate::segment::corrupt()),
     }
 }
+/// Bytes of one side's header (counts, key ends, bitmap ends, the key blob, and the header CRC
+/// of the checked form), from its first eight bytes.
+/// `None` when the sizes overflow.
+fn side_header_len(head: &[u8], checked: bool) -> Option<usize> {
+    let n = u32::from_le_bytes(le(head, 0)?) as usize;
+    let keys_len = u32::from_le_bytes(le(head, 4)?) as usize;
+    let fixed = if checked { 12 } else { 8 };
+    n.checked_mul(12)?.checked_add(fixed)?.checked_add(keys_len)
+}
+/// One side of the binary form: `bytes` starts with the side's header (at least
+/// [`side_header_len`] bytes of it; the bitmaps need not be present) and the side starts at
+/// `at` in the stored block. Notes where each bitmap sits without reading any. Returns the
+/// side's keys and where the side ends in the block, or `None` for anything that is not the
+/// exact layout [`TrigramFile::to_binary`] writes: a key out of order or split inside a
+/// character, offsets that go backwards, or (in the checked form) a header whose CRC differs.
+fn scan_side(bytes: &[u8], at: u64, checked: bool) -> Option<(Keys, u64)> {
+    let n = u32::from_le_bytes(le(bytes, 0)?) as usize;
+    let keys_len = u32::from_le_bytes(le(bytes, 4)?) as usize;
+    let key_ends = 8usize;
+    let bitmap_ends = key_ends.checked_add(n.checked_mul(4)?)?;
+    let key_blob = bitmap_ends.checked_add(n.checked_mul(8)?)?;
+    let key_blob_end = key_blob.checked_add(keys_len)?;
+    let bitmap_blob = if checked {
+        // The header CRC follows the key blob and covers everything before it, magic included.
+        let header = bytes.get(..key_blob_end)?;
+        let stored = u32::from_le_bytes(le(bytes, key_blob_end)?);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(MAGIC_CHECKED);
+        hasher.update(header);
+        (hasher.finalize() == stored).then_some(())?;
+        key_blob_end.checked_add(4)?
+    } else {
+        key_blob_end
+    };
+    let text = std::str::from_utf8(bytes.get(key_blob..key_blob_end)?).ok()?;
+    let mut out = Keys::default();
+    let (mut key_start, mut bitmap_start) = (0usize, 0u64);
+    for i in 0..n {
+        let key_end = u32::from_le_bytes(le(bytes, key_ends + 4 * i)?) as usize;
+        let bitmap_end = u64::from_le_bytes(le(bytes, bitmap_ends + 8 * i)?);
+        let len = bitmap_end.checked_sub(bitmap_start)?;
+        out.push(
+            text.get(key_start..key_end)?,
+            (
+                at.checked_add(bitmap_blob as u64)?
+                    .checked_add(bitmap_start)?,
+                u32::try_from(len).ok()?,
+            ),
+        )?;
+        // A stored bitmap of the checked form ends with its CRC, so it is at least four bytes.
+        (!checked || len >= 4).then_some(())?;
+        (key_start, bitmap_start) = (key_end, bitmap_end);
+    }
+    // The last key ends the blob, and the last bitmap ends the side.
+    (key_start == keys_len).then_some(())?;
+    out.shrink();
+    Some((
+        out,
+        at.checked_add(bitmap_blob as u64)?
+            .checked_add(bitmap_start)?,
+    ))
+}
 /// Both maps of the binary form, noting where each bitmap sits without reading any of them.
 /// `None` for anything that is not the exact layout [`TrigramFile::to_binary`] writes: a
 /// wrong length, a key out of order or split inside a character, or offsets that go backwards.
 fn scan_binary(bytes: &[u8]) -> Option<[Keys; 2]> {
-    let mut at = MAGIC.len();
+    let checked = bytes.starts_with(MAGIC_CHECKED);
+    let mut at = MAGIC.len() as u64;
     let mut side = || -> Option<Keys> {
-        let n = u32::from_le_bytes(le(bytes, at)?) as usize;
-        let keys_len = u32::from_le_bytes(le(bytes, at + 4)?) as usize;
-        let key_ends = at.checked_add(8)?;
-        let bitmap_ends = key_ends.checked_add(n.checked_mul(4)?)?;
-        let key_blob = bitmap_ends.checked_add(n.checked_mul(8)?)?;
-        let bitmap_blob = key_blob.checked_add(keys_len)?;
-        let text = std::str::from_utf8(bytes.get(key_blob..bitmap_blob)?).ok()?;
-        let mut out = Keys::default();
-        let (mut key_start, mut bitmap_start) = (0usize, 0u64);
-        for i in 0..n {
-            let key_end = u32::from_le_bytes(le(bytes, key_ends + 4 * i)?) as usize;
-            let bitmap_end = u64::from_le_bytes(le(bytes, bitmap_ends + 8 * i)?);
-            let len = bitmap_end.checked_sub(bitmap_start)?;
-            out.push(
-                text.get(key_start..key_end)?,
-                (bitmap_blob as u64 + bitmap_start, u32::try_from(len).ok()?),
-            )?;
-            (key_start, bitmap_start) = (key_end, bitmap_end);
-        }
-        // The last key ends the blob, and the last bitmap ends the side.
-        (key_start == keys_len).then_some(())?;
-        at = bitmap_blob.checked_add(usize::try_from(bitmap_start).ok()?)?;
-        (at <= bytes.len()).then_some(())?;
-        out.shrink();
-        Some(out)
+        let (keys, end) = scan_side(bytes.get(at as usize..)?, at, checked)?;
+        (end <= bytes.len() as u64).then_some(())?;
+        at = end;
+        Some(keys)
     };
     let sensitive = side()?;
     let folded = side()?;
-    (at == bytes.len()).then_some([sensitive, folded])
+    (at == bytes.len() as u64).then_some([sensitive, folded])
 }
 /// A trigram of ASCII characters with no uppercase letter. Lowercasing a text leaves such a
 /// window as it was, so the folded postings of it hold every row that has it exactly, plus the
@@ -373,8 +432,10 @@ struct Filled {
 pub(crate) struct Trigrams {
     /// Whether the stored bitmaps are Roaring's bytes (the binary form) or JSON arrays (legacy).
     binary: bool,
-    /// Whether the case-sensitive map stores plain trigrams as differences (`BFTG0002`).
+    /// Whether the case-sensitive map stores plain trigrams as differences (`BFTG0002` and later).
     shared: bool,
+    /// Whether each stored bitmap has a CRC to check when it is read (`BFTG0003`).
+    checked: bool,
     sides: [Keys; 2],
     origin: Origin,
     /// Heap bytes held whatever has been read: the key tables and a held copy of the JSON.
@@ -382,6 +443,72 @@ pub(crate) struct Trigrams {
     filled: Mutex<Filled>,
     /// Tells the decoded cache the new total when bitmaps are added.
     charge: OnceLock<Box<dyn Fn(u64) -> bool + Send + Sync>>,
+}
+/// The least a cold open asks for of a block's start before it knows how big the first header
+/// is: what a request is worth in bytes (the same 64 KiB as [`BITMAP_GAP`]: reading that much
+/// that is not wanted costs less than one more request), about 4,000 trigrams a side at 16
+/// bytes each.
+const HEAD_GUESS: u64 = 64 << 10;
+/// What a cold open asks for of the start of a `size`-byte file in its first read. A header is
+/// about 16 bytes a trigram: the first side's was 1.4 percent of a 19 MB file of 600-byte
+/// passages (264 KB, with the second side's 412 KB), and the second side's 4 percent of a
+/// 450 KB file of 25-byte names (18.5 KB, the first side being empty). A thirty-second of the
+/// file, between the floor and 1 MiB, holds the first header of the large files, where a second
+/// read costs the most, and costs the small ones their floor. A header that is longer costs one
+/// more read, of exactly the rest.
+pub(crate) fn head_guess(size: u64) -> u64 {
+    (size / 32).clamp(HEAD_GUESS, 1 << 20)
+}
+/// Bitmaps closer than this are read together (the gap is fetched and dropped), and a merged
+/// read stays within [`BITMAP_MAX`]: the vector scans' rules (64 KiB, and 2 MiB for vectors).
+const BITMAP_GAP: u64 = 64 << 10;
+const BITMAP_MAX: u64 = 2 << 20;
+/// The length of the checked form's header `bytes` starts with.
+fn header_len_of(bytes: &[u8]) -> Result<u64, ApiError> {
+    side_header_len(bytes, true)
+        .map(|n| n as u64)
+        .ok_or_else(crate::segment::corrupt)
+}
+/// The bytes of the checked form's side header at `at` (a block offset), from `head` (the block's first bytes)
+/// when it holds them, with one more read for what it lacks.
+async fn side_header(
+    reader: &crate::segment::ObjectReader,
+    base: u64,
+    len: u64,
+    at: u64,
+    head: &Bytes,
+    guess: u64,
+) -> Result<Bytes, ApiError> {
+    let read = |from: u64, to: u64| async move {
+        reader
+            .read_exact(base + from..base + to)
+            .await
+            .map_err(crate::segment::index_error)
+    };
+    let mut have = if (at as usize) < head.len() {
+        head.slice(at as usize..)
+    } else {
+        Bytes::new()
+    };
+    if have.len() < 8 {
+        let end = (at + guess).min(len);
+        if end < at + 8 {
+            return Err(crate::segment::corrupt());
+        }
+        have = read(at, end).await?;
+    }
+    let want = side_header_len(&have, true).ok_or_else(crate::segment::corrupt)? as u64;
+    if at.checked_add(want).is_none_or(|end| end > len) {
+        return Err(crate::segment::corrupt());
+    }
+    if (have.len() as u64) < want {
+        let rest = read(at + have.len() as u64, at + want).await?;
+        let mut joined = Vec::with_capacity(want as usize);
+        joined.extend_from_slice(&have);
+        joined.extend_from_slice(&rest);
+        have = joined.into();
+    }
+    Ok(have)
 }
 /// Heap bytes one decoded bitmap holds: its serialized size, 32 bytes per roaring `Container`
 /// in its `Vec` (which grows by doubling from four, so a quarter of the slots can be empty; the
@@ -402,7 +529,10 @@ impl Trigrams {
         bytes: &[u8],
         object: Option<(bf_wal::SegmentFile, u64)>,
     ) -> Result<Self, ApiError> {
-        if bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_SHARED) {
+        if bytes.starts_with(MAGIC)
+            || bytes.starts_with(MAGIC_SHARED)
+            || bytes.starts_with(MAGIC_CHECKED)
+        {
             let sides = scan_binary(bytes).ok_or_else(crate::segment::corrupt)?;
             let (origin, held) = match object {
                 Some((file, base)) => (Origin::Object { file, base }, 0),
@@ -411,7 +541,8 @@ impl Trigrams {
             let base = sides.iter().map(Keys::heap_bytes).sum::<u64>() + held as u64;
             return Ok(Self {
                 binary: true,
-                shared: bytes.starts_with(MAGIC_SHARED),
+                shared: !bytes.starts_with(MAGIC),
+                checked: bytes.starts_with(MAGIC_CHECKED),
                 sides,
                 origin,
                 base,
@@ -447,12 +578,74 @@ impl Trigrams {
         Ok(Self {
             binary: false,
             shared: false,
+            checked: false,
             sides,
             origin,
             base,
             filled: Mutex::default(),
             charge: OnceLock::new(),
         })
+    }
+    /// Open a binary index in a stored file without reading its bitmaps, or most of its bytes:
+    /// `head` is the block's first bytes (a guess of [`head_guess`], or all of the block when
+    /// that is shorter), and each side's header is read from where the one before it ends (its
+    /// first bitmap-end table says where), so a cold open reads the two headers (the keys and
+    /// where each bitmap sits, about 16 bytes a trigram) and never the bitmaps. A query then
+    /// range-reads the few it needs. `None` for a block that is not the checked form (the caller
+    /// reads it whole, and the block's CRC checks it: the older forms have no CRC of their own).
+    /// The block's CRC is not checked here (it covers bytes this does not read), so every byte
+    /// used is covered by one of its own: each side's header CRC when the headers are scanned,
+    /// and each bitmap's CRC when it is read.
+    pub async fn open_ranged(
+        file: &bf_wal::SegmentFile,
+        reader: &crate::segment::ObjectReader,
+        base: u64,
+        len: u64,
+        head: Bytes,
+    ) -> Result<Option<Self>, ApiError> {
+        if !head.starts_with(MAGIC_CHECKED) {
+            return Ok(None);
+        }
+        let mut at = MAGIC.len() as u64;
+        let mut guessed = HEAD_GUESS;
+        let mut sides = Vec::with_capacity(2);
+        for _ in 0..2 {
+            // The second side is at least about as big as the first (the shared form has every
+            // trigram in the folded map), so ask for twice the first's header and read the
+            // rest only when it is longer.
+            let guess = guessed.max(HEAD_GUESS);
+            let header = side_header(reader, base, len, at, &head, guess).await?;
+            guessed = 2 * header_len_of(&header)?;
+            // 150,000 keys take milliseconds to scan and check: off the reactor.
+            let (keys, end) = crate::ann_dir::on_worker(async move {
+                scan_side(&header, at, true).ok_or_else(crate::segment::corrupt)
+            })
+            .await?;
+            if end > len {
+                return Err(crate::segment::corrupt());
+            }
+            sides.push(keys);
+            at = end;
+        }
+        if at != len {
+            return Err(crate::segment::corrupt());
+        }
+        let folded = sides.pop().expect("two sides");
+        let sides = [sides.pop().expect("two sides"), folded];
+        let base_bytes = sides.iter().map(Keys::heap_bytes).sum::<u64>();
+        Ok(Some(Self {
+            binary: true,
+            shared: true,
+            checked: true,
+            sides,
+            origin: Origin::Object {
+                file: file.clone(),
+                base,
+            },
+            base: base_bytes,
+            filled: Mutex::default(),
+            charge: OnceLock::new(),
+        }))
     }
     /// Ask `charge` to accept the new resident size before bitmaps are added. When it refuses
     /// (the total cannot fit the cache), the bitmaps are used for that query and not kept, so
@@ -502,13 +695,19 @@ impl Trigrams {
                     .map(|&(at, len)| base + at..base + at + u64::from(len))
                     .collect();
                 crate::segment::ObjectReader::new(store, file)
-                    .read_batch(ranges)
+                    .read_batch_exact(ranges, BITMAP_GAP, BITMAP_MAX)
                     .await
                     .map_err(crate::segment::index_error)?
             }
         };
         let mut added = Vec::with_capacity(missing.len());
         for (want, text) in missing.into_iter().zip(&texts) {
+            // A ranged read skips the block's CRC, so each bitmap carries its own.
+            let text = if self.checked {
+                crc_checked(text)?
+            } else {
+                text
+            };
             let bitmap = if self.binary {
                 parse_binary_bitmap(text)?
             } else {
@@ -550,6 +749,11 @@ impl Trigrams {
             for i in 0..keys.ends.len() {
                 let (at, len) = keys.spans[i];
                 let text = &bytes[at as usize..at as usize + len as usize];
+                let text = if self.checked {
+                    crc_checked(text)?
+                } else {
+                    text
+                };
                 let bitmap = if self.binary {
                     parse_binary_bitmap(text)?
                 } else {
@@ -698,19 +902,26 @@ impl Posting {
     }
 }
 impl TrigramFile {
-    /// The stored bytes: [`MAGIC_SHARED`], then the sensitive map (a [`plain`] trigram stored as the
+    /// The stored bytes: [`MAGIC_CHECKED`], then the sensitive map (a [`plain`] trigram stored as the
     /// difference from its folded rows, as [`TrigramFile::build`] makes it) and the folded map, each as
     ///
     /// - `n` (u32), the number of trigrams, and `keys_len` (u32), the bytes of all the keys;
     /// - `n` key end offsets (u32 each, into the key blob);
     /// - `n` bitmap end offsets (u64 each, into the bitmap blob);
     /// - the key blob: every trigram's UTF-8 in ascending byte order, back to back;
-    /// - the bitmap blob: every trigram's bitmap in Roaring's portable serialization, back to
-    ///   back, in key order.
+    /// - a CRC-32 (u32) of the magic and everything above in this side's header;
+    /// - the bitmap blob: every trigram's bitmap in Roaring's portable serialization, each
+    ///   followed by its own CRC-32 (u32), back to back, in key order. A bitmap end offset
+    ///   counts the CRC.
     ///
     /// All integers are little-endian. A key is found by binary search over the end offsets, and
     /// a bitmap is one range of the file.
     pub fn to_binary(&self) -> Result<Vec<u8>, ApiError> {
+        self.write(MAGIC_CHECKED)
+    }
+    /// The shared form without CRCs, for tests of the reader.
+    #[cfg(test)]
+    fn to_binary_v2(&self) -> Result<Vec<u8>, ApiError> {
         self.write(MAGIC_SHARED)
     }
     /// The first binary form, for tests of the reader (the maps must be [`Self::build_full`]).
@@ -726,7 +937,9 @@ impl TrigramFile {
             .sum();
         let mut out = Vec::with_capacity(MAGIC.len() + size + 64 * 1024);
         out.extend_from_slice(magic);
+        let checked = magic == MAGIC_CHECKED;
         for map in [&self.sensitive, &self.folded] {
+            let side_start = out.len();
             let n = u32::try_from(map.len()).map_err(crate::segment::index_error)?;
             let keys_len = u32::try_from(map.keys().map(String::len).sum::<usize>())
                 .map_err(crate::segment::index_error)?;
@@ -739,16 +952,27 @@ impl TrigramFile {
             }
             let mut end = 0u64;
             for bitmap in map.values() {
-                end += bitmap.serialized_size() as u64;
+                end += bitmap.serialized_size() as u64 + if checked { 4 } else { 0 };
                 out.extend_from_slice(&end.to_le_bytes());
             }
             for key in map.keys() {
                 out.extend_from_slice(key.as_bytes());
             }
+            if checked {
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(MAGIC_CHECKED);
+                hasher.update(&out[side_start..]);
+                out.extend_from_slice(&hasher.finalize().to_le_bytes());
+            }
             for bitmap in map.values() {
+                let from = out.len();
                 bitmap
                     .serialize_into(&mut out)
                     .map_err(crate::segment::index_error)?;
+                if checked {
+                    let crc = crc32fast::hash(&out[from..]);
+                    out.extend_from_slice(&crc.to_le_bytes());
+                }
             }
         }
         Ok(out)
@@ -1460,16 +1684,19 @@ mod tests {
         }
         let full = TrigramFile::build_full(&docs, "s");
         let shared_file = TrigramFile::build(&docs, "s");
-        let (v1, v2) = (
+        let (v1, v2, v3) = (
             full.to_binary_v1().unwrap(),
+            shared_file.to_binary_v2().unwrap(),
             shared_file.to_binary().unwrap(),
         );
         assert!(v2.starts_with(MAGIC_SHARED) && v2.len() < v1.len());
-        let (full, shared) = (
+        assert!(v3.starts_with(MAGIC_CHECKED) && v3.len() > v2.len());
+        let (full, shared, checked) = (
             Trigrams::open(&v1, None).unwrap(),
             Trigrams::open(&v2, None).unwrap(),
+            Trigrams::open(&v3, None).unwrap(),
         );
-        assert!(shared.shared && !full.shared);
+        assert!(shared.shared && !full.shared && checked.shared && checked.checked);
         let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
             url: "memory://".into(),
             ..Default::default()
@@ -1537,6 +1764,8 @@ mod tests {
             let a = full.candidates(&store, &f, &live).await.unwrap();
             let b = shared.candidates(&store, &f, &live).await.unwrap();
             assert!(a == b, "{name}: the shared form changed the candidates");
+            let c = checked.candidates(&store, &f, &live).await.unwrap();
+            assert!(a == c, "{name}: the checked form changed the candidates");
             if let Some(re) = truth {
                 for (row, text) in rows.iter().enumerate() {
                     if re.is_match(text) {
@@ -1564,6 +1793,285 @@ mod tests {
             let b = shared.candidates(&store, &f, &live).await.unwrap();
             assert!(a == b, "fuzzy {q}: the shared form changed the candidates");
         }
+    }
+    /// A cold open reads the keys and the bitmaps a query needs, not the file, and every answer
+    /// is the whole-file reader's: tiny files (the whole block is the head), files whose headers
+    /// fit the first read, and files whose headers do not; literal, case-insensitive, regex, and
+    /// absent patterns; and legacy JSON, which reads whole.
+    #[tokio::test]
+    async fn cold_open_reads_keys_and_needed_bitmaps_only() {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // (alphabet, documents, characters each)
+        let shapes: [(&str, usize, usize); 4] = [
+            ("abc", 5, 8),
+            ("abcdefghijkl0123 -", 3000, 30),
+            (
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                4000,
+                50,
+            ),
+            ("abcDEF", 20000, 30),
+        ];
+        for (shape, (alphabet, count, width)) in shapes.into_iter().enumerate() {
+            let alphabet: Vec<char> = alphabet.chars().collect();
+            let texts: Vec<String> = (0..count)
+                .map(|_| (0..width).map(|_| alphabet[next(alphabet.len())]).collect())
+                .collect();
+            let docs = docs_of(texts.iter().cloned());
+            let bytes = TrigramFile::build(&docs, "s").to_binary().unwrap();
+            let whole = Trigrams::open(&bytes, None).unwrap();
+            let file = crate::segment::put_value_bytes(&store, format!("tr1/{shape}.bfx"), &bytes)
+                .await
+                .unwrap();
+            let live: RoaringBitmap = (0..count as u32).collect();
+            let stats = Arc::new(bf_storage::BackendStats::default());
+            let cold = stats
+                .scope("test", crate::segment::trigram_index(&store, &file))
+                .await
+                .unwrap();
+            let open_bytes: u64 = stats.snapshot().iter().map(|m| m.bytes).sum();
+            assert!(cold.sides[0].ends.len() == whole.sides[0].ends.len());
+            assert!(cold.sides[1].ends.len() == whole.sides[1].ends.len());
+            let big = file.size > 4 * (open_bytes.max(1));
+            // Shape 2 has about 150,000 distinct trigrams: its headers are most of the file.
+            assert!(
+                shape == 0 || open_bytes < file.size,
+                "shape {shape}: opening read the file"
+            );
+            if shape == 3 {
+                assert!(
+                    big,
+                    "shape {shape}: opening read {open_bytes} of {}",
+                    file.size
+                );
+            }
+            let mut patterns = vec![];
+            for _ in 0..12 {
+                let t = &texts[next(count)];
+                let from = next(width - 4);
+                let part = &t[from..from + 3 + next(2)];
+                let other = &texts[next(count)][..4];
+                patterns.push(json!(["s", "Glob", format!("*{part}*")]));
+                patterns.push(json!(["s", "IGlob", format!("*{}*", part.to_uppercase())]));
+                patterns.push(json!(["s", "Regex", format!("({part}|{other})")]));
+                patterns.push(json!(["s", "Regex", format!("^{other}")]));
+                patterns.push(json!(["s", "NotGlob", format!("*{part}*")]));
+            }
+            patterns.push(json!(["s", "Glob", "*zzzz*"]));
+            patterns.push(json!(["s", "Regex", "(qqq|zzz)"]));
+            for p in patterns {
+                let f = Filter::parse(p.clone()).unwrap();
+                let a = whole.candidates(&store, &f, &live).await.unwrap();
+                let b = stats
+                    .scope("test", cold.candidates(&store, &f, &live))
+                    .await
+                    .unwrap();
+                assert!(a == b, "shape {shape}: {p}");
+            }
+            if shape == 3 {
+                // Twelve patterns' worth of bitmaps are far fewer bytes than the file.
+                let all: u64 = stats.snapshot().iter().map(|m| m.bytes).sum();
+                assert!(
+                    all < file.size,
+                    "shape {shape}: read {all} of {}",
+                    file.size
+                );
+            }
+        }
+        // A legacy JSON block is read whole and still answers.
+        let docs = docs_of(["alpha beta", "gamma alpha"].into_iter().map(String::from));
+        let json_bytes = serde_json::to_vec(&TrigramFile::build_full(&docs, "s")).unwrap();
+        let file = crate::segment::put_value_bytes(&store, "tr1/legacy.bfx".into(), &json_bytes)
+            .await
+            .unwrap();
+        let cold = crate::segment::trigram_index(&store, &file).await.unwrap();
+        let f = Filter::parse(json!(["s", "Glob", "*alpha*"])).unwrap();
+        let live: RoaringBitmap = (0..2).collect();
+        let rows = cold.candidates(&store, &f, &live).await.unwrap();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), [0, 1]);
+    }
+    /// A 3,000-row text index in a stored file big enough for the ranged read.
+    async fn ranged_fixture() -> (bf_storage::Storage, Vec<String>, TrigramFile) {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let alphabet: Vec<char> = "abcdefghijkl0123 -".chars().collect();
+        let texts: Vec<String> = (0..3000)
+            .map(|_| {
+                (0..30)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        alphabet[(seed % alphabet.len() as u64) as usize]
+                    })
+                    .collect()
+            })
+            .collect();
+        let file = TrigramFile::build(&docs_of(texts.iter().cloned()), "s");
+        (store, texts, file)
+    }
+    /// Opens `bytes` as a stored file and answers `*gram*` the way a cold query does.
+    async fn cold_answer(
+        store: &bf_storage::Storage,
+        name: &str,
+        bytes: &[u8],
+        gram: &str,
+    ) -> Result<(u64, RoaringBitmap), ApiError> {
+        let file = crate::segment::put_value_bytes(store, format!("tr1b/{name}.bfx"), bytes)
+            .await
+            .unwrap();
+        let stats = Arc::new(bf_storage::BackendStats::default());
+        let index = stats
+            .scope("test", crate::segment::trigram_index(store, &file))
+            .await?;
+        let f = Filter::parse(json!(["s", "Glob", format!("*{gram}*")])).unwrap();
+        let live: RoaringBitmap = (0..3000).collect();
+        let rows = index.candidates(store, &f, &live).await?;
+        let read: u64 = stats.snapshot().iter().map(|m| m.bytes).sum();
+        Ok((read, rows))
+    }
+    /// Damage anywhere the ranged read uses is an error, never a short answer: a key byte that
+    /// keeps the keys valid and ordered, a key end, a bitmap end, a bitmap's body, a bitmap's
+    /// CRC, and the header's CRC.
+    #[tokio::test]
+    async fn ranged_read_refuses_damage_it_reads() {
+        let (store, _, file) = ranged_fixture().await;
+        let bytes = file.to_binary().unwrap();
+        let whole = Trigrams::open(&bytes, None).unwrap();
+        let gram = "abc";
+        let (read, good) = cold_answer(&store, "good", &bytes, gram).await.unwrap();
+        assert!(read < bytes.len() as u64 / 2, "the fixture reads ranged");
+        assert!(!good.is_empty());
+        // Where each part of the folded side (the side `*abc*` reads) sits.
+        let start = whole.sides[0]
+            .spans
+            .last()
+            .map_or(MAGIC.len() as u64, |s| s.0 + u64::from(s.1)) as usize;
+        let n = u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()) as usize;
+        let keys_len = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap()) as usize;
+        let key_ends = start + 8;
+        let bitmap_ends = key_ends + 4 * n;
+        let key_blob = bitmap_ends + 8 * n;
+        let header_crc = key_blob + keys_len;
+        let i = whole.sides[1].find(gram).unwrap();
+        let (body, body_len) = whole.sides[1].spans[i];
+        // The key `abd`'s last byte, one up: still valid UTF-8, still ascending.
+        let key_at = key_blob + whole.sides[1].ends[i] as usize - 1;
+        let mut cases: Vec<(&str, usize, u8)> = vec![
+            ("key byte", key_at, 0x01),
+            ("key end", key_ends + 4 * (n / 2), 0x01),
+            ("bitmap end", bitmap_ends + 8 * (n / 2), 0x01),
+            (
+                "bitmap body low bit",
+                (body + u64::from(body_len)) as usize - 5,
+                0x01,
+            ),
+            ("bitmap body first byte", body as usize, 0x01),
+            (
+                "bitmap crc",
+                (body + u64::from(body_len)) as usize - 1,
+                0x01,
+            ),
+            ("header crc", header_crc, 0x01),
+            ("count", start, 0x01),
+            ("magic", 7, 0x02),
+        ];
+        // A flip in the first side's header is read as well.
+        cases.push((
+            "first side key byte",
+            8 + 8 + 12 * whole.sides[0].ends.len(),
+            0x01,
+        ));
+        for (name, at, flip) in cases {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= flip;
+            let got = cold_answer(&store, name, &damaged, gram).await;
+            assert!(got.is_err(), "{name}: a damaged byte gave an answer");
+        }
+    }
+    /// Files of the older forms (`BFTG0001` and `BFTG0002`) are read whole, so the block's CRC
+    /// checks them, and answer as the checked form does.
+    #[tokio::test]
+    async fn older_forms_read_whole_and_answer_the_same() {
+        let (store, texts, file) = ranged_fixture().await;
+        let docs = docs_of(texts.iter().cloned());
+        let v1 = TrigramFile::build_full(&docs, "s").to_binary_v1().unwrap();
+        let v2 = file.to_binary_v2().unwrap();
+        let v3 = file.to_binary().unwrap();
+        for (k, gram) in ["abc", "0 -", "zzz", "l0l"].into_iter().enumerate() {
+            let (r3, a3) = cold_answer(&store, &format!("v3-{k}"), &v3, gram)
+                .await
+                .unwrap();
+            let (r2, a2) = cold_answer(&store, &format!("v2-{k}"), &v2, gram)
+                .await
+                .unwrap();
+            let (r1, a1) = cold_answer(&store, &format!("v1-{k}"), &v1, gram)
+                .await
+                .unwrap();
+            assert!(a1 == a3 && a2 == a3, "{gram}: forms answer differently");
+            assert!(
+                r3 < v3.len() as u64 / 2,
+                "{gram}: checked form reads ranged"
+            );
+            assert!(
+                r2 >= v2.len() as u64 && r1 >= v1.len() as u64,
+                "{gram}: whole"
+            );
+        }
+        // The old form's damage is caught by the block CRC: flip a byte after it is stored.
+        let stored = crate::segment::put_value_bytes(&store, "tr1b/old.bfx".into(), &v2)
+            .await
+            .unwrap();
+        let mut raw = store.get(&stored.key).await.unwrap().to_vec();
+        raw[v2.len() / 2] ^= 1;
+        store.put(&stored.key, raw).await.unwrap();
+        let index = crate::segment::trigram_index(&store, &stored).await;
+        assert!(index.is_err(), "a damaged old file opened");
+    }
+    /// A manifest with no `metadata_len` gets the 64 KiB guess, and two cold opens of one file
+    /// at once both succeed and agree.
+    #[tokio::test]
+    async fn ranged_open_without_metadata_len_and_concurrently() {
+        let (store, _, file) = ranged_fixture().await;
+        let bytes = file.to_binary().unwrap();
+        let stored = crate::segment::put_value_bytes(&store, "tr1b/meta.bfx".into(), &bytes)
+            .await
+            .unwrap();
+        let mut guessed = stored.clone();
+        guessed.metadata_len = 0;
+        let f = Filter::parse(json!(["s", "Glob", "*abc*"])).unwrap();
+        let live: RoaringBitmap = (0..3000).collect();
+        let (a, b, c) = tokio::join!(
+            crate::segment::trigram_index(&store, &guessed),
+            crate::segment::trigram_index(&store, &stored),
+            crate::segment::trigram_index(&store, &stored),
+        );
+        let mut answers = vec![];
+        for index in [a, b, c] {
+            let index = index.unwrap();
+            assert!(index.checked);
+            answers.push(index.candidates(&store, &f, &live).await.unwrap());
+        }
+        let whole = Trigrams::open(&bytes, None).unwrap();
+        let want = whole.candidates(&store, &f, &live).await.unwrap();
+        assert!(answers.iter().all(|a| *a == want));
     }
     /// A damaged binary file is refused at open (its framing) or at the first read of the
     /// bitmap that is damaged, and never panics: every prefix, then single and multi-byte
@@ -1606,6 +2114,27 @@ mod tests {
                 m[at] = seed as u8;
             }
             let _ = read(&m);
+        }
+    }
+    /// The checked form refuses every single-byte change: its header CRCs and bitmap CRCs
+    /// cover every byte.
+    #[test]
+    fn checked_form_refuses_every_byte_flip() {
+        let docs = docs_of(
+            ["say \"hi\" a\\b", "Ünï 🐡 straße", "abcabc abcd", "xyzzy"]
+                .into_iter()
+                .map(String::from),
+        );
+        let file = TrigramFile::build(&docs, "s");
+        let bytes = file.to_binary().unwrap();
+        let read = |m: &[u8]| Trigrams::open(m, None).and_then(|t| t.entries());
+        assert!(read(&bytes).is_ok());
+        for i in 0..bytes.len() {
+            for flip in [0x01u8, 0x80, 0xff] {
+                let mut m = bytes.clone();
+                m[i] ^= flip;
+                assert!(read(&m).is_err(), "byte {i} ^ {flip:#x} was accepted");
+            }
         }
     }
     /// A query reads only the bitmaps it asks for, charges each as it arrives, and a repeat
