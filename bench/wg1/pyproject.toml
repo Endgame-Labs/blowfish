@@ -1,0 +1,6 @@
+[project]
+name = "blowfish-bench-wg1"
+version = "0.1.0"
+description = "WG1: warm vector queries on Euclidean and f32 namespaces"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.1"]

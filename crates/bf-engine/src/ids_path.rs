@@ -20,7 +20,7 @@
 //! blocks the general path shares. Any winner that comes from the unindexed tail declines.
 use crate::{Engine, NamespaceState, lineage, query_worker, storage_error, warm_graph};
 use bf_types::{
-    ApiError, Consistency, DistanceMetric, Filter, Id, IdRef, IncludeAttributes, QueryPerformance,
+    ApiError, Consistency, Filter, Id, IdRef, IncludeAttributes, QueryPerformance,
     QueryRequest, RankBy,
 };
 use std::{
@@ -450,10 +450,7 @@ impl Engine {
                 && state.seq > 0
                 && state.checkpoint_refreshed.elapsed() < self.0.config.retention.div_f64(2.0)
         };
-        if !fresh(&state)
-            || state.metric != DistanceMetric::CosineDistance
-            || state.segments.is_empty()
-        {
+        if !fresh(&state) || state.segments.is_empty() {
             return none();
         }
         // One tier, or a base and its delta tiers: each answers from its own ready graph, and the

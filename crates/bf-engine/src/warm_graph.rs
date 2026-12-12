@@ -1673,15 +1673,17 @@ impl Cache {
                     state.metric == DistanceMetric::EuclideanSquared,
                     vector,
                 )
-                || state.metric != DistanceMetric::CosineDistance
             {
                 break 'eligible None;
             }
-            let Some((_, VectorType::F16)) =
-                state.schema.get(attribute).and_then(segment::dense_type)
-            else {
+            if state
+                .schema
+                .get(attribute)
+                .and_then(segment::dense_type)
+                .is_none()
+            {
                 break 'eligible None;
-            };
+            }
             state.ann_tiers.get(attribute).map(|sets| (attribute, sets))
         };
         // One lock for the whole query: prune, then record the heat of each tier. The keys are
