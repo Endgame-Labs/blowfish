@@ -39202,7 +39202,7 @@ results. Not measured: cold S3 (the bound above is counted in round trips on a d
 
 **What changed (no format change, no setting).** The first read is the directory (exactly `metadata_len` bytes, not the 64 KiB the other readers guess) and the start of the block, together. The block's start is a thirty-second of the file, between 64 KiB and 1 MiB (the headers are about 16 bytes a trigram: 264 KB of 19 MB for the first map and 412 KB for the second on 600-byte passages; 18.5 KB of 450 KB on 25-byte names). The two maps are laid out one after the other (keys and each bitmap's end, then the bitmaps), so the second map's header starts where the first map's bitmaps end, which the first header says. A second read gets the second header (twice the first's size as the guess, which holds it when the maps are the usual sizes) and the rest of a header that was longer than the guess, and nothing else is read until a query asks for bitmaps. Those are read as exact ranges merged when at most 64 KiB apart (the vector scans' gap rule, up to 2 MiB a read), and cached whole, not as 1 MiB blocks. A file that is legacy JSON, or a small file, reads whole as before. The warm path (the cached entry, the bitmaps it holds, and its charge) is untouched.
 
-**Not checked on this path: the block's CRC** (it covers bytes the query does not read). The framing is checked when the headers are scanned (offsets monotonic, keys ascending and on character boundaries, the two maps ending at the block's end), and each bitmap is checked when it is parsed, as TG2 already did.
+**Integrity (TR1 shipped without it; fixed in TR1b).** The ranged path skips the block's CRC (it covers bytes the query does not read), and framing checks do not catch everything: a key byte flipped to another valid ordered key (`abd` to `abe`), a shifted key end that stays sorted, or a low-bit flip in a roaring array value each dropped true matches with no error. TR1b adds a format, `BFTG0003`: a CRC-32 over each map's header (the magic, counts, key and bitmap end tables, and key blob; the open verifies it) and a CRC-32 after each bitmap inside the bitmap's own range (so reading a bitmap reads its CRC, with no extra request). Every byte a ranged read uses is covered; the directory is covered by the footer's CRCs. Files of `BFTG0001` and `BFTG0002` take the whole-file read, which the block CRC checks, until compaction rewrites them.
 
 **Correctness.** `cold_open_reads_keys_and_needed_bitmaps_only` builds four files (5 tiny documents; 3,000 documents of a 18-character alphabet whose headers fit the first read; 4,000 of a 62-character alphabet whose headers (about 2.5 MB of 6.2 MB) do not; 20,000 of a 6-character alphabet whose bitmaps are most of the file) and compares `candidates` of the cold ranged index with the whole-file reader's on 62 randomized patterns each (a literal glob, a case-insensitive glob, a regex alternation, an anchored regex, and a negated glob, all with TB2's shared folded form, and absent patterns), then a legacy JSON block. It also asserts that opening reads less than the file for the three larger shapes (under a quarter of it for the one with small headers) and that twelve patterns' bitmaps read less than the file.
 
@@ -39236,3 +39236,30 @@ The no-filter query reads the same 12.8, 46.8, and 61.1 MB before and after. A p
 - No warm regression: no code on the warm path changed (the cached entry, its held bitmaps, and its charge), and the harness's warm repeats on the same engine read 1 request and 0 bytes both before and after; local warm times were 0.1 to 9 ms in both builds (200,000 rows: 9.1, 0.8, 0.2, 1.2, and 0.7 ms before; 5.2, 0.5, 0.3, 0.5, and 0.8 ms after), within the loaded VM's noise.
 
 **What is left.** The cold path is now 3 sequential reads (the directory and the head; the second header; the bitmaps), against 1 for the whole-file read. A shorter chain needs the second header's position without reading the first, which the manifest could record (a format change: not done).
+
+**TR1b: the checked form, measured.** The two ways to cover the bitmaps, on a 20,000-row segment of 600-byte text (44,789 trigrams over both maps, 18,982,331 bytes before):
+
+| Cover | File size | Bitmap bytes read (rare glob `*puffer*`, `*zebrafish-bar*`, a common 3-gram) | Header bytes a cold open reads |
+|---|---:|---:|---:|
+| A: a CRC after each bitmap (shipped) | +179,164 B (+0.94%) | 29,040, 42,558, and 223 | +4 B a map |
+| B: a CRC per 64 KiB page of the bitmap blob | +1,128 B (+0.006%) | 393,216, 983,040, and 131,072 (pages overread) | +4 B a map, plus the page table |
+| A as first built: a CRC table in the header | +179,164 B | 29,040, 42,558, and 223 | +4 B a trigram (about 25 percent more header bytes: about 1.8 MB over 10 segments) |
+
+A reads 13 to 23 times fewer bitmap bytes than B for a rare pattern, because a bitmap is a few hundred bytes and a page is 64 KiB. The CRC after each bitmap rides in the same exact range, so it costs 4 bytes a bitmap read and no request, and the header the open reads stays 16 bytes a trigram. A table in the header would have added 1.8 MB to the 200,000-row cold open (30 percent), so it was not kept.
+
+S3 from this VM, same harness, prefix rules, and corpus as TR1 (20,000 rows a segment, `--text`, 3 cold runs each; the prefix was deleted after; bytes are the whole query's):
+
+| Rows | Pattern | Bytes TR1 | Bytes TR1b | Requests | First query TR1b (median, min) | TR1 (median, min) |
+|---:|---|---:|---:|---:|---:|---:|
+| 200,000 | absent glob | 5.9 MB | 4.61 MB | 16 | 588, 558 ms | 2,623, 2,463 ms |
+| 200,000 | rare glob | 9.9 MB | 9.77 MB | 100 | 1,734, 1,691 ms | 3,091, 3,019 ms |
+| 200,000 | rare regex alternation | 9.9 MB | 9.77 MB | 100 | 1,780, 1,703 ms | 2,900, 2,789 ms |
+| 200,000 | case-insensitive glob | 66.2 MB | 66.1 MB | 163 | 4,249, 3,929 ms | 10,559, 6,692 ms |
+| 150,000 | absent glob | 7.9 MB | 6.95 MB | 24 | 871, 513 ms | 4,906, 1,328 ms |
+| 150,000 | rare glob | 11.4 MB | 11.42 MB | 134 | 1,729, 1,679 ms | 3,538, 3,105 ms |
+| 150,000 | rare regex alternation | 11.4 MB | 11.42 MB | 134 | 1,813, 1,693 ms | 7,342, 3,601 ms |
+| 150,000 | case-insensitive glob | 53.5 MB | 53.56 MB | 145 | 2,576, 2,347 ms | 4,976, 4,503 ms |
+
+Bytes are level with TR1 (within 1 percent where the corpus was the same; the absent rows read less because this run's corpus draws differed slightly in the live set). The first cold query is no slower than TR1's anywhere; the timings are lower than TR1's, which is the link's variance (up to 3 times between runs), not a gain from this change. Warm queries read 1 request and 0 bytes, as before.
+
+**TR1b tests.** `ranged_read_refuses_damage_it_reads` flips a key byte (valid and ordered), a key end, a bitmap end, a bitmap's body, its CRC, the header CRC, a count, and the magic in a stored file read through the ranged path: each is an error. `checked_form_refuses_every_byte_flip` flips every byte of a small file three ways: none is accepted. `older_forms_read_whole_and_answer_the_same` checks `BFTG0001` and `BFTG0002` files take the whole-file read (reading at least the file), answer as the checked form does, and refuse a damaged block. `ranged_open_without_metadata_len_and_concurrently` opens one file with a missing `metadata_len` and twice at once.
