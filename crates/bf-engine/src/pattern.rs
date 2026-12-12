@@ -257,8 +257,10 @@ fn grams(text: &str) -> Vec<String> {
 /// A window with any other character (the Unicode path) is a `String` key, as before.
 #[derive(Default)]
 struct Accumulator {
-    /// `1 +` the index into `ascii` of an ASCII trigram's key, or 0. Zeroed pages are not touched
-    /// until a key lands in them, so a small input pays for few of the 8 MiB.
+    /// `1 +` the index into `ascii` of an ASCII trigram's key, or 0. Allocated zeroed on the first
+    /// ASCII window, and counted in full as foreground memory (see [`SLOT_BYTES`]) until the
+    /// accumulator drops: the allocator may hand back dirty pages that it then zeroes, so a
+    /// small input is not assumed to touch few of them.
     slot: Vec<u32>,
     /// Each distinct ASCII trigram: its key, the last row added (so a row repeating it inserts
     /// once), and its rows.
@@ -266,10 +268,20 @@ struct Accumulator {
     other: BTreeMap<String, RoaringBitmap>,
 }
 const ASCII_KEYS: usize = 1 << 21;
+/// What one accumulator's direct table holds (8 MiB); a trigram build has two.
+const SLOT_BYTES: i64 = (ASCII_KEYS * size_of::<u32>()) as i64;
+impl Drop for Accumulator {
+    fn drop(&mut self) {
+        if !self.slot.is_empty() {
+            crate::warm_graph::charge_foreground(-SLOT_BYTES);
+        }
+    }
+}
 impl Accumulator {
     /// Records `row` under a three-character ASCII window with key `key`.
     fn ascii_window(&mut self, key: u32, row: u32) {
         if self.slot.is_empty() {
+            crate::warm_graph::charge_foreground(SLOT_BYTES);
             self.slot = vec![0; ASCII_KEYS];
         }
         let slot = &mut self.slot[key as usize];
@@ -322,14 +334,20 @@ impl Accumulator {
     }
     /// The trigrams as the sorted map the file is written from.
     fn finish(mut self) -> BTreeMap<String, RoaringBitmap> {
-        for (key, _, rows) in self.ascii {
+        // The table is not needed to write the map: release it (and its charge) first.
+        if !self.slot.is_empty() {
+            self.slot = Vec::new();
+            crate::warm_graph::charge_foreground(-SLOT_BYTES);
+        }
+        let mut out = std::mem::take(&mut self.other);
+        for (key, _, rows) in std::mem::take(&mut self.ascii) {
             let gram = [(key >> 14) & 127, (key >> 7) & 127, key & 127]
                 .map(|c| char::from(c as u8))
                 .iter()
                 .collect();
-            self.other.insert(gram, rows);
+            out.insert(gram, rows);
         }
-        self.other
+        out
     }
 }
 /// Where the stored JSON can be read again: the segment file (a range read, through the range

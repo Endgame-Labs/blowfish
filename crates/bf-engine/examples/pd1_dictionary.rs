@@ -29,9 +29,18 @@ fn cpu() -> f64 {
     }
     n as f64 / 1e6
 }
+/// The filter for a case. `And` is the narrow case: one row by id, then a glob over its text.
+fn filter(col: &str, op: &str, text: &str) -> serde_json::Value {
+    if op == "And" {
+        json!(["And", [["id", "Eq", 5], [col, "Glob", text]]])
+    } else {
+        json!([col, op, text])
+    }
+}
 /// A different pattern for each `k`, all keeping about a quarter of the values.
 fn pattern(op: &str, k: u64) -> String {
     match op {
+        "And" => format!("*{k}-*"),
         "Regex" => format!("^user-[0-9]*{}-(North|south)|zzq{k}zz", k % 10),
         "IGlob" => format!("{{user-*{}-north,*zzq{k}zz*}}", k % 10),
         _ => format!(
@@ -111,7 +120,8 @@ async fn run() {
         }
     }
     eprintln!("segment bytes {total}");
-    let pats: [(&str, &str); 4] = [
+    let pats: [(&str, &str); 5] = [
+        ("and", "And"),
         ("glob", "Glob"),
         ("iglob", "IGlob"),
         ("regex", "Regex"),
@@ -137,7 +147,7 @@ async fn run() {
                 e.query("ns", serde_json::from_value(prime).unwrap())
                     .await
                     .unwrap();
-                let req = json!({"rank_by":["id","asc"],"top_k":10,"filters":[col, op, pattern(op, 100 + trial)]});
+                let req = json!({"rank_by":["id","asc"],"top_k":10,"filters":filter(col, op, &pattern(op, 100 + trial))});
                 let t = Instant::now();
                 e.query("ns", serde_json::from_value(req).unwrap())
                     .await
@@ -148,7 +158,7 @@ async fn run() {
             for k in 0..8u64 {
                 // A different pattern each time, all keeping about a quarter of the values.
                 let q = pattern(op, k);
-                let req = json!({"rank_by":["id","asc"],"top_k":10,"filters":[col, op, q]});
+                let req = json!({"rank_by":["id","asc"],"top_k":10,"filters":filter(col, op, &q)});
                 let t = Instant::now();
                 let c = cpu();
                 let r = e
