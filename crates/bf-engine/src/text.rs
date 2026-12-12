@@ -733,7 +733,7 @@ pub(crate) async fn global_stats(
     let tail = std::sync::Arc::new(analyzer.gather(&state.docs));
     state
         .tail_text
-        .adjust(&analyzer, &state.docs, terms, &mut stats);
+        .adjust(&analyzer, &state.docs, &tail, terms, &mut stats);
     crate::ann::stage(started, "bm25 tail stats tokenization");
     Ok(GlobalStats {
         corpus: fields

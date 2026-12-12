@@ -38412,7 +38412,7 @@ a 600 to 990 ms BM25 query on a 300,000-row tail. The tail's counts depend only 
 which skips shared nodes and so visits only the changes, and applies them as signed deltas: replaced and deleted rows subtract their analysis, new and
 replaced rows add theirs. When the changes outnumber the tail's rows (a publication drained it, the schema changed) it rebuilds from the current rows,
 with the analysis and the tally fanned out over the query pool. One index per namespace sits in `NamespaceState` next to `tail_identity`, so every
-snapshot shares it, and it is updated under its lock: concurrent queries build it once (no herd) and later ones find only a small diff. A query reads its
+snapshot shares it, and it is updated by one query at a time (TW2b below): the others walk the rows for their own terms meanwhile, and later queries find only a small diff. A query reads its
 terms from the map in O(terms). Counts are integers, so scores are bit-identical. `gather` still runs for scoring (see the ceiling below).
 
 **Retired promptly.** The index holds the previous tail's row map only until the next sync. `apply_owned` counts the rows each write touches, and once
@@ -38449,6 +38449,41 @@ rows in the same 20 s, which made its tail larger and its RSS look 13 percent hi
 
 `perf stat` is not usable on this VM (no kernel perf tools), so the brief's instructions-per-query measure was not taken; user CPU for the whole run fell the same way as the wall clock
 (for example 54 s to 37 s of user time in pair 2 for the same appended rows and about the same query count). I did not run the EC2 wall-clock pass: the local gain is far outside the noise.
+
+### Round TW2b: the deadlock fix, and the numbers again
+
+**The bug.** `sync` held the index's mutex while it analyzed and tallied rows, in parallel from 512 and 4,096 rows. Query futures run on the query pool, and a pool thread
+that joins parallel pieces may steal another queued query job. If that job was a BM25 query on the same namespace, it locked the same `std::sync::Mutex` on the same thread
+and blocked forever, and then every query and every write on that namespace blocked behind it (`note_writes` also took the mutex, inside `apply_owned`).
+
+**The fix.** The lock now guards a slot (`index`, `building`, `epoch`) for two short sections only: take the index out (and set `building`), and put it back. Counting runs with no lock held,
+so no thread can find a lock held by itself. It cannot deadlock because no thread ever waits for another: a query that finds `building` set walks the already gathered rows for its own terms
+(the pre-TW2 cost, about 360 ms at 300,000 rows) and leaves the index alone. `note_writes` uses `try_lock` and skips when busy (the next sync catches up from the counted tail). A drop guard clears `building`
+if counting panics, and `clear()` bumps an epoch so a sync that began before a drain does not put its stale index back. A poisoned lock resets the slot to empty instead of reusing half-applied deltas.
+
+**Tests.** `concurrent_readers_and_writers_on_the_query_pool_finish_and_count_exactly` queues 42 jobs on the real query pool (`spawn_fifo`, like a query future), each on one of six snapshots of a tail of 5,000 to 11,000 rows
+that grows by 1,000 rows and replaces 200 per round, while a thread hammers `note_writes`; every result must equal a fresh walk. With the old locking (counting under the mutex) it fails with
+"deadlock: only 0 of 42 finished" after the 120 s timeout; with the fix it passes in about 2.6 s. Also: a poisoned lock resets and recounts exactly, a panic mid-sync leaves `building` clear, and the out-of-order snapshot check
+now compares every query term's document frequency, not only documents and total length.
+
+**Memory of the df map (real vocabulary).** `tw2b_memory` (ignored driver), first 300,000 NQ passages (BEIR NQ, the `text` column): 316,282 distinct terms, 13.9 MB in total (44 bytes a term including the term string, 46 bytes a row),
+**9.1 percent of the tail's logical bytes** (153.6 MB, what `drain::tail_limit` counts, and above the 5 percent bar) but 1.6 percent of the 863 MB that the rows' analyses account for (2,877 bytes a row). It is not counted separately:
+`TAIL_AMPLIFICATION` is a measured 3.4 times rounded up to 4, and adding 0.09 takes 3.4 to about 3.5, inside the rounding, so the tail limit is not made looser than its measurement. The retained previous tail
+is a clone of the live row map, which shares its rows, so it adds tree nodes only, and is released at the next sync or once writes outnumber the tail's rows. Building it from scratch took 1.9 s at 300,000 rows (release build, parallel).
+
+**Numbers again** (release, local, `memory://`, shared 8-vCPU VM with load average 7 to 11 from other workers; base is this branch with `adjust` walking every row per query, which is what main does). Live: 150,000 rows preloaded,
+40,000 appended in 1,000-row batches, 4 BM25 clients, equal rows. Five alternating pairs (the third pair's branch run landed in a busy minute):
+
+| Pair | p50 / p90 ms, base | p50 / p90 ms, branch | Wall for the 40,000 appends, base | branch | Peak RSS MB, base | branch |
+|---|---|---|---:|---:|---:|---:|
+| 1 | 432 / 719 | 239 / 385 | 18.2 s | 8.3 s | 857 | 911 |
+| 2 | 549 / 747 | 273 / 425 | 20.8 s | 9.8 s | 858 | 872 |
+| 3 | 433 / 574 | 508 / 739 | 13.2 s | 15.3 s | 866 | 864 |
+| 4 | 635 / 927 | 275 / 430 | 19.7 s | 9.0 s | 855 | 857 |
+| 5 | 603 / 905 | 282 / 433 | 17.1 s | 9.6 s | 852 | 864 |
+
+Medians: p50 549 to 275 ms (**2.0 times**), appends 18.2 to 9.6 s, peak RSS 857 to 864 MB (+0.7 percent). Static tail of 300,000 rows (`tw1_ceiling`): one reader 616 to 358 ms (1.7 times), four readers 2,539 to 1,576 ms per batch (1.6 times).
+The gain holds after the fix. While one query syncs, concurrent queries walk their own copy, so a burst of readers right after a large write pays the old cost once per concurrent reader instead of waiting for the sync.
 
 ### Ceiling for a per-snapshot posting map (measured, not built)
 
