@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.180] - 2026-12-12
+
 ### Changed
 
 - A stitched Euclidean walk now treats each far tier on its own instead of giving up on all of them. A delta whose rows the hub's frame would code more than 2 times coarser keeps its own codes at full resolution, and the walk codes the query in that frame too and adds each frame's half squared distance to the center back, so every tier is on the scale of the true half squared distance; the other deltas share the hub's frame as before (before, one far delta un-stitched every delta). A stitch that cannot be built at all (graphs under different rotations, or rows past the norm limit in the hub's frame) is remembered per member set, logged once at info, counted in `blowfish_warm_graph_stitch_refused_total`, and never retried (before, it was rebuilt every 20 s, re-reserving memory and re-coding every row, only to fail the same way). The re-coding writes straight into its final arrays, with no allocation per row, and the memory estimate for its peak now matches a measured Euclidean build (a new test). Re-coding refuses graphs whose rotation seeds differ, so a future per-graph seed cannot corrupt scores silently, and it stops when the build is cancelled. Cosine, and Euclidean tiers that share the hub's frame, are unchanged. No setting. Round WG1c in [docs/benchmarks.md](docs/benchmarks.md).
@@ -1323,7 +1325,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.179...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.180...HEAD
+[0.1.180]: https://github.com/endgame-labs/blowfish/compare/v0.1.179...v0.1.180
 [0.1.179]: https://github.com/endgame-labs/blowfish/compare/v0.1.178...v0.1.179
 [0.1.178]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...v0.1.178
 [0.1.177]: https://github.com/endgame-labs/blowfish/compare/v0.1.176...v0.1.177
