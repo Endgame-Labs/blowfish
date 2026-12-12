@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.177] - 2026-12-11
+
 ### Changed
 
 - BM25 and hybrid queries on a namespace with an unindexed tail are 1.8 times faster at a 300,000-row tail (one reader 680 to 370 ms, four readers 2.63 to 1.6 s per batch), with identical scores. During live appends with four BM25 clients, p50 fell from 425 to 244 ms (1.7 times, three alternating runs, 150,000 rows preloaded and 40,000 appended), and the 40,000 appends finished 1.2 to 1.7 times sooner; peak RSS is the same within 1 percent in the median. Each query used to walk every tail row and binary-search every query term in it to fold the tail into the document count, total length, and document frequencies (about 360 ms at 300,000 rows). The namespace now keeps those counts for its tail, per text field, and updates them by diffing the tail against the one it last counted, so a query reads its few terms from a map and only changed rows are analyzed again. The counts are integers, so scores are bit-identical (a randomized test with inserts, replaces, deletes, and drains compares them with a fresh walk). The index holds one entry per distinct term in the tail, and lets go of the old tail once writes outnumber its rows or a publication drains it. No setting. Round TW2 in [docs/benchmarks.md](docs/benchmarks.md).
@@ -1301,7 +1303,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.176...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...HEAD
+[0.1.177]: https://github.com/endgame-labs/blowfish/compare/v0.1.176...v0.1.177
 [0.1.176]: https://github.com/endgame-labs/blowfish/compare/v0.1.175...v0.1.176
 [0.1.175]: https://github.com/endgame-labs/blowfish/compare/v0.1.174...v0.1.175
 [0.1.174]: https://github.com/endgame-labs/blowfish/compare/v0.1.173...v0.1.174
