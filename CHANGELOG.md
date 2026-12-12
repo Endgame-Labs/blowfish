@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.179] - 2026-12-12
+
 ### Changed
 
 - The warm graph serves Euclidean and f32 namespaces, not only cosine f16. On 1,000,000 SIFT rows (128 dimensions, Euclidean, f32; one `m7gd.2xlarge`, both servers on the same box, three alternating 24,000-request passes at 16 clients), warm queries run **6,233 against 3,730 q/s (1.67 times)** at recall@10 of 0.9951 against 0.9960 (10,000 queries), with p50 1.04 against 1.52 ms. On 500,000 NQ rows re-declared Euclidean f32 (1,024 dimensions) they run **12,705 against 3,080 q/s (4.1 times)** at 0.9724 against 0.9674. Euclidean f16 on SIFT is 1.6 to 1.9 times. The graph is the same one cosine uses, with these differences for Euclidean: a row keeps its own magnitude, its half squared norm is stored beside its codes (4 bytes a row, which the memory reservation charges to every graph), the codes are translated by the mean of the first cluster read, and a row or query whose squared norm is over 1e30 (or not finite) is left to IVF so nothing overflows into NaN. Cosine f16 is unchanged (the same walk costs 154.8 against 156.8 microseconds a query at a fixed effort, with no change to the codes it builds). The `cosine_distance` gate and the f16 gate in the engine are gone, and so is the cosine-only check on the typed ID-only path. No setting, no format change. Round WG1 in [docs/benchmarks.md](docs/benchmarks.md).
@@ -1315,7 +1317,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.178...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.179...HEAD
+[0.1.179]: https://github.com/endgame-labs/blowfish/compare/v0.1.178...v0.1.179
 [0.1.178]: https://github.com/endgame-labs/blowfish/compare/v0.1.177...v0.1.178
 [0.1.177]: https://github.com/endgame-labs/blowfish/compare/v0.1.176...v0.1.177
 [0.1.176]: https://github.com/endgame-labs/blowfish/compare/v0.1.175...v0.1.176

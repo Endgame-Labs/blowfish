@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-12
+
+- **v0.1.179: the warm graph serves Euclidean and f32 namespaces (WG1, WG1b), BM25 over an unindexed tail is about 3 times faster (TW3), and the trigram index shrinks on ordered data (RO1).** The in-memory graph used to serve only cosine f16 tiers; it now serves Euclidean and f32 (and i8) too, at 1.67 times IVF's throughput on SIFT1M (1.6 times at matched recall) and 4.1 times on 1,024-dimension NQ, with cosine f16 unchanged. Stitched Euclidean tiers are re-coded in the hub's coordinate frame (recall on new rows 0.19 to 0.951 in a test with far-apart tiers). Tail BM25 scoring reads a flat vector in row order instead of rebuilding a 300,000-entry map per query and fans out over the query pool: one reader 330 to 113 ms, four readers 3.2 times, live p50 1.5 times, peak memory 7 percent lower, scores identical. The analysis charge per tail row is corrected to what the allocator really holds. Trigram bitmaps use Roaring run containers where smaller: 70 to 99.6 percent smaller over id-ordered rows, level elsewhere, readable by earlier releases.
+
 ## 2026-12-11
 
 - **v0.1.178: glob and regex filters compile their matcher once (PV1), and BM25 under writes is about 2 times faster (TW2, TW2b).** A glob or regex filter used to compile its pattern for every row it verified: warm case-insensitive glob went from 10.8 s to 0.11 s, glob from 310 to 2.6 ms, and regex uses 12 times fewer instructions. The unindexed tail's BM25 statistics are now kept per namespace and updated by diff instead of recounted per query: on a 300,000-row tail a query is 1.7 times faster, and with live appends and four clients p50 is 2.0 times faster (549 to 275 ms) at identical scores. The statistics are counted with no lock held, so concurrent queries never wait on each other (a deadlock in the first version was caught in review and is covered by a test). Also written up: IM1 and IM1b (a shared text scratch pool, not shipped).
