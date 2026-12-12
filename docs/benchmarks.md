@@ -37466,6 +37466,55 @@ The candidate sets are identical to the full form's (a test asserts equality, no
 
 **Tests.** `shared_form_never_loses_a_match` builds both forms over mixed case, `İ`, `ß`, Greek final sigma, the Kelvin sign, accented capitals, and 200 rows, and asserts the same candidates for 29 regexes (checking every true match is a candidate), 28 glob filters (`Glob`, `IGlob`, `NotGlob`, `NotIGlob`), and 9 fuzzy filters in both case modes. The TB1 tests now write `BFTG0001` explicitly (they cover the old reader), and they and the damage tests pass unchanged.
 
+## Round PV1: verifying a small candidate set directly (the bar is missed on S3, so that part does not ship; the glob and regex matcher cache found on the way ships)
+
+**Hypothesis (Sol).** When a pattern predicate meets a small row mask, skip the segment's trigram index and run the verifier on those rows' text, so a cold combined query (pattern plus a selective filter, or plus BM25) does not read the 30 to 97 MB trigram object.
+
+**What I built.** In `filter_rows`, a pattern predicate asked whether to verify its mask directly. The decision came from costs the code already knows, with no setting: the bytes of docs blocks the masked rows sit in (from the docs directory) against the trigram object's size. It was ski rental: verify directly while all the block bytes read that way stay under `index size / 8`, then open the index once and keep it. A resident index, and a mask that kept every row (pattern alone), always use the index. The result is the same rows by construction: the candidates are a superset of the matches and every candidate is verified. The code is on the branch `wt/pv1-direct` (commit 3079f208), with two tests: every pattern kind, `Not`, `Or`, an empty mask, a narrow mask, an `In` mask, a wide mask, and an array attribute give the rows the pattern alone gives restricted to the mask; and a cold node whose trigram object is replaced by garbage still answers every narrow-mask question and fails closed on the pattern alone, which shows the index (BFTG0001, BFTG0002, JSON, or damaged) is never opened on the direct path. The "8" is the one constant: a block byte is decompressed, parsed, and matched while an index byte is only framed (84 against 2 instructions per byte, measured), and a 40,000-row segment broke even between 0.1 and 1 times its text column, which is 0.05 to 0.4 times its index. It is a measured exchange rate, not derived, so the brief's "no new constant" is not met either.
+
+**Method.** `examples/pattern_verify.rs` (release; 40,000 rows of 600 bytes; `s` is `id % 2000`, so `s = 7` keeps 20 rows, and `In [7, 9, 11]` keeps 60). For each of 4 pattern kinds (`Glob`, `Regex`, `IGlob`, case-sensitive `Fuzzy`) and 5 shapes (pattern alone, with `Eq`, with `In`, with BM25, with `Eq` and BM25) it drops every cache, times the first query, then times 7 more with distinct patterns. User instructions (`perf_event_open`) are the steady measure, since the VM was at load 2 to 8. Main against the branch, 3 interleaved runs, medians. Memory storage first, then one S3 pair (`us-west-2`, a prefix under `tmp/pv1/`, deleted and checked empty).
+
+**Memory storage, narrow masks (the `eq`, `in`, and `eq-bm25` shapes).** The first combined query is 1.5 to 8.8 times faster by wall time (glob `eq` 62 to 12 ms, regex `eq` 45 to 13 ms, iglob `in` 100 to 11 ms, fuzzy `eq` 35 to 13 ms). It executes about twice the instructions (59 to 125 M), since it decodes the 20 docs blocks the mask touches, which memory storage makes cheap and S3 does not. Warm numbers are level, apart from the matcher cache below, and fuzzy alone is +0.6 percent.
+
+**S3 (one run each, 40,000 rows, the `eq` shapes).** Not a win.
+
+| Case (first query, ms) | Main | Direct |
+|---|---:|---:|
+| glob `eq` | 1,509 | 2,088 |
+| glob `eq` with BM25 | 748 | 1,311 |
+| regex `eq` | 715 | 914 |
+| regex `eq` with BM25 | 934 | 1,583 |
+| iglob `eq` | 847 | 631 |
+| iglob `eq` with BM25 | 843 | 456 |
+| fuzzy `eq` | 896 | 576 |
+| fuzzy `eq` with BM25 | 681 | 544 |
+
+The medians are about 845 and 760 ms, and one run each at this variance (450 to 2,100 ms) cannot tell them apart. The direct path reads the docs directory, then the blocks, then the ids object, which are dependent round trips; main reads one 30 MB object and, with zero candidates, nothing else. At 40,000 rows those cost about the same. Direct also pays when the ski-rental budget runs out: the query that opens the index anyway took 2.0 to 4.2 s. A 150,000-row segment (97 MB index) should favor direct, but I did not measure it within the time box.
+
+**Against the bars.** Cold first combined query at least 1.5 times faster: met in memory storage, **missed on S3** (about 1.1 times, within noise). The kill rule applies, so the direct path ships nothing and stays on `wt/pv1-direct`. A rerun at 150,000 rows on S3 or an `m7gd.2xlarge` is the only thing that could change that, and I recommend it only if a real workload has narrow combined queries on segments of 100 MB indexes or more.
+
+**What ships: the verifier's glob and regex matchers are compiled once, not for every row.** `filter::matches` built a `globset` matcher or a `regex::Regex` for every candidate row it checked, so verifying cost the same per row however short the text, and a case-insensitive glob (whose regex is large) cost 2.4 M instructions per row. Like the fuzzy query, the last glob and regex are now kept per thread, keyed by pattern and case mode. Nothing else changes: the same rows, the same errors. Main against the branch with the pattern alone (no direct path runs there), 3 interleaved runs, 40,000 rows, memory storage:
+
+| Case | Warm instructions, main | Branch | Warm ms, main | Branch | First query ms, main | Branch |
+|---|---:|---:|---:|---:|---:|---:|
+| glob alone | 2,811 M | 19.4 M | 310 | 2.6 | 183 | 116 |
+| glob, BM25 | 2,804 M | 10.7 M | 316 | 2.2 | 160 | 96 |
+| regex alone | 333 M | 27.2 M | 38 | 3.5 | 223 | 114 |
+| regex, BM25 | 323 M | 14.6 M | 41 | 3.4 | 217 | 111 |
+| iglob alone | 96,860 M | 401 M | 10,763 | 111 | 10,631 | 257 |
+| iglob, BM25 | 96,843 M | 402 M | 9,370 | 108 | 12,166 | 229 |
+| fuzzy alone | 80.4 M | 80.9 M | 13.6 | 18.1 | 133 | 133 |
+| fuzzy, BM25 | 79.8 M | 79.8 M | 12.1 | 13.9 | 128 | 164 |
+
+(The warm milliseconds are the median of the last 4 of 8 repeats on the branch and of 3 on main; one repeat per case is a different fuzzy query that matches more, which is why the fuzzy rows read slower on the branch in milliseconds while their instructions match. The 164 ms fuzzy BM25 first query had the same instructions as main's 128 ms, so it is load.) The case-insensitive glob over every row drops from 9.4 to 12.2 seconds to a tenth of a second at 40,000 rows, and the cold first glob and regex queries are 1.6 to 2.3 times faster. Fuzzy never used the matchers.
+
+**Tests.** `alternating_patterns_never_reuse_the_wrong_matcher` runs 14 questions twice on one thread (glob, case-insensitive glob, both negations, regex with and without `(?i)`, anchors, and an array attribute), each differing from the last in pattern, case mode, or kind. The existing glob and regex tests pass unchanged.
+
+**Lessons.**
+- **An `And` that runs the pattern last is not free.** I first moved pattern terms to the end of an `And`. It cost 1.1 M instructions (1.4 percent) on a pattern alone, because the other terms then ran over the whole segment before the pattern narrowed it. The order the user gives is kept.
+- **Highly compressible text breaks a bytes-only rule.** A column of repeated text weighs less than an eighth of its index even for the whole segment, so the first pattern-alone query went direct and verified every row. The guard (a mask that kept every row uses the index) fixes that.
+- **Fuzzy alone is unexplained noise at 3 percent.** Run alone as a single case, the build with the direct path read 77.5 M warm instructions against main's 75.2 M (+3.1 percent), and the same binaries in the full interleaved matrix read 80.9 against 80.4 M (+0.6 percent). Removing the `And` reorder, the cache probe, and the filter changes one at a time did not bring the single-case figure to main's, so I could not attribute it. The shipped branch (matchers only, no direct path) was not measured for fuzzy separately: fuzzy never calls the matchers.
+
 ## Round PB3: profile text indexing after PB2, and the serial `finish` that hid behind it (1.16 times faster to indexed; the bar of 1.3 times is missed, nothing ships)
 
 **Question.** After TA1 and PB2, the NQ text-only load indexes in about 40 s, on 4.6 of 8 cores. Where does the rest of the wall time go, and does the next one or two leads reach 1.3 times faster to indexed (at most 10 percent more peak RSS, identical segments and results)?
