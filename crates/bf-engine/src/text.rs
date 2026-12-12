@@ -731,9 +731,9 @@ pub(crate) async fn global_stats(
     crate::ann::stage(started, "bm25 shadow stats");
     let started = std::time::Instant::now();
     let tail = std::sync::Arc::new(analyzer.gather(&state.docs));
-    for summary in tail.rows.values() {
-        adjust_summary(&mut stats, summary, terms, true);
-    }
+    state
+        .tail_text
+        .adjust(&analyzer, &state.docs, &tail, terms, &mut stats);
     crate::ann::stage(started, "bm25 tail stats tokenization");
     Ok(GlobalStats {
         corpus: fields
@@ -831,38 +831,6 @@ async fn subtract_shadowed(
         }
     }
     Ok(masks)
-}
-
-fn adjust_summary(
-    stats: &mut NamespaceStats,
-    summary: &crate::text_tail::Analysis,
-    terms: &QueryTerms,
-    add: bool,
-) {
-    for (name, document) in &summary.fields {
-        let field = stats.text.entry(name.clone()).or_default();
-        let length = u64::from(document.len().max(1));
-        if add {
-            field.documents += 1;
-            field.total_length += length;
-        } else {
-            field.documents = field.documents.saturating_sub(1);
-            field.total_length = field.total_length.saturating_sub(length);
-        }
-        for term in terms.get(name).into_iter().flatten() {
-            if document.frequency(term) == 0 {
-                continue;
-            }
-            if add {
-                *field.document_frequencies.entry(term.clone()).or_default() += 1;
-            } else if let Some(count) = field.document_frequencies.get_mut(term) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    field.document_frequencies.remove(term);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
