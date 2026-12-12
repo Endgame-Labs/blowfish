@@ -38883,3 +38883,30 @@ Live (`tw2_live`, 150,000 rows preloaded, 20 s of 1,000-row appends, 4 BM25 clie
 Medians: p50 202 to 133 ms (**1.5 times**; bar: not worse), p90 373 to 346 ms, peak RSS 1,117 to 1,162 MB (+4 percent; bar 5, with 4 to 10 percent more rows appended on the branch).
 
 Unbounded thrash (a cache with no room): the shared rows are dead, so each query analyzes each row once in scoring, as it did once in `gather` before; no worse.
+
+## Round TS1: seeding the BM25 threshold from a conjunction pass (kill: a perfect seed would give 1.3 to 1.5 times server CPU, but a conjunction has `k` documents in almost no query that would use it; nothing ships)
+
+**Question (Neon).** Intersect the rarest terms' postings first, score those few documents exactly, and start the OR pass with that `k`th score as its floor. Does a high starting threshold make block-max skip enough to give 1.2 times on multi-term warm queries?
+
+**Setup.** The 1M MS MARCO fixture (`tmp/msmarco-1m-v021/`, 100 queries of `bench/scale/data/bm25-msmarco.json`, plain `text` BM25) served read-only from a local copy by a release build of main (v0.1.179), indexing off. Measured at `k` 10 and 100. A temporary patch (not kept) read a floor from a file when a query's `Floors` was created, which let a driver start the same query with any floor.
+
+**Step 1: the ceiling, using the true final `k`th score as the seed.** This is the best any seed can do (a real seed is at most the final `k`th score, and the pass that finds it costs time). Results were identical in every pair.
+
+| `k` | server instructions per query, plain | with the oracle floor | server cycles per query, plain | with the oracle floor |
+|---:|---:|---:|---:|---:|
+| 10 | 9.7 M | 6.6 M (1.46 times fewer) | 14.3 M | 10.8 M (1.3 times fewer) |
+
+Client p50 over HTTP (60 queries, 5 alternating pairs each, so it includes about 1 ms of request overhead): `k` 10, 2.28 to 1.98 ms (1.15 times); `k` 100, 3.82 to 3.28 ms (1.16 times). By query length at `k` 10, summed time ratios: 2 to 4 terms 1.00 to 1.05, 5 terms 1.32, 6 or more terms 1.43; at `k` 100: 4 terms 1.31, 6 or more 1.53. So the ramp-up is about 30 percent of the server's instructions (the profile gate of 15 percent passes), and nearly all of it is in the long queries.
+
+**Step 2: can a conjunction produce the seed?** For each query, a `ContainsAllTokens` filter on the same text with the same BM25 rank gives the top `k` of the documents holding every term, which is exactly what the AND pass would score. In the first 200 queries at `k` 10:
+
+| Query terms | Queries where the AND has at least `k` documents |
+|---:|---:|
+| 4 | 9 percent (a seed equal to the final `k`th score) |
+| 5 | 0 percent |
+| 6 | 0 percent |
+| 7 or more | 0 percent |
+
+At `k` 100, none of the 4-term or longer queries reach `k`. MS MARCO queries are questions, so most of their terms are common words and a document rarely holds all of them. The queries that do have `k` AND documents are the short ones, and those gain nothing from a perfect seed (1.00 to 1.05 times): the existing window order already raises the floor in the first few windows there. The 5-term and longer queries that would gain have an empty AND. A seed from "most terms" is a different search (it is roughly what descending window bounds already do), and I did not build it.
+
+**Verdict.** Killed at the profile and counting steps against the bar of 1.2 times p50 on multi-term queries: the ceiling is 1.15 times at p50 even with an impossible seed, and the real seed exists for about 2 percent of the multi-term queries. No code ships; the temporary patch is reverted. Not measured: BEIR NQ text (its queries are similar natural-language questions, so I expect the same), and cold. What would still pay: the ceiling says a faster floor ramp is worth up to 1.3 to 1.5 times CPU on 5-term and longer queries, so a different seed (the best few windows' exact top-`k` scored before the bounds pass finishes) is the next thing to try, not a conjunction.
