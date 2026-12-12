@@ -202,6 +202,11 @@ async fn same_graph_navigation_cpu() {
         "vector",
         queries[0].len(),
         count,
+        // The G4 diagnosis set is cosine f16, the only kind the graph served when it was written.
+        (
+            bf_vector::Metric::CosineDistance,
+            bf_vector::VectorType::F16,
+        ),
         &HotCancellation::default(),
     )
     .await
