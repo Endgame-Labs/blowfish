@@ -60,6 +60,7 @@ mod recluster;
 mod reindex;
 mod slab_repack;
 mod slab_rows;
+mod tail_text_stats;
 mod text;
 mod text_keys;
 mod text_tail;
@@ -143,6 +144,8 @@ pub(crate) struct NamespaceState {
     pub docs: imbl::OrdMap<Id, std::sync::Arc<Document>>,
     /// Cache identity shared by resident and capped views, including across checkpoint adoption.
     tail_identity: Arc<()>,
+    /// The unindexed tail's BM25 statistics, shared by every snapshot of the namespace.
+    pub(crate) tail_text: Arc<tail_text_stats::TailTextStats>,
     pub shadowed: imbl::OrdSet<Id>,
     /// The last tail entry that wrote or deleted each tail ID, so a publication can drop
     /// exactly the IDs it indexed without re-reading the WAL.
@@ -189,6 +192,7 @@ impl Default for NamespaceState {
             metric: DistanceMetric::default(),
             docs: Default::default(),
             tail_identity: Arc::default(),
+            tail_text: Arc::default(),
             shadowed: Default::default(),
             marks: Default::default(),
             entries: vec![],
@@ -280,6 +284,7 @@ impl NamespaceState {
             metric: self.metric,
             docs: Default::default(),
             tail_identity: self.tail_identity.clone(),
+            tail_text: self.tail_text.clone(),
             shadowed,
             marks: Default::default(),
             entries: self.entries.clone(),
@@ -316,6 +321,8 @@ impl NamespaceState {
             && self.created_at == b.created_at
             && b.deletes.is_empty();
         self.exists = true;
+        self.tail_text
+            .note_writes(b.deletes.len() + b.upserts.len());
         if self.schema.keys().any(|name| !b.schema.contains_key(name)) {
             self.docs.each_value_mut(|doc| {
                 Arc::make_mut(doc).retain(|name, _| b.schema.contains_key(name));
@@ -457,6 +464,7 @@ impl NamespaceState {
             .collect();
         let new_marks = survivors.iter().cloned().collect();
         self.docs = new_docs;
+        self.tail_text.clear();
         self.shadowed = new_shadowed;
         let marks = std::mem::replace(&mut self.marks, new_marks);
         self.entries.retain(|e| e.seq > through);

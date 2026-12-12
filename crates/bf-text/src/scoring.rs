@@ -818,6 +818,10 @@ impl DocumentTerms {
         };
         &self.text[start..self.entries[index].0 as usize]
     }
+    /// Each distinct term with its occurrence count, in byte order.
+    pub fn terms(&self) -> impl Iterator<Item = (&str, u32)> {
+        (0..self.entries.len()).map(|i| (self.term(i), self.entries[i].1))
+    }
     /// Retained token count, before the corpus's minimum-one normalization.
     pub fn len(&self) -> u32 {
         self.length
