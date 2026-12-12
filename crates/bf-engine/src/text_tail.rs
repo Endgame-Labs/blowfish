@@ -81,7 +81,25 @@ pub(crate) struct PreparedTail {
     key: Arc<str>,
     /// The analyses of the snapshot's rows, in the row map's (identifier) order. A query that
     /// walks the same snapshot reads row `i` at position `i`: no lookup, and no map to build.
-    pub rows: Vec<Arc<Analysis>>,
+    ///
+    /// Weak, so the analysis cache alone decides what stays resident (and its budget what is
+    /// charged): an evicted analysis leaves a dead entry here, and a reader falls back to the
+    /// cache (and so to analyzing the row again), exactly as it would with no prepared tail.
+    /// The vector itself is shared by every query on a snapshot (see [`TailTextStats::prepared`])
+    /// and extended by diff for the next one.
+    pub rows: Vec<Weak<Analysis>>,
+}
+impl PreparedTail {
+    pub(crate) fn key(&self) -> &Arc<str> {
+        &self.key
+    }
+    /// The analysis of `doc` at position `index`, when this tail still holds it there.
+    pub(crate) fn get(&self, index: usize, doc: &Arc<Document>) -> Option<Arc<Analysis>> {
+        self.rows
+            .get(index)?
+            .upgrade()
+            .filter(|analysis| analysis.is_of(doc))
+    }
 }
 impl Analyzer {
     pub fn new(schema: &Schema) -> Self {
@@ -120,9 +138,9 @@ impl Analyzer {
     /// The analysis of the row at position `index` of the snapshot's row map. The prepared tail
     /// answers when it holds this very row there (a pointer comparison); otherwise the cache does.
     pub fn tail_at(&self, index: usize, doc: &Arc<Document>) -> Arc<Analysis> {
-        match self.prepared.as_ref().and_then(|tail| tail.rows.get(index)) {
-            Some(value) if value.is_of(doc) => value.clone(),
-            _ => self.tail(doc),
+        match self.prepared.as_ref().and_then(|tail| tail.get(index, doc)) {
+            Some(value) => value,
+            None => self.tail(doc),
         }
     }
     pub fn tail(&self, doc: &Arc<Document>) -> Arc<Analysis> {
@@ -169,7 +187,85 @@ impl Analyzer {
         let analyses = self.analyze_all(&docs);
         PreparedTail {
             key: self.key.clone(),
-            rows: analyses,
+            rows: analyses.iter().map(Arc::downgrade).collect(),
+        }
+    }
+
+    /// The prepared tail of `docs`, made from `base` (the prepared tail of `base_docs`) by
+    /// carrying over every row the two maps share and analyzing only the rows that differ. The
+    /// result is the same rows in the same order as [`Self::gather`] would give. When the
+    /// changes outnumber the rows (a drained tail, or a new schema), it is simply gathered.
+    pub(crate) fn extend(
+        &self,
+        base: &PreparedTail,
+        base_docs: &imbl::OrdMap<bf_types::Id, Arc<Document>>,
+        docs: &imbl::OrdMap<bf_types::Id, Arc<Document>>,
+    ) -> PreparedTail {
+        use imbl::ordmap::DiffItem;
+        if *base.key != *self.key || base.rows.len() != base_docs.len() {
+            return self.gather(docs);
+        }
+        // `diff` yields in key order: the base's rows that stay are a subsequence of the new ones.
+        let changes: Vec<_> = base_docs.diff(docs).collect();
+        if changes.len() > docs.len() {
+            return self.gather(docs);
+        }
+        let past_the_end =
+            |key: &bf_types::Id| base_docs.get_max().is_none_or(|(max, _)| key > max);
+        // The fresh rows (added or replaced), in position order, and where each goes.
+        let mut fresh: Vec<&Arc<Document>> = Vec::new();
+        let mut at: Vec<usize> = Vec::new();
+        let mut rows = Vec::with_capacity(docs.len());
+        if changes
+            .iter()
+            .all(|change| matches!(change, DiffItem::Add(key, _) if past_the_end(key)))
+        {
+            // Appends: nothing moves.
+            rows.extend_from_slice(&base.rows);
+            for change in &changes {
+                if let DiffItem::Add(_, doc) = change {
+                    at.push(rows.len());
+                    rows.push(Weak::new());
+                    fresh.push(doc);
+                }
+            }
+        } else {
+            let mut changes = changes.iter().peekable();
+            let mut cursor = 0;
+            for (id, doc) in docs.iter() {
+                // Removed rows sit in the base's order before this one.
+                while let Some(DiffItem::Remove(key, _)) = changes.peek() {
+                    if *key >= id {
+                        break;
+                    }
+                    cursor += 1;
+                    changes.next();
+                }
+                match changes.peek() {
+                    Some(DiffItem::Add(key, _)) if *key == id => {
+                        changes.next();
+                    }
+                    Some(DiffItem::Update { new, .. }) if new.0 == id => {
+                        changes.next();
+                        cursor += 1;
+                    }
+                    _ => {
+                        rows.push(base.rows[cursor].clone());
+                        cursor += 1;
+                        continue;
+                    }
+                }
+                at.push(rows.len());
+                rows.push(Weak::new());
+                fresh.push(doc);
+            }
+        }
+        for (position, analysis) in at.into_iter().zip(self.analyze_all(&fresh)) {
+            rows[position] = Arc::downgrade(&analysis);
+        }
+        PreparedTail {
+            key: self.key.clone(),
+            rows,
         }
     }
 }
@@ -412,7 +508,7 @@ mod tests {
             let context = read_cache::ReadContext::new(cache);
             read_cache::scope(context.clone(), async {
                 let analyzer = Analyzer::new(&schema);
-                let mut docs: imbl::OrdMap<_, _> = (0..1024)
+                let mut docs: imbl::OrdMap<bf_types::Id, Arc<Document>> = (0..1024)
                     .map(|id| {
                         (
                             bf_types::Id::Uint(id),
@@ -425,10 +521,15 @@ mod tests {
                         )
                     })
                     .collect();
-                let prepared = Arc::new(analyzer.gather(&docs));
+                // Held here, so they outlive a cache with no room (the tail keeps no reference).
+                let held = analyzer.analyze_all(&docs.values().collect::<Vec<_>>());
+                let prepared = Arc::new(PreparedTail {
+                    key: analyzer.key().clone(),
+                    rows: held.iter().map(Arc::downgrade).collect(),
+                });
                 assert_eq!(prepared.rows.len(), docs.len());
                 let original = docs[&bf_types::Id::Uint(0)].clone();
-                let summary = prepared.rows[0].clone();
+                let summary = held[0].clone();
                 let mut scoped = context;
                 scoped.text_tail = Some(prepared);
                 read_cache::scope(scoped, async {
@@ -568,6 +669,85 @@ mod tests {
         .into_iter()
         .map(|b| serde_json::from_value(b).unwrap())
         .collect()
+    }
+
+    /// A prepared tail extended by diff has the same rows in the same places as one gathered from
+    /// scratch, across appends, mid-map inserts, replaces, and deletes, and is shared as it is when
+    /// the snapshot has not changed.
+    #[tokio::test]
+    async fn an_extended_tail_matches_a_gathered_one() {
+        let schema: Schema = serde_json::from_value(json!({
+            "text":{"type":"string","full_text_search":true}
+        }))
+        .unwrap();
+        let context =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(1 << 26, 2)));
+        read_cache::scope(context, async {
+            let analyzer = Analyzer::new(&schema);
+            let slot = crate::tail_text_stats::TailTextStats::default();
+            let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut rnd = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            let row = |id: u64, word: u64| -> Arc<Document> {
+                Arc::new(
+                    serde_json::from_value(json!({"id":id,"text":format!("w{word} common")}))
+                        .unwrap(),
+                )
+            };
+            let mut docs: imbl::OrdMap<bf_types::Id, Arc<Document>> = (0..50u64)
+                .map(|id| (bf_types::Id::Uint(id * 10), row(id * 10, id)))
+                .collect();
+            let first = slot.prepared(&analyzer, &docs);
+            assert!(Arc::ptr_eq(
+                &first,
+                &slot.prepared(&analyzer, &docs.clone())
+            ));
+            for round in 0..200 {
+                let mut next = docs.clone();
+                for _ in 0..1 + rnd() % 8 {
+                    // Appends past the end on half the rounds, anywhere otherwise.
+                    let id = if round % 2 == 0 {
+                        1000 + round * 20 + rnd() % 20
+                    } else {
+                        rnd() % 1200
+                    };
+                    match rnd() % 4 {
+                        0 => {
+                            next.remove(&bf_types::Id::Uint(id));
+                        }
+                        _ => {
+                            next.insert(bf_types::Id::Uint(id), row(id, rnd() % 100));
+                        }
+                    }
+                }
+                let extended = slot.prepared(&analyzer, &next);
+                let gathered = analyzer.gather(&next);
+                assert_eq!(extended.rows.len(), next.len(), "round {round}");
+                for (index, doc) in next.values().enumerate() {
+                    // A row the shared vector cannot serve (for example, replaced by identical
+                    // content, which the map diff does not report) falls back to the cache, as
+                    // scoring does through `tail_at`; the analysis is the same either way.
+                    let a = extended
+                        .get(index, doc)
+                        .unwrap_or_else(|| analyzer.tail(doc));
+                    let b = gathered
+                        .get(index, doc)
+                        .unwrap_or_else(|| analyzer.tail(doc));
+                    assert!(Arc::ptr_eq(&a, &b), "round {round} row {index}");
+                }
+                docs = next;
+            }
+            slot.clear();
+            assert!(Arc::ptr_eq(
+                &slot.prepared(&analyzer, &docs),
+                &slot.prepared(&analyzer, &docs.clone())
+            ));
+        })
+        .await;
     }
 
     /// `TW1_TAIL_ROWS=300000 cargo test --release -p bf-engine -- --ignored tw1_ceiling --nocapture`

@@ -730,7 +730,7 @@ pub(crate) async fn global_stats(
     };
     crate::ann::stage(started, "bm25 shadow stats");
     let started = std::time::Instant::now();
-    let tail = std::sync::Arc::new(analyzer.gather(&state.docs));
+    let tail = state.tail_text.prepared(&analyzer, &state.docs);
     state
         .tail_text
         .adjust(&analyzer, &state.docs, &tail, terms, &mut stats);
