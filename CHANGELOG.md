@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A query that orders by `id` alone (either direction, no per-group limit) reads only as many rows as the answer needs. Each segment's rows are in ID order, so its first `limit + offset` live rows hold everything it can contribute; before, every row the filter kept was read and ranked. A glob, case-insensitive glob, or regex filter also stops verifying: the trigram index narrows the rows, and their stored text is checked one wave of blocks at a time (1, 2, 4, ...) until enough match. Over 200,000 rows on local files, a cold `id asc, limit 10` glob or regex that matches 1 row in 10 runs 7 to 10 times faster (827 to 26 requests, 8.6 to 5.7 MB, the rest being the trigram index) and 18 to 26 times faster warm; with no filter it runs 22 times faster cold (3.1 MB to 264 KB). Rare and absent matches read the same bytes or fewer. The same rows, in both directions, with deletes, replacements, and the WAL tail; segments that mix integer and string IDs are read in full. No setting. Round IE1 in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.1.181] - 2026-12-12
 
 ### Changed

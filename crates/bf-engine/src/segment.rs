@@ -1558,6 +1558,18 @@ pub(crate) async fn ids(store: &Storage, segment: &Segment) -> Result<Arc<IdInde
         index,
     ))
 }
+/// Whether every ID of the segment is the same kind (all integers or all strings), so row order
+/// is also the order the query engine ranks IDs in.
+pub(crate) async fn uniform_ids(store: &Storage, segment: &Segment) -> Result<bool, ApiError> {
+    if segment.consecutive_ids_from.is_some() {
+        return Ok(true);
+    }
+    let ids = ids(store, segment).await?;
+    Ok(match (ids.first(), ids.last()) {
+        (Some(a), Some(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        _ => true,
+    })
+}
 /// The IDs of the given rows of a segment, in row order.
 pub(crate) async fn row_ids(
     store: &Storage,
@@ -2622,15 +2634,8 @@ pub(crate) fn merge_packed<D>(
     }
     Ok(out)
 }
-/// Cache a predicate over one immutable live generation, before applying WAL shadows. Snapshot
-/// prefetch and query planning share this result, rather than decoding and scanning a large
-/// value dictionary twice on every query. Schema and file keys also fence schema-only changes.
-pub(crate) async fn filter_live(
-    store: &Storage,
-    segment: &Segment,
-    f: &Filter,
-    schema: &Schema,
-) -> Result<Arc<RoaringBitmap>, ApiError> {
+/// The predicate-cache key of `f` over `segment`.
+fn filter_live_key(segment: &Segment, f: &Filter, schema: &Schema) -> Result<String, ApiError> {
     // Object keys name immutable bytes, so the file keys, sizes, and live generation identify the
     // segment. The bulky dictionary chunk indexes they carry derive from those objects and are
     // left out, since serializing them on every query cost about a fifth of a selective filter's CPU.
@@ -2655,6 +2660,18 @@ pub(crate) async fn filter_live(
     );
     let key =
         serde_json::to_string(&("filter-live-v2", identity, f, schema)).map_err(index_error)?;
+    Ok(key)
+}
+/// Cache a predicate over one immutable live generation, before applying WAL shadows. Snapshot
+/// prefetch and query planning share this result, rather than decoding and scanning a large
+/// value dictionary twice on every query. Schema and file keys also fence schema-only changes.
+pub(crate) async fn filter_live(
+    store: &Storage,
+    segment: &Segment,
+    f: &Filter,
+    schema: &Schema,
+) -> Result<Arc<RoaringBitmap>, ApiError> {
+    let key = filter_live_key(segment, f, schema)?;
     if let Some(rows) = read_cache::predicate(&key) {
         return Ok(rows);
     }
@@ -3121,6 +3138,110 @@ async fn dictionary_cheaper(
     }
     spend.spent.fetch_add(bytes, Relaxed);
     Ok(false)
+}
+/// The first rows, in ID order, that a glob or regex predicate keeps, found without evaluating the
+/// predicate across the whole segment: the trigram index narrows the rows, and the survivors'
+/// stored text is verified one wave of 256-row blocks at a time (1, 2, 4, ... blocks, so a query
+/// that needs many waves still takes a handful of round trips) until `k` rows match.
+///
+/// `live` holds the rows the query may return (live and not shadowed by the WAL tail). The answer
+/// holds every match in the waves read, at least the `k` first in ID order (`desc` reverses it)
+/// unless fewer than `k` match; later matches are simply not looked for. `None` means the shape is
+/// not served here (not a plain glob or regex, no trigram index, or the full result is already
+/// cached), and the caller evaluates the predicate in full.
+///
+/// A dictionary the existing rule would rent or buy is still used, so no shape pays more than
+/// before: the index is not opened when the rental says to scan the dictionary, and verification
+/// that spends as many block bytes as the dictionary costs gives up and matches the dictionary
+/// against the candidates (at most twice the cost of choosing it at once).
+pub(crate) async fn ordered_pattern_rows(
+    store: &Storage,
+    segment: &Segment,
+    f: &Filter,
+    schema: &Schema,
+    live: &RoaringBitmap,
+    desc: bool,
+    k: usize,
+) -> Result<Option<RoaringBitmap>, ApiError> {
+    let Filter::Compare { attribute, op, .. } = f else {
+        return Ok(None);
+    };
+    if !matches!(
+        op,
+        bf_types::FilterOp::Regex | bf_types::FilterOp::Glob | bf_types::FilterOp::IGlob
+    ) || k == 0
+    {
+        return Ok(None);
+    }
+    let Some(file) = segment.files.get(&format!("trigram:{attribute}")) else {
+        return Ok(None);
+    };
+    if read_cache::predicate(&filter_live_key(segment, f, schema)?).is_some() {
+        return Ok(None);
+    }
+    let dict = pattern_dictionary(store, segment, schema, attribute).await?;
+    if let Some(dict) = &dict
+        && rent_dictionary(store, segment, file, dict, live).await?
+    {
+        PATTERN_PATHS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(Some(dict.rows(f, schema, live).await?));
+    }
+    let index = trigram_index(store, file).await?;
+    let candidates = index.candidates(store, f, live).await?;
+    if candidates.is_empty() {
+        return Ok(Some(candidates));
+    }
+    PATTERN_PATHS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ids = ids(store, segment).await?;
+    let column = match &dict {
+        Some(_) => docs_column(store, segment, attribute).await?,
+        None => None,
+    };
+    let columns = std::collections::BTreeSet::from([attribute.clone()]);
+    let mut out = RoaringBitmap::new();
+    let mut rows: Box<dyn Iterator<Item = u32> + Send> = if desc {
+        Box::new(candidates.iter().rev())
+    } else {
+        Box::new(candidates.iter())
+    };
+    let (mut wave, mut spent) = (1usize, 0u64);
+    let mut pending = rows.next();
+    while pending.is_some() {
+        // Take `wave` blocks of candidates.
+        let mut selected = RoaringBitmap::new();
+        let (mut blocks, mut last) = (0, None);
+        while let Some(row) = pending {
+            let block = row as usize / BLOCK_ROWS;
+            if last != Some(block) {
+                if blocks == wave {
+                    break;
+                }
+                blocks += 1;
+                last = Some(block);
+            }
+            selected.insert(row);
+            pending = rows.next();
+        }
+        if let (Some(dict), Some(col)) = (&dict, &column) {
+            spent = spent.saturating_add(verify_bytes(col, &selected, dict.bytes)?);
+            if spent >= dict.bytes && dict.holdable() && out.len() < k as u64 {
+                // Verifying cost what the dictionary does: match it against the candidates.
+                PATTERN_PATHS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Some(dict.rows(f, schema, &candidates).await?));
+            }
+        }
+        let docs = projected_documents(store, segment, &selected, Some(&columns)).await?;
+        for row in &selected {
+            if filter::matches(f, docs.get(&ids[row as usize]), None, schema)? {
+                out.insert(row);
+            }
+        }
+        if out.len() >= k as u64 {
+            break;
+        }
+        wave *= 2;
+    }
+    Ok(Some(out))
 }
 pub(crate) fn filter_rows<'a>(
     store: &'a Storage,
