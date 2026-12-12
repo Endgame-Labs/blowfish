@@ -39235,3 +39235,64 @@ Evaluations a query are the same to within 1 percent in every arm (for example 2
 **Verdict: killed.** Neither candidate keeps recall within 0.002 at an `ef` at most 1.2 times today's on both datasets. Sparse fails on both. 4-bit passes on 1,024-d NQ (and shrinks its graph 37.4 percent) but fails on 128-d SIFT (recall 0.0045 to 0.04 lower, and the 35 percent graph bar is out of reach there for any code format). One way per thing rules out a 4-bit format used only above some width. Nothing in the tree changes, no setting is added, and no SPEC change is needed.
 
 **Left for Kyle.** A width-dependent format (4-bit codes when the padded dimension is at least 512, say, and SQ8 below) would take 37 percent off NQ-shaped graphs at equal recall by this measurement. It adds a second code path to the build, the walk, the stitched frames (WG1b, WG1c), the one-bit screen, and the reservation, and the throughput gain is unmeasured: no server, local, or EC2 run was made, because the format failed the bar before that step. If a high-dimensional-only win is worth two paths, say so and I will build it. Not tried: a graph built with 4-bit scoring, products with a per-block scale (SQ4 found block scales cut the error by 18 to 32 percent), and 5 or 6 bits for low dimensions.
+
+### Round Q4Cb: throughput of 4-bit graph codes on NQ (measure only: about 1.15 times the q/s at 500K rows and 1.07 to 1.13 times at 2.68M, at the same recall, with 37.4 percent less graph; nothing ships)
+
+**Question.** Kyle needs the throughput number to decide whether a width-dependent code format (4-bit at 512 or more padded dimensions, SQ8 below) is worth a second path. Q4C showed 4-bit matches SQ8's recall on NQ and shrinks the graph 37 percent, but measured no walk.
+
+**Prototype (a throwaway; not on this branch).** A cargo feature `q4proto` in `bf-vector` makes every graph row two signed 4-bit codes a byte (coordinate `j` in the low nibble, `j + dims/2` in the high one), one scale a row at the row's largest magnitude over 7 (the symmetric arm of Q4C). The query stays SQ8. It covers the **build as well as the walk**: the encoder, the row-to-row distance (one packed row against four, with `SDOT` after a shift and an arithmetic shift per nibble), the query-to-row score, prefetch, and the one-bit codes' mean and signs. It does not cover the stitched Euclidean frames (`reframed`, delta tiers), the reservation arithmetic, or the other callers, so it is a measurement and not a design. A test checks the packed kernels (including NEON) against an unpacked reference. The code lives on the local branch `wt/q4cb-proto` (commit `4dff4034`, not pushed); this branch has docs only.
+
+**Method.** One on-demand `m7gd.2xlarge` (Graviton 3, 8 vCPU, 32 GiB, local NVMe, Amazon Linux 2023), us-west-2, about 0.6 instance-hours (roughly $0.35), terminated, with its key pair and security group deleted and no tagged instances, volumes, or bucket objects left. Both arms are **one source tree built twice** on the box, with the feature off (main's walk: the switch is a `const`) and on, so they differ in nothing but the constant-folded switch. Each arm builds the production `HotGraphBuilder` graph with 8 threads (production passes and degree), then walks with `candidates(q, ef, 30)` and the exact rerank over in-memory f16 vectors (top 10 of the best 30 by code score), the same rerank in both arms.
+- **Rows.** The NQ fixture's first 500,000 rows (all finite), and all 2,681,468 rows. Rows are inserted in a coarse spatial order (the nearest of 512 sampled centroids), the same for both arms, to approximate the IVF leaf order that production gives; it is coarser than production's, so absolute q/s are not comparable with a server's. The graph is one tier (no stitching).
+- **Queries and truth.** All 3,452 queries in the fixture, with exact top 10 by brute force over the same rows.
+- **Throughput.** 16 client threads on the 8 vCPUs, one untimed pass and then three timed passes of all queries, the mean of the three. **Latency**: one client, every query timed, two passes (6,904 samples).
+- **Pairing.** Order SQ8, 4-bit, 4-bit, SQ8, then 4-bit, SQ8, SQ8, 4-bit at 500K (four builds an arm), and SQ8, 4-bit, 4-bit, SQ8 at 2.68M (two builds an arm). Tables are means over builds. A build is not deterministic across runs (the parallel build), and recall at one `ef` moves by up to about 0.004 between builds of the same arm, so differences under 0.002 are noise.
+- **Matched recall.** The two arms' recall at one `ef` is within 0.0003 at `ef` 80 or more at 500K, and 4-bit is 0.0005 to 0.0027 *higher* at 2.68M, so the same `ef` is the matched-recall comparison. At 2.68M the ratio at truly matched recall would be slightly larger than the table's (4-bit would need a slightly smaller `ef`). The only points where 4-bit is lower are `ef` 40 and 60 at 500K (by 0.0021 and 0.0007).
+
+**NQ 500K** (rows 0 to 499,999; 3,452 queries):
+
+| `ef` | Recall@10, SQ8 / 4-bit | q/s at 16 clients, SQ8 / 4-bit | Ratio | p50 ms at 1 client, SQ8 / 4-bit | p99 ms, SQ8 / 4-bit |
+|---:|---|---|---:|---|---|
+| 40 | 0.9682 / 0.9661 | 36,397 / 42,323 | 1.16 | 0.191 / 0.165 | 0.277 / 0.241 |
+| 60 | 0.9776 / 0.9769 | 29,194 / 33,965 | 1.16 | 0.235 / 0.204 | 0.341 / 0.303 |
+| 80 | 0.9827 / 0.9824 | 25,220 / 28,971 | 1.15 | 0.276 / 0.241 | 0.402 / 0.354 |
+| 100 | 0.9857 / 0.9854 | 21,853 / 25,091 | 1.15 | 0.320 / 0.277 | 0.468 / 0.408 |
+| 120 | 0.9877 / 0.9877 | 18,895 / 21,850 | 1.16 | 0.362 / 0.311 | 0.528 / 0.458 |
+| 160 | 0.9902 / 0.9903 | 15,833 / 18,272 | 1.15 | 0.444 / 0.382 | 0.653 / 0.571 |
+| 240 | 0.9928 / 0.9930 | 11,682 / 13,448 | 1.15 | 0.601 / 0.524 | 0.895 / 0.787 |
+
+**NQ full, 2,681,468 rows:**
+
+| `ef` | Recall@10, SQ8 / 4-bit | q/s at 16 clients, SQ8 / 4-bit | Ratio | p50 ms at 1 client, SQ8 / 4-bit | p99 ms, SQ8 / 4-bit |
+|---:|---|---|---:|---|---|
+| 40 | 0.9485 / 0.9512 | 29,041 / 31,606 | 1.09 | 0.241 / 0.216 | 0.375 / 0.334 |
+| 60 | 0.9634 / 0.9650 | 23,213 / 24,812 | 1.07 | 0.294 / 0.269 | 0.453 / 0.414 |
+| 80 | 0.9707 / 0.9721 | 20,029 / 21,859 | 1.09 | 0.353 / 0.317 | 0.547 / 0.483 |
+| 100 | 0.9753 / 0.9758 | 16,974 / 18,906 | 1.11 | 0.399 / 0.368 | 0.613 / 0.560 |
+| 120 | 0.9777 / 0.9786 | 15,080 / 16,601 | 1.10 | 0.452 / 0.417 | 0.702 / 0.643 |
+| 160 | 0.9821 / 0.9827 | 12,218 / 13,803 | 1.13 | 0.558 / 0.510 | 0.883 / 0.791 |
+| 240 | 0.9864 / 0.9868 | 8,920 / 10,120 | 1.13 | 0.758 / 0.694 | 1.202 / 1.089 |
+
+**Memory and build.**
+
+| | SQ8 | 4-bit | Change |
+|---|---:|---:|---:|
+| 500K: `resident_bytes` (a row) | 684,500,004 (1,369) | 428,500,004 (857) | -37.4 percent |
+| 500K: process RSS after the build (before the exact vectors) | 691,744 KiB | 439,432 KiB | -36.5 percent |
+| 500K: peak RSS during the build | 886,344 KiB | 634,092 KiB | -28.5 percent |
+| 500K: RSS serving (with 1 GiB of f16 exact vectors) | 1,699,548 KiB | 1,447,296 KiB | -15 percent |
+| 500K: build seconds (4 builds each, 8 threads) | 17.5 | 18.0 to 18.4 | +3 to 5 percent |
+| 2.68M: `resident_bytes` (a row) | 3,670,929,696 (1,369) | 2,298,018,080 (857) | -37.4 percent |
+| 2.68M: process RSS after the build | 3,628,292 KiB | 2,285,164 KiB | -37 percent |
+| 2.68M: peak RSS during the build | 4,675,084 KiB | 3,331,764 KiB | -29 percent |
+| 2.68M: RSS serving (with 5.1 GiB of f16 exact vectors) | 9,007,588 KiB | 7,664,452 KiB | -15 percent |
+| 2.68M: build seconds (2 builds each) | 109.3 and 111.6 | 113.4 and 113.9 | +3 percent |
+
+**Reading it.**
+- **Throughput at 16 clients: 1.15 times at 500K** (1.15 to 1.16 at every `ef`) and **1.07 to 1.13 times at 2.68M** (1.07 to 1.09 at `ef` 40 to 80, rising to 1.13 at `ef` 160 to 240). At the same recall, 4-bit also reads 1 to 2 percent more scores a query (0.5 to 1 percent at 500K, 1.4 to 2.6 percent at 2.68M; 632 against 629 at `ef` 80, 500K), which the ratios already include.
+- **Latency at 1 client: p50 and p99 fall 12 to 14 percent at 500K and 8 to 12 percent at 2.68M.**
+- **The gain is smaller than the byte ratio** (half the code bytes would be 2 times if the walk were only code reads) because a hop also reads adjacency, the visited words, the one-bit rows, and the norm and scale tables, which do not shrink, and 4-bit unpacking costs more instructions a row than SQ8 (Q4C counted 1.3 times). The gain is also smaller at 2.68M than at 500K in this run, and I did not find out why (the larger graph's bigger working set should favor smaller rows, and the few percent more rows 4-bit scores a query at 2.68M are too few to account for a drop from 1.15 to 1.07 to 1.13).
+- **Build cost is 3 percent more**, because the build scores rows with the packed codes too.
+- The resident graph is 37.4 percent smaller at both sizes, as Q4C counted. Process RSS follows it while the exact f16 vectors (not a graph cost, and the same in both arms) dominate a serving process: serving RSS falls 15 percent here.
+
+**What this does not show.** One host type (Graviton 3, where the kernels were written for `SDOT`), one dataset shape (1,024-d NQ cosine), 16 clients on 8 vCPUs in one process with in-memory exact vectors (not a server with its cache and rerank reads), a single-tier graph, and a coarse spatial order. It does not cover SIFT-shaped (128-d) graphs, which Q4C showed 4-bit cannot serve at equal recall, nor a stitched or Euclidean 4-bit graph, whose frames would need their own recoding (`reframed` re-encodes at the hub's scale, and its coarsening limit was tuned for SQ8). Cost: one `m7gd.2xlarge` on demand for about 0.6 hours.
