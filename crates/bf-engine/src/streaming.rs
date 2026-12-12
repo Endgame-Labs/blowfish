@@ -437,8 +437,40 @@ async fn scan<'q>(
         groups: BTreeMap::new(),
     };
     let columns = scan_columns(&state.schema, q);
-    for seg in &state.segments {
-        let allowed = snapshot::allowed(store, state, seg, q.filters.as_ref()).await?;
+    let ordered = id_order(q);
+    let k = q.total().unwrap_or(10000) + q.offset;
+    // Each segment's rows are found at once, so the round trips of one segment's waves overlap
+    // those of the others.
+    let allowed = futures::future::try_join_all(state.segments.iter().map(|seg| async move {
+        // A segment's rows are in ID order, so its first `k` rows in the requested direction hold
+        // every row it can contribute to the answer. Mixed integer and string IDs order by type
+        // (integers first) in a segment but by their JSON value in the answer, so those segments
+        // are read in full.
+        let desc = match ordered {
+            Some(desc) if k > 0 && segment::uniform_ids(store, seg).await? => Some(desc),
+            _ => None,
+        };
+        let mut allowed = None;
+        if let (Some(desc), Some(f)) = (desc, q.filters.as_ref())
+            && segment::is_ordered_pattern(f)
+        {
+            filter::validate(f, &state.schema, false)?;
+            let base = snapshot::allowed(store, state, seg, None).await?;
+            allowed =
+                segment::ordered_pattern_rows(store, seg, f, &state.schema, &base, desc, k).await?;
+        }
+        let allowed = match allowed {
+            Some(rows) => rows,
+            None => snapshot::allowed(store, state, seg, q.filters.as_ref()).await?,
+        };
+        Ok::<_, ApiError>(match desc {
+            Some(true) => allowed.iter().rev().take(k).collect(),
+            Some(false) => allowed.iter().take(k).collect(),
+            None => allowed,
+        })
+    }))
+    .await?;
+    for (seg, allowed) in state.segments.iter().zip(allowed) {
         crate::ann::stage(std::time::Instant::now(), "scan_allowed_done");
         let mut rows = allowed.iter().peekable();
         while let Some(first) = rows.peek().copied() {
@@ -467,6 +499,20 @@ async fn scan<'q>(
         }
     }
     Ok(scan)
+}
+/// The direction of a query that only orders by `id`, with no diversification: `Some(true)` for
+/// descending.
+fn id_order(q: &QueryRequest) -> Option<bool> {
+    match &q.rank_by {
+        Some(RankBy::Order(keys))
+            if keys.len() == 1
+                && keys[0].attribute == "id"
+                && q.limit.as_ref().and_then(Limit::per).is_none() =>
+        {
+            Some(keys[0].direction == Direction::Desc)
+        }
+        _ => None,
+    }
 }
 /// Scalar subqueries feeding RRF also retain only competitive rows.
 pub(crate) async fn order_candidates(
