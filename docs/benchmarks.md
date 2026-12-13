@@ -39823,3 +39823,45 @@ Answer digests were identical in every start of every arm (`c2b165e177e17979`).
 nearby term lookups into a few shared GETs. A change that wants fewer text bytes needs to keep that sharing: for
 example, a smaller block size for the dictionary only (its 32 KiB bundles), leaving the posting reads in big blocks.
 That was not tried here.
+
+## Round TB9 (killed): rarest-first row pruning for tail BM25 saves too few probes on `tw2_live`
+
+**Idea.** Score the tail with a floor (the segments' `k`th score, then each chunk's own `k`th), probe each row's query terms
+rarest first, and drop the row once what it has scored plus the most the unprobed terms could add is strictly below the
+floor. Survivors are scored by the existing lexical sum, so scores stay bit-identical. The built version
+(`PreparedQuery::score_above`, floors in `score_tail`'s text path) kept in history as commits 20408a50 and 48af1a2c,
+both reverted. It passed an oracle (random corpora, ties from duplicated rows, a prefix clause, hash-trusted and
+verified terms, floors from 0 to a seed, with a mutation check that a bound 1e-3 too tight fails).
+
+**Where the time is.** `perf record` of `tw2_live` at 16 clients (150,000 rows preloaded, 1,000-row appends, 12 s):
+`DocumentTerms::frequency_of_hash` is 56 percent of cycles (seven query threads at 7 to 9 percent each). Scoring's
+other symbols and the tail's analysis are 1 to 2 percent each. So probes are the cost, and a probe saved is worth
+roughly its share of the 56 percent.
+
+**The bound is the limit.** No tail registry holds a maximum count, so the per-term ceiling is `idf * (k1 + 1) * query
+weight` (saturation stays below `k1 + 1`). A real row's saturation is near 1, so the ceiling is about 2.2 times
+too loose, and a row is only dropped after most terms have missed. Model (200,000 rows, the exact final floor, which is
+the best case; `tb9_model`, in commit 48af1a2c): probes per row for `w5 w100 w2000 w15`:
+
+| Corpus and query | Rows with a score | Probes, today | Probes, shipped ceiling | Probes, tail-max bound |
+|---|---:|---:|---:|---:|
+| `tw2_live` data, 4 terms | 16.0% | 4 | 3.12 (1.28 times fewer) | 3.01 |
+| log-uniform words, 4 terms | 87% | 4 | 2.00 | 2.00 |
+| log-uniform words, 5 terms | 95% | 5 | 2.00 | 2.00 |
+| log-uniform words, 4 terms, one very common | 99% | 4 | 1.01 | 1.01 |
+
+A bound from the tail's largest count and shortest length (which would need a per-term maximum in the registry) adds
+almost nothing (3.12 to 3.01), so tightening is not the fix.
+
+**Measured (`tw2_live`, release, 16 clients, 15 s, three alternating pairs, shared VM at load 7 to 10).** Instructions
+per query (whole-process `perf stat` minus the 21.6 G setup, over queries served): base 193.5, 186.0, and 190.0 million;
+branch 201.6, 204.5, and 195.0 million. p50 / p90 ms: base 237 / 393, 204 / 320, 228 / 394; branch 177 / 266,
+228 / 387, 231 / 385 (the first pair's gap is load, as the instructions show). The branch is not fewer instructions: the
+saved probes (at most 12 percent of cycles by the model) are paid back by the per-row plan walk, the 128-byte frequency
+array, and the shared-floor load.
+
+**Verdict.** The kill rule (under 1.3 times fewer scoring instructions) holds on the benchmark query, so nothing ships.
+The pruning is sound and would pay on queries with a few common terms and a rare one (1.01 to 2 probes per row in the
+model's log-uniform corpora, which are my own stand-in for natural language, not MS MARCO). If a later round wants it,
+test it first on a real corpus's queries, and make the per-row work cheaper than the probe it saves (no array
+zeroing, the plan flattened, the floor read once per chunk block).
