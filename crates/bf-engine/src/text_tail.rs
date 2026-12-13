@@ -1423,7 +1423,7 @@ mod tests {
     }
 
     /// `TW1_TAIL_ROWS=300000 cargo test --release -p bf-engine -- --ignored tw1_ceiling --nocapture`
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
     #[ignore = "timing run"]
     async fn tw1_ceiling() {
         let rows: u64 = std::env::var("TW1_TAIL_ROWS")
@@ -1491,6 +1491,7 @@ mod tests {
             );
         }
         let ctx = read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(budget, 2)));
+        let sweep_ctx = ctx.clone();
         read_cache::scope(ctx, async {
             let req: QueryRequest = serde_json::from_value(
                 json!({"rank_by":["text","BM25","w5 w100 w2000 w15"],"top_k":10}),
@@ -1500,6 +1501,44 @@ mod tests {
                 indexed::execute(&store, &state, &req, &config, false)
                     .await
                     .unwrap();
+            }
+            // `TZ1_READERS=n`: only time batches of n queries on n tasks (round TZ1's scaling
+            // sweep). `join_all` polls every query on one thread, so it would serialize them.
+            if let Some(n) = std::env::var("TZ1_READERS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                let batches = 8;
+                let ctx = sweep_ctx.clone();
+                let t = std::time::Instant::now();
+                for _ in 0..batches {
+                    let tasks: Vec<_> = (0..n)
+                        .map(|_| {
+                            let (store, state, req, config, ctx) = (
+                                store.clone(),
+                                state.clone(),
+                                req.clone(),
+                                config.clone(),
+                                ctx.clone(),
+                            );
+                            tokio::spawn(read_cache::scope(ctx, async move {
+                                indexed::execute(&store, &state, &req, &config, false)
+                                    .await
+                                    .unwrap();
+                            }))
+                        })
+                        .collect();
+                    for task in tasks {
+                        task.await.unwrap();
+                    }
+                }
+                let secs = t.elapsed().as_secs_f64();
+                println!(
+                    "TZ1 readers={n} batch_ms={:.1} qps={:.2}",
+                    secs * 1e3 / batches as f64,
+                    (n * batches) as f64 / secs
+                );
+                return;
             }
             let mut full = vec![];
             let mut gather = vec![];
@@ -1546,7 +1585,7 @@ mod tests {
 
     /// Appends at a fixed rate while four clients run BM25, on a preloaded tail:
     /// `TW2_PRELOAD=150000 TW2_SECS=20 cargo test --release -p bf-engine --lib -- --ignored tw2_live --nocapture`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
     #[ignore = "timing run"]
     async fn tw2_live() {
         let env = |k: &str, d: u64| {
