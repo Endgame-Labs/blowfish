@@ -236,3 +236,38 @@ async fn the_race_starts_at_the_first_live_block() {
         assert_eq!(rows, expect(hit, &deletes, dir, 10), "{dir}");
     }
 }
+
+/// A short last block (descending) is topped up with the one before it, so the race still proves a
+/// page that the short block alone cannot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_first_block_is_topped_up_by_the_next() {
+    let _serial = SERIAL.lock().await;
+    let backend = Arc::new(Delayed::default());
+    // Rows 2816..2990 are gone, so the last block holds 10 live rows (5 hits) and the one before
+    // it is full.
+    let deletes: Vec<u64> = (2816..2990).collect();
+    build(&backend, |i| i % 2 == 0, &deletes).await;
+    let races = bf_engine::pattern_races();
+    let rows = ids_of(
+        &backend,
+        true,
+        json!(["name", "Glob", "*-hit-*"]),
+        "desc",
+        8,
+    )
+    .await;
+    assert_eq!(rows, expect(|i| i % 2 == 0, &deletes, "desc", 8));
+    let now = bf_engine::pattern_races();
+    assert_eq!([now[0] - races[0], now[1] - races[1]], [1, 1]);
+    assert_eq!(backend.in_flight.load(Ordering::SeqCst), 0);
+    // Past the two blocks the race cannot prove it, and the plan answers.
+    let rows = ids_of(
+        &backend,
+        false,
+        json!(["name", "Glob", "*-hit-*"]),
+        "desc",
+        100,
+    )
+    .await;
+    assert_eq!(rows, expect(|i| i % 2 == 0, &deletes, "desc", 100));
+}
