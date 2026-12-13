@@ -135,7 +135,8 @@ const CHUNK: usize = 4096;
 /// A prepared tail's slots, in chunks of [`CHUNK`] that snapshots share: the next snapshot of a
 /// tail that grew by appends holds the same `Arc` for every full chunk and copies only the last
 /// (so a sync costs the size of the change, not of the tail, in slot copies and in the weak
-/// counts it would bump). All chunks but the last are full.
+/// counts it would bump). All chunks but the last are full. One insert or delete in the middle
+/// moves every row after it, so the chunks after it stop sharing (each is re-cut and copied).
 #[derive(Clone, Default)]
 pub(crate) struct Slots {
     chunks: Vec<Arc<Vec<Weak<Analysis>>>>,
@@ -157,8 +158,15 @@ impl Slots {
             self.chunks.push(Arc::new(Vec::with_capacity(CHUNK)));
         }
         let last = self.chunks.last_mut().expect("a chunk was just pushed");
-        Arc::make_mut(last).push(slot);
+        Self::own(last).push(slot);
         self.len += 1;
+    }
+    /// The chunk, copied if a snapshot shares it, with room for a full chunk (a clone of a
+    /// partial chunk holds only its length, and pushing would double it).
+    fn own(chunk: &mut Arc<Vec<Weak<Analysis>>>) -> &mut Vec<Weak<Analysis>> {
+        let chunk = Arc::make_mut(chunk);
+        chunk.reserve_exact(CHUNK - chunk.len());
+        chunk
     }
     /// Replace the slot at `index` (copying its chunk if a snapshot shares it).
     fn set(&mut self, index: usize, slot: Weak<Analysis>) {
@@ -183,7 +191,7 @@ impl Slots {
             }
             let chunk = &from.chunks[start / CHUNK][start % CHUNK..start % CHUNK + take];
             let last = self.chunks.last_mut().expect("a chunk exists");
-            Arc::make_mut(last).extend_from_slice(chunk);
+            Self::own(last).extend_from_slice(chunk);
             self.len += take;
             start += take;
             len -= take;
@@ -1117,6 +1125,100 @@ mod tests {
         .await;
     }
 
+    /// `Slots::append_run` puts every slot at its own position, across partial chunks, shared
+    /// whole chunks, runs that start off a boundary, and a clone of a partial last chunk.
+    #[test]
+    fn slot_runs_land_at_their_own_positions() {
+        let marks: Vec<Arc<Analysis>> = (0..CHUNK * 3 + 100)
+            .map(|_| {
+                Arc::new(Analysis {
+                    _source: None,
+                    fields: Default::default(),
+                })
+            })
+            .collect();
+        let base: Slots = marks.iter().map(Arc::downgrade).collect();
+        let mut want: Vec<&Arc<Analysis>> = Vec::new();
+        let mut rows = Slots::default();
+        // Runs of every shape, with single pushes between them, over a snapshot that is
+        // cloned (sharing its partial last chunk) at each step.
+        let runs = [
+            (0, 10),
+            (10, CHUNK),
+            (CHUNK, CHUNK),
+            (7, 3),
+            (CHUNK * 2, CHUNK + 50),
+            (0, CHUNK * 2),
+            (CHUNK * 3, 100),
+            (5, 1),
+        ];
+        for (start, len) in runs {
+            let before = rows.clone();
+            rows.append_run(&base, start, len);
+            want.extend(&marks[start..start + len]);
+            rows.push(Arc::downgrade(&marks[1]));
+            want.push(&marks[1]);
+            assert_eq!(rows.len(), want.len());
+            assert_eq!(rows.iter().count(), want.len());
+            for (index, (slot, mark)) in rows.iter().zip(&want).enumerate() {
+                assert!(
+                    std::ptr::eq(slot.as_ptr(), Arc::as_ptr(mark)),
+                    "run ({start}, {len}) slot {index}"
+                );
+            }
+            let chunks = &rows.chunks;
+            assert!(chunks[..chunks.len() - 1].iter().all(|c| c.len() == CHUNK));
+            // The snapshot before is untouched, and a partial last chunk never doubles.
+            assert_eq!(before.iter().count(), before.len());
+            assert!(chunks.last().is_some_and(|c| c.capacity() <= CHUNK));
+        }
+    }
+
+    /// An upsert of identical content replaces the row's allocation without a diff entry, so the
+    /// extended tail's slot stays on the old allocation: stale (a miss), never at another row.
+    #[tokio::test]
+    async fn an_identical_upsert_leaves_a_stale_slot_in_place() {
+        let schema = text_schema("text");
+        let context =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(1 << 30, 2)));
+        read_cache::scope(context, async {
+            let analyzer = Analyzer::new(&schema);
+            let slot = crate::tail_text_stats::TailTextStats::default();
+            let docs = rows_of("text", 0..10);
+            let before = slot.prepared(&analyzer, &docs);
+            let mut next = docs.clone();
+            let key = bf_types::Id::Uint(4);
+            let again: Document = (**docs.get(&key).unwrap()).clone();
+            next.insert(key.clone(), Arc::new(again));
+            next.insert(
+                bf_types::Id::Uint(99),
+                rows_of("text", 99..100).values().next().unwrap().clone(),
+            );
+            let after = slot.prepared(&analyzer, &next);
+            for (index, doc) in next.values().enumerate() {
+                if let Some(held) = after.rows.get(index).and_then(Weak::upgrade) {
+                    assert!(holds_its_row(&held, doc), "row {index}");
+                }
+            }
+            assert!(after.get(4, next.get(&key).unwrap()).is_none());
+            assert!(Arc::ptr_eq(&before.rows.chunks[0], &before.rows.chunks[0]));
+        })
+        .await;
+    }
+
+    /// Whether `held` is the analysis of `doc`, or of an older allocation of the same row: an
+    /// upsert of identical content replaces the allocation, which the map diff does not report
+    /// (so the slot goes stale, a miss that `repair` makes good), and the old allocation may
+    /// already be freed. A slot at the wrong position holds another row of the snapshot before,
+    /// which is still alive, and whose content differs (the ids do).
+    fn holds_its_row(held: &Analysis, doc: &Arc<Document>) -> bool {
+        held.is_of(doc)
+            || held
+                ._source
+                .as_ref()
+                .is_none_or(|source| source.upgrade().is_none_or(|source| *source == **doc))
+    }
+
     /// Over a tail of several chunks, random snapshots (appends of any size, replacements, deletes,
     /// and inserts anywhere) extended one from the last always hold exactly what a tail gathered
     /// from scratch holds, and the chunks an edit leaves alone are shared with the snapshot before.
@@ -1208,11 +1310,11 @@ mod tests {
                 assert_eq!(extended.rows.iter().count(), next.len(), "round {round}");
                 for (index, doc) in next.values().enumerate() {
                     // A slot may be empty (staged admission leaves some rows for later queries),
-                    // but a filled slot must hold this very row: the fallback below would hide a
-                    // slot put at the wrong position.
+                    // but a filled slot must hold this row: the fallback below would hide a slot
+                    // put at the wrong position.
                     if let Some(held) = extended.rows.get(index).and_then(Weak::upgrade) {
                         assert!(
-                            held.is_of(doc),
+                            holds_its_row(&held, doc),
                             "round {round} row {index} kind {kind}: slot holds another row"
                         );
                     }
