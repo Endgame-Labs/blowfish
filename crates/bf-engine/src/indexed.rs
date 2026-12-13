@@ -313,6 +313,7 @@ async fn execute_validated(
                         {
                             context.text_shadowed = stats.shadowed;
                             context.text_tail = stats.tail;
+                            context.text_registry = stats.registry;
                             crate::read_cache::scope(context, work).await
                         } else {
                             work.await
@@ -2376,18 +2377,19 @@ async fn prepare_scalar(
         })
         .collect();
     let fallback = bf_text::CorpusStats::default();
+    let registry = crate::read_cache::context().and_then(|context| context.text_registry);
     let scorers: Vec<_> = prepared_queries
         .iter()
         .map(|(attribute, key, query, cfg)| {
-            (
-                attribute,
-                key,
-                bf_text::PreparedQuery::new(
-                    query,
-                    state.corpus.get(*attribute).unwrap_or(&fallback),
-                    cfg,
-                ),
-            )
+            let mut scorer = bf_text::PreparedQuery::new(
+                query,
+                state.corpus.get(*attribute).unwrap_or(&fallback),
+                cfg,
+            );
+            if let Some(registry) = &registry {
+                registry.bind(attribute, &mut scorer);
+            }
+            (attribute, key, scorer)
         })
         .collect();
     // A plain BM25 rank needs only its global k + offset winners. Keeping every
@@ -2403,42 +2405,43 @@ async fn prepare_scalar(
     // Each chunk keeps its own k best (the heap's order is total, ties broken by id), and the
     // chunks' winners are offered to the global heap, so the result does not depend on the split.
     let rows: Vec<(&Id, &std::sync::Arc<Document>)> = state.docs.iter().collect();
-    let score_chunk = |first: usize,
-                       chunk: &[(&Id, &std::sync::Arc<Document>)]|
-     -> Result<TailPart, ApiError> {
-        let mut part = TailPart::default();
-        for (offset, &(id, doc)) in chunk.iter().enumerate() {
-            if !q
-                .filters
-                .as_ref()
-                .map(|f| filter::matches(f, Some(doc), None, &state.schema))
-                .transpose()?
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let summary = (!scorers.is_empty()).then(|| analyzer.tail_at(first + offset, doc));
-            for (index, (attribute, _, scorer)) in scorers.iter().enumerate() {
-                let score = summary
+    let score_chunk =
+        |first: usize, chunk: &[(&Id, &std::sync::Arc<Document>)]| -> Result<TailPart, ApiError> {
+            let mut part = TailPart::default();
+            for (offset, &(id, doc)) in chunk.iter().enumerate() {
+                if !q
+                    .filters
                     .as_ref()
-                    .expect("text clause")
-                    .fields
-                    .get(**attribute)
-                    .map_or(0.0, |terms| scorer.score(terms)) as f64;
-                if top_key.is_some() {
-                    if score > 0.0 {
-                        offer(&mut part.best, id, score, true, k);
+                    .map(|f| filter::matches(f, Some(doc), None, &state.schema))
+                    .transpose()?
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                let summary = (!scorers.is_empty()).then(|| analyzer.tail_at(first + offset, doc));
+                for (index, (attribute, _, scorer)) in scorers.iter().enumerate() {
+                    let score = summary
+                        .as_ref()
+                        .expect("text clause")
+                        .fields
+                        .get(**attribute)
+                        .map_or(0.0, |terms| {
+                            scorer.score(terms, || analyzer.tokens_of(doc, attribute))
+                        }) as f64;
+                    if top_key.is_some() {
+                        if score > 0.0 {
+                            offer(&mut part.best, id, score, true, k);
+                        }
+                    } else {
+                        part.scores.push((index, id.clone(), score));
                     }
-                } else {
-                    part.scores.push((index, id.clone(), score));
+                }
+                if all {
+                    part.docs.push((id.clone(), doc.clone()));
                 }
             }
-            if all {
-                part.docs.push((id.clone(), doc.clone()));
-            }
-        }
-        Ok(part)
-    };
+            Ok(part)
+        };
     // Fan out once serial scoring costs milliseconds. Round TW3 measured 0.65 to 1.3 us a row on
     // one thread (195 to 385 ms over 300,000 rows), so 4,096 rows is 3 to 5 ms, two orders of
     // magnitude above a pool dispatch, while tails under it (a few milliseconds at most) stay on

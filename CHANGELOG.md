@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- BM25 over the unindexed tail scores integers instead of comparing term strings. A row's cached analysis now holds one word per distinct term (a 48-bit hash and a 16-bit count) instead of the term text, so the scoring loop does a binary search over `u64`s with no string compares, and each analysis is smaller. Scores, counts, and document lengths are bit-identical: a per-namespace registry of the tail's distinct terms proves which hashes belong to one term, a hash shared by two terms falls back to checking the row's tokens, and a count over 65,535 is kept in full (never saturated). Measurements are in `docs/benchmarks.md` (Round TH1).
+- A burst of BM25 queries on a tail whose statistics were dropped (after a drain or a schema change) now does the rebuild once. Every query that started before the first one published used to count the whole tail itself and throw its copy away, so eight concurrent queries on a 300,000-row tail tokenized it eight times; now one counts and the rest wait for its result (a builder that is cancelled or panics hands over to the next query). Each new row is also tokenized once instead of twice: the count's tokens make the row's cached analysis too. A prefix query finds its terms with a range scan of a sorted index instead of a pass over every term of the field, and a namespace whose older segments have no text index now gets the same registry, so its prefix queries no longer re-tokenize every tail row to confirm a match. Eight concurrent queries after a drain took 1.1 to 1.7 s and 6.7 to 10 s of CPU, against 1.3 to 7.5 s and 8 to 50 s (instructions 3 to 5 times fewer over the run). Measurements are in `docs/benchmarks.md` (Rounds TH1 and TH1b).
+
 ## [0.1.183] - 2026-12-12
 
 ### Changed

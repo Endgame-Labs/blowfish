@@ -39515,3 +39515,85 @@ With real concurrency (n tasks on a multi-thread runtime), the added cycles per 
 **Verdict.** The kill rule's first clause holds (under 10 percent against about 7 percent), and its scaling clause measures the wrong thing for the reason above: CPU per query does not grow with concurrency. Nothing ships; the slab is not built. What dominates is the scorer: about 24 percent of cycles are `memcmp` inside the per-term binary searches (a one-pass lookup was already killed in TW5b) and the rest is `score` itself. A different layout for a row's terms (a hash or a perfect-hash probe per query term, or an inverted tail posting map, which TW2's `tw2_posting` ceiling measured) is where the cycles are; the refcount is not.
 
 **Kept from the round.** `tw1_ceiling` and `tw2_live` now run on 16 runtime threads, and `TZ1_READERS=n` times n real concurrent queries. Their other output is unchanged.
+
+## Round TH1: the tail's term lists hold hashes, not strings (ships: 3.7 times fewer instructions per static tail query, 1.8 times live p50, 28 percent fewer analysis bytes)
+
+**Change.** A cached analysis (`DocumentTerms`) held each distinct term as text in one string, with an offset and a count per term, and scoring binary-searched it with string compares (Round TZ1: scoring 78 percent of cycles, `memcmp` 24). It now holds one `u64` per distinct term: the 48-bit hash of the term above a 16-bit count, in hash order. A query hashes its terms once, and scoring is a binary search over integers. The string form is gone.
+
+**Exactness.** Scores, counts, and lengths are bit-identical, by construction.
+- *Counts over 65,535 never saturate.* The entry holds a marker and the true count lives in a small side table (empty for every ordinary document).
+- *Hash collisions cannot change a count.* Each namespace's tail stats keep a registry of the tail's distinct terms by hash (a persistent `imbl` map, so a query snapshots it in constant time). It is updated with each row's real terms, so it is never stale. For a query term with hash `h`: no entry or another term's entry means no row has the term (a row that did would have put it there); an entry holding exactly that term proves a row's entry with `h` is that term; an entry holding several terms (a collision) means a match is only a candidate and is confirmed against the row's tokens. A prefix matches the hashes of the registry's terms that start with it, with the same fallback. The document frequency is read from the registry by the exact string. The comment on `tail_text_stats::Field` states the argument.
+- Tests: forced collisions (a `force-collisions` feature of `bf-text`, enabled only by `bf-engine`'s dev-dependencies, shrinks the hash to 3 bits on one thread) against the reference scorer for exact terms, absent terms, and prefixes across inserts, replaces, and deletes; counts of 65,534 to 200,001; non-ASCII terms; an empty document; a row missing the field; and the existing oracle and bit-identity tests.
+
+**Cost moved.** Tallying the tail's terms tokenized the new rows once more (the registry needs the strings; the analysis no longer carries them). Round TH1b removed that second pass. The old `walk` fallback for a query that found a sync under way is gone: the index is an immutable published snapshot a query copies in constant time, so no query waits and none walks the rows. (With the walk kept, 20 of 128 queries at 16 readers took it, and its token confirmation cost more than it saved.)
+
+**Bytes per row (300,400 NQ-style rows of 90 words, `TW5_PRESSURE=1` sizing).** Analyses were 749,060,528 bytes (2,494 per row) and are 537,419,648 (1,789 per row), 28 percent fewer, charged by `Analysis::bytes()`, which `analysis_charge_tracks_the_allocator` checks against the allocator. The tail registry is not part of the analysis cache. An early estimate of it (13.9 MB per 316,000 terms) was wrong; Round TH1b measured it with the allocator (below).
+
+**Static tail, `tw1_ceiling`, 300,000 rows, four terms, release, three alternating pairs on the loaded VM** (load average 5 to 15; `perf stat`, whole process; per-query figures are the difference between the 16-reader and 1-reader runs over their 120 extra queries, so the fixture cancels):
+
+| | instructions per query | cycles, 16 readers (whole run) | batch ms at 16 readers (three pairs) |
+|---|---:|---:|---|
+| base (main plus TZ1's knob) | 0.86 G | 185.6, 187.0, 177.2 G | 2,096; 1,859; 743 |
+| TH1 | 0.23 G | 85.9, 109.7, 87.9 G | 386; 586; 265 |
+
+That is 3.7 times fewer instructions per query and 1.7 to 2.1 times fewer cycles in the whole run, which includes a fixture that costs the same. Wall time follows but swings with the other workers' load.
+
+**Pressure (`TW5_PRESSURE=1`, cache for half the tail, 16 readers, three pairs).** Batch ms was 5,129; 5,055; 6,168 on the base and 3,046; 2,970; 3,292 with TH1: 1.7 to 1.9 times.
+
+**Live (`tw2_live`, 150,000 rows preloaded, 1,000-row appends, 20 s, 4 clients, three pairs).** p50 / p90 ms: base 193 / 441, 176 / 454, 277 / 772; TH1 106 / 149, 94 / 134, 120 / 164. That is 1.8 to 2.3 times at p50 and 3 to 4.7 times at p90, and 2 to 3 times as many queries completed in the window. Peak RSS fell from 1.44 to 1.24 GB.
+
+**Bar:** at least 1.25 times on the static stage at 16 readers (3.7 times instructions, 1.7 to 5 times wall) or 1.15 times live p50 (1.8 to 2.3 times), analysis bytes per row not higher (28 percent lower). Met on all three; nothing regressed in the runs above. The one-reader static batch is also faster (38 to 145 ms against 58 to 265 ms), though one reader's instructions per query are not separable from the fixture here.
+
+## Round TH1b: one rebuild per burst, one tokenization per row, a range scan for prefixes (ships: 3 to 4.7 times fewer instructions for eight queries after a drain)
+
+A review of Round TH1 found no correctness defect (scores are bit-identical on every path traced) and these costs. All are fixed, with the gains above kept.
+
+**One query does a given sync.** Without the old `building` flag, every query that started before the first one published copied the base index and counted the changes itself, and counting re-tokenizes rows. After a drain with a 300,000-row tail, eight concurrent BM25 queries each tokenized the whole tail and seven threw theirs away. Now a query that finds the index it needs missing registers a flight for its snapshot, and queries on that snapshot wait for it and read its published index. Queries on another snapshot count their own change, as before. The flight ends when its guard drops, so a builder that is cancelled or panics hands over to the next query.
+- *Why waiting cannot deadlock.* A waiter blocks its thread, and a pool thread that waits for its pieces runs queued queries on top of what it was doing. The first version of this change deadlocked in `concurrent_readers_and_writers_on_the_query_pool_finish_and_count_exactly` (42 queued queries, 7 pool threads): a waiter ran on top of a thread that held a piece of the builder's parallel count. The counting now runs on a pool of its own that runs nothing else (`tally_pool`), and a query run on top of the builder's own thread works alone instead of waiting for itself.
+- Tests: eight threads on one snapshot tokenize each row once, for a first build and for a drain (`a_burst_of_queries_does_one_rebuild`); a builder that is dropped, or that panics, hands over (`a_cancelled_or_panicking_builder_hands_over`); a query on the builder's thread and a query on another snapshot do not wait.
+
+**Each new row is tokenized once.** The sync tokenizes a row to count it, and from the same tokens makes the row's analysis and puts it in the analysis cache, so the prepared tail finds it there (`global_stats` now counts before it prepares). Removed rows are tokenized once, for their strings: their old analysis holds hashes only, which names a term only where no other term shares the hash, and the prepared tail never tokenizes a removed row. A test counts tokenizations of 300 new rows through the sync and the prepared tail together: 300.
+
+**A prefix is a range scan.** The registry keeps a sorted set of each field's terms beside its hash map, so a prefix reads one run of the set instead of every term of the field (about 316,000 on NQ). A test over a 40,000-term registry binds the same hashes as a full scan and scores every sampled row bit-for-bit like the reference; the sorted set is checked equal to the hash map's terms through the forced-collision churn test.
+
+**A namespace whose segments have no text index** (the `global_stats` branch for older segments) used to return no registry, so every prefix match was confirmed by re-tokenizing the tail row. It now counts the tail through the shared index like every other query, so it has the registry (and the prepared tail).
+
+**Memory (`tw2b_memory`, allocator-measured, 300,000 rows, 316,957 distinct terms).** The text is synthetic with NQ's term count (the NQ passages are not on the build machine), and bytes per term come from the allocator.
+
+| | bytes | per term |
+|---|---:|---:|
+| hash map | 27.3 MB | 86 |
+| sorted set | 10.1 MB | 32 |
+| term strings (shared by both) | 10.1 MB | 32 |
+| registry, measured whole | 47.9 MB | 151 (160 per row) |
+
+On NQ's 153.6 MB of logical tail bytes that is about 0.31 per byte, not the 0.09 that Round TH1 and `drain.rs` stated (the 44 bytes a term and 13.9 MB came from a flat estimate, not the allocator). The analyses shrank by 705 bytes a row (1.38 per logical byte) in Round TH1, more than this adds, so `TAIL_AMPLIFICATION` still holds.
+
+**Burst: eight concurrent BM25 queries right after the index is dropped** (`th1b_burst`: 300,000 rows, a cold analysis cache, `clear()`, eight clients at once on one snapshot, three rounds a run, three alternating base/new pairs; base is TH1's tip). Round 0, 1, 2 of each pair; the VM was loaded (average 4 to 6) by other workers, so wall time depends on how many cores were free:
+
+| | wall ms | CPU ms | instructions, whole run | cycles, whole run |
+|---|---|---|---:|---:|
+| base, pair 1 | 4,902; 6,009; 5,964 | 33,055; 39,429; 38,545 | 726 G | 349 G |
+| TH1b, pair 1 | 1,702; 1,136; 1,169 | 10,013; 6,976; 7,287 | 154 G | 88 G |
+| base, pair 2 | 4,622; 1,997; 3,099 | 30,132; 12,121; 18,945 | 454 G | 225 G |
+| TH1b, pair 2 | 1,240; 1,156; 1,347 | 7,416; 7,033; 7,750 | 154 G | 91 G |
+| base, pair 3 | 5,194; 7,525; 6,938 | 32,298; 50,170; 45,773 | 674 G | 329 G |
+| TH1b, pair 3 | 1,235; 1,394; 1,097 | 7,212; 7,755; 6,675 | 154 G | 86 G |
+
+That is 3 to 4.7 times fewer instructions and 2.5 to 4 times fewer cycles over the run (the fixture's build is the same in both), 1.7 to 6.3 times less wall (the gap is largest when other work is using the cores), and CPU that stays near one rebuild's worth instead of growing with the burst. An earlier, quieter run of the same pair 1 had base at 4,038; 1,348; 1,654 ms wall (25.8; 8.4; 10.0 s CPU) and TH1b at 1,098; 1,246; 1,211 ms (6.9; 7.3; 7.2 s). With cores to spare the redundant counts cost CPU, not wall.
+
+**The three TH1 benches again (three alternating pairs, release, loaded VM; pairs 1 and 2 at load 5 to 7, pair 3 at 14 to 18).**
+
+| | base (TH1 tip) | TH1b |
+|---|---|---|
+| static, 16 readers: instructions, whole run | 118.6, 118.6, 118.5 G | 106.8, 106.8, 106.7 G |
+| static, 16 readers: cycles | 98.9, 100.0, 72.7 G | 78.8, 73.4, 86.4 G |
+| static, 16 readers: batch ms | 315, 330, 191 | 257, 245, 519 (loaded) |
+| pressure, 16 readers: instructions | 1,379.2; 1,379.8; 1,379.6 G | 1,385.5; 1,385.3; 1,386.9 G |
+| pressure, 16 readers: cycles | 603.9, 620.2, 627.9 G | 636.7, 615.3, 648.6 G |
+| live p50 / p90 ms | 70 / 118, 70 / 105, 257 / 358 (loaded) | 110 / 174, 70 / 107, 241 / 319 (loaded) |
+
+The static run does 10 percent fewer instructions over the run (11.7 G, about 39,000 per row of the 300,000: the first sync no longer tokenizes each row a second time). The pressure run is unchanged (instructions +0.4 percent, cycles 1.5 percent higher on average in an eight-run alternating check at load 11 to 17: new 621, 645, 647, 608 G; base 630, 620, 629, 606 G, which is within the spread of either arm); its batch times swung from 2.9 to 8.5 s with the other workers' load and cannot separate the two. Live p50 and p90 match in the one pair that ran at the same load (70 / 107 against 70 / 105 ms); the first pair's 110 / 174 for TH1b against 70 / 118 was a loaded sample and did not repeat. Peak RSS was 1.19 to 1.26 GB against 1.22 to 1.27 GB.
+
+**Bar:** no regression on the three TH1 benches (met: instructions equal or lower, wall within the load's noise), and the burst does one rebuild (met: 3 to 5 times fewer instructions, one tokenization per row, tested).
+

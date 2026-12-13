@@ -26,6 +26,8 @@ ureq = "=3.5.2"
 [features]
 # Historical bytes for migration tests and benchmarks only.
 legacy-fixtures = []
+# Tests only: lets a test shrink term hashes so distinct terms collide.
+force-collisions = []
 
 [[example]]
 name = "tf1_build"

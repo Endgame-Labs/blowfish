@@ -64,9 +64,11 @@ const CEILING_PERCENT: u64 = 80;
 /// and is flushed: the resident rows and their analysis, plus the snapshot and build working
 /// set of the pass. Measured twice on an `m7gd.2xlarge`: 3.4 times (FM2, a 1.25 GiB tail growing
 /// the process by 4.3 GiB; FM2b, a 20 GiB cgroup growing 4.9 GiB against 2.3 GiB at a 0.5 GiB
-/// tail), rounded up to 4. The per-namespace BM25 document-frequency map (`tail_text_stats`)
-/// adds about 0.09 logical bytes per tail byte on NQ passages (13.9 MB on 153.6 MB), so 3.4 grows
-/// to about 3.5, inside the rounding.
+/// tail), rounded up to 4. The per-namespace BM25 term registry (`tail_text_stats`: a hash map
+/// and a sorted set of the tail's distinct terms) measures 160 bytes a row, about 0.31 logical
+/// bytes per tail byte on NQ passages (47.9 MB on 153.6 MB), but the analyses it sits beside
+/// shrank by 705 bytes a row, 1.38 per tail byte (Round TH1), so the total is below the 3.4
+/// measured, inside the rounding.
 /// The shared prepared tail (`text_tail::PreparedTail`) adds 8 bytes a row for its slot, and 48 more
 /// for the allocation a slot keeps after its analysis is evicted (the `Arc` header and the struct):
 /// at most 56 bytes a row, or 16.8 MB at 300,000 rows (0.11 logical bytes per tail byte on NQ
