@@ -39935,3 +39935,41 @@ is small, because the 256 KiB blocks are evicted before the next queries reuse t
 medians and costs the first query. Fixed ratio rather than the lead's step down under a 256 MiB cap: the 64 MiB run shows
 the larger block still winning there. Not tried: a cache whose blocks are already 1 MiB or more (the text blocks become
 4 MiB or more).
+
+## Round SH1 (killed at measure-first): a strong query already overlaps its WAL freshness check with the search on every path
+
+The lead proposed running the search concurrently with the HEAD of the next WAL slot, because it read the strong path as
+`T_head + T_query`. The code already does this. `query_inner` takes the resident state, then runs
+`tokio::join!(snapshot, search_snapshot(&cached))` and keeps the speculative result only when the confirmed state has the
+same `seq` and `manifest_seq`; otherwise it searches again against the confirmed state. The typed ID-only path
+(`query_ids_or_ticket`) joins its probe with its search the same way, and hands the general path a `DeclineTicket` when it
+declines, so there is no second HEAD (SP1). The probe is the shared WP1 probe on all of them. The serial
+`snapshot_hinted` HEAD runs only when no warm state is resident, when a large vector tail is being written locally
+(`active_tail`, deliberately waiting so the tail is scanned once), and for `query_exhaustive`.
+
+### Measurement
+
+`crates/bf-engine/tests/sh1_overlap.rs` (ignored, run with `--ignored --nocapture`) wraps an in-memory store so a WAL-slot
+HEAD takes 80 ms and every other read 40 ms. It builds 2,000 rows with a text index, vectors, and a small unindexed tail,
+then times 5 queries per cell on a resident namespace (release build, mean ms):
+
+| Query | Eventual | Strong | Strong HEADs per query |
+| --- | ---: | ---: | ---: |
+| BM25 | 0.3 | 83.2 | 1.0 |
+| ANN | 1.7 | 81.8 | 1.0 |
+| Filter only (`rank_by id`) | 0.2 | 82.9 | 1.0 |
+| ANN, `include_attributes: ["id"]` | 0.9 | 81.9 | 1.0 |
+| Multi-query (BM25 and ANN) | 2.7 | 81.5 | 1.0 |
+
+Strong is the HEAD plus 1.5 to 3 ms on every path, which is `max(head, search)` plus the join, never the sum, and each
+query issues exactly one HEAD. Digests of eventual and strong rows matched in every cell. The cells that drop all caches
+first cannot show a gap either way: strong is no slower than eventual there, because the cold GETs overlap the HEAD.
+
+### Why it cannot reach 1.3 times
+
+The lead's numbers (18.2 ms as 8 ms HEAD plus 10 ms search; PL3 11.9 ms strong against 5.4 ms eventual) are already the
+overlapped result. SP1 removed the second, serial HEAD and measured 20.4 to 12.1 ms. What is left is the HEAD itself: a warm
+strong query costs `max(head, search)`, so the floor is the HEAD round trip (7.5 to 10 ms in-region, the same floor CT2 found
+for late-cold BM25). Going below it needs the HEAD skipped, which means a lease or sole-writer trust. That already exists
+for a sole writer (`sole_writer_current`), and anything wider changes the protocol. No code changed. The test stays as the
+measurement harness. No bar was run in-region or under writes, because there is nothing to compare.
