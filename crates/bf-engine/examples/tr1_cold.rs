@@ -14,6 +14,64 @@ fn argument(name: &str, default: &str) -> String {
         .map(|w| w[1].clone())
         .unwrap_or_else(|| default.into())
 }
+/// Case-insensitive shapes of 8, 16, and 32 characters (TR3): a prefix of the rare word (which
+/// `--rare-word` should make at least 32 characters), and the most frequent word of the docs that
+/// long (the longest there is, if none is), then a `(?i)` alternation.
+fn long_shapes(rare: &str, words: &[String]) -> Vec<(&'static str, serde_json::Value)> {
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    for w in words {
+        *counts.entry(w.as_str()).or_default() += 1;
+    }
+    let common = |want: usize| -> String {
+        let best = counts
+            .iter()
+            .filter(|(w, _)| {
+                w.is_ascii() && w.len() >= want && !w.contains(['*', '?', '[', '{', '\\'])
+            })
+            .max_by_key(|(w, n)| (**n, w.len()))
+            .or_else(|| {
+                counts
+                    .iter()
+                    .filter(|(w, _)| w.is_ascii() && !w.contains(['*', '?', '[', '{', '\\']))
+                    .max_by_key(|(w, _)| w.len())
+            })
+            .map(|(w, _)| *w)
+            .unwrap_or("the");
+        best[..want.min(best.len())].to_uppercase()
+    };
+    let upper = rare.to_uppercase();
+    let cut = |n: usize| upper[..n.min(upper.len())].to_owned();
+    vec![
+        (
+            "iglob8-rare",
+            json!(["name", "IGlob", format!("*{}*", cut(8))]),
+        ),
+        (
+            "iglob16-rare",
+            json!(["name", "IGlob", format!("*{}*", cut(16))]),
+        ),
+        (
+            "iglob32-rare",
+            json!(["name", "IGlob", format!("*{}*", cut(32))]),
+        ),
+        (
+            "iglob8-common",
+            json!(["name", "IGlob", format!("*{}*", common(8))]),
+        ),
+        (
+            "iglob16-common",
+            json!(["name", "IGlob", format!("*{}*", common(16))]),
+        ),
+        (
+            "iglob32-common",
+            json!(["name", "IGlob", format!("*{}*", common(32))]),
+        ),
+        (
+            "regex-i-alt",
+            json!(["name", "Regex", format!("(?i)({}|QXZVJKWPMZZZZ)", cut(24))]),
+        ),
+    ]
+}
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let rows: usize = argument("--rows", "200000").parse()?;
@@ -146,6 +204,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 json!(["name", "Regex", format!("({near}|{rare})")]),
             ),
         ]
+        .into_iter()
+        .chain(long_shapes(&rare, &words))
+        .collect::<Vec<_>>()
     } else {
         vec![
             ("nofilter", json!(null)),

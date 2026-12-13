@@ -1691,8 +1691,11 @@ fn regex_branch(
     }
     match hir.kind() {
         HirKind::Concat(xs) => {
-            let mut rows = live.clone();
+            let mut rows = windowed(hir, postings, live);
             for x in xs {
+                if rows.is_empty() {
+                    break;
+                }
                 rows = regex_candidates(x, postings, &rows);
                 if rows.is_empty() {
                     break;
@@ -1707,6 +1710,129 @@ fn regex_branch(
         HirKind::Repetition(r) if r.min > 0 => regex_candidates(&r.sub, postings, live),
         _ => live.clone(),
     }
+}
+/// The characters each position of a concatenation can match, in order, or `None` where the
+/// text is not a short set of characters (a repetition, a large class, or bytes that are not
+/// UTF-8). Zero-width parts (anchors, empty) are skipped: they leave their neighbors adjacent
+/// in the text.
+fn positions(hir: &regex_syntax::hir::Hir, out: &mut Vec<Option<Vec<char>>>) {
+    use regex_syntax::hir::{Class, HirKind};
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => {}
+        HirKind::Literal(lit) => match std::str::from_utf8(&lit.0) {
+            Ok(text) => out.extend(text.chars().map(|c| Some(vec![c]))),
+            Err(_) => out.push(None),
+        },
+        HirKind::Class(Class::Unicode(class)) => {
+            let total: usize = class.iter().map(|r| r.len()).sum();
+            out.push((0 < total && total <= CLASS_CHARS).then(|| {
+                class
+                    .iter()
+                    .flat_map(|r| r.start()..=r.end())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        HirKind::Class(Class::Bytes(class)) => {
+            let total: usize = class.iter().map(|r| r.len()).sum();
+            let ascii = class.iter().all(|r| r.end() < 0x80);
+            out.push((ascii && 0 < total && total <= CLASS_CHARS).then(|| {
+                class
+                    .iter()
+                    .flat_map(|r| r.start()..=r.end())
+                    .map(char::from)
+                    .collect::<Vec<_>>()
+            }));
+        }
+        HirKind::Capture(c) => positions(&c.sub, out),
+        HirKind::Concat(xs) => xs.iter().for_each(|x| positions(x, out)),
+        _ => out.push(None),
+    }
+}
+/// The most characters a class may hold to be looked up (a case-insensitive letter is 2 to 4).
+const CLASS_CHARS: usize = 64;
+/// The most trigrams one window of a concatenation looks up.
+const WINDOW_VARIANTS: usize = 64;
+/// How the folded map spells `c`: the characters a text's lowercase holds where `c` was. A
+/// character whose lowercase is several characters (`İ`) is `None`: the text's windows around it
+/// are not windows of the pattern. The three sigmas fold to `σ` or `ς`, as the lowercase of a
+/// text does by position.
+fn folded_forms(c: char) -> Option<Vec<char>> {
+    if matches!(c, 'Σ' | 'σ' | 'ς') {
+        return Some(vec!['σ', 'ς']);
+    }
+    let mut lower = c.to_lowercase();
+    let first = lower.next()?;
+    lower.next().is_none().then_some(vec![first])
+}
+/// Candidates from every window of three consecutive positions of a concatenation, which is
+/// what a pattern too long to enumerate case variants of (a long `IGlob`, or a `(?i)` regex)
+/// has: a window of plain characters looks up its trigram in the case-sensitive map, as an
+/// enumerated string does, and any other window looks up each trigram its characters can fold
+/// to in the folded map (lowercase, as the index builder writes it), which holds the rows that
+/// have the window in any case. Windows of the text, not of the pattern: a window the folded
+/// map cannot spell (see [`folded_forms`]) or that has too many variants is skipped, which only
+/// widens the candidates. The rows are a superset of the matches; verification decides.
+fn windowed(
+    hir: &regex_syntax::hir::Hir,
+    postings: &mut Plan,
+    live: &RoaringBitmap,
+) -> RoaringBitmap {
+    let mut places = Vec::new();
+    positions(hir, &mut places);
+    let mut rows = live.clone();
+    for window in places.windows(3) {
+        let Some(sets) = window.iter().cloned().collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let plain = sets.iter().all(|set| set.len() == 1);
+        let (side, variants) = if plain {
+            (
+                Side::Sensitive,
+                vec![sets.iter().map(|set| set[0]).collect::<String>()],
+            )
+        } else {
+            let mut spelled = Vec::new();
+            for set in &sets {
+                let mut forms = Vec::new();
+                for &c in set {
+                    let Some(f) = folded_forms(c) else {
+                        forms.clear();
+                        break;
+                    };
+                    forms.extend(f);
+                }
+                forms.sort_unstable();
+                forms.dedup();
+                spelled.push(forms);
+            }
+            let count = spelled
+                .iter()
+                .try_fold(1usize, |n, f| n.checked_mul(f.len()))
+                .unwrap_or(usize::MAX);
+            if count == 0 || count > WINDOW_VARIANTS {
+                continue;
+            }
+            let mut out = vec![String::new()];
+            for forms in &spelled {
+                out = out
+                    .iter()
+                    .flat_map(|a| forms.iter().map(move |c| format!("{a}{c}")))
+                    .collect();
+            }
+            (Side::Folded, out)
+        };
+        let mut found = RoaringBitmap::new();
+        for gram in variants {
+            if let Some(posting) = postings.get(side, &gram) {
+                found |= posting.within(&rows);
+            }
+        }
+        rows &= found;
+        if rows.is_empty() {
+            break;
+        }
+    }
+    rows
 }
 fn exact_strings(hir: &regex_syntax::hir::Hir) -> Option<Vec<String>> {
     use regex_syntax::hir::{Class, HirKind};
@@ -2693,6 +2819,8 @@ mod tests {
         let (body, body_len) = whole.sides[1].spans[i];
         let cases: Vec<(&str, usize, u8)> = vec![
             ("fence byte", 14, 0x01),
+            ("fence length low", 8, 0x01),
+            ("fence length high", 11, 0x01),
             ("fence crc", section - 1, 0x01),
             ("magic", 7, 0x02),
             ("block count", block, 0x01),
@@ -3116,5 +3244,283 @@ mod tests {
                 }
             }
         }
+    }
+    /// Long case-insensitive patterns look up the folded map, not case variants: every
+    /// randomized IGlob and `(?i)` regex of 1 to 40 characters (ASCII and not, with the cased
+    /// forms that fold together: Kelvin sign, long s, the sigmas, `ß`, `İ`) keeps every row a
+    /// full scan matches, and a long one narrows to few rows.
+    #[tokio::test]
+    async fn case_insensitive_patterns_keep_every_match_and_narrow() {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for alphabet in [
+            "abcdefgh ABCDEFGH-",
+            "abKkSsσςΣßẞİiıéÉ \u{212a}\u{17f}ǅǆ",
+            "ab",
+        ] {
+            let alphabet: Vec<char> = alphabet.chars().collect();
+            let texts: Vec<String> = (0..300)
+                .map(|_| {
+                    (0..20 + next(30))
+                        .map(|_| alphabet[next(alphabet.len())])
+                        .collect()
+                })
+                .collect();
+            let docs = docs_of(texts.iter().cloned());
+            let bytes = TrigramFile::build(&docs, "s").to_binary().unwrap();
+            let file = Trigrams::open(&bytes, None).unwrap();
+            let live: RoaringBitmap = (0..texts.len() as u32).collect();
+            let schema = Schema::new();
+            let (mut long, mut narrowed) = (0, 0);
+            for _ in 0..120 {
+                let t: Vec<char> = texts[next(texts.len())].chars().collect();
+                let len = (1 + next(40)).min(t.len());
+                let from = next(t.len() - len + 1);
+                let part: String = t[from..from + len]
+                    .iter()
+                    .map(|&c| match next(4) {
+                        0 => c.to_uppercase().next().unwrap_or(c),
+                        1 => c.to_lowercase().next().unwrap_or(c),
+                        _ => c,
+                    })
+                    .collect();
+                let cut = next(len + 1);
+                let (a, b) =
+                    part.split_at(part.char_indices().nth(cut).map_or(part.len(), |(i, _)| i));
+                let patterns = [
+                    json!(["s", "IGlob", format!("*{part}*")]),
+                    json!(["s", "IGlob", format!("{a}*{b}")]),
+                    json!(["s", "Regex", format!("(?i){part}")]),
+                    json!(["s", "Regex", format!("(?i)({a}|{b}x)")]),
+                    json!(["s", "Regex", format!("(?i){a}.{{0,3}}{b}")]),
+                    json!(["s", "Regex", format!("(?i)[a-c]{part}")]),
+                    json!(["s", "Regex", format!("(?i:{a})+{b}")]),
+                    json!(["s", "Regex", format!("{a}(?i){b}")]),
+                ];
+                for p in patterns {
+                    let Ok(f) = Filter::parse(p.clone()) else {
+                        continue;
+                    };
+                    let got = file.candidates(&store, &f, &live).await.unwrap();
+                    for (row, doc) in docs.values().enumerate() {
+                        if crate::filter::matches(&f, Some(doc), None, &schema).unwrap() {
+                            assert!(got.contains(row as u32), "lost row {row} for {p}");
+                        }
+                    }
+                    if p[1] == "IGlob" && len >= 16 && alphabet.len() > 3 {
+                        long += 1;
+                        if got.len() * 4 < live.len() {
+                            narrowed += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                long == 0 || narrowed * 2 > long,
+                "long IGlobs narrowed {narrowed} of {long}"
+            );
+        }
+    }
+    /// Stores `bytes` and answers `f` the way a cold query does: the rows, the bytes read
+    /// (opening included), and the requests.
+    async fn cold_rows(
+        store: &bf_storage::Storage,
+        name: &str,
+        bytes: &[u8],
+        f: &Filter,
+        live: u32,
+    ) -> Result<(RoaringBitmap, u64, u64), ApiError> {
+        let file = crate::segment::put_value_bytes(store, format!("tr3/{name}.bfx"), bytes)
+            .await
+            .unwrap();
+        let stats = Arc::new(bf_storage::BackendStats::default());
+        let index = stats
+            .scope("test", crate::segment::trigram_index(store, &file))
+            .await?;
+        let live: RoaringBitmap = (0..live).collect();
+        let rows = index.candidates(store, f, &live).await?;
+        let snap = stats.snapshot();
+        Ok((
+            rows,
+            snap.iter().map(|m| m.bytes).sum(),
+            snap.iter().map(|m| m.requests).sum(),
+        ))
+    }
+    /// A fuzzy query on a cold blocked index (its trigrams fall in several blocks, in both
+    /// case modes) gives the whole-file reader's candidates.
+    #[tokio::test]
+    async fn fuzzy_on_a_cold_blocked_index_matches_the_whole_reader() {
+        let (store, texts, file) = ranged_fixture().await;
+        let bytes = file.to_binary().unwrap();
+        let whole = Trigrams::open(&bytes, None).unwrap();
+        let live: RoaringBitmap = (0..3000).collect();
+        let mut checked = 0;
+        for (n, text) in texts.iter().step_by(250).enumerate() {
+            let query: String = text.chars().take(12).collect();
+            for sensitive in [false, true] {
+                for distance in [0, 1, 2] {
+                    let f = Filter::parse(json!(["s", "Fuzzy", query, {
+                        "max_edit_distance": [{"min_query_chars": 3 * (distance + 1), "distance": distance}],
+                        "case_sensitive": sensitive
+                    }]))
+                    .unwrap();
+                    let want = whole.candidates(&store, &f, &live).await.unwrap();
+                    let (got, read, _) = cold_rows(
+                        &store,
+                        &format!("fz{n}-{sensitive}-{distance}"),
+                        &bytes,
+                        &f,
+                        3000,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(got == want, "fuzzy {query} d{distance} case {sensitive}");
+                    assert!(read < bytes.len() as u64, "fuzzy read the whole file");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 30);
+    }
+    /// Trigrams at the edges of key blocks, in both maps: equal to a block's first key, equal
+    /// to its last, just past it (between two blocks), before the first key, and past the last.
+    #[tokio::test]
+    async fn trigrams_at_block_boundaries_are_found_cold() {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut seed = 0x1357_9bdf_2468_ace1u64;
+        let alphabet: Vec<char> = "abcdefghijklABCDEFGHIJKL0123 -".chars().collect();
+        let texts: Vec<String> = (0..3000)
+            .map(|_| {
+                (0..30)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        alphabet[(seed % alphabet.len() as u64) as usize]
+                    })
+                    .collect()
+            })
+            .collect();
+        let bytes = TrigramFile::build(&docs_of(texts.iter().cloned()), "s")
+            .to_binary()
+            .unwrap();
+        let whole = Trigrams::open(&bytes, None).unwrap();
+        let section = fence_section_len(&bytes).unwrap();
+        let fences = scan_fences(&bytes[..section], bytes.len() as u64).unwrap();
+        let live: RoaringBitmap = (0..3000).collect();
+        let mut grams = std::collections::BTreeSet::new();
+        for side in 0..2 {
+            assert!(fences[side].n > 3 * BLOCK_ENTRIES, "several blocks");
+            let keys = &whole.sides[side];
+            for j in 0..fences[side].first_keys.len() {
+                let first = j * BLOCK_ENTRIES;
+                let last = ((j + 1) * BLOCK_ENTRIES).min(keys.ends.len()) - 1;
+                for i in [first.saturating_sub(1), first, (first + 1).min(last), last] {
+                    grams.insert(keys.key(i).to_owned());
+                }
+                // Between this block's last key and the next block's first: the last key with
+                // its final character raised (it may be a key, or sort between).
+                let mut up: Vec<char> = keys.key(last).chars().collect();
+                *up.last_mut().unwrap() = '~';
+                grams.insert(up.into_iter().collect());
+            }
+        }
+        grams.insert("   ".into());
+        grams.insert("\u{1}\u{1}\u{1}".into());
+        grams.insert("zzz".into());
+        grams.insert("~~~".into());
+        let mut n = 0;
+        for gram in &grams {
+            if gram.chars().any(|c| "*?[]{}\\".contains(c)) {
+                continue;
+            }
+            for op in ["Glob", "IGlob"] {
+                let f = Filter::parse(json!(["s", op, format!("*{gram}*")])).unwrap();
+                let want = whole.candidates(&store, &f, &live).await.unwrap();
+                let (got, _, _) = cold_rows(&store, &format!("edge{n}"), &bytes, &f, 3000)
+                    .await
+                    .unwrap();
+                assert!(got == want, "{op} {gram:?}");
+                n += 1;
+            }
+        }
+        assert!(n > 100);
+    }
+    /// A fence longer than the first 64 KiB read (about 670,000 keys) is read in a second
+    /// request, exactly, and answers as the whole-file reader does. The index is synthetic:
+    /// many distinct trigrams, each in one row of ten.
+    #[tokio::test]
+    async fn a_fence_longer_than_the_first_read_costs_one_more_read() {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut file = TrigramFile::default();
+        let chars: Vec<char> = (0x21u8..0x7f).map(char::from).collect();
+        let key = |n: usize| -> String {
+            let k = chars.len();
+            [chars[n / (k * k) % k], chars[n / k % k], chars[n % k]]
+                .iter()
+                .collect()
+        };
+        for n in 0..700_000usize {
+            file.folded
+                .insert(key(n), RoaringBitmap::from_iter([(n % 10) as u32]));
+        }
+        for n in 0..300 {
+            file.sensitive
+                .insert(key(n * 1000), RoaringBitmap::from_iter([(n % 10) as u32]));
+        }
+        let bytes = file.to_binary().unwrap();
+        let section = fence_section_len(&bytes).unwrap();
+        assert!(
+            section as u64 > HEAD_GUESS,
+            "the fence is {section} bytes: make more keys"
+        );
+        let whole = Trigrams::open(&bytes, None).unwrap();
+        let live: RoaringBitmap = (0..10).collect();
+        for (n, gram) in [key(0), key(1), key(256 * 100), key(699_999), key(123_456)]
+            .into_iter()
+            .enumerate()
+        {
+            if gram.chars().any(|c| "*?[]{}\\".contains(c)) {
+                continue;
+            }
+            let f = Filter::parse(json!(["s", "IGlob", format!("*{gram}*")])).unwrap();
+            let want = whole.candidates(&store, &f, &live).await.unwrap();
+            let (got, read, requests) = cold_rows(&store, &format!("fence{n}"), &bytes, &f, 10)
+                .await
+                .unwrap();
+            assert!(got == want, "{gram:?}");
+            assert!(read < bytes.len() as u64 / 10, "read {read}");
+            assert!(requests >= 3, "{requests} requests");
+        }
+        // One byte of the longer section flipped is refused.
+        let mut damaged = bytes.clone();
+        damaged[section - 20] ^= 1;
+        let f = Filter::parse(json!(["s", "IGlob", "*abc*"])).unwrap();
+        assert!(
+            cold_rows(&store, "fence-bad", &damaged, &f, 10)
+                .await
+                .is_err()
+        );
     }
 }
