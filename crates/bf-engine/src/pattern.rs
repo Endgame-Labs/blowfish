@@ -612,17 +612,11 @@ pub(crate) struct Trigrams {
 /// is: what a request is worth in bytes (the same 64 KiB as [`BITMAP_GAP`]: reading that much
 /// that is not wanted costs less than one more request), about 4,000 trigrams a side at 16
 /// bytes each.
-const HEAD_GUESS: u64 = 64 << 10;
-/// What a cold open asks for of the start of a `size`-byte file in its first read. A header is
-/// about 16 bytes a trigram: the first side's was 1.4 percent of a 19 MB file of 600-byte
-/// passages (264 KB, with the second side's 412 KB), and the second side's 4 percent of a
-/// 450 KB file of 25-byte names (18.5 KB, the first side being empty). A thirty-second of the
-/// file, between the floor and 1 MiB, holds the first header of the large files, where a second
-/// read costs the most, and costs the small ones their floor. A header that is longer costs one
-/// more read, of exactly the rest.
-pub(crate) fn head_guess(size: u64) -> u64 {
-    (size / 32).clamp(HEAD_GUESS, 1 << 20)
-}
+///
+/// The blocked form's fences (about 25 bytes a 256 trigrams: 3 KB of a 20,000-row segment's
+/// 19 MB) are well inside it, so a cold query reads no more of the head. A file of the checked
+/// form (`BFTG0003`) reads its first header in a second read, of exactly the rest.
+pub(crate) const HEAD_GUESS: u64 = 64 << 10;
 /// Bitmaps closer than this are read together (the gap is fetched and dropped), and a merged
 /// read stays within [`BITMAP_MAX`]: the vector scans' rules (64 KiB, and 2 MiB for vectors).
 const BITMAP_GAP: u64 = 64 << 10;
@@ -754,7 +748,7 @@ impl Trigrams {
         })
     }
     /// Open a binary index in a stored file without reading its bitmaps, or most of its bytes:
-    /// `head` is the block's first bytes (a guess of [`head_guess`], or all of the block when
+    /// `head` is the block's first bytes (a guess of [`HEAD_GUESS`], or all of the block when
     /// that is shorter), and each side's header is read from where the one before it ends (its
     /// first bitmap-end table says where), so a cold open reads the two headers (the keys and
     /// where each bitmap sits, about 16 bytes a trigram) and never the bitmaps. A query then

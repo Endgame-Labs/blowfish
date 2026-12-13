@@ -699,7 +699,7 @@ pub(crate) async fn trigram_index(
         65536
     };
     let tail = file.size.saturating_sub(meta);
-    let head_len = crate::pattern::head_guess(file.size).min(tail);
+    let head_len = crate::pattern::HEAD_GUESS.min(tail);
     // The directory (the tail) and the start of the block (the stored value begins the file)
     // are read together, then each side's header, then only the bitmaps a query needs: a cold
     // open reads the keys, not the file.

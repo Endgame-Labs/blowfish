@@ -36,6 +36,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let engine = Engine::with_config(Storage::open(&cfg).await?, config.clone());
     let text_mode = std::env::args().any(|a| a == "--text");
+    // The rare string of `--text` mode (`--rare-word`; pick one the docs do not contain, or every
+    // segment has it already), and a near miss: its first half then `qxz`, whose trigrams are
+    // partly present and partly absent.
+    let rare = argument("--rare-word", "zebrafish-bar");
+    let near = format!("{}qxz", &rare[..rare.len() / 2]);
     let words: Vec<String> = {
         let mut text = String::new();
         for e in std::fs::read_dir("docs").unwrap().flatten() {
@@ -76,7 +81,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     // `--rare-in K` puts the rare string only in the first K segments (of 20,000 rows).
                     let rare_in: usize = argument("--rare-in", "0").parse().unwrap_or(0);
                     if id % 10000 == 5000 && (rare_in == 0 || id < rare_in * 20000) {
-                        s.push_str("zebrafish-bar ");
+                        s.push_str(&rare);
+                        s.push(' ');
                     }
                     s
                 } else {
@@ -124,13 +130,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         vec![
             ("nofilter", json!(null)),
             ("glob-lit", json!(["name", "Glob", "*puffer*"])),
-            ("glob-rare", json!(["name", "Glob", "*zebrafish-bar*"])),
+            ("glob-rare", json!(["name", "Glob", format!("*{rare}*")])),
             ("glob-absent", json!(["name", "Glob", "*qxzvj*"])),
-            ("glob-near", json!(["name", "Glob", "*zebrafish-qxz*"])),
-            ("iglob", json!(["name", "IGlob", "*ZEBRAFISH-BAR*"])),
+            ("glob-near", json!(["name", "Glob", format!("*{near}*")])),
+            (
+                "iglob",
+                json!(["name", "IGlob", format!("*{}*", rare.to_uppercase())]),
+            ),
             (
                 "regex-alt",
-                json!(["name", "Regex", "(zebrafish-bar|qxzvj)"]),
+                json!(["name", "Regex", format!("({rare}|qxzvj)")]),
+            ),
+            (
+                "regex-alt2",
+                json!(["name", "Regex", format!("({near}|{rare})")]),
             ),
         ]
     } else {
