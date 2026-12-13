@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.183] - 2026-12-12
+
 ### Changed
 
 - A cold glob, regex, or fuzzy query reads a small part of the trigram index instead of the whole file. The first query used to fetch the whole index (19 MB per 20,000-passage segment of 600-byte text) before it read any bitmap. It now reads the directory and the start of the file together, then each map's keys and where each bitmap sits (about 16 bytes a trigram), then only the bitmaps the pattern needs, as exact ranges merged when at most 64 KiB apart. A first query that matches nothing reads 16 times fewer bytes at 150,000 rows of text (125 MB to 7.9 MB across its segments), and a rare pattern 11 times fewer. The first query is up to 2 times faster on S3 when the pattern is absent, and level where verifying candidate rows dominates. No setting, and warm queries are unchanged. New trigram files are written in a checked form (`BFTG0003`): a CRC-32 over each map's keys and tables and one after each bitmap, so the ranged read, which skips the block's own CRC, still verifies every byte it uses (damage is an error, never a short answer). The file is 0.9 percent larger (4 bytes a trigram). Older trigram files (`BFTG0001` and `BFTG0002`) keep the old whole-file read, which the block CRC checks, until compaction rewrites them; a version before this one cannot read the new form.
@@ -1343,7 +1345,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.182...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.183...HEAD
+[0.1.183]: https://github.com/endgame-labs/blowfish/compare/v0.1.182...v0.1.183
 [0.1.182]: https://github.com/endgame-labs/blowfish/compare/v0.1.181...v0.1.182
 [0.1.181]: https://github.com/endgame-labs/blowfish/compare/v0.1.180...v0.1.181
 [0.1.180]: https://github.com/endgame-labs/blowfish/compare/v0.1.179...v0.1.180
