@@ -39697,6 +39697,27 @@ The sync's own time per 1,000-row batch (`th3_sync`, three alternating pairs): 2
 
 **What is left.** About 10 ms per batch, most of it tokenizing the batch's rows (2.6 ms), counting (2.5), and building each row's `DocumentTerms` (1.3, which hashes and sorts the row's terms again; a constructor from the hashes the counting already made would save about 2 ms and lives in `bf-text`).
 
+## Round TH4: analyzing a write's text while its WAL entry uploads (killed at the measure-first step)
+
+**Question.** TH3 left about 10 ms of tokenizing and counting per 1,000-row batch in the sync that the first query of a new snapshot pays. Could the batch be analyzed concurrently with the WAL PUT, so the sync only merges pre-counted deltas?
+
+**Measure first.** `tw2_live` (150,000 rows preloaded, 1,000-row appends every 100 ms, 15 s, 4 clients, release, `BF_TRACE_STAGES=1`) on a `file://` store with a simulated 25 ms per request (`BF_BENCH_STORE_LATENCY_MS`, new `bench-latency` feature on `bf-engine` and a `TW2_DIR` variable on the test). Three runs at the same load (the shared VM was at load average 14 to 19, so every query is slower than in TH3's quieter runs):
+
+| Run | queries | query p50 / p90 ms | sync stage ("bm25 tail stats tokenization") p50 / p90 / mean ms | stage p90 over query p90 |
+|---:|---:|---|---|---:|
+| 1 | 346 | 148.4 / 276.1 | 0 / 26.3 / 16.2 | 9.5 percent |
+| 2 | 433 | 120.0 / 220.4 | 0 / 18.7 / 9.1 | 8.5 percent |
+| 3 | 414 | 121.8 / 245.3 | 0 / 28.3 / 12.1 | 11.5 percent |
+
+- **Who pays.** One query per commit runs the sync (the stage's p50 is 0: most queries find the snapshot synced or wait on the flight), so the stage is a tail cost, not a per-query one.
+- **What overlaps today.** Nothing of the analysis overlaps the PUT. The tokenizing and counting start in `tail_text_stats::sync`, from the first query of the new snapshot, and W12's work during the upload is the commit worker's normalizing and preparing, which does not touch the BM25 state.
+- **Kill rule met.** The stage is 8.5 to 11.5 percent of 4-client query p90, under the 15 percent line. TH3's quieter run had it at 15.2 percent (15.0 of 98.9 ms).
+- **The bar cannot be reached even at the ceiling.** A 1.2 times p90 at TH3's 98.9 ms needs 16.5 ms saved, and the whole stage's p90 is 15 ms. Removing 90 percent of it (the 10 ms of 10.6 to 14.8) gives at most 1.10 to 1.16 times, and 1.05 to 1.10 times on the loaded runs above.
+
+**Why building it would also be costly (not built).** An analysis is keyed by the address of its `Arc<Document>` (`Key::Tail(ptr, key)`), and the document's `Arc` is made only when the committed entry is replayed into the state (`apply_owned`), after the PUT. A pre-analysis would have to carry per-row `DocumentTerms` and the batch's hash tallies through the flight, re-attach them to the new `Arc`s at replay (cache inserts on the commit worker's serial path, which W12 spent a round shortening), and let `sync` match a batch's documents by pointer against its diff. That is the cost of moving about 10 ms from the query path onto the serial commit worker or a blocking-pool task, for at most a 1.16 times p90 at 4 clients.
+
+**Outcome.** Killed; no engine change ships. The `bench-latency` feature and `TW2_DIR` stay as test-only knobs so a later round can time `tw2_live` against a delayed store. If Kyle wants this lead later, the cheaper cut is `bf-text` building a row's `DocumentTerms` from the hashes the counting already made (TH3's "what is left", about 2 ms of the 10), which TP1 is near.
+
 ## Round IE2: an id-ordered query skips segments that cannot beat the cutoff (ships)
 
 **Change.** A query ordered by `id` alone (either direction, no per-group limit) opens segments in order of their lowest possible ID (highest for `desc`). After each wave it checks the k-th best ID held (`limit + offset`, counting the WAL tail's matching rows first), and drops every segment whose range lies wholly past it. No setting.
