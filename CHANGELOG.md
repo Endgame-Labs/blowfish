@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.184] - 2026-12-12
+
 ### Changed
 
 - BM25 over the unindexed tail scores integers instead of comparing term strings. A row's cached analysis now holds one word per distinct term (a 48-bit hash and a 16-bit count) instead of the term text, so the scoring loop does a binary search over `u64`s with no string compares, and each analysis is smaller. Scores, counts, and document lengths are bit-identical: a per-namespace registry of the tail's distinct terms proves which hashes belong to one term, a hash shared by two terms falls back to checking the row's tokens, and a count over 65,535 is kept in full (never saturated). Measurements are in `docs/benchmarks.md` (Round TH1).
@@ -1351,7 +1353,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.183...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.184...HEAD
+[0.1.184]: https://github.com/endgame-labs/blowfish/compare/v0.1.183...v0.1.184
 [0.1.183]: https://github.com/endgame-labs/blowfish/compare/v0.1.182...v0.1.183
 [0.1.182]: https://github.com/endgame-labs/blowfish/compare/v0.1.181...v0.1.182
 [0.1.181]: https://github.com/endgame-labs/blowfish/compare/v0.1.180...v0.1.181
