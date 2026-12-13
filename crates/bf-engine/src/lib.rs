@@ -65,6 +65,8 @@ mod tail_text_stats;
 mod text;
 mod text_keys;
 mod text_tail;
+#[cfg(test)]
+mod th1b_bench;
 mod upgrade;
 mod vector_locator;
 mod warm_ann;

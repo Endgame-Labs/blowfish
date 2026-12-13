@@ -823,7 +823,14 @@ pub mod collisions {
     pub(crate) fn mask() -> u64 {
         MASK.with(Cell::get)
     }
-    /// Run `f` with term hashes on this thread masked by `mask`.
+    /// Whether the calling thread has a mask set. The mask belongs to one thread: work that fans
+    /// out to a pool hashes on threads that have none, so a test that forces collisions must
+    /// keep every step under the fan-out thresholds (512 rows to analyze, 4,096 to count).
+    pub fn active() -> bool {
+        mask() != u64::MAX
+    }
+    /// Run `f` with term hashes on this thread masked by `mask`. Only this thread's hashes are
+    /// masked (see [`active`]).
     pub fn with_mask<T>(mask: u64, f: impl FnOnce() -> T) -> T {
         let old = MASK.with(|m| m.replace(mask));
         struct Restore(u64);

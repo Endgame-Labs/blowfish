@@ -24,7 +24,7 @@ pub(crate) struct Analysis {
 }
 /// The size jemalloc gives a request of `n` bytes: multiples of 16 up to 128, then four classes
 /// to each doubling.
-fn size_class(n: usize) -> usize {
+pub(crate) fn size_class(n: usize) -> usize {
     if n <= 128 {
         return n.div_ceil(16).max(1) * 16;
     }
@@ -70,6 +70,15 @@ impl Analysis {
             + fields
             + entry) as u64
     }
+}
+#[cfg(test)]
+thread_local! {
+    /// Rows this thread tokenized for analysis, for the tests that count them.
+    pub(crate) static TOKENIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn note_tokenized() {
+    TOKENIZED.with(|n| n.set(n.get() + 1));
 }
 pub(crate) struct Analyzer {
     fields: Vec<(String, FtsParams)>,
@@ -220,11 +229,47 @@ impl Analyzer {
         &'a self,
         doc: &'a Document,
     ) -> impl Iterator<Item = (&'a str, Vec<bf_text::Token>)> + 'a {
+        #[cfg(test)]
+        note_tokenized();
         self.fields.iter().filter_map(|(name, cfg)| {
             doc.get(name)
                 .filter(|value| !value.is_null())
                 .map(|value| (name.as_str(), text::tokens(value, cfg)))
         })
+    }
+    /// Tokenize `doc` once, hand each field's tokens to `each`, and keep the analysis those same
+    /// tokens make in the cache (unless it already holds one for this row), so the prepared
+    /// tail that follows finds the row analyzed instead of tokenizing it again. This is how the
+    /// tail's term registry learns a new row's terms without a second tokenization.
+    pub(crate) fn tail_counting(
+        &self,
+        doc: &Arc<Document>,
+        mut each: impl FnMut(&str, &[bf_text::Token]),
+    ) {
+        #[cfg(test)]
+        note_tokenized();
+        let key = Key::Tail(Arc::as_ptr(doc) as usize, self.key.clone());
+        let cached = self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.get(&key).is_some());
+        let mut fields = BTreeMap::new();
+        for (name, cfg) in &self.fields {
+            if let Some(value) = doc.get(name).filter(|value| !value.is_null()) {
+                let tokens = text::tokens(value, cfg);
+                each(name, &tokens);
+                if !cached {
+                    fields.insert(name.clone(), DocumentTerms::new(&tokens));
+                }
+            }
+        }
+        if let (false, Some(cache)) = (cached, &self.cache) {
+            let analysis = Analysis {
+                _source: Some(Arc::downgrade(doc)),
+                fields,
+            };
+            cache.get_or_insert(key, Arc::new(analysis));
+        }
     }
     /// The tokens of one field of `doc` (empty when it has none), for confirming a hash match.
     pub(crate) fn tokens_of(&self, doc: &Document, field: &str) -> Vec<bf_text::Token> {
@@ -239,6 +284,8 @@ impl Analyzer {
             .unwrap_or_default()
     }
     fn analyze(&self, doc: &Document, source: Option<Weak<Document>>) -> Analysis {
+        #[cfg(test)]
+        note_tokenized();
         Analysis {
             _source: source,
             fields: self
@@ -304,6 +351,13 @@ impl Analyzer {
     /// Analyze `docs` (cached by allocation), fanning out like [`Self::gather`].
     pub(crate) fn analyze_all(&self, docs: &[&Arc<Document>]) -> Vec<Arc<Analysis>> {
         let analyze = |doc: &&Arc<Document>| self.tail(doc);
+        // The forced-collision mask is thread-local (see `bf_text::collisions`): fanning out
+        // would hash on threads that have no mask.
+        #[cfg(test)]
+        debug_assert!(
+            !(bf_text::collisions::active() && docs.len() >= 512),
+            "a forced-collision test must stay under the 512-row fan-out"
+        );
         if docs.len() >= 512 && crate::fan_out() {
             // Async posting reads can resume on an I/O worker. Retain the query
             // pool's CPU budget instead of silently switching to global Rayon.
