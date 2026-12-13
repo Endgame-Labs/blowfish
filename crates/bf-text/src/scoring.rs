@@ -1595,8 +1595,8 @@ mod prepared_tests {
                         for prefix in [false, true] {
                             let query = Query::new(tokenize(raw, &params), prefix);
                             let verified = PreparedQuery::new(&query, &stats, &params);
-                            // What a registry of the whole corpus would prove, with `mask`
-                            // shrinking the hash so that some terms share one.
+                            // What a registry of the whole corpus would prove (terms
+                            // that share a hash are confirmed against the tokens).
                             let mut bound = PreparedQuery::new(&query, &stats, &params);
                             let mut by_hash: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
                             for token in documents.iter().flatten() {

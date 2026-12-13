@@ -13,14 +13,17 @@
 //! exactly what a fresh walk gives. When the changes outnumber the tail's rows (a publication
 //! drained it, or the schema changed), the index is rebuilt from the current rows instead.
 //!
-//! One index per namespace, shared by all its snapshots through [`crate::NamespaceState`]. A
-//! sync takes the index out of its slot, counts with no lock held, and puts it back, so the
-//! lock never spans parallel work: counting runs on the query pool, and a pool thread that joins
-//! its pieces may run another queued query on the same thread, which would lock the same mutex
-//! again. A query that finds a sync under way does not wait (that sync's thread could be waiting
-//! on this very one): it walks the gathered tail rows for its own terms, which is what every
-//! query did before the index. Writes use `try_lock` and skip on contention. A poisoned lock
-//! resets the slot, since a panic may have left counts half-applied.
+//! One index per namespace, shared by all its snapshots through [`crate::NamespaceState`]. The
+//! index is immutable once published (its maps are persistent, so copying one is constant
+//! time): a query copies the published one out under the lock, brings its copy up to its own
+//! tail with no lock held, and publishes the copy, so the lock never spans parallel work.
+//! Counting runs on the query pool, and a pool thread that joins its pieces may run another
+//! queued query on the same thread, which would lock the same mutex again. A query whose tail is
+//! the published index's own (the common case: a static tail, or concurrent queries on one
+//! snapshot) just uses it; two queries that must each count a different change both do, and the
+//! later publication wins. No query ever waits for another, and none falls back to walking the
+//! rows. Writes use `try_lock` and skip on contention. A poisoned lock resets the slot, since a
+//! panic may have left counts half-applied.
 //!
 //! The index holds one df entry per distinct term in the tail. On 300,000 NQ passages that is
 //! 316,282 terms and 13.9 MB (44 bytes a term, 46 bytes a row), 9.1 percent of the tail's 153.6 MB
@@ -50,9 +53,7 @@ pub(crate) struct TailTextStats {
 /// across the (parallel) counting.
 #[derive(Default)]
 struct Slot {
-    index: Option<Index>,
-    /// A sync has the index out.
-    building: bool,
+    index: Option<Arc<Index>>,
     /// Bumped by [`TailTextStats::clear`], so a sync that began before a drain does not put its
     /// stale index back.
     epoch: u64,
@@ -78,10 +79,13 @@ impl Slot {
     }
 }
 
+#[derive(Clone)]
 struct Index {
     key: Arc<str>,
     docs: imbl::OrdMap<Id, Arc<Document>>,
     fields: HashMap<String, Field>,
+    /// The terms of `fields`, as a snapshot for the queries that use this index.
+    registry: Arc<TailRegistry>,
 }
 
 /// One term's entry in the registry: the distinct terms of the tail that have this hash, each
@@ -115,7 +119,7 @@ enum Entry {
 ///
 /// The map is persistent (`imbl`), so a query takes a snapshot of it in constant time and a
 /// later sync never waits for, or copies under, a query that is still scoring.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Field {
     documents: u64,
     total_length: u64,
@@ -417,56 +421,48 @@ impl TailTextStats {
     }
 
     /// Add the tail's document count, total length, and the document frequency of each term in
-    /// `terms` to `stats`. `rows` are the analyses of `docs`, as gathered by the caller.
+    /// `terms` to `stats`, and return the registry of the tail's terms (which hash matches of a
+    /// row's analysis the scoring can trust).
     ///
-    /// The lock is held only to take the index out and to put it back, never while counting, so
-    /// the parallel counting (which may run other queued queries on this thread while it joins)
-    /// can never find the lock held by its own thread. A caller that finds a sync under way
-    /// does not wait for it (it could be waiting for work on this very thread): it walks `rows`
-    /// for just its own terms, the pre-index cost, and leaves the index alone.
+    /// The lock is held only to copy the published index out and to publish a new one, never
+    /// while counting, so the parallel counting (which may run other queued queries on this
+    /// thread while it joins) can never find the lock held by its own thread.
     pub(crate) fn adjust(
         &self,
         analyzer: &Analyzer,
         docs: &imbl::OrdMap<Id, Arc<Document>>,
-        rows: &PreparedTail,
         terms: &QueryTerms,
         stats: &mut NamespaceStats,
-    ) -> Option<Arc<TailRegistry>> {
-        let (taken, epoch) = {
-            let mut slot = self.slot();
+    ) -> Arc<TailRegistry> {
+        let (base, epoch) = {
+            let slot = self.slot();
             self.writes.store(0, Ordering::Relaxed);
-            if slot.building {
-                drop(slot);
-                walk(analyzer, docs, rows, terms, stats);
-                return None;
-            }
-            slot.building = true;
-            (slot.index.take(), slot.epoch)
+            (slot.index.clone(), slot.epoch)
         };
-        // Clears `building` even if counting panics (the index is then simply gone).
-        let _building = Building(self);
-        let mut index = match taken {
-            Some(index) if index.key == *analyzer.key() => index,
-            _ => Index {
+        let base = base.filter(|index| index.key == *analyzer.key());
+        if let Some(index) = base.as_ref().filter(|index| index.docs.ptr_eq(docs)) {
+            index.add_to(terms, stats);
+            return index.registry.clone();
+        }
+        let mut index = base.map_or_else(
+            || Index {
                 key: analyzer.key().clone(),
                 docs: Default::default(),
                 fields: HashMap::new(),
+                registry: Arc::new(TailRegistry {
+                    fields: HashMap::new(),
+                }),
             },
-        };
+            |index| (*index).clone(),
+        );
         index.sync(analyzer, docs);
         index.add_to(terms, stats);
-        let registry = Arc::new(TailRegistry {
-            fields: index
-                .fields
-                .iter()
-                .map(|(name, field)| (name.clone(), field.terms.clone()))
-                .collect(),
-        });
+        let registry = index.registry.clone();
         let mut slot = self.slot();
         if slot.epoch == epoch {
-            slot.index = Some(index);
+            slot.index = Some(Arc::new(index));
         }
-        Some(registry)
+        registry
     }
 
     #[cfg(test)]
@@ -475,46 +471,6 @@ impl TailTextStats {
         slot.index.as_ref().map_or(0, |index| {
             index.fields.values().map(|f| f.terms.len()).sum()
         })
-    }
-}
-
-/// Resets [`Slot::building`] when a sync ends, normally or by unwinding.
-struct Building<'a>(&'a TailTextStats);
-
-impl Drop for Building<'_> {
-    fn drop(&mut self) {
-        self.0.slot().building = false;
-    }
-}
-
-/// The counts of `rows` for `terms` alone, by walking every row (what each query did before the
-/// index existed).
-fn walk(
-    analyzer: &Analyzer,
-    docs: &imbl::OrdMap<Id, Arc<Document>>,
-    rows: &PreparedTail,
-    terms: &QueryTerms,
-    stats: &mut NamespaceStats,
-) {
-    for (index, doc) in docs.values().enumerate() {
-        let analysis = analyzer.tail_in(rows, index, doc);
-        for (name, document) in &analysis.fields {
-            let field = stats.text.entry(name.clone()).or_default();
-            field.documents += 1;
-            field.total_length += u64::from(document.len().max(1));
-            // A hash match is only a candidate (no registry here to prove it): confirm it.
-            let mut tokens: Option<Vec<bf_text::Token>> = None;
-            for term in terms.get(name).into_iter().flatten() {
-                if document.frequency(term) > 0
-                    && tokens
-                        .get_or_insert_with(|| analyzer.tokens_of(doc, name))
-                        .iter()
-                        .any(|t| t.text == *term)
-                {
-                    *field.document_frequencies.entry(term.clone()).or_default() += 1;
-                }
-            }
-        }
     }
 }
 
@@ -568,6 +524,13 @@ impl Index {
             }
         }
         self.docs = docs.clone();
+        self.registry = Arc::new(TailRegistry {
+            fields: self
+                .fields
+                .iter()
+                .map(|(name, field)| (name.clone(), field.terms.clone()))
+                .collect(),
+        });
     }
 }
 
@@ -624,7 +587,7 @@ mod tests {
     ) -> NamespaceStats {
         let mut stats = NamespaceStats::default();
         let analyzer = Analyzer::new(schema);
-        slot.adjust(&analyzer, docs, &analyzer.gather(docs), terms, &mut stats);
+        slot.adjust(&analyzer, docs, terms, &mut stats);
         stats
     }
 
@@ -715,9 +678,7 @@ mod tests {
                     ]
                     .into();
                     let mut got = NamespaceStats::default();
-                    let registry = slot
-                        .adjust(&analyzer, &docs, &analyzer.gather(&docs), &terms, &mut got)
-                        .expect("no concurrent sync");
+                    let registry = slot.adjust(&analyzer, &docs, &terms, &mut got);
                     collided |= registry
                         .fields
                         .values()
@@ -804,9 +765,7 @@ mod tests {
             ]
             .into();
             let mut got = NamespaceStats::default();
-            let registry = slot
-                .adjust(&analyzer, &docs, &analyzer.gather(&docs), &terms, &mut got)
-                .unwrap();
+            let registry = slot.adjust(&analyzer, &docs, &terms, &mut got);
             same_counts(&oracle(&schema, &docs), &got, &terms, raw);
             for prefix in [false, true] {
                 let query = bf_text::Query::new(crate::text::tokens(&json!(raw), &cfg), prefix);
@@ -954,7 +913,7 @@ mod tests {
         let _ = std::thread::spawn(move || {
             let mut guard = held.slot.lock().unwrap();
             // A half-applied update: counts that no tail has.
-            guard.index.as_mut().unwrap().fields.clear();
+            Arc::make_mut(guard.index.as_mut().unwrap()).fields.clear();
             panic!("poison");
         })
         .join();
@@ -964,45 +923,6 @@ mod tests {
         same_counts(&oracle(&schema, &docs), &got, &terms, "after poison");
         assert!(!slot.slot.is_poisoned());
         assert!(slot.resident_terms() > 0);
-    }
-
-    /// A reader that finds a sync under way (`building`) neither waits for it nor touches the
-    /// index: it walks the rows for its own terms and gets exactly the fresh walk's counts. The
-    /// old locking made such a reader wait on the mutex, which deadlocked when the sync's own
-    /// thread was the reader.
-    #[test]
-    fn a_reader_during_a_sync_walks_without_waiting() {
-        let schema = schema();
-        let slot = TailTextStats::default();
-        let mut rnd = {
-            let mut x = 777u64;
-            move || {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x
-            }
-        };
-        let docs: imbl::OrdMap<Id, Arc<Document>> = (0..300)
-            .map(|id| (Id::Uint(id), row(&mut rnd, id)))
-            .collect();
-        let terms: QueryTerms = [
-            (
-                "text".to_owned(),
-                ["red", "fox", "été"].map(String::from).into(),
-            ),
-            ("other".to_owned(), ["blue", "w2"].map(String::from).into()),
-        ]
-        .into();
-        slot.slot().building = true;
-        let got = via_index(&slot, &schema, &docs, &terms);
-        same_counts(&oracle(&schema, &docs), &got, &terms, "fallback walk");
-        let after = slot.slot();
-        assert!(
-            after.building,
-            "the reader left the other sync's flag alone"
-        );
-        assert!(after.index.is_none(), "the reader did not install an index");
     }
 
     /// A poison reset moves the epoch forward, so a sync from before it cannot put back a
@@ -1015,18 +935,6 @@ mod tests {
         };
         slot.reset();
         assert_eq!(slot.epoch, 4);
-    }
-
-    /// A panic in the middle of counting leaves `building` clear, so the index recovers.
-    #[test]
-    fn a_panicking_sync_does_not_wedge_the_slot() {
-        let slot = TailTextStats::default();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            slot.slot().building = true;
-            let _building = Building(&slot);
-            panic!("counting failed");
-        }));
-        assert!(!slot.slot().building);
     }
 
     /// Readers and writers on one namespace, on the real query pool, with tails big enough that
@@ -1093,7 +1001,7 @@ mod tests {
                 let docs = &snapshots[which];
                 let mut stats = NamespaceStats::default();
                 slot.note_writes(1);
-                slot.adjust(&analyzer, docs, &analyzer.gather(docs), &terms, &mut stats);
+                slot.adjust(&analyzer, docs, &terms, &mut stats);
                 same_counts(&wants[which], &stats, &terms, &format!("job {job}"));
                 done.fetch_add(1, Ordering::Relaxed);
                 tx.send(()).unwrap();
@@ -1146,7 +1054,6 @@ mod tests {
             docs.insert(Id::Uint(id as u64), Arc::new(doc));
         }
         let analyzer = Analyzer::new(&schema);
-        let prepared = analyzer.gather(&docs);
         let analysis: u64 = analyzer
             .analyze_all(&docs.values().collect::<Vec<_>>())
             .iter()
@@ -1155,7 +1062,7 @@ mod tests {
         let slot = TailTextStats::default();
         let mut stats = NamespaceStats::default();
         let started = std::time::Instant::now();
-        slot.adjust(&analyzer, &docs, &prepared, &QueryTerms::new(), &mut stats);
+        slot.adjust(&analyzer, &docs, &QueryTerms::new(), &mut stats);
         let built = started.elapsed();
         let guard = slot.slot();
         let index = guard.index.as_ref().unwrap();

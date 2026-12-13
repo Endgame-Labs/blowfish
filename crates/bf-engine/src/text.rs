@@ -738,7 +738,7 @@ pub(crate) async fn global_stats(
     let tail = state.tail_text.prepared(&analyzer, &state.docs);
     let registry = state
         .tail_text
-        .adjust(&analyzer, &state.docs, &tail, terms, &mut stats);
+        .adjust(&analyzer, &state.docs, terms, &mut stats);
     crate::ann::stage(started, "bm25 tail stats tokenization");
     Ok(GlobalStats {
         corpus: fields
@@ -751,7 +751,7 @@ pub(crate) async fn global_stats(
             .into(),
         shadowed,
         tail: Some(tail),
-        registry,
+        registry: Some(registry),
     })
 }
 

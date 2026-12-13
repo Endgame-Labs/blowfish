@@ -39430,3 +39430,31 @@ With real concurrency (n tasks on a multi-thread runtime), the added cycles per 
 **Verdict.** The kill rule's first clause holds (under 10 percent against about 7 percent), and its scaling clause measures the wrong thing for the reason above: CPU per query does not grow with concurrency. Nothing ships; the slab is not built. What dominates is the scorer: about 24 percent of cycles are `memcmp` inside the per-term binary searches (a one-pass lookup was already killed in TW5b) and the rest is `score` itself. A different layout for a row's terms (a hash or a perfect-hash probe per query term, or an inverted tail posting map, which TW2's `tw2_posting` ceiling measured) is where the cycles are; the refcount is not.
 
 **Kept from the round.** `tw1_ceiling` and `tw2_live` now run on 16 runtime threads, and `TZ1_READERS=n` times n real concurrent queries. Their other output is unchanged.
+
+## Round TH1: the tail's term lists hold hashes, not strings (ships: 3.7 times fewer instructions per static tail query, 1.8 times live p50, 28 percent fewer analysis bytes)
+
+**Change.** A cached analysis (`DocumentTerms`) held each distinct term as text in one string, with an offset and a count per term, and scoring binary-searched it with string compares (Round TZ1: scoring 78 percent of cycles, `memcmp` 24). It now holds one `u64` per distinct term: the 48-bit hash of the term above a 16-bit count, in hash order. A query hashes its terms once, and scoring is a binary search over integers. The string form is gone.
+
+**Exactness.** Scores, counts, and lengths are bit-identical, by construction.
+- *Counts over 65,535 never saturate.* The entry holds a marker and the true count lives in a small side table (empty for every ordinary document).
+- *Hash collisions cannot change a count.* Each namespace's tail stats keep a registry of the tail's distinct terms by hash (a persistent `imbl` map, so a query snapshots it in constant time). It is updated with each row's real terms, so it is never stale. For a query term with hash `h`: no entry or another term's entry means no row has the term (a row that did would have put it there); an entry holding exactly that term proves a row's entry with `h` is that term; an entry holding several terms (a collision) means a match is only a candidate and is confirmed against the row's tokens. A prefix matches the hashes of the registry's terms that start with it, with the same fallback. The document frequency is read from the registry by the exact string. The comment on `tail_text_stats::Field` states the argument.
+- Tests: forced collisions (a `force-collisions` feature of `bf-text`, enabled only by `bf-engine`'s dev-dependencies, shrinks the hash to 3 bits on one thread) against the reference scorer for exact terms, absent terms, and prefixes across inserts, replaces, and deletes; counts of 65,534 to 200,001; non-ASCII terms; an empty document; a row missing the field; and the existing oracle and bit-identity tests.
+
+**Cost moved.** Tallying the tail's terms now tokenizes the new rows once more (the registry needs the strings; the analysis no longer carries them). The old `walk` fallback for a query that found a sync under way is gone: the index is an immutable published snapshot a query copies in constant time, so no query waits and none walks the rows. (With the walk kept, 20 of 128 queries at 16 readers took it, and its token confirmation cost more than it saved.)
+
+**Bytes per row (300,400 NQ-style rows of 90 words, `TW5_PRESSURE=1` sizing).** Analyses were 749,060,528 bytes (2,494 per row) and are 537,419,648 (1,789 per row), 28 percent fewer, charged by `Analysis::bytes()`, which `analysis_charge_tracks_the_allocator` checks against the allocator. The tail registry adds about 13.9 MB of strings plus map overhead per 316,000 terms, where the string df map was 13.9 MB, and is not part of the analysis cache.
+
+**Static tail, `tw1_ceiling`, 300,000 rows, four terms, release, three alternating pairs on the loaded VM** (load average 5 to 15; `perf stat`, whole process; per-query figures are the difference between the 16-reader and 1-reader runs over their 120 extra queries, so the fixture cancels):
+
+| | instructions per query | cycles, 16 readers (whole run) | batch ms at 16 readers (three pairs) |
+|---|---:|---:|---|
+| base (main plus TZ1's knob) | 0.86 G | 185.6, 187.0, 177.2 G | 2,096; 1,859; 743 |
+| TH1 | 0.23 G | 85.9, 109.7, 87.9 G | 386; 586; 265 |
+
+That is 3.7 times fewer instructions per query and 1.7 to 2.1 times fewer cycles in the whole run, which includes a fixture that costs the same. Wall time follows but swings with the other workers' load.
+
+**Pressure (`TW5_PRESSURE=1`, cache for half the tail, 16 readers, three pairs).** Batch ms was 5,129; 5,055; 6,168 on the base and 3,046; 2,970; 3,292 with TH1: 1.7 to 1.9 times.
+
+**Live (`tw2_live`, 150,000 rows preloaded, 1,000-row appends, 20 s, 4 clients, three pairs).** p50 / p90 ms: base 193 / 441, 176 / 454, 277 / 772; TH1 106 / 149, 94 / 134, 120 / 164. That is 1.8 to 2.3 times at p50 and 3 to 4.7 times at p90, and 2 to 3 times as many queries completed in the window. Peak RSS fell from 1.44 to 1.24 GB.
+
+**Bar:** at least 1.25 times on the static stage at 16 readers (3.7 times instructions, 1.7 to 5 times wall) or 1.15 times live p50 (1.8 to 2.3 times), analysis bytes per row not higher (28 percent lower). Met on all three; nothing regressed in the runs above. The one-reader static batch is also faster (38 to 145 ms against 58 to 265 ms), though one reader's instructions per query are not separable from the fixture here.
