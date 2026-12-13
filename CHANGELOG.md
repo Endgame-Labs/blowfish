@@ -4,11 +4,14 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- BM25 over the unindexed tail scores integers instead of comparing term strings. A row's cached analysis now holds one word per distinct term (a 48-bit hash and a 16-bit count) instead of the term text, so the scoring loop does a binary search over `u64`s with no string compares, and each analysis is smaller. Scores, counts, and document lengths are bit-identical: a per-namespace registry of the tail's distinct terms proves which hashes belong to one term, a hash shared by two terms falls back to checking the row's tokens, and a count over 65,535 is kept in full (never saturated). Measurements are in `docs/benchmarks.md` (Round TH1).
+
 ## [0.1.183] - 2026-12-12
 
 ### Changed
 
-- BM25 over the unindexed tail scores integers instead of comparing term strings. A row's cached analysis now holds one word per distinct term (a 48-bit hash and a 16-bit count) instead of the term text, so the scoring loop does a binary search over `u64`s with no string compares, and each analysis is smaller. Scores, counts, and document lengths are bit-identical: a per-namespace registry of the tail's distinct terms proves which hashes belong to one term, a hash shared by two terms falls back to checking the row's tokens, and a count over 65,535 is kept in full (never saturated). Measurements are in `docs/benchmarks.md` (Round TH1).
 - A cold glob, regex, or fuzzy query reads a small part of the trigram index instead of the whole file. The first query used to fetch the whole index (19 MB per 20,000-passage segment of 600-byte text) before it read any bitmap. It now reads the directory and the start of the file together, then each map's keys and where each bitmap sits (about 16 bytes a trigram), then only the bitmaps the pattern needs, as exact ranges merged when at most 64 KiB apart. A first query that matches nothing reads 16 times fewer bytes at 150,000 rows of text (125 MB to 7.9 MB across its segments), and a rare pattern 11 times fewer. The first query is up to 2 times faster on S3 when the pattern is absent, and level where verifying candidate rows dominates. No setting, and warm queries are unchanged. New trigram files are written in a checked form (`BFTG0003`): a CRC-32 over each map's keys and tables and one after each bitmap, so the ranged read, which skips the block's own CRC, still verifies every byte it uses (damage is an error, never a short answer). The file is 0.9 percent larger (4 bytes a trigram). Older trigram files (`BFTG0001` and `BFTG0002`) keep the old whole-file read, which the block CRC checks, until compaction rewrites them; a version before this one cannot read the new form.
 
 ## [0.1.182] - 2026-12-12
