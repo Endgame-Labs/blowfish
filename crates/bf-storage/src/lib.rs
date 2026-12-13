@@ -218,6 +218,10 @@ impl Drop for AbortOnDrop {
 }
 
 impl Storage {
+    /// Weighted bytes the block cache's memory tier holds now (payload plus entry overhead).
+    pub fn memory_tier_bytes(&self) -> u64 {
+        self.0.cache.memory_weighted_bytes()
+    }
     /// The block cache's memory budget in bytes, and the directory of its disk tier when it has
     /// one (background jobs size themselves around the first and put scratch files in the second).
     pub fn cache_limits(&self) -> (u64, Option<std::path::PathBuf>) {

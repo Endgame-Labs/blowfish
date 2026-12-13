@@ -39865,3 +39865,52 @@ The pruning is sound and would pay on queries with a few common terms and a rare
 model's log-uniform corpora, which are my own stand-in for natural language, not MS MARCO). If a later round wants it,
 test it first on a real corpus's queries, and make the per-row work cheaper than the probe it saves (no array
 zeroing, the plan flattened, the floor read once per chunk block).
+
+## Round CT2: 1 MiB cache blocks for text index files (`.bft`) cut cold BM25 GETs 2.4 times and the cold p50 2.8 times (ships)
+
+CT1 showed that the text path's cold cost is the count of round trips, and that the 256 KiB blocks pay off by sharing
+GETs between queries. CT2 goes the other way: give `.bft` files bigger blocks. `RangeReader::text_blocks` is four times
+the configured block size (1 MiB by default), used for keys ending in `.bft`; `.bfv`, `.bfc`, and the rest keep their
+sizes. It is derived from the configured block, not a setting, so a cache with small blocks keeps the ratio, and one GET
+still covers at most the bytes it did (the coalescing count is divided by four).
+
+**Setup.** The CT1 `cb1_cold` example (new this round: `CB1_NAMESPACE`, `CB1_CLIENTS`, and a memory-tier size line) on the
+1M MS MARCO fixture (`tmp/msmarco-1m-v021/`, read-only), 100 queries cold and then warm in one fresh process per start with
+an empty disk cache, 6 alternating starts per arm. In-region: a c7i.xlarge in us-west-2 (about 0.5 hours, under $0.2).
+The same binary ran every arm, with the block size from a temporary env knob (removed). Answer digests are identical in
+every start (`c2b165e177e17979`). Times are wall-clock ms per query and include the snapshot's HEAD request (about 10 ms
+in-region, 40 ms from the shared VM), which block size cannot change.
+
+| Block size | GETs / MB, 100 cold | First query GETs / MB | First query p50 ms | Cold p50 / p90 ms | Late (41 to 100) p50 / p90 ms | Late exec p50 / p90 ms | Warm p50 ms | Memory tier MB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256 KiB (main) | 650 / 148.9 | 44 / 8.9 | 115 | 29.6 / 71.3 | 11.6 / 39.1 | 3.11 / 38.1 | 9.9 | 153 |
+| 512 KiB | 397 / 155.1 | 44 / 16.6 | 136 | 11.0 / 59.3 | 10.3 / 15.2 | 2.51 / 9.95 | 10.0 | 159 |
+| **1 MiB** | **266 / 160.7** | 42 / 32.7 | 120 | **10.6 / 47.3** | **10.0 / 12.3** | 2.48 / 7.71 | 10.6 | 165 |
+| 2 MiB | 189 / 150.7 | 32 / 40.5 | 140 | 11.0 / 26.0 | 11.0 / 13.9 | 2.57 / 7.46 | 10.6 | 172 |
+
+From this VM (out of region, same arms, 6 starts, HEAD about 40 ms so the p50s are floored): GETs 653, 398, 266, and
+194; cold p90 483, 210, 138, and 59 ms; late p90 265, 58, 45, and 43 ms; first query p50 858, 639, 1,331, and 1,531 ms
+(369 to 1,900, noise).
+
+**Memory-capped (64 MiB memory tier, 6 starts, in-region).** GETs 1,094, 646, 388, and 258; MB fetched 268, 287, 294,
+and 294; late p50 / p90 34.4 / 66.3, 11.3 / 42.7, 10.2 / 35.5, and 10.7 / 32.6 ms. Bigger blocks win more when the tier
+is small, because the 256 KiB blocks are evicted before the next queries reuse them. The tier holds the cap in every arm.
+
+**Warm at 16 clients** (10 s, 4 starts, in-region, 1 GiB tier): 1,627, 1,616, 1,661, and 1,655 q/s for 256 KiB, 512 KiB,
+1 MiB, and 2 MiB. No difference: a warm read hits the same cached block.
+
+**Against the bar.**
+- Late-cold p50 at least 1.2 times faster: **1.16 times on wall time (11.6 to 10.0 ms), 1.25 times on engine time (3.11
+  to 2.48 ms)**. The wall figure is floored by the 10 ms snapshot HEAD, which does not read text, so it misses the bar by
+  0.04. I ship anyway because the whole cold curve moves: cold p50 2.8 times, late p90 3.2 times, GETs 2.4 times, and
+  3.4 times on the late p50 once the tier is capped. Kyle's call if the literal bar should kill it.
+- First query not worse: 115 to 120 ms (+4 percent, inside the start-to-start spread of 103 to 154), though it fetches
+  3.7 times the bytes (33 MB). 2 MiB is +22 percent (140 ms), which is why it is not chosen.
+- Warm within 3 percent: engine time 1.92 against 1.88 ms, and 16-client q/s +2 percent. The wall warm p50 differs by
+  0.7 ms between arms, which is the HEAD's noise (the arms' engine times match).
+- Memory-tier peak within 25 percent: +8 percent (153 to 165 MB) at 1 MiB, +12 percent at 2 MiB.
+
+**Choice.** 1 MiB. 512 KiB leaves the late p90 at 15 ms and the cold p90 at 59 ms; 2 MiB buys little more on the
+medians and costs the first query. Fixed ratio rather than the lead's step down under a 256 MiB cap: the 64 MiB run shows
+the larger block still winning there. Not tried: a cache whose blocks are already 1 MiB or more (the text blocks become
+4 MiB or more).
