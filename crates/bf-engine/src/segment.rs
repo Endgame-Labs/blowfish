@@ -3288,6 +3288,114 @@ pub(crate) async fn ordered_pattern_rows(
     if read_cache::predicate(&filter_live_key(segment, f, schema)?).is_some() {
         return Ok(None);
     }
+    // Race the trigram plan against the first block of live rows: when that block alone holds
+    // `k` matches, they are the first `k` of the segment and the plan's reads are dropped.
+    // The block is read once the plan has opened the index, not at once: a pattern the index
+    // rules out (absent, or nearly so) ends within a read or two of the open, and would otherwise
+    // pay a block read per segment for nothing.
+    let (opened, wait) = tokio::sync::oneshot::channel();
+    let plan = Box::pin(ordered_pattern_plan(
+        store, segment, f, schema, live, desc, k, attribute, file, opened,
+    ));
+    let Some(spec) = speculative_block(store, segment, f, schema, live, desc, k, attribute, wait)
+    else {
+        return plan.await;
+    };
+    PATTERN_RACES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let spec = Box::pin(spec);
+    match futures::future::select(plan, spec).await {
+        futures::future::Either::Left((answer, _)) => answer,
+        futures::future::Either::Right((Some(rows), _)) => {
+            PATTERN_RACES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(rows))
+        }
+        futures::future::Either::Right((None, plan)) => plan.await,
+    }
+}
+/// `[races started, races the block won]`: see [`ordered_pattern_rows`].
+static PATTERN_RACES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// How many id-ordered pattern races started and how many the first block won, since the process
+/// began. Read by tests.
+#[doc(hidden)]
+pub fn pattern_races() -> [u64; 2] {
+    PATTERN_RACES
+        .each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+/// The first block's worth of live rows in the order asked, verified while the trigram plan reads. `None`
+/// when it cannot prove the page (fewer than `k` live rows in the block, so even all matching
+/// could not fill it, or the block has fewer than `k` matches, or a read failed: the plan then
+/// answers and reports its own error). Otherwise the block's matches, which are the segment's
+/// first matches in the order asked: no earlier block holds a live row.
+#[allow(clippy::too_many_arguments)]
+fn speculative_block<'a>(
+    store: &'a Storage,
+    segment: &'a Segment,
+    f: &'a Filter,
+    schema: &'a Schema,
+    live: &'a RoaringBitmap,
+    desc: bool,
+    k: usize,
+    attribute: &'a str,
+    opened: tokio::sync::oneshot::Receiver<()>,
+) -> Option<impl std::future::Future<Output = Option<RoaringBitmap>> + Send + 'a> {
+    // The first block's worth of live rows in the order asked (a prefix of the live rows, so
+    // `k` matches in it are the first `k` of the segment). It spans one block, or two when the
+    // first block holds fewer live rows than that (a segment's last block is usually short).
+    let mut selected = RoaringBitmap::new();
+    let (mut blocks, mut last) = (0, None);
+    let mut rows: Box<dyn Iterator<Item = u32> + Send + '_> = if desc {
+        Box::new(live.iter().rev())
+    } else {
+        Box::new(live.iter())
+    };
+    for row in rows.by_ref() {
+        let block = row as usize / BLOCK_ROWS;
+        if last != Some(block) {
+            if blocks == 2 {
+                break;
+            }
+            blocks += 1;
+            last = Some(block);
+        }
+        selected.insert(row);
+        if selected.len() as usize == BLOCK_ROWS {
+            break;
+        }
+    }
+    if (selected.len() as usize) < k {
+        return None;
+    }
+    Some(async move {
+        // A plan that ends without opening the index (a dictionary answer) drops the sender.
+        opened.await.ok()?;
+        let columns = std::collections::BTreeSet::from([attribute.to_string()]);
+        let docs = projected_rows(store, segment, &selected, Some(&columns))
+            .await
+            .ok()?;
+        let mut out = RoaringBitmap::new();
+        for row in &selected {
+            if filter::matches(f, docs.get(&row), None, schema).ok()? {
+                out.insert(row);
+            }
+        }
+        (out.len() >= k as u64).then_some(out)
+    })
+}
+#[allow(clippy::too_many_arguments)]
+async fn ordered_pattern_plan(
+    store: &Storage,
+    segment: &Segment,
+    f: &Filter,
+    schema: &Schema,
+    live: &RoaringBitmap,
+    desc: bool,
+    k: usize,
+    attribute: &str,
+    file: &SegmentFile,
+    opened: tokio::sync::oneshot::Sender<()>,
+) -> Result<Option<RoaringBitmap>, ApiError> {
     let dict = pattern_dictionary(store, segment, schema, attribute).await?;
     if let Some(dict) = &dict
         && rent_dictionary(store, segment, file, dict, live).await?
@@ -3296,6 +3404,8 @@ pub(crate) async fn ordered_pattern_rows(
         return Ok(Some(dict.rows(f, schema, live).await?));
     }
     let index = trigram_index(store, file).await?;
+    // Release the first block's read: see `ordered_pattern_rows`.
+    let _ = opened.send(());
     let candidates = index.candidates(store, f, live).await?;
     if candidates.is_empty() {
         return Ok(Some(candidates));
@@ -3320,7 +3430,7 @@ pub(crate) async fn ordered_pattern_rows(
     }
     PATTERN_PATHS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ids = ids(store, segment).await?;
-    let columns = std::collections::BTreeSet::from([attribute.clone()]);
+    let columns = std::collections::BTreeSet::from([attribute.to_string()]);
     let mut out = RoaringBitmap::new();
     let mut rows: Box<dyn Iterator<Item = u32> + Send> = if desc {
         Box::new(candidates.iter().rev())

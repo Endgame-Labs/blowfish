@@ -4,6 +4,10 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A query ordered by `id` with a glob, `IGlob`, or regex filter and a limit reads the first block of live rows while the trigram plan reads. Once the plan has opened the index, one block's worth of the segment's first live rows (at most two blocks, in the order asked) is verified beside it; when it holds `limit + offset` matches, those are the segment's first matches and the query ends there, dropping the plan's reads. Otherwise the plan answers as before, and the block it read is in the cache. A common pattern no longer pays the index's sequential reads before it can stop at its limit: on S3 at 200,000 rows (10 segments), the 8-character common `IGlob` that TR3 measured at 882 ms, 21 requests, and 1.84 MB takes 562 ms, 20 requests, and 0.78 MB. No format change and no setting. Details in [docs/benchmarks.md](docs/benchmarks.md) (Round TR4).
+
 ## [0.1.186] - 2026-12-13
 
 ### Changed

@@ -206,6 +206,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ]
         .into_iter()
         .chain(long_shapes(&rare, &words))
+        // `--words a,b,c` (TR4): a case-sensitive glob and an `IGlob` of each, to cover a range of match rates.
+        .chain(
+            argument("--words", "")
+                .split(',')
+                .filter(|w| !w.is_empty())
+                .flat_map(|w| {
+                    [
+                        (
+                            Box::leak(format!("glob:{w}").into_boxed_str()) as &'static str,
+                            json!(["name", "Glob", format!("*{w}*")]),
+                        ),
+                        (
+                            Box::leak(format!("iglob:{w}").into_boxed_str()) as &'static str,
+                            json!(["name", "IGlob", format!("*{}*", w.to_uppercase())]),
+                        ),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        )
         .collect::<Vec<_>>()
     } else {
         vec![
