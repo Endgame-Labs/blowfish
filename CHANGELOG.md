@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.186] - 2026-12-13
+
 ### Changed
 
 - A long case-insensitive pattern uses the trigram index. An `IGlob` or `(?i)` regex (of any length, and any with a wildcard: a glob's regex was too big to enumerate its case variants, so it matched every row) now looks up the folded trigram map for each window of three characters of its literal pieces, spelled as the index spells them (lowercase, with the sigmas, the long s, and `İ` handled so no true match is dropped). At 200,000 rows on S3, an 8 to 32 character `IGlob` or a `(?i)` alternation reads 14 to 22 times fewer cold bytes (49 to 62 MB down to 2.8 to 3.6 MB) and answers 2.2 to 3.4 times sooner. A common 8-character `IGlob` reads about 10 percent more (the index's bitmaps, where main scanned the first rows and stopped). No format change. Randomized IGlob and `(?i)` patterns of 1 to 40 characters, ASCII and not, are checked against a full scan, and the cold-index tests now cover fuzzy queries, block edges, a fence longer than the first read, and a flipped fence length.
@@ -1364,7 +1366,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.185...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.186...HEAD
+[0.1.186]: https://github.com/endgame-labs/blowfish/compare/v0.1.185...v0.1.186
 [0.1.185]: https://github.com/endgame-labs/blowfish/compare/v0.1.184...v0.1.185
 [0.1.184]: https://github.com/endgame-labs/blowfish/compare/v0.1.183...v0.1.184
 [0.1.183]: https://github.com/endgame-labs/blowfish/compare/v0.1.182...v0.1.183
