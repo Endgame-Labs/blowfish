@@ -73,7 +73,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         s.push_str(&words[(seed % words.len() as u64) as usize]);
                         s.push(' ');
                     }
-                    if id % 10000 == 5000 {
+                    // `--rare-in K` puts the rare string only in the first K segments (of 20,000 rows).
+                    let rare_in: usize = argument("--rare-in", "0").parse().unwrap_or(0);
+                    if id % 10000 == 5000 && (rare_in == 0 || id < rare_in * 20000) {
                         s.push_str("zebrafish-bar ");
                     }
                     s
@@ -124,6 +126,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ("glob-lit", json!(["name", "Glob", "*puffer*"])),
             ("glob-rare", json!(["name", "Glob", "*zebrafish-bar*"])),
             ("glob-absent", json!(["name", "Glob", "*qxzvj*"])),
+            ("glob-near", json!(["name", "Glob", "*zebrafish-qxz*"])),
             ("iglob", json!(["name", "IGlob", "*ZEBRAFISH-BAR*"])),
             (
                 "regex-alt",
