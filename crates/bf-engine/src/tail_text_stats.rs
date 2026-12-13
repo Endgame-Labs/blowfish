@@ -224,8 +224,7 @@ impl Field {
     fn add(&mut self, counts: Count) {
         self.documents += counts.documents;
         self.total_length += counts.total_length;
-        for (term, df) in counts.document_frequencies {
-            let hash = bf_text::term_hash(&term);
+        for (hash, term, df) in counts.terms.into_terms() {
             let mut fresh = |term: Box<str>| {
                 let term: Arc<str> = term.into();
                 self.terms.sorted.insert(term.clone());
@@ -252,8 +251,7 @@ impl Field {
     fn subtract(&mut self, counts: Count) {
         self.documents = self.documents.saturating_sub(counts.documents);
         self.total_length = self.total_length.saturating_sub(counts.total_length);
-        for (term, df) in counts.document_frequencies {
-            let hash = bf_text::term_hash(&term);
+        for (hash, term, df) in counts.terms.into_terms() {
             let entry = match self.terms.by_hash.get(&hash) {
                 Some(Entry::One(have, n)) if **have == *term => {
                     (*n > df).then(|| Entry::One(have.clone(), n - df))
@@ -358,30 +356,125 @@ impl TailRegistry {
 struct Count {
     documents: u64,
     total_length: u64,
-    document_frequencies: HashMap<Box<str>, u64>,
+    terms: TermCounts,
+    /// Scratch for [`Self::add_row`]: the probe table, each token's hash, and the positions of
+    /// the row's distinct terms.
+    table: Vec<u32>,
+    hashes: Vec<u64>,
+    distinct: Vec<u32>,
+}
+
+/// A hash passed through as it is: [`bf_text::term_hash`] already mixes its bits.
+#[derive(Default, Clone, Copy)]
+struct PassHasher(u64);
+impl std::hash::Hasher for PassHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8) | b as u64;
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+/// How many rows contain each distinct term of a set of rows, keyed by the term's hash so that a
+/// row's terms are never hashed or compared as strings more than once (the string is kept for
+/// the registry, which names terms exactly). Terms that share a hash are kept apart.
+#[derive(Default)]
+struct TermCounts {
+    by_hash: std::collections::HashMap<u64, Counted, std::hash::BuildHasherDefault<PassHasher>>,
+}
+
+enum Counted {
+    One(Box<str>, u64),
+    Many(Vec<(Box<str>, u64)>),
+}
+
+impl TermCounts {
+    fn bump(&mut self, hash: u64, term: &str, by: u64) {
+        match self.by_hash.get_mut(&hash) {
+            None => {
+                self.by_hash.insert(hash, Counted::One(term.into(), by));
+            }
+            Some(Counted::One(have, n)) if **have == *term => *n += by,
+            Some(slot @ Counted::One(..)) => {
+                let Counted::One(have, n) = std::mem::replace(slot, Counted::Many(Vec::new()))
+                else {
+                    unreachable!()
+                };
+                *slot = Counted::Many(vec![(have, n), (term.into(), by)]);
+            }
+            Some(Counted::Many(group)) => {
+                match group.iter_mut().find(|(have, _)| **have == *term) {
+                    Some((_, n)) => *n += by,
+                    None => group.push((term.into(), by)),
+                }
+            }
+        }
+    }
+    /// Every distinct term with its hash and count.
+    fn into_terms(self) -> impl Iterator<Item = (u64, Box<str>, u64)> {
+        self.by_hash.into_iter().flat_map(|(hash, counted)| {
+            let terms = match counted {
+                Counted::One(term, n) => vec![(term, n)],
+                Counted::Many(group) => group,
+            };
+            terms.into_iter().map(move |(term, n)| (hash, term, n))
+        })
+    }
 }
 
 impl Count {
     fn add_row(&mut self, tokens: &[bf_text::Token]) {
         self.documents += 1;
         self.total_length += tokens.len().max(1) as u64;
-        let mut distinct: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        for term in distinct {
-            match self.document_frequencies.get_mut(term) {
-                Some(count) => *count += 1,
-                None => {
-                    self.document_frequencies.insert(term.into(), 1);
+        // Find the row's distinct terms with a small open-addressed table of token positions
+        // (cleared after each row), keyed by term hash: no string is sorted or hashed again.
+        // Two tokens with one hash and different text are two terms, so the probe goes on past
+        // an equal hash whose text differs.
+        let size = (tokens.len() * 2).next_power_of_two().max(16);
+        if self.table.len() < size {
+            self.table.resize(size, 0);
+        }
+        let mask = size - 1;
+        self.hashes.clear();
+        self.distinct.clear();
+        for (at, token) in tokens.iter().enumerate() {
+            let hash = bf_text::term_hash(&token.text);
+            self.hashes.push(hash);
+            let mut slot = hash as usize & mask;
+            loop {
+                match self.table[slot] {
+                    0 => {
+                        self.table[slot] = at as u32 + 1;
+                        self.distinct.push(at as u32);
+                        break;
+                    }
+                    held => {
+                        let held = held as usize - 1;
+                        if self.hashes[held] == hash && tokens[held].text == token.text {
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                    }
                 }
             }
+        }
+        self.table[..size].fill(0);
+        for &at in &self.distinct {
+            self.terms
+                .bump(self.hashes[at as usize], &tokens[at as usize].text, 1);
         }
     }
     fn merge(&mut self, other: Count) {
         self.documents += other.documents;
         self.total_length += other.total_length;
-        for (term, count) in other.document_frequencies {
-            *self.document_frequencies.entry(term).or_default() += count;
+        for (hash, term, count) in other.terms.into_terms() {
+            self.terms.bump(hash, &term, count);
         }
     }
 }

@@ -99,7 +99,7 @@ pub(crate) struct PreparedTail {
     /// cache (and so to analyzing the row again), exactly as it would with no prepared tail.
     /// The vector itself is shared by every query on a snapshot (see [`TailTextStats::prepared`])
     /// and extended by diff for the next one.
-    pub rows: Vec<Weak<Analysis>>,
+    pub rows: Slots,
     /// How many times a reader found a row's slot dead or stale and fell back to the cache since
     /// the slots were last made good (carried over by [`Analyzer::extend`], since it copies the
     /// dead slots forward). Readers only add to it, on the miss path; see [`Self::wants_repair`].
@@ -129,6 +129,81 @@ const WALK_PER_ANALYSIS: u64 = 128;
 /// retrying: the repair that finds room (pressure lifted) sticks, and resets the backoff.
 const MAX_BACKOFF: u32 = 7;
 
+/// Rows per shared chunk of a prepared tail's slots (a power of two).
+const CHUNK: usize = 4096;
+
+/// A prepared tail's slots, in chunks of [`CHUNK`] that snapshots share: the next snapshot of a
+/// tail that grew by appends holds the same `Arc` for every full chunk and copies only the last
+/// (so a sync costs the size of the change, not of the tail, in slot copies and in the weak
+/// counts it would bump). All chunks but the last are full.
+#[derive(Clone, Default)]
+pub(crate) struct Slots {
+    chunks: Vec<Arc<Vec<Weak<Analysis>>>>,
+    len: usize,
+}
+
+impl Slots {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+    fn get(&self, index: usize) -> Option<&Weak<Analysis>> {
+        self.chunks.get(index / CHUNK)?.get(index % CHUNK)
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Weak<Analysis>> {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+    fn push(&mut self, slot: Weak<Analysis>) {
+        if self.len.is_multiple_of(CHUNK) {
+            self.chunks.push(Arc::new(Vec::with_capacity(CHUNK)));
+        }
+        let last = self.chunks.last_mut().expect("a chunk was just pushed");
+        Arc::make_mut(last).push(slot);
+        self.len += 1;
+    }
+    /// Replace the slot at `index` (copying its chunk if a snapshot shares it).
+    fn set(&mut self, index: usize, slot: Weak<Analysis>) {
+        Arc::make_mut(&mut self.chunks[index / CHUNK])[index % CHUNK] = slot;
+    }
+    /// Append `len` slots of `from` starting at `start`: whole chunks are shared when both sides
+    /// line up on a chunk boundary, the rest copied.
+    fn append_run(&mut self, from: &Slots, start: usize, len: usize) {
+        let (mut start, mut len) = (start, len);
+        while len > 0 {
+            if self.len.is_multiple_of(CHUNK) && start.is_multiple_of(CHUNK) && len >= CHUNK {
+                self.chunks.push(from.chunks[start / CHUNK].clone());
+                self.len += CHUNK;
+                start += CHUNK;
+                len -= CHUNK;
+                continue;
+            }
+            let room = CHUNK - self.len % CHUNK;
+            let take = len.min(room).min(CHUNK - start % CHUNK);
+            if self.len.is_multiple_of(CHUNK) {
+                self.chunks.push(Arc::new(Vec::with_capacity(CHUNK)));
+            }
+            let chunk = &from.chunks[start / CHUNK][start % CHUNK..start % CHUNK + take];
+            let last = self.chunks.last_mut().expect("a chunk exists");
+            Arc::make_mut(last).extend_from_slice(chunk);
+            self.len += take;
+            start += take;
+            len -= take;
+        }
+    }
+}
+
+impl FromIterator<Weak<Analysis>> for Slots {
+    fn from_iter<I: IntoIterator<Item = Weak<Analysis>>>(rows: I) -> Self {
+        let mut slots = Slots::default();
+        let mut rows = rows.into_iter().peekable();
+        while rows.peek().is_some() {
+            let chunk: Vec<_> = rows.by_ref().take(CHUNK).collect();
+            slots.len += chunk.len();
+            slots.chunks.push(Arc::new(chunk));
+        }
+        slots
+    }
+}
+
 /// Releases a repair's claim when it ends, normally or by unwinding.
 pub(crate) struct Claim<'a>(&'a PreparedTail);
 impl Drop for Claim<'_> {
@@ -137,13 +212,7 @@ impl Drop for Claim<'_> {
     }
 }
 impl PreparedTail {
-    fn new(
-        key: Arc<str>,
-        rows: Vec<Weak<Analysis>>,
-        misses: u64,
-        futile: u32,
-        stuck: usize,
-    ) -> Self {
+    fn new(key: Arc<str>, rows: Slots, misses: u64, futile: u32, stuck: usize) -> Self {
         Self {
             key,
             rows,
@@ -413,18 +482,21 @@ impl Analyzer {
         let mut rows = base.rows.clone();
         // The slots that serve their row, once the stale rows before `upto` are replaced: the
         // live slots, less the live ones that are still stale (another allocation holds the row).
-        let good = |rows: &[Weak<Analysis>], upto: usize| {
+        let good = |rows: &Slots, upto: usize| {
             let live = |slot: &Weak<Analysis>| slot.strong_count() > 0;
             rows.iter().filter(|slot| live(slot)).count()
-                - at[upto..].iter().filter(|&&p| live(&rows[p])).count()
+                - at[upto..]
+                    .iter()
+                    .filter(|&&p| rows.get(p).is_some_and(live))
+                    .count()
         };
         // Admit the stale rows `from..to`. What the cache did not keep is dead again as soon as
         // the analyses go, and what it admitted may have evicted slots that were good, so a
         // pass is judged by how many more slots are good than before it.
-        let admit = |rows: &mut Vec<Weak<Analysis>>, from: usize, to: usize| {
+        let admit = |rows: &mut Slots, from: usize, to: usize| {
             let fresh = self.analyze_all(&stale[from..to]);
             for (&position, analysis) in at[from..to].iter().zip(&fresh) {
-                rows[position] = Arc::downgrade(analysis);
+                rows.set(position, Arc::downgrade(analysis));
             }
         };
         let before = docs.len() - at.len();
@@ -487,13 +559,13 @@ impl Analyzer {
         // The fresh rows (added or replaced), in position order, and where each goes.
         let mut fresh: Vec<&Arc<Document>> = Vec::new();
         let mut at: Vec<usize> = Vec::new();
-        let mut rows = Vec::with_capacity(docs.len());
+        let mut rows;
         if changes
             .iter()
             .all(|change| matches!(change, DiffItem::Add(key, _) if past_the_end(key)))
         {
-            // Appends: nothing moves.
-            rows.extend_from_slice(&base.rows);
+            // Appends: nothing moves, and every full chunk is shared with the base.
+            rows = base.rows.clone();
             for change in &changes {
                 if let DiffItem::Add(_, doc) = change {
                     at.push(rows.len());
@@ -502,6 +574,16 @@ impl Analyzer {
                 }
             }
         } else {
+            // Walk the new rows (the map has no rank, so positions come from the walk) and carry
+            // the base's slots over in runs: a run that fills a whole chunk at the same offset
+            // is shared, so replacements share every chunk they do not touch, and an insert or
+            // a delete shares the chunks before it.
+            rows = Slots::default();
+            let mut run = (0usize, 0usize);
+            let flush = |rows: &mut Slots, run: &mut (usize, usize)| {
+                rows.append_run(&base.rows, run.0, run.1);
+                run.1 = 0;
+            };
             let mut changes = changes.iter().peekable();
             let mut cursor = 0;
             for (id, doc) in docs.iter() {
@@ -510,6 +592,7 @@ impl Analyzer {
                     if *key >= id {
                         break;
                     }
+                    flush(&mut rows, &mut run);
                     cursor += 1;
                     changes.next();
                 }
@@ -519,21 +602,27 @@ impl Analyzer {
                     }
                     Some(DiffItem::Update { new, .. }) if new.0 == id => {
                         changes.next();
+                        flush(&mut rows, &mut run);
                         cursor += 1;
                     }
                     _ => {
-                        rows.push(base.rows[cursor].clone());
+                        if run.1 == 0 {
+                            run.0 = cursor;
+                        }
+                        run.1 += 1;
                         cursor += 1;
                         continue;
                     }
                 }
+                flush(&mut rows, &mut run);
                 at.push(rows.len());
                 rows.push(Weak::new());
                 fresh.push(doc);
             }
+            flush(&mut rows, &mut run);
         }
         for (position, analysis) in at.into_iter().zip(self.analyze_all(&fresh)) {
-            rows[position] = Arc::downgrade(&analysis);
+            rows.set(position, Arc::downgrade(&analysis));
         }
         PreparedTail::new(
             self.key.clone(),
@@ -1024,6 +1113,145 @@ mod tests {
                 &slot.prepared(&analyzer, &docs),
                 &slot.prepared(&analyzer, &docs.clone())
             ));
+        })
+        .await;
+    }
+
+    /// Over a tail of several chunks, random snapshots (appends of any size, replacements, deletes,
+    /// and inserts anywhere) extended one from the last always hold exactly what a tail gathered
+    /// from scratch holds, and the chunks an edit leaves alone are shared with the snapshot before.
+    #[tokio::test]
+    async fn a_chunked_tail_stays_exact_and_shares_what_did_not_change() {
+        let schema: Schema =
+            serde_json::from_value(json!({"text":{"type":"string","full_text_search":true}}))
+                .unwrap();
+        let context =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(1 << 33, 2)));
+        read_cache::scope(context, async {
+            let analyzer = Analyzer::new(&schema);
+            let slot = crate::tail_text_stats::TailTextStats::default();
+            let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+            let mut rnd = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            let row = |id: u64, word: u64| -> Arc<Document> {
+                Arc::new(
+                    serde_json::from_value(json!({"id":id,"text":format!("w{word} common")}))
+                        .unwrap(),
+                )
+            };
+            let mut docs: imbl::OrdMap<bf_types::Id, Arc<Document>> = (0..CHUNK as u64 * 2 + 700)
+                .map(|id| (bf_types::Id::Uint(id * 4), row(id * 4, id)))
+                .collect();
+            let mut last = slot.prepared(&analyzer, &docs);
+            let mut next_id = CHUNK as u64 * 8 + 10;
+            let shared = |a: &PreparedTail, b: &PreparedTail| {
+                a.rows
+                    .chunks
+                    .iter()
+                    .zip(&b.rows.chunks)
+                    .take_while(|(x, y)| Arc::ptr_eq(x, y))
+                    .count()
+            };
+            for round in 0..60u64 {
+                let mut next = docs.clone();
+                let kind = round % 5;
+                match kind {
+                    // Appends, small and large.
+                    0 | 1 => {
+                        let n = if kind == 0 {
+                            1 + rnd() % 50
+                        } else {
+                            1 + rnd() % 6000
+                        };
+                        for _ in 0..n {
+                            next.insert(bf_types::Id::Uint(next_id), row(next_id, rnd() % 50));
+                            next_id += 1;
+                        }
+                    }
+                    // Replacements in the middle: positions do not move.
+                    2 => {
+                        for _ in 0..1 + rnd() % 20 {
+                            let id = (rnd() % (next.len() as u64 / 4)) * 4;
+                            if next.contains_key(&bf_types::Id::Uint(id)) {
+                                next.insert(bf_types::Id::Uint(id), row(id, rnd() % 50));
+                            }
+                        }
+                    }
+                    // Deletes anywhere.
+                    3 => {
+                        for _ in 0..1 + rnd() % 20 {
+                            next.remove(&bf_types::Id::Uint((rnd() % (next.len() as u64 * 2)) * 2));
+                        }
+                    }
+                    // A mix, with inserts between existing ids.
+                    _ => {
+                        for _ in 0..1 + rnd() % 30 {
+                            let id = rnd() % (next.len() as u64 * 4 + 40);
+                            match rnd() % 3 {
+                                0 => {
+                                    next.remove(&bf_types::Id::Uint(id));
+                                }
+                                _ => {
+                                    next.insert(bf_types::Id::Uint(id), row(id, rnd() % 50));
+                                }
+                            }
+                        }
+                    }
+                }
+                let extended = slot.prepared(&analyzer, &next);
+                let gathered = analyzer.gather(&next);
+                assert_eq!(extended.rows.len(), next.len(), "round {round}");
+                assert_eq!(extended.rows.iter().count(), next.len(), "round {round}");
+                for (index, doc) in next.values().enumerate() {
+                    let a = extended
+                        .get(index, doc)
+                        .unwrap_or_else(|| analyzer.tail(doc));
+                    let b = gathered
+                        .get(index, doc)
+                        .unwrap_or_else(|| analyzer.tail(doc));
+                    assert!(
+                        Arc::ptr_eq(&a, &b),
+                        "round {round} row {index} kind {kind} len {} ext {} gat {} ids {:?}",
+                        next.len(),
+                        extended.get(index, doc).is_some(),
+                        gathered.get(index, doc).is_some(),
+                        doc.get("id")
+                    );
+                }
+                // Every chunk but the last is full.
+                let chunks = &extended.rows.chunks;
+                assert!(
+                    chunks
+                        .iter()
+                        .take(chunks.len().saturating_sub(1))
+                        .all(|c| c.len() == CHUNK),
+                    "round {round}"
+                );
+                if kind <= 1 {
+                    // Appends share every full chunk of the snapshot before.
+                    assert!(
+                        shared(&last, &extended) >= last.rows.len() / CHUNK,
+                        "round {round}"
+                    );
+                }
+                if kind == 2 {
+                    // Replacements near the front leave the full chunks behind them shared.
+                    assert!(
+                        extended.rows.chunks.len() < 5
+                            || Arc::ptr_eq(
+                                &extended.rows.chunks[extended.rows.chunks.len() - 2],
+                                &last.rows.chunks[last.rows.chunks.len() - 2]
+                            ),
+                        "round {round}"
+                    );
+                }
+                docs = next;
+                last = extended;
+            }
         })
         .await;
     }
@@ -1792,6 +2020,84 @@ mod tests {
             all[all.len() * 9 / 10],
             hwm.split_whitespace().collect::<Vec<_>>().join(" ")
         );
+    }
+
+    /// One sync of a 1,000-row append on a large tail, stage by stage:
+    /// `TH3_TAIL=300000 TH3_ROUNDS=30 cargo test --release -p bf-engine --lib -- --ignored th3_sync --nocapture`.
+    #[tokio::test]
+    #[ignore = "timing run"]
+    async fn th3_sync() {
+        use crate::tail_text_stats::TailTextStats;
+        let env = |k: &str, d: u64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let (tail_rows, rounds, batch) = (
+            env("TH3_TAIL", 300_000),
+            env("TH3_ROUNDS", 30),
+            env("TH3_BATCH", 1000),
+        );
+        let schema: Schema =
+            serde_json::from_value(json!({"text":{"type":"string","full_text_search":true}}))
+                .unwrap();
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut row = move |id: u64| {
+            let text = (0..90)
+                .map(|_| format!("w{}", (rnd() % 4000).min(rnd() % 4000) * 5))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Arc::new(serde_json::from_value::<Document>(json!({"id":id,"text":text})).unwrap())
+        };
+        let mut docs: imbl::OrdMap<bf_types::Id, Arc<Document>> = imbl::OrdMap::new();
+        for id in 0..tail_rows {
+            docs.insert(bf_types::Id::Uint(id), row(id));
+        }
+        let ctx =
+            read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(16 << 30, 2)));
+        read_cache::scope(ctx, async {
+            let analyzer = Analyzer::new(&schema);
+            let stats = TailTextStats::default();
+            let terms: crate::text::QueryTerms = [("text".to_owned(), ["w5".to_owned()].into())].into();
+            let mut ns = bf_wal::NamespaceStats::default();
+            stats.adjust(&analyzer, &docs, &terms, &mut ns);
+            stats.prepared(&analyzer, &docs);
+            let (mut t_adjust, mut t_prep, mut t_rows) = (vec![], vec![], vec![]);
+            let mut next = tail_rows;
+            for _ in 0..rounds {
+                let t = std::time::Instant::now();
+                for id in next..next + batch {
+                    docs.insert(bf_types::Id::Uint(id), row(id));
+                }
+                next += batch;
+                t_rows.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = std::time::Instant::now();
+                let mut ns = bf_wal::NamespaceStats::default();
+                stats.adjust(&analyzer, &docs, &terms, &mut ns);
+                t_adjust.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = std::time::Instant::now();
+                stats.prepared(&analyzer, &docs);
+                t_prep.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+            let (a, p) = (med(&mut t_adjust), med(&mut t_prep));
+            println!(
+                "TH3SYNC tail={tail_rows} batch={batch} build_rows_ms={:.2} adjust_ms={a:.2} prepared_ms={p:.2} sync_ms={:.2}",
+                med(&mut t_rows),
+                a + p
+            );
+        })
+        .await;
     }
 
     /// Ceiling for a per-snapshot term-to-rows posting map: score only the rows that hold a
