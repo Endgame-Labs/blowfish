@@ -15,24 +15,26 @@ use serde_json::{Value, json};
 use std::{
     fmt,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-const DELAY: Duration = Duration::from_millis(20);
-/// The longest a continuation takes between its parent read finishing and issuing the next read.
-const LINK: Duration = Duration::from_millis(10);
+/// Long enough that the reads of one wave all start before the first of them finishes, even when a
+/// loaded VM stalls the task that issues them for tens of milliseconds.
+const DELAY: Duration = Duration::from_millis(250);
 
 /// An in-memory store whose reads each take `DELAY` once `slow` is set. A read's depth is one more
-/// than the deepest read it continues (one that finished at most `LINK` before it started), so
-/// `max_depth` counts sequential round trips and needs no wall-clock bound.
+/// than the deepest read that had finished when it started, so `max_depth` counts sequential round
+/// trips by completion order alone: no time bound decides whether a read continues another, so a
+/// slow continuation can never be miscounted as a sibling. (A sibling is miscounted as a
+/// continuation only if its issuer stalls for the whole of `DELAY`.)
 #[derive(Debug, Default)]
 struct Delayed {
     inner: Arc<object_store::memory::InMemory>,
     slow: AtomicBool,
-    finished: Mutex<Vec<(Instant, usize)>>,
+    deepest_finished: AtomicUsize,
     max_depth: AtomicUsize,
 }
 impl fmt::Display for Delayed {
@@ -59,19 +61,10 @@ impl ObjectStore for Delayed {
     }
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
         if self.slow.load(Ordering::SeqCst) {
-            let began = Instant::now();
-            let depth = 1 + self
-                .finished
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(at, _)| began.saturating_duration_since(*at) <= LINK)
-                .map(|&(_, depth)| depth)
-                .max()
-                .unwrap_or(0);
+            let depth = 1 + self.deepest_finished.load(Ordering::SeqCst);
             self.max_depth.fetch_max(depth, Ordering::SeqCst);
             tokio::time::sleep(DELAY).await;
-            self.finished.lock().unwrap().push((Instant::now(), depth));
+            self.deepest_finished.fetch_max(depth, Ordering::SeqCst);
         }
         self.inner.get_opts(path, opts).await
     }
@@ -156,7 +149,7 @@ fn ids(r: &bf_types::QueryResponse) -> Vec<u64> {
 /// The rows and sequential round trips of `body`, on an engine that has read nothing yet.
 async fn cold(backend: &Arc<Delayed>, body: Value) -> (Vec<u64>, usize) {
     let engine = Engine::with_config(open(backend).await, config());
-    backend.finished.lock().unwrap().clear();
+    backend.deepest_finished.store(0, Ordering::SeqCst);
     backend.max_depth.store(0, Ordering::SeqCst);
     backend.slow.store(true, Ordering::SeqCst);
     let q: QueryRequest = serde_json::from_value(body).unwrap();

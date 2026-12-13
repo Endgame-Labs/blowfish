@@ -589,6 +589,9 @@ pub(crate) fn first_wave(
             .collect(),
     )
 }
+fn kind_differs(a: &Id, b: &Id) -> bool {
+    std::mem::discriminant(a) != std::mem::discriminant(b)
+}
 /// How an ID-ordered scan visits segments: by the lowest possible ID (highest for `desc`), so
 /// that the rows held so far can rule out the rest by their ID ranges.
 struct SegmentOrder {
@@ -623,6 +626,10 @@ impl SegmentOrder {
     fn can_beat(&self, i: usize, cutoff: &Id) -> bool {
         match &self.ranges[i] {
             None => true,
+            // The answer order compares values of different ID kinds as JSON text (strings before
+            // integers), which is not the derived `Id` order, so a range of another kind than
+            // the cutoff says nothing about it: never skip.
+            Some((lo, hi)) if kind_differs(lo, cutoff) || kind_differs(hi, cutoff) => true,
             Some((lo, hi)) => {
                 if self.desc {
                     hi > cutoff
@@ -834,5 +841,60 @@ mod speculation_tests {
             &one,
             &[entry(vec![json!({"id":"7"})], vec![])]
         ));
+    }
+    /// Writes refuse mixed ID kinds, so build the orders by hand: a cutoff of another kind than a
+    /// segment's range must never rule the segment out, and `plan` refuses ranges of mixed kinds.
+    #[test]
+    fn mixed_id_kinds_are_never_skipped() {
+        let uint = |lo: u64, hi: u64| Some((Id::Uint(lo), Id::Uint(hi)));
+        let string = |lo: &str, hi: &str| Some((Id::String(lo.into()), Id::String(hi.into())));
+        let (u, s) = (Id::Uint(5), Id::String("m".into()));
+        for desc in [false, true] {
+            let order = SegmentOrder {
+                desc,
+                ranges: vec![uint(100, 200), string("a", "z"), None],
+            };
+            // A string cutoff against an integer range, and the reverse, in both directions.
+            assert!(order.can_beat(0, &s), "desc={desc}");
+            assert!(order.can_beat(1, &u), "desc={desc}");
+            assert!(order.can_beat(2, &u), "desc={desc}");
+        }
+        // The same kind still skips: nothing in 100..=200 sorts before 5 ascending.
+        let order = SegmentOrder {
+            desc: false,
+            ranges: vec![uint(100, 200)],
+        };
+        assert!(!order.can_beat(0, &u));
+        assert!(order.can_beat(0, &Id::Uint(150)));
+        let order = SegmentOrder {
+            desc: true,
+            ranges: vec![uint(100, 200)],
+        };
+        assert!(!order.can_beat(0, &Id::Uint(300)));
+        // Segments of different kinds, or one range of two kinds, are not planned at all.
+        let segment = |range: Option<(Id, Id)>| bf_wal::Segment {
+            id: "s".into(),
+            wal_start: 0,
+            wal_end: 0,
+            row_count: 1,
+            schema: Default::default(),
+            files: Default::default(),
+            live: bf_wal::SegmentFile {
+                key: "live".into(),
+                size: 0,
+                metadata_len: 0,
+                stats_index: None,
+                text_header: None,
+            },
+            live_generation: 0,
+            consecutive_ids_from: None,
+            id_range: range,
+        };
+        let mixed = [segment(uint(1, 2)), segment(string("a", "b"))];
+        assert!(SegmentOrder::plan(&mixed, false).is_none());
+        let both = [segment(Some((Id::Uint(1), Id::String("a".into()))))];
+        assert!(SegmentOrder::plan(&both, true).is_none());
+        let same = [segment(uint(1, 2)), segment(None)];
+        assert!(SegmentOrder::plan(&same, true).is_some());
     }
 }

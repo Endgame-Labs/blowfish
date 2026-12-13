@@ -69,7 +69,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     let (mut reqs, mut bytes) = (0, 0);
                     for _ in 0..5 {
                         let e = Engine::with_config(
-                            Storage::open(&StorageConfig { read_only: true, ..cfg.clone() }).await?,
+                            Storage::open(&StorageConfig {
+                                read_only: true,
+                                ..cfg.clone()
+                            })
+                            .await?,
                             config.clone(),
                         );
                         let t = Instant::now();
@@ -77,7 +81,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             .query_with_diagnostics(&ns, serde_json::from_value(body.clone())?)
                             .await?;
                         ms.push(t.elapsed().as_secs_f64() * 1e3);
-                        (reqs, bytes) = d.backend.iter().fold((0, 0), |a, m| (a.0 + m.requests, a.1 + m.bytes));
+                        (reqs, bytes) = d
+                            .backend
+                            .iter()
+                            .fold((0, 0), |a, m| (a.0 + m.requests, a.1 + m.bytes));
                         e.shutdown(std::time::Duration::from_secs(5)).await;
                     }
                     ms.sort_by(|a, b| a.partial_cmp(b).unwrap());

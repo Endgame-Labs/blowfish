@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use bf_engine::{Engine, EngineConfig};
 use bf_storage::Storage;
 use bf_types::{QueryRequest, WriteRequest};
+use bf_wal::Wal;
 use futures::stream::BoxStream;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -263,5 +264,27 @@ async fn disjoint_ranges_open_fewer_segments() {
                 "{ids:?} {order} filtered: {few} of {all} segments opened"
             );
         }
+    }
+}
+/// A bucket written partly by a binary that predates the ID range: every other segment has neither
+/// `id_range` nor `consecutive_ids_from`, so it can never be skipped, and the answer must not change.
+#[tokio::test]
+async fn segments_without_a_range_match_the_reference() {
+    for (ids, disjoint) in [
+        (Ids::Integer, true),
+        (Ids::Integer, false),
+        (Ids::String, true),
+    ] {
+        let backend = Arc::new(Counting::default());
+        build(&backend, ids, disjoint, 99 * 2654435761).await;
+        let wal = Wal::new(open(&backend).await, "ns").unwrap();
+        let (seq, mut manifest) = wal.latest_manifest().await.unwrap().unwrap();
+        assert!(manifest.segments.iter().all(|s| s.id_range.is_some()));
+        for segment in manifest.segments.iter_mut().step_by(2) {
+            segment.id_range = None;
+            segment.consecutive_ids_from = None;
+        }
+        wal.publish_manifest(seq + 1, &manifest).await.unwrap();
+        check(&backend, ids).await;
     }
 }
