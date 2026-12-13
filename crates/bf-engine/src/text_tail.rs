@@ -213,6 +213,31 @@ impl Analyzer {
             prepared,
         }
     }
+    /// Each indexed text field the document has, with its tokens: what [`Self::analyze`] counts,
+    /// for the readers that need the terms themselves (the tail's term registry, and the
+    /// confirmation of a hash match).
+    pub(crate) fn field_tokens<'a>(
+        &'a self,
+        doc: &'a Document,
+    ) -> impl Iterator<Item = (&'a str, Vec<bf_text::Token>)> + 'a {
+        self.fields.iter().filter_map(|(name, cfg)| {
+            doc.get(name)
+                .filter(|value| !value.is_null())
+                .map(|value| (name.as_str(), text::tokens(value, cfg)))
+        })
+    }
+    /// The tokens of one field of `doc` (empty when it has none), for confirming a hash match.
+    pub(crate) fn tokens_of(&self, doc: &Document, field: &str) -> Vec<bf_text::Token> {
+        self.fields
+            .iter()
+            .find(|(name, _)| name == field)
+            .and_then(|(_, cfg)| {
+                doc.get(field)
+                    .filter(|value| !value.is_null())
+                    .map(|value| text::tokens(value, cfg))
+            })
+            .unwrap_or_default()
+    }
     fn analyze(&self, doc: &Document, source: Option<Weak<Document>>) -> Analysis {
         Analysis {
             _source: source,
@@ -1714,7 +1739,12 @@ mod tests {
             average_doc_length: 90.0,
             ..Default::default()
         };
-        let scorer = bf_text::PreparedQuery::new(&query, &stats, &cfg);
+        let mut scorer = bf_text::PreparedQuery::new(&query, &stats, &cfg);
+        // A timing run on words that cannot collide at this size: trust the hashes.
+        scorer.bind(
+            |_, _| bf_text::TermMode::Hash,
+            |_| bf_text::PrefixMode::Absent,
+        );
         let t = std::time::Instant::now();
         let mut hits = 0usize;
         let mut sum = 0.0f64;
@@ -1722,7 +1752,7 @@ mod tests {
             let score = a
                 .fields
                 .get("text")
-                .map_or(0.0, |terms| scorer.score(terms));
+                .map_or(0.0, |terms| scorer.score(terms, Vec::new));
             hits += usize::from(score > 0.0);
             sum += f64::from(score);
         }
@@ -1734,7 +1764,7 @@ mod tests {
         let mut entries = 0usize;
         for (i, a) in analyses.iter().enumerate() {
             let terms = &a.fields["text"];
-            entries += terms.terms().count();
+            entries += terms.hashed_terms().count();
             if ["w5", "w100", "w2000", "w15"]
                 .iter()
                 .any(|t| terms.frequency(t) > 0)
@@ -1746,7 +1776,7 @@ mod tests {
         let t = std::time::Instant::now();
         let mut sum2 = 0.0f64;
         for &i in &postings {
-            sum2 += f64::from(scorer.score(&analyses[i].fields["text"]));
+            sum2 += f64::from(scorer.score(&analyses[i].fields["text"], Vec::new));
         }
         let some_ms = t.elapsed().as_secs_f64() * 1e3;
         println!(

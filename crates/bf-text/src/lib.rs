@@ -14,7 +14,12 @@ pub use analysis::{
     matches_token_sequence, tokenize, tokenize_array, tokenize_spans,
 };
 pub use boost_bounds::BoostLayout;
-pub use scoring::{CorpusStats, DocumentTerms, PreparedQuery, Query, score_document};
+#[cfg(feature = "force-collisions")]
+pub use scoring::collisions;
+pub use scoring::{
+    CorpusStats, DocumentTerms, PrefixMode, PreparedQuery, Query, TermMode, score_document,
+    term_hash,
+};
 mod segment;
 pub use segment::{
     BoostWindowGate, FieldCounts, MemoryRangeRead, RangeRead, SearchHit, SearchMetrics,

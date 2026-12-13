@@ -1239,6 +1239,8 @@ pub(crate) struct ReadContext {
     pub text_shadowed: Option<Arc<std::collections::BTreeMap<String, roaring::RoaringBitmap>>>,
     /// WAL summaries gathered for this query's immutable snapshot and schema.
     pub text_tail: Option<Arc<crate::text_tail::PreparedTail>>,
+    /// The terms of that tail, by hash (see `tail_text_stats::TailRegistry`).
+    pub(crate) text_registry: Option<Arc<crate::tail_text_stats::TailRegistry>>,
     /// Parsed tier maps handed from snapshot warming to this request's ANN plans. General
     /// cache eviction must not make the same request decode these large maps a second time.
     pub(crate) ann_memberships: Arc<Mutex<HashMap<String, Memberships>>>,
@@ -1316,6 +1318,7 @@ impl ReadContext {
             hold: None,
             text_shadowed: None,
             text_tail: None,
+            text_registry: None,
             ann_memberships: Arc::default(),
             boost_share: None,
         }

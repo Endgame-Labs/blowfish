@@ -614,6 +614,9 @@ pub(crate) struct GlobalStats {
     pub corpus: std::sync::Arc<BTreeMap<String, CorpusStats>>,
     pub shadowed: Option<std::sync::Arc<BTreeMap<String, roaring::RoaringBitmap>>>,
     pub tail: Option<std::sync::Arc<crate::text_tail::PreparedTail>>,
+    /// The tail's term registry, for the scoring to know which hash matches it can trust (none
+    /// when a concurrent sync had the index out: every match is then confirmed).
+    pub registry: Option<std::sync::Arc<crate::tail_text_stats::TailRegistry>>,
 }
 
 /// Start at the checkpoint's live totals, subtract shadowed segment rows, and add the tail.
@@ -661,6 +664,7 @@ pub(crate) async fn global_stats(
                 .into(),
             shadowed: None,
             tail: None,
+            registry: None,
         });
     }
     if state.shadowed.is_empty() && state.docs.is_empty() {
@@ -668,6 +672,7 @@ pub(crate) async fn global_stats(
             corpus: checkpoint_corpus_of(store, state, terms).await?,
             shadowed: None,
             tail: None,
+            registry: None,
         });
     }
     let started = std::time::Instant::now();
@@ -731,7 +736,7 @@ pub(crate) async fn global_stats(
     crate::ann::stage(started, "bm25 shadow stats");
     let started = std::time::Instant::now();
     let tail = state.tail_text.prepared(&analyzer, &state.docs);
-    state
+    let registry = state
         .tail_text
         .adjust(&analyzer, &state.docs, &tail, terms, &mut stats);
     crate::ann::stage(started, "bm25 tail stats tokenization");
@@ -746,6 +751,7 @@ pub(crate) async fn global_stats(
             .into(),
         shadowed,
         tail: Some(tail),
+        registry,
     })
 }
 

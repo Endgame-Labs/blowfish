@@ -31,7 +31,7 @@
 //! ([`TailTextStats::note_writes`]), so a flushed or churned tail is not kept alive by an idle
 //! index.
 use crate::text::QueryTerms;
-use crate::text_tail::{Analysis, Analyzer, PreparedTail};
+use crate::text_tail::{Analyzer, PreparedTail};
 use bf_types::{Document, Id};
 use bf_wal::NamespaceStats;
 use std::collections::HashMap;
@@ -84,18 +84,176 @@ struct Index {
     fields: HashMap<String, Field>,
 }
 
+/// One term's entry in the registry: the distinct terms of the tail that have this hash, each
+/// with the number of tail rows that contain it. Almost always one.
+#[derive(Clone)]
+enum Entry {
+    One(Arc<str>, u64),
+    /// Two or more distinct terms share the hash.
+    Many(Arc<[(Arc<str>, u64)]>),
+}
+
+/// What a field of the tail holds, with every distinct term kept by hash.
+///
+/// **The guard that keeps hashed scoring exact.** A row's analysis holds each term as a 48-bit
+/// hash and a count, so it cannot tell two terms with the same hash apart. This registry is the
+/// proof that no query ever has to. It holds every distinct term of the tail (kept exact: each
+/// row added or removed updates it with the row's real terms, so it never goes stale), under its
+/// hash. For a query term `q` with hash `h`:
+/// - no entry for `h`, or an entry that does not hold `q`: no row of the tail contains `q` (a row
+///   that did would have put `q` under `h`), so its count is zero in every row;
+/// - an entry that holds exactly `q`: `q` is the only term of the tail with hash `h`, so a row's
+///   entry with hash `h` is `q`, with its exact count (the analysis never merged `q` with
+///   another term, since there is none);
+/// - an entry that holds `q` and others: a collision. A hash match proves nothing, so a match is
+///   confirmed against the row's tokens, and a row without the hash still cannot contain `q`.
+///
+/// A prefix is the same: it matches the hashes of the registry's terms that start with it, and
+/// only while none of them is shared with a term that does not (else every match is confirmed).
+/// A document frequency is read from the entry, by the exact string. So a collision costs speed
+/// and never changes a score, a count, or a document frequency.
+///
+/// The map is persistent (`imbl`), so a query takes a snapshot of it in constant time and a
+/// later sync never waits for, or copies under, a query that is still scoring.
 #[derive(Default)]
 struct Field {
+    documents: u64,
+    total_length: u64,
+    terms: imbl::HashMap<u64, Entry>,
+}
+
+impl Field {
+    fn add(&mut self, counts: Count) {
+        self.documents += counts.documents;
+        self.total_length += counts.total_length;
+        for (term, df) in counts.document_frequencies {
+            let hash = bf_text::term_hash(&term);
+            let entry = match self.terms.get(&hash) {
+                None => Entry::One(term.into(), df),
+                Some(Entry::One(have, n)) if **have == *term => Entry::One(have.clone(), n + df),
+                Some(Entry::One(have, n)) => {
+                    Entry::Many([(have.clone(), *n), (term.into(), df)].into())
+                }
+                Some(Entry::Many(group)) => {
+                    let mut group: Vec<_> = group.to_vec();
+                    match group.iter_mut().find(|(have, _)| **have == *term) {
+                        Some((_, n)) => *n += df,
+                        None => group.push((term.into(), df)),
+                    }
+                    Entry::Many(group.into())
+                }
+            };
+            self.terms.insert(hash, entry);
+        }
+    }
+    fn subtract(&mut self, counts: Count) {
+        self.documents = self.documents.saturating_sub(counts.documents);
+        self.total_length = self.total_length.saturating_sub(counts.total_length);
+        for (term, df) in counts.document_frequencies {
+            let hash = bf_text::term_hash(&term);
+            let entry = match self.terms.get(&hash) {
+                Some(Entry::One(have, n)) if **have == *term => {
+                    (*n > df).then(|| Entry::One(have.clone(), n - df))
+                }
+                Some(Entry::Many(group)) => {
+                    let group: Vec<_> = group
+                        .iter()
+                        .filter_map(|(have, n)| {
+                            if **have == *term {
+                                (*n > df).then(|| (have.clone(), n - df))
+                            } else {
+                                Some((have.clone(), *n))
+                            }
+                        })
+                        .collect();
+                    // One term left under the hash: it is alone again.
+                    match group.as_slice() {
+                        [] => None,
+                        [(only, n)] => Some(Entry::One(only.clone(), *n)),
+                        _ => Some(Entry::Many(group.into())),
+                    }
+                }
+                other => other.cloned(),
+            };
+            match entry {
+                Some(entry) => self.terms.insert(hash, entry),
+                None => self.terms.remove(&hash),
+            };
+        }
+    }
+    fn df(&self, term: &str) -> Option<u64> {
+        match self.terms.get(&bf_text::term_hash(term))? {
+            Entry::One(have, n) => (**have == *term).then_some(*n),
+            Entry::Many(group) => group.iter().find(|(have, _)| **have == *term).map(|g| g.1),
+        }
+    }
+}
+
+/// A snapshot of the registries of every field of the tail, for the query that synced them.
+pub(crate) struct TailRegistry {
+    fields: HashMap<String, imbl::HashMap<u64, Entry>>,
+}
+
+impl TailRegistry {
+    /// Tell `query`, a prepared query on `field`, which of its hash matches can be trusted.
+    pub(crate) fn bind(&self, field: &str, query: &mut bf_text::PreparedQuery<'_>) {
+        use bf_text::{PrefixMode, TermMode};
+        let empty = imbl::HashMap::new();
+        let terms = self.fields.get(field).unwrap_or(&empty);
+        query.bind(
+            |term, hash| match terms.get(&hash) {
+                None => TermMode::Absent,
+                Some(Entry::One(have, _)) if **have == *term => TermMode::Hash,
+                Some(Entry::One(..)) => TermMode::Absent,
+                Some(Entry::Many(group)) => {
+                    if group.iter().any(|(have, _)| **have == *term) {
+                        TermMode::Verify
+                    } else {
+                        TermMode::Absent
+                    }
+                }
+            },
+            |prefix| {
+                let mut hashes = Vec::new();
+                for (hash, entry) in terms {
+                    match entry {
+                        Entry::One(have, _) if have.starts_with(prefix) => hashes.push(*hash),
+                        Entry::One(..) => {}
+                        Entry::Many(group) => {
+                            if group.iter().any(|(have, _)| have.starts_with(prefix)) {
+                                // A row's entry could be a term that does not match.
+                                return PrefixMode::Verify;
+                            }
+                        }
+                    }
+                }
+                hashes.sort_unstable();
+                if hashes.is_empty() {
+                    PrefixMode::Absent
+                } else {
+                    PrefixMode::Hashes(hashes.into())
+                }
+            },
+        );
+    }
+}
+
+/// The counts of a set of rows, per field: what is added to or taken from a [`Field`].
+#[derive(Default)]
+struct Count {
     documents: u64,
     total_length: u64,
     document_frequencies: HashMap<Box<str>, u64>,
 }
 
-impl Field {
-    fn add_row(&mut self, terms: &bf_text::DocumentTerms) {
+impl Count {
+    fn add_row(&mut self, tokens: &[bf_text::Token]) {
         self.documents += 1;
-        self.total_length += u64::from(terms.len().max(1));
-        for (term, _) in terms.terms() {
+        self.total_length += tokens.len().max(1) as u64;
+        let mut distinct: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        for term in distinct {
             match self.document_frequencies.get_mut(term) {
                 Some(count) => *count += 1,
                 None => {
@@ -104,35 +262,23 @@ impl Field {
             }
         }
     }
-    fn merge(&mut self, other: Field) {
+    fn merge(&mut self, other: Count) {
         self.documents += other.documents;
         self.total_length += other.total_length;
         for (term, count) in other.document_frequencies {
             *self.document_frequencies.entry(term).or_default() += count;
         }
     }
-    fn subtract(&mut self, other: Field) {
-        self.documents = self.documents.saturating_sub(other.documents);
-        self.total_length = self.total_length.saturating_sub(other.total_length);
-        for (term, count) in other.document_frequencies {
-            if let Some(have) = self.document_frequencies.get_mut(&term) {
-                *have = have.saturating_sub(count);
-                if *have == 0 {
-                    self.document_frequencies.remove(&term);
-                }
-            }
-        }
-    }
 }
 
-/// The counts of a set of row analyses, per field.
-fn tally(rows: &[Arc<Analysis>]) -> HashMap<String, Field> {
-    let mut fields: HashMap<String, Field> = HashMap::new();
-    for row in rows {
-        for (name, terms) in &row.fields {
+/// The counts of a set of rows, per field.
+fn tally(analyzer: &Analyzer, docs: &[&Arc<Document>]) -> HashMap<String, Count> {
+    let mut fields: HashMap<String, Count> = HashMap::new();
+    for doc in docs {
+        for (name, tokens) in analyzer.field_tokens(doc) {
             match fields.get_mut(name) {
-                Some(field) => field.add_row(terms),
-                None => fields.entry(name.clone()).or_default().add_row(terms),
+                Some(field) => field.add_row(&tokens),
+                None => fields.entry(name.to_owned()).or_default().add_row(&tokens),
             }
         }
     }
@@ -140,19 +286,19 @@ fn tally(rows: &[Arc<Analysis>]) -> HashMap<String, Field> {
 }
 
 /// [`tally`], with large sets counted in parallel chunks on the query pool and merged.
-fn tally_parallel(rows: &[Arc<Analysis>]) -> HashMap<String, Field> {
+fn tally_parallel(analyzer: &Analyzer, docs: &[&Arc<Document>]) -> HashMap<String, Count> {
     use rayon::prelude::*;
-    if rows.len() < 4096 || !crate::fan_out() {
-        return tally(rows);
+    if docs.len() < 4096 || !crate::fan_out() {
+        return tally(analyzer, docs);
     }
     let pool = crate::query_worker::workers();
     let chunks = pool.current_num_threads().saturating_sub(1).max(1);
     let parts: Vec<_> = pool.install(|| {
-        rows.par_chunks(rows.len().div_ceil(chunks))
-            .map(tally)
+        docs.par_chunks(docs.len().div_ceil(chunks))
+            .map(|chunk| tally(analyzer, chunk))
             .collect()
     });
-    let mut total: HashMap<String, Field> = HashMap::new();
+    let mut total: HashMap<String, Count> = HashMap::new();
     for part in parts {
         for (name, field) in part {
             total.entry(name).or_default().merge(field);
@@ -285,14 +431,14 @@ impl TailTextStats {
         rows: &PreparedTail,
         terms: &QueryTerms,
         stats: &mut NamespaceStats,
-    ) {
+    ) -> Option<Arc<TailRegistry>> {
         let (taken, epoch) = {
             let mut slot = self.slot();
             self.writes.store(0, Ordering::Relaxed);
             if slot.building {
                 drop(slot);
                 walk(analyzer, docs, rows, terms, stats);
-                return;
+                return None;
             }
             slot.building = true;
             (slot.index.take(), slot.epoch)
@@ -309,21 +455,25 @@ impl TailTextStats {
         };
         index.sync(analyzer, docs);
         index.add_to(terms, stats);
+        let registry = Arc::new(TailRegistry {
+            fields: index
+                .fields
+                .iter()
+                .map(|(name, field)| (name.clone(), field.terms.clone()))
+                .collect(),
+        });
         let mut slot = self.slot();
         if slot.epoch == epoch {
             slot.index = Some(index);
         }
+        Some(registry)
     }
 
     #[cfg(test)]
     fn resident_terms(&self) -> usize {
         let slot = self.slot();
         slot.index.as_ref().map_or(0, |index| {
-            index
-                .fields
-                .values()
-                .map(|f| f.document_frequencies.len())
-                .sum()
+            index.fields.values().map(|f| f.terms.len()).sum()
         })
     }
 }
@@ -352,8 +502,15 @@ fn walk(
             let field = stats.text.entry(name.clone()).or_default();
             field.documents += 1;
             field.total_length += u64::from(document.len().max(1));
+            // A hash match is only a candidate (no registry here to prove it): confirm it.
+            let mut tokens: Option<Vec<bf_text::Token>> = None;
             for term in terms.get(name).into_iter().flatten() {
-                if document.frequency(term) > 0 {
+                if document.frequency(term) > 0
+                    && tokens
+                        .get_or_insert_with(|| analyzer.tokens_of(doc, name))
+                        .iter()
+                        .any(|t| t.text == *term)
+                {
                     *field.document_frequencies.entry(term.clone()).or_default() += 1;
                 }
             }
@@ -371,7 +528,7 @@ impl Index {
             out.documents += field.documents;
             out.total_length += field.total_length;
             for term in terms.get(name).into_iter().flatten() {
-                if let Some(count) = field.document_frequencies.get(term.as_str()) {
+                if let Some(count) = field.df(term) {
                     *out.document_frequencies.entry(term.clone()).or_default() += count;
                 }
             }
@@ -398,8 +555,7 @@ impl Index {
             new = docs.values().collect();
         }
         if !old.is_empty() {
-            let rows = analyzer.analyze_all(&old);
-            for (name, field) in tally_parallel(&rows) {
+            for (name, field) in tally_parallel(analyzer, &old) {
                 if let Some(have) = self.fields.get_mut(&name) {
                     have.subtract(field);
                 }
@@ -407,9 +563,8 @@ impl Index {
             self.fields.retain(|_, field| field.documents > 0);
         }
         if !new.is_empty() {
-            let rows = analyzer.analyze_all(&new);
-            for (name, field) in tally_parallel(&rows) {
-                self.fields.entry(name).or_default().merge(field);
+            for (name, field) in tally_parallel(analyzer, &new) {
+                self.fields.entry(name).or_default().add(field);
             }
         }
         self.docs = docs.clone();
@@ -495,6 +650,191 @@ mod tests {
 
     /// Randomized inserts, replaces, and deletes (with drains between): the kept index gives
     /// exactly the counts of a fresh walk, for snapshots taken in order and out of order.
+    /// The text of a document's `text` field, tokenized as the engine does.
+    fn tokens_of_text(schema: &Schema, doc: &Document) -> Vec<bf_text::Token> {
+        let cfg = schema["text"].text_config().unwrap();
+        doc.get("text")
+            .filter(|v| !v.is_null())
+            .map(|v| crate::text::tokens(v, &cfg))
+            .unwrap_or_default()
+    }
+
+    /// With hashes shrunk to three bits (so most distinct terms share one), document frequencies
+    /// and BM25 scores through the registry stay bit-identical to the reference scorer, for exact
+    /// terms, absent terms, and prefixes, across inserts, replaces, and deletes.
+    #[test]
+    fn forced_hash_collisions_never_change_a_count_or_a_score() {
+        let schema = schema();
+        let cfg = schema["text"].text_config().unwrap();
+        let params = bf_text::FtsParams::default();
+        bf_text::collisions::with_mask(0b111, || {
+            let mut x: u64 = 0x2545F4914F6CDD1D;
+            let mut rnd = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            let slot = TailTextStats::default();
+            let mut docs: imbl::OrdMap<Id, Arc<Document>> = Default::default();
+            let mut collided = false;
+            for step in 0..60u64 {
+                for _ in 0..rnd() % 12 {
+                    let id = rnd() % 50;
+                    if rnd() % 5 == 0 {
+                        docs.remove(&Id::Uint(id));
+                    } else {
+                        docs.insert(Id::Uint(id), row(&mut rnd, id));
+                    }
+                }
+                let analyzer = Analyzer::new(&schema);
+                let corpus = bf_text::CorpusStats::from_documents(
+                    &docs
+                        .values()
+                        .map(|d| tokens_of_text(&schema, d))
+                        .collect::<Vec<_>>(),
+                );
+                for raw in [
+                    "red",
+                    "fox red",
+                    "été",
+                    "missing",
+                    "w1 w2 w3 a",
+                    "pre",
+                    "zz prefix",
+                ] {
+                    let terms: QueryTerms = [
+                        (
+                            "text".to_owned(),
+                            crate::text::tokens(&json!(raw), &cfg)
+                                .into_iter()
+                                .map(|t| t.text)
+                                .collect(),
+                        ),
+                        ("other".to_owned(), Default::default()),
+                    ]
+                    .into();
+                    let mut got = NamespaceStats::default();
+                    let registry = slot
+                        .adjust(&analyzer, &docs, &analyzer.gather(&docs), &terms, &mut got)
+                        .expect("no concurrent sync");
+                    collided |= registry
+                        .fields
+                        .values()
+                        .any(|f| f.values().any(|e| matches!(e, Entry::Many(_))));
+                    same_counts(
+                        &oracle(&schema, &docs),
+                        &got,
+                        &terms,
+                        &format!("{raw} {step}"),
+                    );
+                    for prefix in [false, true] {
+                        let query =
+                            bf_text::Query::new(crate::text::tokens(&json!(raw), &cfg), prefix);
+                        let mut scorer = bf_text::PreparedQuery::new(&query, &corpus, &params);
+                        registry.bind("text", &mut scorer);
+                        for doc in docs.values() {
+                            let analysis = analyzer.tail(doc);
+                            let tokens = tokens_of_text(&schema, doc);
+                            let want = bf_text::score_document(&tokens, &query, &corpus, &params);
+                            let got = analysis.fields.get("text").map_or(0.0, |terms| {
+                                scorer.score(terms, || analyzer.tokens_of(doc, "text"))
+                            });
+                            // A missing field scores zero too (the reference sees no tokens).
+                            let want = if analysis.fields.contains_key("text") {
+                                want
+                            } else {
+                                0.0
+                            };
+                            assert_eq!(
+                                got.to_bits(),
+                                want.to_bits(),
+                                "{raw} prefix={prefix} {step}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(collided, "the mask must have produced a collision");
+        });
+    }
+
+    /// A tail whose rows hold a term more than 65,535 times, a non-ASCII term, an empty document,
+    /// and a missing field, scored against the reference.
+    #[test]
+    fn long_counts_non_ascii_and_empty_rows_score_exactly() {
+        let schema = schema();
+        let cfg = schema["text"].text_config().unwrap();
+        let params = bf_text::FtsParams::default();
+        let mut docs: imbl::OrdMap<Id, Arc<Document>> = Default::default();
+        let texts = [
+            format!("{} 東京 été", "hot ".repeat(70_000)),
+            "hot hot 東京".to_owned(),
+            String::new(),
+            "été été été".to_owned(),
+        ];
+        for (id, text) in texts.iter().enumerate() {
+            docs.insert(
+                Id::Uint(id as u64),
+                Arc::new(serde_json::from_value(json!({"id": id, "text": text})).unwrap()),
+            );
+        }
+        docs.insert(
+            Id::Uint(9),
+            Arc::new(serde_json::from_value(json!({"id": 9})).unwrap()),
+        );
+        let analyzer = Analyzer::new(&schema);
+        let corpus = bf_text::CorpusStats::from_documents(
+            &docs
+                .values()
+                .map(|d| tokens_of_text(&schema, d))
+                .collect::<Vec<_>>(),
+        );
+        let slot = TailTextStats::default();
+        for raw in ["hot", "東京", "été hot", "hot 東", "é", ""] {
+            let terms: QueryTerms = [
+                (
+                    "text".to_owned(),
+                    crate::text::tokens(&json!(raw), &cfg)
+                        .into_iter()
+                        .map(|t| t.text)
+                        .collect(),
+                ),
+                ("other".to_owned(), Default::default()),
+            ]
+            .into();
+            let mut got = NamespaceStats::default();
+            let registry = slot
+                .adjust(&analyzer, &docs, &analyzer.gather(&docs), &terms, &mut got)
+                .unwrap();
+            same_counts(&oracle(&schema, &docs), &got, &terms, raw);
+            for prefix in [false, true] {
+                let query = bf_text::Query::new(crate::text::tokens(&json!(raw), &cfg), prefix);
+                let mut scorer = bf_text::PreparedQuery::new(&query, &corpus, &params);
+                registry.bind("text", &mut scorer);
+                for doc in docs.values() {
+                    let analysis = analyzer.tail(doc);
+                    let want = if analysis.fields.contains_key("text") {
+                        bf_text::score_document(
+                            &tokens_of_text(&schema, doc),
+                            &query,
+                            &corpus,
+                            &params,
+                        )
+                    } else {
+                        0.0
+                    };
+                    let got = analysis.fields.get("text").map_or(0.0, |terms| {
+                        scorer.score(terms, || analyzer.tokens_of(doc, "text"))
+                    });
+                    assert_eq!(got.to_bits(), want.to_bits(), "{raw} prefix={prefix}");
+                }
+            }
+        }
+        let long = analyzer.tail(&docs[&Id::Uint(0)]);
+        assert_eq!(long.fields["text"].frequency("hot"), 70_000);
+    }
+
     #[test]
     fn index_matches_a_fresh_walk_across_inserts_replaces_deletes_and_drains() {
         let schema = schema();
@@ -819,18 +1159,21 @@ mod tests {
         let built = started.elapsed();
         let guard = slot.slot();
         let index = guard.index.as_ref().unwrap();
-        let (mut entries, mut capacity, mut term_bytes) = (0u64, 0u64, 0u64);
+        let (mut entries, mut term_bytes) = (0u64, 0u64);
         for field in index.fields.values() {
-            entries += field.document_frequencies.len() as u64;
-            capacity += field.document_frequencies.capacity() as u64;
-            // The map's slot holds a Box<str> (16 bytes) and a u64, plus one control byte.
+            entries += field.terms.len() as u64;
             term_bytes += field
-                .document_frequencies
-                .keys()
-                .map(|k| k.len() as u64)
+                .terms
+                .values()
+                .map(|e| match e {
+                    Entry::One(t, _) => t.len() as u64,
+                    Entry::Many(g) => g.iter().map(|(t, _)| t.len() as u64).sum(),
+                })
                 .sum::<u64>();
         }
-        let map = capacity * (16 + 8 + 1) + term_bytes;
+        // A persistent map's nodes are not countable from here: report the strings and a flat 40
+        // bytes of key, value, and node share per term.
+        let (capacity, map) = (entries, entries * 40 + term_bytes);
         println!(
             "rows {rows}: raw tail {raw} B, accounted analysis {analysis} B ({:.0} B/row); df map: {entries} terms, capacity {capacity}, {map} B ({:.1} B/term, {:.1} B/row) = {:.1}% of raw tail, {:.1}% of analysis; first sync {built:?}",
             analysis as f64 / rows as f64,

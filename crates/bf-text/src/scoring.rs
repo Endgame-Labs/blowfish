@@ -773,54 +773,136 @@ pub fn score_document(
     score
 }
 
+/// The 48-bit hash of a term, as the retained analysis of a document stores it.
+///
+/// Seeded once per process from the standard library's random state, so the hash of a term is
+/// not predictable from outside (a crafted set of colliding terms could force the exact slow
+/// path, never a wrong score, but there is no reason to make that easy). The hash is never
+/// persisted. Two different terms can hash alike: the engine keeps a registry of the distinct
+/// terms of the tail that tells it which hashes are shared (see `tail_text_stats`), and a hash
+/// match is trusted only where that registry proves the hash belongs to one term.
+pub fn term_hash(term: &str) -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        use std::hash::BuildHasher;
+        std::collections::hash_map::RandomState::new().hash_one(0x5eed_u64)
+    });
+    let bytes = term.as_bytes();
+    let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        h = (h ^ word).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 32;
+    }
+    if !tail.is_empty() {
+        let mut word = 0u64;
+        for (i, b) in tail.iter().enumerate() {
+            word |= u64::from(*b) << (8 * i);
+        }
+        h = (h ^ word).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        h ^= h >> 29;
+    }
+    h = (h ^ (h >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h = (h ^ (h >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    h ^= h >> 33;
+    let h = h >> 16;
+    #[cfg(feature = "force-collisions")]
+    let h = h & collisions::mask();
+    h
+}
+
+/// Tests only (the `force-collisions` feature is enabled by a dev-dependency, never by a
+/// setting): shrink the hash of the calling thread to a few bits, so distinct terms collide.
+#[cfg(feature = "force-collisions")]
+pub mod collisions {
+    use std::cell::Cell;
+    thread_local! {
+        static MASK: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+    pub(crate) fn mask() -> u64 {
+        MASK.with(Cell::get)
+    }
+    /// Run `f` with term hashes on this thread masked by `mask`.
+    pub fn with_mask<T>(mask: u64, f: impl FnOnce() -> T) -> T {
+        let old = MASK.with(|m| m.replace(mask));
+        struct Restore(u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                MASK.with(|m| m.set(self.0));
+            }
+        }
+        let _restore = Restore(old);
+        f()
+    }
+}
+
+/// Counts too large for an entry, by hash (boxed again so the common empty case costs one word).
+type Spill = Box<[(u64, u32)]>;
+
+/// The count field of an entry holds at most this; a term that occurs more often keeps its true
+/// count in the spill table, and the entry holds this marker (so nothing saturates).
+const SPILLED: u64 = 0xFFFF;
+
 /// Position-free term counts for an immutable document. Reuse these across
 /// queries when only BM25 scores and corpus deltas are needed.
 ///
-/// The distinct terms sit in byte order in one string, with a table of each term's end offset and
-/// count. A tree of owned strings costs about 130 bytes per distinct term (leaf slack, a string
-/// header, and an allocation per term); this costs 8 bytes plus the term itself, so the analysis
-/// of an unindexed tail no longer outweighs the rows it summarizes.
+/// One word per distinct term, in hash order: the term's 48-bit [`term_hash`] above a 16-bit
+/// count. A document of 60 distinct terms is 480 bytes, with no term text to chase and nothing
+/// to compare but integers. A count that does not fit in 16 bits is [`SPILLED`] and kept in full
+/// in a side table (empty for every ordinary document), so counts are exact at any length.
+/// The retained token count is exact too.
+///
+/// Distinct terms may share a hash. Two such terms in one document share an entry, with their
+/// counts added, so the entry alone cannot tell them apart. A reader may therefore trust an
+/// entry only where it knows that no other term of the tail has that hash; otherwise it confirms
+/// a match against the document's tokens (see [`TermMode`]).
 #[derive(Clone, Debug, Default)]
 pub struct DocumentTerms {
     length: u32,
-    text: Box<str>,
-    /// `(end offset in text, count)` for each distinct term, in the terms' byte order.
-    entries: Box<[(u32, u32)]>,
+    entries: Box<[u64]>,
+    /// `(hash, count)` of each term whose count reached [`SPILLED`], in hash order.
+    spill: Option<Box<Spill>>,
 }
 impl DocumentTerms {
     /// Analyze already-tokenized input once, retaining exact term frequencies.
     pub fn new(tokens: &[Token]) -> Self {
-        let mut terms: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
-        terms.sort_unstable();
-        let mut text = String::new();
-        let mut entries: Vec<(u32, u32)> = Vec::new();
-        let mut previous: Option<&str> = None;
-        for term in terms {
-            if previous == Some(term) {
-                entries.last_mut().expect("a run has an entry").1 += 1;
+        let mut hashes: Vec<u64> = tokens.iter().map(|t| term_hash(&t.text)).collect();
+        hashes.sort_unstable();
+        let mut entries: Vec<u64> = Vec::new();
+        let mut spill: Vec<(u64, u32)> = Vec::new();
+        let mut i = 0;
+        while i < hashes.len() {
+            let hash = hashes[i];
+            let run = hashes[i..].iter().take_while(|&&h| h == hash).count();
+            if run as u64 >= SPILLED {
+                entries.push(hash << 16 | SPILLED);
+                spill.push((hash, run as u32));
             } else {
-                text.push_str(term);
-                entries.push((text.len() as u32, 1));
-                previous = Some(term);
+                entries.push(hash << 16 | run as u64);
             }
+            i += run;
         }
         Self {
             length: tokens.len() as u32,
-            text: text.into_boxed_str(),
             entries: entries.into_boxed_slice(),
+            spill: (!spill.is_empty()).then(|| Box::new(spill.into_boxed_slice())),
         }
     }
-    fn term(&self, index: usize) -> &str {
-        let start = if index == 0 {
-            0
-        } else {
-            self.entries[index - 1].0 as usize
-        };
-        &self.text[start..self.entries[index].0 as usize]
+    /// Each distinct hash with its occurrence count, in hash order.
+    pub fn hashed_terms(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.entries.iter().map(|&e| (e >> 16, self.count(e)))
     }
-    /// Each distinct term with its occurrence count, in byte order.
-    pub fn terms(&self) -> impl Iterator<Item = (&str, u32)> {
-        (0..self.entries.len()).map(|i| (self.term(i), self.entries[i].1))
+    fn count(&self, entry: u64) -> u32 {
+        let count = entry & SPILLED;
+        if count < SPILLED {
+            return count as u32;
+        }
+        let spill = self.spill.as_ref().expect("a spilled entry has a spill");
+        let at = spill
+            .binary_search_by_key(&(entry >> 16), |&(h, _)| h)
+            .expect("a spilled entry is in the spill table");
+        spill[at].1
     }
     /// Retained token count, before the corpus's minimum-one normalization.
     pub fn len(&self) -> u32 {
@@ -830,50 +912,79 @@ impl DocumentTerms {
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
-    /// Number of occurrences of an exact term.
+    /// Number of occurrences of the terms that have this [`term_hash`]. This is the count of
+    /// one term only where no other term in the tail shares the hash.
+    pub fn frequency_of_hash(&self, hash: u64) -> u32 {
+        let key = hash << 16;
+        let at = self.entries.partition_point(|&e| e < key);
+        match self.entries.get(at) {
+            Some(&entry) if entry >> 16 == hash => self.count(entry),
+            _ => 0,
+        }
+    }
+    /// [`Self::frequency_of_hash`] of `term`'s hash (see there for when this is exact).
     pub fn frequency(&self, term: &str) -> u32 {
-        let (mut low, mut high) = (0, self.entries.len());
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match self.term(mid).cmp(term) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return self.entries[mid].1,
-            }
-        }
-        0
+        self.frequency_of_hash(term_hash(term))
     }
-    /// Whether any term starts with `prefix`: the first term at or after it in byte order does.
-    fn has_prefix(&self, prefix: &str) -> bool {
-        let (mut low, mut high) = (0, self.entries.len());
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if self.term(mid) < prefix {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
+    /// Whether any hash of the sorted, distinct `hashes` has an entry.
+    fn has_any(&self, hashes: &[u64]) -> bool {
+        if hashes.len() <= self.entries.len() {
+            hashes.iter().any(|&h| self.frequency_of_hash(h) > 0)
+        } else {
+            self.entries
+                .iter()
+                .any(|&e| hashes.binary_search(&(e >> 16)).is_ok())
         }
-        low < self.entries.len() && self.term(low).starts_with(prefix)
     }
-    /// Allocation charge: the struct, the term bytes, and the entry table, each with the
+    /// Allocation charge: the struct, the entry table, and the spill table, each with the
     /// allocator's size-class rounding (jemalloc's classes are at most 25 percent apart) and then
     /// rounded up to a multiple of 16 bytes.
     pub fn resident_bytes(&self) -> u64 {
         let round = |n: usize| (n + n / 4).div_ceil(16) * 16;
-        (std::mem::size_of::<Self>() + round(self.text.len()) + round(self.entries.len() * 8))
-            as u64
+        let spill = self.spill.as_ref().map_or(0, |s| {
+            size_of::<Box<[(u64, u32)]>>() + round(s.len() * size_of::<(u64, u32)>())
+        });
+        (size_of::<Self>() + round(self.entries.len() * 8) + spill) as u64
     }
+}
+
+/// How far a hash match of one query term can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermMode {
+    /// No document of the tail has this term (it has no entry in the tail's term registry, or
+    /// the entry is another term's): its count is zero everywhere.
+    Absent,
+    /// The registry proves that no other term of the tail has this term's hash, so an entry with
+    /// the hash is this term, with its exact count.
+    Hash,
+    /// A hash match is only a candidate, and is confirmed against the document's tokens. A
+    /// document without an entry cannot contain the term (equal terms have equal hashes), so
+    /// this still costs nothing for most rows. The default when nothing is known.
+    Verify,
+}
+
+/// How a query's prefix is matched against a document.
+#[derive(Clone, Debug)]
+pub enum PrefixMode {
+    /// The prefix matches no term of the tail.
+    Absent,
+    /// The sorted hashes of every distinct term of the tail that starts with the prefix, none of
+    /// them shared with a term that does not: a document has a matching term exactly when it has
+    /// an entry with one of these hashes.
+    Hashes(std::sync::Arc<[u64]>),
+    /// Check the document's tokens. The default when nothing is known.
+    Verify,
 }
 
 /// Query weights prepared once for scoring many immutable document summaries.
 /// Contributions accumulate in the reference scorer's lexical f32 order.
 pub struct PreparedQuery<'a> {
-    terms: Vec<(&'a str, TermWeight)>,
-    prefix: Option<&'a str>,
+    terms: Vec<(&'a str, TermWeight, u64, TermMode)>,
+    prefix: Option<(&'a str, PrefixMode)>,
 }
 impl<'a> PreparedQuery<'a> {
-    /// Prepare exact weights for this query, corpus snapshot, and configuration.
+    /// Prepare exact weights for this query, corpus snapshot, and configuration. Every match is
+    /// confirmed against the document's tokens until [`Self::bind`] says what can be trusted.
     pub fn new(query: &'a Query, stats: &CorpusStats, params: &FtsParams) -> Self {
         Self {
             terms: query
@@ -888,22 +999,58 @@ impl<'a> PreparedQuery<'a> {
                             stats,
                             params,
                         ),
+                        term_hash(term),
+                        TermMode::Verify,
                     )
                 })
                 .collect(),
-            prefix: query.prefix(),
+            prefix: query.prefix().map(|prefix| (prefix, PrefixMode::Verify)),
         }
     }
-    /// Score cached counts with bit-identical arithmetic to [`score_document`].
-    pub fn score(&self, document: &DocumentTerms) -> f32 {
-        let mut score = 0.0;
-        for (term, weight) in &self.terms {
-            score += weight.score(document.frequency(term), document.length);
+    /// Say how far each exact term's hash match (given the term and its hash) and the prefix can
+    /// be trusted, from the registry of the tail being scored.
+    pub fn bind(
+        &mut self,
+        mut term: impl FnMut(&str, u64) -> TermMode,
+        prefix: impl FnOnce(&str) -> PrefixMode,
+    ) {
+        for (text, _, hash, mode) in &mut self.terms {
+            *mode = term(text, *hash);
         }
-        if let Some(prefix) = self.prefix
-            && document.has_prefix(prefix)
-        {
-            score += 1.0;
+        if let Some((text, mode)) = &mut self.prefix {
+            *mode = prefix(text);
+        }
+    }
+    /// Score cached counts with bit-identical arithmetic to [`score_document`]. `tokens` returns
+    /// the document's tokens for this field; it is called at most once, and only when a hash
+    /// match or the prefix has to be confirmed against them.
+    pub fn score(&self, document: &DocumentTerms, tokens: impl Fn() -> Vec<Token>) -> f32 {
+        let confirmed = std::cell::OnceCell::new();
+        let tokens = || -> &[Token] { confirmed.get_or_init(&tokens) };
+        let mut score = 0.0;
+        for (term, weight, hash, mode) in &self.terms {
+            let tf = match mode {
+                TermMode::Absent => continue,
+                TermMode::Hash => document.frequency_of_hash(*hash),
+                TermMode::Verify => {
+                    if document.frequency_of_hash(*hash) == 0 {
+                        0
+                    } else {
+                        tokens().iter().filter(|t| t.text == *term).count() as u32
+                    }
+                }
+            };
+            score += weight.score(tf, document.length);
+        }
+        if let Some((prefix, mode)) = &self.prefix {
+            let has = match mode {
+                PrefixMode::Absent => false,
+                PrefixMode::Hashes(hashes) => document.has_any(hashes),
+                PrefixMode::Verify => tokens().iter().any(|t| t.text.starts_with(prefix)),
+            };
+            if has {
+                score += 1.0;
+            }
         }
         score
     }
@@ -943,8 +1090,88 @@ mod tests {
             if expected.len() > 8 {
                 assert!(terms.resident_bytes() < tree_bytes as u64);
             }
+            assert_eq!(terms.hashed_terms().count(), expected.len());
         }
         assert_eq!(DocumentTerms::default().frequency("x"), 0);
+    }
+    fn token(text: &str, position: u32) -> Token {
+        Token {
+            text: text.to_string(),
+            position,
+            element: 0,
+        }
+    }
+    /// A count past 16 bits is kept in full: no saturation, and the neighbours stay exact.
+    #[test]
+    fn counts_beyond_sixteen_bits_are_exact() {
+        for n in [65_534u32, 65_535, 65_536, 70_000, 200_001] {
+            let mut tokens: Vec<Token> = (0..n).map(|i| token("hot", i)).collect();
+            tokens.extend((0..3).map(|i| token("cold", n + i)));
+            tokens.push(token("zz", n + 3));
+            let terms = DocumentTerms::new(&tokens);
+            assert_eq!(terms.frequency("hot"), n, "{n}");
+            assert_eq!(terms.frequency("cold"), 3);
+            assert_eq!(terms.frequency("zz"), 1);
+            assert_eq!(terms.len(), n + 4);
+            let total: u64 = terms.hashed_terms().map(|(_, c)| u64::from(c)).sum();
+            assert_eq!(total, u64::from(n) + 4);
+        }
+    }
+    #[test]
+    fn the_term_hash_has_forty_eight_bits() {
+        for word in [
+            "",
+            "a",
+            "été",
+            "東京",
+            "abcdefgh",
+            "abcdefghi",
+            "x".repeat(100).as_str(),
+        ] {
+            assert!(term_hash(word) < 1 << 48);
+            assert_eq!(term_hash(word), term_hash(word));
+        }
+        assert_ne!(term_hash("ab"), term_hash("ba"));
+    }
+    /// Forced collisions: terms that share a hash are told apart by the tokens, never by the
+    /// entry (the engine's registry tests cover the trusted mode).
+    #[cfg(feature = "force-collisions")]
+    #[test]
+    fn colliding_terms_are_scored_exactly_by_verifying() {
+        let words = [
+            "alpha", "beta", "gamma", "delta", "été", "東京", "zeta", "eta",
+        ];
+        collisions::with_mask(0b11, || {
+            let params = FtsParams::default();
+            let docs: Vec<Vec<Token>> = (0..60u32)
+                .map(|d| {
+                    (0..d % 13)
+                        .map(|i| token(words[((d * 5 + i * 3 + i * i) % 8) as usize], i))
+                        .collect()
+                })
+                .collect();
+            let stats = CorpusStats::from_documents(&docs);
+            for raw in ["alpha", "beta gamma", "été zeta eta", "delta missing"] {
+                for prefix in [false, true] {
+                    let query = Query::new(
+                        raw.split(' ')
+                            .enumerate()
+                            .map(|(i, w)| token(w, i as u32))
+                            .collect(),
+                        prefix,
+                    );
+                    let scorer = PreparedQuery::new(&query, &stats, &params);
+                    for tokens in &docs {
+                        let terms = DocumentTerms::new(tokens);
+                        assert_eq!(
+                            scorer.score(&terms, || tokens.clone()).to_bits(),
+                            score_document(tokens, &query, &stats, &params).to_bits(),
+                            "{raw} {prefix}"
+                        );
+                    }
+                }
+            }
+        });
     }
     use super::*;
     use proptest::prelude::*;
@@ -1367,16 +1594,50 @@ mod prepared_tests {
                     ] {
                         for prefix in [false, true] {
                             let query = Query::new(tokenize(raw, &params), prefix);
-                            let scorer = PreparedQuery::new(&query, &stats, &params);
+                            let verified = PreparedQuery::new(&query, &stats, &params);
+                            // What a registry of the whole corpus would prove, with `mask`
+                            // shrinking the hash so that some terms share one.
+                            let mut bound = PreparedQuery::new(&query, &stats, &params);
+                            let mut by_hash: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+                            for token in documents.iter().flatten() {
+                                by_hash
+                                    .entry(term_hash(&token.text))
+                                    .or_default()
+                                    .insert(&token.text);
+                            }
+                            bound.bind(
+                                |term, hash| match by_hash.get(&hash) {
+                                    None => TermMode::Absent,
+                                    Some(terms) if !terms.contains(term) => TermMode::Absent,
+                                    Some(terms) if terms.len() == 1 => TermMode::Hash,
+                                    Some(_) => TermMode::Verify,
+                                },
+                                |prefix| {
+                                    let hits: Vec<_> = by_hash
+                                        .iter()
+                                        .filter(|(_, t)| t.iter().any(|t| t.starts_with(prefix)))
+                                        .collect();
+                                    if hits.iter().any(|(_, t)| t.len() > 1) {
+                                        PrefixMode::Verify
+                                    } else if hits.is_empty() {
+                                        PrefixMode::Absent
+                                    } else {
+                                        PrefixMode::Hashes(hits.iter().map(|(h, _)| **h).collect())
+                                    }
+                                },
+                            );
                             for tokens in &documents {
                                 let terms = DocumentTerms::new(tokens);
                                 assert_eq!(terms.len(), tokens.len() as u32);
                                 assert_eq!(terms.is_empty(), tokens.is_empty());
-                                assert_eq!(
-                                    scorer.score(&terms).to_bits(),
-                                    score_document(tokens, &query, &stats, &params).to_bits(),
-                                    "{raw} prefix={prefix}"
-                                );
+                                let want = score_document(tokens, &query, &stats, &params);
+                                for scorer in [&verified, &bound] {
+                                    assert_eq!(
+                                        scorer.score(&terms, || tokens.clone()).to_bits(),
+                                        want.to_bits(),
+                                        "{raw} prefix={prefix}"
+                                    );
+                                }
                             }
                         }
                     }
