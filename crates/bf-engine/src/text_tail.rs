@@ -1207,6 +1207,15 @@ mod tests {
                 assert_eq!(extended.rows.len(), next.len(), "round {round}");
                 assert_eq!(extended.rows.iter().count(), next.len(), "round {round}");
                 for (index, doc) in next.values().enumerate() {
+                    // A slot may be empty (staged admission leaves some rows for later queries),
+                    // but a filled slot must hold this very row: the fallback below would hide a
+                    // slot put at the wrong position.
+                    if let Some(held) = extended.rows.get(index).and_then(Weak::upgrade) {
+                        assert!(
+                            held.is_of(doc),
+                            "round {round} row {index} kind {kind}: slot holds another row"
+                        );
+                    }
                     let a = extended
                         .get(index, doc)
                         .unwrap_or_else(|| analyzer.tail(doc));
