@@ -791,32 +791,39 @@ impl Trigrams {
         f: &Filter,
         live: &RoaringBitmap,
     ) -> Result<RoaringBitmap, ApiError> {
-        // The keys a query asks for do not depend on what the bitmaps hold, so one pass with no
-        // bitmaps lists them, and the next has them all.
-        let mut wanted = Vec::new();
-        self.compute(f, live, &mut |side, gram| {
-            if let Some(at) = self.locate(side, gram) {
-                wanted.push(at.keep);
-                wanted.extend(at.less);
-            }
-            None
-        })?;
+        // Planning pass: every key that is present stands in with all of `live`, so the AND/OR
+        // tree is evaluated against key presence alone. A conjunction with a missing key is
+        // empty, so its other keys are dropped from the list (the planner rewinds them), and
+        // only the bitmaps of surviving branches are read. The planning result is a superset
+        // of the real one, so a dropped branch is empty in the real pass too.
+        let everyone = Arc::new(live.clone());
+        let mut plan = Plan {
+            file: self,
+            full: Some(everyone),
+            wanted: Vec::new(),
+            got: None,
+        };
+        let planned = self.compute(f, live, &mut plan)?;
+        let mut wanted = plan.wanted;
+        if planned.is_empty() {
+            return Ok(planned);
+        }
         wanted.sort_unstable_by_key(|&(side, i)| (side as u8, i));
         wanted.dedup();
         let got = self.resolve(store, &wanted).await?;
-        self.compute(f, live, &mut |side, gram| {
-            let at = self.locate(side, gram)?;
-            Some(Posting {
-                keep: got.get(&at.keep)?.clone(),
-                less: at.less.and_then(|less| got.get(&less).cloned()),
-            })
-        })
+        let mut real = Plan {
+            file: self,
+            full: None,
+            wanted: Vec::new(),
+            got: Some(got),
+        };
+        self.compute(f, live, &mut real)
     }
     fn compute(
         &self,
         f: &Filter,
         live: &RoaringBitmap,
-        postings: &mut Postings,
+        postings: &mut Plan,
     ) -> Result<RoaringBitmap, ApiError> {
         let Filter::Compare {
             op, value, params, ..
@@ -863,12 +870,20 @@ impl Trigrams {
             return Ok(live.clone());
         }
         let mut counts = BTreeMap::<u32, usize>::new();
+        let mark = postings.mark();
+        let mut present = 0;
         for gram in grams {
-            if let Some(rows) = postings(side, &gram) {
+            if let Some(rows) = postings.get(side, &gram) {
+                present += 1;
                 for row in rows.within(live) {
                     *counts.entry(row).or_default() += 1;
                 }
             }
+        }
+        if present < required {
+            // A row needs `required` of the grams, and fewer keys exist: nothing can match.
+            postings.rewind(mark);
+            return Ok(RoaringBitmap::new());
         }
         Ok(counts
             .into_iter()
@@ -876,8 +891,41 @@ impl Trigrams {
             .collect())
     }
 }
-/// Looks up a trigram's bitmap in one of the two maps.
-type Postings<'a> = dyn FnMut(Side, &str) -> Option<Posting> + 'a;
+/// How a query looks up trigrams: in the planning pass (`full` set) a present key is every live
+/// row and the keys looked up are listed in `wanted`; in the real pass (`got` set) a key is its
+/// bitmap as read.
+struct Plan<'a> {
+    file: &'a Trigrams,
+    full: Option<Arc<RoaringBitmap>>,
+    wanted: Vec<(Side, usize)>,
+    got: Option<HashMap<(Side, usize), Arc<RoaringBitmap>>>,
+}
+impl Plan<'_> {
+    fn get(&mut self, side: Side, gram: &str) -> Option<Posting> {
+        let at = self.file.locate(side, gram)?;
+        if let Some(full) = &self.full {
+            self.wanted.push(at.keep);
+            self.wanted.extend(at.less);
+            return Some(Posting {
+                keep: full.clone(),
+                less: None,
+            });
+        }
+        let got = self.got.as_ref()?;
+        Some(Posting {
+            keep: got.get(&at.keep)?.clone(),
+            less: at.less.and_then(|less| got.get(&less).cloned()),
+        })
+    }
+    /// A point to rewind to: the keys listed so far.
+    fn mark(&self) -> usize {
+        self.wanted.len()
+    }
+    /// Drops the keys listed since `mark`, for a branch found empty.
+    fn rewind(&mut self, mark: usize) {
+        self.wanted.truncate(mark);
+    }
+}
 /// One trigram's rows: those of `keep`, less those of `less`. Applied to the rows a query still
 /// holds, which are fewer than the postings, so the difference is never built.
 struct Posting {
@@ -1126,28 +1174,58 @@ pub(crate) fn ready(
 // candidate is verified with the original regex/glob matcher before returning.
 fn regex_candidates(
     hir: &regex_syntax::hir::Hir,
-    postings: &mut Postings,
+    postings: &mut Plan,
+    live: &RoaringBitmap,
+) -> RoaringBitmap {
+    // A branch that comes out empty needs none of the keys it listed.
+    let mark = postings.mark();
+    let rows = regex_branch(hir, postings, live);
+    if rows.is_empty() {
+        postings.rewind(mark);
+    }
+    rows
+}
+fn regex_branch(
+    hir: &regex_syntax::hir::Hir,
+    postings: &mut Plan,
     live: &RoaringBitmap,
 ) -> RoaringBitmap {
     use regex_syntax::hir::HirKind;
+    if live.is_empty() {
+        return RoaringBitmap::new();
+    }
     if let Some(strings) = exact_strings(hir) {
         let mut out = RoaringBitmap::new();
         for text in strings {
             let mut rows = live.clone();
+            let mark = postings.mark();
             for gram in grams(&text) {
-                match postings(Side::Sensitive, &gram) {
+                match postings.get(Side::Sensitive, &gram) {
                     Some(posting) => posting.narrow(&mut rows),
                     None => rows.clear(),
                 }
+                if rows.is_empty() {
+                    break;
+                }
+            }
+            if rows.is_empty() {
+                postings.rewind(mark);
             }
             out |= rows;
         }
         return out;
     }
     match hir.kind() {
-        HirKind::Concat(xs) => xs
-            .iter()
-            .fold(live.clone(), |rows, x| regex_candidates(x, postings, &rows)),
+        HirKind::Concat(xs) => {
+            let mut rows = live.clone();
+            for x in xs {
+                rows = regex_candidates(x, postings, &rows);
+                if rows.is_empty() {
+                    break;
+                }
+            }
+            rows
+        }
         HirKind::Alternation(xs) => xs.iter().fold(RoaringBitmap::new(), |rows, x| {
             rows | regex_candidates(x, postings, live)
         }),
@@ -1901,6 +1979,106 @@ mod tests {
         let live: RoaringBitmap = (0..2).collect();
         let rows = cold.candidates(&store, &f, &live).await.unwrap();
         assert_eq!(rows.iter().collect::<Vec<_>>(), [0, 1]);
+    }
+    /// Dropping impossible branches before the bitmaps are read changes no answer: every
+    /// randomized pattern (alternation, classes, optional groups, IGlob, NotGlob, fuzzy) gives
+    /// what a plan that reads every key's bitmap gives, and reads no more keys.
+    #[tokio::test]
+    async fn pruned_plan_answers_as_the_unpruned_plan_does() {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let alphabet: Vec<char> = "abcdefgh -".chars().collect();
+        let texts: Vec<String> = (0..2000)
+            .map(|_| (0..24).map(|_| alphabet[next(alphabet.len())]).collect())
+            .collect();
+        let bytes = TrigramFile::build(&docs_of(texts.iter().cloned()), "s")
+            .to_binary()
+            .unwrap();
+        let file = Trigrams::open(&bytes, None).unwrap();
+        let live: RoaringBitmap = (0..2000u32).collect();
+        let mut all = vec![];
+        for (s, keys) in file.sides.iter().enumerate() {
+            let side = if s == 1 {
+                Side::Folded
+            } else {
+                Side::Sensitive
+            };
+            all.extend((0..keys.ends.len()).map(|i| (side, i)));
+        }
+        let got = file.resolve(&store, &all).await.unwrap();
+        let alien = ["zzz", "qqq", "xyz"];
+        let mut pieces = vec![];
+        for _ in 0..60 {
+            let t = &texts[next(texts.len())];
+            let from = next(18);
+            pieces.push(t[from..from + 3 + next(3)].to_string());
+        }
+        let mut patterns = vec![];
+        for i in 0..pieces.len() {
+            let (a, b) = (&pieces[i], &pieces[(i * 7 + 3) % pieces.len()]);
+            let z = alien[next(alien.len())];
+            for p in [
+                ("Glob", format!("*{a}*")),
+                ("Glob", format!("*{a}*{z}*")),
+                ("Glob", format!("*{z}*{a}*")),
+                ("IGlob", format!("*{}*", a.to_uppercase())),
+                ("IGlob", format!("*{}*{z}*", a.to_uppercase())),
+                ("NotGlob", format!("*{a}*{z}*")),
+                ("NotIGlob", format!("*{}*", a.to_uppercase())),
+                ("Regex", format!("({a}|{b}|{z})")),
+                ("Regex", format!("({a}{z}|{b})")),
+                ("Regex", format!("({a}|{z}){b}")),
+                ("Regex", format!("{a}[a-c]{b}")),
+                ("Regex", format!("{a}(x{z})?{b}")),
+                ("Regex", format!("{a}.*({z}|{b}).*{a}")),
+                ("Regex", format!("({a}.*{z})|({b}.*{a})")),
+                ("Regex", format!("(?i){a}[a-d]+{z}")),
+                ("Regex", format!("^{z}|{a}$")),
+                ("Regex", format!("({z}|{a})+{b}")),
+            ] {
+                patterns.push(json!(["s", p.0, p.1]));
+            }
+            for sensitive in [true, false] {
+                patterns.push(json!(["s", "Fuzzy", a, {"max_edit_distance":[{"min_query_chars":6,"distance":1}],"case_sensitive":sensitive}]));
+            }
+        }
+        let mut fewer = 0;
+        for p in patterns {
+            let Ok(f) = Filter::parse(p.clone()) else {
+                continue;
+            };
+            let pruned = file.candidates(&store, &f, &live).await.unwrap();
+            let mut full = Plan {
+                file: &file,
+                full: None,
+                wanted: vec![],
+                got: Some(got.clone()),
+            };
+            let unpruned = file.compute(&f, &live, &mut full).unwrap();
+            assert!(pruned == unpruned, "{p}");
+            let mut plan = Plan {
+                file: &file,
+                full: Some(Arc::new(live.clone())),
+                wanted: vec![],
+                got: None,
+            };
+            file.compute(&f, &live, &mut plan).unwrap();
+            if plan.wanted.len() < all.len() {
+                fewer += 1;
+            }
+        }
+        assert!(fewer > 0);
     }
     /// A 3,000-row text index in a stored file big enough for the ranged read.
     async fn ranged_fixture() -> (bf_storage::Storage, Vec<String>, TrigramFile) {
