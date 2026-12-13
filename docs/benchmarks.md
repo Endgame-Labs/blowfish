@@ -39754,3 +39754,45 @@ Descending, six runs per shape: the common shapes were 1.0 to 2.1 times faster (
 **Against the bar.** The common 8-character `IGlob` in the brief (TR3: 882 ms) is 562 ms, under the 678 ms bar, with identical IDs (the oracle tests). Common patterns are at least 1.3 times faster in 13 of 17 ascending cells (the `iglob8-common`, `glob-lit`, and `iglob16-common` shapes, seven `glob:` words, and seven `iglob:` words); the others are `glob:throughput` at 1.26 and three `iglob:` words at 0.82 to 1.24 (`throughput`, at 0.82, ran fewer requests and the same bytes, so it is this link's noise or a lost race). The 32-character shape (a word in fewer than 4 percent of rows) is unchanged, as a block of 256 rows cannot prove its page. Bytes fall 2.3 to 2.6 times on the common shapes, not the 15 times the brief projected: the plan's own reads were already in flight when the block proved the page. Rare and absent patterns read 2 to 4 percent more bytes (the plan's requests started before the block finished, and the directory reads of the speculation) and are level in time within the link's noise (+1.7 to +3.8 percent bytes, inside the 10 percent bar). **Not done:** the pairs are 15 and 6 per shape, not 30; in-region EC2 is the way to price the round trips without this link's noise. A first run's baseline binary was a stale copy of the new one (its build failed), which showed no gain; the numbers above are from a correct baseline.
 
 **Tests.** `tests/id_order_race.rs` runs on a store that counts reads in flight (a guard that drops with the future): a block with at least `k` matches ends the query (asserted by a race counter, `pattern_races`) and nothing is left running, at once and after two delays; deletes in the first block move the race to the first live block; a short last block is topped up by the one before it; and a block with fewer than `k` matches, with the rest matching 1,500 rows later, must not answer (the mutation that accepts any match in the block fails it: checked). `id_order_pattern.rs`'s seeded oracle (common, rare, and absent patterns in both directions, five limit and offset pairs, deletes and replacements across five segments and the tail, integer, string, and UUID IDs) runs through the race unchanged and agrees with the exhaustive evaluator. `id_order_waves.rs` now allows zero waves where the block answers first.
+
+## Round CT1: cold BM25 text reads as exact ranges fetch 3 times fewer bytes but 4 times more GETs, and cold p50 doubles (killed, nothing ships)
+
+Question: `impl bf_text::RangeRead for ObjectReader` rounds every text range to 256 KiB cache blocks, while the vector
+paths, `docs.bfc`, and rerank read exact ranges. Does routing the text reads to `read_batch_exact` and `read_exact`
+(16 KiB merge gap, 2 MiB maximum merge) make a cold BM25 query faster? **No.** Bytes drop, GETs multiply, and the cold
+p50 is 2.0 times slower. The rounding is confirmed, but it is not waste for this access pattern. No engine code ships.
+
+**Setup.** The 1M MS MARCO fixture (`tmp/msmarco-1m-v021/`, eight text segments, read-only; the shared NQ store has
+no text index, so it cannot answer BM25), the first 200 queries of `bench/scale/data/bm25-msmarco.json`, 100 of them
+run cold and then warm in one fresh `cb1_cold` process per start with an empty disk cache (`CB1_NAMESPACE=msmarco`,
+new in this round, defaults to `nq`). Two release builds of the example, baseline and candidate, 6 alternating starts
+each, run from this VM against S3 in us-west-2 (not in-region, so first-query milliseconds are noisy: 369 to 1,170).
+Answer digests were identical in every start of every arm (`c2b165e177e17979`).
+
+| Arm | First query GETs / MB | 100 cold queries GETs / MB | First query p50 ms | Cold p50 / late (41 to 100) p50 ms | Warm p50 ms |
+|---|---:|---:|---:|---:|---:|
+| main (256 KiB blocks) | 45 / 9.5 | 652 / 149.5 | 533 | 61.1 / 40.4 | 39.0 |
+| exact ranges, gap 16 KiB, max 2 MiB | 46 / 2.3 | 2,782 / 50.7 | 701 | 120.2 / 100.0 | 39.5 |
+
+- **Bytes.** 4.1 times fewer on the first query (9.5 to 2.3 MB) and 2.9 times fewer over 100 cold queries (149.5 to
+  50.7 MB), so the 3 times bytes bar is met on the first query and just missed over the run.
+- **GETs.** The first query issues the same 45 GETs either way, so it does not get faster: its 2.3 MB at warm-pool
+  bandwidth is a few milliseconds of difference, and the 533 against 701 ms medians are noise across starts.
+- **Later queries get much slower.** A block read fills 256 KiB around each posting list, so the next queries' terms
+  mostly land in blocks that are already cached: 6.5 GETs per query. Exact ranges cache each term's few KiB alone, so a
+  new term is a new GET: 28 per query, and the late-cold p50 goes from 40.4 to 100.0 ms (2.5 times). The kill bar
+  (late-cold p50 more than 10 percent worse) is far exceeded.
+- **The gap does not rescue it.** The same candidate with the merge gap at 64 KiB, 256 KiB, and 1 MiB (3 starts each,
+  temporary env knobs, not kept) read 2,756, 2,657, and 2,356 GETs and 51.8, 66.4, and 282.7 MB per 100 queries, with
+  late-cold p50 of 107.6, 113.3, and 130.7 ms. A term's ranges are scattered across the file, so merging only starts
+  to help once the gap is so large that it re-reads the blocks it was meant to avoid.
+- **Single reads alone change nothing.** Routing only `RangeRead::read` (not `read_batch`) to `read_exact` left the
+  bytes at 149.5 MB and the GETs at 658, so the amplification is all in the batch path.
+- **Not measured.** Warm q/s at 16 clients and the memory tier's size: the cold result already fails the bar. On
+  an in-region host the first-query result could differ, but the late-cold regression is a count of requests, not of
+  bytes, and a lower round-trip time shrinks that cost without removing it.
+
+**Lesson for the text path.** Its cold cost is dominated by round trips, and the 256 KiB block is what turns many
+nearby term lookups into a few shared GETs. A change that wants fewer text bytes needs to keep that sharing: for
+example, a smaller block size for the dictionary only (its 32 KiB bundles), leaving the posting reads in big blocks.
+That was not tried here.
