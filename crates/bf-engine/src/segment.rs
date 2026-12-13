@@ -3288,6 +3288,89 @@ pub(crate) async fn ordered_pattern_rows(
     if read_cache::predicate(&filter_live_key(segment, f, schema)?).is_some() {
         return Ok(None);
     }
+    // Race the trigram plan against the first block of live rows: when that block alone holds
+    // `k` matches, they are the first `k` of the segment and the plan's reads are dropped.
+    let plan = Box::pin(ordered_pattern_plan(
+        store, segment, f, schema, live, desc, k, attribute, file,
+    ));
+    let Some(spec) = speculative_block(store, segment, f, schema, live, desc, k, attribute) else {
+        return plan.await;
+    };
+    PATTERN_RACES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let spec = Box::pin(spec);
+    match futures::future::select(plan, spec).await {
+        futures::future::Either::Left((answer, _)) => answer,
+        futures::future::Either::Right((Some(rows), _)) => {
+            PATTERN_RACES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(rows))
+        }
+        futures::future::Either::Right((None, plan)) => plan.await,
+    }
+}
+/// `[races started, races the block won]`: see [`ordered_pattern_rows`].
+static PATTERN_RACES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// How many id-ordered pattern races started and how many the first block won, since the process
+/// began. Read by tests.
+#[doc(hidden)]
+pub fn pattern_races() -> [u64; 2] {
+    PATTERN_RACES
+        .each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+/// The first block of live rows in the order asked, verified while the trigram plan reads. `None`
+/// when it cannot prove the page (fewer than `k` live rows in the block, so even all matching
+/// could not fill it, or the block has fewer than `k` matches, or a read failed: the plan then
+/// answers and reports its own error). Otherwise the block's matches, which are the segment's
+/// first matches in the order asked: no earlier block holds a live row.
+#[allow(clippy::too_many_arguments)]
+fn speculative_block<'a>(
+    store: &'a Storage,
+    segment: &'a Segment,
+    f: &'a Filter,
+    schema: &'a Schema,
+    live: &'a RoaringBitmap,
+    desc: bool,
+    k: usize,
+    attribute: &'a str,
+) -> Option<impl std::future::Future<Output = Option<RoaringBitmap>> + Send + 'a> {
+    let edge = if desc { live.max()? } else { live.min()? };
+    let first = (edge as usize / BLOCK_ROWS * BLOCK_ROWS) as u32;
+    let last = first.saturating_add(BLOCK_ROWS as u32 - 1);
+    let mut selected = live.clone();
+    selected.remove_range(..first);
+    if last < u32::MAX {
+        selected.remove_range(last + 1..);
+    }
+    if (selected.len() as usize) < k {
+        return None;
+    }
+    Some(async move {
+        let columns = std::collections::BTreeSet::from([attribute.to_string()]);
+        let docs = projected_rows(store, segment, &selected, Some(&columns))
+            .await
+            .ok()?;
+        let mut out = RoaringBitmap::new();
+        for row in &selected {
+            if filter::matches(f, docs.get(&row), None, schema).ok()? {
+                out.insert(row);
+            }
+        }
+        (out.len() >= k as u64).then_some(out)
+    })
+}
+#[allow(clippy::too_many_arguments)]
+async fn ordered_pattern_plan(
+    store: &Storage,
+    segment: &Segment,
+    f: &Filter,
+    schema: &Schema,
+    live: &RoaringBitmap,
+    desc: bool,
+    k: usize,
+    attribute: &str,
+    file: &SegmentFile,
+) -> Result<Option<RoaringBitmap>, ApiError> {
     let dict = pattern_dictionary(store, segment, schema, attribute).await?;
     if let Some(dict) = &dict
         && rent_dictionary(store, segment, file, dict, live).await?
@@ -3320,7 +3403,7 @@ pub(crate) async fn ordered_pattern_rows(
     }
     PATTERN_PATHS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ids = ids(store, segment).await?;
-    let columns = std::collections::BTreeSet::from([attribute.clone()]);
+    let columns = std::collections::BTreeSet::from([attribute.to_string()]);
     let mut out = RoaringBitmap::new();
     let mut rows: Box<dyn Iterator<Item = u32> + Send> = if desc {
         Box::new(candidates.iter().rev())

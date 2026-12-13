@@ -185,10 +185,11 @@ async fn a_rare_pattern_costs_at_most_two_round_trips_more_than_the_full_path() 
         want.truncate(5);
         assert_eq!(rows, want, "{dir}");
         // Whatever the cache serves, the waves themselves are at most three: one block, a sized
-        // wave, and the rest. (`desc` finds its five matches in the first block.)
+        // wave, and the rest. (`desc` finds its five matches in the first block, which the race
+        // reads while the index opens: it answers before any wave runs, so zero waves is fine.)
         let waves = bf_engine::pattern_waves() - waves;
         eprintln!("{dir}: {waves} waves, {depth} round trips deep, the full path {full_depth}");
-        assert!((1..=3).contains(&waves), "{dir}: {waves} waves");
+        assert!((0..=3).contains(&waves), "{dir}: {waves} waves");
         assert!(
             depth <= full_depth + 2,
             "{dir}: {depth} round trips deep against {full_depth} for the full path"
