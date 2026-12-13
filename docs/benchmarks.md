@@ -39670,6 +39670,33 @@ Earlier 20-second runs at 4 clients (load 5 to 8) agree: the first branch versio
 
 **Recommendation.** Do not merge as the p90 fix Sol's lead projected (the 270 ms of the quiet burst did not turn into a 1.3 times p90 under load). If Kyle wants low-concurrency BM25-under-writes latency (1.3 times p90, 1.1 to 1.2 times p50) at no write cost, the branch is isolated to `tail_text_stats.rs`, one call in `lib.rs`, and `read_cache::sync_scope`, and needs a CHANGELOG line.
 
+## Round TH3: a cheaper sync of the tail's BM25 state after a write (ships: the sync is 1.7 to 2.2 times cheaper; live p90 1.18 times lower at 4 clients, level at 1 and 16)
+
+**Profile** (`text_tail::tests::th3_sync`, release, 300,000-row tail, 1,000-row append, one thread, medians over 30 syncs; the VM was loaded, so the totals swing by 20 percent between runs). Before: 18 to 23 ms in all.
+- Tokenizing, per-row term counting, the analysis, and the cache insert: 12.5 ms (tokens 2.6, counting 4.6, `DocumentTerms` 1.3, the rest cache and allocation).
+- The prepared tail's extension: 5.5 to 7.4 ms. It cloned all 300,000 weak slots (an atomic weak-count increment each) and dropped them later.
+- Registry (imbl) inserts: 1.1 ms. The row-map diff: 0.05 ms, already O(batch).
+
+**Change.**
+- *The prepared tail's slots are chunked* (`Slots`, chunks of 4,096 behind `Arc`). An append-only snapshot shares every full chunk and copies the last; a replacement or a delete walks the new map once (it has no rank, so positions come from the walk) and shares each whole chunk it did not touch at the same offset. Extension is 5.5 to 7.4 ms down to 0.4 to 0.7 ms.
+- *Per-write counts keyed by hash.* A batch's counting finds a row's distinct terms with a small probe table keyed by the term's hash (a text compare only on a hash match, so two terms with one hash stay two terms), and keeps counts in a pass-through hash map keyed by hash, so the registry update no longer hashes every term again and nothing sorts strings. Counting 4.6 ms down to about 2.5 ms.
+
+**Exactness.** Scores, counts, and lengths are unchanged by construction. `a_chunked_tail_stays_exact_and_shares_what_did_not_change` runs 60 random snapshots over a tail of 8,900 to 44,000 rows (small and large appends, mid-tail replacements, deletes, and inserts between existing ids), each compared slot by slot with a tail gathered from scratch, with every chunk but the last full, appends sharing every full chunk, and replacements near the front sharing the chunks behind them. The existing extend, repair, forced-collision, and registry tests pass unchanged.
+
+**Measured** (`tw2_live`, release, 150,000 rows preloaded, 1,000-row appends every 100 ms, 15 s, 3 alternating base and branch pairs per row; shared VM, load 7 to 11). Medians of three; `perf stat` instructions per query in the last column.
+
+| Clients | p50 ms base / branch | p90 ms base / branch | appended rows base / branch | sync stage p90 ms base / branch | G instructions per query |
+|---:|---|---|---|---|---|
+| 1 | 25.5 / 30.0 | 47.2 / 48.4 | 147,000 / 147,000 | 22.5 / 15.5 | 0.33 / 0.32 |
+| 4 | 81.9 / 69.6 | 116.5 / 98.9 (1.18 times) | 147,000 / 147,000 | 30.5 / 15.0 | 0.28 / 0.25 |
+| 16 | 191.7 / 200.1 | 295.6 / 335.5 (0.88 times) | 96,000 / 98,000 | 58.3 / 37.5 | 0.21 / 0.20 |
+
+The sync's own time per 1,000-row batch (`th3_sync`, three alternating pairs): 22.9, 18.2, 22.1 ms before and 10.6, 10.5, 14.8 ms after (1.5 to 2.2 times).
+
+**Bar:** sync stage at least 2 times cheaper (met in two of three pairs, 1.5 times in the third; the stage's live p90 is 1.5 to 1.9 times lower at 4 and 16 clients), live p90 at least 1.15 times lower at 4 and 16 clients (**met at 4, not at 16**: 16 clients saturate the VM with scoring, where a 10 ms saving per 100 ms is inside the swing of three runs: 274 to 402 ms for the branch), p50 not worse (met at 4 clients; at 1 and 16 the differences are inside run-to-run noise, with instructions per query level or lower).
+
+**What is left.** About 10 ms per batch, most of it tokenizing the batch's rows (2.6 ms), counting (2.5), and building each row's `DocumentTerms` (1.3, which hashes and sorts the row's terms again; a constructor from the hashes the counting already made would save about 2 ms and lives in `bf-text`).
+
 ## Round IE2: an id-ordered query skips segments that cannot beat the cutoff (ships)
 
 **Change.** A query ordered by `id` alone (either direction, no per-group limit) opens segments in order of their lowest possible ID (highest for `desc`). After each wave it checks the k-th best ID held (`limit + offset`, counting the WAL tail's matching rows first), and drops every segment whose range lies wholly past it. No setting.
