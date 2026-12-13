@@ -39643,6 +39643,33 @@ The static run does 10 percent fewer instructions over the run (11.7 G, about 39
 **Bar:** no regression on the three TH1 benches (met: instructions equal or lower, wall within the load's noise), and the burst does one rebuild (met: 3 to 5 times fewer instructions, one tokenization per row, tested).
 
 
+## Round TH2: the tail's BM25 counts synced in the background after a write (bar missed at 4 and 16 clients; does not ship)
+
+**Measure first.** `tw2_live` (150,000 rows preloaded, 1,000-row appends every 100 ms, 20 s, 4 clients, release, `BF_TRACE_STAGES=1`): the "bm25 tail stats tokenization" stage (the tail's sync, the counts, and the prepared tail) was 16 percent of the mean query and 25 percent of p90 (stage p50 / p90 / p99 11.3 / 28.7 / 56.5 ms against a query p90 of 114 ms; 923 queries). That is over the kill rule's 15 percent, so the change was built.
+
+**Change (on the branch, not for release as measured).** A write that commits on a namespace with BM25 traffic lately schedules one background sync of the new snapshot: `TailTextStats::prepare_ahead`, called by `Engine::write_packed_with_reservation` after the commit is acknowledged, never under the state lock.
+- *Active window, derived, no setting.* A namespace is active while its last BM25 query is within 8 of its own recent gaps between queries, with the gap clamped to 0.25 to 4 s (so 2 to 32 s). An idle namespace costs a few atomic loads.
+- *Coalescing.* One job runs and one waits per namespace; a newer snapshot replaces the waiting one, and a job whose snapshot was superseded while it ran skips its prepared-tail half.
+- *Exactness.* The job is the query's own `sync_to` (the body of `adjust`) and `prepared`, so the published index is keyed by snapshot and guarded by the epoch exactly as before, and a query on the snapshot being synced waits on the same flight. A query on another snapshot syncs on its own. Nothing about scoring changed.
+- *Budget.* Skipped when the tail is at `drain::tail_limit`, the limit that refuses writes. The job runs on its own thread at normal priority (a lower priority would make queries waiting on its flight wait longer), and fans its tally over the `tally_pool` from 256 rows instead of 4,096.
+- *Tests.* A background sync leaves the next query nothing to tokenize (`a_background_sync_leaves_the_next_query_nothing_to_tokenize`); six snapshots queued back to back with a drain in the middle leave every snapshot counting exactly and the newest published (`a_newer_write_supersedes_and_nothing_stale_is_published`); an unqueried namespace schedules nothing, nor does one that has gone quiet (`an_idle_namespace_schedules_nothing`); dropping a namespace with a sync queued frees it (`dropping_a_namespace_with_a_sync_queued_finishes_and_frees_it`); and an engine-level test writes appends, a replace, and a delete after BM25 traffic and compares every query with the reference scorer (`a_write_after_bm25_traffic_syncs_in_the_background_and_scores_stay_exact`). `tw2_live` now reads through the engine's own decoded cache, which is what a server's queries use (base and branch both).
+
+**Measured (`tw2_live`, release, three alternating base/branch pairs per row, 15 s, shared 8-vCPU VM at load average 11 to 23 from other workers, so wall times swing; `perf stat` for instructions).** Medians of three:
+
+| Clients | p50 ms base / branch | p90 ms base / branch | appended rows base / branch | instructions per query |
+|---:|---|---|---|---|
+| 1 | 36.9 / 32.2 | 64.8 / 48.2 (1.34 times) | 147,000 / 148,000 | 0.38 G / 0.38 G |
+| 4 | 153.5 / 117.9 | 209.4 / 212.8 (level) | 137,000 / 137,000 | 0.37 G / 0.35 G |
+| 16 | 225.0 / 196.9 | 343.7 / 314.5 (1.09 times) | 78,000 / 92,000 | 0.21 G / 0.20 G |
+
+Earlier 20-second runs at 4 clients (load 5 to 8) agree: the first branch version (serial tally) had p90 126 to 105 ms (1.2 times), p50 76.5 to 69.5 ms, and appended rows 193,000 to 195,000 across three pairs, and the tuned one swung from 1.3 times better to 1.2 times worse between pairs. Cycles per query were up to 15 percent higher in the branch in the 4-client runs while instructions matched (the extra thread and the fan-out cost cycles when the VM is full).
+
+**Bar:** p90 at least 1.3 times lower, p50 not worse, writes within 3 percent. **Not met at 4 or 16 clients** (1.0 and 1.09 times); met at 1 client (1.34 times; p50 and writes fine).
+
+**Why it stops short.** The job does the same 17 to 20 ms of one thread's CPU a 1,000-row batch always cost (tokenizing and counting about 10 ms, the prepared tail's O(tail) vector copy 3 to 9 ms), and a closed-loop client starts its next query within a few milliseconds of the commit, so the query still finds the flight under way and waits for the rest of it. The head start is only the time between the commit and the query's arrival: the whole sync when queries arrive after it (one client, or a rate of queries below the write rate), a few milliseconds when a client is always waiting. Parallel counting did not shorten it measurably on a loaded VM (the pool's threads compete with the query pool's). A cheaper sync (an incremental, not O(tail), prepared tail) would help both arms and is the lever; this round only moves the cost.
+
+**Recommendation.** Do not merge as the p90 fix Sol's lead projected (the 270 ms of the quiet burst did not turn into a 1.3 times p90 under load). If Kyle wants low-concurrency BM25-under-writes latency (1.3 times p90, 1.1 to 1.2 times p50) at no write cost, the branch is isolated to `tail_text_stats.rs`, one call in `lib.rs`, and `read_cache::sync_scope`, and needs a CHANGELOG line.
+
 ## Round IE2: an id-ordered query skips segments that cannot beat the cutoff (ships)
 
 **Change.** A query ordered by `id` alone (either direction, no per-group limit) opens segments in order of their lowest possible ID (highest for `desc`). After each wave it checks the k-th best ID held (`limit + offset`, counting the WAL tail's matching rows first), and drops every segment whose range lies wholly past it. No setting.

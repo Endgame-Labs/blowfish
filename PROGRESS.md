@@ -2,6 +2,10 @@
 
 Newest first. Each entry says what works now and how it was checked.
 
+## 2026-12-13
+
+- **v0.1.186: case-insensitive patterns use the trigram index (TR3).** Every `IGlob`, and any `(?i)` regex longer than about 12 letters, used to fall back to verifying every live row, because enumerating case variants hit a 4,096-case cap. A case-insensitive concatenation is now read as positions, and each 3-position window is looked up in the folded trigram map (the union of its folded spellings, at most 64), using the same `to_lowercase` the index was built with. On S3 at 200,000 rows, case-insensitive globs of 8 to 33 characters and `(?i)` alternations read 13.6 to 22 times fewer bytes cold, and the first query is 2.2 to 3.4 times faster. Answers are unchanged (randomized oracle tests over Kelvin, long s, the sigmas, ß, and İ). No format change from v0.1.185.
+
 ## 2026-12-12
 
 - **v0.1.185: a cold pattern query reads only the trigram key blocks it needs, and skips impossible branches (TR2).** New trigram indexes are written as `BFTG0004`: each map's key table is split into blocks behind a small fence in the first read, and every block, the fence, and each bitmap carry their own CRC-32. A cold query reads the fence, then only the key blocks and bitmaps its trigrams need. On S3 at 200,000 rows that is 4.5 times fewer bytes for an absent pattern, 2 times for a rare one, and 1.9 times for a common one, with the first query level or faster. The planner also drops branches with a missing trigram before fetching any bitmap (29 percent fewer requests for alternations and rare globs). Older indexes read as before.

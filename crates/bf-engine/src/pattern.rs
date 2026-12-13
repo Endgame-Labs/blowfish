@@ -3425,10 +3425,9 @@ mod tests {
         let fences = scan_fences(&bytes[..section], bytes.len() as u64).unwrap();
         let live: RoaringBitmap = (0..3000).collect();
         let mut grams = std::collections::BTreeSet::new();
-        for side in 0..2 {
-            assert!(fences[side].n > 3 * BLOCK_ENTRIES, "several blocks");
-            let keys = &whole.sides[side];
-            for j in 0..fences[side].first_keys.len() {
+        for (fence, keys) in fences.iter().zip(&whole.sides) {
+            assert!(fence.n > 3 * BLOCK_ENTRIES, "several blocks");
+            for j in 0..fence.first_keys.len() {
                 let first = j * BLOCK_ENTRIES;
                 let last = ((j + 1) * BLOCK_ENTRIES).min(keys.ends.len()) - 1;
                 for i in [first.saturating_sub(1), first, (first + 1).min(last), last] {
