@@ -1062,3 +1062,53 @@ async fn rows_keep_the_block_of_a_cache_configured_with_small_blocks() {
     assert_eq!(got, data.slice(100..116));
     assert_eq!(ranges(&backend), vec![64..128]);
 }
+
+#[tokio::test]
+async fn text_blocks_are_four_times_the_configured_block_and_share_one_get() {
+    let backend = Arc::new(Counting::default());
+    let data = Bytes::from(
+        (0..1024u32 << 10)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    backend
+        .put(&Path::from("object"), data.clone().into())
+        .await
+        .unwrap();
+    let store = Storage::from_backend_with_cache(
+        backend.clone(),
+        Path::default(),
+        true,
+        false,
+        CacheConfig {
+            memory_bytes: 8 << 20,
+            block_size: 64 << 10,
+            max_coalesce_blocks: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let reader = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap()
+        .text_blocks();
+    // Two small reads 100 KiB apart sit in one 256 KiB block: one GET, the whole block.
+    let a = reader.read(10..20).await.unwrap();
+    let b = reader.read(110 << 10..(110 << 10) + 8).await.unwrap();
+    assert_eq!(a, data.slice(10..20));
+    assert_eq!(b, data.slice(110 << 10..(110 << 10) + 8));
+    assert_eq!(ranges(&backend), vec![0..256 << 10]);
+    // A read over four blocks is one GET of 256 KiB at most per configured coalesce budget.
+    backend.ranges.lock().unwrap().clear();
+    let got = reader.read(256 << 10..1024 << 10).await.unwrap();
+    assert_eq!(got, data.slice(256 << 10..1024 << 10));
+    assert_eq!(ranges(&backend).len(), 3);
+    // The configured-size reader does not see text blocks, and the other way around.
+    backend.ranges.lock().unwrap().clear();
+    let plain = store
+        .range_reader_with_length("object", data.len() as u64, false)
+        .unwrap();
+    assert_eq!(plain.read(10..20).await.unwrap(), data.slice(10..20));
+    assert_eq!(ranges(&backend), vec![0..64 << 10]);
+}

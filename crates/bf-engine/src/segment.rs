@@ -87,6 +87,11 @@ impl ObjectReader {
             .store
             .range_reader_with_length(&self.file.key, self.file.size, true)
             .map_err(io::Error::other)?;
+        let reader = if self.file.key.ends_with(".bft") {
+            reader.text_blocks()
+        } else {
+            reader
+        };
         Ok(if read_cache::warming_disk() {
             reader.warm_disk()
         } else if self.bypass || !read_cache::admitting() {
