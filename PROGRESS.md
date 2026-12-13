@@ -4,6 +4,8 @@ Newest first. Each entry says what works now and how it was checked.
 
 ## 2026-12-13
 
+- **v0.1.187: an id-ordered pattern query with a limit races the first block against the trigram plan (TR4).** Once the trigram index is open, the segment's first 256 live rows in the order asked are read and verified at the same time as the plan's reads. If they already hold the page, they are the segment's first matches, and the plan's reads are dropped. On S3 at 200,000 rows, a common 8-character case-insensitive glob goes from 884 to 562 ms (2.4 times fewer bytes), and common shapes are at least 1.3 times faster in 13 of 17 cells. Rare and absent patterns are level, with 2 to 4 percent more bytes. No format change from v0.1.186.
+
 - **v0.1.186: case-insensitive patterns use the trigram index (TR3).** Every `IGlob`, and any `(?i)` regex longer than about 12 letters, used to fall back to verifying every live row, because enumerating case variants hit a 4,096-case cap. A case-insensitive concatenation is now read as positions, and each 3-position window is looked up in the folded trigram map (the union of its folded spellings, at most 64), using the same `to_lowercase` the index was built with. On S3 at 200,000 rows, case-insensitive globs of 8 to 33 characters and `(?i)` alternations read 13.6 to 22 times fewer bytes cold, and the first query is 2.2 to 3.4 times faster. Answers are unchanged (randomized oracle tests over Kelvin, long s, the sigmas, ß, and İ). No format change from v0.1.185.
 
 ## 2026-12-12

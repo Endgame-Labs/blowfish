@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.187] - 2026-12-13
+
 ### Changed
 
 - A query ordered by `id` with a glob, `IGlob`, or regex filter and a limit reads the first block of live rows while the trigram plan reads. Once the plan has opened the index, one block's worth of the segment's first live rows (at most two blocks, in the order asked) is verified beside it; when it holds `limit + offset` matches, those are the segment's first matches and the query ends there, dropping the plan's reads. Otherwise the plan answers as before, and the block it read is in the cache. A common pattern no longer pays the index's sequential reads before it can stop at its limit: on S3 at 200,000 rows (10 segments), the 8-character common `IGlob` that TR3 measured at 882 ms, 21 requests, and 1.84 MB takes 562 ms, 20 requests, and 0.78 MB. No format change and no setting. Details in [docs/benchmarks.md](docs/benchmarks.md) (Round TR4).
@@ -1370,7 +1372,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.186...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.187...HEAD
+[0.1.187]: https://github.com/endgame-labs/blowfish/compare/v0.1.186...v0.1.187
 [0.1.186]: https://github.com/endgame-labs/blowfish/compare/v0.1.185...v0.1.186
 [0.1.185]: https://github.com/endgame-labs/blowfish/compare/v0.1.184...v0.1.185
 [0.1.184]: https://github.com/endgame-labs/blowfish/compare/v0.1.183...v0.1.184
