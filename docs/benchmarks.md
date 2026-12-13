@@ -39365,6 +39365,91 @@ Evaluations a query are the same to within 1 percent in every arm (for example 2
 
 **What this does not show.** One host type (Graviton 3, where the kernels were written for `SDOT`), one dataset shape (1,024-d NQ cosine), 16 clients on 8 vCPUs in one process with in-memory exact vectors (not a server with its cache and rerank reads), a single-tier graph, and a coarse spatial order. It does not cover SIFT-shaped (128-d) graphs, which Q4C showed 4-bit cannot serve at equal recall, nor a stitched or Euclidean 4-bit graph, whose frames would need their own recoding (`reframed` re-encodes at the hub's scale, and its coarsening limit was tuned for SQ8). Cost: one `m7gd.2xlarge` on demand for about 0.6 hours.
 
+## Round Q4R: leaf-residual 4-bit graph codes (measure only: it holds SQ8's recall on both NQ and SIFT, within 0.002 at an `ef` at most 1.2 times SQ8's, and saves 37 percent of the NQ graph and 16 to 17 percent of the SIFT graph; the build, the walk's per-query cost, and the layout are not measured; nothing ships)
+
+**Question.** Q4C and Q4Cb found plain 4-bit warm graph codes match SQ8 on 1,024-d NQ (and shrink its graph 37 percent) but plateau at 0.9555 recall on 128-d SIFT. Neon proposed coding each row's residual from its IVF leaf's centroid, `rot(v - c_leaf)`, so the 16 levels cover a much smaller spread, with `q . v = q . c_leaf + q . r` and the per-leaf term `q . c_leaf` computed once per leaf touched. If one 4-bit format holds recall on both widths, Kyle's question about a width-dependent format (two code paths) goes away. The bar: recall within 0.002 of SQ8 at an `ef` at most 1.2 times SQ8's, on both datasets.
+
+**Method (offline, this VM, release build; the harness was a temporary test in `bf-vector` and is not kept).** Q4C's method: the production `HotGraphBuilder` graph is built unchanged with SQ8 (8 threads), then walked with the production beam search (`Scratch::search_with`, the same entry rule, the same one-bit screen) and each arm's scorer, then the best 30 (or 100) by code score are reranked exactly and the top 10 scored. An arm changes only how a row is scored, so all arms of a table share one graph and the comparison is paired. The harness's SQ8 arm matched the production `candidates` path (0.9907 against 0.9907 at `ef` 120, 300 NQ queries).
+- **Data.** SIFT1M (128-d Euclidean f32, all 1,000,000 rows, **all 10,000 queries**, the distributed exact top 10, so 100,000 answers and a sampling error of about 0.0004), and NQ 500K (the first 500,000 rows of the v0.1.19 fixture, 1,024-d cosine f16, all 3,452 queries, exact top 10 over those rows).
+- **Leaves.** Not the graph's own partitions (the graph has none) and not production IVF leaves (not built offline): k-means with K = 256, 1,024, or 4,096 on the rows (12 iterations on a 200,000-row sample, then every row assigned and the centroids recomputed over their members; unit rows for NQ). The graph is built from rows sorted by leaf, as production hands them over; the first-batch mean then becomes the Euclidean center, as in production. K = 1,024 is the main arm (about 1,000 rows a leaf on SIFT and 490 on NQ, the lead's 1,000 to 2,000 leaves).
+- **The ratio the idea rests on**, mean `|v - c_leaf| / |v|`: **SIFT 0.466, 0.437, 0.412** at K = 256, 1,024, 4,096 (the residual is 2.1 to 2.4 times smaller than the row), and **NQ 0.817 and 0.780** at K = 256 and 1,024 (1.2 to 1.3 times smaller: isotropic 1,024-d rows sit almost as far from their leaf's centroid as from the origin).
+- **Arms.** SQ8 (today); plain 4-bit affine and symmetric (Q4C's, on the row); residual 4-bit with a per-row scale and offset (**affine**, 16 levels between the row's minimum and maximum), residual 4-bit symmetric (per-row maximum over 7), residual 4-bit with **one scale per leaf** (the 99.9th percentile of the leaf's `|residual|` coordinates over 7, so no per-row scale), and residual 5 and 6 bits. The query is coded SQ8 in every arm. The leaf term is `q . c_leaf` with the float rotated query and the rotated centroid, for Euclidean `energy - q.c - q.r` with the row's stored half squared norm, and for cosine `1 - (q.c + q.r)`. The leaf terms are computed lazily, the first time a leaf is scored in a query, and counted.
+- **What is not covered.** The graph is built with SQ8 (as Q4C did), not with the candidate codes, and the codes are encoded from the exact rows (a build that re-encodes from SQ8 adds SQ8's rounding error, which is small next to a 4-bit step but not measured). The one-bit screen is unchanged. Speed is not measured (x86 here, scalar scoring, a loaded VM), only counted.
+
+**SIFT1M, recall@10, rerank pool 30 (leaf-sorted build).** SQ8's evaluations a query are 1,743, 2,990, and 5,177 at `ef` 120, 240, and 480; every other arm's are within 2 percent.
+
+| Codes (bytes a row, codes plus per-row terms) | ef 120 | 240 | 480 | Evaluations match? |
+|---|---:|---:|---:|---|
+| SQ8 (132) | 0.9614 | 0.9849 | 0.9946 | |
+| plain 4-bit affine (72) | 0.8702 | 0.8867 | 0.8936 | 1.9 percent more |
+| residual 4-bit affine, K=256 (74) | 0.9579 | 0.9812 | 0.9910 | same |
+| **residual 4-bit affine, K=1,024 (74)** | **0.9591** | **0.9823** | **0.9920** | same |
+| residual 4-bit affine, K=4,096 (74) | 0.9601 | 0.9829 | 0.9931 | same |
+| residual 4-bit symmetric, K=1,024 (70) | 0.9567 | 0.9797 | 0.9894 | same |
+| residual 4-bit per-leaf scale, K=1,024 (66) | 0.9444 | 0.9660 | 0.9756 | same |
+| residual 5-bit affine, K=1,024 (90) | 0.9614 | 0.9848 | 0.9948 | same |
+| residual 6-bit affine, K=1,024 (106) | 0.9617 | 0.9849 | 0.9947 | same |
+
+Byte counts: the codes, a 4-byte scale (and a 4-byte offset for affine), and a 2-byte leaf ID for residual arms. With a pair of f16 values in place of the f32 scale and offset, affine is 70 B.
+
+With a rerank pool of 100 (3.3 times the exact reads), residual affine K=1,024 is 0.9610, 0.9846, and 0.9944 against SQ8's 0.9615, 0.9850, and 0.9946: **within 0.0005 at every `ef`**. Plain 4-bit affine reaches 0.9378, 0.9590, and 0.9680.
+
+**SIFT1M at 1.2 times SQ8's `ef` (the bar), pool 30.** SQ8 at `ef` 120, 240, and 480 (above) against residual affine at 144, 288, and 576:
+
+| Residual 4-bit affine | ef 144 | ef 288 | ef 576 | Gap to SQ8 at `ef` 120, 240, and 480 |
+|---|---:|---:|---:|---|
+| K=1,024, leaf-sorted build | 0.9677 | 0.9857 | 0.9934 | +0.0063, +0.0008, -0.0012 |
+| K=4,096, leaf-sorted build | 0.9676 | 0.9865 | 0.9943 | +0.0062, +0.0016, -0.0003 |
+| K=1,024, file-order build (global mean center) | 0.9669 | 0.9864 | 0.9947 | +0.0065, +0.0021, +0.0006 |
+
+**Passes.** At the same `ef` the gap is -0.0023, -0.0026, and -0.0026 (K=1,024), a little over 0.002; at 1.2 times the `ef` it is at least as good as SQ8 at `ef` 120 and 240 and 0.0012 under at 480. A second build, in file order (a center near the global mean, so Q4C's setting): SQ8 is 0.9604, 0.9843, and 0.9941 at `ef` 120, 240, and 480, and residual affine K=1,024 is 0.9587, 0.9834, and 0.9931: gaps of -0.0017, -0.0009, and -0.0010 at the same `ef`. Plain 4-bit affine in that build is 0.9256, 0.9480, and 0.9566, which reproduces Q4C's 0.9555 plateau; **in the leaf-sorted build it falls to 0.8936**, because production's first-batch center sits off the data's mean and a plain row spends its 16 levels on that offset. The residual codes do not depend on the center at all (the centroid subtraction removes it): 0.9920 against 0.9931 in the two builds.
+
+**NQ 500K, recall@10, pool 30 (leaf-sorted build, 3,452 queries).** 3,452 queries are 34,520 answers, so 0.002 is 69 answers; two builds of one arm vary by up to about 0.004 (Q4Cb), and the arms here share one graph.
+
+| Codes (bytes a row) | ef 40 | 60 | 80 | 120 | 160 | 240 |
+|---|---:|---:|---:|---:|---:|---:|
+| SQ8 (1,028) | 0.9674 | 0.9785 | 0.9834 | 0.9880 | 0.9902 | 0.9924 |
+| plain 4-bit affine (520) | 0.9687 | 0.9783 | 0.9831 | 0.9881 | 0.9902 | 0.9921 |
+| plain 4-bit symmetric (516) | 0.9676 | 0.9782 | 0.9839 | 0.9876 | 0.9903 | 0.9922 |
+| residual 4-bit affine, K=1,024 (522) | 0.9670 | 0.9789 | 0.9825 | 0.9872 | 0.9897 | 0.9921 |
+| residual 4-bit symmetric, K=1,024 (518) | 0.9669 | 0.9778 | 0.9826 | 0.9875 | 0.9900 | 0.9923 |
+| residual 4-bit per-leaf scale, K=1,024 (514) | 0.9663 | 0.9767 | 0.9829 | 0.9879 | 0.9899 | 0.9923 |
+| residual 4-bit affine, K=256 (522) | 0.9680 | 0.9775 | 0.9830 | 0.9881 | 0.9901 | 0.9921 |
+| residual 6-bit affine, K=1,024 (778) | 0.9671 | 0.9786 | 0.9835 | 0.9878 | 0.9899 | 0.9924 |
+
+**Passes, and gains nothing**: every 4-bit arm is within 0.0018 of SQ8 at the same `ef` (the affine residual at K=1,024 within 0.0009, behind at most `ef` and ahead at 60), the evaluations are the same to within 0.5 percent (834 against 833 at `ef` 120), and the residual is no better than plain 4-bit (the ratio of 0.78 is too close to 1). Per-leaf scales cost nothing on NQ and 0.015 to 0.016 more than per-row affine on SIFT.
+
+**Reading it.**
+- **Residual coding rescues SIFT.** Plain 4-bit loses 0.035 to 0.10 of recall at pool 30 (by the build's center). The residual codes keep it within 0.0009 to 0.0026 at the same `ef` for K=1,024, and K matters less than the idea: 256 leaves lose 0.0035 to 0.0037 at the same `ef` (0.9910 against 0.9946 at 480), 1,024 lose 0.0023 to 0.0026, and 4,096 lose 0.0013 to 0.0020. They also remove production's sensitivity to the first-batch center.
+- **Bits.** 5-bit residual equals SQ8 at every `ef` (and so would pass at the same `ef`, at 90 B on SIFT), so the 4-bit gap is the code's step, and is what the 1.2-times `ef` (or a pool of 100) buys back.
+- **Per-leaf scale is the wrong trade on SIFT**: 0.017 to 0.019 behind SQ8 at pool 30 for saving 8 bytes a row.
+- **Symmetric** residual (70 B) trails affine by 0.0024 to 0.0026 at pool 30 on SIFT (about 0.005 behind SQ8) and ties on NQ: affine is the arm to carry.
+
+**Bytes saved** (`resident_bytes`, this build: **365 B a row on SIFT, 1,369 on NQ**):
+
+| | SQ8 | residual 4-bit affine (f32 scale and offset) | with f16 scale and offset | plain 4-bit (NQ only) |
+|---|---:|---:|---:|---:|
+| SIFT graph a row | 365 | 307 (-15.9 percent) | 303 (-17.0 percent) | 301 (fails recall) |
+| NQ graph a row | 1,369 | 863 (-37.0 percent) | 859 (-37.2 percent) | 857 (-37.4 percent) |
+
+The centroid table is 0.5 MB on SIFT at K=1,024 (rotated, f32) and 4 MB on NQ (0.5 B a row at SIFT's 1M rows; 8 B a row at 500K NQ rows and 1.6 at 2.68M).
+
+**The extra cost, counted from the walk (not measured).**
+- **A leaf term a query.** The walk touched 145 (ef 120) to 205 (ef 480) of 1,024 leaves on SIFT, and 84 (ef 40) to 180 (ef 240) of 1,024 on NQ (131 at `ef` 120). Computing a touched leaf's `q . c` is one row-width dot: **8 percent of the walk's multiply-adds on SIFT** (145 x 128 against 1,743 x 128), **16 percent on NQ** (131 x 1,024 against 834 x 1,024), against **59 and 123 percent** if every leaf's term were computed up front (K x width). Neon's 0.04 ms for the whole table is the arithmetic bound; the bytes are the cost on NQ: 131 leaves x 4 KB of f32 centroid is 0.54 MB a query, **1.2 times the 4-bit walk's own code reads** (834 x 520 B = 0.43 MB), and 0.27 MB at f16 centroids or 0.13 MB at int8. Q4Cb's 12 to 14 percent p50 gain on NQ came from halving the code bytes, so a leaf term at f16 or f32 would give back much of it: that has to be measured on Graviton before anyone builds this. On SIFT the 0.074 MB of centroids a query is small.
+- **A lookup a scored node.** A `u16` leaf ID, a 4 KB L1-resident `leaf_dot` table (K=1,024, f32), and one add: about 1 to 2 cycles, plus the load of the leaf ID and (for affine) the offset. In today's layout the scales are a separate array, so the leaf ID and offset would each be another cache line a scored node unless the row's terms move into the row's own header.
+- **SIFT's `ef`.** The bar's 1.2 times `ef` is 20 percent more evaluations on SIFT for a 16 to 17 percent smaller graph. Whether a 128-d walk, with rows of 64 to 128 B (one or two cache lines either way), gets any speed back from smaller rows is unknown; it is not obviously memory-bound the way 1,024-d is.
+
+**Verdict: yes, by the bar, on both datasets.** Residual 4-bit affine at K=1,024 reaches SQ8's recall within 0.002 at an `ef` at most 1.2 times SQ8's on SIFT (it needs 1.2 times: at the same `ef` it is 0.0023 to 0.0026 behind in a production-ordered build, and 0.0009 to 0.0017 behind in a file-order one, and a pool of 100 closes it to 0.0005) and matches SQ8 at the same `ef` on NQ. It saves **37 percent of the NQ graph and 16 to 17 percent of the SIFT graph**, so a single format is possible. It **adds nothing on NQ over plain 4-bit** (the ratio is 0.78) and costs the NQ build a leaf table and a per-query leaf term worth 16 percent of the walk's multiply-adds and more than the code reads it saves at f32.
+
+**What a one-format build would take** (nothing here was built):
+- `HotGraphBuilder` needs each row's leaf ID (the tier's directory has it) and the leaves' rotated centroids, and keeps a per-row affine 4-bit code, a scale and offset (f16 each), and a `u16` leaf ID; the graph carries the centroid table.
+- **The build is the hard part.** Row-to-row scores in the build need `(c_a + r_a) . (c_b + r_b)`, whose cross terms `c_a . r_b` are a width-long dot each, so the build cannot just run on the packed residuals as Q4Cb's plain 4-bit prototype did. The cheap route is to build on SQ8 codes held transiently and re-encode the residuals at the end, which keeps today's peak build memory (the 29 percent peak-RSS saving Q4Cb measured would not appear) and only shrinks the resident graph.
+- The walk needs the lazy leaf-term table per query, the leaf ID and offset in the row's header, and the one-bit codes unchanged.
+- **Stitched Euclidean frames get simpler:** residual codes do not depend on the center, so `reframed` has nothing to re-encode (and its `MAX_REFRAME_COARSENING` limit goes away); only the per-query leaf terms are taken in the hub's frame. Not tried.
+- Deltas and appended rows need their own leaf assignment (nearest centroid), which a graph without IVF leaves for them would have to provide.
+
+**Left for Kyle.** Residual 4-bit is a real answer to "can one format serve both widths": it holds SQ8's recall at 1.2 times the `ef` on SIFT and at the same `ef` on NQ, and 37 and 16 to 17 percent smaller graphs. It is not free: a centroid table and a per-query leaf term, a more complicated build, and the SIFT win is small in absolute terms (58 MB a million rows). If the width-dependent alternative (plain 4-bit at 512 or more dimensions, SQ8 below) is acceptable, it is simpler and gives NQ the same bytes with no leaf term. If one format matters more, the next step is a Q4Cc round on Graviton: build with the residual codes, then measure q/s and p50 against SQ8 and plain 4-bit at matched recall on NQ 500K and SIFT1M, with int8 or f16 centroids. Not tried: a per-leaf-and-coordinate scale, residuals against a second-level (leaf-of-leaf) centroid, 1.5 or 2 times K at 2.68M rows, and the one-bit screen coded on residuals.
+
 ## Round ZR1: the flush reuses the tail's cached analyses (stopped at the check; nothing built)
 
 **Question.** When a flush builds a `.bft` text segment from tail rows whose analyses sit in the analysis cache
