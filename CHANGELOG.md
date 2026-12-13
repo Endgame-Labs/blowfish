@@ -4,6 +4,11 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+### Changed
+
+- A cold glob, regex, or fuzzy query reads a map's key blocks it needs, not the whole key table. The trigram index is written in a new format, `BFTG0004`: each map's keys are in blocks of 256 (about 4 KiB), with a fence (each block's first key and where it sits) at the start of the file, which the first read lands, and a CRC on the fence and on each block. A cold query reads the fence and only the blocks its trigrams fall in. On S3 at 200,000 rows of 600-byte text (10 segments), an absent glob reads 4.5 times fewer bytes (4.64 to 1.04 MB), a rare glob 2.0 times fewer (6.43 to 3.17 MB), and a common glob 1.9 times fewer, with the first-query time level or lower; requests go up by about 1.3 to 1.6 times. The first read of the index is now a fixed 64 KiB (it was up to 1 MiB). Older indexes (`BFTG0001` to `BFTG0003`) read as before until compaction rewrites them. **Downgrade:** a binary older than this one cannot read a segment written by this one (its trigram index is refused), so downgrading needs the pattern attributes' indexes rebuilt.
+- The pattern planner drops impossible branches before it fetches any bitmap: a conjunction with a missing trigram, an empty part of a concatenation, an empty branch of an alternation, and a fuzzy query with too few present trigrams read none of their bitmaps, and a plan that is empty everywhere reads none at all. The answer is the same (checked against about 1,100 randomized patterns); a rare glob or alternation makes 29 to 40 percent fewer requests (83 to 59), and the bytes are level.
+
 ## [0.1.184] - 2026-12-12
 
 ### Changed

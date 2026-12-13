@@ -19,6 +19,15 @@ const MAGIC_SHARED: &[u8; 8] = b"BFTG0002";
 /// which skips the block's own CRC, still verifies every byte it uses. Files of the older forms
 /// are read whole (the block CRC checks them) until compaction rewrites them.
 const MAGIC_CHECKED: &[u8; 8] = b"BFTG0003";
+/// Opens the blocked form, the only one written now (`BFTG0004`): the checked form's CRCs, with
+/// each map's keys in blocks of [`BLOCK_ENTRIES`] and a small fence (each block's first key and
+/// where it sits) up front, so a cold query reads the fence and only the key blocks its trigrams
+/// fall in, not the whole key table. See [`TrigramFile::to_binary`].
+const MAGIC_BLOCKED: &[u8; 8] = b"BFTG0004";
+/// Keys in a block: about 4 KiB of keys and offsets at the usual 16 bytes a trigram.
+const BLOCK_ENTRIES: usize = 256;
+/// Key blocks closer than this are read together.
+const BLOCK_GAP: u64 = 16 << 10;
 /// The builder's form: two maps (trigram to Roaring bitmap), which [`TrigramFile::to_binary`]
 /// writes as the binary layout described there. The JSON a serde round trip of this gives is
 /// the legacy stored form, which [`Trigrams`] still reads. A query never holds one; it holds a
@@ -278,10 +287,153 @@ fn scan_side(bytes: &[u8], at: u64, checked: bool) -> Option<(Keys, u64)> {
             .checked_add(bitmap_start)?,
     ))
 }
+/// One map of the blocked form as the fence has it: its blocks' first keys, where each block and
+/// its first bitmap sit (in the stored block's coordinates), and where the map ends.
+#[derive(Default)]
+struct Fence {
+    n: usize,
+    first_keys: Vec<String>,
+    offs: Vec<u64>,
+    lens: Vec<u32>,
+    starts: Vec<u64>,
+    end: u64,
+}
+impl Fence {
+    /// The block whose range `gram` falls in (the last whose first key is at most `gram`), or
+    /// `None` when `gram` sorts before every key.
+    fn block_for(&self, gram: &str) -> Option<usize> {
+        self.first_keys
+            .partition_point(|k| k.as_str() <= gram)
+            .checked_sub(1)
+    }
+    fn heap_bytes(&self) -> u64 {
+        (self
+            .first_keys
+            .iter()
+            .map(|k| k.capacity() + 24)
+            .sum::<usize>()
+            + 20 * self.offs.capacity()) as u64
+    }
+}
+/// The fence section of the blocked form: the magic, its payload length (u32), the payload, and
+/// a CRC-32 of all of those. Returns its total length from the first twelve bytes.
+fn fence_section_len(head: &[u8]) -> Option<usize> {
+    let len = u32::from_le_bytes(le(head, 8)?) as usize;
+    len.checked_add(16)
+}
+/// Both fences from a whole fence section (CRC checked), and where the section ends. `total` is
+/// the stored block's length. Everything that is laid out after the section is accounted for:
+/// blocks, then the bitmaps, side after side, ending at `total`.
+fn scan_fences(section: &[u8], total: u64) -> Option<[Fence; 2]> {
+    let (body, crc) = section.split_last_chunk::<4>()?;
+    (body.starts_with(MAGIC_BLOCKED)
+        && fence_section_len(body)? == section.len()
+        && crc32fast::hash(body) == u32::from_le_bytes(*crc))
+    .then_some(())?;
+    let payload = body.get(12..)?;
+    let mut at = 0usize;
+    let mut next = section.len() as u64;
+    let mut out = [Fence::default(), Fence::default()];
+    for fence in &mut out {
+        let n = u32::from_le_bytes(le(payload, at)?) as usize;
+        let nb = u32::from_le_bytes(le(payload, at + 4)?) as usize;
+        fence.end = u64::from_le_bytes(le(payload, at + 8)?);
+        at += 16;
+        (nb == n.div_ceil(BLOCK_ENTRIES)).then_some(())?;
+        fence.n = n;
+        for j in 0..nb {
+            let off = u64::from_le_bytes(le(payload, at)?);
+            let len = u32::from_le_bytes(le(payload, at + 8)?);
+            let start = u64::from_le_bytes(le(payload, at + 12)?);
+            let klen = u16::from_le_bytes(le(payload, at + 20)?) as usize;
+            let key = std::str::from_utf8(payload.get(at + 22..at + 22 + klen)?).ok()?;
+            at += 22 + klen;
+            // Blocks follow one another from where the side begins.
+            (off == next && len >= 4).then_some(())?;
+            next = off.checked_add(u64::from(len))?;
+            (fence.first_keys.last().is_none_or(|k| k.as_str() < key)).then_some(())?;
+            (j == 0 || fence.starts.last().is_some_and(|&s| s <= start)).then_some(())?;
+            fence.first_keys.push(key.to_owned());
+            fence.offs.push(off);
+            fence.lens.push(len);
+            fence.starts.push(start);
+        }
+        // The bitmaps start where the last block ends, and the side ends past the last one.
+        if nb > 0 {
+            (fence.starts[0] == next).then_some(())?;
+            (fence.starts.last().is_some_and(|&s| s <= fence.end)).then_some(())?;
+            (fence.starts.iter().all(|&s| s >= next)).then_some(())?;
+        } else {
+            (fence.end == next).then_some(())?;
+        }
+        next = fence.end;
+    }
+    (at == payload.len() && next == total).then_some(out)
+}
+/// One block of the blocked form: the keys of entries `j * BLOCK_ENTRIES` on, with the
+/// bitmaps' spans (offset in the stored block's coordinates, and length). Everything is checked
+/// against the block's CRC and the fence: the count, the first key, the order, that the last
+/// key sorts before the next block's first, and that the bitmap lengths add up to where the
+/// next block's bitmaps start.
+fn parse_block(bytes: &[u8], fence: &Fence, j: usize) -> Option<Keys> {
+    (bytes.len() == *fence.lens.get(j)? as usize).then_some(())?;
+    let (body, crc) = bytes.split_last_chunk::<4>()?;
+    (crc32fast::hash(body) == u32::from_le_bytes(*crc)).then_some(())?;
+    let c = u32::from_le_bytes(le(body, 0)?) as usize;
+    (c == BLOCK_ENTRIES.min(fence.n.checked_sub(j * BLOCK_ENTRIES)?) && c > 0).then_some(())?;
+    let key_ends = 4usize;
+    let lens = key_ends.checked_add(c.checked_mul(4)?)?;
+    let blob = lens.checked_add(c.checked_mul(4)?)?;
+    let text = std::str::from_utf8(body.get(blob..)?).ok()?;
+    let mut out = Keys::default();
+    let (mut key_start, mut bitmap_at) = (0usize, *fence.starts.get(j)?);
+    for i in 0..c {
+        let key_end = u32::from_le_bytes(le(body, key_ends + 4 * i)?) as usize;
+        let len = u32::from_le_bytes(le(body, lens + 4 * i)?);
+        // A stored bitmap of the checked form ends with its CRC, so it is at least four bytes.
+        (len >= 4).then_some(())?;
+        out.push(text.get(key_start..key_end)?, (bitmap_at, len))?;
+        bitmap_at = bitmap_at.checked_add(u64::from(len))?;
+        key_start = key_end;
+    }
+    (key_start == text.len() && out.key(0) == fence.first_keys[j]).then_some(())?;
+    let next_start = fence.starts.get(j + 1).copied().unwrap_or(fence.end);
+    (bitmap_at == next_start).then_some(())?;
+    if let Some(next) = fence.first_keys.get(j + 1) {
+        (out.key(c - 1) < next.as_str()).then_some(())?;
+    }
+    out.shrink();
+    Some(out)
+}
+/// The blocked form read whole: the same keys and spans [`scan_binary`] gives for the others.
+fn scan_blocked(bytes: &[u8]) -> Option<[Keys; 2]> {
+    let head = bytes.get(..12)?;
+    let section = bytes.get(..fence_section_len(head)?)?;
+    let fences = scan_fences(section, bytes.len() as u64)?;
+    let mut sides = [Keys::default(), Keys::default()];
+    for (keys, fence) in sides.iter_mut().zip(&fences) {
+        for j in 0..fence.offs.len() {
+            let from = usize::try_from(fence.offs[j]).ok()?;
+            let block = parse_block(
+                bytes.get(from..from.checked_add(fence.lens[j] as usize)?)?,
+                fence,
+                j,
+            )?;
+            for i in 0..block.ends.len() {
+                keys.push(block.key(i), block.spans[i])?;
+            }
+        }
+        keys.shrink();
+    }
+    Some(sides)
+}
 /// Both maps of the binary form, noting where each bitmap sits without reading any of them.
 /// `None` for anything that is not the exact layout [`TrigramFile::to_binary`] writes: a
 /// wrong length, a key out of order or split inside a character, or offsets that go backwards.
 fn scan_binary(bytes: &[u8]) -> Option<[Keys; 2]> {
+    if bytes.starts_with(MAGIC_BLOCKED) {
+        return scan_blocked(bytes);
+    }
     let checked = bytes.starts_with(MAGIC_CHECKED);
     let mut at = MAGIC.len() as u64;
     let mut side = || -> Option<Keys> {
@@ -423,7 +575,16 @@ enum Origin {
 #[derive(Default)]
 struct Filled {
     bitmaps: HashMap<(Side, usize), Arc<RoaringBitmap>>,
+    /// Key blocks of the blocked form read so far (block `j` of a side holds entries
+    /// `j * BLOCK_ENTRIES` on).
+    blocks: Loaded,
     bytes: u64,
+}
+/// The key blocks a query has, from the cache or just read.
+type Loaded = HashMap<(Side, usize), Arc<Keys>>;
+/// Heap bytes one cached key block holds, with its map slot.
+fn block_bytes(keys: &Keys) -> u64 {
+    keys.heap_bytes() + 96
 }
 /// A segment's trigram index for queries: the keys and where each bitmap sits in the stored
 /// bytes, built by one pass over the file's tables (or its JSON, for a legacy file), and the bitmaps themselves, read and decoded when a
@@ -437,6 +598,9 @@ pub(crate) struct Trigrams {
     /// Whether each stored bitmap has a CRC to check when it is read (`BFTG0003`).
     checked: bool,
     sides: [Keys; 2],
+    /// The fences of the blocked form read cold, whose key blocks are read as queries need them
+    /// (`sides` is then empty); `None` when `sides` holds every key.
+    blocked: Option<[Fence; 2]>,
     origin: Origin,
     /// Heap bytes held whatever has been read: the key tables and a held copy of the JSON.
     base: u64,
@@ -448,17 +612,11 @@ pub(crate) struct Trigrams {
 /// is: what a request is worth in bytes (the same 64 KiB as [`BITMAP_GAP`]: reading that much
 /// that is not wanted costs less than one more request), about 4,000 trigrams a side at 16
 /// bytes each.
-const HEAD_GUESS: u64 = 64 << 10;
-/// What a cold open asks for of the start of a `size`-byte file in its first read. A header is
-/// about 16 bytes a trigram: the first side's was 1.4 percent of a 19 MB file of 600-byte
-/// passages (264 KB, with the second side's 412 KB), and the second side's 4 percent of a
-/// 450 KB file of 25-byte names (18.5 KB, the first side being empty). A thirty-second of the
-/// file, between the floor and 1 MiB, holds the first header of the large files, where a second
-/// read costs the most, and costs the small ones their floor. A header that is longer costs one
-/// more read, of exactly the rest.
-pub(crate) fn head_guess(size: u64) -> u64 {
-    (size / 32).clamp(HEAD_GUESS, 1 << 20)
-}
+///
+/// The blocked form's fences (about 25 bytes a 256 trigrams: 3 KB of a 20,000-row segment's
+/// 19 MB) are well inside it, so a cold query reads no more of the head. A file of the checked
+/// form (`BFTG0003`) reads its first header in a second read, of exactly the rest.
+pub(crate) const HEAD_GUESS: u64 = 64 << 10;
 /// Bitmaps closer than this are read together (the gap is fetched and dropped), and a merged
 /// read stays within [`BITMAP_MAX`]: the vector scans' rules (64 KiB, and 2 MiB for vectors).
 const BITMAP_GAP: u64 = 64 << 10;
@@ -532,6 +690,7 @@ impl Trigrams {
         if bytes.starts_with(MAGIC)
             || bytes.starts_with(MAGIC_SHARED)
             || bytes.starts_with(MAGIC_CHECKED)
+            || bytes.starts_with(MAGIC_BLOCKED)
         {
             let sides = scan_binary(bytes).ok_or_else(crate::segment::corrupt)?;
             let (origin, held) = match object {
@@ -542,8 +701,9 @@ impl Trigrams {
             return Ok(Self {
                 binary: true,
                 shared: !bytes.starts_with(MAGIC),
-                checked: bytes.starts_with(MAGIC_CHECKED),
+                checked: bytes.starts_with(MAGIC_CHECKED) || bytes.starts_with(MAGIC_BLOCKED),
                 sides,
+                blocked: None,
                 origin,
                 base,
                 filled: Mutex::default(),
@@ -580,6 +740,7 @@ impl Trigrams {
             shared: false,
             checked: false,
             sides,
+            blocked: None,
             origin,
             base,
             filled: Mutex::default(),
@@ -587,7 +748,7 @@ impl Trigrams {
         })
     }
     /// Open a binary index in a stored file without reading its bitmaps, or most of its bytes:
-    /// `head` is the block's first bytes (a guess of [`head_guess`], or all of the block when
+    /// `head` is the block's first bytes (a guess of [`HEAD_GUESS`], or all of the block when
     /// that is shorter), and each side's header is read from where the one before it ends (its
     /// first bitmap-end table says where), so a cold open reads the two headers (the keys and
     /// where each bitmap sits, about 16 bytes a trigram) and never the bitmaps. A query then
@@ -603,6 +764,11 @@ impl Trigrams {
         len: u64,
         head: Bytes,
     ) -> Result<Option<Self>, ApiError> {
+        if head.starts_with(MAGIC_BLOCKED) {
+            return Self::open_fenced(file, reader, base, len, head)
+                .await
+                .map(Some);
+        }
         if !head.starts_with(MAGIC_CHECKED) {
             return Ok(None);
         }
@@ -638,6 +804,7 @@ impl Trigrams {
             shared: true,
             checked: true,
             sides,
+            blocked: None,
             origin: Origin::Object {
                 file: file.clone(),
                 base,
@@ -646,6 +813,48 @@ impl Trigrams {
             filled: Mutex::default(),
             charge: OnceLock::new(),
         }))
+    }
+    /// Opens the blocked form: the fences are the start of the block, in the first read (a
+    /// longer section costs one more read, of exactly the rest). No key block is read until a
+    /// query asks for one.
+    async fn open_fenced(
+        file: &bf_wal::SegmentFile,
+        reader: &crate::segment::ObjectReader,
+        base: u64,
+        len: u64,
+        head: Bytes,
+    ) -> Result<Self, ApiError> {
+        let want = fence_section_len(&head).ok_or_else(crate::segment::corrupt)? as u64;
+        if want > len {
+            return Err(crate::segment::corrupt());
+        }
+        let section = if head.len() as u64 >= want {
+            head.slice(..want as usize)
+        } else {
+            reader
+                .read_exact(base..base + want)
+                .await
+                .map_err(crate::segment::index_error)?
+        };
+        let fences = crate::ann_dir::on_worker(async move {
+            scan_fences(&section, len).ok_or_else(crate::segment::corrupt)
+        })
+        .await?;
+        let base_bytes = fences.iter().map(Fence::heap_bytes).sum::<u64>();
+        Ok(Self {
+            binary: true,
+            shared: true,
+            checked: true,
+            sides: [Keys::default(), Keys::default()],
+            blocked: Some(fences),
+            origin: Origin::Object {
+                file: file.clone(),
+                base,
+            },
+            base: base_bytes,
+            filled: Mutex::default(),
+            charge: OnceLock::new(),
+        })
     }
     /// Ask `charge` to accept the new resident size before bitmaps are added. When it refuses
     /// (the total cannot fit the cache), the bitmaps are used for that query and not kept, so
@@ -663,6 +872,7 @@ impl Trigrams {
         &self,
         store: &bf_storage::Storage,
         wanted: &[(Side, usize)],
+        loaded: &Loaded,
     ) -> Result<HashMap<(Side, usize), Arc<RoaringBitmap>>, ApiError> {
         let mut got = HashMap::new();
         let mut missing = Vec::new();
@@ -680,10 +890,13 @@ impl Trigrams {
         if missing.is_empty() {
             return Ok(got);
         }
-        let spans: Vec<(u64, u32)> = missing
+        let spans = missing
             .iter()
-            .map(|&(side, i)| self.sides[side as usize].spans[i])
-            .collect();
+            .map(|&(side, i)| {
+                self.span(side, i, loaded)
+                    .ok_or_else(crate::segment::corrupt)
+            })
+            .collect::<Result<Vec<(u64, u32)>, _>>()?;
         let texts: Vec<Bytes> = match &self.origin {
             Origin::Resident(bytes) => spans
                 .iter()
@@ -770,20 +983,129 @@ impl Trigrams {
     /// have it: a text window of lowercase ASCII is the same window after lowercasing
     /// (lowercasing is per character for ASCII, and an expanding `İ` only inserts characters
     /// between windows), so the folded postings hold every such row.
-    fn locate(&self, side: Side, gram: &str) -> Option<Located> {
+    fn locate(&self, side: Side, gram: &str, loaded: &Loaded) -> Option<Located> {
         if self.shared && side == Side::Sensitive && plain(gram) {
-            let i = self.sides[Side::Folded as usize].find(gram)?;
+            let i = self.find(Side::Folded, gram, loaded)?;
             return Some(Located {
                 keep: (Side::Folded, i),
-                less: self.sides[Side::Sensitive as usize]
-                    .find(gram)
+                less: self
+                    .find(Side::Sensitive, gram, loaded)
                     .map(|j| (Side::Sensitive, j)),
             });
         }
         Some(Located {
-            keep: (side, self.sides[side as usize].find(gram)?),
+            keep: (side, self.find(side, gram, loaded)?),
             less: None,
         })
+    }
+    /// The index of `gram` among `side`'s keys, from the key block it falls in when the keys are
+    /// blocked (the block must be in `loaded`).
+    fn find(&self, side: Side, gram: &str, loaded: &Loaded) -> Option<usize> {
+        match &self.blocked {
+            None => self.sides[side as usize].find(gram),
+            Some(fences) => {
+                let j = fences[side as usize].block_for(gram)?;
+                let keys = loaded.get(&(side, j))?;
+                Some(j * BLOCK_ENTRIES + keys.find(gram)?)
+            }
+        }
+    }
+    /// Where key `i` of `side`'s bitmap sits.
+    fn span(&self, side: Side, i: usize, loaded: &Loaded) -> Option<(u64, u32)> {
+        match &self.blocked {
+            None => self.sides[side as usize].spans.get(i).copied(),
+            Some(_) => {
+                let j = i / BLOCK_ENTRIES;
+                loaded
+                    .get(&(side, j))?
+                    .spans
+                    .get(i - j * BLOCK_ENTRIES)
+                    .copied()
+            }
+        }
+    }
+    /// The key blocks `grams` fall in, from the cache or one batch of ranged reads (each block
+    /// checked against its CRC and the fence). A cache the charge refuses holds none, and the
+    /// query keeps what it read.
+    async fn load_blocks(
+        &self,
+        store: &bf_storage::Storage,
+        grams: &[(Side, String)],
+    ) -> Result<Loaded, ApiError> {
+        let Some(fences) = &self.blocked else {
+            return Ok(Loaded::new());
+        };
+        let mut needs = Vec::new();
+        for (side, gram) in grams {
+            // The shared form reads a plain trigram in the first map from the folded one too.
+            let both = self.shared && *side == Side::Sensitive && plain(gram);
+            for s in [Some(*side), both.then_some(Side::Folded)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(j) = fences[s as usize].block_for(gram) {
+                    needs.push((s, j));
+                }
+            }
+        }
+        needs.sort_unstable_by_key(|&(side, j)| (side as u8, j));
+        needs.dedup();
+        let mut loaded = Loaded::new();
+        let mut missing = Vec::new();
+        {
+            let filled = self.filled.lock().expect("trigram lock");
+            for &need in &needs {
+                match filled.blocks.get(&need) {
+                    Some(keys) => {
+                        loaded.insert(need, keys.clone());
+                    }
+                    None => missing.push(need),
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(loaded);
+        }
+        let Origin::Object { file, base } = &self.origin else {
+            return Err(crate::segment::corrupt());
+        };
+        let ranges = missing
+            .iter()
+            .map(|&(side, j)| {
+                let f = &fences[side as usize];
+                base + f.offs[j]..base + f.offs[j] + u64::from(f.lens[j])
+            })
+            .collect();
+        let texts = crate::segment::ObjectReader::new(store, file)
+            .read_batch_exact(ranges, BLOCK_GAP, BITMAP_MAX)
+            .await
+            .map_err(crate::segment::index_error)?;
+        let mut added = Vec::with_capacity(missing.len());
+        for (&(side, j), text) in missing.iter().zip(&texts) {
+            let keys =
+                parse_block(text, &fences[side as usize], j).ok_or_else(crate::segment::corrupt)?;
+            added.push(((side, j), Arc::new(keys)));
+        }
+        let mut filled = self.filled.lock().expect("trigram lock");
+        let fresh: u64 = added
+            .iter()
+            .filter(|(k, _)| !filled.blocks.contains_key(k))
+            .map(|(_, keys)| block_bytes(keys))
+            .sum();
+        let keep = match self.charge.get() {
+            Some(charge) if fresh > 0 => charge(self.base + filled.bytes + fresh),
+            _ => true,
+        };
+        for (need, keys) in added {
+            if keep {
+                filled.blocks.entry(need).or_insert_with(|| keys.clone());
+            }
+            loaded.insert(need, keys);
+        }
+        if keep {
+            filled.bytes += fresh;
+        }
+        Ok(loaded)
     }
     pub async fn candidates(
         &self,
@@ -791,32 +1113,61 @@ impl Trigrams {
         f: &Filter,
         live: &RoaringBitmap,
     ) -> Result<RoaringBitmap, ApiError> {
-        // The keys a query asks for do not depend on what the bitmaps hold, so one pass with no
-        // bitmaps lists them, and the next has them all.
-        let mut wanted = Vec::new();
-        self.compute(f, live, &mut |side, gram| {
-            if let Some(at) = self.locate(side, gram) {
-                wanted.push(at.keep);
-                wanted.extend(at.less);
-            }
-            None
-        })?;
+        // A blocked index first reads the key blocks the query's trigrams fall in: a listing
+        // pass stands every trigram in as present and records which it asks for.
+        let everyone = Arc::new(live.clone());
+        let loaded = if self.blocked.is_some() {
+            let none = Loaded::new();
+            let mut list = Plan {
+                file: self,
+                loaded: &none,
+                full: Some(everyone.clone()),
+                wanted: Vec::new(),
+                got: None,
+                asked: Some(Vec::new()),
+            };
+            self.compute(f, live, &mut list)?;
+            self.load_blocks(store, &list.asked.unwrap_or_default())
+                .await?
+        } else {
+            Loaded::new()
+        };
+        // Planning pass: every key that is present stands in with all of `live`, so the AND/OR
+        // tree is evaluated against key presence alone. A conjunction with a missing key is
+        // empty, so its other keys are dropped from the list (the planner rewinds them), and
+        // only the bitmaps of surviving branches are read. The planning result is a superset
+        // of the real one, so a dropped branch is empty in the real pass too.
+        let mut plan = Plan {
+            file: self,
+            loaded: &loaded,
+            full: Some(everyone),
+            wanted: Vec::new(),
+            got: None,
+            asked: None,
+        };
+        let planned = self.compute(f, live, &mut plan)?;
+        let mut wanted = plan.wanted;
+        if planned.is_empty() {
+            return Ok(planned);
+        }
         wanted.sort_unstable_by_key(|&(side, i)| (side as u8, i));
         wanted.dedup();
-        let got = self.resolve(store, &wanted).await?;
-        self.compute(f, live, &mut |side, gram| {
-            let at = self.locate(side, gram)?;
-            Some(Posting {
-                keep: got.get(&at.keep)?.clone(),
-                less: at.less.and_then(|less| got.get(&less).cloned()),
-            })
-        })
+        let got = self.resolve(store, &wanted, &loaded).await?;
+        let mut real = Plan {
+            file: self,
+            loaded: &loaded,
+            full: None,
+            wanted: Vec::new(),
+            got: Some(got),
+            asked: None,
+        };
+        self.compute(f, live, &mut real)
     }
     fn compute(
         &self,
         f: &Filter,
         live: &RoaringBitmap,
-        postings: &mut Postings,
+        postings: &mut Plan,
     ) -> Result<RoaringBitmap, ApiError> {
         let Filter::Compare {
             op, value, params, ..
@@ -863,12 +1214,20 @@ impl Trigrams {
             return Ok(live.clone());
         }
         let mut counts = BTreeMap::<u32, usize>::new();
+        let mark = postings.mark();
+        let mut present = 0;
         for gram in grams {
-            if let Some(rows) = postings(side, &gram) {
+            if let Some(rows) = postings.get(side, &gram) {
+                present += 1;
                 for row in rows.within(live) {
                     *counts.entry(row).or_default() += 1;
                 }
             }
+        }
+        if present < required {
+            // A row needs `required` of the grams, and fewer keys exist: nothing can match.
+            postings.rewind(mark);
+            return Ok(RoaringBitmap::new());
         }
         Ok(counts
             .into_iter()
@@ -876,8 +1235,51 @@ impl Trigrams {
             .collect())
     }
 }
-/// Looks up a trigram's bitmap in one of the two maps.
-type Postings<'a> = dyn FnMut(Side, &str) -> Option<Posting> + 'a;
+/// How a query looks up trigrams: in the planning pass (`full` set) a present key is every live
+/// row and the keys looked up are listed in `wanted`; in the real pass (`got` set) a key is its
+/// bitmap as read.
+struct Plan<'a> {
+    file: &'a Trigrams,
+    loaded: &'a Loaded,
+    /// In a listing pass, the trigrams asked for (every trigram is then present).
+    asked: Option<Vec<(Side, String)>>,
+    full: Option<Arc<RoaringBitmap>>,
+    wanted: Vec<(Side, usize)>,
+    got: Option<HashMap<(Side, usize), Arc<RoaringBitmap>>>,
+}
+impl Plan<'_> {
+    fn get(&mut self, side: Side, gram: &str) -> Option<Posting> {
+        if let Some(asked) = &mut self.asked {
+            asked.push((side, gram.to_owned()));
+            return Some(Posting {
+                keep: self.full.clone()?,
+                less: None,
+            });
+        }
+        let at = self.file.locate(side, gram, self.loaded)?;
+        if let Some(full) = &self.full {
+            self.wanted.push(at.keep);
+            self.wanted.extend(at.less);
+            return Some(Posting {
+                keep: full.clone(),
+                less: None,
+            });
+        }
+        let got = self.got.as_ref()?;
+        Some(Posting {
+            keep: got.get(&at.keep)?.clone(),
+            less: at.less.and_then(|less| got.get(&less).cloned()),
+        })
+    }
+    /// A point to rewind to: the keys listed so far.
+    fn mark(&self) -> usize {
+        self.wanted.len()
+    }
+    /// Drops the keys listed since `mark`, for a branch found empty.
+    fn rewind(&mut self, mark: usize) {
+        self.wanted.truncate(mark);
+    }
+}
 /// One trigram's rows: those of `keep`, less those of `less`. Applied to the rows a query still
 /// holds, which are fewer than the postings, so the difference is never built.
 struct Posting {
@@ -917,7 +1319,126 @@ impl TrigramFile {
     /// All integers are little-endian. A key is found by binary search over the end offsets, and
     /// a bitmap is one range of the file.
     pub fn to_binary(&self) -> Result<Vec<u8>, ApiError> {
+        self.write_blocked()
+    }
+    /// The checked form (`BFTG0003`), for tests of the reader.
+    #[cfg(test)]
+    fn to_binary_v3(&self) -> Result<Vec<u8>, ApiError> {
         self.write(MAGIC_CHECKED)
+    }
+    /// The blocked form, `BFTG0004`:
+    /// - the magic, the length of the fence payload (u32), the payload, and a CRC-32 of all of
+    ///   those, so the fence is read and checked at once, and sits at the start of the block;
+    /// - the payload, for each map in turn: the number of keys (u32), the number of key blocks
+    ///   (u32), and the offset where the map ends (u64); then for each block its offset (u64),
+    ///   length (u32), the offset of its first bitmap (u64), and its first key (a u16 length, then
+    ///   the bytes);
+    /// - then each map's blocks, back to back, and its bitmaps. A block holds
+    ///   [`BLOCK_ENTRIES`] keys (the last holds the rest): the count (u32), the end of each key in
+    ///   the key blob (u32 each), the length of each bitmap (u32 each, the CRC included), the key
+    ///   blob, and a CRC-32 of all of those;
+    /// - the bitmaps are the checked form's: Roaring's portable serialization, each followed by
+    ///   its own CRC-32, back to back in key order.
+    ///
+    /// All integers are little-endian. A key is found by binary search of the fence and then of
+    /// one block, and a bitmap is one range of the file.
+    fn write_blocked(&self) -> Result<Vec<u8>, ApiError> {
+        struct Built {
+            n: usize,
+            blocks: Vec<Vec<u8>>,
+            firsts: Vec<String>,
+            starts: Vec<u64>,
+            bitmaps: Vec<u8>,
+        }
+        let mut built = Vec::with_capacity(2);
+        for map in [&self.sensitive, &self.folded] {
+            let mut side = Built {
+                n: map.len(),
+                blocks: vec![],
+                firsts: vec![],
+                starts: vec![],
+                bitmaps: vec![],
+            };
+            let entries: Vec<_> = map.iter().collect();
+            for chunk in entries.chunks(BLOCK_ENTRIES) {
+                side.firsts.push(chunk[0].0.clone());
+                side.starts.push(side.bitmaps.len() as u64);
+                let mut block = Vec::new();
+                block.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                let mut end = 0u32;
+                for (key, _) in chunk {
+                    end += key.len() as u32;
+                    block.extend_from_slice(&end.to_le_bytes());
+                }
+                for (_, bitmap) in chunk {
+                    let from = side.bitmaps.len();
+                    bitmap
+                        .serialize_into(&mut side.bitmaps)
+                        .map_err(crate::segment::index_error)?;
+                    let crc = crc32fast::hash(&side.bitmaps[from..]);
+                    side.bitmaps.extend_from_slice(&crc.to_le_bytes());
+                    block.extend_from_slice(&((side.bitmaps.len() - from) as u32).to_le_bytes());
+                }
+                for (key, _) in chunk {
+                    block.extend_from_slice(key.as_bytes());
+                }
+                let crc = crc32fast::hash(&block);
+                block.extend_from_slice(&crc.to_le_bytes());
+                side.blocks.push(block);
+            }
+            built.push(side);
+        }
+        let payload: usize = built
+            .iter()
+            .map(|b| 16 + b.firsts.iter().map(|k| 22 + k.len()).sum::<usize>())
+            .sum();
+        let section = MAGIC_BLOCKED.len() + 4 + payload + 4;
+        let mut out = Vec::with_capacity(
+            section
+                + built
+                    .iter()
+                    .map(|b| b.bitmaps.len() + b.blocks.iter().map(Vec::len).sum::<usize>())
+                    .sum::<usize>(),
+        );
+        out.extend_from_slice(MAGIC_BLOCKED);
+        out.extend_from_slice(&(payload as u32).to_le_bytes());
+        let mut at = section as u64;
+        for side in &built {
+            let blocks_len: u64 = side.blocks.iter().map(|b| b.len() as u64).sum();
+            let bitmaps_at = at + blocks_len;
+            let end = bitmaps_at + side.bitmaps.len() as u64;
+            out.extend_from_slice(
+                &u32::try_from(side.n)
+                    .map_err(crate::segment::index_error)?
+                    .to_le_bytes(),
+            );
+            out.extend_from_slice(&(side.blocks.len() as u32).to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+            let mut off = at;
+            for (j, block) in side.blocks.iter().enumerate() {
+                out.extend_from_slice(&off.to_le_bytes());
+                out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(bitmaps_at + side.starts[j]).to_le_bytes());
+                let key = &side.firsts[j];
+                out.extend_from_slice(
+                    &u16::try_from(key.len())
+                        .map_err(crate::segment::index_error)?
+                        .to_le_bytes(),
+                );
+                out.extend_from_slice(key.as_bytes());
+                off += block.len() as u64;
+            }
+            at = end;
+        }
+        let crc = crc32fast::hash(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        for side in &built {
+            for block in &side.blocks {
+                out.extend_from_slice(block);
+            }
+            out.extend_from_slice(&side.bitmaps);
+        }
+        Ok(out)
     }
     /// The shared form without CRCs, for tests of the reader.
     #[cfg(test)]
@@ -929,6 +1450,7 @@ impl TrigramFile {
     fn to_binary_v1(&self) -> Result<Vec<u8>, ApiError> {
         self.write(MAGIC)
     }
+    #[cfg(test)]
     fn write(&self, magic: &[u8; 8]) -> Result<Vec<u8>, ApiError> {
         let size: usize = [&self.sensitive, &self.folded]
             .iter()
@@ -1126,28 +1648,58 @@ pub(crate) fn ready(
 // candidate is verified with the original regex/glob matcher before returning.
 fn regex_candidates(
     hir: &regex_syntax::hir::Hir,
-    postings: &mut Postings,
+    postings: &mut Plan,
+    live: &RoaringBitmap,
+) -> RoaringBitmap {
+    // A branch that comes out empty needs none of the keys it listed.
+    let mark = postings.mark();
+    let rows = regex_branch(hir, postings, live);
+    if rows.is_empty() {
+        postings.rewind(mark);
+    }
+    rows
+}
+fn regex_branch(
+    hir: &regex_syntax::hir::Hir,
+    postings: &mut Plan,
     live: &RoaringBitmap,
 ) -> RoaringBitmap {
     use regex_syntax::hir::HirKind;
+    if live.is_empty() {
+        return RoaringBitmap::new();
+    }
     if let Some(strings) = exact_strings(hir) {
         let mut out = RoaringBitmap::new();
         for text in strings {
             let mut rows = live.clone();
+            let mark = postings.mark();
             for gram in grams(&text) {
-                match postings(Side::Sensitive, &gram) {
+                match postings.get(Side::Sensitive, &gram) {
                     Some(posting) => posting.narrow(&mut rows),
                     None => rows.clear(),
                 }
+                if rows.is_empty() {
+                    break;
+                }
+            }
+            if rows.is_empty() {
+                postings.rewind(mark);
             }
             out |= rows;
         }
         return out;
     }
     match hir.kind() {
-        HirKind::Concat(xs) => xs
-            .iter()
-            .fold(live.clone(), |rows, x| regex_candidates(x, postings, &rows)),
+        HirKind::Concat(xs) => {
+            let mut rows = live.clone();
+            for x in xs {
+                rows = regex_candidates(x, postings, &rows);
+                if rows.is_empty() {
+                    break;
+                }
+            }
+            rows
+        }
         HirKind::Alternation(xs) => xs.iter().fold(RoaringBitmap::new(), |rows, x| {
             rows | regex_candidates(x, postings, live)
         }),
@@ -1687,7 +2239,7 @@ mod tests {
         let (v1, v2, v3) = (
             full.to_binary_v1().unwrap(),
             shared_file.to_binary_v2().unwrap(),
-            shared_file.to_binary().unwrap(),
+            shared_file.to_binary_v3().unwrap(),
         );
         assert!(v2.starts_with(MAGIC_SHARED) && v2.len() < v1.len());
         assert!(v3.starts_with(MAGIC_CHECKED) && v3.len() > v2.len());
@@ -1842,8 +2394,12 @@ mod tests {
                 .await
                 .unwrap();
             let open_bytes: u64 = stats.snapshot().iter().map(|m| m.bytes).sum();
-            assert!(cold.sides[0].ends.len() == whole.sides[0].ends.len());
-            assert!(cold.sides[1].ends.len() == whole.sides[1].ends.len());
+            let fences = cold
+                .blocked
+                .as_ref()
+                .expect("a cold open of the blocked form");
+            assert!(fences[0].n == whole.sides[0].ends.len());
+            assert!(fences[1].n == whole.sides[1].ends.len());
             let big = file.size > 4 * (open_bytes.max(1));
             // Shape 2 has about 150,000 distinct trigrams: its headers are most of the file.
             assert!(
@@ -1902,6 +2458,111 @@ mod tests {
         let rows = cold.candidates(&store, &f, &live).await.unwrap();
         assert_eq!(rows.iter().collect::<Vec<_>>(), [0, 1]);
     }
+    /// Dropping impossible branches before the bitmaps are read changes no answer: every
+    /// randomized pattern (alternation, classes, optional groups, IGlob, NotGlob, fuzzy) gives
+    /// what a plan that reads every key's bitmap gives, and reads no more keys.
+    #[tokio::test]
+    async fn pruned_plan_answers_as_the_unpruned_plan_does() {
+        let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
+            url: "memory://".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let alphabet: Vec<char> = "abcdefgh -".chars().collect();
+        let texts: Vec<String> = (0..2000)
+            .map(|_| (0..24).map(|_| alphabet[next(alphabet.len())]).collect())
+            .collect();
+        let bytes = TrigramFile::build(&docs_of(texts.iter().cloned()), "s")
+            .to_binary()
+            .unwrap();
+        let file = Trigrams::open(&bytes, None).unwrap();
+        let live: RoaringBitmap = (0..2000u32).collect();
+        let mut all = vec![];
+        for (s, keys) in file.sides.iter().enumerate() {
+            let side = if s == 1 {
+                Side::Folded
+            } else {
+                Side::Sensitive
+            };
+            all.extend((0..keys.ends.len()).map(|i| (side, i)));
+        }
+        let got = file.resolve(&store, &all, &Loaded::new()).await.unwrap();
+        let alien = ["zzz", "qqq", "xyz"];
+        let mut pieces = vec![];
+        for _ in 0..60 {
+            let t = &texts[next(texts.len())];
+            let from = next(18);
+            pieces.push(t[from..from + 3 + next(3)].to_string());
+        }
+        let mut patterns = vec![];
+        for i in 0..pieces.len() {
+            let (a, b) = (&pieces[i], &pieces[(i * 7 + 3) % pieces.len()]);
+            let z = alien[next(alien.len())];
+            for p in [
+                ("Glob", format!("*{a}*")),
+                ("Glob", format!("*{a}*{z}*")),
+                ("Glob", format!("*{z}*{a}*")),
+                ("IGlob", format!("*{}*", a.to_uppercase())),
+                ("IGlob", format!("*{}*{z}*", a.to_uppercase())),
+                ("NotGlob", format!("*{a}*{z}*")),
+                ("NotIGlob", format!("*{}*", a.to_uppercase())),
+                ("Regex", format!("({a}|{b}|{z})")),
+                ("Regex", format!("({a}{z}|{b})")),
+                ("Regex", format!("({a}|{z}){b}")),
+                ("Regex", format!("{a}[a-c]{b}")),
+                ("Regex", format!("{a}(x{z})?{b}")),
+                ("Regex", format!("{a}.*({z}|{b}).*{a}")),
+                ("Regex", format!("({a}.*{z})|({b}.*{a})")),
+                ("Regex", format!("(?i){a}[a-d]+{z}")),
+                ("Regex", format!("^{z}|{a}$")),
+                ("Regex", format!("({z}|{a})+{b}")),
+            ] {
+                patterns.push(json!(["s", p.0, p.1]));
+            }
+            for sensitive in [true, false] {
+                patterns.push(json!(["s", "Fuzzy", a, {"max_edit_distance":[{"min_query_chars":6,"distance":1}],"case_sensitive":sensitive}]));
+            }
+        }
+        let mut fewer = 0;
+        for p in patterns {
+            let Ok(f) = Filter::parse(p.clone()) else {
+                continue;
+            };
+            let pruned = file.candidates(&store, &f, &live).await.unwrap();
+            let none = Loaded::new();
+            let mut full = Plan {
+                asked: None,
+                loaded: &none,
+                file: &file,
+                full: None,
+                wanted: vec![],
+                got: Some(got.clone()),
+            };
+            let unpruned = file.compute(&f, &live, &mut full).unwrap();
+            assert!(pruned == unpruned, "{p}");
+            let mut plan = Plan {
+                asked: None,
+                loaded: &none,
+                file: &file,
+                full: Some(Arc::new(live.clone())),
+                wanted: vec![],
+                got: None,
+            };
+            file.compute(&f, &live, &mut plan).unwrap();
+            if plan.wanted.len() < all.len() {
+                fewer += 1;
+            }
+        }
+        assert!(fewer > 0);
+    }
     /// A 3,000-row text index in a stored file big enough for the ranged read.
     async fn ranged_fixture() -> (bf_storage::Storage, Vec<String>, TrigramFile) {
         let store = bf_storage::Storage::open(&bf_storage::StorageConfig {
@@ -1953,7 +2614,7 @@ mod tests {
     #[tokio::test]
     async fn ranged_read_refuses_damage_it_reads() {
         let (store, _, file) = ranged_fixture().await;
-        let bytes = file.to_binary().unwrap();
+        let bytes = file.to_binary_v3().unwrap();
         let whole = Trigrams::open(&bytes, None).unwrap();
         let gram = "abc";
         let (read, good) = cold_answer(&store, "good", &bytes, gram).await.unwrap();
@@ -2006,6 +2667,73 @@ mod tests {
             assert!(got.is_err(), "{name}: a damaged byte gave an answer");
         }
     }
+    /// The blocked form: damage anywhere a cold query reads (the fence, the key block of the
+    /// trigram, and its bitmap) is an error, and a flip in any byte of a small file is refused.
+    #[tokio::test]
+    async fn blocked_form_refuses_damage_it_reads() {
+        let (store, _, file) = ranged_fixture().await;
+        let bytes = file.to_binary().unwrap();
+        let whole = Trigrams::open(&bytes, None).unwrap();
+        let gram = "abc";
+        let (read, good) = cold_answer(&store, "b-good", &bytes, gram).await.unwrap();
+        assert!(
+            read < bytes.len() as u64 / 4,
+            "reads {read} of {}",
+            bytes.len()
+        );
+        assert!(!good.is_empty());
+        let section = fence_section_len(&bytes).unwrap();
+        let fences = scan_fences(&bytes[..section], bytes.len() as u64).unwrap();
+        let (j, i) = (
+            fences[1].block_for(gram).unwrap(),
+            whole.sides[1].find(gram).unwrap(),
+        );
+        let block = fences[1].offs[j] as usize;
+        let block_len = fences[1].lens[j] as usize;
+        let (body, body_len) = whole.sides[1].spans[i];
+        let cases: Vec<(&str, usize, u8)> = vec![
+            ("fence byte", 14, 0x01),
+            ("fence crc", section - 1, 0x01),
+            ("magic", 7, 0x02),
+            ("block count", block, 0x01),
+            ("block key byte", block + block_len - 6, 0x01),
+            ("block crc", block + block_len - 1, 0x01),
+            (
+                "bitmap body",
+                (body + u64::from(body_len)) as usize - 5,
+                0x01,
+            ),
+            (
+                "bitmap crc",
+                (body + u64::from(body_len)) as usize - 1,
+                0x01,
+            ),
+        ];
+        for (name, at, flip) in cases {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= flip;
+            let got = cold_answer(&store, &format!("b-{name}"), &damaged, gram).await;
+            assert!(got.is_err(), "{name}: a damaged byte gave an answer");
+        }
+        // Every byte of a small file, flipped, is refused whole.
+        let small = TrigramFile::build(
+            &docs_of(["alpha beta", "gamma alpha"].map(String::from).into_iter()),
+            "s",
+        )
+        .to_binary()
+        .unwrap();
+        for at in 0..small.len() {
+            for flip in [0x01u8, 0x80] {
+                let mut damaged = small.clone();
+                damaged[at] ^= flip;
+                let refused = match Trigrams::open(&damaged, None) {
+                    Err(_) => true,
+                    Ok(t) => t.entries().is_err(),
+                };
+                assert!(refused, "byte {at} flipped by {flip:#x} was accepted");
+            }
+        }
+    }
     /// Files of the older forms (`BFTG0001` and `BFTG0002`) are read whole, so the block's CRC
     /// checks them, and answer as the checked form does.
     #[tokio::test]
@@ -2014,8 +2742,16 @@ mod tests {
         let docs = docs_of(texts.iter().cloned());
         let v1 = TrigramFile::build_full(&docs, "s").to_binary_v1().unwrap();
         let v2 = file.to_binary_v2().unwrap();
-        let v3 = file.to_binary().unwrap();
+        let v3 = file.to_binary_v3().unwrap();
+        let v4 = file.to_binary().unwrap();
         for (k, gram) in ["abc", "0 -", "zzz", "l0l"].into_iter().enumerate() {
+            let (r4, a4) = cold_answer(&store, &format!("v4-{k}"), &v4, gram)
+                .await
+                .unwrap();
+            assert!(
+                r4 < v4.len() as u64 / 2,
+                "{gram}: blocked form reads ranged"
+            );
             let (r3, a3) = cold_answer(&store, &format!("v3-{k}"), &v3, gram)
                 .await
                 .unwrap();
@@ -2025,7 +2761,10 @@ mod tests {
             let (r1, a1) = cold_answer(&store, &format!("v1-{k}"), &v1, gram)
                 .await
                 .unwrap();
-            assert!(a1 == a3 && a2 == a3, "{gram}: forms answer differently");
+            assert!(
+                a1 == a3 && a2 == a3 && a4 == a3,
+                "{gram}: forms answer differently"
+            );
             assert!(
                 r3 < v3.len() as u64 / 2,
                 "{gram}: checked form reads ranged"
@@ -2299,7 +3038,10 @@ mod tests {
                         (0..keys.ends.len()).map(move |i| (side, i))
                     })
                     .collect();
-                drop(rt.block_on(index.resolve(&store, &all)).unwrap());
+                drop(
+                    rt.block_on(index.resolve(&store, &all, &Loaded::new()))
+                        .unwrap(),
+                );
                 let held = net() - before;
                 // The allocator rounds the copy of the JSON a large block up (to a quarter step
                 // of a power of two), which no query-time index has: count what it really took.

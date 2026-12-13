@@ -39264,6 +39264,51 @@ Bytes are level with TR1 (within 1 percent for the rare and case-insensitive pat
 
 **TR1b tests.** `ranged_read_refuses_damage_it_reads` flips a key byte (valid and ordered), a key end, a bitmap end, a bitmap's body, its CRC, the header CRC, a count, and the magic in a stored file read through the ranged path: each is an error. `checked_form_refuses_every_byte_flip` flips every byte of a small file three ways: none is accepted. `older_forms_read_whole_and_answer_the_same` checks `BFTG0001` and `BFTG0002` files take the whole-file read (reading at least the file), answer as the checked form does, and refuse a damaged block. `ranged_open_without_metadata_len_and_concurrently` opens one file with a missing `metadata_len` and twice at once.
 
+## Round TR2: a cold pattern query reads the trigram index's key blocks it needs, not the key tables (ships; `BFTG0004`; 200,000 rows of text: an absent glob reads 4.5 times fewer bytes, a rare glob 2.0 times fewer)
+
+**Item 1: drop impossible branches before any bitmap is fetched (no format change).** The planner used to list every trigram it found, so a conjunction with one missing trigram still fetched the bitmaps of the others. It now runs the AND/OR tree against key presence first (a present key stands in for every live row) and rewinds the keys of any branch that comes out empty: a conjunction with a missing key, a concatenation with an empty part, an alternation's empty branch, and a fuzzy query with fewer present trigrams than it needs. A plan that is empty everywhere reads no bitmap. It is exact by construction (the planning result is a superset of the real one, so a dropped branch is empty in the real pass too), and `pruned_plan_answers_as_the_unpruned_plan_does` checks about 1,100 randomized patterns (glob, IGlob, NotGlob, NotIGlob, regex alternation, character classes, optional groups, repetition, anchors, fuzzy in both case modes) against a plan that reads every key's bitmap.
+
+Measured on S3 at 200,000 rows (10 segments, `--text`, a rare word the docs do not contain in the first 2 segments, 6 cold runs each, medians; same v4 files, with the pruning turned off in the baseline):
+
+| Pattern | Bytes off / on | Requests off / on | First query median, min (off / on) |
+|---|---:|---:|---:|
+| rare glob | 3.20 / 3.17 MB | 83 / 59 | 1,679, 1,177 / 1,186, 1,111 ms |
+| rare alternation, with a part that is absent | 3.20 / 3.17 MB | 83 / 59 | 1,195, 1,117 / 1,156, 1,043 ms |
+| near-miss glob (some trigrams present, some absent) | 1.19 / 1.19 MB | 43 / 31 | 563, 486 / 444, 412 ms |
+| absent glob | 1.04 / 1.04 MB | 22 / 22 | 467, 406 / 413, 382 ms |
+| common glob | 3.87 / 3.87 MB | 61 / 61 | 1,291, 917 / 1,030, 971 ms |
+
+**It saves requests, not bytes, and misses the brief's 1.3 times bar.** A bitmap is small (the 11 trigrams of a 13-character word total 25 KB a segment), so the bitmaps it skips are 1 percent of the bytes; it drops 29 to 40 percent of the requests, and the first-query medians are 1.0 to 1.4 times lower but the minimums differ by under 10 percent, inside the link's noise. The brief's risk held too: every trigram of a rare word is usually present in each segment, so such a plan is not empty. It never reads more, in any row.
+
+**Item 2: BFTG0004, key blocks and a fence.** Measured first: at 200,000 rows locally, the absent glob read 4.15 MB, of which 4.1 MB was the key table of the folded map; the rare glob read 7.75 MB, of which about 6.7 MB was both key tables (the shared form reads a plain trigram's difference from the case-sensitive map as well). That projected well over 2 times, so it was built.
+
+Each map's keys are in blocks of 256 (about 4 KiB, at 16 bytes a trigram), with a fence up front: the magic, the fence's length, and for each block its offset, length, first bitmap's offset, and first key, and a CRC-32 of all that. Both maps' fences sit at the start of the stored block, so the first read (now a fixed 64 KiB: the fence of a 20,000-row segment is 3 KB) lands them, and a cold open is one read instead of three. A block is the count, the key ends, the bitmap lengths, the keys, and its own CRC-32; a bitmap keeps the CRC after it that TR1b added. A query lists its trigrams (a pass that stands every trigram in as present), reads the blocks they fall in as exact ranges merged when at most 16 KiB apart, checks each against its CRC and the fence (count, first key, order, that its last key sorts before the next block's first, and that its bitmap lengths run to where the next block's bitmaps start), and then plans and reads bitmaps as in item 1. Blocks are cached and charged like bitmaps (a refusal keeps them for the query only). A trigram that sorts before the first key reads no block. `BFTG0001` to `BFTG0003` files read as before (a `BFTG0003` file's first header now needs its own second read, since the first read is 64 KiB and not up to 1 MiB) until compaction rewrites them.
+
+S3 from this VM (us-west-2 bucket, a temp prefix deleted after; each row is the median of 6 cold runs, 3 interleaved with the baseline twice; `--text`, 20,000 rows a segment, a rare word in the first 2 segments; v3 is the same code with the checked form and item 1):
+
+| Rows | Pattern | v3 bytes | v4 bytes | Times fewer | Requests v3 / v4 | First query v3 (median, min) | v4 (median, min) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 200,000 | absent glob | 4.64 MB | 1.04 MB | 4.46 | 16 / 22 | 555, 501 ms | 433, 384 ms |
+| 200,000 | near-miss glob | 4.64 MB | 1.19 MB | 3.91 | 16 / 31 | 620, 481 ms | 591, 392 ms |
+| 200,000 | rare glob | 6.43 MB | 3.17 MB | 2.03 | 41 / 59 | 1,363, 1,194 ms | 1,161, 1,070 ms |
+| 200,000 | rare alternation | 6.43 MB | 3.17 MB | 2.03 | 41 / 59 | 1,300, 1,174 ms | 1,157, 1,037 ms |
+| 200,000 | common glob | 7.48 MB | 3.87 MB | 1.93 | 49 / 61 | 1,272, 1,063 ms | 1,050, 917 ms |
+| 200,000 | case-insensitive glob | 66.02 MB | 62.33 MB | 1.06 | 155 / 152 | 3,092, 2,664 ms | 3,190, 2,734 ms |
+| 150,000 | absent glob | 6.98 MB | 1.61 MB | 4.33 | 24 / 34 | 1,565, 529 ms | 550, 432 ms |
+| 150,000 | rare glob | 8.14 MB | 3.32 MB | 2.45 | 49 / 79 | 1,078, 938 ms | 1,116, 999 ms |
+| 150,000 | common glob | 10.29 MB | 4.90 MB | 2.10 | 76 / 96 | 1,548, 1,104 ms | 1,086, 969 ms |
+| 40,000 | absent glob | 2.75 MB | 0.68 MB | 4.02 | 12 / 16 | 565, 496 ms | 473, 388 ms |
+| 40,000 | rare glob | 4.07 MB | 2.22 MB | 1.83 | 52 / 64 | 1,264, 1,044 ms | 1,049, 956 ms |
+| 40,000 | common glob | 4.07 MB | 2.00 MB | 2.04 | 34 / 42 | 972, 880 ms | 947, 813 ms |
+
+**Against the bars.** At least 2 times fewer cold bytes at 200,000 rows for rare and absent patterns: met (2.03 and 4.46 times; the rare glob is 2.45 times at 150,000 and 1.83 at 40,000, where a fixed 1.2 MB of directories is a larger share). First-query time not worse: met on the medians and the minimums at 150,000 and 200,000 rows (1.0 to 1.4 times lower; the 150,000-row rare glob is level, 1,078 against 1,116 ms, with the minimum 938 against 999 ms, inside the link's variance). Requests go up by about 1.3 to 1.6 times (a key block is its own range), which the parallel reads absorb.
+
+**An earlier projection that was wrong.** A first S3 run used `zebrafish-bar` as the rare word, which `docs/` contains, so every segment had about 6 true matches and a rare glob read 6.56 MB against 9.93 MB (1.5 times). That was the matching rows' own text, not the index; a word the docs lack is the honest rare case. (`--rare-word`, and the `regex-alt2` and `glob-near` shapes, are now in `tr1_cold`.)
+
+**Not touched, and found.** A case-insensitive glob or `(?i)` regex of more than about 12 letters has more than 4,096 case combinations, so `exact_strings` gives up and every live row is a candidate: the case-insensitive rows above read 62 to 66 MB, almost all of it row text. Looking the folded (lowercase) trigrams up in the folded map would narrow it to the rare word's rows. Not done here.
+
+**Tests.** `blocked_form_refuses_damage_it_reads` flips a fence byte, the fence CRC, the magic, a block's count, key byte, and CRC, and a bitmap's body and CRC in a stored file read through the cold path (each is an error), and flips two bits of every byte of a small file (none is accepted). `older_forms_read_whole_and_answer_the_same` now checks the blocked form too; `cold_open_reads_keys_and_needed_bitmaps_only` compares the cold blocked index with the whole-file reader on 62 patterns per shape and checks the fence counts.
+
 ## Round Q4C: 4-bit and magnitude-sparse graph codes (kill: 4-bit matches SQ8 on 1,024-d NQ but loses 0.004 to 0.04 recall on 128-d SIFT, and SIFT's graph cannot shrink 35 percent by its codes at all; nothing ships)
 
 **Question.** The warm graph's walk is memory-bound (IL1), and SQ4 showed the SQ8 codes' best 20 rows already hold the exact top 10. So can the codes shrink to 4 bits a coordinate (512 B a row at 1,024-d), or to each row's top 256 rotated coordinates by magnitude (a 128 B bitmask, 256 B of values, and a scale: about 388 B), with recall unchanged after the exact rerank? The bar was graph memory at least 35 percent smaller, with recall within 0.002 at an `ef` at most 1.2 times today's, on both NQ and SIFT.
