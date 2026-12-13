@@ -2880,12 +2880,16 @@ fn walk_beam_widens_with_the_filter_and_leaves_narrow_filters_to_the_scan() {
 async fn a_tiers_vector_stage_is_metered_on_its_own() {
     let context = read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(1 << 20, 1)));
     let (total, costs) = (context.cpu_nanos.clone(), context.tier_costs.clone());
+    // The CPU each tier's busy loop really used: on a loaded machine it overshoots its 20 ms.
+    let own = Arc::new(std::sync::Mutex::new(Vec::new()));
     read_cache::scope(context, async {
         for tier in [0usize, 1] {
+            let own = own.clone();
             meter_tier(tier, Some(10), async move {
                 // The tier's own work, then a worker's share added through the scoped context.
                 let started = thread_cpu();
                 while thread_cpu() - started < 0.02 {}
+                own.lock().unwrap().push(thread_cpu() - started);
                 if let Some(c) = read_cache::context() {
                     c.cpu_nanos.fetch_add(5_000_000, Ordering::Relaxed);
                 }
@@ -2896,11 +2900,14 @@ async fn a_tiers_vector_stage_is_metered_on_its_own() {
     .await;
     let costs = costs.lock().unwrap();
     assert_eq!(costs.iter().map(|c| c.tier).collect::<Vec<_>>(), [0, 1]);
-    for c in costs.iter() {
+    for (c, own) in costs.iter().zip(own.lock().unwrap().iter()) {
         assert_eq!(c.allowed, Some(10));
+        // The tier's own CPU plus the worker's 5 ms, once each: a second copy of either would
+        // add at least 5 ms more. The slack covers the meter's own polls.
+        let expected = own + 0.005;
         assert!(
-            (0.024..0.05).contains(&c.seconds),
-            "own 20 ms plus the worker's 5 ms: {}",
+            c.seconds >= expected - 0.001 && c.seconds < expected + 0.004,
+            "own {own} s plus the worker's 5 ms: {}",
             c.seconds
         );
     }
