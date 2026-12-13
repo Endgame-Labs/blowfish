@@ -267,6 +267,7 @@ async fn scattered_column_blocks_use_small_reads_and_keep_decoded_cache_and_crc_
             live: file,
             live_generation: 0,
             consecutive_ids_from: None,
+            id_range: None,
         };
         let context =
             read_cache::ReadContext::new(Arc::new(read_cache::DecodedCache::new(8 << 20, 1)));

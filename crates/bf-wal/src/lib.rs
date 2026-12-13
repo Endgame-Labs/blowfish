@@ -784,6 +784,11 @@ pub struct Segment {
     /// this field existed, which keep seeking the ID column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consecutive_ids_from: Option<u64>,
+    /// The lowest and highest ID the segment was built with, so an ID-ordered query can skip a
+    /// segment whose whole range cannot beat the rows it already holds. Absent for segments
+    /// built before this field existed (never skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_range: Option<(bf_types::Id, bf_types::Id)>,
 }
 /// Field-level corpus statistics, excluding missing/null fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

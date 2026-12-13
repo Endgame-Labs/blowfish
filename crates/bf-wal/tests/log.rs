@@ -553,6 +553,7 @@ async fn compact_reader_copy_omits_text_headers_and_full_reads_ignore_it() {
             live: file(String::new(), false),
             live_generation: 0,
             consecutive_ids_from: None,
+            id_range: None,
         })
         .collect();
     let mut manifest = Manifest {
