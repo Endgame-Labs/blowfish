@@ -39391,6 +39391,46 @@ the rows it holds); or (b) add a positions-off segment format for fields that ne
 schema decision for Kyle (phrase queries and `ContainsAllTokens`-style filters would then need a fallback). Neither fits "tiny,
 localized, zero extra RSS".
 
+## Round TZ1: the shared BM25 tail is not bound by atomic contention (kill: nothing ships)
+
+**Hypothesis.** Under writes at high concurrency, a tail BM25 query loses real time to `Weak::upgrade` and `Arc` refcount traffic on 300,000 shared analyses, and to the per-query `OrdMap` walk, so snapshot-pinned slabs of analyses would give 1.5 times at four readers.
+
+**Method.** Release build with debuginfo on the shared 8-vCPU VM (load average 5 to 14, other workers running). `perf record -F 499 -g` and `perf stat` (cycles, instructions, cache misses) from the 6.8 `perf` binary, since the VM's 6.12 kernel has no matching package. `perf c2c` is unavailable (the VM exposes no memory events).
+
+- **Live** (`tw2_live`, 150,000 rows preloaded, 1,000-row appends every 100 ms, 20 s, now on 16 runtime threads so 16 clients really run at once).
+- **Static** (`tw1_ceiling` with `TZ1_READERS=n`, 300,000-row tail, four terms, n queries at once on n tasks).
+
+**Cycles at 16 clients under writes (`perf record`, whole process).**
+
+| Share | Where |
+|---:|---|
+| 53.7 percent | `PreparedQuery::score` (scoring) |
+| 24.1 percent | `memcmp` (the term binary searches inside scoring) |
+| 5.0 percent | `TailTextStats::adjust` (the writers' bookkeeping) |
+| 3.9 percent | the scoring closure in `indexed.rs` (includes the inlined `Weak::upgrade` and `Arc` drop) |
+| 1.6 percent | `Analyzer::tail_in` |
+| 1.6 percent | `imbl` B-tree cursors (the `OrdMap` walk, both symbols) |
+| under 0.7 percent each | analysis, allocation, everything else |
+
+Refcount, `OrdMap`, and the closure's own work together are **at most 7 percent**, and the refcount part has no symbol of its own above 0.05 percent. Scoring is **78 percent**. Even a perfect slab saves under 7 percent, so the 2.5 to 3.2 times Neon projected cannot come from it.
+
+**Scaling.** The premise was wrong in two ways.
+
+1. `tw1_ceiling`'s "four readers" was `join_all` on a current-thread runtime. `execute` blocks its thread in `pool.install` and never yields on `memory://`, so the four queries ran one after another, and 238 ms per batch against 55 ms for one was 4.3 times because it was four times the work (0.92 times scaling was an artifact, not cache-line bouncing).
+2. A single query already fans out over the query pool (7 threads on this host), so one reader uses the whole machine, and q/s cannot scale with readers. The right check is CPU per query as readers grow.
+
+With real concurrency (n tasks on a multi-thread runtime), the added cycles per added query, from the differences between the second pair's `perf stat` totals (fixture setup cancels), are 1.37 G going from 1 to 4 readers (24 more queries) and 0.93 G going from 4 to 16 (96 more), against about 1.0 G for one query alone (55 ms on 7 threads at 3 GHz or so). The added instructions per query are 1.06 G and 0.72 G, and the added cache misses 7.8 M and 5.7 M. Per-query cost at 16 clients is no higher than at one, so contention does not show (the 1 to 4 step is load noise on a VM at load 5 to 9, since 4 readers already saturate the pool). q/s on the same tail:
+
+| Readers | batch ms | q/s (two runs) |
+|---:|---:|---:|
+| 1 | 86, 55 | 11.6, 18.1 |
+| 4 | 387, 325 | 10.3, 12.3 |
+| 16 | 643, 644 | 24.9, 24.9 |
+
+**Verdict.** The kill rule's first clause holds (under 10 percent against about 7 percent), and its scaling clause measures the wrong thing for the reason above: CPU per query does not grow with concurrency. Nothing ships; the slab is not built. What dominates is the scorer: about 24 percent of cycles are `memcmp` inside the per-term binary searches (a one-pass lookup was already killed in TW5b) and the rest is `score` itself. A different layout for a row's terms (a hash or a perfect-hash probe per query term, or an inverted tail posting map, which TW2's `tw2_posting` ceiling measured) is where the cycles are; the refcount is not.
+
+**Kept from the round.** `tw1_ceiling` and `tw2_live` now run on 16 runtime threads, and `TZ1_READERS=n` times n real concurrent queries. Their other output is unchanged.
+
 ## Round IE2: an id-ordered query skips segments that cannot beat the cutoff (ships)
 
 **Change.** A query ordered by `id` alone (either direction, no per-group limit) opens segments in order of their lowest possible ID (highest for `desc`). After each wave it checks the k-th best ID held (`limit + offset`, counting the WAL tail's matching rows first), and drops every segment whose range lies wholly past it. No setting.

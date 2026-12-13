@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.183] - 2026-12-12
+
 ### Changed
 
 - A query that orders by `id` alone skips segments that cannot beat the rows it already holds. Segments are opened by their lowest possible ID (highest for descending); once `limit + offset` live rows are held, every segment whose ID range lies past the k-th best ID is not opened. Each new segment records its lowest and highest ID in the manifest (`id_range`, additive; older segments count as "could hold anything" unless they are a consecutive run). Segments whose ranges overlap are still opened together, in at most three waves. On 200,000 rows in 10 segments over S3, time-ordered IDs: unfiltered cold queries 2 to 4.7 times faster (3 to 2.5 times fewer bytes), a 1-in-10 filter up to 2 times; random IDs: 2 times fewer bytes and the same time. Details in `docs/benchmarks.md` (Round IE2).
@@ -1344,7 +1346,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.182...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.183...HEAD
+[0.1.183]: https://github.com/endgame-labs/blowfish/compare/v0.1.182...v0.1.183
 [0.1.182]: https://github.com/endgame-labs/blowfish/compare/v0.1.181...v0.1.182
 [0.1.181]: https://github.com/endgame-labs/blowfish/compare/v0.1.180...v0.1.181
 [0.1.180]: https://github.com/endgame-labs/blowfish/compare/v0.1.179...v0.1.180
