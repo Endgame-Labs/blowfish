@@ -39390,3 +39390,33 @@ structure that today costs about 8 bytes per distinct term, which would blow the
 the rows it holds); or (b) add a positions-off segment format for fields that never serve phrase queries, which is a format and
 schema decision for Kyle (phrase queries and `ContainsAllTokens`-style filters would then need a fallback). Neither fits "tiny,
 localized, zero extra RSS".
+
+## Round IE2: an id-ordered query skips segments that cannot beat the cutoff (ships)
+
+**Change.** A query ordered by `id` alone (either direction, no per-group limit) opens segments in order of their lowest possible ID (highest for `desc`). After each wave it checks the k-th best ID held (`limit + offset`, counting the WAL tail's matching rows first), and drops every segment whose range lies wholly past it. No setting.
+
+- **Source of the range.** New additive manifest field `Segment.id_range` (lowest and highest ID, written when a segment is built; compaction builds through the same path). A segment without it falls back to its `consecutive_ids_from` run, else it has no range and is never skipped. A namespace whose ranges are of mixed kinds is not pruned.
+- **Waves.** The first wave is every segment with no range plus the first group of overlapping ranges (so random IDs, where every range overlaps, open all segments at once, as before). If the cutoff is not yet held, the next wave is sized from the first one's yield (twice the missing rows over the rows found per row scanned, at least one group); at most three waves, the last taking everything left.
+- **Why a skipped segment cannot change the answer.** A segment's live bitmap is already exact: a newer segment's replacement of an ID clears the older row in the older segment's bitmap when it is written, and `snapshot::allowed` masks rows the WAL tail replaces or deletes. So a segment's live rows are IDs no other segment holds live, and skipping a whole segment can neither drop a winner (its range is a superset of its live IDs) nor resurrect an older version. A range reaching back over old IDs (a replacement) only costs a segment staying in the plan.
+- **Side effects.** `uniform_ids` reads the range instead of the whole ID list, which also removes that read from overlapping queries. The cold snapshot's documents-header warm-up for a filtered id-ordered query is limited to the first wave's segments (it used to open every segment's file before the scan started).
+
+**Tests.** `tests/id_order_prune.rs`: seeded namespaces of 8 indexed rounds and 2 tail rounds with replacements and deletes, disjoint and random ranges, integer, string, and UUID IDs, 6 filters (none, two attribute filters, glob, absent glob, an ID range) times both directions times 5 limit and offset pairs, each compared with `query_exhaustive`; and a counting store checks that time-ordered segments open at most 2 of 5 (3 filtered).
+
+**Measured** (`examples/ie2_probe.rs`; 200,000 rows, 10 segments of 20,000, cold engine per run, median of 5, S3 us-west-2 from a VM outside the region, so latencies are noisy: two full runs each way; the second run's medians in parentheses; requests and bytes are exact):
+
+| Query | Before ms / reqs / MB | After ms / reqs / MB |
+| --- | ---: | ---: |
+| ordered IDs, all, asc 10 | 1790 (753) / 14 / 1.13 | 341 (373) / 9 / 0.45 |
+| ordered, all, asc 1000 | 1827 (1745) / 15 / 1.13 | 423 (369) / 9 / 0.45 |
+| ordered, all, desc 10 | 1731 (761) / 15 / 1.10 | 510 (375) / 8 / 0.34 |
+| ordered, n=3 (1 in 10), asc 10 | 919 (915) / 19 / 2.24 | 598 (533) / 10 / 1.30 |
+| ordered, n=3, asc 1000 | 1330 (1465) / 31 / 2.44 | 1933 (741) / 15 / 1.36 |
+| ordered, n=3, desc 10 | 689 (917) / 18 / 2.24 | 417 (388) / 9 / 0.49 |
+| ordered, n=3, desc 1000 | 1512 (1509) / 32 / 2.42 | 676 (1464) / 13 / 0.53 |
+| random IDs, all, asc 10 | 752 (729) / 18 / 2.43 | 687 (802) / 15 / 1.14 |
+| random, n=3, asc 10 | 766 (712) / 23 / 3.80 | 891 (784) / 21 / 2.51 |
+| random, n=3, desc 1000 | 1688 (1351) / 36 / 3.98 | 1754 (1513) / 33 / 2.69 |
+
+Disjoint ranges: unfiltered 2 to 4.7 times faster (the bar was 2 times), filtered 1.5 to 2 times where the first segment holds enough matches; two filtered 1,000-row cells (one run each) are level or slower, inside the run-to-run spread of this link. Overlapping ranges: every cell reads fewer requests and 1.4 to 2.1 times fewer bytes; time is level within the noise (some cells 5 to 10 percent apart in each direction between the two runs), so the 5 percent bar cannot be proved on this link; an in-region EC2 run is the way to settle it. Not measured: the `tr1_cold` glob case (a pattern filter takes the same path; the pruning applies to it unchanged).
+
+**Not done.** A range is a superset of the live IDs, so a segment holding one replacement of a very old ID looks like it spans from there and joins every wave. Old segments stay unpruned until they carry `id_range` (compaction rewrites them).
