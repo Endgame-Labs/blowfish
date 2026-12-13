@@ -4,6 +4,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 ## [Unreleased]
 
+## [0.1.189] - 2026-12-13
+
 ### Changed
 
 - Cold BM25 reads of a text index file (`.bft`) cache in blocks four times the configured size (1 MiB by default), so a cold query's terms share more GETs with the queries before it. On the 1M MS MARCO fixture from an in-region host, 100 cold queries issue 266 GETs instead of 650, the cold p50 goes from 29.6 to 10.6 ms, and the p90 of the 60 queries after the first 40 from 39 to 12 ms (under a 64 MiB memory cap the late p50 goes from 34 to 10 ms). The memory tier holds 8 percent more bytes, and the first query fetches 33 MB instead of 9 MB. Warm throughput at 16 clients is unchanged. Vector and document files keep their block sizes.
@@ -1382,7 +1384,8 @@ Notable changes per release, newest first. Dates are Pacific time (PT); details 
 
 - **WAL payload GC stalls:** `Manifest::pruned_through` now tracks reclaimed WAL progress so GC reads and deletes only `(pruned_through, through]` with 32-way concurrency instead of scanning serially from sequence 1 on every pass, which previously stalled indexing for 30–230 s per pass at 22M–25M rows.
 
-[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.188...HEAD
+[Unreleased]: https://github.com/endgame-labs/blowfish/compare/v0.1.189...HEAD
+[0.1.189]: https://github.com/endgame-labs/blowfish/compare/v0.1.188...v0.1.189
 [0.1.188]: https://github.com/endgame-labs/blowfish/compare/v0.1.187...v0.1.188
 [0.1.187]: https://github.com/endgame-labs/blowfish/compare/v0.1.186...v0.1.187
 [0.1.186]: https://github.com/endgame-labs/blowfish/compare/v0.1.185...v0.1.186
