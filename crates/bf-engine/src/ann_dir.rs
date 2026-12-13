@@ -2715,6 +2715,7 @@ pub(crate) async fn speculate_slab_scan(
                 live: object("", 0, 0),
                 live_generation: 0,
                 consecutive_ids_from: None,
+                id_range: None,
             })
         })
         .collect();

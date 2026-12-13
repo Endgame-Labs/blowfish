@@ -111,6 +111,16 @@ impl Winners {
             self.groups.remove(&row.group);
         }
     }
+    /// The ID of the worst of `k` held rows, once `k` are held (only for a scan ordered by `id`
+    /// alone, whose heap is ordered by ID in the direction asked).
+    fn cutoff(&self, k: usize) -> Option<Id> {
+        (self.heap.len() >= k && k > 0)
+            .then(|| self.heap.peek().map(|worst| worst.key.id.clone()))
+            .flatten()
+    }
+    fn len(&self) -> usize {
+        self.heap.len()
+    }
     fn documents(self) -> BTreeMap<Id, Document> {
         self.heap
             .into_iter()
@@ -439,70 +449,249 @@ async fn scan<'q>(
     let columns = scan_columns(&state.schema, q);
     let ordered = id_order(q);
     let k = q.total().unwrap_or(10000) + q.offset;
-    // Each segment's rows are found at once, so the round trips of one segment's waves overlap
-    // those of the others.
-    let allowed = futures::future::try_join_all(state.segments.iter().map(|seg| async move {
-        // A segment's rows are in ID order, so its first `k` rows in the requested direction hold
-        // every row it can contribute to the answer. Mixed integer and string IDs order by type
-        // (integers first) in a segment but by their JSON value in the answer, so those segments
-        // are read in full.
-        let desc = match ordered {
-            Some(desc) if k > 0 && segment::uniform_ids(store, seg).await? => Some(desc),
-            _ => None,
-        };
-        let mut allowed = None;
-        if let (Some(desc), Some(f)) = (desc, q.filters.as_ref())
-            && segment::is_ordered_pattern(f)
-        {
-            filter::validate(f, &state.schema, false)?;
-            let base = snapshot::allowed(store, state, seg, None).await?;
-            allowed =
-                segment::ordered_pattern_rows(store, seg, f, &state.schema, &base, desc, k).await?;
-        }
-        let allowed = match allowed {
-            Some(rows) => rows,
-            None => snapshot::allowed(store, state, seg, q.filters.as_ref()).await?,
-        };
-        Ok::<_, ApiError>(match desc {
-            Some(true) => allowed.iter().rev().take(k).collect(),
-            Some(false) => allowed.iter().take(k).collect(),
-            None => allowed,
-        })
-    }))
-    .await?;
-    for (seg, allowed) in state.segments.iter().zip(allowed) {
-        crate::ann::stage(std::time::Instant::now(), "scan_allowed_done");
-        let mut rows = allowed.iter().peekable();
-        while let Some(first) = rows.peek().copied() {
-            let block = first / 256;
-            let mut selected = roaring::RoaringBitmap::new();
-            while rows.peek().is_some_and(|row| *row / 256 == block) {
-                selected.insert(rows.next().expect("peeked row"));
-            }
-            for (id, mut doc) in
-                segment::projected_documents(store, seg, &selected, Some(&columns)).await?
+    let order = ordered
+        .filter(|_| k > 0)
+        .and_then(|desc| SegmentOrder::plan(&state.segments, desc));
+    // With an ID order to prune by, the tail's rows come first: they are live rows that no segment
+    // holds (tail-shadowed segment rows are masked out), so they count toward the cutoff.
+    let scan_tail = |scan: &mut Scan<'q>| -> Result<(), ApiError> {
+        for (id, doc) in &state.docs {
+            if q.filters
+                .as_ref()
+                .map(|f| filter::matches(f, Some(doc), None, &state.schema))
+                .transpose()?
+                .unwrap_or(true)
             {
-                doc.retain(|name, _| state.schema.contains_key(name));
-                scan.row(id, doc)?;
+                scan.row(id.clone(), (**doc).clone())?;
             }
-            crate::ann::stage(std::time::Instant::now(), "scan_hydrated");
+        }
+        Ok(())
+    };
+    if order.is_some() {
+        scan_tail(&mut scan)?;
+    }
+    let mut pending: Vec<usize> = (0..state.segments.len()).collect();
+    if let Some(order) = &order {
+        order.sort(&mut pending);
+    }
+    let (mut waves, mut opened_rows, mut found_rows) = (0usize, 0u64, 0u64);
+    while !pending.is_empty() {
+        let take = match &order {
+            None => pending.len(),
+            Some(order) => {
+                // A segment whose whole ID range is past the k-th best ID held cannot add a row
+                // to the answer. Its live rows are exactly those its own live bitmap holds: a
+                // newer segment's replacement of an ID has already cleared the older row there
+                // (the bitmap is written with the replacing segment), and the tail's replacements
+                // are masked by `snapshot::allowed`. So a skipped segment never hides a newer
+                // version and never lets an older one through.
+                if let Some(cutoff) = scan.winners.cutoff(k) {
+                    pending.retain(|&i| order.can_beat(i, &cutoff));
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                let held = scan.winners.cutoff(k).is_some();
+                // At most three waves: the first overlapping group of ranges, a wave sized from
+                // the first one's yield, then everything left.
+                if waves >= 2 || (held && waves > 0) {
+                    pending.len()
+                } else if waves == 0 {
+                    order.first_wave(&pending)
+                } else {
+                    let missing = k.saturating_sub(scan.winners.len()).max(1) as u64;
+                    let need = (2 * missing)
+                        .saturating_mul(opened_rows)
+                        .checked_div(found_rows)
+                        .unwrap_or(u64::MAX);
+                    order.sized_wave(&state.segments, &pending, need)
+                }
+            }
+        };
+        waves += 1;
+        let wave: Vec<usize> = pending.drain(..take).collect();
+        // Each segment's rows are found at once, so the round trips of one segment's waves
+        // overlap those of the others.
+        let allowed = futures::future::try_join_all(wave.iter().map(|&i| {
+            let seg = &state.segments[i];
+            async move {
+                // A segment's rows are in ID order, so its first `k` rows in the requested
+                // direction hold every row it can contribute to the answer. Mixed integer and
+                // string IDs order by type (integers first) in a segment but by their JSON value
+                // in the answer, so those segments are read in full.
+                let desc = match ordered {
+                    Some(desc) if k > 0 && segment::uniform_ids(store, seg).await? => Some(desc),
+                    _ => None,
+                };
+                let mut allowed = None;
+                if let (Some(desc), Some(f)) = (desc, q.filters.as_ref())
+                    && segment::is_ordered_pattern(f)
+                {
+                    filter::validate(f, &state.schema, false)?;
+                    let base = snapshot::allowed(store, state, seg, None).await?;
+                    allowed =
+                        segment::ordered_pattern_rows(store, seg, f, &state.schema, &base, desc, k)
+                            .await?;
+                }
+                let allowed = match allowed {
+                    Some(rows) => rows,
+                    None => snapshot::allowed(store, state, seg, q.filters.as_ref()).await?,
+                };
+                Ok::<_, ApiError>(match desc {
+                    Some(true) => allowed.iter().rev().take(k).collect(),
+                    Some(false) => allowed.iter().take(k).collect(),
+                    None => allowed,
+                })
+            }
+        }))
+        .await?;
+        for (&i, allowed) in wave.iter().zip(allowed) {
+            let seg = &state.segments[i];
+            opened_rows += u64::from(seg.row_count);
+            found_rows += allowed.len();
+            crate::ann::stage(std::time::Instant::now(), "scan_allowed_done");
+            let mut rows = allowed.iter().peekable();
+            while let Some(first) = rows.peek().copied() {
+                let block = first / 256;
+                let mut selected = roaring::RoaringBitmap::new();
+                while rows.peek().is_some_and(|row| *row / 256 == block) {
+                    selected.insert(rows.next().expect("peeked row"));
+                }
+                for (id, mut doc) in
+                    segment::projected_documents(store, seg, &selected, Some(&columns)).await?
+                {
+                    doc.retain(|name, _| state.schema.contains_key(name));
+                    scan.row(id, doc)?;
+                }
+                crate::ann::stage(std::time::Instant::now(), "scan_hydrated");
+            }
         }
     }
-    for (id, doc) in &state.docs {
-        if q.filters
-            .as_ref()
-            .map(|f| filter::matches(f, Some(doc), None, &state.schema))
-            .transpose()?
-            .unwrap_or(true)
-        {
-            scan.row(id.clone(), (**doc).clone())?;
-        }
+    if order.is_none() {
+        scan_tail(&mut scan)?;
     }
     Ok(scan)
 }
+/// The IDs of the segments an ID-ordered scan opens first, which are the only ones worth warming
+/// ahead of the scan; `None` when every segment may be opened at once.
+pub(crate) fn first_wave(
+    segments: &[bf_wal::Segment],
+    desc: bool,
+) -> Option<std::collections::BTreeSet<String>> {
+    let order = SegmentOrder::plan(segments, desc)?;
+    let mut pending: Vec<usize> = (0..segments.len()).collect();
+    order.sort(&mut pending);
+    let take = order.first_wave(&pending);
+    Some(
+        pending[..take]
+            .iter()
+            .map(|&i| segments[i].id.clone())
+            .collect(),
+    )
+}
+fn kind_differs(a: &Id, b: &Id) -> bool {
+    std::mem::discriminant(a) != std::mem::discriminant(b)
+}
+/// How an ID-ordered scan visits segments: by the lowest possible ID (highest for `desc`), so
+/// that the rows held so far can rule out the rest by their ID ranges.
+struct SegmentOrder {
+    desc: bool,
+    ranges: Vec<Option<(Id, Id)>>,
+}
+impl SegmentOrder {
+    /// `None` unless every segment's range is known to be of one ID kind (or unknown, which can
+    /// never be skipped): ranges of different kinds do not compare the way the answer orders them.
+    fn plan(segments: &[bf_wal::Segment], desc: bool) -> Option<Self> {
+        let ranges: Vec<_> = segments.iter().map(segment::id_range).collect();
+        let kind = |id: &Id| std::mem::discriminant(id);
+        let mut kinds = ranges
+            .iter()
+            .flatten()
+            .flat_map(|(lo, hi)| [kind(lo), kind(hi)]);
+        let first = kinds.next()?;
+        kinds.all(|k| k == first).then_some(Self { desc, ranges })
+    }
+    /// Unknown ranges first (they can never be skipped), then by lowest ID (highest for `desc`).
+    fn sort(&self, pending: &mut [usize]) {
+        let desc = self.desc;
+        pending.sort_by(|&a, &b| match (&self.ranges[a], &self.ranges[b]) {
+            (None, None) => a.cmp(&b),
+            (None, _) => std::cmp::Ordering::Less,
+            (_, None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if desc => y.1.cmp(&x.1).then(a.cmp(&b)),
+            (Some(x), Some(y)) => x.0.cmp(&y.0).then(a.cmp(&b)),
+        });
+    }
+    /// Whether segment `i` could hold a row that sorts before `cutoff`.
+    fn can_beat(&self, i: usize, cutoff: &Id) -> bool {
+        match &self.ranges[i] {
+            None => true,
+            // The answer order compares values of different ID kinds as JSON text (strings before
+            // integers), which is not the derived `Id` order, so a range of another kind than
+            // the cutoff says nothing about it: never skip.
+            Some((lo, hi)) if kind_differs(lo, cutoff) || kind_differs(hi, cutoff) => true,
+            Some((lo, hi)) => {
+                if self.desc {
+                    hi > cutoff
+                } else {
+                    lo < cutoff
+                }
+            }
+        }
+    }
+    /// The end of the run of ranges that overlap, from `start`, among the sorted `pending`.
+    fn cluster_end(&self, pending: &[usize], start: usize) -> usize {
+        let Some((lo, hi)) = self.ranges[pending[start]].as_ref() else {
+            return start + 1;
+        };
+        let mut reach = if self.desc { lo.clone() } else { hi.clone() };
+        let mut end = start + 1;
+        while let Some((nlo, nhi)) = pending.get(end).and_then(|&i| self.ranges[i].as_ref()) {
+            if self.desc {
+                if *nhi < reach {
+                    break;
+                }
+                reach = reach.min(nlo.clone());
+            } else {
+                if *nlo > reach {
+                    break;
+                }
+                reach = reach.max(nhi.clone());
+            }
+            end += 1;
+        }
+        end
+    }
+    /// The first wave: every unknown range, and the first group of overlapping ranges.
+    fn first_wave(&self, pending: &[usize]) -> usize {
+        let unknown = pending
+            .iter()
+            .take_while(|&&i| self.ranges[i].is_none())
+            .count();
+        if unknown == pending.len() {
+            unknown
+        } else {
+            self.cluster_end(pending, unknown)
+        }
+    }
+    /// Whole groups of overlapping ranges until their rows reach `need`, at least one group.
+    fn sized_wave(&self, segments: &[bf_wal::Segment], pending: &[usize], need: u64) -> usize {
+        let mut end = 0;
+        let mut rows = 0u64;
+        while end < pending.len() && (end == 0 || rows < need) {
+            let next = self.cluster_end(pending, end);
+            rows += pending[end..next]
+                .iter()
+                .map(|&i| u64::from(segments[i].row_count))
+                .sum::<u64>();
+            end = next;
+        }
+        end
+    }
+}
 /// The direction of a query that only orders by `id`, with no diversification: `Some(true)` for
 /// descending.
-fn id_order(q: &QueryRequest) -> Option<bool> {
+pub(crate) fn id_order(q: &QueryRequest) -> Option<bool> {
     match &q.rank_by {
         Some(RankBy::Order(keys))
             if keys.len() == 1
@@ -652,5 +841,60 @@ mod speculation_tests {
             &one,
             &[entry(vec![json!({"id":"7"})], vec![])]
         ));
+    }
+    /// Writes refuse mixed ID kinds, so build the orders by hand: a cutoff of another kind than a
+    /// segment's range must never rule the segment out, and `plan` refuses ranges of mixed kinds.
+    #[test]
+    fn mixed_id_kinds_are_never_skipped() {
+        let uint = |lo: u64, hi: u64| Some((Id::Uint(lo), Id::Uint(hi)));
+        let string = |lo: &str, hi: &str| Some((Id::String(lo.into()), Id::String(hi.into())));
+        let (u, s) = (Id::Uint(5), Id::String("m".into()));
+        for desc in [false, true] {
+            let order = SegmentOrder {
+                desc,
+                ranges: vec![uint(100, 200), string("a", "z"), None],
+            };
+            // A string cutoff against an integer range, and the reverse, in both directions.
+            assert!(order.can_beat(0, &s), "desc={desc}");
+            assert!(order.can_beat(1, &u), "desc={desc}");
+            assert!(order.can_beat(2, &u), "desc={desc}");
+        }
+        // The same kind still skips: nothing in 100..=200 sorts before 5 ascending.
+        let order = SegmentOrder {
+            desc: false,
+            ranges: vec![uint(100, 200)],
+        };
+        assert!(!order.can_beat(0, &u));
+        assert!(order.can_beat(0, &Id::Uint(150)));
+        let order = SegmentOrder {
+            desc: true,
+            ranges: vec![uint(100, 200)],
+        };
+        assert!(!order.can_beat(0, &Id::Uint(300)));
+        // Segments of different kinds, or one range of two kinds, are not planned at all.
+        let segment = |range: Option<(Id, Id)>| bf_wal::Segment {
+            id: "s".into(),
+            wal_start: 0,
+            wal_end: 0,
+            row_count: 1,
+            schema: Default::default(),
+            files: Default::default(),
+            live: bf_wal::SegmentFile {
+                key: "live".into(),
+                size: 0,
+                metadata_len: 0,
+                stats_index: None,
+                text_header: None,
+            },
+            live_generation: 0,
+            consecutive_ids_from: None,
+            id_range: range,
+        };
+        let mixed = [segment(uint(1, 2)), segment(string("a", "b"))];
+        assert!(SegmentOrder::plan(&mixed, false).is_none());
+        let both = [segment(Some((Id::Uint(1), Id::String("a".into()))))];
+        assert!(SegmentOrder::plan(&both, true).is_none());
+        let same = [segment(uint(1, 2)), segment(None)];
+        assert!(SegmentOrder::plan(&same, true).is_some());
     }
 }

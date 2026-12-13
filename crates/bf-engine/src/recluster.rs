@@ -699,6 +699,7 @@ impl Engine {
                         },
                         live_generation: 0,
                         consecutive_ids_from: None,
+                        id_range: None,
                     });
                     Ok(charge)
                 });
