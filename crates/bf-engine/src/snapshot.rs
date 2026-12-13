@@ -260,6 +260,9 @@ pub(crate) struct OpenHint {
     /// dictionary chunks, term records, and corpus statistics chunks) in the snapshot wave.
     bm25: Vec<(String, serde_json::Value, bool)>,
     docs: bool,
+    /// Set for a query ordered by `id` alone (`true` for descending): only the segments its scan
+    /// opens first have their documents file warmed.
+    id_order: Option<bool>,
     /// An ID lookup on a cold open: its ID seek and row hydration start in the snapshot wave,
     /// beside the WAL tail read, and are dropped if the tail shadows every requested ID (see
     /// [`crate::streaming::speculate`]).
@@ -395,6 +398,7 @@ impl OpenHint {
             text: BTreeSet::new(),
             bm25: Vec::new(),
             docs: false,
+            id_order: crate::streaming::id_order(request).filter(|_| request.queries.is_none()),
             // Only a cold open speculates: with a resident checkpoint the query searches
             // concurrently with the snapshot, and a second hydration would duplicate its work.
             id_lookup: (prefetch_scan && crate::streaming::speculates(request))
@@ -726,6 +730,9 @@ impl OpenHint {
             if with_rest && !self.filters.is_empty() && (by_dir || tiered_predicates) {
                 tasks.push(predicates.clone().map_ok(drop).boxed());
             }
+            let first_wave = self
+                .id_order
+                .and_then(|desc| crate::streaming::first_wave(segments, desc));
             for seg in segments {
                 for attribute in self.ann.iter().filter(|_| !by_dir && with_rest) {
                     if let Some(file) = seg.files.get(&format!("annv2:{attribute}")) {
@@ -782,6 +789,7 @@ impl OpenHint {
                 }
                 if (with_rest
                     && self.docs
+                    && first_wave.as_ref().is_none_or(|ids| ids.contains(&seg.id))
                     && !(by_dir && self.text.is_empty() && !self.ann.is_empty()))
                     || (with_text && !self.text.is_empty() && !small_ids && !compact_ids)
                 {

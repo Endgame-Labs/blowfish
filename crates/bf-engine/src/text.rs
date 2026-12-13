@@ -614,6 +614,9 @@ pub(crate) struct GlobalStats {
     pub corpus: std::sync::Arc<BTreeMap<String, CorpusStats>>,
     pub shadowed: Option<std::sync::Arc<BTreeMap<String, roaring::RoaringBitmap>>>,
     pub tail: Option<std::sync::Arc<crate::text_tail::PreparedTail>>,
+    /// The tail's term registry, for the scoring to know which hash matches it can trust (none
+    /// only when the namespace has no text fields or no tail rows, so there is nothing to verify).
+    pub registry: Option<std::sync::Arc<crate::tail_text_stats::TailRegistry>>,
 }
 
 /// Start at the checkpoint's live totals, subtract shadowed segment rows, and add the tail.
@@ -647,9 +650,15 @@ pub(crate) async fn global_stats(
                 adjust(&mut stats, doc, &state.schema, true);
             }
         }
-        for doc in state.docs.values() {
-            adjust(&mut stats, doc, &state.schema, true);
-        }
+        // The tail goes through its shared index like every other query's: its counts are added
+        // for the query's terms, and its registry lets the scoring trust hash matches and scan
+        // a prefix without re-tokenizing the tail's rows to confirm each one. The segments
+        // above have no index to share, so they are still read and counted whole.
+        let analyzer = crate::text_tail::Analyzer::new(&state.schema);
+        let registry = state
+            .tail_text
+            .adjust(&analyzer, &state.docs, terms, &mut stats);
+        let tail = state.tail_text.prepared(&analyzer, &state.docs);
         return Ok(GlobalStats {
             corpus: fields
                 .into_iter()
@@ -660,7 +669,8 @@ pub(crate) async fn global_stats(
                 .collect::<BTreeMap<_, _>>()
                 .into(),
             shadowed: None,
-            tail: None,
+            tail: Some(tail),
+            registry: Some(registry),
         });
     }
     if state.shadowed.is_empty() && state.docs.is_empty() {
@@ -668,6 +678,7 @@ pub(crate) async fn global_stats(
             corpus: checkpoint_corpus_of(store, state, terms).await?,
             shadowed: None,
             tail: None,
+            registry: None,
         });
     }
     let started = std::time::Instant::now();
@@ -730,10 +741,12 @@ pub(crate) async fn global_stats(
     };
     crate::ann::stage(started, "bm25 shadow stats");
     let started = std::time::Instant::now();
-    let tail = state.tail_text.prepared(&analyzer, &state.docs);
-    state
+    // Counting first: it tokenizes each new row once and keeps that row's analysis, which the
+    // prepared tail then finds instead of analyzing the row again.
+    let registry = state
         .tail_text
-        .adjust(&analyzer, &state.docs, &tail, terms, &mut stats);
+        .adjust(&analyzer, &state.docs, terms, &mut stats);
+    let tail = state.tail_text.prepared(&analyzer, &state.docs);
     crate::ann::stage(started, "bm25 tail stats tokenization");
     Ok(GlobalStats {
         corpus: fields
@@ -746,6 +759,7 @@ pub(crate) async fn global_stats(
             .into(),
         shadowed,
         tail: Some(tail),
+        registry: Some(registry),
     })
 }
 

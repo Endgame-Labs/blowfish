@@ -1365,6 +1365,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
     crate::ann::task_stage(t0, "seg docs put", &id);
     let ids: Vec<_> = docs.keys().cloned().collect();
     let consecutive_ids_from = consecutive_run(&ids);
+    let id_range = ids.first().cloned().zip(ids.last().cloned());
     let filter = IdFilter::build(&ids);
     files.insert(
         "idfilter".into(),
@@ -1493,6 +1494,7 @@ pub(crate) async fn build_with_delegation<D: std::borrow::Borrow<Document>>(
         live,
         live_generation: 0,
         consecutive_ids_from,
+        id_range,
     })
 }
 /// Every row of a segment at live generation 0, which the segment's own build wrote as the full
@@ -1546,6 +1548,17 @@ pub(crate) async fn set_live(
 }
 /// The first ID when `ids` (strictly ascending, as a segment's are) are exactly the unsigned
 /// integers `first, first + 1, ...`: with no gap and no string ID, so row `r` holds `first + r`.
+/// The lowest and highest ID the segment was built with (a superset of its live IDs), from the
+/// manifest alone. `None` for a segment built before the range was recorded and that is not a
+/// consecutive run: such a segment could hold anything.
+pub(crate) fn id_range(segment: &Segment) -> Option<(Id, Id)> {
+    if let Some(range) = &segment.id_range {
+        return Some(range.clone());
+    }
+    let first = segment.consecutive_ids_from?;
+    let last = first.checked_add(u64::from(segment.row_count).checked_sub(1)?)?;
+    Some((Id::Uint(first), Id::Uint(last)))
+}
 pub(crate) fn consecutive_run(ids: &[Id]) -> Option<u64> {
     let Id::Uint(first) = ids.first()? else {
         return None;
@@ -1602,6 +1615,9 @@ pub(crate) async fn ids(store: &Storage, segment: &Segment) -> Result<Arc<IdInde
 pub(crate) async fn uniform_ids(store: &Storage, segment: &Segment) -> Result<bool, ApiError> {
     if segment.consecutive_ids_from.is_some() {
         return Ok(true);
+    }
+    if let Some((lo, hi)) = &segment.id_range {
+        return Ok(std::mem::discriminant(lo) == std::mem::discriminant(hi));
     }
     let ids = ids(store, segment).await?;
     Ok(match (ids.first(), ids.last()) {

@@ -3617,6 +3617,7 @@ mod tests {
                 live: ann_file,
                 live_generation: 0,
                 consecutive_ids_from: None,
+                id_range: None,
             }],
             dir: dir_file,
             pages: None,

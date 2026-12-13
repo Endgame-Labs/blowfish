@@ -13,30 +13,50 @@
 //! exactly what a fresh walk gives. When the changes outnumber the tail's rows (a publication
 //! drained it, or the schema changed), the index is rebuilt from the current rows instead.
 //!
-//! One index per namespace, shared by all its snapshots through [`crate::NamespaceState`]. A
-//! sync takes the index out of its slot, counts with no lock held, and puts it back, so the
-//! lock never spans parallel work: counting runs on the query pool, and a pool thread that joins
-//! its pieces may run another queued query on the same thread, which would lock the same mutex
-//! again. A query that finds a sync under way does not wait (that sync's thread could be waiting
-//! on this very one): it walks the gathered tail rows for its own terms, which is what every
-//! query did before the index. Writes use `try_lock` and skip on contention. A poisoned lock
-//! resets the slot, since a panic may have left counts half-applied.
+//! One index per namespace, shared by all its snapshots through [`crate::NamespaceState`]. The
+//! index is immutable once published (its maps are persistent, so copying one is constant
+//! time): a query copies the published one out under the lock, brings its copy up to its own
+//! tail with no lock held, and publishes the copy, so the lock never spans parallel work.
 //!
-//! The index holds one df entry per distinct term in the tail. On 300,000 NQ passages that is
-//! 316,282 terms and 13.9 MB (44 bytes a term, 46 bytes a row), 9.1 percent of the tail's 153.6 MB
-//! of logical bytes (the figure `drain::tail_limit` counts) but about 1.6 percent of what the
-//! rows' analyses account for (863 MB, charged before Round TW3 corrected it), and within the headroom `drain::TAIL_AMPLIFICATION` keeps (a
-//! measured 3.4 times, counted as 4). It retains the previous tail's row map only until the next
-//! sync, and drops itself once writes since the last sync outnumber the tail's rows
-//! ([`TailTextStats::note_writes`]), so a flushed or churned tail is not kept alive by an idle
-//! index.
+//! **One query does a given sync.** Without care, every query that starts before the first one
+//! publishes would copy the base and count the same changes itself (on a 300,000-row tail after
+//! a drain, eight queries tokenized it eight times). A query that finds the index it needs
+//! missing registers a flight for its snapshot ([`TailTextStats::single_flight`]); queries on
+//! that very snapshot wait for it and then read its published index. A query on another snapshot
+//! counts its own change, as before (the later publication wins), and none falls back to walking
+//! the rows. A flight ends when its guard drops, so a builder that is cancelled or panics hands
+//! the work to the next query, and the counting runs on a pool of its own (so that a waiter can
+//! never sit on a thread the builder needs).
+//!
+//! **Each new row is tokenized once.** The sync tokenizes a row to count it, and from those same
+//! tokens makes the row's analysis and puts it in the analysis cache, so the prepared tail that
+//! follows finds it there. A removed row is tokenized (its terms must leave the registry as
+//! strings; its old analysis holds hashes only), and the prepared tail never tokenizes a removed
+//! row. Writes use `try_lock` and skip on contention. A poisoned lock resets the slot, since a
+//! panic may have left counts half-applied.
+//!
+//! The index holds one entry per distinct term in the tail, twice over: a hash map (what an
+//! analysis is matched through) and a sorted set of the terms (so a prefix is a range scan).
+//! Measured with the allocator on a 300,000-row tail of 316,957 distinct terms (`tw2b_memory`,
+//! synthetic text with NQ's term count; the NQ passages themselves are not kept on the build
+//! machine), the index is 47.9 MB: 151 bytes a term and 160 a row. The hash map is 27.3 MB (86
+//! bytes a term), the sorted set 10.1 MB (32), and the term strings, which the two share, 10.1 MB
+//! (32). That is 8.8 percent of the 543 MB the rows' analyses are charged (1,810 bytes a row), and
+//! on NQ's 153.6 MB of logical tail bytes (the figure `drain::tail_limit` counts) about 0.31 of
+//! them, not the 0.09 an earlier estimate gave. The analyses shrank by 705 bytes a row
+//! (1.38 logical bytes per tail byte) when they became hashes, more than this adds, so the
+//! headroom `drain::TAIL_AMPLIFICATION` keeps still holds.
+//!
+//! The index retains the previous tail's row map only until the next sync, and drops itself once
+//! writes since the last sync outnumber the tail's rows ([`TailTextStats::note_writes`]), so a
+//! flushed or churned tail is not kept alive by an idle index.
 use crate::text::QueryTerms;
-use crate::text_tail::{Analysis, Analyzer, PreparedTail};
+use crate::text_tail::{Analyzer, PreparedTail};
 use bf_types::{Document, Id};
 use bf_wal::NamespaceStats;
 use std::collections::HashMap;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -44,20 +64,86 @@ use std::sync::{
 pub(crate) struct TailTextStats {
     slot: Mutex<Slot>,
     writes: AtomicU64,
+    /// Rows tokenized by index syncs, for the tests that count them (a row counted once is one).
+    #[cfg(test)]
+    tokenized: AtomicU64,
 }
 
 /// What the lock guards. The index is taken out while a sync counts, so the lock is never held
 /// across the (parallel) counting.
 #[derive(Default)]
 struct Slot {
-    index: Option<Index>,
-    /// A sync has the index out.
-    building: bool,
+    index: Option<Arc<Index>>,
     /// Bumped by [`TailTextStats::clear`], so a sync that began before a drain does not put its
     /// stale index back.
     epoch: u64,
     /// The prepared tail of the latest snapshot a query asked about, for the next to extend.
     rows: Option<Rows>,
+    /// The sync or rebuild under way, if any (see [`TailTextStats::single_flight`]).
+    flight: Option<Flight>,
+}
+
+/// The sync or rebuild one query is doing for the rest: the thread doing it, for which snapshot
+/// of the tail, and what the others wait on.
+#[derive(Clone)]
+struct Flight {
+    owner: std::thread::ThreadId,
+    target: imbl::OrdMap<Id, Arc<Document>>,
+    done: Arc<Done>,
+}
+
+/// Set when a flight ends, whichever way.
+#[derive(Default)]
+struct Done {
+    finished: Mutex<bool>,
+    ended: Condvar,
+}
+
+impl Done {
+    fn wait(&self) {
+        let mut finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
+        while !*finished {
+            finished = self.ended.wait(finished).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+    fn finish(&self) {
+        *self.finished.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.ended.notify_all();
+    }
+}
+
+/// The right to do a piece of shared work. Dropping it (the work is done, or the query building
+/// it panicked) ends the flight and wakes every query waiting on it, and the next one that still
+/// needs the work takes over. Drop it only after every slot guard is released: it locks the slot.
+pub(crate) struct FlightGuard<'a> {
+    stats: &'a TailTextStats,
+    done: Arc<Done>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut slot = self.stats.slot();
+            if slot
+                .flight
+                .as_ref()
+                .is_some_and(|f| Arc::ptr_eq(&f.done, &self.done))
+            {
+                slot.flight = None;
+            }
+        }
+        self.done.finish();
+    }
+}
+
+/// What [`TailTextStats::single_flight`] decided.
+enum Turn<'a> {
+    /// The work is already published: read it.
+    Ready,
+    /// Do the work. `None` when there is no flight to take (another is out for a different
+    /// snapshot, or this thread owns it): the query works alone, as every query did before
+    /// flights.
+    Build(Option<FlightGuard<'a>>),
 }
 
 /// A prepared tail and the row map it was made from.
@@ -78,24 +164,211 @@ impl Slot {
     }
 }
 
+#[derive(Clone)]
 struct Index {
     key: Arc<str>,
     docs: imbl::OrdMap<Id, Arc<Document>>,
     fields: HashMap<String, Field>,
+    /// The terms of `fields`, as a snapshot for the queries that use this index.
+    registry: Arc<TailRegistry>,
 }
 
-#[derive(Default)]
+/// One term's entry in the registry: the distinct terms of the tail that have this hash, each
+/// with the number of tail rows that contain it. Almost always one.
+#[derive(Clone)]
+enum Entry {
+    One(Arc<str>, u64),
+    /// Two or more distinct terms share the hash.
+    Many(Arc<[(Arc<str>, u64)]>),
+}
+
+/// What a field of the tail holds, with every distinct term kept by hash.
+///
+/// **The guard that keeps hashed scoring exact.** A row's analysis holds each term as a 48-bit
+/// hash and a count, so it cannot tell two terms with the same hash apart. This registry is the
+/// proof that no query ever has to. It holds every distinct term of the tail (kept exact: each
+/// row added or removed updates it with the row's real terms, so it never goes stale), under its
+/// hash. For a query term `q` with hash `h`:
+/// - no entry for `h`, or an entry that does not hold `q`: no row of the tail contains `q` (a row
+///   that did would have put `q` under `h`), so its count is zero in every row;
+/// - an entry that holds exactly `q`: `q` is the only term of the tail with hash `h`, so a row's
+///   entry with hash `h` is `q`, with its exact count (the analysis never merged `q` with
+///   another term, since there is none);
+/// - an entry that holds `q` and others: a collision. A hash match proves nothing, so a match is
+///   confirmed against the row's tokens, and a row without the hash still cannot contain `q`.
+///
+/// A prefix is the same: it matches the hashes of the registry's terms that start with it, and
+/// only while none of them is shared with a term that does not (else every match is confirmed).
+/// A document frequency is read from the entry, by the exact string. So a collision costs speed
+/// and never changes a score, a count, or a document frequency.
+///
+/// The map is persistent (`imbl`), so a query takes a snapshot of it in constant time and a
+/// later sync never waits for, or copies under, a query that is still scoring.
+#[derive(Clone, Default)]
 struct Field {
+    documents: u64,
+    total_length: u64,
+    terms: Terms,
+}
+
+/// The distinct terms of a field of the tail, two ways: by hash (what a row's analysis is
+/// matched through) and sorted (so a prefix is a range scan, not a pass over every term).
+#[derive(Clone, Default)]
+struct Terms {
+    by_hash: imbl::HashMap<u64, Entry>,
+    /// Exactly the terms held in `by_hash`, each sharing its string with its entry.
+    sorted: imbl::OrdSet<Arc<str>>,
+}
+
+impl Field {
+    fn add(&mut self, counts: Count) {
+        self.documents += counts.documents;
+        self.total_length += counts.total_length;
+        for (term, df) in counts.document_frequencies {
+            let hash = bf_text::term_hash(&term);
+            let mut fresh = |term: Box<str>| {
+                let term: Arc<str> = term.into();
+                self.terms.sorted.insert(term.clone());
+                term
+            };
+            let entry = match self.terms.by_hash.get(&hash) {
+                None => Entry::One(fresh(term), df),
+                Some(Entry::One(have, n)) if **have == *term => Entry::One(have.clone(), n + df),
+                Some(Entry::One(have, n)) => {
+                    Entry::Many([(have.clone(), *n), (fresh(term), df)].into())
+                }
+                Some(Entry::Many(group)) => {
+                    let mut group: Vec<_> = group.to_vec();
+                    match group.iter_mut().find(|(have, _)| **have == *term) {
+                        Some((_, n)) => *n += df,
+                        None => group.push((fresh(term), df)),
+                    }
+                    Entry::Many(group.into())
+                }
+            };
+            self.terms.by_hash.insert(hash, entry);
+        }
+    }
+    fn subtract(&mut self, counts: Count) {
+        self.documents = self.documents.saturating_sub(counts.documents);
+        self.total_length = self.total_length.saturating_sub(counts.total_length);
+        for (term, df) in counts.document_frequencies {
+            let hash = bf_text::term_hash(&term);
+            let entry = match self.terms.by_hash.get(&hash) {
+                Some(Entry::One(have, n)) if **have == *term => {
+                    (*n > df).then(|| Entry::One(have.clone(), n - df))
+                }
+                Some(Entry::Many(group)) => {
+                    let group: Vec<_> = group
+                        .iter()
+                        .filter_map(|(have, n)| {
+                            if **have == *term {
+                                (*n > df).then(|| (have.clone(), n - df))
+                            } else {
+                                Some((have.clone(), *n))
+                            }
+                        })
+                        .collect();
+                    // One term left under the hash: it is alone again.
+                    match group.as_slice() {
+                        [] => None,
+                        [(only, n)] => Some(Entry::One(only.clone(), *n)),
+                        _ => Some(Entry::Many(group.into())),
+                    }
+                }
+                other => other.cloned(),
+            };
+            let kept = |entry: &Entry| match entry {
+                Entry::One(have, _) => **have == *term,
+                Entry::Many(group) => group.iter().any(|(have, _)| **have == *term),
+            };
+            if !entry.as_ref().is_some_and(kept) {
+                self.terms.sorted.remove(&*term);
+            }
+            match entry {
+                Some(entry) => self.terms.by_hash.insert(hash, entry),
+                None => self.terms.by_hash.remove(&hash),
+            };
+        }
+    }
+    fn df(&self, term: &str) -> Option<u64> {
+        match self.terms.by_hash.get(&bf_text::term_hash(term))? {
+            Entry::One(have, n) => (**have == *term).then_some(*n),
+            Entry::Many(group) => group.iter().find(|(have, _)| **have == *term).map(|g| g.1),
+        }
+    }
+}
+
+/// A snapshot of the registries of every field of the tail, for the query that synced them.
+pub(crate) struct TailRegistry {
+    fields: HashMap<String, Terms>,
+}
+
+impl TailRegistry {
+    /// Tell `query`, a prepared query on `field`, which of its hash matches can be trusted.
+    pub(crate) fn bind(&self, field: &str, query: &mut bf_text::PreparedQuery<'_>) {
+        use bf_text::{PrefixMode, TermMode};
+        let empty = Terms::default();
+        let terms = self.fields.get(field).unwrap_or(&empty);
+        query.bind(
+            |term, hash| match terms.by_hash.get(&hash) {
+                None => TermMode::Absent,
+                Some(Entry::One(have, _)) if **have == *term => TermMode::Hash,
+                Some(Entry::One(..)) => TermMode::Absent,
+                Some(Entry::Many(group)) => {
+                    if group.iter().any(|(have, _)| **have == *term) {
+                        TermMode::Verify
+                    } else {
+                        TermMode::Absent
+                    }
+                }
+            },
+            |prefix| {
+                // The terms that start with `prefix` are one run of the sorted set: a range scan
+                // from the prefix, not a pass over every term of the field.
+                let from = (
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                );
+                let mut hashes = Vec::new();
+                for term in terms.sorted.range::<_, str>(from) {
+                    if !term.starts_with(prefix) {
+                        break;
+                    }
+                    let hash = bf_text::term_hash(term);
+                    if matches!(terms.by_hash.get(&hash), Some(Entry::Many(_))) {
+                        // A row's entry could be a term that does not match.
+                        return PrefixMode::Verify;
+                    }
+                    hashes.push(hash);
+                }
+                hashes.sort_unstable();
+                if hashes.is_empty() {
+                    PrefixMode::Absent
+                } else {
+                    PrefixMode::Hashes(hashes.into())
+                }
+            },
+        );
+    }
+}
+
+/// The counts of a set of rows, per field: what is added to or taken from a [`Field`].
+#[derive(Default)]
+struct Count {
     documents: u64,
     total_length: u64,
     document_frequencies: HashMap<Box<str>, u64>,
 }
 
-impl Field {
-    fn add_row(&mut self, terms: &bf_text::DocumentTerms) {
+impl Count {
+    fn add_row(&mut self, tokens: &[bf_text::Token]) {
         self.documents += 1;
-        self.total_length += u64::from(terms.len().max(1));
-        for (term, _) in terms.terms() {
+        self.total_length += tokens.len().max(1) as u64;
+        let mut distinct: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        for term in distinct {
             match self.document_frequencies.get_mut(term) {
                 Some(count) => *count += 1,
                 None => {
@@ -104,55 +377,82 @@ impl Field {
             }
         }
     }
-    fn merge(&mut self, other: Field) {
+    fn merge(&mut self, other: Count) {
         self.documents += other.documents;
         self.total_length += other.total_length;
         for (term, count) in other.document_frequencies {
             *self.document_frequencies.entry(term).or_default() += count;
         }
     }
-    fn subtract(&mut self, other: Field) {
-        self.documents = self.documents.saturating_sub(other.documents);
-        self.total_length = self.total_length.saturating_sub(other.total_length);
-        for (term, count) in other.document_frequencies {
-            if let Some(have) = self.document_frequencies.get_mut(&term) {
-                *have = have.saturating_sub(count);
-                if *have == 0 {
-                    self.document_frequencies.remove(&term);
-                }
-            }
-        }
-    }
 }
 
-/// The counts of a set of row analyses, per field.
-fn tally(rows: &[Arc<Analysis>]) -> HashMap<String, Field> {
-    let mut fields: HashMap<String, Field> = HashMap::new();
-    for row in rows {
-        for (name, terms) in &row.fields {
-            match fields.get_mut(name) {
-                Some(field) => field.add_row(terms),
-                None => fields.entry(name.clone()).or_default().add_row(terms),
+/// The counts of a set of rows, per field.
+///
+/// Each row is tokenized once. With `admit` (the rows being added), those tokens also make the
+/// row's analysis and put it in the analysis cache, so the prepared tail that follows finds it
+/// there and the row is not tokenized a second time. A row being removed has no analysis to keep:
+/// its terms are needed as strings to take its counts back out of the registry (its old
+/// analysis holds hashes only, which names a term only where no other shares the hash), and the
+/// prepared tail never tokenizes a removed row.
+fn tally(analyzer: &Analyzer, docs: &[&Arc<Document>], admit: bool) -> HashMap<String, Count> {
+    let mut fields: HashMap<String, Count> = HashMap::new();
+    let mut add = |name: &str, tokens: &[bf_text::Token]| match fields.get_mut(name) {
+        Some(field) => field.add_row(tokens),
+        None => fields.entry(name.to_owned()).or_default().add_row(tokens),
+    };
+    for doc in docs {
+        if admit {
+            analyzer.tail_counting(doc, &mut add);
+        } else {
+            for (name, tokens) in analyzer.field_tokens(doc) {
+                add(name, &tokens);
             }
         }
     }
     fields
 }
 
-/// [`tally`], with large sets counted in parallel chunks on the query pool and merged.
-fn tally_parallel(rows: &[Arc<Analysis>]) -> HashMap<String, Field> {
+/// The pool that counts a large set of rows, apart from the query pool so that nothing a
+/// counting thread could run is a query: a query waiting for a sync (see
+/// [`TailTextStats::single_flight`]) can then never sit on a thread the sync needs. It runs only
+/// counting jobs, which never block. The builder's own thread waits while the pool counts, so
+/// the CPUs in use do not exceed the query pool's.
+fn tally_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(crate::query_worker::workers().current_num_threads())
+            .thread_name(|i| format!("bf-tally-{i}"))
+            .build()
+            .expect("tally pool")
+    })
+}
+
+/// [`tally`], with large sets counted in parallel chunks on the [`tally_pool`] and merged.
+fn tally_parallel(
+    analyzer: &Analyzer,
+    docs: &[&Arc<Document>],
+    admit: bool,
+) -> HashMap<String, Count> {
     use rayon::prelude::*;
-    if rows.len() < 4096 || !crate::fan_out() {
-        return tally(rows);
+    // The forced-collision mask is thread-local (see `bf_text::collisions`): fanning out would
+    // hash on threads that have no mask and make the registry disagree with the analyses.
+    #[cfg(test)]
+    debug_assert!(
+        !(bf_text::collisions::active() && docs.len() >= 4096),
+        "a forced-collision test must stay under the 4,096-row fan-out"
+    );
+    if docs.len() < 4096 || !crate::fan_out() {
+        return tally(analyzer, docs, admit);
     }
-    let pool = crate::query_worker::workers();
-    let chunks = pool.current_num_threads().saturating_sub(1).max(1);
+    let pool = tally_pool();
+    let chunks = pool.current_num_threads();
     let parts: Vec<_> = pool.install(|| {
-        rows.par_chunks(rows.len().div_ceil(chunks))
-            .map(tally)
+        docs.par_chunks(docs.len().div_ceil(chunks))
+            .map(|chunk| tally(analyzer, chunk, admit))
             .collect()
     });
-    let mut total: HashMap<String, Field> = HashMap::new();
+    let mut total: HashMap<String, Count> = HashMap::new();
     for part in parts {
         for (name, field) in part {
             total.entry(name).or_default().merge(field);
@@ -262,6 +562,59 @@ impl TailTextStats {
         tail
     }
 
+    /// Decide who does the sync or rebuild of the counts for the snapshot `docs`, which `ready`
+    /// says is not yet published. A query that finds a flight under way for the very same
+    /// snapshot waits for it to end, then looks again (the index is published by then, unless a
+    /// write dropped it, in which case the next query builds). So a burst of queries on one
+    /// snapshot after a drain or a schema change does one rebuild, not one each. A query on
+    /// another snapshot works alone and unregistered, as every query did before.
+    ///
+    /// **Why waiting cannot deadlock.** A waiter blocks its thread, and a pool thread that waits
+    /// for its pieces runs queued queries meanwhile, on top of what it was doing. Two things
+    /// follow, and each is handled:
+    /// - A query run on top of the builder's own thread (the builder waits for its counting, and
+    ///   runs another query) would wait for a flight whose builder cannot resume until it
+    ///   returns. It works alone instead: the flight's owner is this thread.
+    /// - A query run on top of a thread that holds a piece of the builder's counting would hold
+    ///   up that piece. So the counting runs on a pool of its own that runs nothing else
+    ///   ([`tally_pool`]), and the builder needs no thread that could run a query.
+    ///
+    /// Flights are one at a time, so no two builders wait on each other, and the guard ends the
+    /// flight even if its builder panics.
+    fn single_flight(
+        &self,
+        docs: &imbl::OrdMap<Id, Arc<Document>>,
+        ready: impl Fn(&Slot) -> bool,
+    ) -> Turn<'_> {
+        loop {
+            let done = {
+                let mut slot = self.slot();
+                if ready(&slot) {
+                    return Turn::Ready;
+                }
+                match &slot.flight {
+                    None => {
+                        let done = Arc::new(Done::default());
+                        slot.flight = Some(Flight {
+                            owner: std::thread::current().id(),
+                            target: docs.clone(),
+                            done: done.clone(),
+                        });
+                        return Turn::Build(Some(FlightGuard { stats: self, done }));
+                    }
+                    Some(flight)
+                        if flight.owner != std::thread::current().id()
+                            && flight.target.ptr_eq(docs) =>
+                    {
+                        flight.done.clone()
+                    }
+                    Some(_) => return Turn::Build(None),
+                }
+            };
+            done.wait();
+        }
+    }
+
     /// Forget the counted tail (a publication has drained it), including one a sync has out.
     pub(crate) fn clear(&self) {
         let mut slot = self.slot();
@@ -271,93 +624,70 @@ impl TailTextStats {
     }
 
     /// Add the tail's document count, total length, and the document frequency of each term in
-    /// `terms` to `stats`. `rows` are the analyses of `docs`, as gathered by the caller.
+    /// `terms` to `stats`, and return the registry of the tail's terms (which hash matches of a
+    /// row's analysis the scoring can trust).
     ///
-    /// The lock is held only to take the index out and to put it back, never while counting, so
-    /// the parallel counting (which may run other queued queries on this thread while it joins)
-    /// can never find the lock held by its own thread. A caller that finds a sync under way
-    /// does not wait for it (it could be waiting for work on this very thread): it walks `rows`
-    /// for just its own terms, the pre-index cost, and leaves the index alone.
+    /// The lock is held only to copy the published index out and to publish a new one, never
+    /// while counting, so the parallel counting (which may run other queued queries on this
+    /// thread while it joins) can never find the lock held by its own thread.
     pub(crate) fn adjust(
         &self,
         analyzer: &Analyzer,
         docs: &imbl::OrdMap<Id, Arc<Document>>,
-        rows: &PreparedTail,
         terms: &QueryTerms,
         stats: &mut NamespaceStats,
-    ) {
-        let (taken, epoch) = {
-            let mut slot = self.slot();
-            self.writes.store(0, Ordering::Relaxed);
-            if slot.building {
-                drop(slot);
-                walk(analyzer, docs, rows, terms, stats);
-                return;
-            }
-            slot.building = true;
-            (slot.index.take(), slot.epoch)
+    ) -> Arc<TailRegistry> {
+        let ready = |slot: &Slot| {
+            slot.index
+                .as_ref()
+                .is_some_and(|index| index.key == *analyzer.key() && index.docs.ptr_eq(docs))
         };
-        // Clears `building` even if counting panics (the index is then simply gone).
-        let _building = Building(self);
-        let mut index = match taken {
-            Some(index) if index.key == *analyzer.key() => index,
-            _ => Index {
+        // Exactly one query does a given sync or rebuild: the rest wait for its published index
+        // (the guard is released when this call ends, after the publication).
+        let _flight = match self.single_flight(docs, ready) {
+            Turn::Ready => None,
+            Turn::Build(guard) => guard,
+        };
+        let (base, epoch) = {
+            let slot = self.slot();
+            self.writes.store(0, Ordering::Relaxed);
+            (slot.index.clone(), slot.epoch)
+        };
+        let base = base.filter(|index| index.key == *analyzer.key());
+        if let Some(index) = base.as_ref().filter(|index| index.docs.ptr_eq(docs)) {
+            index.add_to(terms, stats);
+            return index.registry.clone();
+        }
+        let mut index = base.map_or_else(
+            || Index {
                 key: analyzer.key().clone(),
                 docs: Default::default(),
                 fields: HashMap::new(),
+                registry: Arc::new(TailRegistry {
+                    fields: HashMap::new(),
+                }),
             },
-        };
-        index.sync(analyzer, docs);
+            |index| (*index).clone(),
+        );
+        let _tokenized = index.sync(analyzer, docs);
+        #[cfg(test)]
+        self.tokenized
+            .fetch_add(_tokenized as u64, Ordering::Relaxed);
         index.add_to(terms, stats);
+        let registry = index.registry.clone();
         let mut slot = self.slot();
         if slot.epoch == epoch {
-            slot.index = Some(index);
+            slot.index = Some(Arc::new(index));
         }
+        registry
     }
 
     #[cfg(test)]
     fn resident_terms(&self) -> usize {
         let slot = self.slot();
         slot.index.as_ref().map_or(0, |index| {
-            index
-                .fields
-                .values()
-                .map(|f| f.document_frequencies.len())
-                .sum()
+            index.fields.values().map(|f| f.terms.by_hash.len()).sum()
         })
-    }
-}
-
-/// Resets [`Slot::building`] when a sync ends, normally or by unwinding.
-struct Building<'a>(&'a TailTextStats);
-
-impl Drop for Building<'_> {
-    fn drop(&mut self) {
-        self.0.slot().building = false;
-    }
-}
-
-/// The counts of `rows` for `terms` alone, by walking every row (what each query did before the
-/// index existed).
-fn walk(
-    analyzer: &Analyzer,
-    docs: &imbl::OrdMap<Id, Arc<Document>>,
-    rows: &PreparedTail,
-    terms: &QueryTerms,
-    stats: &mut NamespaceStats,
-) {
-    for (index, doc) in docs.values().enumerate() {
-        let analysis = analyzer.tail_in(rows, index, doc);
-        for (name, document) in &analysis.fields {
-            let field = stats.text.entry(name.clone()).or_default();
-            field.documents += 1;
-            field.total_length += u64::from(document.len().max(1));
-            for term in terms.get(name).into_iter().flatten() {
-                if document.frequency(term) > 0 {
-                    *field.document_frequencies.entry(term.clone()).or_default() += 1;
-                }
-            }
-        }
     }
 }
 
@@ -371,14 +701,15 @@ impl Index {
             out.documents += field.documents;
             out.total_length += field.total_length;
             for term in terms.get(name).into_iter().flatten() {
-                if let Some(count) = field.document_frequencies.get(term.as_str()) {
+                if let Some(count) = field.df(term) {
                     *out.document_frequencies.entry(term.clone()).or_default() += count;
                 }
             }
         }
     }
 
-    fn sync(&mut self, analyzer: &Analyzer, docs: &imbl::OrdMap<Id, Arc<Document>>) {
+    /// Bring the counts to `docs`, and return how many rows were tokenized to do it.
+    fn sync(&mut self, analyzer: &Analyzer, docs: &imbl::OrdMap<Id, Arc<Document>>) -> usize {
         let mut old: Vec<&Arc<Document>> = Vec::new();
         let mut new: Vec<&Arc<Document>> = Vec::new();
         for item in self.docs.diff(docs) {
@@ -397,9 +728,9 @@ impl Index {
             old.clear();
             new = docs.values().collect();
         }
+        let (old_rows, new_rows) = (old.len(), new.len());
         if !old.is_empty() {
-            let rows = analyzer.analyze_all(&old);
-            for (name, field) in tally_parallel(&rows) {
+            for (name, field) in tally_parallel(analyzer, &old, false) {
                 if let Some(have) = self.fields.get_mut(&name) {
                     have.subtract(field);
                 }
@@ -407,12 +738,20 @@ impl Index {
             self.fields.retain(|_, field| field.documents > 0);
         }
         if !new.is_empty() {
-            let rows = analyzer.analyze_all(&new);
-            for (name, field) in tally_parallel(&rows) {
-                self.fields.entry(name).or_default().merge(field);
+            for (name, field) in tally_parallel(analyzer, &new, true) {
+                self.fields.entry(name).or_default().add(field);
             }
         }
+        let tokenized = old_rows + new_rows;
         self.docs = docs.clone();
+        self.registry = Arc::new(TailRegistry {
+            fields: self
+                .fields
+                .iter()
+                .map(|(name, field)| (name.clone(), field.terms.clone()))
+                .collect(),
+        });
+        tokenized
     }
 }
 
@@ -469,7 +808,7 @@ mod tests {
     ) -> NamespaceStats {
         let mut stats = NamespaceStats::default();
         let analyzer = Analyzer::new(schema);
-        slot.adjust(&analyzer, docs, &analyzer.gather(docs), terms, &mut stats);
+        slot.adjust(&analyzer, docs, terms, &mut stats);
         stats
     }
 
@@ -495,6 +834,188 @@ mod tests {
 
     /// Randomized inserts, replaces, and deletes (with drains between): the kept index gives
     /// exactly the counts of a fresh walk, for snapshots taken in order and out of order.
+    /// The text of a document's `text` field, tokenized as the engine does.
+    fn tokens_of_text(schema: &Schema, doc: &Document) -> Vec<bf_text::Token> {
+        let cfg = schema["text"].text_config().unwrap();
+        doc.get("text")
+            .filter(|v| !v.is_null())
+            .map(|v| crate::text::tokens(v, &cfg))
+            .unwrap_or_default()
+    }
+
+    /// With hashes shrunk to three bits (so most distinct terms share one), document frequencies
+    /// and BM25 scores through the registry stay bit-identical to the reference scorer, for exact
+    /// terms, absent terms, and prefixes, across inserts, replaces, and deletes.
+    #[test]
+    fn forced_hash_collisions_never_change_a_count_or_a_score() {
+        let schema = schema();
+        let cfg = schema["text"].text_config().unwrap();
+        let params = bf_text::FtsParams::default();
+        bf_text::collisions::with_mask(0b111, || {
+            let mut x: u64 = 0x2545F4914F6CDD1D;
+            let mut rnd = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            let slot = TailTextStats::default();
+            let mut docs: imbl::OrdMap<Id, Arc<Document>> = Default::default();
+            let mut collided = false;
+            for step in 0..60u64 {
+                for _ in 0..rnd() % 12 {
+                    let id = rnd() % 50;
+                    if rnd() % 5 == 0 {
+                        docs.remove(&Id::Uint(id));
+                    } else {
+                        docs.insert(Id::Uint(id), row(&mut rnd, id));
+                    }
+                }
+                let analyzer = Analyzer::new(&schema);
+                let corpus = bf_text::CorpusStats::from_documents(
+                    &docs
+                        .values()
+                        .map(|d| tokens_of_text(&schema, d))
+                        .collect::<Vec<_>>(),
+                );
+                for raw in [
+                    "red",
+                    "fox red",
+                    "été",
+                    "missing",
+                    "w1 w2 w3 a",
+                    "pre",
+                    "zz prefix",
+                ] {
+                    let terms: QueryTerms = [
+                        (
+                            "text".to_owned(),
+                            crate::text::tokens(&json!(raw), &cfg)
+                                .into_iter()
+                                .map(|t| t.text)
+                                .collect(),
+                        ),
+                        ("other".to_owned(), Default::default()),
+                    ]
+                    .into();
+                    let mut got = NamespaceStats::default();
+                    let registry = slot.adjust(&analyzer, &docs, &terms, &mut got);
+                    sorted_is_exact(&registry);
+                    collided |= registry
+                        .fields
+                        .values()
+                        .any(|f| f.by_hash.values().any(|e| matches!(e, Entry::Many(_))));
+                    same_counts(
+                        &oracle(&schema, &docs),
+                        &got,
+                        &terms,
+                        &format!("{raw} {step}"),
+                    );
+                    for prefix in [false, true] {
+                        let query =
+                            bf_text::Query::new(crate::text::tokens(&json!(raw), &cfg), prefix);
+                        let mut scorer = bf_text::PreparedQuery::new(&query, &corpus, &params);
+                        registry.bind("text", &mut scorer);
+                        for doc in docs.values() {
+                            let analysis = analyzer.tail(doc);
+                            let tokens = tokens_of_text(&schema, doc);
+                            let want = bf_text::score_document(&tokens, &query, &corpus, &params);
+                            let got = analysis.fields.get("text").map_or(0.0, |terms| {
+                                scorer.score(terms, || analyzer.tokens_of(doc, "text"))
+                            });
+                            // A missing field scores zero too (the reference sees no tokens).
+                            let want = if analysis.fields.contains_key("text") {
+                                want
+                            } else {
+                                0.0
+                            };
+                            assert_eq!(
+                                got.to_bits(),
+                                want.to_bits(),
+                                "{raw} prefix={prefix} {step}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(collided, "the mask must have produced a collision");
+        });
+    }
+
+    /// A tail whose rows hold a term more than 65,535 times, a non-ASCII term, an empty document,
+    /// and a missing field, scored against the reference.
+    #[test]
+    fn long_counts_non_ascii_and_empty_rows_score_exactly() {
+        let schema = schema();
+        let cfg = schema["text"].text_config().unwrap();
+        let params = bf_text::FtsParams::default();
+        let mut docs: imbl::OrdMap<Id, Arc<Document>> = Default::default();
+        let texts = [
+            format!("{} 東京 été", "hot ".repeat(70_000)),
+            "hot hot 東京".to_owned(),
+            String::new(),
+            "été été été".to_owned(),
+        ];
+        for (id, text) in texts.iter().enumerate() {
+            docs.insert(
+                Id::Uint(id as u64),
+                Arc::new(serde_json::from_value(json!({"id": id, "text": text})).unwrap()),
+            );
+        }
+        docs.insert(
+            Id::Uint(9),
+            Arc::new(serde_json::from_value(json!({"id": 9})).unwrap()),
+        );
+        let analyzer = Analyzer::new(&schema);
+        let corpus = bf_text::CorpusStats::from_documents(
+            &docs
+                .values()
+                .map(|d| tokens_of_text(&schema, d))
+                .collect::<Vec<_>>(),
+        );
+        let slot = TailTextStats::default();
+        for raw in ["hot", "東京", "été hot", "hot 東", "é", ""] {
+            let terms: QueryTerms = [
+                (
+                    "text".to_owned(),
+                    crate::text::tokens(&json!(raw), &cfg)
+                        .into_iter()
+                        .map(|t| t.text)
+                        .collect(),
+                ),
+                ("other".to_owned(), Default::default()),
+            ]
+            .into();
+            let mut got = NamespaceStats::default();
+            let registry = slot.adjust(&analyzer, &docs, &terms, &mut got);
+            same_counts(&oracle(&schema, &docs), &got, &terms, raw);
+            for prefix in [false, true] {
+                let query = bf_text::Query::new(crate::text::tokens(&json!(raw), &cfg), prefix);
+                let mut scorer = bf_text::PreparedQuery::new(&query, &corpus, &params);
+                registry.bind("text", &mut scorer);
+                for doc in docs.values() {
+                    let analysis = analyzer.tail(doc);
+                    let want = if analysis.fields.contains_key("text") {
+                        bf_text::score_document(
+                            &tokens_of_text(&schema, doc),
+                            &query,
+                            &corpus,
+                            &params,
+                        )
+                    } else {
+                        0.0
+                    };
+                    let got = analysis.fields.get("text").map_or(0.0, |terms| {
+                        scorer.score(terms, || analyzer.tokens_of(doc, "text"))
+                    });
+                    assert_eq!(got.to_bits(), want.to_bits(), "{raw} prefix={prefix}");
+                }
+            }
+        }
+        let long = analyzer.tail(&docs[&Id::Uint(0)]);
+        assert_eq!(long.fields["text"].frequency("hot"), 70_000);
+    }
+
     #[test]
     fn index_matches_a_fresh_walk_across_inserts_replaces_deletes_and_drains() {
         let schema = schema();
@@ -614,7 +1135,7 @@ mod tests {
         let _ = std::thread::spawn(move || {
             let mut guard = held.slot.lock().unwrap();
             // A half-applied update: counts that no tail has.
-            guard.index.as_mut().unwrap().fields.clear();
+            Arc::make_mut(guard.index.as_mut().unwrap()).fields.clear();
             panic!("poison");
         })
         .join();
@@ -624,45 +1145,6 @@ mod tests {
         same_counts(&oracle(&schema, &docs), &got, &terms, "after poison");
         assert!(!slot.slot.is_poisoned());
         assert!(slot.resident_terms() > 0);
-    }
-
-    /// A reader that finds a sync under way (`building`) neither waits for it nor touches the
-    /// index: it walks the rows for its own terms and gets exactly the fresh walk's counts. The
-    /// old locking made such a reader wait on the mutex, which deadlocked when the sync's own
-    /// thread was the reader.
-    #[test]
-    fn a_reader_during_a_sync_walks_without_waiting() {
-        let schema = schema();
-        let slot = TailTextStats::default();
-        let mut rnd = {
-            let mut x = 777u64;
-            move || {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x
-            }
-        };
-        let docs: imbl::OrdMap<Id, Arc<Document>> = (0..300)
-            .map(|id| (Id::Uint(id), row(&mut rnd, id)))
-            .collect();
-        let terms: QueryTerms = [
-            (
-                "text".to_owned(),
-                ["red", "fox", "été"].map(String::from).into(),
-            ),
-            ("other".to_owned(), ["blue", "w2"].map(String::from).into()),
-        ]
-        .into();
-        slot.slot().building = true;
-        let got = via_index(&slot, &schema, &docs, &terms);
-        same_counts(&oracle(&schema, &docs), &got, &terms, "fallback walk");
-        let after = slot.slot();
-        assert!(
-            after.building,
-            "the reader left the other sync's flag alone"
-        );
-        assert!(after.index.is_none(), "the reader did not install an index");
     }
 
     /// A poison reset moves the epoch forward, so a sync from before it cannot put back a
@@ -675,18 +1157,6 @@ mod tests {
         };
         slot.reset();
         assert_eq!(slot.epoch, 4);
-    }
-
-    /// A panic in the middle of counting leaves `building` clear, so the index recovers.
-    #[test]
-    fn a_panicking_sync_does_not_wedge_the_slot() {
-        let slot = TailTextStats::default();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            slot.slot().building = true;
-            let _building = Building(&slot);
-            panic!("counting failed");
-        }));
-        assert!(!slot.slot().building);
     }
 
     /// Readers and writers on one namespace, on the real query pool, with tails big enough that
@@ -753,7 +1223,7 @@ mod tests {
                 let docs = &snapshots[which];
                 let mut stats = NamespaceStats::default();
                 slot.note_writes(1);
-                slot.adjust(&analyzer, docs, &analyzer.gather(docs), &terms, &mut stats);
+                slot.adjust(&analyzer, docs, &terms, &mut stats);
                 same_counts(&wants[which], &stats, &terms, &format!("job {job}"));
                 done.fetch_add(1, Ordering::Relaxed);
                 tx.send(()).unwrap();
@@ -778,7 +1248,271 @@ mod tests {
         writer.join().unwrap();
     }
 
-    /// Memory of the kept df map on a real-vocabulary tail (the NQ passages, one JSON string per
+    /// The sorted set of every field holds exactly the terms of its hash map.
+    fn sorted_is_exact(registry: &TailRegistry) {
+        for (name, terms) in &registry.fields {
+            let mut want: Vec<Arc<str>> = terms
+                .by_hash
+                .values()
+                .flat_map(|e| match e {
+                    Entry::One(t, _) => vec![t.clone()],
+                    Entry::Many(g) => g.iter().map(|(t, _)| t.clone()).collect(),
+                })
+                .collect();
+            want.sort();
+            let got: Vec<Arc<str>> = terms.sorted.iter().cloned().collect();
+            assert_eq!(got, want, "sorted terms of {name}");
+        }
+    }
+
+    /// `rows` rows of `words` words each, from a vocabulary of `vocab` made-up words.
+    fn passages(rows: u64, words: u64, vocab: u64, salt: u64) -> imbl::OrdMap<Id, Arc<Document>> {
+        // Base-26 digits, so every number is its own word.
+        let word = |mut n: u64| -> String {
+            let mut word = String::new();
+            while n > 0 || word.len() < 3 {
+                word.push((b'a' + (n % 26) as u8) as char);
+                n /= 26;
+            }
+            word
+        };
+        let mut x = 0x2545F4914F6CDD1Du64 ^ salt;
+        let mut docs = imbl::OrdMap::new();
+        for id in 0..rows {
+            let text: Vec<String> = (0..words)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    word(x % vocab)
+                })
+                .collect();
+            let doc = serde_json::from_value(json!({"id": id, "text": text.join(" ")})).unwrap();
+            docs.insert(Id::Uint(id), Arc::new(doc));
+        }
+        docs
+    }
+
+    fn text_terms() -> QueryTerms {
+        [
+            ("text".to_owned(), ["abc".to_owned()].into()),
+            ("other".to_owned(), Default::default()),
+        ]
+        .into()
+    }
+
+    /// A burst of concurrent queries on one snapshot does one sync, not one each, and each still
+    /// gets exact counts. Rows are counted through `tokenized`: eight unshared syncs would be
+    /// eight times the rows.
+    #[test]
+    fn a_burst_of_queries_does_one_rebuild() {
+        use std::sync::Barrier;
+        let schema = schema();
+        let docs = passages(6_000, 12, 3_000, 1);
+        let want = oracle(&schema, &docs);
+        let slot = Arc::new(TailTextStats::default());
+        let analyzer = Arc::new(Analyzer::new(&schema));
+        let terms = text_terms();
+        for round in 0..2 {
+            // Round 1 is a drain: the same slot, a tail that shares no row with the last one.
+            let docs = if round == 0 {
+                docs.clone()
+            } else {
+                passages(6_000, 12, 3_000, 2)
+            };
+            let want = if round == 0 {
+                want.clone()
+            } else {
+                oracle(&schema, &docs)
+            };
+            let before = slot.tokenized.load(Ordering::Relaxed);
+            let barrier = Arc::new(Barrier::new(8));
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let mut stats = NamespaceStats::default();
+                        slot.adjust(&analyzer, &docs, &terms, &mut stats);
+                        same_counts(&want, &stats, &terms, "burst");
+                    });
+                }
+            });
+            let done = slot.tokenized.load(Ordering::Relaxed) - before;
+            assert_eq!(done, docs.len() as u64, "round {round}: rows tokenized");
+        }
+    }
+
+    /// A builder that is dropped (cancelled) or panics releases its flight: a waiting query
+    /// takes over and builds, and nothing deadlocks.
+    #[test]
+    fn a_cancelled_or_panicking_builder_hands_over() {
+        let schema = schema();
+        let docs = passages(1_000, 8, 500, 3);
+        let want = oracle(&schema, &docs);
+        let analyzer = Analyzer::new(&schema);
+        let terms = text_terms();
+        for panics in [false, true] {
+            let slot = TailTextStats::default();
+            let Turn::Build(Some(guard)) = slot.single_flight(&docs, |_| false) else {
+                panic!("the first query builds");
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut stats = NamespaceStats::default();
+                    slot.adjust(&analyzer, &docs, &terms, &mut stats);
+                    same_counts(&want, &stats, &terms, "after the handover");
+                    tx.send(()).unwrap();
+                });
+                // The waiter is held while the flight is out.
+                assert!(
+                    rx.recv_timeout(std::time::Duration::from_millis(300))
+                        .is_err()
+                );
+                assert_eq!(slot.tokenized.load(Ordering::Relaxed), 0);
+                if panics {
+                    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let _guard = guard;
+                        panic!("the builder died");
+                    }));
+                    assert!(died.is_err());
+                } else {
+                    drop(guard);
+                }
+                rx.recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("the waiter took over");
+            });
+            assert_eq!(slot.tokenized.load(Ordering::Relaxed), docs.len() as u64);
+        }
+    }
+
+    /// A query on a thread that already owns the flight (a pool thread that waited for its
+    /// counting and ran another query) works alone instead of waiting for itself.
+    #[test]
+    fn a_query_nested_in_its_own_flight_does_not_wait() {
+        let schema = schema();
+        let docs = passages(500, 8, 300, 4);
+        let slot = TailTextStats::default();
+        let analyzer = Analyzer::new(&schema);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = slot.single_flight(&docs, |_| false);
+                let mut stats = NamespaceStats::default();
+                slot.adjust(&analyzer, &docs, &text_terms(), &mut stats);
+                same_counts(&oracle(&schema, &docs), &stats, &text_terms(), "nested");
+                tx.send(()).unwrap();
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("no self-wait");
+        });
+    }
+
+    /// A query on another snapshot than the flight's does not wait for it: it works alone.
+    #[test]
+    fn a_query_on_another_snapshot_does_not_wait() {
+        let schema = schema();
+        let (a, b) = (passages(500, 8, 300, 4), passages(500, 8, 300, 5));
+        let slot = TailTextStats::default();
+        let analyzer = Analyzer::new(&schema);
+        let _flight = slot.single_flight(&a, |_| false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut stats = NamespaceStats::default();
+                slot.adjust(&analyzer, &b, &text_terms(), &mut stats);
+                same_counts(&oracle(&schema, &b), &stats, &text_terms(), "alone");
+                tx.send(()).unwrap();
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("no wait for another snapshot's flight");
+        });
+    }
+
+    /// A row is tokenized once for the index and the prepared tail together.
+    #[tokio::test]
+    async fn a_new_row_is_tokenized_once_for_the_counts_and_the_analysis() {
+        let schema = schema();
+        let docs = passages(300, 8, 200, 5);
+        let context = crate::read_cache::ReadContext::new(Arc::new(
+            crate::read_cache::DecodedCache::new(1 << 28, 2),
+        ));
+        crate::read_cache::scope(context, async {
+            let analyzer = Analyzer::new(&schema);
+            let slot = TailTextStats::default();
+            crate::text_tail::TOKENIZED.with(|n| n.set(0));
+            let mut stats = NamespaceStats::default();
+            slot.adjust(&analyzer, &docs, &text_terms(), &mut stats);
+            let tail = slot.prepared(&analyzer, &docs);
+            assert_eq!(tail.rows.len(), 300);
+            assert_eq!(tail.dead(), 0);
+            assert_eq!(crate::text_tail::TOKENIZED.with(|n| n.get()), 300);
+            // Reading every row through the tail analyzes nothing more.
+            for (i, doc) in docs.values().enumerate() {
+                analyzer.tail_in(&tail, i, doc);
+            }
+            assert_eq!(crate::text_tail::TOKENIZED.with(|n| n.get()), 300);
+        })
+        .await;
+    }
+
+    /// A prefix over a registry of tens of thousands of terms binds the same hashes a full scan
+    /// would, and scores every row exactly as the reference does.
+    #[test]
+    fn a_prefix_over_a_large_registry_scores_exactly() {
+        let schema = schema();
+        let cfg = schema["text"].text_config().unwrap();
+        let params = bf_text::FtsParams::default();
+        let docs = passages(2_000, 40, 60_000, 6);
+        let slot = TailTextStats::default();
+        let analyzer = Analyzer::new(&schema);
+        let mut stats = NamespaceStats::default();
+        let registry = slot.adjust(&analyzer, &docs, &text_terms(), &mut stats);
+        sorted_is_exact(&registry);
+        let terms = &registry.fields["text"];
+        assert!(terms.sorted.len() > 20_000, "{} terms", terms.sorted.len());
+        let corpus = bf_text::CorpusStats::from_documents(
+            &docs
+                .values()
+                .map(|d| tokens_of_text(&schema, d))
+                .collect::<Vec<_>>(),
+        );
+        for prefix in ["ab", "q", "zzz", "w", "nothingstartswiththis"] {
+            let range = terms
+                .sorted
+                .range::<_, str>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|t| t.starts_with(prefix))
+                .count();
+            let scan = terms
+                .sorted
+                .iter()
+                .filter(|t| t.starts_with(prefix))
+                .count();
+            assert_eq!(range, scan, "{prefix}");
+            let query = bf_text::Query::new(crate::text::tokens(&json!(prefix), &cfg), true);
+            let mut scorer = bf_text::PreparedQuery::new(&query, &corpus, &params);
+            registry.bind("text", &mut scorer);
+            for doc in docs.values().step_by(7) {
+                let analysis = analyzer.tail(doc);
+                let want = bf_text::score_document(
+                    &tokens_of_text(&schema, doc),
+                    &query,
+                    &corpus,
+                    &params,
+                );
+                let got = analysis
+                    .fields
+                    .get("text")
+                    .map_or(0.0, |t| scorer.score(t, || analyzer.tokens_of(doc, "text")));
+                assert_eq!(got.to_bits(), want.to_bits(), "{prefix}");
+            }
+        }
+    }
+
+    /// Memory of the kept registry on a real-vocabulary tail (the NQ passages, one JSON string per
     /// line in `TW2B_TEXTS`, first `TW2B_ROWS`, default 300,000):
     /// `TW2B_TEXTS=.scratch/nq/texts.jsonl cargo test --release -p bf-engine --lib -- --ignored tw2b_memory --nocapture`.
     #[test]
@@ -806,38 +1540,80 @@ mod tests {
             docs.insert(Id::Uint(id as u64), Arc::new(doc));
         }
         let analyzer = Analyzer::new(&schema);
-        let prepared = analyzer.gather(&docs);
         let analysis: u64 = analyzer
             .analyze_all(&docs.values().collect::<Vec<_>>())
             .iter()
             .map(|a| a.bytes())
             .sum();
+        // The process's whole heap, before and after the first sync: run this test alone (it is
+        // ignored, so it is), and the difference is the index (no analysis cache is attached).
+        let heap = || {
+            tikv_jemalloc_ctl::epoch::advance().unwrap();
+            tikv_jemalloc_ctl::stats::allocated::read().unwrap() as u64
+        };
         let slot = TailTextStats::default();
         let mut stats = NamespaceStats::default();
+        let before = heap();
         let started = std::time::Instant::now();
-        slot.adjust(&analyzer, &docs, &prepared, &QueryTerms::new(), &mut stats);
+        slot.adjust(&analyzer, &docs, &QueryTerms::new(), &mut stats);
         let built = started.elapsed();
+        let map = heap() - before;
         let guard = slot.slot();
         let index = guard.index.as_ref().unwrap();
-        let (mut entries, mut capacity, mut term_bytes) = (0u64, 0u64, 0u64);
-        for field in index.fields.values() {
-            entries += field.document_frequencies.len() as u64;
-            capacity += field.document_frequencies.capacity() as u64;
-            // The map's slot holds a Box<str> (16 bytes) and a u64, plus one control byte.
-            term_bytes += field
-                .document_frequencies
-                .keys()
-                .map(|k| k.len() as u64)
-                .sum::<u64>();
-        }
-        let map = capacity * (16 + 8 + 1) + term_bytes;
+        let entries: u64 = index
+            .fields
+            .values()
+            .map(|field| field.terms.by_hash.len() as u64)
+            .sum();
+        let sorted: u64 = index
+            .fields
+            .values()
+            .map(|field| field.terms.sorted.len() as u64)
+            .sum();
+        assert_eq!(entries, sorted, "the sorted set holds exactly the terms");
+        // The two structures apart, each rebuilt in the order the map holds its terms (a random
+        // order for the sorted set, as the tail's terms arrive).
+        let fields: Vec<_> = index.fields.values().collect();
+        let before = heap();
+        let by_hash: Vec<imbl::HashMap<u64, Entry>> = fields
+            .iter()
+            .map(|f| {
+                f.terms
+                    .by_hash
+                    .iter()
+                    .map(|(h, e)| (*h, e.clone()))
+                    .collect()
+            })
+            .collect();
+        let hash_bytes = heap() - before;
+        let before = heap();
+        let sets: Vec<imbl::OrdSet<Arc<str>>> = fields
+            .iter()
+            .map(|f| {
+                let mut set = imbl::OrdSet::new();
+                for entry in f.terms.by_hash.values() {
+                    match entry {
+                        Entry::One(t, _) => drop(set.insert(t.clone())),
+                        Entry::Many(g) => g.iter().for_each(|(t, _)| drop(set.insert(t.clone()))),
+                    }
+                }
+                set
+            })
+            .collect();
+        let set_bytes = heap() - before;
+        std::hint::black_box((&by_hash, &sets));
+        // The term strings, each an `Arc<str>` (16 bytes of counts, then the text, rounded up).
+        let strings: u64 = index
+            .fields
+            .values()
+            .flat_map(|f| f.terms.sorted.iter())
+            .map(|t| crate::text_tail::size_class(16 + t.len()) as u64)
+            .sum();
         println!(
-            "rows {rows}: raw tail {raw} B, accounted analysis {analysis} B ({:.0} B/row); df map: {entries} terms, capacity {capacity}, {map} B ({:.1} B/term, {:.1} B/row) = {:.1}% of raw tail, {:.1}% of analysis; first sync {built:?}",
+            "rows {rows}: raw tail {raw} B, accounted analysis {analysis} B ({:.0} B/row); registry {entries} terms: measured {map} B in all ({:.1} B/term, {:.1} B/row), of which hash map about {hash_bytes} B, sorted set about {set_bytes} B, term strings about {strings} B; first sync {built:?}",
             analysis as f64 / rows as f64,
             map as f64 / entries as f64,
             map as f64 / rows as f64,
-            map as f64 / raw as f64 * 100.0,
-            map as f64 / analysis as f64 * 100.0,
         );
     }
 }
